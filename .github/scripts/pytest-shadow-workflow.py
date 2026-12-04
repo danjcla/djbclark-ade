@@ -41,8 +41,7 @@ def identity(env, reader):
         "pr_number": int(env.get("ADE_SHADOW_PR_NUMBER", "0")) if pr else None,
         "run_id": int(env.get("GITHUB_RUN_ID", "0")),
         "run_attempt": int(env.get("GITHUB_RUN_ATTEMPT", "0")),
-        # No selector is wired. This is the explicitly reviewed selector
-        # version the operator intends to pair with this collector later.
+        # Explicit operator pin; prediction verifies it against source bytes.
         "selector_version": env.get("ADE_SHADOW_SELECTOR_VERSION"),
     }
     reader.validate_identity(data)
@@ -57,7 +56,19 @@ def configure(env):
         meta = identity(env, collector.evidence)
         root = Path(env["RUNNER_TEMP"]).resolve(strict=True)
         stage = Path(tempfile.mkdtemp(prefix="ade-shadow-", dir=root))
-        reg = collector.Enrollment(meta, stage / "outcome.json")
+        def before_run(repo, node_ids):
+            if meta["event"] != "pull_request":
+                return
+            predictor = load("shadow_predictor", "pytest-shadow-predict.py")
+            _, prediction = predictor.plan(repo, meta, {
+                "schema": 1, "identity": meta, "complete": True, "node_ids": node_ids,
+            })
+            if prediction is not None and prediction["plan"] == "select":
+                prediction["selected"] = [collector.evidence.digest(node) for node in prediction["selected"]]
+                prediction["node_encoding"] = "sha256"
+                collector.publish_once(stage / "prediction.json", prediction)
+
+        reg = collector.Enrollment(meta, stage / "outcome.json", before_run)
         return stage, reg
     except Exception:
         # No extra output or exception details: optional setup cannot block
@@ -122,12 +133,21 @@ def report(env):
             counts[status] += 1
         if bool(counts["failed"] + counts["error"]) != (code == 1):
             return None
-        # No raw or hashed node IDs are posted by this collector-only hook.
-        # A future selector can consume the private same-attempt file.
-        return {
+        result = {
             "status": "collected-not-compared", "identity": value["identity"],
             "outcomes": {state: counts[state] for state in sorted(evidence.STATUSES)},
         }
+        try:
+            prediction = evidence.read_input(stage / "prediction.json")
+        except FileNotFoundError:
+            return result
+        except (OSError, ValueError, RecursionError):
+            return result | {"status": "comparison-unknown", "reason": "unreadable-prediction"}
+        compared = evidence.compare(prediction, value)
+        if compared["status"] == "unknown":
+            return result | {"status": "comparison-unknown", "reason": compared["reason"]}
+        # Explicit projection: no raw OR hashed node IDs, test output or JUnit.
+        return result | {"status": compared["status"], "comparison": compared["counts"]}
     except (KeyError, OSError, ValueError, RecursionError, subprocess.SubprocessError):
         return None
 
@@ -137,7 +157,7 @@ def summarize(env):
     if data is not None:
         try:
             with Path(env["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as handle:
-                handle.write("\n### ADE CI shadow collector (no selection)\n\n")
+                handle.write("\n### ADE CI shadow observation (no selection)\n\n")
                 handle.write("```json\n" + json.dumps(data, sort_keys=True) + "\n```\n")
         except (KeyError, OSError):
             pass

@@ -1,9 +1,10 @@
 # Candidate selective-CI predictor
 
-This is an **unwired shadow-only candidate** for
+This is a **default-off shadow-only candidate** for
 [#1268](https://github.com/djbclark/djbclark-ade/issues/1268). It does not
-choose the tests GitHub runs. It neither enables the default-off collector
-nor starts the pilot's observation window.
+choose the tests GitHub runs. The opt-in observer can compute a prediction
+before tests start, using the collection from that same full pytest invocation.
+It does not change workflow variables or start the observation window.
 
 ## First intentionally narrow family
 
@@ -48,8 +49,11 @@ for a selective prediction is a private JSON object with `schema: 1`,
 the same `identity` (including run attempt), `complete: true`, and
 `node_ids` containing the full exact collected pytest node IDs. The future
 producer must establish full collection and trusted provenance; this helper
-validates the record's consistency, not its origin. The current outcome
-collector hashes its IDs and does not make a raw catalog artifact.
+validates consistency, not origin. The workflow adapter builds the catalog
+in process at the end of collection only if the observed collection is
+eligible. It never writes a catalog file; both its prediction and outcome
+files hold hashes only and stay in the private runner stage. The optional
+Git inspection budget is four seconds across the complete plan.
 
 ```sh
 python3 .github/scripts/pytest-shadow-predict.py \
@@ -62,6 +66,16 @@ The public stdout is only a plan label, fixed reason codes or bounded test
 counts, and validated identity/digest fields. The optional prediction file
 contains the raw selected IDs needed by the existing comparator; it is
 created exclusively with mode 0600 and must stay local. Never upload it or
-print its contents. A failed, incomplete, stale or unmatched prediction
-never authorizes skipping anything. A counts-only collector summary is not
-comparison evidence. No observer setting was changed by this slice.
+print its contents. (The workflow adapter uses a different, hash-only private
+record.) The workflow summary posts only counts and verified identity. A
+nonselective or missing prediction remains collected-not-compared; a
+malformed or mismatched selective prediction is comparison-unknown. The
+normal pytest exit still decides the existing check. No outcome authorizes
+skipping; only an independent collector of finalized trusted run attempts
+can count real eligible PR heads.
+
+The scratch-only synthetic push workflow runs seven-test fixtures with
+synthetic merge parents. It checks reported match/miss/unknown and ensures
+an omitted-from-prediction failing test still ran and failed. A passing
+synthetic run certifies the plumbing, not selection accuracy, a speedup or
+real evidence toward the 100-head gate.

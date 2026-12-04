@@ -1,4 +1,5 @@
 """Local regression fixtures for a default-off CI shadow hook."""
+import hashlib
 import importlib.util
 import json
 import os
@@ -143,6 +144,87 @@ class WorkflowEndToEndTests(unittest.TestCase):
             self.step_output.unlink()
         self.assertEqual(self.process().returncode, 0)
         self.assertFalse(self.step_output.exists())
+
+    def prepare_real_merge(self, omitted_code, *, spacing=True):
+        predictor = workflow.load("fixture_predictor", "pytest-shadow-predict.py")
+        skill = self.path / predictor.load_policy()["skill_paths"][0]
+        skill.parent.mkdir(parents=True)
+        old = "---\nname: example\ndescription: Synthetic fixture only\n---\n\nSmall synthetic sample.\n"
+        skill.write_text(old, encoding="utf-8")
+        for module in predictor.load_policy()["test_files"]:
+            (self.path / module).write_text("def test_private_selected(): pass\n", encoding="utf-8")
+        (self.path / "tests/test_omitted.py").write_text(omitted_code, encoding="utf-8")
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                cwd=self.path, stderr=subprocess.PIPE, text=True,
+            ).strip()
+
+        git("add", ".")
+        git("commit", "-qm", "fixture baseline")
+        base = git("rev-parse", "HEAD")
+        new = old.replace("Small synthetic", "Small  synthetic" if spacing else "Other synthetic")
+        skill.write_text(new, encoding="utf-8")
+        git("add", ".")
+        tree = git("write-tree")
+        submitted = git("commit-tree", tree, "-p", base, "-m", "fixture submitted")
+        observed = git("commit-tree", tree, "-p", base, "-p", submitted, "-m", "fixture merge")
+        git("checkout", "--detach", observed)
+        self.env.update(
+            ADE_SHADOW_SELECTOR_VERSION=predictor.source_version(),
+            ADE_SHADOW_PR_HEAD=submitted, ADE_SHADOW_PR_BASE=base,
+        )
+
+    def load_summary(self, block):
+        fence = chr(96) * 3
+        return json.loads(block.split(f"{fence}json\n")[1].split(f"\n{fence}")[0])
+
+    def test_real_merge_shadow_miss_uses_all_tests_and_public_counts_only(self):
+        self.prepare_real_merge("def test_private_omitted(): assert False, 'private-marker'\n")
+        block = self.observe(1, "failure")
+        summary = self.load_summary(block)
+        self.assertEqual(summary["status"], "miss")
+        self.assertEqual(summary["comparison"], {
+            "collected": 7, "selected": 6, "failed": 1, "failed_selected": 0, "missed": 1,
+        })
+        stage = self.path / self.env["ADE_SHADOW_STAGE"]
+        private = (stage / "prediction.json").read_text(encoding="utf-8")
+        self.assertEqual(json.loads(private)["node_encoding"], "sha256")
+        self.assertNotIn("test_private_selected", private)
+        self.assertNotIn("test_private_omitted", block)
+        self.assertNotIn("private-marker", block)
+        self.assertNotIn(hashlib.sha256(b"tests/test_omitted.py::test_private_omitted").hexdigest(), block)
+        self.assertNotIn(json.loads(private)["selected"][0], block)
+        self.assertNotEqual(summary["identity"]["tested_sha"], summary["identity"]["pr_head_sha"])
+
+    def test_real_merge_shadow_match_does_not_count_as_failure(self):
+        self.prepare_real_merge("def test_private_omitted(): pass\n")
+        summary = self.load_summary(self.observe(0, "success"))
+        self.assertEqual(summary["status"], "match")
+        self.assertEqual(summary["comparison"]["selected"], 6)
+        self.assertEqual(summary["comparison"]["missed"], 0)
+
+    def test_real_merge_non_spacing_stays_observed_not_compared(self):
+        self.prepare_real_merge("def test_private_omitted(): pass\n", spacing=False)
+        summary = self.load_summary(self.observe(0, "success"))
+        self.assertEqual(summary["status"], "collected-not-compared")
+        self.assertNotIn("comparison", summary)
+
+    def test_real_merge_prediction_cannot_join_a_different_run_attempt(self):
+        self.prepare_real_merge("def test_private_omitted(): pass\n")
+        summary = self.load_summary(self.observe(0, "success"))
+        self.assertEqual(summary["status"], "match")
+        self.summary.unlink()
+        path = self.path / self.env["ADE_SHADOW_STAGE"] / "prediction.json"
+        prediction = json.loads(path.read_text(encoding="utf-8"))
+        prediction["identity"]["run_attempt"] += 1
+        path.write_text(json.dumps(prediction), encoding="utf-8")
+        self.assertEqual(self.process("summarize").returncode, 0)
+        summary = self.load_summary(self.summary.read_text(encoding="utf-8"))
+        self.assertEqual(summary["status"], "comparison-unknown")
+        self.assertEqual(summary["reason"], "provenance-mismatch")
+        self.assertNotIn("comparison", summary)
 
     def test_stale_attempt_does_not_publish(self):
         self.fixture("def test_pass(): pass\n")

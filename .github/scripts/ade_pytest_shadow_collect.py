@@ -66,7 +66,8 @@ def publish_once(path, record):
 
 
 class Collector:
-    def __init__(self, identity, path):
+    def __init__(self, identity, path, before_run=None):
+        self.before_run = before_run
         self.identity = identity
         self.path = path
         self.catalog = None
@@ -95,8 +96,18 @@ class Collector:
         if self.ids(items) != self.catalog:
             self.invalid = True
 
+    @pytest.hookimpl(hookwrapper=True, tryfirst=True)
     def pytest_collection_finish(self, session):
+        yield
         self.finished_collection = bool(self.catalog) and self.ids(session.items) == self.catalog
+        if self.before_run is not None and self.finished_collection and not self.invalid:
+            try:
+                # Same observed full invocation, before test results are known.
+                # The raw catalogue never leaves process memory.
+                self.before_run(session.config.rootpath, [item.nodeid for item in session.items])
+            except Exception:
+                # A broken optional predictor cannot change required pytest.
+                pass
 
     def pytest_collectreport(self, report):
         # Module/collector skip/failure is not a per-item skip. Its missing
@@ -159,7 +170,8 @@ class Collector:
 
 class Enrollment:
     """Programmatic plugin loading without extra pytest CLI arguments or PYTHONPATH."""
-    def __init__(self, record, path):
+    def __init__(self, record, path, before_run=None):
+        self.before_run = before_run
         self.record = record
         self.path = path
 
@@ -172,7 +184,7 @@ class Enrollment:
                 return
         except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             return
-        config.pluginmanager.register(Collector(self.record, self.path))
+        config.pluginmanager.register(Collector(self.record, self.path, self.before_run))
 
 
 def pytest_configure(config):

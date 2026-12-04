@@ -200,7 +200,7 @@ jobs:
           fi
           exec uv run --with pytest --with pyyaml python -m pytest tests/ -q
 
-      - name: Record optional shadow collection (never selects tests)
+      - name: Record optional shadow comparison (never selects tests)
         if: ${{ !cancelled() && vars.ADE_CI_SHADOW_ENABLED == 'true' && steps.suite.outputs.needed == 'true' && (steps.full_suite.outcome == 'success' || steps.full_suite.outcome == 'failure') }}
         continue-on-error: true
         env:

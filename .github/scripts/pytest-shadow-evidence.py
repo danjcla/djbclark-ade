@@ -87,13 +87,19 @@ def validate_top(record, keys):
 def compare(prediction, outcome):
     """Return an observation; unusable inputs never imply a successful match."""
     try:
-        validate_top(prediction, {"plan", "selected", "exclusions"})
+        prediction_keys = {"plan", "selected", "exclusions"}
+        selected_hashed = isinstance(prediction, dict) and "node_encoding" in prediction
+        if selected_hashed:
+            prediction_keys.add("node_encoding")
+        validate_top(prediction, prediction_keys)
         outcome_keys = {"session_complete", "pytest_exit", "collected", "results"}
         hashed = isinstance(outcome, dict) and "node_encoding" in outcome
         if hashed:
             outcome_keys.add("node_encoding")
         validate_top(outcome, outcome_keys)
         require(not hashed or outcome["node_encoding"] == "sha256", "invalid-node-encoding")
+        require(not selected_hashed or (hashed and prediction["node_encoding"] == "sha256"),
+                "incompatible-selection-encoding")
         identity = prediction["identity"]
         require(identity == outcome["identity"], "provenance-mismatch")
         plan = prediction["plan"]
@@ -102,7 +108,9 @@ def compare(prediction, outcome):
         selected = prediction["selected"]
         require(isinstance(selected, list) and 0 < len(selected) <= MAX_SELECTED, "invalid-selection")
         require(all(valid_node(node) for node in selected), "invalid-node-id")
-        selected_set = {digest(node) if hashed else node for node in selected}
+        if selected_hashed:
+            require(all(re.fullmatch(r"[0-9a-f]{64}", node) for node in selected), "invalid-node-digest")
+        selected_set = {digest(node) if hashed and not selected_hashed else node for node in selected}
         require(len(selected_set) == len(selected), "duplicate-selection")
         exclusions = prediction["exclusions"]
         require(isinstance(exclusions, dict) and set(exclusions) <= EXCLUSIONS, "invalid-exclusions")
@@ -139,7 +147,7 @@ def compare(prediction, outcome):
                 "failed_selected": len(failed & selected_set), "missed": len(missed),
             },
             "exclusions": dict(exclusions),
-            "selected_sha256": sorted(digest(node) for node in selected),
+            "selected_sha256": sorted(node if selected_hashed else digest(node) for node in selected),
             "missed_sha256_sample": sorted(node if hashed else digest(node) for node in missed)[:MAX_SHOWN_MISSES],
         }
     except EvidenceError as exc:

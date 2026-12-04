@@ -88,9 +88,10 @@ Never upload raw JUnit or pytest report files for this comparison. Copy only
 the bounded outcome envelope or final comparison; it contains hashes,
 terminal categories, and exact run context, not parameters or stack traces.
 The workflow adapter verifies the pytest process exit and same-attempt stage
-before writing a counts-only job summary. Before a later comparison counts
-anything, also verify the final job/run conclusion; never count a cancelled
-run, even if its summary already appeared. No output is an unknown, not a pass.
+before writing a counts-only job summary. To count a reported comparison, a
+separate reader must verify the final job/run conclusion and source trust;
+never count a cancelled run or an untrusted PR artifact even if its summary
+already appeared. No output is an unknown, not a pass.
 The reporting step is nonblocking and confers no artifact trust.
 
 ### Linux workflow opt-in (proposal)
@@ -109,7 +110,11 @@ features. It opts in programmatically to avoid changing Python's module
 search path. Missing shadow setup falls back to running the same pytest
 suite without the observer. The full test step still exits with the actual
 pytest status. Only the independent summary step is marked nonblocking.
-It verifies the complete collector data, exact checked-out HEAD, event
-base/head, run/attempt, producer exit code, and test step conclusion. Only
-counts and provenance are posted, never node IDs, test logs or JUnit; no
-artifact is uploaded. The summary by itself is not selectable-pass evidence.
+The optional predictor uses the same invocation's in-memory collection before
+tests execute. It never changes the collected items; an unknown or nonselective
+plan contributes no comparison. The observer keeps the hashed selection and
+results in its private runner stage, then joins on exact checked-out HEAD,
+event base/head, run/attempt and version after checking the actual pytest
+exit and test step outcome. Only counts and provenance are posted, never
+raw or hashed node IDs, test logs or JUnit; no artifact is uploaded. The
+summary alone does not establish a completed trusted attempt or permit skips.

@@ -33,10 +33,12 @@ def need(ok, reason):
     evidence.require(ok, reason)
 
 
-def git(root, args, limit):
+def git(root, args, limit, deadline=None):
     # A capped live pipe avoids loading an unbounded diff/blob. No external
     # diff commands, git replacement objects, stderr, or shell interpolation.
-    deadline = time.monotonic() + 4
+    own_deadline = time.monotonic() + 4
+    deadline = own_deadline if deadline is None else min(deadline, own_deadline)
+    need(deadline > time.monotonic(), "git-timeout")
     with subprocess.Popen(
         ["git", "--no-replace-objects", *args], cwd=root, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, env=os.environ | {"GIT_OPTIONAL_LOCKS": "0"},
@@ -147,27 +149,27 @@ def spacing_only(before, after):
     need(all(prose_tokens(old[i]) == prose_tokens(new[i]) for i in changes), "non-spacing-edit")
 
 
-def tracked_clean(root):
+def tracked_clean(root, deadline=None):
     need(not git(root, ["-c", "core.fsmonitor=false", "status", "--porcelain",
-                        "--untracked-files=no", "--ignore-submodules=none", "-z"], 1024),
+                        "--untracked-files=no", "--ignore-submodules=none", "-z"], 1024, deadline),
          "dirty-checkout")
 
 
-def verified_diff(root, identity):
+def verified_diff(root, identity, deadline=None):
     tested = identity["tested_sha"]
-    need(git(root, ["rev-parse", "--verify", "HEAD"], 128).decode("ascii").strip() == tested,
+    need(git(root, ["rev-parse", "--verify", "HEAD"], 128, deadline).decode("ascii").strip() == tested,
          "wrong-checkout")
     need(identity["event"] == "pull_request", "pr-only")
-    tracked_clean(root)
+    tracked_clean(root, deadline)
     base, submitted = identity["pr_base_sha"], identity["pr_head_sha"]
-    parents = git(root, ["rev-list", "--parents", "--max-count=1", tested], 256).decode("ascii").split()
+    parents = git(root, ["rev-list", "--parents", "--max-count=1", tested], 256, deadline).decode("ascii").split()
     need(parents == [tested, base, submitted], "unverified-merge-parents")
     for parent in (base, submitted):
-        need(git(root, ["rev-parse", "--verify", parent + "^{commit}"], 128).decode("ascii").strip() == parent,
+        need(git(root, ["rev-parse", "--verify", parent + "^{commit}"], 128, deadline).decode("ascii").strip() == parent,
              "missing-parent")
     return git(root, ["diff", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none",
                      "--raw", "--abbrev=40",
-                     "--find-renames", "-z", base, tested, "--"], MAX_DIFF)
+                     "--find-renames", "-z", base, tested, "--"], MAX_DIFF, deadline)
 
 
 def select(catalog, identity, files):
@@ -199,7 +201,8 @@ def plan(root, identity, catalog):
     try:
         need(identity["selector_version"] == source_version(), "selector-version-mismatch")
         policy = load_policy()
-        diff = verified_diff(root, identity)
+        deadline = time.monotonic() + 4
+        diff = verified_diff(root, identity, deadline)
         items = diff_paths(diff)
         need(bool(items), "empty-diff")
         seen_paths = set()
@@ -208,12 +211,12 @@ def plan(root, identity, catalog):
                  "non-regular-modification")
             need(paths[0] in policy["skill_paths"] and paths[0] not in seen_paths, "unmapped-path")
             seen_paths.add(paths[0])
-            before = git(root, ["cat-file", "blob", blob_a], MAX_BLOB).decode("utf-8")
-            after = git(root, ["cat-file", "blob", blob_b], MAX_BLOB).decode("utf-8")
+            before = git(root, ["cat-file", "blob", blob_a], MAX_BLOB, deadline).decode("utf-8")
+            after = git(root, ["cat-file", "blob", blob_b], MAX_BLOB, deadline).decode("utf-8")
             spacing_only(before, after)
-        need(git(root, ["rev-parse", "--verify", "HEAD"], 128).decode("ascii").strip()
+        need(git(root, ["rev-parse", "--verify", "HEAD"], 128, deadline).decode("ascii").strip()
              == identity["tested_sha"], "checkout-changed")
-        tracked_clean(root)
+        tracked_clean(root, deadline)
         selected, omitted = select(catalog, identity, policy["test_files"])
         prediction.update(plan="select", selected=selected, exclusions={"outside-family": omitted})
         return {
