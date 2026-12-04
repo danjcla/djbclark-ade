@@ -2,7 +2,8 @@
 
 Report-only foundation for [#1268](https://github.com/djbclark/djbclark-ade/issues/1268).
 This does **not** change a workflow, the existing suite selector, or which tests
-run. It does not yet collect telemetry or enable the pilot.
+run. The opt-in collector below can exercise outcome capture; the workflow
+does not load it or enable the pilot.
 
 Run `python3 .github/scripts/pytest-shadow-evidence.py prediction.json outcome.json`.
 It produces a single bounded observation: `match` (no failures outside the
@@ -34,7 +35,10 @@ deliberately does **not** attempt to classify a changed path.
 The outcome adds `session_complete` (actual producer completion marker),
 `pytest_exit` (only 0 or 1 accepted), `collected` (full-suite collection
 count), and `results` (one exact node ID and terminal outcome per collected
-item: `[node_id, "passed"|"failed"|"error"|"skipped"]`). A test/setup error
+item: `[node_id, "passed"|"failed"|"error"|"skipped"]`). When an outcome
+includes `node_encoding: "sha256"`, each node ID is instead the SHA-256 of
+its exact UTF-8 spelling (64 lowercase hex digits); the comparator hashes
+the original prediction IDs before joining. A test/setup error
 counts as a failure. Cancelled runs, incomplete results, collection errors,
 and missing records are unknown. Do not infer session completion just from
 the file's existence or pytest exit code. Do not approximate exact IDs from
@@ -52,3 +56,39 @@ for one run attempt are an error. A downstream collector must still verify
 artifact provenance, identify infrastructure-only failures, measure p90
 time saved, and check the minimum observation window and 100 eligible heads.
 No observation may be treated as authorization to skip tests.
+
+## Opt-in outcome collector
+
+The collector reads pytest's exact IDs from its collection and report hooks;
+it does not change the suite, its selection, or pytest's exit status. There
+is no workflow wiring. To try it manually on an isolated exact checkout from
+its root, use a valid `identity` JSON object (no outer schema envelope) and
+an unused, attempt-specific outcome filename:
+
+```sh
+ADE_SHADOW_IDENTITY=/absolute/path/identity.json \
+ADE_SHADOW_OUTCOME=/absolute/path/new-outcome.json \
+PYTHONPATH="$PWD/.github/scripts" \
+python -m pytest tests/ -q -p ade_pytest_shadow_collect
+```
+
+The collector requires exactly the named suite invocation above, checks the
+Git HEAD before and after the session, rejects pytest's configured extra
+options and parallel processes, and rejects a changed collection list, failed collection, deselection, or
+duplicate IDs. A custom discovery hook that prevents an item from ever being
+collected is outside this producer's visibility; the rollout must verify
+that the normal repo collection inputs and plugin/config policy are intact,
+and measure full catalog parity before counting any shadow observation. It requires one terminal history per collected
+item, including setup and teardown. Unsupported rerun or overlapping
+reports record unknown rather than combining across attempts. Abrupt exit,
+missing prerequisites, or an unwritable destination can leave no outcome
+file. A preexisting destination is never replaced and must not be reused.
+The parser accepts only outcome schema 1 and the expected encoding.
+
+Never upload raw JUnit or pytest report files for this comparison. Copy only
+the bounded outcome envelope or final comparison; it contains hashes,
+terminal categories, and exact run context, not parameters or stack traces.
+A workflow adapter must still verify the actual process exit code and
+final job/run conclusion, never use an artifact from a cancelled run, and
+treat missing output as unknown. Keep this step nonblocking and in the
+existing job after review; it does not establish artifact trust.

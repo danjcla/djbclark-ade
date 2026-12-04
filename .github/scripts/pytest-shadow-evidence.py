@@ -88,7 +88,12 @@ def compare(prediction, outcome):
     """Return an observation; unusable inputs never imply a successful match."""
     try:
         validate_top(prediction, {"plan", "selected", "exclusions"})
-        validate_top(outcome, {"session_complete", "pytest_exit", "collected", "results"})
+        outcome_keys = {"session_complete", "pytest_exit", "collected", "results"}
+        hashed = isinstance(outcome, dict) and "node_encoding" in outcome
+        if hashed:
+            outcome_keys.add("node_encoding")
+        validate_top(outcome, outcome_keys)
+        require(not hashed or outcome["node_encoding"] == "sha256", "invalid-node-encoding")
         identity = prediction["identity"]
         require(identity == outcome["identity"], "provenance-mismatch")
         plan = prediction["plan"]
@@ -97,7 +102,7 @@ def compare(prediction, outcome):
         selected = prediction["selected"]
         require(isinstance(selected, list) and 0 < len(selected) <= MAX_SELECTED, "invalid-selection")
         require(all(valid_node(node) for node in selected), "invalid-node-id")
-        selected_set = set(selected)
+        selected_set = {digest(node) if hashed else node for node in selected}
         require(len(selected_set) == len(selected), "duplicate-selection")
         exclusions = prediction["exclusions"]
         require(isinstance(exclusions, dict) and set(exclusions) <= EXCLUSIONS, "invalid-exclusions")
@@ -113,13 +118,15 @@ def compare(prediction, outcome):
             require(isinstance(result, list) and len(result) == 2, "malformed-outcome")
             node, status = result
             require(valid_node(node), "invalid-node-id")
+            if hashed:
+                require(bool(re.fullmatch(r"[0-9a-f]{64}", node)), "invalid-node-digest")
             require(isinstance(status, str) and status in STATUSES, "invalid-outcome")
             require(node not in observed, "duplicate-outcome")
             observed[node] = status
         require(selected_set <= observed.keys(), "selection-not-collected")
         require(sum(exclusions.values()) == collected - len(selected), "inconsistent-exclusions")
         require(collected > len(selected), "no-omitted-tests")
-        require(any(observed[node] != "skipped" for node in selected), "selection-all-skipped")
+        require(any(observed[node] != "skipped" for node in selected_set), "selection-all-skipped")
         failed = {node for node, status in observed.items() if status in {"failed", "error"}}
         require(outcome["pytest_exit"] == int(bool(failed)), "inconsistent-pytest-exit")
         missed = failed - selected_set
@@ -133,7 +140,7 @@ def compare(prediction, outcome):
             },
             "exclusions": dict(exclusions),
             "selected_sha256": sorted(digest(node) for node in selected),
-            "missed_sha256_sample": sorted(digest(node) for node in missed)[:MAX_SHOWN_MISSES],
+            "missed_sha256_sample": sorted(node if hashed else digest(node) for node in missed)[:MAX_SHOWN_MISSES],
         }
     except EvidenceError as exc:
         return {"schema": SCHEMA, "status": "unknown", "reason": str(exc)}
