@@ -2,8 +2,8 @@
 
 Report-only foundation for [#1268](https://github.com/djbclark/djbclark-ade/issues/1268).
 This does **not** change a workflow, the existing suite selector, or which tests
-run. The opt-in collector below can exercise outcome capture; the workflow
-does not load it or enable the pilot.
+run. The collector and opt-in workflow hook below can exercise outcome capture.
+Normal CI leaves the hook off, and this does not enable the comparison pilot.
 
 Run `python3 .github/scripts/pytest-shadow-evidence.py prediction.json outcome.json`.
 It produces a single bounded observation: `match` (no failures outside the
@@ -60,8 +60,7 @@ No observation may be treated as authorization to skip tests.
 ## Opt-in outcome collector
 
 The collector reads pytest's exact IDs from its collection and report hooks;
-it does not change the suite, its selection, or pytest's exit status. There
-is no workflow wiring. To try it manually on an isolated exact checkout from
+it does not change the suite, its selection, or pytest's exit status. To try it manually on an isolated exact checkout from
 its root, use a valid `identity` JSON object (no outer schema envelope) and
 an unused, attempt-specific outcome filename:
 
@@ -88,7 +87,29 @@ The parser accepts only outcome schema 1 and the expected encoding.
 Never upload raw JUnit or pytest report files for this comparison. Copy only
 the bounded outcome envelope or final comparison; it contains hashes,
 terminal categories, and exact run context, not parameters or stack traces.
-A workflow adapter must still verify the actual process exit code and
-final job/run conclusion, never use an artifact from a cancelled run, and
-treat missing output as unknown. Keep this step nonblocking and in the
-existing job after review; it does not establish artifact trust.
+The workflow adapter verifies the pytest process exit and same-attempt stage
+before writing a counts-only job summary. Before a later comparison counts
+anything, also verify the final job/run conclusion; never count a cancelled
+run, even if its summary already appeared. No output is an unknown, not a pass.
+The reporting step is nonblocking and confers no artifact trust.
+
+### Linux workflow opt-in (proposal)
+
+Leave repository variable `ADE_CI_SHADOW_ENABLED` unset or false to keep the
+stock `uv run --with pytest --with pyyaml python -m pytest tests/ -q`
+invocation. Enabling it requires the literal value `true` and
+`ADE_CI_SHADOW_SELECTOR_VERSION` set to a reviewed prospective selector
+digest in the identity format above. Verify the exact checkout and
+configuration before enabling, including full collection parity in the
+target runner. The existing prose/docs-only short-circuit and every other
+job stay independent.
+
+With the flag set, the harness uses the same pytest arguments and interpreter
+features. It opts in programmatically to avoid changing Python's module
+search path. Missing shadow setup falls back to running the same pytest
+suite without the observer. The full test step still exits with the actual
+pytest status. Only the independent summary step is marked nonblocking.
+It verifies the complete collector data, exact checked-out HEAD, event
+base/head, run/attempt, producer exit code, and test step conclusion. Only
+counts and provenance are posted, never node IDs, test logs or JUnit; no
+artifact is uploaded. The summary by itself is not selectable-pass evidence.

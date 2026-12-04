@@ -29,7 +29,7 @@ def full_invocation(config):
     """Only the normal named suite and explicit collector invocation qualify."""
     return (
         config.invocation_params.dir == config.rootpath
-        and tuple(config.invocation_params.args) == ("tests/", "-q", "-p", PLUGIN)
+        and tuple(config.invocation_params.args) in (("tests/", "-q"), ("tests/", "-q", "-p", PLUGIN))
         and not os.environ.get("PYTEST_ADDOPTS")
         and not config.getini("addopts")
         and not config.getoption("numprocesses", default=0)
@@ -157,6 +157,24 @@ class Collector:
             return
 
 
+class Enrollment:
+    """Programmatic plugin loading without extra pytest CLI arguments or PYTHONPATH."""
+    def __init__(self, record, path):
+        self.record = record
+        self.path = path
+
+    def pytest_configure(self, config):
+        if not full_invocation(config):
+            return
+        try:
+            evidence.validate_identity(self.record)
+            if checked_head(config.rootpath) != self.record["tested_sha"]:
+                return
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+            return
+        config.pluginmanager.register(Collector(self.record, self.path))
+
+
 def pytest_configure(config):
     identity = os.environ.get("ADE_SHADOW_IDENTITY")
     outcome = os.environ.get("ADE_SHADOW_OUTCOME")
@@ -164,9 +182,6 @@ def pytest_configure(config):
         return
     try:
         record = evidence.read_input(Path(identity))
-        evidence.validate_identity(record)
-        if checked_head(config.rootpath) != record["tested_sha"]:
-            return
-    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+    except (OSError, ValueError, RecursionError):
         return
-    config.pluginmanager.register(Collector(record, Path(outcome)))
+    Enrollment(record, Path(outcome)).pytest_configure(config)
