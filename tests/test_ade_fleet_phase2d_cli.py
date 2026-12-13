@@ -857,3 +857,41 @@ def test_ssh_fleet_artifact_stager_executes_cleanly_through_posix_sh(tmp_path: P
     saved = json.loads(Path(staged["record"]).read_text(encoding="utf-8"))
     assert saved["token"] == tok and saved["status"] == "awaiting-ack"
 
+
+
+def test_fleet_ensure_tells_a_hermes_lead_its_id_only_after_commit_and_activation(tmp_path: Path):
+    store = _MockLeadStore()
+    repo_dir = tmp_path / "demo"
+    repo_dir.mkdir()
+    home = tmp_path / "paseo-home"
+    home.mkdir()
+    state = tmp_path / "state"
+    env = {"HOME": str(tmp_path), "PASEO_HOME": str(home), "ADE_LOCAL_SERVER_ID": "srv_BIGMAC", "ADE_LOCAL_HOST": "bigmac"}
+    events: list[str] = []
+    launched_id = str(uuid.uuid4())
+
+    def _launch(repo, *, cwd, flags, brief, predecessor, paseo="paseo", env=None):
+        events.append("launch_standby")
+        return launched_id
+
+    def _activate(agent_id, brief, *, paseo="paseo", remote_host=None, env=None):
+        events.append("activate")
+        _, cur, _ = store.get_lead("demo")
+        assert cur is not None and cur["state"] == "active"
+
+    def _identify(agent_id, *, paseo="paseo", remote_host=None, env=None):
+        events.append("identify")
+        _, cur, _ = store.get_lead("demo")
+        assert agent_id == launched_id and remote_host == "srv_VPS" and cur["state"] == "active"
+        return True
+
+    opened = lead_of.ensure_repo_lead(
+        "demo", inspect=lambda _i: (_ for _ in ()).throw(LookupError()), list_agents=lambda: [],
+        plan=lambda repo, *, cwd, lead_hint, env=None: ["--provider", "hermes/anthropic:claude-opus-5-5", "--no-wait"],
+        launch=_launch, cwd=str(repo_dir), state_dir=state, repo_leads_dir=state / "repo-leads", home=home, env=env,
+        fleet_lead_client=store, fleet_host_selector=lambda _r, _c: ("vps-hub", "srv_VPS"),
+        fleet_inspect_owner=lambda _o: "absent", fleet_activate=_activate, fleet_archive=lambda *a, **k: True,
+        fleet_now_ms=lambda: 1_700_000_000_000, identify=_identify,
+    )
+    assert opened["status"] == "opened" and opened["identity_message"] is True
+    assert events == ["launch_standby", "activate", "identify"]

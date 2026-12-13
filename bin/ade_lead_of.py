@@ -1464,8 +1464,8 @@ def lead_brief(repo: str, cwd: str, predecessor: str | None, state: str) -> str:
         f"You are recorded as the repo lead already (`~/src/djbclark-ade/bin/ade-lead-of {repo}` shows you). Name your window "
         f"with `ade-worker-run rename-lead`. Never message, resume or un-archive the predecessor: it is not a peer. "
         f"Do your own edits only in a claimed worktree, never in the shared checkout. "
-        f"You run on Hermes, which does not put PASEO_AGENT_ID in your shell and ADE tools need it: a queued follow-up message "
-        f"right after this one gives your agent id; until it arrives, `echo $PASEO_AGENT_ID` may be empty. Then start every "
+        f"If you run on Hermes, it does not put PASEO_AGENT_ID in your shell and ADE tools need it: a queued follow-up message "
+        f"after this one gives your agent id; until it arrives, `echo $PASEO_AGENT_ID` may be empty. Then start every "
         f"shell command that runs an ADE tool with `export PASEO_AGENT_ID=<that id>;`."
     )
 
@@ -1522,25 +1522,34 @@ def launch_top_level_lead(
     if not isinstance(agent_id, str) or not UUID_RE.fullmatch(agent_id):
         raise EnsureError("paseo run exited 0 but printed no usable agentId; find the new lead with `paseo ls -g --json` "
                           f"and record it with `{ENSURE_BIN} set {repo} <id>`")
-    if _flags_provider(flags) == "hermes":
-        _send_identity_followup(agent_id, paseo=paseo, host_prefix=host_prefix, env=env, runner=runner)
     return agent_id
 
 
-def _send_identity_followup(agent_id: str, *, paseo: str, host_prefix: list[str], env: Mapping[str, str] | None,
-                            runner: Callable[..., Any]) -> None:
-    """Queue the id message to a just-launched Hermes lead. Best effort: the lead already exists (and is recorded by the
-    caller), so a failed send is a warning on stderr, never an error that would orphan it; the brief tells the lead to ask."""
+_REAL_LAUNCH = launch_top_level_lead  # `ensure_repo_lead` sends the id message only after this real launcher, never after a test double
+
+
+def send_lead_identity(agent_id: str, *, paseo: str = "paseo", remote_host: str | None = None,
+                       env: Mapping[str, str] | None = None, runner: Callable[..., Any] = subprocess.run) -> bool:
+    """Queue the id message to an opened (recorded, and in the fleet path committed and activated) Hermes lead.
+
+    Best effort: the lead already exists, so a failed send is a warning on stderr and `False`, never an error that would orphan
+    it; the lead's brief says to ask for it. Returns whether the send was queued."""
+    host_prefix: list[str] = []
+    if remote_host:
+        if not SERVER_ID_RE.fullmatch(remote_host):
+            return False
+        host_prefix = ["--host", remote_host]
     argv = [paseo, *host_prefix, "send", "--json", "--no-wait", "--behavior", "queue", "--", agent_id, identity_followup(agent_id)]
     try:
         proc = runner(argv, env=_launch_env(env), capture_output=True, text=True, timeout=60, check=False)
         ok = proc.returncode in (0, 5)
-    except (OSError, subprocess.TimeoutExpired):
+    except Exception:  # noqa: BLE001 - never let a failed notice orphan an opened lead
         ok = False
     if not ok:
         print(f"warning: lead {agent_id} opened but its agent-id follow-up could not be queued; send it: "
               f"paseo send --json --no-wait --behavior queue {agent_id} 'Your Paseo agent id is {agent_id}; "
               f"export PASEO_AGENT_ID={agent_id} in ADE shell commands'", file=sys.stderr)
+    return ok
 
 
 def activate_standby_lead(
@@ -1829,6 +1838,7 @@ def ensure_repo_lead(
     fleet_activate: Callable[..., None] | None = None,
     fleet_archive: Callable[..., bool] | None = None,
     fleet_now_ms: Callable[[], int] | None = None,
+    identify: Callable[..., bool] | None = None,
 ) -> dict[str, Any]:
     """Open and record a fresh top-level lead of `repo` when, and only when, its recorded lead is dead.
 
@@ -1861,6 +1871,13 @@ def ensure_repo_lead(
         return {"status": "enrolled", "repo": clean, "lead": dead, "state": st, "source": src,
                 "message": f"{clean}'s {lead}{why}; nothing opened (a second lead would sit beside the owner). Message or resume "
                            "the owner (on its host when it is not on this Paseo)."}
+
+    def tell_identity(new_id: str, flags: list[str], remote_sel: str | None) -> bool | None:
+        """After the lead is recorded (fleet path: committed and activated), queue it its own agent id; `None` when not due."""
+        if _flags_provider(flags) != "hermes":
+            return None
+        fn = identify if identify is not None else (send_lead_identity if launch is _REAL_LAUNCH else None)
+        return None if fn is None else bool(fn(new_id, paseo=paseo, remote_host=remote_sel, env=e))
 
     def decide() -> tuple[dict[str, Any] | None, str | None, str, str]:
         """`(refusal, dead_id, state, cwd)`: a refusal result, or what to replace and where to open the new lead."""
@@ -2138,6 +2155,7 @@ def ensure_repo_lead(
             return {
                 **out,
                 "status": "opened",
+                "identity_message": tell_identity(new_id, flags, remote_sel),
                 "lead": new_id,
                 "host": t_host,
                 "server_id": t_srv,
@@ -2157,7 +2175,7 @@ def ensure_repo_lead(
                                       cwd=where, repo_leads_dir=rdir, state_dir=sdir, home=phome, env=e)
         except OSError as exc:
             raise EnsureError(f"opened lead {new_id} but could not record it ({exc}); run `{ENSURE_BIN} set {clean} {new_id}`") from None
-        return {**out, "status": "opened", "lead": new_id,
+        return {**out, "status": "opened", "lead": new_id, "identity_message": tell_identity(new_id, flags, None),
                 "message": f"opened a fresh {clean} lead {new_id[:7]} ({new_id}), replacing "
                            f"{(dead_id[:7] + ' (' + state + ')') if dead_id else 'none on record'}"}
 

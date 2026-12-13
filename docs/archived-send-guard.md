@@ -62,10 +62,10 @@ the state nor a way out. Now every refusal that concerns a dead lead says what s
   plan, and a missing or malformed table fails closed with exit `1`; workers and slices still route normally and
   `[routing].never_route` keeps `hermes` out of them), launches a **top-level** lead from those `paseo run` flags
   (`--new-workspace local --cwd <primary checkout>`, `PASEO_AGENT_ID`, `PASEO_AGENT_CWD` and
-  `PASEO_WORKSPACE_ID` removed, labels `ade.repo`, `ade.box=LEAD`, `ade.predecessor`), then queues one follow-up message to it
-  with its own agent id (Hermes does not put `PASEO_AGENT_ID` in a Hermes agent's shell, and the claim, send-guard and
-  `ade-worker-run` tools need it; a failed send is a stderr warning, the lead stays recorded), writes the new id as the repo lead
-  (`source: auto-open`, still under the lock) and prints it in full. The new lead's brief tells it to read the repo's
+  `PASEO_WORKSPACE_ID` removed, labels `ade.repo`, `ade.box=LEAD`, `ade.predecessor`), writes the new id as the repo lead
+  (`source: auto-open`, still under the lock), then queues the lead one message with its own agent id (Hermes does not put
+  `PASEO_AGENT_ID` in a Hermes agent's shell, and the claim, send-guard and `ade-worker-run` tools need it; on a fleet-authority launch only after the
+  commit and activation; a failed send is a stderr warning and `identity_message: false` in `--json`, the lead stays recorded) and prints it in full. The new lead's brief tells it to read the repo's
   `AGENTS.md`, the Tier 1 pointer and queue, and to name its window with `ade-worker-run rename-lead`.
 - **Idempotent and race-safe**: the whole check-launch-record sequence holds the lock (waiters give up after 300 s), so of two
   concurrent callers the second finds the first's fresh lead live and exits `4` (`live`) naming it. A live lead (exit `4`), a

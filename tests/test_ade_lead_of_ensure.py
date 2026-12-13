@@ -344,38 +344,69 @@ def test_launch_refuses_a_failed_or_unusable_launch(out, rc):
         lead_of.launch_top_level_lead("r", cwd="/c", flags=list(FLAGS), brief="B", predecessor=None, runner=_runner(out, rc))
 
 
-def _launch_calls(flags, *, send_rc=0):
+def test_the_launcher_itself_sends_nothing_after_the_run():
     new = str(uuid.uuid4())
     calls = []
 
     def run(argv, **kw):
         calls.append(list(argv))
-        if "run" in argv[:3]:
-            return subprocess.CompletedProcess(argv, 0, json.dumps({"agentId": new}), "")
-        return subprocess.CompletedProcess(argv, send_rc, "{}", "")
-    got = lead_of.launch_top_level_lead("r", cwd="/c", flags=list(flags), brief="BRIEF", predecessor=None, runner=run,
-                                        env={"PATH": "/usr/bin", "PASEO_AGENT_ID": B})
-    return new, got, calls
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"agentId": new}), "")
+    got = lead_of.launch_top_level_lead("r", cwd="/c", flags=list(HERMES_FLAGS), brief="BRIEF", predecessor=None, runner=run)
+    assert got == new and len(calls) == 1 and calls[0][1] == "run"
 
 
-def test_a_hermes_lead_gets_one_queued_id_follow_up_after_the_launch():
-    new, got, calls = _launch_calls(HERMES_FLAGS)
-    assert got == new and len(calls) == 2
-    assert calls[0][:2] == ["paseo", "run"]
-    send = calls[1]
-    assert send[:7] == ["paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--"] and send[7] == new
-    assert new in send[8] and f"export PASEO_AGENT_ID={new}" in send[8]
+def test_send_lead_identity_queues_one_message_without_the_callers_agent_variables():
+    new = str(uuid.uuid4())
+    calls = []
+
+    def run(argv, **kw):
+        calls.append((list(argv), kw))
+        return subprocess.CompletedProcess(argv, 0, "{}", "")
+    assert lead_of.send_lead_identity(new, env={"PATH": "/usr/bin", "PASEO_AGENT_ID": B}, runner=run) is True
+    argv, kw = calls[0]
+    assert argv[:7] == ["paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--"] and argv[7] == new
+    assert f"export PASEO_AGENT_ID={new}" in argv[8] and "PASEO_AGENT_ID" not in kw["env"]
 
 
-def test_a_failed_id_follow_up_warns_but_keeps_the_opened_lead(capsys):
-    new, got, calls = _launch_calls(HERMES_FLAGS, send_rc=1)
-    assert got == new and len(calls) == 2
+@pytest.mark.parametrize("exc", [OSError("x"), subprocess.TimeoutExpired("paseo", 1), RuntimeError("boom")])
+def test_a_failed_id_send_warns_and_returns_false(exc, capsys):
+    def run(argv, **kw):
+        raise exc
+    assert lead_of.send_lead_identity(str(uuid.uuid4()), runner=run) is False
     assert "follow-up could not be queued" in capsys.readouterr().err
 
 
-def test_a_non_hermes_launch_sends_no_follow_up():
-    _new, _got, calls = _launch_calls(FLAGS)
-    assert len(calls) == 1
+def test_a_nonzero_id_send_returns_false(capsys):
+    assert lead_of.send_lead_identity(str(uuid.uuid4()), runner=_runner("", 1)) is False
+    assert "follow-up could not be queued" in capsys.readouterr().err
+
+
+def test_ensure_tells_a_hermes_lead_its_id_after_it_is_recorded(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    told = []
+
+    def identify(new_id, **kw):
+        # the lead is already recorded when the message goes out
+        rec = lead_of.read_repo_lead("secretspec-all", repo_leads_dir=world["rdir"], state_dir=world["state"], home=world["home"], env=world["env"])
+        told.append((new_id, rec and rec["lead"]))
+        return True
+    px.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)
+    out = px.ensure(world, identify=identify)
+    assert out["status"] == "opened" and out["identity_message"] is True
+    assert told == [(out["lead"], out["lead"])]
+
+
+def test_ensure_sends_no_id_message_for_a_non_hermes_lead_or_a_dry_run(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    told = []
+    out = px.ensure(world, identify=lambda *a, **k: told.append(1))  # FLAGS are claude
+    assert out["identity_message"] is None and told == []
+    px2 = Paseo({A: {"Archived": True}})
+    px2.plan = lambda repo, *, cwd, lead_hint, env=None: list(HERMES_FLAGS)
+    px2.ensure(world, identify=lambda *a, **k: told.append(1), dry_run=True)
+    assert told == [] and px2.launches == []
 
 
 def test_the_lead_brief_tells_a_hermes_lead_about_its_agent_id():
