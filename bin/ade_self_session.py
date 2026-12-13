@@ -1201,6 +1201,7 @@ class Service:
         self.clock = clock or time.monotonic  # injected in tests so a wait never sleeps for real
         self.sleep = sleep or time.sleep
         self.progress = progress or (lambda message: None)
+        self.lead_launch_loader = None  # tests inject a `() -> dict` reading a temporary config root
 
     def native(self, *args, detached=False, env_overrides=None, remote_host=None):
         env = {k: v for k, v in self.env.items() if k != 'ADE_ALLOW_VENICE'}
@@ -1531,7 +1532,8 @@ class Service:
             raise SessionError(f'ambiguous model {provider}/{model}; use an exact ID from paseo provider models {provider}')
         raise SessionError(f'unknown model {provider}/{model}; use an exact ID from paseo provider models {provider}')
 
-    def mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None):
+    def mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None,
+                  hermes_standing_role=None):
         if target_model is None and explicit_pi_model is not None:
             target_model = explicit_pi_model
         # Same-provider succession evaluates the predecessor's live native AvailableModes IDs.
@@ -1559,10 +1561,15 @@ class Service:
                 if not (defer_bare_pi_unknown and str(err).startswith('unknown model ')):
                     raise
         catalog = {**row, 'modes': source.get('AvailableModes')} if same_provider else dict(row)
-        # hermes (2026-12-13) has a verified unattended mode only for a Hermes lead replacing itself
-        # (its own live AvailableModes are the evidence); it is never a cross-provider successor target.
-        if provider == 'hermes' and not same_provider:
-            raise SessionError('supported unattended successor mode unavailable: hermes is a same-provider successor only')
+        # hermes (2026-12-13): a Hermes predecessor replacing itself uses its own live AvailableModes as evidence.
+        # Any other predecessor gets a Hermes successor only when it holds a standing role (the repo lead or the
+        # registered load watcher, resolved by `handoff` and passed as `hermes_standing_role`); the cross-provider
+        # plan then comes from the target's `provider ls` row (display labels -> `source-pending-readback`, exact
+        # readback stays mandatory in `verify_successor`). Router candidates never pass the role, so Hermes is never
+        # a routed or quota-rerouted target, and workers and slices are refused.
+        if provider == 'hermes' and not same_provider and not hermes_standing_role:
+            raise SessionError('supported unattended successor mode unavailable: a hermes successor needs a hermes '
+                               'predecessor or a standing role (repo lead or registered load watcher)')
         # Pi -> Pi same-provider (#1066) AND explicit cross-provider `--provider pi/<ns>/<model>` (#1102):
         # Pi exposes no selectable modes on Paseo (`AvailableModes == []`, `provider ls` modes empty/placeholder).
         # Allow ordinary (non-restrictive) same-provider modeless Pi handoffs (`modeless-pi`) and explicit
@@ -1664,13 +1671,91 @@ class Service:
             raise SessionError('successor unattended mode not verified')
         return row
 
+    def lead_launch_target(self):
+        """The validated `[lead_launch]` table (`ade_lead_of.load_lead_launch`); a missing or malformed table is a
+        hard `SessionError`, never a silent fallback to the predecessor's provider (operator 2026-12-13)."""
+        try:
+            if self.lead_launch_loader is not None:
+                cfg = self.lead_launch_loader()
+            else:
+                cfg = _load_sibling('ade_lead_of').load_lead_launch(self.env)
+        except Exception as exc:  # noqa: BLE001 - EnsureError or any config failure: nothing is created
+            raise SessionError(f'repo-lead handoff default target unavailable: {exc}; nothing created '
+                               '(fix [lead_launch] in config/ade.toml or pass --provider PROVIDER/MODEL)') from None
+        try:
+            provider, model = provider_model_ident(f"{cfg['provider']}/{cfg['model']}")
+            thinking = thinking_ident(cfg['thinking'])
+        except (KeyError, TypeError, SessionError) as exc:
+            raise SessionError(f'repo-lead handoff default target malformed: {exc}; nothing created') from None
+        return {'provider': provider, 'model': model, 'thinking': thinking, 'mode': cfg.get('mode')}
+
+    def recorded_repo_lead(self, predecessor, source, labels):
+        """True when `predecessor` is the lead named in its repo's `ade-lead-of` record (fail closed: False)."""
+        try:
+            lead_of = _load_sibling('ade_lead_of')
+            repo = lead_of.infer_repo_from_agent({'Labels': labels, 'Cwd': source.get('Cwd')})
+            if not repo:
+                return False
+            rec = lead_of.read_repo_lead(repo, state_dir=self.state, home=self.home, env=self.env)
+        except Exception:  # noqa: BLE001 - unreadable record: not proven a repo lead
+            return False
+        return isinstance(rec, dict) and isinstance(rec.get('lead'), str) and rec['lead'].lower() == predecessor.lower()
+
+    def hermes_standing_role(self, predecessor, source, labels, project_lead):
+        """`'repo-lead'`, `'load-watcher'` or None: the standing roles that may hand off onto a Hermes successor.
+
+        Workers and slices hold neither and stay refused. An unverifiable watcher state reads as None (fail closed)."""
+        if project_lead or self.recorded_repo_lead(predecessor, source, labels):
+            return 'repo-lead'
+        try:
+            if self._probe_standing_watcher(predecessor) == 'load-watcher':
+                return 'load-watcher'
+        except Exception:  # noqa: BLE001 - unverifiable watcher state is not a standing role
+            return None
+        return None
+
+    def send_successor_identity(self, record, path, *, remote_host=None):
+        """Queue a Hermes successor its own agent id (Hermes never exports PASEO_AGENT_ID, and `accept` needs it).
+
+        Idempotent: a recorded `queued` send is not repeated. The outcome is saved under `record['successor_identity']`;
+        a failed send raises after saving, leaving the predecessor intact and the record `awaiting-ack`, and a re-run of
+        the same handoff retries it."""
+        successor = record.get('successor')
+        if record.get('provider') != 'hermes' or not isinstance(successor, str) or not successor:
+            return
+        prior = record.get('successor_identity')
+        if isinstance(prior, dict) and prior.get('status') == 'queued':
+            return
+        message = _load_sibling('ade_lead_of').identity_followup(successor)
+        try:
+            result = self.native('agent', 'send', successor, '--no-wait', '--behavior', 'queue', '--', message,
+                                 detached=True, remote_host=remote_host)
+            if not isinstance(result, dict) or result.get('status') not in ('queued', 'sent', 'completed'):
+                raise SessionError('agent-id message delivery receipt missing')
+        except SessionError as error:
+            record['successor_identity'] = {'status': 'failed', 'error': native_error_record('agent send', error)}
+            self.save(path, record)
+            raise SessionError(
+                f'successor {successor} was created and recorded, but its agent-id message could not be queued; '
+                f'the predecessor is kept. Re-run the same handoff to retry, or send it by hand: paseo send --json '
+                f'--no-wait --behavior queue {successor} "Your Paseo agent id is {successor}; start ADE shell commands '
+                f'with export PASEO_AGENT_ID={successor};"') from None
+        record['successor_identity'] = {'status': 'queued', 'delivery_status': result.get('status')}
+        self.save(path, record)
+
     def check_pool_headroom(self, provider, model, cwd):
         """Evaluate `provider`/`model` pool headroom against router floors; fail-safe (returns None) if unreadable.
 
         Uses an injected `quota_checker` when provided, else `route_agent` (`load_snapshot`, `dispatch_service_name`,
         router floors: `DEFAULT_QUOTA_FLOOR`, `reserve_floor`, `plenty_min`, `estimate_floor`, and Fable sublimit).
         Missing/unreadable `aiuse` or unmeasured pools return `scarce: False` (or None) so offline runs never break.
+        Hermes (2026-12-13) has no router quota pool: it is never scarce, so a Hermes predecessor is never
+        quota-rerouted and a Hermes target never reads as under a floor.
         """
+        if provider == 'hermes':
+            return {'pool': 'hermes', 'remaining': None, 'floor': DEFAULT_QUOTA_FLOOR,
+                    'effective_floor_pct': DEFAULT_QUOTA_FLOOR, 'floor_source': 'hermes: no router quota pool',
+                    'floor_components': {}, 'scarce': False, 'window': None}
         if self.quota_checker is not None:
             try:
                 return self.quota_checker(provider, model, cwd)
