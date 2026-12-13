@@ -254,57 +254,74 @@ def test_missing_checkout_is_an_error(world, tmp_path):
         px.ensure(world)
 
 
-# --- the routed launch -------------------------------------------------------------------------------------------------------
+# --- the [lead_launch] launch (operator 2026-12-13: every repo lead is a Hermes agent) ---------------------------------------
+
+HERMES_FLAGS = ["--provider", "hermes/anthropic:claude-opus-5-5", "--thinking", "high", "--mode", "full-access",
+                "--label", "ade.kind=judgment", "--no-wait"]
 
 
-def _plan_json(dispatch, **extra):
-    row = {"kind": "judgment", "agent": "claude", "model": "opus --effort high", "dispatch": dispatch, "dispatch_warnings": []}
-    return json.dumps({"stale": False, "slices": [{**row, **extra}]})
-
-
-def _runner(stdout, rc=0):
+def _runner(stdout, rc=0, record=None):
     seen = {}
 
     def run(argv, **kw):
         seen["argv"], seen["kw"] = argv, kw
+        if record is not None:
+            record.append(list(argv))
         return subprocess.CompletedProcess(argv, rc, stdout, "")
     run.seen = seen
     return run
 
 
-GOOD_DISPATCH = ("/x/ade-worker-run --lead " + A + " --slice lead-r --cwd /c -- --provider claude/opus-5 --thinking high "
-                 "--mode bypassPermissions --label ade.kind=judgment --no-wait")
+def _config_root(tmp_path, body):
+    root = tmp_path / "cfgroot"
+    (root / "config").mkdir(parents=True)
+    (root / "config" / "ade.schema.json").write_bytes((ROOT / "config" / "ade.schema.json").read_bytes())
+    (root / "config" / "ade.toml").write_text("schema_version = 1\n" + body)
+    home = tmp_path / "cfghome"
+    home.mkdir()
+    return root, home
 
 
-def test_plan_uses_the_router_flags_verbatim():
-    run = _runner(_plan_json(GOOD_DISPATCH))
-    flags = lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, runner=run)
-    assert flags == ["--provider", "claude/opus-5", "--thinking", "high", "--mode", "bypassPermissions", "--label", "ade.kind=judgment", "--no-wait"]
-    argv = run.seen["argv"]
-    assert "route_agent.py" in argv[1] and argv[2] == "plan" and "judgment" in argv and "--json" in argv
+def test_plan_builds_the_hermes_flags_from_the_shipped_lead_launch_table(tmp_path):
+    flags = lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, env={"HOME": str(tmp_path)})
+    assert flags == HERMES_FLAGS
 
 
-@pytest.mark.parametrize("payload, rc, msg", [
-    ('{"stale": true, "slices": []}', 0, "evidence is stale"),
-    (_plan_json(None, service=None, agent=None, model=None, why="all judgment pools below floor"), 0,
-     "no eligible lead route.*all judgment pools below floor"),
-    (_plan_json(None, service="claude"), 0, "evidence malformed"),
-    ('{"stale": false, "slices": [{"dispatch": null}]}', 0, "evidence malformed"),
-    ('{"stale": false, "slices": []}', 0, "evidence malformed"),
-    ("not json", 0, "evidence malformed"),
-    ("", 1, "router plan failed"),
-    (_plan_json("cursor-cloud launch --repo <url>"), 0, "no `paseo run` flags"),
-    (_plan_json(GOOD_DISPATCH, dispatch_warnings=["model family claude-opus did not resolve"]), 0, "dispatch warnings"),
+def test_plan_follows_the_table_and_never_runs_the_router(tmp_path, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("the planner must not run any subprocess"))
+    root, home = _config_root(tmp_path, '[lead_launch]\nprovider = "hermes"\nmodel = "anthropic:claude-opus-6"\n'
+                                       'thinking = "medium"\nmode = "full-access"\n')
+    flags = lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, env={"HOME": str(home)}, root=root, home=home)
+    assert flags[:6] == ["--provider", "hermes/anthropic:claude-opus-6", "--thinking", "medium", "--mode", "full-access"]
+
+
+@pytest.mark.parametrize("body", [
+    "",                                                                                    # table missing
+    '[lead_launch]\nprovider = "hermes"\nmodel = "m"\nthinking = "high"\n',              # key missing
+    '[lead_launch]\nprovider = "hermes"\nmodel = ""\nthinking = "high"\nmode = "m"\n',    # empty value
+    '[lead_launch]\nprovider = "hermes"\nmodel = "m x"\nthinking = "high"\nmode = "m"\n',  # not a plain token
 ])
-def test_plan_refuses_unusable_router_answers(payload, rc, msg):
-    with pytest.raises(lead_of.EnsureError, match=msg):
-        lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, runner=_runner(payload, rc))
+def test_missing_or_malformed_lead_launch_fails_closed(tmp_path, body):
+    root, home = _config_root(tmp_path, body)
+    with pytest.raises(lead_of.EnsureError, match="no lead opened"):
+        lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, env={"HOME": str(home)}, root=root, home=home)
 
 
-def test_plan_ignores_only_the_caller_mismatch_warning():
-    warn = f"lead {A} is not the caller's own id ({B}): ade-worker-run refuses it unless --on-behalf-of-lead is passed"
-    flags = lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, runner=_runner(_plan_json(GOOD_DISPATCH, dispatch_warnings=[warn])))
-    assert "--no-wait" in flags
+def test_unknown_lead_launch_key_fails_closed(tmp_path):
+    root, home = _config_root(tmp_path, '[lead_launch]\nprovider = "h"\nmodel = "m"\nthinking = "t"\nmode = "x"\nextra = "y"\n')
+    with pytest.raises(lead_of.EnsureError, match="no lead opened"):
+        lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, env={"HOME": str(home)}, root=root, home=home)
+
+
+def test_ensure_uses_the_default_planner_and_dry_run_prints_the_hermes_flags(world):
+    px = Paseo({A: {"Archived": True}})
+    record(world)
+    out = lead_of.ensure_repo_lead(
+        "secretspec-all", inspect=px.inspect, list_agents=px.list_agents, launch=px.launch, dry_run=True,
+        cwd=str(world["checkout"]), state_dir=world["state"], repo_leads_dir=world["rdir"], home=world["home"],
+        ws_state_dir=world["ws"], env=world["env"])
+    assert out["status"] == "dry-run" and out["flags"] == HERMES_FLAGS
+    assert "--provider hermes/anthropic:claude-opus-5-5" in out["message"] and px.launches == []
 
 
 def test_launch_is_a_top_level_paseo_run_without_the_callers_agent_variables():
@@ -325,6 +342,45 @@ def test_launch_is_a_top_level_paseo_run_without_the_callers_agent_variables():
 def test_launch_refuses_a_failed_or_unusable_launch(out, rc):
     with pytest.raises(lead_of.EnsureError):
         lead_of.launch_top_level_lead("r", cwd="/c", flags=list(FLAGS), brief="B", predecessor=None, runner=_runner(out, rc))
+
+
+def _launch_calls(flags, *, send_rc=0):
+    new = str(uuid.uuid4())
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(list(argv))
+        if "run" in argv[:3]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"agentId": new}), "")
+        return subprocess.CompletedProcess(argv, send_rc, "{}", "")
+    got = lead_of.launch_top_level_lead("r", cwd="/c", flags=list(flags), brief="BRIEF", predecessor=None, runner=run,
+                                        env={"PATH": "/usr/bin", "PASEO_AGENT_ID": B})
+    return new, got, calls
+
+
+def test_a_hermes_lead_gets_one_queued_id_follow_up_after_the_launch():
+    new, got, calls = _launch_calls(HERMES_FLAGS)
+    assert got == new and len(calls) == 2
+    assert calls[0][:2] == ["paseo", "run"]
+    send = calls[1]
+    assert send[:7] == ["paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--"] and send[7] == new
+    assert new in send[8] and f"export PASEO_AGENT_ID={new}" in send[8]
+
+
+def test_a_failed_id_follow_up_warns_but_keeps_the_opened_lead(capsys):
+    new, got, calls = _launch_calls(HERMES_FLAGS, send_rc=1)
+    assert got == new and len(calls) == 2
+    assert "follow-up could not be queued" in capsys.readouterr().err
+
+
+def test_a_non_hermes_launch_sends_no_follow_up():
+    _new, _got, calls = _launch_calls(FLAGS)
+    assert len(calls) == 1
+
+
+def test_the_lead_brief_tells_a_hermes_lead_about_its_agent_id():
+    brief = lead_of.lead_brief("r", "/c", None, "closed")
+    assert "PASEO_AGENT_ID" in brief and "follow-up" in brief
 
 
 # --- the text a dead end now carries -----------------------------------------------------------------------------------------
@@ -613,12 +669,6 @@ def test_a_stale_record_of_unknown_state_refuses(world):
     with pytest.raises(lead_of.EnsureError, match="cannot"):
         px.ensure(world)
     assert px.launches == []
-
-
-def test_plan_refuses_stale_evidence_even_with_a_usable_slice():
-    payload = json.dumps({"stale": True, "slices": [{"kind": "judgment", "dispatch": GOOD_DISPATCH, "dispatch_warnings": []}]})
-    with pytest.raises(lead_of.EnsureError, match="stale"):
-        lead_of.plan_lead_launch("r", cwd="/c", lead_hint=A, runner=_runner(payload))
 
 
 def test_ensure_refuses_a_closed_unarchived_lead_held_by_another_owner(world, monkeypatch):

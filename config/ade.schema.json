@@ -34,6 +34,23 @@
       "type": "object",
       "description": "Projected from legacy config/routing.toml [hermes]."
     },
+    "lead_launch": {
+      "type": "object",
+      "description": "How `ade-lead-of ensure` launches a repo lead as a top-level Paseo agent (operator 2026-12-13): provider, model, thinking, mode. Not a slice route: [routing].never_route keeps hermes out of workers.",
+      "required": [
+        "provider",
+        "model",
+        "thinking",
+        "mode"
+      ],
+      "properties": {
+        "provider": {"type": "string", "minLength": 1},
+        "model": {"type": "string", "minLength": 1},
+        "thinking": {"type": "string", "minLength": 1},
+        "mode": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false
+    },
     "calibrate": {
       "type": "object",
       "description": "Projected from legacy config/routing.toml [calibrate]."

@@ -69,6 +69,7 @@ LEGACY_PROJECTION: tuple[tuple[str, str, str], ...] = (
 
 ROUTING_DOMAIN_KEYS: frozenset[str] = frozenset({
     "routing", "lead", "dispatch", "substrate", "hermes", "calibrate", "service",
+    "lead_launch",  # 2026-12-13: how `ade-lead-of ensure` launches a repo lead (Hermes provider); never a slice route
 })
 
 KNOWN_TOP_LEVEL: frozenset[str] = frozenset({

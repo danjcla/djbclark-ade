@@ -15,7 +15,9 @@ Resolution order (`resolve_repo_lead`):
 
 Default when the recorded lead is dead (operator ruling 2026-12-05: "You can always open a new lead if it doesnt exist"):
 `bin/ade-lead-of ensure REPO` re-checks the recorded lead live under the per-repo lock and, only when it is closed, archived or
-gone (and no live candidate exists), opens a fresh top-level lead by the routed launch (`route_agent.py plan`) and records it.
+gone (and no live candidate exists), opens a fresh top-level lead on Hermes (`[lead_launch]` in config/ade.toml, operator 2026-12-13: all repo leads are Hermes
+agents; no router plan, and a missing or malformed table fails closed) and records it. A Hermes shell has no PASEO_AGENT_ID, so
+the launch is followed by one queued message telling the lead its id.
 It never messages, resumes or un-archives the dead lead. The refusal text of the send guard and `get` name the state and this
 exact command (`ensure_command`).
 
@@ -1387,59 +1389,69 @@ def _launch_env(env: Mapping[str, str] | None) -> dict[str, str]:
     return {k: v for k, v in _env(env).items() if k not in STRIPPED_ENV}
 
 
+LEAD_LAUNCH_KEYS = ("provider", "model", "thinking", "mode")
+_LEAD_LAUNCH_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/@+-]*")
+
+
+def load_lead_launch(env: Mapping[str, str] | None = None, *, root: Path | None = None, home: Path | None = None) -> dict[str, str]:
+    """The validated `[lead_launch]` table of the effective ADE config (operator 2026-12-13: repo leads are Hermes agents).
+
+    Fails closed with `EnsureError` when the table is missing or malformed: there is no silent fallback to the router."""
+    import ade_config  # noqa: PLC0415 - sibling module, imported lazily like route_agent used to be
+    try:
+        eff = ade_config.load_effective(
+            root=root, home=home if home is not None else (Path(env["HOME"]) if env and env.get("HOME") else None),
+            environ=dict(_env(env)), domains=frozenset({"routing"}))
+    except Exception as exc:  # noqa: BLE001 - any config failure means no lead is opened on a guess
+        raise EnsureError(f"cannot read ADE config for [lead_launch] ({type(exc).__name__}); no lead opened") from None
+    table = eff.data.get("lead_launch")
+    if not isinstance(table, dict):
+        raise EnsureError("config/ade.toml has no [lead_launch] table (provider, model, thinking, mode); no lead opened")
+    unknown = sorted(set(table) - set(LEAD_LAUNCH_KEYS))
+    bad = [k for k in LEAD_LAUNCH_KEYS
+           if not (isinstance(table.get(k), str) and _LEAD_LAUNCH_TOKEN_RE.fullmatch(table[k]))]
+    if unknown or bad:
+        raise EnsureError(f"[lead_launch] is malformed (bad or missing {bad}, unknown {unknown}); "
+                          f"each of {list(LEAD_LAUNCH_KEYS)} must be a non-empty plain string; no lead opened")
+    return {k: table[k] for k in LEAD_LAUNCH_KEYS}
+
+
 def plan_lead_launch(
     repo: str,
     *,
     cwd: str,
     lead_hint: str,
     env: Mapping[str, str] | None = None,
-    runner: Callable[..., Any] = subprocess.run,
+    root: Path | None = None,
+    home: Path | None = None,
 ) -> list[str]:
-    """Fresh routed plan for one judgment slice; returns the `paseo run` flags the router chose (its `dispatch` line after `--`).
+    """The `paseo run` flags of a fresh repo lead, built from `[lead_launch]` in config/ade.toml (never from the router).
 
-    The model, effort, provider and mode come from the router (`bin/route_agent.py plan`), never from this module. `lead_hint`
-    only fills the line's `ade-worker-run --lead` head, which is discarded: this module launches a top-level lead, not a worker."""
-    argv = [sys.executable, str(Path(__file__).with_name("route_agent.py")), "plan", "--kinds", "judgment", "--json",
-            "--lead", lead_hint, "--slice", f"lead-{repo}", "--cwd", cwd, "--repo", repo]
-    try:
-        proc = runner(argv, env=dict(_env(env)), capture_output=True, text=True, timeout=90, check=False)
-        if proc.returncode != 0:
-            raise EnsureError(f"router plan failed (rc {proc.returncode}); no lead opened")
-        data = json.loads(proc.stdout)
-        slices = data["slices"]
-        stale = data["stale"]
-        if type(stale) is not bool or not isinstance(slices, list):
-            raise ValueError("invalid router plan")
-        if stale:
-            raise EnsureError("router evidence is stale; no lead opened")
-        if len(slices) != 1 or not isinstance(slices[0], dict):
-            raise ValueError("expected one router slice")
-        row = slices[0]
-        dispatch = row["dispatch"]
-        if dispatch is None and all(row[key] is None for key in ("agent", "model", "service")):
-            why = row.get("why")
-            detail = " ".join(why.split())[:240] if isinstance(why, str) else ""
-            suffix = f" ({detail})" if detail else ""
-            raise EnsureError(f"no eligible lead route{suffix}; no lead opened")
-        if not isinstance(dispatch, str) or not dispatch.strip():
-            raise ValueError("invalid router dispatch")
-        warnings = [w for w in (row.get("dispatch_warnings") or [])
-                    if not (isinstance(w, str) and w.startswith("lead ") and "is not the caller's own id" in w)]
-        if warnings:
-            raise EnsureError("router dispatch warnings: " + "; ".join(str(w) for w in warnings[:3]))
-        words = shlex.split(dispatch)
-        if not words or Path(words[0]).name != "ade-worker-run" or "--" not in words:
-            raise EnsureError("router chose a launch path with no `paseo run` flags (cursor-cloud?); no lead opened")
-        flags = words[words.index("--") + 1:]
-    except EnsureError:
-        raise
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise EnsureError(f"router evidence unavailable ({type(exc).__name__}); no lead opened") from None
-    except (ValueError, KeyError, TypeError) as exc:
-        raise EnsureError(f"router evidence malformed ({type(exc).__name__}); no lead opened") from None
-    if not flags or not all(isinstance(f, str) for f in flags):
-        raise EnsureError("router returned no launch flags; no lead opened")
-    return [f for f in flags if f != "--json"]
+    Operator 2026-12-13: all repo leads are Hermes agents (Paseo provider `hermes`); workers and slices still route through
+    `route_agent.py` and `[routing].never_route` keeps `hermes` out of them. `cwd` and `lead_hint` are unused (kept so the
+    planner hook of `ensure_repo_lead` keeps its signature); `repo` only labels the failure."""
+    cfg = load_lead_launch(env, root=root, home=home)
+    return ["--provider", f"{cfg['provider']}/{cfg['model']}", "--thinking", cfg["thinking"], "--mode", cfg["mode"],
+            "--label", "ade.kind=judgment", "--no-wait"]
+
+
+def _flags_provider(flags: list[str]) -> str | None:
+    """The provider part of the `--provider PROVIDER/MODEL` flag, or None."""
+    for i, f in enumerate(flags):
+        if f == "--provider" and i + 1 < len(flags):
+            return flags[i + 1].split("/", 1)[0]
+        if f.startswith("--provider="):
+            return f.split("=", 1)[1].split("/", 1)[0]
+    return None
+
+
+def identity_followup(agent_id: str) -> str:
+    """The queued message that gives a Hermes lead its own agent id (Hermes does not put PASEO_AGENT_ID in its shell)."""
+    return (
+        f"Your Paseo agent id is {agent_id}. Hermes does not export PASEO_AGENT_ID into your shell, but ADE tools need it "
+        f"(workspace claims, the send guard, `ade-worker-run`, `ade-self-session`). Start every shell command that runs an ADE "
+        f"tool with `export PASEO_AGENT_ID={agent_id};` (or `PASEO_AGENT_ID={agent_id} <cmd>`). No reply is needed."
+    )
 
 
 def lead_brief(repo: str, cwd: str, predecessor: str | None, state: str) -> str:
@@ -1451,7 +1463,10 @@ def lead_brief(repo: str, cwd: str, predecessor: str | None, state: str) -> str:
         f"(`/baton` reader protocol) and the repo's queue, and carry on the repo's open work under its standing orders. "
         f"You are recorded as the repo lead already (`~/src/djbclark-ade/bin/ade-lead-of {repo}` shows you). Name your window "
         f"with `ade-worker-run rename-lead`. Never message, resume or un-archive the predecessor: it is not a peer. "
-        f"Do your own edits only in a claimed worktree, never in the shared checkout."
+        f"Do your own edits only in a claimed worktree, never in the shared checkout. "
+        f"You run on Hermes, which does not put PASEO_AGENT_ID in your shell and ADE tools need it: a queued follow-up message "
+        f"right after this one gives your agent id; until it arrives, `echo $PASEO_AGENT_ID` may be empty. Then start every "
+        f"shell command that runs an ADE tool with `export PASEO_AGENT_ID=<that id>;`."
     )
 
 
@@ -1507,7 +1522,25 @@ def launch_top_level_lead(
     if not isinstance(agent_id, str) or not UUID_RE.fullmatch(agent_id):
         raise EnsureError("paseo run exited 0 but printed no usable agentId; find the new lead with `paseo ls -g --json` "
                           f"and record it with `{ENSURE_BIN} set {repo} <id>`")
+    if _flags_provider(flags) == "hermes":
+        _send_identity_followup(agent_id, paseo=paseo, host_prefix=host_prefix, env=env, runner=runner)
     return agent_id
+
+
+def _send_identity_followup(agent_id: str, *, paseo: str, host_prefix: list[str], env: Mapping[str, str] | None,
+                            runner: Callable[..., Any]) -> None:
+    """Queue the id message to a just-launched Hermes lead. Best effort: the lead already exists (and is recorded by the
+    caller), so a failed send is a warning on stderr, never an error that would orphan it; the brief tells the lead to ask."""
+    argv = [paseo, *host_prefix, "send", "--json", "--no-wait", "--behavior", "queue", "--", agent_id, identity_followup(agent_id)]
+    try:
+        proc = runner(argv, env=_launch_env(env), capture_output=True, text=True, timeout=60, check=False)
+        ok = proc.returncode in (0, 5)
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    if not ok:
+        print(f"warning: lead {agent_id} opened but its agent-id follow-up could not be queued; send it: "
+              f"paseo send --json --no-wait --behavior queue {agent_id} 'Your Paseo agent id is {agent_id}; "
+              f"export PASEO_AGENT_ID={agent_id} in ADE shell commands'", file=sys.stderr)
 
 
 def activate_standby_lead(

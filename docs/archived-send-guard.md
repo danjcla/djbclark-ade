@@ -56,10 +56,15 @@ the state nor a way out. Now every refusal that concerns a dead lead says what s
 - **`bin/ade-lead-of ensure REPO`** (`ade_lead_of.ensure_repo_lead`; `--cwd DIR`, `--dry-run`, `--json`). Under the per-repo lock
   that `finish`, `link` and `set` share it re-reads the record and Paseo live. The lead is **dead** when Paseo reports it
   `archived`, `closed` (or `error`), or does not know it (`gone`); the record is never trusted alone. Only then, and only when
-  no live unrecorded candidate lead of the repo exists either, it routes one `judgment` slice (`route_agent.py plan --json`:
-  fresh evidence, no warnings, model and effort the router's, never pinned here), launches a **top-level** lead from the
-  router's `paseo run` flags (`--new-workspace local --cwd <primary checkout>`, `PASEO_AGENT_ID`, `PASEO_AGENT_CWD` and
-  `PASEO_WORKSPACE_ID` removed, labels `ade.repo`, `ade.box=LEAD`, `ade.predecessor`), writes the new id as the repo lead
+  no live unrecorded candidate lead of the repo exists either, it builds the launch flags from the `[lead_launch]` table of
+  `config/ade.toml` (operator 2026-12-13: every repo lead is a Hermes agent: Paseo provider `hermes`, today
+  `--provider hermes/anthropic:claude-opus-5-5 --thinking high --mode full-access`, plus `--label ade.kind=judgment`; no router
+  plan, and a missing or malformed table fails closed with exit `1`; workers and slices still route normally and
+  `[routing].never_route` keeps `hermes` out of them), launches a **top-level** lead from those `paseo run` flags
+  (`--new-workspace local --cwd <primary checkout>`, `PASEO_AGENT_ID`, `PASEO_AGENT_CWD` and
+  `PASEO_WORKSPACE_ID` removed, labels `ade.repo`, `ade.box=LEAD`, `ade.predecessor`), then queues one follow-up message to it
+  with its own agent id (Hermes does not put `PASEO_AGENT_ID` in a Hermes agent's shell, and the claim, send-guard and
+  `ade-worker-run` tools need it; a failed send is a stderr warning, the lead stays recorded), writes the new id as the repo lead
   (`source: auto-open`, still under the lock) and prints it in full. The new lead's brief tells it to read the repo's
   `AGENTS.md`, the Tier 1 pointer and queue, and to name its window with `ade-worker-run rename-lead`.
 - **Idempotent and race-safe**: the whole check-launch-record sequence holds the lock (waiters give up after 300 s), so of two
