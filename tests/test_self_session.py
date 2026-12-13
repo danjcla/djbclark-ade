@@ -3874,6 +3874,51 @@ def test_modeless_and_unsupported_target_providers_refused(setup, target):
     assert native.created == 0
 
 
+HERMES_ROW = {'provider': 'hermes', 'enabled': 'Enabled', 'status': 'available',
+              'modes': "Default, Accept Edits, Don't Ask, Full access"}
+HERMES_NATIVE_MODES = [{'id': 'ask'}, {'id': 'workspace_session'}, {'id': 'session'}, {'id': 'full-access'}]
+
+
+def _hermes_setup(setup, *, pred_modes=None):
+    service, native, checkpoint = _cross_setup(
+        setup, pred_provider='hermes', pred_model='anthropic:claude-opus-5-5', pred_mode='full-access',
+        pred_modes=copy.deepcopy(HERMES_NATIVE_MODES if pred_modes is None else pred_modes),
+        providers=[copy.deepcopy(HERMES_ROW)],
+        succ_modes=copy.deepcopy(HERMES_NATIVE_MODES),
+    )
+    native.model_catalogs['hermes'] = ['hermes-4', 'anthropic:claude-opus-5-5']
+    return service, native, checkpoint
+
+
+def test_hermes_to_hermes_self_handoff_reaches_successor_creation(setup):
+    service, native, checkpoint = _hermes_setup(setup)
+    record = service.handoff(checkpoint, quiesced=True)
+    call = run_args(native)
+    assert call[call.index('--provider') + 1] == 'hermes/anthropic:claude-opus-5-5'
+    assert call[call.index('--mode') + 1] == 'full-access'
+    assert native.created == 1
+    assert record['provider'] == 'hermes' and record['model'] == 'anthropic:claude-opus-5-5'
+    assert record['mode_plan']['provider'] == 'hermes' and record['mode_plan']['mode_id'] == 'full-access'
+    assert record['mode_plan']['evidence'] == 'source-and-catalog'
+    assert record['status'] == 'awaiting-ack'
+    assert 'cross_provider' not in record
+    # Readback stays mandatory: a drifted successor mode is refused at accept.
+    path = Path(record['record'])
+    native.rows[SUCC]['Mode'] = 'ask'
+    with pytest.raises(ss.SessionError, match='unattended mode not verified'):
+        accept(service, record, path)
+    native.rows[SUCC]['Mode'] = 'full-access'
+    assert accept(service, record, path)['status'] == 'acknowledged'
+
+
+def test_hermes_predecessor_without_full_access_is_refused_before_creation(setup):
+    service, native, checkpoint = _hermes_setup(
+        setup, pred_modes=[m for m in HERMES_NATIVE_MODES if m['id'] != 'full-access'])
+    with pytest.raises(ss.SessionError, match='supported unattended successor mode unavailable'):
+        service.handoff(checkpoint, quiesced=True)
+    assert native.created == 0
+
+
 def test_cross_provider_thinking_inheritance_follows_existing_rules(setup):
     service, native, checkpoint = _cross_setup(setup, succ_modes=[{'id': 'full-access'}])
     native.rows[PRED]['Thinking'] = 'high'

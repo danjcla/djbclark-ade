@@ -21,6 +21,11 @@ YOLO_MODE_BY_PROVIDER: dict[str, str] = {
     "codex": "full-access",
     "antigravity": "full-access",
     "copilot": "allow-all",
+    # hermes (2026-12-13): `paseo provider ls --json` shows modes "Default, Accept Edits, Don't Ask, Full access"
+    # (display labels only, defaultMode ask); a live Hermes agent inspects as Mode full-access with AvailableModes
+    # [ask, workspace_session, session, full-access] and runs tools without prompts; leads launched with
+    # `--mode full-access` (ec761ed7, c76f55ee, 296f7429). Readback (verify_unattended_snapshot) stays mandatory.
+    "hermes": "full-access",
     # Other providers require the catalog/control API below.
 }
 
@@ -138,7 +143,8 @@ def plan_unattended_config(
     if len(ids) != len(set(ids)):
         result["reason"] = "duplicate native mode IDs"
         return result
-    source_modes = {"claude": "bypassPermissions", "claude-mit": "bypassPermissions", "codex": "full-access", "antigravity": "full-access", "copilot": "allow-all"}
+    # hermes: same 2026-12-13 live evidence as YOLO_MODE_BY_PROVIDER (catalog membership of the exact id is still required).
+    source_modes = {"claude": "bypassPermissions", "claude-mit": "bypassPermissions", "codex": "full-access", "antigravity": "full-access", "copilot": "allow-all", "hermes": "full-access"}
     marked = [m["id"] for m in modes if m.get("isUnattended") is True]
     selected = source_modes.get(pid)
     if selected in ids:

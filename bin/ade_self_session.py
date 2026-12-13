@@ -1559,6 +1559,10 @@ class Service:
                 if not (defer_bare_pi_unknown and str(err).startswith('unknown model ')):
                     raise
         catalog = {**row, 'modes': source.get('AvailableModes')} if same_provider else dict(row)
+        # hermes (2026-12-13) has a verified unattended mode only for a Hermes lead replacing itself
+        # (its own live AvailableModes are the evidence); it is never a cross-provider successor target.
+        if provider == 'hermes' and not same_provider:
+            raise SessionError('supported unattended successor mode unavailable: hermes is a same-provider successor only')
         # Pi -> Pi same-provider (#1066) AND explicit cross-provider `--provider pi/<ns>/<model>` (#1102):
         # Pi exposes no selectable modes on Paseo (`AvailableModes == []`, `provider ls` modes empty/placeholder).
         # Allow ordinary (non-restrictive) same-provider modeless Pi handoffs (`modeless-pi`) and explicit
