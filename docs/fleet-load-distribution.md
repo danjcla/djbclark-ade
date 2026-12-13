@@ -394,7 +394,7 @@ bgrun <CMD...>
 ## VII. How This Covers All Other Projects
 
 1. **Zero-touch adoption for all repos using ADE:**
-   - Every repo lead already calls `~/src/djbclark-ade/bin/route_agent.py plan` + `bin/ade-worker-run` (`skills/fan-out` §3) and `~/ops/site-private-djbclark/bin/bgrun` (`~/AGENTS.md` item 34).
+   - Every repo lead already calls `~/src/djbclark-ade/bin/route_agent.py plan` + `bin/ade-worker-run` (`skills/fan-out` §3) and `~/.local/bin/bgrun` (`~/AGENTS.md` item 34).
    - Once Phase 1 passes canary verification on `djbclark-ade` and flips `fleet.enabled = true`, **every project (`tendcf`, `plektra`, `cfengine-all`, `site-public-djbclark`, `paseo`, `techno-euphora`, `stayturgid`, etc.) automatically distributes workers and eligible local builds**.
 2. **Docs, skill, and lead heads-up (at Phase 1C cutover):**
    - Update `skills/fan-out/SKILL.md` (document `--host`, `--os`, `--local-only`, `.remote.json`, and cross-host `--lead-ack`).
@@ -445,7 +445,7 @@ bgrun <CMD...>
 1. **`vps-hub`:**
    - Provision `ADE_FLEET_HEALTH_V1` and `ADE_FLEET_STATE_V1` JetStream streams on the NATS broker (`ade.fleet.v1.*`, disjoint from `ADE_COORD_V1`).
    - Symlink `~/src/djbclark-ade/bin/load-watch` → `~/.local/bin/load-watch` and install systemd user timer (`load-watch install --backend systemd`, 20 s sampler publishing `beacon.json` via `coord.sock`).
-   - Symlink `~/ops/site-private-djbclark/bin/bgrun` → `~/.local/bin/bgrun` (verify Linux `flock` mode) and confirm `ade-yolo` plugin is running.
+   - Ensure `~/.local/bin/bgrun` exists, as a symlink to the site's real `bin/bgrun` (verify Linux `flock` mode) and confirm `ade-yolo` plugin is running.
 2. **`mac`:**
    - Enroll `mac` in NATS `ade-coord` (required for shared Phase-1B frontier ledger + real-time beacons/interactive state).
    - Verify `~/.local/bin/bgrun`, `load-watch` launchd job, and `ade-yolo` plugin are active.
