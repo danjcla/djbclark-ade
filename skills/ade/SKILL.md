@@ -65,6 +65,9 @@ prevent installation. Node validates syntax without executing the helper.
 
 1. Read-only first: `~/src/djbclark-ade/bin/ade-update --check` (add `--json` for a
    machine-readable report). It fetches and changes nothing else.
+   The JSON includes local directory plugin source, status, checkout fingerprint,
+   loaded digest and last verified reload. A null digest means unknown.
+   The check issues no reload or restart.
 2. Apply: `~/src/djbclark-ade/bin/ade-update`. It pulls with `--ff-only` of the commit
    it checked, relinks missing skills with `skill-everywhere`, creates or repairs the
    `~/.local/bin/<tool>` links of `BIN_LINKS` (`git-commit-own`, `load-watch`,
@@ -78,6 +81,13 @@ prevent installation. Node validates syntax without executing the helper.
    skill-everywhere, the helper validation tool or file I/O, or the state file failed.
 4. Run it yourself, in the background when a fetch may be slow
    (`run_in_background: true`); never read its result through a pipe.
+
+For an approved maintenance window, `bin/ade-update --reload-plugin ade-window-name --json`
+is the separate single-plugin action. It requires checked activation evidence
+from the local daemon and a known loaded digest that differs from the canonical
+checkout. Current Paseo versions that lack this evidence refuse safely. Review
+the pending intent and readback after an ambiguous outcome. See
+[Local Paseo directory plugins](../../docs/ade-tool-updates.md#local-paseo-directory-plugins).
 
 Handling each exit:
 
