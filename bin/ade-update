@@ -122,6 +122,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shlex
 import stat
 import subprocess
@@ -1531,6 +1532,18 @@ def update(rep, args, repo):
     return EXIT_BEHIND if problems else EXIT_OK
 
 
+def plugin_report(rep, repo, here):
+    # Read-only runs must leave no import cache beside the installed script.
+    module = here / "bin" / "ade_local_plugins.py"
+    try:
+        observe = runpy.run_path(str(module))["run_local_plugins"]
+    except OSError:
+        rep.d.update(plugin_schema=1, plugin_fingerprint_scheme=None, plugin_daemon_epoch=None,
+                     plugins=[], plugin_observation_error="plugin observer unavailable")
+    else:
+        observe(rep.d, repo, git_env=git_env())
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="ade-update", description="Keep this machine's djbclark-ade checkout current; install the canonical graft helper copy.",
                                  epilog="Exit: 0 current, 10 behind/missing links (skill, ~/.claude, ~/.local/bin tool)/helper drift (--check) or unresolved, 2 dirty tree, "
@@ -1596,6 +1609,8 @@ def main(argv=None):
         code = s.code
         rep.d["error"] = s.message
         rep.say(f"ade-update: {s.message}")
+    if args.check and args.json:
+        plugin_report(rep, repo, here)
     rep.d["exit"] = code
     rep.emit(args.json)
     return code

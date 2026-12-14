@@ -65,6 +65,9 @@ prevent installation. Node validates syntax without executing the helper.
 
 1. Read-only first: `~/src/djbclark-ade/bin/ade-update --check` (add `--json` for a
    machine-readable report). It fetches and changes nothing else.
+   The JSON includes local directory plugin source, status, checkout fingerprint,
+   and the observed daemon epoch. The loaded digest is null until Paseo can
+   attest to it. Plugin observation reads daemon status and the plugin list.
 2. Apply: `~/src/djbclark-ade/bin/ade-update`. It pulls with `--ff-only` of the commit
    it checked, relinks missing skills with `skill-everywhere`, creates or repairs the
    `~/.local/bin/<tool>` links of `BIN_LINKS` (`git-commit-own`, `load-watch`,

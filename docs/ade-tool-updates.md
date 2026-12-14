@@ -81,3 +81,34 @@ bin/ade-sched install config/launchd/com.djbclark.ade-tool-updates.plist \
   --ade ~/src/djbclark-ade \
   --set __STATE__=$HOME/.local/state/djbclark-ade/tool-updates
 ```
+
+## Local Paseo directory plugins
+
+`bin/ade-update --check --json` reports local directory plugins from the
+default Paseo profile. It adds these fields to the checkout report.
+
+- `plugin_schema` is the JSON schema version, currently 1.
+- `plugin_fingerprint_scheme` identifies the checkout fingerprint algorithm.
+- `plugin_daemon_epoch` identifies the server, profile, supervisor start and
+  PID, and worker PID when both status queries around the listing agree.
+  An unavailable or changed daemon epoch is JSON null.
+- `plugins` lists configured source, enablement, runtime status, checkout
+  revision and fingerprint, and `loaded_digest`. Loaded digests are JSON null
+  until Paseo can attest to the inputs it loaded.
+- `plugin_observation_error` reports unavailable or malformed observations.
+  A row’s `fingerprint_issue` describes an unavailable checkout fingerprint.
+
+Plugin observation reads daemon status and the plugin list. Checkout and link
+results continue to determine the command's exit code.
+
+The versioned `ade-plugin-deploy-v1` SHA-256 fingerprint covers relative paths,
+Git executable modes and file content in each ADE plugin’s deploy scopes.
+It includes entrypoints, assets, and explicitly owned helpers such as
+`bin/ade_ws_autoname.py` and `bin/ade_ws_names.py`. It excludes documented
+test, README and cache paths. A dirty byte, missing file, unexpected link,
+or untracked or ignored input in those scopes makes the checkout fingerprint
+unknown. An ADE coordination package’s archive SHA, when available from the
+configured managed release’s installer receipt, is exposed separately as
+`dependency_artifact`. This includes the installer's `current` pointer when
+it consistently names a managed release. The field describes the configured
+archive on disk.
