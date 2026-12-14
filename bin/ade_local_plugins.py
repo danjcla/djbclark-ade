@@ -232,16 +232,21 @@ def write_journal(path, record):
 
 
 def coord_artifact(source, profile):
-    # The installer records the CI archive SHA beside the release it extracted.
-    # Read it only for the exact configured release, never via a mutable current link.
-    root = profile.parent / ".local/share/djbclark-ade/coord/releases"
+    # This identifies the configured artifact on disk, independent of any running code.
+    root = profile.parent / ".local/share/djbclark-ade/coord"
     plugin = Path(source)
-    release = plugin.parent.parent
-    if (plugin.parts[-2:] != ("plugins", "ade-coord") or release.parent != root
-            or not re.fullmatch(r"[0-9a-f]{12}-[0-9a-f]{12}", release.name)):
-        return None
+    current = root / "current"
+    target = None
     try:
-        if plugin.resolve() != plugin:
+        if plugin == current / "plugins/ade-coord":
+            target = current.readlink()
+            if target.parts != ("releases", target.name):
+                return None
+            plugin = root / target / "plugins/ade-coord"
+        release = plugin.parent.parent
+        if (plugin.parts[-2:] != ("plugins", "ade-coord") or release.parent != root / "releases"
+                or not re.fullmatch(r"[0-9a-f]{12}-[0-9a-f]{12}", release.name)
+                or plugin.resolve(strict=True) != plugin):
             return None
         fd = os.open(release / ".archive-sha256", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "r", encoding="ascii") as file:
@@ -250,6 +255,8 @@ def coord_artifact(source, profile):
                     or st.st_size > 65):
                 return None
             digest = file.read().strip()
+        if target is not None and current.readlink() != target:
+            return None
     except (OSError, ValueError, RuntimeError):
         return None
     return digest if is_digest(digest) and digest.startswith(release.name.split("-")[1]) else None

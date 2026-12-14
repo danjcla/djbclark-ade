@@ -99,8 +99,10 @@ It includes entrypoints, assets, and explicitly owned helpers such as
 test, README and cache paths. A dirty byte, missing file, unexpected link,
 or untracked or ignored input in those scopes makes the checkout fingerprint
 unknown. An ADE coordination package’s archive SHA, when available from the
-configured release’s installer receipt, is exposed separately as
-`dependency_artifact`. The field describes the installed archive identity.
+configured managed release’s installer receipt, is exposed separately as
+`dependency_artifact`. This includes the installer's `current` pointer when
+it consistently names a managed release. The field describes the configured
+archive on disk.
 
 `bin/ade-update --reload-plugin ade-window-name --json` is a separate local
 action for an approved, supervised maintenance window. It requires the

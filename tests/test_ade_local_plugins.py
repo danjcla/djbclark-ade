@@ -265,12 +265,17 @@ def test_failed_or_ambiguous_reload_keeps_debt_and_reads_back(machine, outcome):
     assert machine.calls.count(("plugin", "reload")) == 1
 
 
-def test_directory_inventory_uses_safe_fields_and_recognizes_coord_archive(machine):
+@pytest.mark.parametrize("use_current", [False, True])
+def test_directory_inventory_uses_safe_fields_and_recognizes_coord_archive(machine, use_current):
     digest = "b" * 64
     release = machine.home / ".local/share/djbclark-ade/coord/releases" / ("a" * 12 + "-" + digest[:12])
     coord = release / "plugins/ade-coord"
     coord.mkdir(parents=True)
     (release / ".archive-sha256").write_text(digest + "\n")
+    current = release.parent.parent / "current"
+    if use_current:
+        current.symlink_to(Path("releases") / release.name)
+        coord = current / "plugins/ade-coord"
     machine.other_rows = [
         machine.directory("foreign", str(machine.home / "other")),
         machine.directory("ade-coord", str(coord)),
@@ -283,6 +288,12 @@ def test_directory_inventory_uses_safe_fields_and_recognizes_coord_archive(machi
     assert rows["foreign"]["checkout_fingerprint"] is None
     assert rows["ade-coord"]["dependency_artifact"] == digest
     assert "arbitrary daemon payloads" not in json.dumps(report)
+    if use_current:
+        current.unlink()
+        current.symlink_to(release)
+        row = next(row for row in machine.run()[1]["plugins"] if row["id"] == "ade-coord")
+        assert row["dependency_artifact"] is None
+        assert row["loaded_digest"] is None
 
 
 def test_update_cli_check_is_observation_only(env):
