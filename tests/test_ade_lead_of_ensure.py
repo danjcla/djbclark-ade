@@ -494,6 +494,17 @@ def test_check_hermes_host_allows_bigmac_and_refuses_everything_else(tmp_path):
             lead_of.check_hermes_host("hermes", unknown, env=env)
 
 
+@pytest.mark.parametrize("flags,provider", [
+    (["--provider", " Hermes /model"], "Hermes"),
+    (["--provider=Hermes-Pilot\t/model"], "Hermes-Pilot"),
+    (["--provider=Hermes\ufeff/model"], "Hermes"),
+])
+def test_flags_provider_normalizes_whitespace_before_the_host_guard(flags, provider, tmp_path):
+    assert lead_of._flags_provider(flags) == provider
+    with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
+        lead_of.check_hermes_host(f" {provider} ", "mac", env={"HOME": str(tmp_path)})
+
+
 def _on(world, host):
     return {**world, "env": {**world["env"], "ADE_LOCAL_HOST": host}}
 
@@ -1157,3 +1168,24 @@ def test_cli_list_check_follows_succession_before_advertising_ensure(world, monk
     assert rc == lead_of.EXIT_OK and len(rows) == 1
     assert rows[0]["lead"] == A and rows[0]["effective_lead"] == C
     assert rows[0]["state"] == "live" and "ensure_command" not in rows[0]
+
+
+def test_registered_repo_uses_profile_and_model_override(tmp_path):
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["bigmac"]\n')
+    (root / "config/lead-profiles.toml").write_text(
+        '[lead_profiles]\npilot = {model = "anthropic:other-model"}\n',
+    )
+    env = {"HOME": str(home)}
+    flags = lead_of.plan_lead_launch("pilot", cwd="/c", lead_hint=A, env=env, root=root, home=home)
+    assert flags[:2] == ["--provider", "hermes-pilot/anthropic:other-model"]
+    flags = lead_of.plan_lead_launch("another", cwd="/c", lead_hint=A, env=env, root=root, home=home)
+    assert flags[:2] == ["--provider", "hermes/m"]
+    lead_of.check_hermes_host("Hermes-Pilot", "BigMac.local", env=env, root=root, home=home)
+    with pytest.raises(lead_of.EnsureError, match="target host 'mac' refused"):
+        lead_of.check_hermes_host("Hermes-Pilot", "mac", env=env, root=root, home=home)
+
+
+def test_shipped_pilot_inherits_lead_model(tmp_path):
+    flags = lead_of.plan_lead_launch("djbclark-ade", cwd="/c", lead_hint=A, env={"HOME": str(tmp_path)})
+    assert flags[:2] == ["--provider", "hermes-djbclark-ade/anthropic:claude-opus-5-5"]
+    assert "--mode" not in flags
