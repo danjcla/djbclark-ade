@@ -87,7 +87,7 @@ is the separate single-plugin action. It requires checked activation evidence
 from the local daemon and a known loaded digest that differs from the canonical
 checkout. Current Paseo versions that lack this evidence refuse safely. Review
 the pending intent and readback after an ambiguous outcome. See
-[Local Paseo directory plugins](../../docs/ade-tool-updates.md#local-paseo-directory-plugins).
+the local Paseo directory plugins section of [ADE tool updates](../../docs/ade-tool-updates.md).
 
 Handling each exit:
 
