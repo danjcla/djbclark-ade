@@ -24,7 +24,7 @@ def test_source_mode_requires_native_membership(provider, mode):
     assert y.plan_unattended_config(provider, catalog(provider,['default']))['status'] == 'unavailable'
 
 
-@pytest.mark.parametrize('provider', ['cursor','pi','hermes','muse','unknown','omp','opencode'])
+@pytest.mark.parametrize('provider', ['cursor','pi','muse','unknown','omp','opencode'])
 def test_static_launcher_never_uses_default_or_foreign_mode(provider):
     with pytest.raises(y.ModeUnavailable):
         y.resolve_launch_mode(provider, requested='bypassPermissions', fallback='default')
@@ -82,7 +82,7 @@ def test_plan_launch_config_handles_label_only_and_structured_catalogs(provider,
 
 
 @pytest.mark.parametrize('provider,modes', [
-    ('pi', ''), ('pi', []), ('cursor', 'Agent, Plan, Ask'), ('hermes', 'Default, Accept Edits'),
+    ('pi', ''), ('pi', []), ('cursor', 'Agent, Plan, Ask'),
     ('opencode', 'Default'), ('omp', 'Full'),
 ])
 def test_plan_launch_config_refuses_modeless_unsupported_and_retired(provider, modes):
@@ -125,3 +125,39 @@ def test_plan_launch_config_rejects_non_restrictive_requested_uniformly(bad_requ
     for row in (structured, labels):
         plan = y.plan_launch_config('claude', row, requested=bad_requested)
         assert plan['status'] == 'unavailable' and plan['reason'] == 'unsupported requested mode'
+
+
+HERMES_MODES = ['ask', 'workspace_session', 'session', 'full-access']
+HERMES_LABELS = "Default, Accept Edits, Don't Ask, Full access"
+
+
+def hermes_row(modes):
+    return {'provider': 'hermes', 'enabled': 'Enabled', 'status': 'available', 'modes': modes}
+
+
+def test_hermes_unattended_plan_requires_full_access_in_native_catalog():
+    row = hermes_row([{'id': m} for m in HERMES_MODES])
+    plan = y.plan_unattended_config('hermes', row)
+    assert plan['status'] == 'ready' and plan['mode_id'] == 'full-access'
+    assert plan['evidence'] == 'source-and-catalog'
+    assert y.yolo_mode('hermes') == 'full-access'
+    # Fails closed when the catalog lacks the exact id.
+    lacking = hermes_row([{'id': m} for m in HERMES_MODES if m != 'full-access'])
+    plan = y.plan_unattended_config('hermes', lacking)
+    assert plan['status'] == 'unavailable' and plan['mode_id'] is None
+
+
+def test_hermes_launch_plan_from_display_label_catalog_defers_to_readback():
+    plan = y.plan_launch_config('hermes', hermes_row(HERMES_LABELS))
+    assert plan['status'] == 'ready' and plan['mode_id'] == 'full-access'
+    assert plan['evidence'] == 'source-pending-readback'
+    # An explicit restriction is still preserved.
+    assert y.plan_launch_config('hermes', hermes_row(HERMES_LABELS), requested='plan')['status'] == 'exempt'
+
+
+def test_hermes_readback_stays_mandatory():
+    plan = y.plan_unattended_config('hermes', hermes_row([{'id': m} for m in HERMES_MODES]))
+    live = {**snapshot('hermes', 'full-access'), 'AvailableModes': [{'id': m} for m in HERMES_MODES]}
+    assert y.verify_unattended_snapshot(plan, live, agent_id='agent-1')['ok']
+    drift = {**snapshot('hermes', 'ask'), 'AvailableModes': [{'id': m} for m in HERMES_MODES]}
+    assert not y.verify_unattended_snapshot(plan, drift, agent_id='agent-1')['ok']

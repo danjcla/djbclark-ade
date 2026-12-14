@@ -1175,7 +1175,7 @@ class Service:
                  quota_checker=None, net_resume_plist=None, net_resume_reloader=None, identity_resolver=None,
                  transcript_capturer=None, fleet_lead_client=None, fleet_host_selector=None,
                  fleet_now_ms=None, fleet_claims_dir=None, fleet_reports_dir=None, fleet_handoffs_dir=None,
-                 fleet_artifact_stager=None):
+                 fleet_artifact_stager=None, host_resolver=None):
         self.state = state.resolve()
         self.home = home.resolve()
         self._own_env = env is None
@@ -1188,6 +1188,7 @@ class Service:
         self.fleet_reports_dir = fleet_reports_dir
         self.fleet_handoffs_dir = fleet_handoffs_dir
         self.fleet_artifact_stager = fleet_artifact_stager
+        self.host_resolver = host_resolver
         self._paseo_env = None
         self._recovered_actor = None
         self.env = dict(os.environ if env is None else env)
@@ -1531,7 +1532,29 @@ class Service:
             raise SessionError(f'ambiguous model {provider}/{model}; use an exact ID from paseo provider models {provider}')
         raise SessionError(f'unknown model {provider}/{model}; use an exact ID from paseo provider models {provider}')
 
+    def hermes_host_check(self, target_host=None):
+        """Refuse (SessionError) a Hermes successor unless its host is in `[lead_launch].hosts` (operator ruling 2026-12-13:
+        bigmac only). `target_host` is a remote daemon's host; None uses this machine's OS hostname.
+        An undeterminable host or a missing `hosts` list is refused (fail closed)."""
+        lead_of = _load_sibling('ade_lead_of')
+        host = target_host
+        if host is None:
+            host = self.host_resolver(self.env) if self.host_resolver is not None else lead_of.local_host_name()
+        try:
+            lead_of.check_hermes_host('hermes', host, env=self.env)
+        except lead_of.EnsureError as exc:
+            raise SessionError(f'hermes successor refused: {str(exc).removesuffix("; no lead opened")}') from None
+
     def mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None):
+        plan = self._mode_plan(source, requested, target_provider=target_provider, target_model=target_model,
+                               explicit_pi_model=explicit_pi_model)
+        if ((target_provider if target_provider is not None else source['Provider']) or '').lower() == 'hermes':
+            # Operator ruling 2026-12-13: Hermes runs on bigmac ONLY (a hermes/* agent on mac breaks bigmac Telegram), so a
+            # Hermes successor plan is refused before any creation unless this machine is a `[lead_launch].hosts` host.
+            self.hermes_host_check()
+        return plan
+
+    def _mode_plan(self, source, requested=None, *, target_provider=None, target_model=None, explicit_pi_model=None):
         if target_model is None and explicit_pi_model is not None:
             target_model = explicit_pi_model
         # Same-provider succession evaluates the predecessor's live native AvailableModes IDs.
@@ -1559,6 +1582,10 @@ class Service:
                 if not (defer_bare_pi_unknown and str(err).startswith('unknown model ')):
                     raise
         catalog = {**row, 'modes': source.get('AvailableModes')} if same_provider else dict(row)
+        # hermes (2026-12-13) has a verified unattended mode only for a Hermes lead replacing itself
+        # (its own live AvailableModes are the evidence); it is never a cross-provider successor target.
+        if provider.lower() == 'hermes' and not same_provider:
+            raise SessionError('supported unattended successor mode unavailable: hermes is a same-provider successor only')
         # Pi -> Pi same-provider (#1066) AND explicit cross-provider `--provider pi/<ns>/<model>` (#1102):
         # Pi exposes no selectable modes on Paseo (`AvailableModes == []`, `provider ls` modes empty/placeholder).
         # Allow ordinary (non-restrictive) same-provider modeless Pi handoffs (`modeless-pi`) and explicit
@@ -2623,8 +2650,21 @@ class Service:
                         provider_hint=launch_source['Provider'],
                         model_hint=launch_source['Model'],
                     )
+                    hermes_refusal = None
+                    if is_remote and lead_of_mod.is_hermes_provider(launch_source['Provider']):
+                        try:  # a Hermes successor moves only to a Hermes host (operator ruling 2026-12-13: bigmac only)
+                            self.hermes_host_check(t_host or '')
+                        except SessionError as exc:
+                            hermes_refusal = str(exc)
                     if not is_remote:
                         fleet_migration = {'mode': 'auto', 'outcome': 'local_optimal', 'host': t_host}
+                    elif hermes_refusal is not None:
+                        fleet_migration = {
+                            'mode': 'auto',
+                            'outcome': 'local_fallback',
+                            'blockers': [f'hermes_host_refused:{t_host}'],
+                        }
+                        self.progress(f'{hermes_refusal}; falling back to local handoff')
                     else:
                         fclient, fprobe = lead_of_mod._probe_fleet_lead_client(
                             repo_name,
