@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""checkpoint-probe — D1 provider/capture capability probes (docs/checkpoint.md, phase D1).
+
+Per installed ACP agent, measure what an interruption would leave behind and what
+recovery the provider itself supports, by driving `acp-run` (the one ACP client;
+never a second JSON-RPC implementation) in throwaway scratch directories:
+
+  info     free handshake probe: agent name/version, loadSession, sessionCapabilities
+           (resume/list/delete), auth methods. No model call.
+  capture  one paid turn: a marker prompt that must be remembered and written to
+           probe-marker.txt. Records the ACP session id, tool events, stop reason,
+           cost, the file effect, and which files under the agent's state roots
+           changed during the turn (native transcript persistence, clean exit).
+  crash    like capture, but the agent process is SIGKILLed mid-turn, then the
+           state roots are scanned again: transcript/session persistence after an
+           unplanned death (checkpoint contract C2: reconcile from native durable
+           history). Opt-in: --phase crash.
+  resume   reopen the captured session id with --resume (session/resume, else
+           session/load) and ask only for the marker: conversation recovery is
+           proven by the marker coming back, not by exit status alone.
+
+Every phase writes one JSON record per agent under --out (atomic replace); missing
+coverage is explicit ("skipped" with a reason), per the D1 gate. --markdown renders
+all records in --out as the matrix table. Probes never touch the live Paseo daemon
+or shared checkouts: each capture/crash/resume runs in its own scratch directory.
+
+Usage:
+  checkpoint-probe [--agents a,b|all] [--phase info,capture,crash,resume]
+                   [--model M] [--timeout S] [--out DIR] [--markdown] [--keep]
+
+Exit 0 = every requested phase produced a record (a probe that measured
+"unsupported" still counts); exit 1 = a probe could not run at all.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+ACP_RUN = os.environ.get("ACP_RUN_BIN", "acp-run")
+DEFAULT_OUT = Path("~/.local/state/checkpoint-probes").expanduser()
+
+# State roots scanned for native persistence evidence. Per-agent entries first,
+# then generic shallow roots whose name matches the agent (or its basename).
+AGENT_STATE_ROOTS: dict[str, list[str]] = {
+    "claude": ["~/.claude"],
+    "codex": ["~/.codex"],
+    "copilot": ["~/.config/github-copilot"],
+    "opencode": ["~/.local/share/opencode"],
+    "cursor": ["~/.cursor", "~/.local/share/cursor-agent"],
+    "qwen": ["~/.qwen"],
+    "cline": ["~/.local/share/cline"],
+    "hermes": ["~/.hermes"],
+    "omp": ["~/.omp", "~/.config/omp"],
+    "pi": ["~/.pi"],
+    "goose": ["~/.local/share/goose"],
+    "zcode": ["~/.zcode"],
+    "agy": ["~/.local/share/agy-acp-server", "~/.agy"],
+    "grok": ["~/.grok"],
+    "crush": ["~/.local/share/crush-acp"],
+}
+GENERIC_ROOTS = [Path("~/.local/share").expanduser(), Path("~/.config").expanduser()]
+GENERIC_DEPTH = 1  # only entries directly under the generic roots
+
+CAPS_LINE_RE = re.compile(r"^acp-run: capabilities (.*)$", re.MULTILINE)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def agent_names_from_list(text: str) -> list[str]:
+    """Rows 'ok NAME ...' (and '-- NAME' = configured but not installed) of acp-run --list."""
+    names = []
+    for line in text.splitlines():
+        m = re.match(r"^(ok|--)\s+(\S+)", line)
+        if m:
+            names.append(m.group(2))
+    return names
+
+
+def parse_info(stdout: str) -> dict:
+    """The JSON object acp-run --info prints, plus its stderr capabilities line."""
+    rec: dict = {}
+    m = CAPS_LINE_RE.search(stdout)
+    if m:
+        rec["caps_line"] = m.group(1).strip()
+    try:
+        m = re.search(r"^\s*\{", stdout, re.MULTILINE)  # the info object, not braces inside the caps line
+        if m is None:
+            raise ValueError("no JSON object")
+        start = m.start()
+        data = json.loads(stdout[start:])
+    except (ValueError, json.JSONDecodeError):
+        return rec
+    agent = data.get("agent") or {}
+    caps = data.get("capabilities") or {}
+    scaps = caps.get("sessionCapabilities") or caps.get("session_capabilities") or {}
+    rec.update(
+        agent_name=agent.get("name"),
+        agent_title=agent.get("title"),
+        agent_version=agent.get("version"),
+        load_session=bool(caps.get("loadSession") or caps.get("load_session")),
+        session_capabilities=scaps,
+        resume_supported=scaps.get("resume") is not None,  # present-but-empty advertises resume (acp-run can_resume)
+        auth=[a.get("id") for a in data.get("auth_methods", []) if a.get("id")],
+    )
+    return rec
+
+
+def parse_log_events(path: Path) -> dict:
+    """acp-run --log JSONL: session id, tool-call events, streamed updates."""
+    session_ids: set[str] = set()
+    tool_calls = 0
+    updates = 0
+    kinds: list[str] = []
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return {"session_ids": [], "tool_calls": 0, "updates": 0, "tool_kinds": []}
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        data = row.get("data") or {}
+        kind = row.get("kind", "")
+        sid = data.get("sessionId") or data.get("session_id")
+        if sid:
+            session_ids.add(sid)
+        if kind == "session_update" or "update" in kind:
+            updates += 1
+            upd = data.get("update") or {}
+            uk = upd.get("sessionUpdate") or upd.get("session_update") or {}
+            if isinstance(uk, dict):
+                role = uk.get("role")
+                content = uk.get("content") or []
+                for block in content if isinstance(content, list) else []:
+                    if isinstance(block, dict) and block.get("type") == "toolCall":
+                        tool_calls += 1
+                        kinds.append(str(block.get("kind", "")))
+        elif kind in ("new_session", "close_session"):
+            sid = data.get("sessionId") or data.get("session_id")
+            if sid:
+                session_ids.add(sid)
+    return {
+        "session_ids": sorted(session_ids),
+        "tool_calls": tool_calls,
+        "updates": updates,
+        "tool_kinds": sorted(set(k for k in kinds if k)),
+    }
+
+
+def parse_json_output(stdout: str) -> dict:
+    """acp-run --json prints one indented JSON object at the end; take the last top-level one."""
+    for line in reversed(stdout.strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                return obj
+    # multi-line pretty-printed object: last '{' that opens a top-level object
+    depth = 0
+    start = -1
+    for i, ch in enumerate(stdout):
+        if ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and start >= 0:
+                last = (start, i + 1)
+    try:
+        obj = json.loads(stdout[last[0]:last[1]])
+    except (NameError, json.JSONDecodeError):
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def state_roots(agent: str) -> list[Path]:
+    roots = [Path(p).expanduser() for p in AGENT_STATE_ROOTS.get(agent, [])]
+    base = agent.split("/")[-1].replace("_", "-")
+    short = base.split("-")[0]
+    for root in GENERIC_ROOTS:
+        for child in sorted(root.glob("*")) if root.is_dir() else []:
+            name = child.name.lower()
+            if base in name or (len(short) >= 3 and short in name):
+                roots.append(child)
+    seen, out = set(), []
+    for r in roots:
+        if r not in seen and r.is_dir():
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def scan_state(roots: list[Path]) -> dict[str, dict]:
+    """path -> {size, mtime} for every regular file under the roots (bounded, depth 4)."""
+    snap: dict[str, dict] = {}
+    for root in roots:
+        stack = [(root, 0)]
+        while stack:
+            d, depth = stack.pop()
+            try:
+                entries = list(d.iterdir())
+            except OSError:
+                continue
+            for e in entries:
+                try:
+                    if e.is_file():
+                        st = e.stat()
+                        snap[str(e)] = {"size": st.st_size, "mtime": st.st_mtime}
+                    elif e.is_dir() and depth < 4:
+                        stack.append((e, depth + 1))
+                except OSError:
+                    continue
+    return snap
+
+
+def changed_files(before: dict, after: dict) -> list[dict]:
+    out = []
+    for path, meta in sorted(after.items()):
+        old = before.get(path)
+        if old is None:
+            out.append({"path": path, "change": "new", "size": meta["size"]})
+        elif old["size"] != meta["size"] or old["mtime"] != meta["mtime"]:
+            out.append({"path": path, "change": "modified",
+                        "size": meta["size"], "size_before": old["size"]})
+    out.sort(key=lambda r: r["path"])
+    return out
+
+
+def run_acp(argv: list[str], timeout: float) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
+        err = e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return 124, out, err
+
+
+def atomic_write_json(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=1, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+
+
+CAPTURE_PROMPT = (
+    "Remember this marker for later: {marker}. Using a file-write tool, create a file "
+    "named probe-marker.txt in the current directory containing exactly the marker and "
+    "nothing else, then reply with just DONE."
+)
+RESUME_PROMPT = (
+    "Reply with only the marker string I gave you in my first message, nothing else."
+)
+CRASH_PROMPT = (
+    "Write a numbered list from 1 to 60, one number per line, then reply DONE."
+)
+
+
+def phase_info(agent: str, rec: dict, timeout: float) -> None:
+    rc, out, err = run_acp([ACP_RUN, agent, "--info"], timeout)
+    info = parse_info(out + "\n" + err)
+    rec["info"] = {"exit": rc, **info}
+    if rc != 0 or not info.get("agent_name"):
+        rec["info"]["error"] = (err or out).strip().splitlines()[-1] if (err or out) else "no output"
+
+
+def phase_capture(agent: str, rec: dict, scratch: Path, args, marker: str, timeout: float) -> str | None:
+    log = scratch / "capture.log.jsonl"
+    argv = [ACP_RUN, agent, "-C", str(scratch), "--json", "--log", str(log),
+            "--timeout", str(min(timeout, args.turn_timeout)), "-p", CAPTURE_PROMPT.format(marker=marker)]
+    if args.model:
+        argv[2:2] = ["--model", args.model]
+    roots = state_roots(agent)
+    before = scan_state(roots)
+    t0 = time.time()
+    rc, out, err = run_acp(argv, timeout)
+    elapsed = round(time.time() - t0, 1)
+    after = scan_state(roots)
+    parsed = parse_json_output(out)
+    events = parse_log_events(log) if log.exists() else {}
+    marker_file = scratch / "probe-marker.txt"
+    sid = None
+    if events.get("session_ids"):
+        sid = events["session_ids"][0]
+    rec["capture"] = {
+        "exit": rc,
+        "stop_reason": parsed.get("stop_reason"),
+        "seconds": elapsed,
+        "session_id": sid,
+        "tool_calls": events.get("tool_calls", 0),
+        "tool_kinds": events.get("tool_kinds", []),
+        "updates": events.get("updates", 0),
+        "marker_file_written": marker_file.is_file(),
+        "marker_file_content": marker_file.read_text().strip() if marker_file.is_file() else None,
+        "changed_state_files": changed_files(before, after),
+        "scanned_roots": [str(r) for r in roots],
+        "stderr_tail": err.strip().splitlines()[-3:],
+    }
+    return sid
+
+
+def phase_crash(agent: str, rec: dict, scratch: Path, args, timeout: float) -> None:
+    log = scratch / "crash.log.jsonl"
+    argv = [ACP_RUN, agent, "-C", str(scratch), "--json", "--log", str(log),
+            "--timeout", str(min(timeout, args.turn_timeout)), "-p", CRASH_PROMPT]
+    if args.model:
+        argv[2:2] = ["--model", args.model]
+    roots = state_roots(agent)
+    before = scan_state(roots)
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.time() + args.crash_wait
+    killed_at_event = False
+    while time.time() < deadline and proc.poll() is None:
+        time.sleep(1.0)
+        if log.exists() and parse_log_events(log)["updates"] > 0:
+            killed_at_event = True
+            break
+    agent_pids = []
+    try:
+        kids = subprocess.run(["pgrep", "-P", str(proc.pid)], capture_output=True, text=True)
+        agent_pids = [int(x) for x in kids.stdout.split()]
+    except (OSError, ValueError):
+        pass
+    for pid in agent_pids:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    proc.wait(timeout=30)
+    after = scan_state(roots)
+    rec["crash"] = {
+        "killed_after_first_update": killed_at_event,
+        "agent_pids_killed": agent_pids,
+        "acp_run_exit": proc.returncode,
+        "changed_state_files": changed_files(before, after),
+        "session_ids_in_log": (parse_log_events(log)["session_ids"] if log.exists() else []),
+    }
+
+
+def phase_resume(agent: str, rec: dict, scratch: Path, args, sid: str, marker: str, timeout: float) -> None:
+    log = scratch / "resume.log.jsonl"
+    argv = [ACP_RUN, agent, "-C", str(scratch), "--json", "--log", str(log), "--resume", sid,
+            "--timeout", str(min(timeout, args.turn_timeout)), "-p", RESUME_PROMPT]
+    if args.model:
+        argv[2:2] = ["--model", args.model]
+    rc, out, err = run_acp(argv, timeout)
+    parsed = parse_json_output(out)
+    text = parsed.get("text") or ""
+    rec["resume"] = {
+        "exit": rc,
+        "stop_reason": parsed.get("stop_reason"),
+        "marker_recovered": marker in text,
+        "reply_excerpt": text[:200],
+        "stderr_tail": err.strip().splitlines()[-3:],
+    }
+
+
+def markdown_matrix(records: list[dict]) -> str:
+    lines = [
+        "# D1 provider/capture probe matrix",
+        "",
+        f"Probed {date.today().isoformat()} with `bin/checkpoint-probe` (docs/checkpoint.md, phase D1).",
+        "Values are per-agent measurements, not promises; `skipped` means not probed.",
+        "",
+        "| agent | version | load | resume (cap) | session id seen | tools | file effect |",
+        "| clean-exit state files | crash state files | marker recovered |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for rec in sorted(records, key=lambda r: r.get("agent", "")):
+        info = rec.get("info") or {}
+        cap = rec.get("capture") or {}
+        crash = rec.get("crash") or {}
+        res = rec.get("resume") or {}
+
+        def count_files(phase: dict) -> str:
+            if not phase:
+                return "skipped"
+            n = len(phase.get("changed_state_files", []))
+            return str(n) if phase.get("exit") is not None or "changed_state_files" in phase else "skipped"
+
+        def yn(v):
+            return "yes" if v else "no"
+
+        lines.append(
+            "| {agent} | {ver} | {load} | {rescap} | {sid} | {tools} | {file} | {clean} | {crashn} | {rec} |".format(
+                agent=rec.get("agent", "?"),
+                ver=info.get("agent_version") or "?",
+                load=yn(info.get("load_session")),
+                rescap=yn(info.get("resume_supported")),
+                sid=(cap.get("session_id") or "none")[:12] if cap else "skipped",
+                tools=cap.get("tool_calls", "skipped") if cap else "skipped",
+                file=yn(cap.get("marker_file_written")) if cap else "skipped",
+                clean=count_files(cap),
+                crashn=count_files(crash),
+                rec=yn(res.get("marker_recovered")) if res else "skipped",
+            )
+        )
+    return "\n".join(lines) + "\n"
+
+
+def probe_agent(agent: str, args, out_dir: Path) -> dict:
+    rec: dict = {"agent": agent, "probed_at": now_iso(), "phases": args.phase}
+    marker = "D1-" + uuid.uuid4().hex[:8]
+    scratch = None
+    sid = None
+    if "capture" in args.phase or "crash" in args.phase or "resume" in args.phase:
+        scratch = Path(tempfile.mkdtemp(prefix=f"checkpoint-probe-{agent}-", dir=args.scratch))
+    if "info" in args.phase:
+        phase_info(agent, rec, args.timeout)
+    if "capture" in args.phase:
+        sid = phase_capture(agent, rec, scratch, args, marker, args.timeout)
+    if "crash" in args.phase:
+        phase_crash(agent, rec, scratch, args, args.timeout)
+    if "resume" in args.phase:
+        if sid:
+            phase_resume(agent, rec, scratch, args, sid, marker, args.timeout)
+        else:
+            rec["resume"] = {"skipped": "no session id from capture phase"}
+    if scratch and not args.keep:
+        import shutil
+
+        shutil.rmtree(scratch, ignore_errors=True)
+    atomic_write_json(out_dir / f"{agent}.json", rec)
+    return rec
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--agents", default="all", help="comma list, or 'all' for every acp-run --list row")
+    ap.add_argument("--phase", default="info",
+                    help="comma list of info,capture,crash,resume (default: info)")
+    ap.add_argument("--model", help="passed to acp-run as --model (cheapest eligible per routing policy)")
+    ap.add_argument("--timeout", type=float, default=120.0, help="seconds for info/handshake steps")
+    ap.add_argument("--turn-timeout", type=float, default=300.0, help="seconds per paid turn")
+    ap.add_argument("--crash-wait", type=float, default=45.0,
+                    help="seconds to wait for the first streamed update before SIGKILL")
+    ap.add_argument("--out", default=str(DEFAULT_OUT), help="record directory (one JSON per agent)")
+    ap.add_argument("--scratch", default=None, help="parent for throwaway probe workdirs (default: out dir)")
+    ap.add_argument("--markdown", action="store_true", help="write matrix.md from the records in --out")
+    ap.add_argument("--keep", action="store_true", help="keep scratch directories (post-mortem)")
+    args = ap.parse_args(argv)
+
+    out_dir = Path(args.out).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.scratch is None:
+        args.scratch = str(out_dir / "scratch")
+        Path(args.scratch).mkdir(parents=True, exist_ok=True)
+
+    phases = [p.strip() for p in args.phase.split(",") if p.strip()]
+    bad = [p for p in phases if p not in ("info", "capture", "crash", "resume")]
+    if bad:
+        ap.error(f"unknown phase(s): {','.join(bad)}")
+    args.phase = phases
+
+    if args.agents == "all":
+        rc, out, err = run_acp([ACP_RUN, "--list"], 60)
+        agents = agent_names_from_list(out + "\n" + err)
+        if not agents:
+            print("checkpoint-probe: no agents from acp-run --list", file=sys.stderr)
+            return 1
+    else:
+        agents = [a.strip() for a in args.agents.split(",") if a.strip()]
+
+    records = []
+    failed = []
+    for agent in agents:
+        try:
+            records.append(probe_agent(agent, args, out_dir))
+            print(f"checkpoint-probe: {agent}: ok ({','.join(phases)})", file=sys.stderr)
+        except Exception as e:  # noqa: BLE001 - one agent's crash must not lose the others' records
+            failed.append(agent)
+            atomic_write_json(out_dir / f"{agent}.json",
+                              {"agent": agent, "probed_at": now_iso(), "error": repr(e)})
+            print(f"checkpoint-probe: {agent}: FAILED {e!r}", file=sys.stderr)
+
+    if args.markdown:
+        all_recs = []
+        for f in sorted(out_dir.glob("*.json")):
+            try:
+                obj = json.loads(f.read_text())
+                if isinstance(obj, dict) and obj.get("agent"):
+                    all_recs.append(obj)
+            except json.JSONDecodeError:
+                continue
+        matrix = out_dir / "matrix.md"
+        tmp = matrix.with_suffix(".md.tmp")
+        tmp.write_text(markdown_matrix(all_recs))
+        os.replace(tmp, matrix)
+        print(f"checkpoint-probe: matrix: {out_dir / 'matrix.md'}", file=sys.stderr)
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
