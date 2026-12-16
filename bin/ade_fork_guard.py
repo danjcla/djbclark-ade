@@ -163,7 +163,7 @@ def first_detail_line(proc: subprocess.CompletedProcess[str], limit: int = 240) 
     return lines[0][:limit] if lines else f"exit {proc.returncode}"
 
 OWNED_GITHUB_ORGS = frozenset({"djbclark", "frdminc"})
-PROTECTED_APP_IDS = frozenset({"paseo", "hermes", "hermes-agent"})
+PROTECTED_APP_IDS = frozenset({"paseo", "@getpaseo/cli", "hermes", "hermes-agent"})
 LOCAL_CLAUDE_MARKETPLACES = frozenset({"local", "djbclark-ade", "macroscope-local"})
 
 _GITHUB_SSH_RE = re.compile(r"^(?:git@|ssh://git@)github\.com[:/](?P<owner>[^/]+)/(?P<repo>[^/\s#?]+?)(?:\.git)?/?$", re.I)
@@ -266,13 +266,15 @@ def load_fork_catalog(path: Path | None = None) -> ForkCatalog:
 
 
 def is_protected_app(name: str, catalog: ForkCatalog) -> tuple[bool, str]:
-    key = (name or "").strip().lower()
-    if not key:
+    raw = (name or "").strip().lower()
+    if not raw:
         return False, ""
-    if key in catalog.protected_apps:
-        return True, f"protected fork/app ({key})"
-    if key in catalog.component_ids or key in catalog.catalog_ids:
-        return True, f"listed in config/forks.toml ({key})"
+    key = _npm_pkg_name(raw)
+    for candidate in (raw, key):
+        if candidate in catalog.protected_apps:
+            return True, f"protected fork/app ({candidate})"
+        if candidate in catalog.component_ids or candidate in catalog.catalog_ids:
+            return True, f"listed in config/forks.toml ({candidate})"
     return False, ""
 
 

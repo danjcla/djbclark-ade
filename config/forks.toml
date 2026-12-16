@@ -11,7 +11,7 @@ fork = "https://github.com/frdminc/paseo"
 channel = "stable"
 strategy = "merge"
 compatibility_group = "paseo-runtime"
-catalog_ids = ["paseo"]
+catalog_ids = ["paseo", "@getpaseo/cli"]
 required_features = ["archive-target-identity", "pi-prompt-lifecycle", "plugin-compatibility"]
 
 [[component]]
