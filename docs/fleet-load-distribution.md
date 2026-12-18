@@ -712,6 +712,11 @@ bin/ade-sched --backend systemd render config/launchd/com.djbclark.ade-fleet-doc
 The same plist renders through the launchd backend on macOS. Leave the fleet
 frontier migration gated on #1412 and the host's doctor results.
 
+Operator approval, 2026-12-18 (`/steps`): the full job (`--all --fix --notify`)
+is chosen for vps-hub, mac and bigmac (`chosen = true` in `config/ade.toml`).
+Each host installs it from its own canonical checkout with
+`bin/ade-sched install config/launchd/com.djbclark.ade-fleet-doctor.plist --set "__STATE__=$HOME/.local/state/djbclark-ade/fleet-doctor-job"`.
+
 ## Memory-intensive placement (2026-12-19)
 
 > Tell djbclark-ade lead that it and all other projects via it (not via the lead, but via the system) should use bigmac for any memory-intensive work if it is available.
