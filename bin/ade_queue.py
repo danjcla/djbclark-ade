@@ -610,6 +610,14 @@ def cmd_split(repo: Path, source: str | None, suffix_dups: bool = False) -> int:
         for p in e.problems:
             print("ade-queue: " + p, file=sys.stderr)
         return EXIT_BAD
+    body_problems: list[str] = []
+    for sec in SECTIONS:
+        for id_, body in items[sec]:
+            body_problems.extend(check_body(body, "%s item %s" % (sec, id_)))
+    if body_problems:
+        for p in body_problems:
+            print("ade-queue: " + p, file=sys.stderr)
+        return EXIT_BAD
     qd.mkdir(parents=True, exist_ok=True)
     atomic_write(qd / "_header.md", header + "\n")
     count = 0

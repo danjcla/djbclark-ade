@@ -672,3 +672,26 @@ def test_bad_fragment_body_lines_rejected_uniformly(tmp_path, body, needle):
     assert rn.returncode == 1 and needle in rn.stderr, rn.stderr
     assert not list((repo_new / "docs" / "queue.d" / "carried").glob("2-*.md"))
 
+
+@pytest.mark.parametrize("extra_lines,needle", [
+    ("\n   second paragraph\n", "blank"),
+    ("   ---\n   after rule\n", "`---`"),
+])
+def test_split_rejects_bad_item_bodies_before_writing_fragments(tmp_path, extra_lines, needle):
+    repo = tmp_path / "split_bad"
+    (repo / "docs").mkdir(parents=True)
+    legacy = (
+        "# Queue\n\n"
+        "## Carried\n\n"
+        "1. **One**\n"
+        + extra_lines
+        + "\n## Stale\n\n"
+        "## Done\n\n"
+        "## Closed\n"
+    )
+    (repo / "docs" / "queue.md").write_text(legacy, encoding="utf-8")
+    rs = run("split", repo=repo)
+    assert rs.returncode == 1 and needle in rs.stderr, rs.stderr
+    assert not (repo / "docs" / "queue.d").exists()
+
+
