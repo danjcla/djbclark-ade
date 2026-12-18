@@ -143,7 +143,7 @@ def spacing_only(before, after):
          "unknown-markdown")
     old, new = before.split("\n"), after.split("\n")
     need(len(old) == len(new), "non-spacing-edit")
-    changes = [i for i, (a, b) in enumerate(zip(old, new)) if a != b]
+    changes = [i for i, (a, b) in enumerate(zip(old, new, strict=True)) if a != b]
     need(0 < len(changes) <= MAX_EDITED_LINES, "non-spacing-edit")
     need(set(changes) <= (prose(old) & prose(new)), "non-prose-edit")
     need(all(prose_tokens(old[i]) == prose_tokens(new[i]) for i in changes), "non-spacing-edit")

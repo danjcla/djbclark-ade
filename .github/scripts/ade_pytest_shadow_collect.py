@@ -105,8 +105,7 @@ class Collector:
                 # Same observed full invocation, before test results are known.
                 # The raw catalogue never leaves process memory.
                 self.before_run(session.config.rootpath, [item.nodeid for item in session.items])
-            except Exception:
-                # A broken optional predictor cannot change required pytest.
+            except Exception:  # noqa: BLE001 - optional predictor failure cannot change required pytest
                 pass
 
     def pytest_collectreport(self, report):

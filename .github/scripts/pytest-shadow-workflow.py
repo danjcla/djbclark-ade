@@ -70,9 +70,8 @@ def configure(env):
 
         reg = collector.Enrollment(meta, stage / "outcome.json", before_run)
         return stage, reg
-    except Exception:
-        # No extra output or exception details: optional setup cannot block
-        # the normal pytest call, and a missing record is not evidence.
+    except Exception:  # noqa: BLE001 - optional shadow setup cannot block normal pytest
+        # No extra output or exception details; a missing record is not evidence.
         return None
 
 
