@@ -372,7 +372,7 @@ HANDED_OFF_TO_LABEL = 'ade.handed_off_to'
 # cue (avoiding double-prefixing and preserving `Archived: true` if already archived).
 ABANDONED_PREFIX = 'ABANDONED '
 ABANDONED_SUFFIX = ' (never accepted)'
-LEAD_WINDOW = re.compile(r'LEAD [A-Za-z0-9][A-Za-z0-9._-]*')  # the current window name `ade-worker-run rename-lead` gives a lead
+LEAD_WINDOW = re.compile(r'LEAD [A-Za-z0-9][A-Za-z0-9._-]*(?: \(.+\))?')
 LEGACY_LEAD_WINDOW = re.compile(r'LEAD \S+ \(.+\)')  # historical 2026-11-14 lead window format
 # Matches `bin/ade_ws_names.py` (`REPO_RE` and `NAME_LIMIT`) so advised `rename-lead` flags are always accepted.
 WS_REPO_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
@@ -687,6 +687,26 @@ def build_rename_lead_command(record, row=None):
         else:
             argv.extend(['--window-middle', middle])
     return shlex.join(argv), repo, middle
+
+
+def shared_window_peers(agents, workspace, successor, predecessor):
+    """Independent live top-level tabs that share a successor's window."""
+    peers = set()
+    for agent in agents:
+        if not isinstance(agent, dict) or agent.get('workspaceId') != workspace:
+            continue
+        aid = agent.get('id')
+        if not isinstance(aid, str) or not aid or aid in (successor, predecessor):
+            continue
+        if agent.get('archived') is True or agent.get('background') is True or agent.get('archivedAt'):
+            continue
+        labels = agent.get('labels') if isinstance(agent.get('labels'), dict) else {}
+        if labels.get('paseo.parent-agent-id') or agent.get('parentAgentId'):
+            continue
+        if labels.get('ade.lead') in (successor, predecessor):
+            continue
+        peers.add(aid)
+    return sorted(peers)
 
 
 def role_ident(value):
@@ -4087,9 +4107,7 @@ class Service:
                     self.repoint_net_resume_plist(record, target)  # idempotent: a re-run after a failed write/reload retries it
                     self.retire_predecessor_name(record, target)  # a re-run after a failed or skipped-too-early rename retries it
                 self.record_repo_lead(record, target, source='finish')  # idempotent: updates repo-keyed lead record
-                if not is_cross_host_ft:
-                    self.advise_lead_window(record, target)
-                self.record_successor_location(record, target)
+                self.record_successor_location(record, target, advise_window=not is_cross_host_ft)
                 return record
             deadline = self.clock() + timeout
             refused_running = 0
@@ -4381,9 +4399,7 @@ class Service:
                 self.repoint_net_resume_plist(record, target)
                 self.retire_predecessor_name(record, target)
             self.record_repo_lead(record, target, source='finish')
-            if not is_cross_host_ft:
-                self.advise_lead_window(record, target)
-            self.record_successor_location(record, target)
+            self.record_successor_location(record, target, advise_window=not is_cross_host_ft)
             return record
 
     def capture_predecessor_transcript(self, record, target, *, refresh=False):
@@ -5063,10 +5079,20 @@ class Service:
         except (OSError, SessionError):
             return location
 
-    def record_successor_location(self, record, target):
+    def record_successor_location(self, record, target, *, advise_window=False):
         location = self.live_successor_location(record['successor'])
+        discovery = self.discover_successor_workspace(record, location)
+        requested = discovery['title'].get('requested')
+        if requested:
+            location = self.live_successor_location(record['successor'])
+            if (location['status'] == 'verified' and location['workspace_id'] == discovery['workspace_id']
+                    and location['window_name'] == requested):
+                discovery['title'] = {'status': 'verified', 'name': requested}
+        record['successor_workspace_discovery'] = discovery
         record['successor_location'] = location
         self.save(target, record)
+        if advise_window:
+            self.advise_lead_window(record, target, location=location)
         if location['status'] == 'verified':
             self.progress(
                 f"Successor on {location['computer']} → workspace {location['workspace_name']} "
@@ -5074,6 +5100,105 @@ class Service:
             )
         else:
             self.progress('Successor location unverified. Re-run finish to refresh live Paseo readback.')
+
+    def discover_successor_workspace(self, record, location):
+        """Pin the original verified window, respecting a later user unpin or move."""
+        prior = record.get('successor_workspace_discovery')
+        if not isinstance(prior, dict):
+            prior = {}
+        current_workspace = location['workspace_id']
+        workspace = prior.get('workspace_id') or current_workspace
+        prior_pin = prior.get('pin')
+        if not isinstance(prior_pin, dict):
+            prior_pin = {}
+        last_pinned_at = (prior_pin.get('pinned_at') if prior_pin.get('status') == 'verified'
+                          else prior_pin.get('last_verified_pinned_at'))
+        if not isinstance(last_pinned_at, str) or not last_pinned_at.strip():
+            last_pinned_at = None
+        history = {'last_verified_pinned_at': last_pinned_at} if last_pinned_at else {}
+        result = {'workspace_id': workspace}
+        if location['status'] != 'verified' or current_workspace != workspace:
+            reason = 'location-unverified' if location['status'] != 'verified' else 'successor-workspace-moved'
+            result['pin'] = {'status': 'unverified', 'reason': reason, **history}
+            result['title'] = {'status': 'skipped', 'reason': reason}
+            return result
+        try:
+            paseo = _load_sibling('ade_paseo_client')
+            # Resolve from the same local daemon home as the native handoff calls.
+            env = {key: value for key, value in self.env.items() if key != paseo.ENV_DAEMON_URL}
+            client = paseo.PaseoClient(paseo_home=self.home, env=env, timeout=3.0)
+            rows = client.list_workspaces(include_pin_state=True)
+            matches = [row for row in rows if isinstance(row, dict) and row.get('id') == workspace]
+            if len(matches) != 1:
+                raise SessionError('workspace missing or ambiguous in live registry')
+            row = matches[0]
+            if (row.get('name') != location['workspace_name'] or row.get('background') is not False
+                    or row.get('archivingAt') or row.get('archivedAt')):
+                raise SessionError('workspace changed or is no longer active')
+        except Exception as error:  # noqa: BLE001 - optional discovery must not fail finish
+            unavailable = {'status': 'unverified', 'reason': bounded(error, MESSAGE_LIMIT)}
+            return {'workspace_id': workspace, 'pin': {**unavailable, **history}, 'title': unavailable}
+
+        try:
+            pinned_at = row['pinnedAt']
+            if pinned_at is None and last_pinned_at:
+                result['pin'] = {'status': 'unpinned', **history}
+            else:
+                if pinned_at is None:
+                    pinned_at = client.set_workspace_pinned(workspace)
+                if not isinstance(pinned_at, str) or not pinned_at.strip():
+                    raise SessionError('workspace pin readback unavailable')
+                result['pin'] = {'status': 'verified', 'pinned_at': pinned_at}
+        except Exception as error:  # noqa: BLE001 - pin support varies across daemons
+            result['pin'] = {'status': 'unverified', 'reason': bounded(error, MESSAGE_LIMIT), **history}
+
+        try:
+            result['title'] = self.subtitle_successor_workspace(record, location, row)
+        except Exception as error:  # noqa: BLE001 - optional subtitle must not fail finish
+            result['title'] = {'status': 'unverified', 'reason': bounded(error, MESSAGE_LIMIT)}
+        return result
+
+    def subtitle_successor_workspace(self, record, location, descriptor):
+        """Use the native title lock, exact workspace identity and independent peer census."""
+        successor = record['successor']
+        lead = record.get('repo_lead')
+        if not isinstance(lead, dict) or lead.get('status') != 'recorded' or lead.get('lead') != successor:
+            return {'status': 'skipped', 'reason': 'not-repo-lead'}
+        repo = _load_sibling('ade_lead_of').validate_repo(lead['repo'])
+        generic = f'LEAD {repo}'
+        if descriptor.get('title') != generic or descriptor.get('name') != generic:
+            return {'status': 'skipped', 'reason': 'not-generic-title'}
+        if descriptor.get('titleSource') != 'automation':
+            return {'status': 'skipped', 'reason': 'automation-title-unverified'}
+        identity = record.get('identity')
+        middle = advise_window_middle(record, repo=repo)
+        if middle is None or identity['title'] != location['tab_name']:
+            return {'status': 'skipped', 'reason': 'current-work-unverified'}
+
+        workspace = location['workspace_id']
+        agents = self.native('agent', 'ls', '-g')
+        if not isinstance(agents, list) or not all(isinstance(row, dict) for row in agents):
+            raise SessionError('live agent roster unavailable')
+        owners = [row for row in agents if row.get('id') == successor]
+        if len(owners) != 1 or owners[0].get('workspaceId') != workspace:
+            raise SessionError('successor workspace changed before subtitle')
+        if shared_window_peers(agents, workspace, successor, record.get('predecessor')):
+            return {'status': 'skipped', 'reason': 'shared-window'}
+
+        # A fresh provenance check avoids overwriting a newer title. The supporting daemon also
+        # refuses an automation rename of a user title atomically, without --force-user-title.
+        rows = self.native('workspace', 'ls')
+        matches = [row for row in rows if isinstance(row, dict) and row.get('workspaceId') == workspace]
+        if (len(matches) != 1 or matches[0].get('name') != generic or matches[0].get('titleSource') != 'automation'
+                or matches[0].get('background') is not False):
+            return {'status': 'skipped', 'reason': 'generic-ownership-changed'}
+        title = f'{generic} ({middle})'
+        result = {'status': 'unverified', 'requested': title, 'reason': 'title-readback-mismatch'}
+        try:
+            self.native('workspace', 'rename', workspace, title)
+        except SessionError as error:
+            result['reason'] = bounded(error, MESSAGE_LIMIT)
+        return result
 
     def successor_workspace(self, record):
         """The workspace id of the successor's own window, or None when it cannot be told.
@@ -5092,8 +5217,8 @@ class Service:
             pass
         return None
 
-    def advise_lead_window(self, record, target):
-        """Observe the successor's own window name and print the exact `rename-lead` command when it is not `LEAD <repo> (<work>)`.
+    def advise_lead_window(self, record, target, *, location=None):
+        """Advise `rename-lead` when the successor window lacks a valid lead title.
 
         Observe and advise only: `ade-worker-run rename-lead` resolves the window from the calling lead's agent record and holds its own
         lock, and the name is the operator's sidebar. Two deterministic guards prevent advising a rename for non-lead successors
@@ -5106,7 +5231,10 @@ class Service:
         read-only, never fails finish, recomputed on every run."""
         info = {'state': 'unknown'}
         try:
-            workspace = self.successor_workspace(record)
+            if location is not None and location['status'] == 'verified':
+                workspace = location['workspace_id']
+            else:
+                workspace = self.successor_workspace(record)
             rows = self.native('workspace', 'ls') if workspace else None
             row = next((r for r in rows if isinstance(r, dict) and r.get('workspaceId') == workspace), None) \
                 if isinstance(rows, list) else None
@@ -5162,23 +5290,9 @@ class Service:
             def skip_reason_for_shared_window(wks):
                 if not wks:
                     return None
-                peers = []
-                for agent in live_agents():
-                    if not isinstance(agent, dict) or agent.get('workspaceId') != wks:
-                        continue
-                    aid = agent.get('id')
-                    if not isinstance(aid, str) or not aid or aid in (successor, predecessor):
-                        continue
-                    if agent.get('archived') is True or agent.get('background') is True:
-                        continue
-                    alabels = agent.get('labels') if isinstance(agent.get('labels'), dict) else {}
-                    if alabels.get('paseo.parent-agent-id') or agent.get('parentAgentId'):
-                        continue
-                    if alabels.get('ade.lead') in (successor, predecessor):
-                        continue
-                    peers.append(aid)
+                peers = shared_window_peers(live_agents(), wks, successor, predecessor)
                 if peers:
-                    return {'state': 'skipped', 'reason': 'shared-window', 'peer_agents': sorted(set(peers))[:8]}
+                    return {'state': 'skipped', 'reason': 'shared-window', 'peer_agents': peers[:8]}
                 return None
 
             if workspace is None:
