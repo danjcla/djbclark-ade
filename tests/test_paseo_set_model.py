@@ -79,7 +79,14 @@ export function createHostClient(connection, config = {}) {
     },
     async fetchAgents(opts) {
       fs.appendFileSync(D + "/calls.log", JSON.stringify({ fetchAgents: opts }) + "\\n");
-      return { entries: load().map((agent) => ({ agent })), pageInfo: { hasMore: false } };
+      if (fs.existsSync(D + "/pages.json")) {
+        const pages = JSON.parse(fs.readFileSync(D + "/pages.json", "utf8"));
+        const key = opts?.cursor ?? "";
+        const resp = pages[key];
+        if (!resp) throw new Error("unexpected cursor: " + JSON.stringify(opts?.cursor));
+        return resp;
+      }
+      return { entries: load().map((agent) => ({ agent })), pageInfo: {} };
     },
     async setAgentModel(id, model) {
       fs.appendFileSync(D + "/calls.log", JSON.stringify({ setAgentModel: [id, model] }) + "\\n");
@@ -524,6 +531,52 @@ class TestNodeHalf(unittest.TestCase):
         self.assertTrue(connects[0]["clientId"].startswith("paseo-set-model-"))
         self.assertEqual(connects[1]["connection"], "wss://remote.example:7263")
         self.assertEqual(connects[2]["connection"], "wss://remote.example:7263")
+
+    def test_bundled_cli_list_paginates_next_cursor_without_has_more(self):
+        bundled_dist = _make_bundled_layout(self.root / "bundled-paged" / "@getpaseo")
+        (self.daemon / "pages.json").write_text(json.dumps({
+            "": {
+                "entries": [{"agent": AGENTS[0]}, {"agent": AGENTS[1]}],
+                "pageInfo": {"nextCursor": "cursor-2"},
+            },
+            "cursor-2": {
+                "entries": [{"agent": AGENTS[2]}],
+                "pageInfo": {},
+            },
+        }))
+        r = self.run_cli("list", "--json", "--host", "wss://remote.example:7263", dist=bundled_dist)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = json.loads(r.stdout)
+        self.assertEqual([row["id"] for row in rows], [a["id"] for a in AGENTS])
+        calls = [json.loads(x)["fetchAgents"] for x in (self.daemon / "calls.log").read_text().splitlines()]
+        expected_filter = {"includeArchived": True, "includeBackground": True}
+        self.assertEqual(calls, [
+            {"filter": expected_filter},
+            {"filter": expected_filter, "cursor": "cursor-2"},
+        ])
+
+    def test_bundled_cli_list_stops_on_repeated_cursor_loop(self):
+        bundled_dist = _make_bundled_layout(self.root / "bundled-loop" / "@getpaseo")
+        (self.daemon / "pages.json").write_text(json.dumps({
+            "": {
+                "entries": [{"agent": AGENTS[0]}],
+                "pageInfo": {"nextCursor": "cursor-loop"},
+            },
+            "cursor-loop": {
+                "entries": [{"agent": AGENTS[1]}],
+                "pageInfo": {"nextCursor": "cursor-loop"},
+            },
+        }))
+        r = self.run_cli("list", "--json", "--host", "wss://remote.example:7263", dist=bundled_dist)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = json.loads(r.stdout)
+        self.assertEqual([row["id"] for row in rows], [AGENTS[0]["id"], AGENTS[1]["id"]])
+        calls = [json.loads(x)["fetchAgents"] for x in (self.daemon / "calls.log").read_text().splitlines()]
+        expected_filter = {"includeArchived": True, "includeBackground": True}
+        self.assertEqual(calls, [
+            {"filter": expected_filter},
+            {"filter": expected_filter, "cursor": "cursor-loop"},
+        ])
 
     def test_bundled_cli_rejects_ambiguous_home_and_host_env_without_flag(self):
         bundled_dist = _make_bundled_layout(self.root / "bundled-ambig" / "@getpaseo")

@@ -194,10 +194,10 @@ async function listAllAgents(c, classic) {
     const payload = await c.fetchAgents(cursor ? { filter, cursor } : { filter });
     const entries = Array.isArray(payload?.entries) ? payload.entries : [];
     for (const entry of entries) all.push(entry?.agent ?? entry);
-    const next = payload?.pageInfo?.hasMore ? payload?.pageInfo?.nextCursor : undefined;
-    if (!next || seenCursors.has(next)) break;
-    seenCursors.add(next);
-    cursor = next;
+    const nextCursor = payload?.pageInfo?.nextCursor || payload?.nextCursor;
+    if (typeof nextCursor !== "string" || nextCursor.length === 0 || seenCursors.has(nextCursor)) break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
   return all;
 }
