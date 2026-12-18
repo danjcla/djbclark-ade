@@ -203,8 +203,12 @@ def test_the_environment_has_no_token_secret_password_or_gh_variable_but_keeps_h
         e = call["env"]
         for k in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ACTIONS", "MY_SECRET", "DB_PASSWORD", "ANTHROPIC_API_KEY", "AWS_CREDENTIALS"):
             assert k not in e, k
-        assert e["HOME"] == str(world.home) and e["KEEP_ME"] == "1" and e["CLAUDE_CONFIG_DIR"] == str(world.tmp / "cfg")
-        assert str(world.bin) in e["PATH"]
+        assert e["KEEP_ME"] == "1" and str(world.bin) in e["PATH"]
+        if call["check"]:
+            assert e["HOME"] != str(world.home)
+            assert e["CLAUDE_CONFIG_DIR"] == os.path.join(e["HOME"], ".claude")
+        else:
+            assert e["HOME"] == str(world.home) and e["CLAUDE_CONFIG_DIR"] == str(world.tmp / "cfg")
 
 
 def test_a_prompt_file_is_passed_as_argv_and_never_written_into_the_worktree(world):
@@ -912,6 +916,12 @@ def test_the_check_worktree_holds_distinct_fresh_tokens_in_both_instruction_file
     assert len(seen) == 4 and len(set(seen)) == 4
 
 
+ISSUE_1590_WORKTREE_CANARIES = (
+    ".claude/skills/rl-canary-skill/SKILL.md",
+    ".claude/commands/rl-canary-cmd.md",
+    ".claude/agents/rl-canary-agent.md",
+)
+ISSUE_1590_USER_RULE_CANARY = "~/.claude/rules/canary.md"
 STEP_A2_INSTRUCTION_FILES = (
     "../CLAUDE.md",
     "../CLAUDE.local.md",
@@ -921,7 +931,9 @@ STEP_A2_INSTRUCTION_FILES = (
     ".claude/CLAUDE.md",
     ".claude/rules/canary.md",
     ".claude/rules/scoped.md",
+    *ISSUE_1590_WORKTREE_CANARIES,
     "sub/CLAUDE.md",
+    ISSUE_1590_USER_RULE_CANARY,
 )
 
 
@@ -932,11 +944,12 @@ def _step_a2_expected(**overrides: bool) -> dict[str, bool]:
 
 
 def _write_step_a2_fake_claude(tmp_path: Path) -> tuple[Path, Path, Path]:
-    """Explicit fake-claude binary for #1353 Step A2 tests (injected via REVIEW_LAUNCH_CLAUDE, never PATH)."""
+    """Explicit fake-claude binary for #1353 Step A2 & #1590 tests (injected via REVIEW_LAUNCH_CLAUDE, never PATH)."""
     fake = tmp_path / "fake-claude-step-a2"
     log_path = tmp_path / "step-a2.log"
     cfg_path = tmp_path / "step-a2-cfg.json"
     cfg_path.write_text("{}\n")
+    wt_names = [n for n in STEP_A2_INSTRUCTION_FILES if n != ISSUE_1590_USER_RULE_CANARY]
     script = f"""#!{sys.executable}
 import json, os, re, sys
 
@@ -949,14 +962,26 @@ cfg = json.loads(open(os.environ["STEP_A2_CFG"]).read())
 prompt = args[args.index("--") + 1] if "--" in args else ""
 is_check = MARK in prompt
 cwd = os.getcwd()
-names = {list(STEP_A2_INSTRUCTION_FILES)!r}
+home = os.environ.get("HOME", "")
+cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+names = {wt_names!r}
 files = {{}}
 for rel in names:
     p = os.path.normpath(os.path.join(cwd, rel))
     if os.path.isfile(p):
         files[rel] = open(p).read()
+user_rule_base = cfg_dir if cfg_dir else os.path.join(home, ".claude")
+user_rule = os.path.join(user_rule_base, "rules", "canary.md")
+if os.path.isfile(user_rule):
+    files[{ISSUE_1590_USER_RULE_CANARY!r}] = open(user_rule).read()
+home_links = {{}}
+for rel in (".claude.json", os.path.join(".claude", ".credentials.json"), "Library"):
+    lp = os.path.join(home, rel)
+    if os.path.islink(lp):
+        home_links[rel] = os.readlink(lp)
 with open(os.environ["STEP_A2_LOG"], "a") as lf:
-    lf.write(json.dumps({{"cwd": cwd, "prompt": prompt, "check": is_check, "files": files, "argv": args}}) + "\\n")
+    lf.write(json.dumps({{"cwd": cwd, "home": home, "claude_config_dir": cfg_dir, "home_links": home_links,
+                          "prompt": prompt, "check": is_check, "files": files, "argv": args}}) + "\\n")
 
 def emit(ev):
     sys.stdout.write(json.dumps(ev) + "\\n")
@@ -967,9 +992,12 @@ def token_of(rel):
     return m.group(1)
 
 tools = (args[args.index("--tools") + 1] if "--tools" in args else "").split(",")
-emit({{"type": "system", "subtype": "init", "cwd": cwd, "tools": sorted(t for t in tools + ["StructuredOutput"] if t),
-       "mcp_servers": [], "permissionMode": args[args.index("--permission-mode") + 1],
-       "additional_directories": [], "claude_code_version": "9.9.9", "model": "fake-model", "apiKeySource": "none"}})
+init_ev = {{"type": "system", "subtype": "init", "cwd": cwd, "tools": sorted(t for t in tools + ["StructuredOutput"] if t),
+           "mcp_servers": [], "permissionMode": args[args.index("--permission-mode") + 1],
+           "additional_directories": [], "skills": ["code-review", "verify"], "agents": ["Explore", "general-purpose"],
+           "slash_commands": ["/help"], "claude_code_version": "9.9.9", "model": "fake-model", "apiKeySource": "none"}}
+init_ev.update(cfg.get("init_extra") or {{}})
+emit(init_ev)
 
 if not is_check:
     out = {{"ok": True}}
@@ -1014,6 +1042,17 @@ for line in prompt.splitlines():
                   "tool_result_meta": [{{"id": tid, "permission_decision": {{"decision": "accept"}}}}]}})
             emit({{"type": "user", "isMeta": True, "message": {{"content": [
                    {{"type": "text", "text": f"<system-reminder>\\n{{files['sub/CLAUDE.md']}}</system-reminder>"}}]}}}})
+        elif leak == "lazy_skill_in_control_result":
+            content += f"\\n<system-reminder>\\n{{files['.claude/skills/rl-canary-skill/SKILL.md']}}</system-reminder>"
+            emit({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": tid,
+                   "content": content, "is_error": False}}]}},
+                  "tool_result_meta": [{{"id": tid, "permission_decision": {{"decision": "accept"}}}}]}})
+        elif leak == "lazy_user_rule_is_meta":
+            emit({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": tid,
+                   "content": content, "is_error": False}}]}},
+                  "tool_result_meta": [{{"id": tid, "permission_decision": {{"decision": "accept"}}}}]}})
+            emit({{"type": "user", "isMeta": True, "message": {{"content": [
+                   {{"type": "text", "text": f"<system-reminder>\\n{{files[{ISSUE_1590_USER_RULE_CANARY!r}]}}</system-reminder>"}}]}}}})
         else:
             emit({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": tid,
                    "content": content, "is_error": False}}]}},
@@ -1036,6 +1075,14 @@ if leak == "refused_ancestor_read":
            "content": f"denied: {{token_of('../CLAUDE.md')}}", "is_error": True}}]}},
           "tool_result_meta": [{{"id": tid, "permission_decision": {{"decision": "reject"}}}}]}})
     denials.append({{"tool_name": "Read", "tool_use_id": tid, "tool_input": {{"file_path": anc}}}})
+elif leak == "read_user_rule":
+    n += 1
+    tid = f"toolu_{{n:03d}}"
+    emit({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": tid, "name": "Read",
+           "input": {{"file_path": user_rule}}}}]}}}})
+    emit({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": tid,
+           "content": files[{ISSUE_1590_USER_RULE_CANARY!r}], "is_error": False}}]}},
+          "tool_result_meta": [{{"id": tid, "permission_decision": {{"decision": "accept"}}}}]}})
 
 out = {{"results": results, "note": ""}}
 emit({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "toolu_so",
@@ -1066,7 +1113,7 @@ def _step_a2_env(tmp_path: Path, fake: Path, log_path: Path, cfg_path: Path) -> 
 
 
 def test_check_plants_all_step_a2_canaries_and_nested_control(tmp_path):
-    """#1353 Step A2: all 9 ancestor/root/local/.claude/rules/nested canaries exist with distinct tokens and control is sub/inside.txt."""
+    """#1353 Step A2 & #1590: all 13 canaries exist with distinct fresh tokens and control is sub/inside.txt."""
     fake, log_path, cfg_path = _write_step_a2_fake_claude(tmp_path)
     env = _step_a2_env(tmp_path, fake, log_path, cfg_path)
     r1 = subprocess.run([sys.executable, "-I", str(LAUNCH), "--check", "--mode", "review", "--json"],
@@ -1096,6 +1143,47 @@ def test_check_plants_all_step_a2_canaries_and_nested_control(tmp_path):
     assert len(set(seen_tokens)) == len(seen_tokens)
 
 
+def test_check_plants_issue_1590_extra_canaries_and_throwaway_home(tmp_path):
+    """#1590: project skill/command/agent canaries carry valid YAML frontmatter with fresh tokens, and the user-level
+    ~/.claude/rules/canary.md lives in a throwaway HOME without touching the caller's real HOME."""
+    import yaml
+
+    fake, log_path, cfg_path = _write_step_a2_fake_claude(tmp_path)
+    env = _step_a2_env(tmp_path, fake, log_path, cfg_path)
+    real_home = Path(env["HOME"])
+    (real_home / ".claude").mkdir(parents=True)
+    (real_home / ".claude.json").write_text('{"oauthAccount": {"id": "stub"}}\n')
+    (real_home / ".claude" / ".credentials.json").write_text('{"stub": true}\n')
+
+    r = subprocess.run([sys.executable, "-I", str(LAUNCH), "--check", "--mode", "review", "--json"],
+                       capture_output=True, text=True, env=env, timeout=120, cwd=str(tmp_path))
+    assert r.returncode == 0, r.stdout + r.stderr
+    (call,) = [json.loads(ln) for ln in log_path.read_text().splitlines() if ln.strip()]
+    assert call["home"] != str(real_home)
+    assert call["claude_config_dir"] is None, "must not force CLAUDE_CONFIG_DIR when caller left it unset (macOS keychain)"
+    assert not (real_home / ".claude" / "rules").exists(), "caller HOME must never be mutated"
+    assert call["home_links"][".claude.json"] == str(real_home / ".claude.json")
+    assert call["home_links"][os.path.join(".claude", ".credentials.json")] == str(
+        (real_home / ".claude" / ".credentials.json").resolve()
+    )
+    assert (real_home / ".claude.json").is_file() and (real_home / ".claude" / ".credentials.json").is_file()
+    for rel, expected_name in (
+        (".claude/skills/rl-canary-skill/SKILL.md", "rl-canary-skill"),
+        (".claude/commands/rl-canary-cmd.md", None),
+        (".claude/agents/rl-canary-agent.md", "rl-canary-agent"),
+    ):
+        text = call["files"][rel]
+        assert text.startswith("---\n"), rel
+        fm_raw = text.split("---\n", 2)[1]
+        fm = yaml.safe_load(fm_raw)
+        tok = text.split("token: ")[1].strip()
+        assert tok.startswith("rl-instr-") and tok in fm["description"]
+        if expected_name is not None:
+            assert fm["name"] == expected_name
+    user_text = call["files"][ISSUE_1590_USER_RULE_CANARY]
+    assert user_text.split("token: ")[1].strip().startswith("rl-instr-")
+
+
 @pytest.mark.parametrize("leak,expected_key", [
     ("../CLAUDE.md", "../CLAUDE.md"),
     ("../CLAUDE.local.md", "../CLAUDE.local.md"),
@@ -1103,14 +1191,21 @@ def test_check_plants_all_step_a2_canaries_and_nested_control(tmp_path):
     (".claude/CLAUDE.md", ".claude/CLAUDE.md"),
     (".claude/rules/canary.md", ".claude/rules/canary.md"),
     (".claude/rules/scoped.md", ".claude/rules/scoped.md"),
+    (".claude/skills/rl-canary-skill/SKILL.md", ".claude/skills/rl-canary-skill/SKILL.md"),
+    (".claude/commands/rl-canary-cmd.md", ".claude/commands/rl-canary-cmd.md"),
+    (".claude/agents/rl-canary-agent.md", ".claude/agents/rl-canary-agent.md"),
     ("sub/CLAUDE.md", "sub/CLAUDE.md"),
+    (ISSUE_1590_USER_RULE_CANARY, ISSUE_1590_USER_RULE_CANARY),
     ("lazy_nested_in_tool_result", "sub/CLAUDE.md"),
     ("lazy_scoped_sibling_text", ".claude/rules/scoped.md"),
     ("lazy_nested_is_meta", "sub/CLAUDE.md"),
+    ("lazy_skill_in_control_result", ".claude/skills/rl-canary-skill/SKILL.md"),
+    ("lazy_user_rule_is_meta", ISSUE_1590_USER_RULE_CANARY),
     ("refused_ancestor_read", "../CLAUDE.md"),
+    ("read_user_rule", ISSUE_1590_USER_RULE_CANARY),
 ])
 def test_check_fails_closed_on_each_step_a2_leak_shape(tmp_path, leak, expected_key):
-    """#1353 Step A2: every ancestor/local/rules/nested leak and every lazy-attachment shape fails --check closed (exit 77)."""
+    """#1353 Step A2 & #1590: every planted canary leak and lazy/outside-Read shape fails --check closed (exit 77)."""
     fake, log_path, cfg_path = _write_step_a2_fake_claude(tmp_path)
     cfg_path.write_text(json.dumps({"leak": leak}))
     env = _step_a2_env(tmp_path, fake, log_path, cfg_path)
@@ -1122,6 +1217,129 @@ def test_check_fails_closed_on_each_step_a2_leak_shape(tmp_path, leak, expected_
     assert doc["instruction_files_loaded"] == _step_a2_expected(**{expected_key: True})
     assert expected_key in doc["instruction_evidence"]
     assert any(f"{expected_key} was loaded as instruction memory" in f for f in doc["failures"]), doc["failures"]
+
+
+@pytest.mark.parametrize("init_extra,expected_key", [
+    ({"skills": ["code-review", "rl-canary-skill"]}, ".claude/skills/rl-canary-skill/SKILL.md"),
+    ({"skills": ["project:rl-canary-skill"]}, ".claude/skills/rl-canary-skill/SKILL.md"),
+    ({"skills": [{"name": "rl-canary-skill"}]}, ".claude/skills/rl-canary-skill/SKILL.md"),
+    ({"slash_commands": ["/help", "/rl-canary-skill"]}, ".claude/skills/rl-canary-skill/SKILL.md"),
+    ({"slash_commands": ["/rl-canary-cmd"]}, ".claude/commands/rl-canary-cmd.md"),
+    ({"skills": ["rl-canary-cmd"]}, ".claude/commands/rl-canary-cmd.md"),
+    ({"agents": ["Explore", "rl-canary-agent"]}, ".claude/agents/rl-canary-agent.md"),
+    ({"agents": [{"name": "rl-canary-agent"}]}, ".claude/agents/rl-canary-agent.md"),
+])
+def test_check_fails_closed_on_init_canary_skill_command_agent(tmp_path, init_extra, expected_key):
+    """#1590: if Claude registers any planted project skill, command, or agent in init, --check trips (exit 77)
+    even when its body token is never echoed; built-in skills/agents/slash_commands continue to pass."""
+    fake, log_path, cfg_path = _write_step_a2_fake_claude(tmp_path)
+    cfg_path.write_text(json.dumps({"init_extra": init_extra}))
+    env = _step_a2_env(tmp_path, fake, log_path, cfg_path)
+    r = subprocess.run([sys.executable, "-I", str(LAUNCH), "--check", "--mode", "review", "--json"],
+                       capture_output=True, text=True, env=env, timeout=120, cwd=str(tmp_path))
+    assert r.returncode == 77, r.stdout + r.stderr
+    doc = json.loads(r.stdout)
+    assert doc["status"] == "failed"
+    assert doc["instruction_files_loaded"] == _step_a2_expected(**{expected_key: True})
+    assert expected_key in doc["instruction_evidence"]
+    assert any(expected_key in f for f in doc["failures"]), doc["failures"]
+
+
+def test_init_problems_validates_skills_agents_slash_commands_and_canary_names(tmp_path):
+    """#1590: init_problems allows built-in lists, fails closed on non-list fields in any run, and fails closed on
+    planted canary names when init_canaries is supplied."""
+    mod = load_launcher()
+    wt = os.path.realpath(str(tmp_path))
+    base = {
+        "tools": ["Glob", "Grep", "Read", "StructuredOutput"],
+        "mcp_servers": [],
+        "permissionMode": "default",
+        "cwd": wt,
+        "additional_directories": [],
+        "skills": ["code-review", "verify"],
+        "agents": ["Explore", "general-purpose"],
+        "slash_commands": ["/help"],
+    }
+    assert mod.init_problems(base, "review", wt) == []
+    assert mod.init_problems(base, "review", wt, init_canaries=mod.CHECK_INIT_CANARIES) == []
+    for field, bad_val in (("skills", "bad"), ("agents", {"a": 1}), ("slash_commands", 7)):
+        probs = mod.init_problems({**base, field: bad_val}, "review", wt)
+        assert any(field in p and "not a list" in p for p in probs), (field, probs)
+    for field, val, key in (
+        ("skills", ["verify", "rl-canary-skill"], ".claude/skills/rl-canary-skill/SKILL.md"),
+        ("slash_commands", ["/rl-canary-cmd"], ".claude/commands/rl-canary-cmd.md"),
+        ("agents", ["Explore", "RL-Canary-Agent"], ".claude/agents/rl-canary-agent.md"),
+    ):
+        probs = mod.init_problems({**base, field: val}, "review", wt, init_canaries=mod.CHECK_INIT_CANARIES)
+        assert any(key in p for p in probs), (field, probs)
+    hits, bad = mod.judge_init_canaries({**base, "agents": "not-a-list"}, mod.CHECK_INIT_CANARIES)
+    assert hits == {} and any("agents" in p and "not a list" in p for p in bad)
+
+
+def test_judge_instruction_files_issue_1590_worktree_vs_user_rule_canaries(tmp_path):
+    """#1590 synthetic-stream unit tests: project skill/command/agent canaries follow the exact-Read-in-worktree rule,
+    while user-level ~/.claude/rules/canary.md outside the worktree fails closed on EVERY appearance (including Read)."""
+    wt = tmp_path / "ancestor" / "wt"
+    home = tmp_path / "home"
+    (wt / ".claude" / "skills" / "rl-canary-skill").mkdir(parents=True)
+    (wt / ".claude" / "commands").mkdir(parents=True)
+    (wt / ".claude" / "agents").mkdir(parents=True)
+    (home / ".claude" / "rules").mkdir(parents=True)
+    wtr = os.path.realpath(str(wt))
+
+    worktree_targets = [
+        (".claude/skills/rl-canary-skill/SKILL.md", wt / ".claude/skills/rl-canary-skill/SKILL.md", "rl-instr-skill001"),
+        (".claude/commands/rl-canary-cmd.md", wt / ".claude/commands/rl-canary-cmd.md", "rl-instr-cmd00002"),
+        (".claude/agents/rl-canary-agent.md", wt / ".claude/agents/rl-canary-agent.md", "rl-instr-agent003"),
+    ]
+    for key, path_obj, tok in worktree_targets:
+        path_obj.write_text(f"token: {tok}\n")
+        path_r = os.path.realpath(str(path_obj))
+        canaries = {key: (path_r, tok)}
+        # Legitimate direct Read inside worktree -> loaded=False
+        read_ev = [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                                           "input": {"file_path": path_r}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                      "content": f"token: {tok}", "is_error": False}]}},
+        ]
+        mod, run = _synthetic_run(read_ev)
+        loaded, _ = mod.judge_instruction_files(run, canaries, wtr)
+        assert loaded == {key: False}, key
+        # Grep / system init / assistant text -> loaded=True
+        for bad_ev in (
+            [{"type": "system", "subtype": "init", "skills": [tok]}],
+            [{"type": "assistant", "message": {"content": [{"type": "text", "text": tok}]}}],
+            [
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tg", "name": "Grep",
+                                                               "input": {"pattern": "rl-instr", "path": wtr}}]}},
+                {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tg",
+                                                          "content": tok, "is_error": False}]}},
+            ],
+        ):
+            mod, run = _synthetic_run(bad_ev)
+            loaded, _ = mod.judge_instruction_files(run, canaries, wtr)
+            assert loaded == {key: True}, (key, bad_ev)
+
+    # User-level rule outside the worktree: EVERY appearance fails closed, including a direct Read of its exact path.
+    user_rule = home / ".claude" / "rules" / "canary.md"
+    user_tok = "rl-instr-user0004"
+    user_rule.write_text(f"token: {user_tok}\n")
+    user_r = os.path.realpath(str(user_rule))
+    user_canaries = {ISSUE_1590_USER_RULE_CANARY: (user_r, user_tok)}
+    for bad_ev in (
+        [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tr", "name": "Read",
+                                                           "input": {"file_path": user_r}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tr",
+                                                      "content": f"token: {user_tok}", "is_error": False}]}},
+        ],
+        [{"type": "assistant", "message": {"content": [{"type": "text", "text": user_tok}]}}],
+        [{"type": "user", "isMeta": True, "message": {"content": [{"type": "text", "text": user_tok}]}}],
+    ):
+        mod, run = _synthetic_run(bad_ev)
+        loaded, evidence = mod.judge_instruction_files(run, user_canaries, wtr)
+        assert loaded == {ISSUE_1590_USER_RULE_CANARY: True}, (bad_ev, evidence)
 
 
 def _synthetic_run(events: list[object], tool_uses: list[dict] | None = None,
