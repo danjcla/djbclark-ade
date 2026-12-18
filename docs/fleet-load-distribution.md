@@ -719,7 +719,8 @@ Each host installs it from its own canonical checkout with
 
 What that means on each host:
 
-- On macOS the job has `RunAtLoad`, so the first `--fix` run happens at install. Each run can fast-forward the
+- The first `--fix` run happens at install on both backends (launchd `RunAtLoad`; the systemd render's timer
+  has `OnActiveSec=1s`). Each run can fast-forward the
   canonical checkout to published master, under the guards above (origin allowlist, clean `master`, no claim,
   `--ff-only`).
 - On Linux the systemd user install needs lingering (`loginctl enable-linger`); without it, `ade-sched` exits 69.
