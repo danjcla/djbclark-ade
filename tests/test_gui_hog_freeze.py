@@ -1417,3 +1417,91 @@ def test_ops_info_distinguishes_gone_pid_from_ps_error(monkeypatch):
     monkeypatch.setattr(gf.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 2, "", ""))
     with pytest.raises(OSError, match="exit 2"):
         gf.Ops(my_uid=ME).info([4242])
+
+
+# ---- issue #1577 (#1563 follow-up): Linux Ops.info procfs error handling ----------------------------------------------------------------------
+def test_ops_info_linux_distinguishes_enoent_from_procfs_read_errors(monkeypatch):
+    import errno
+    orig_read_text = Path.read_text
+    orig_stat = gf.os.stat
+    monkeypatch.setattr(gf.os.path, "isdir", lambda p: p == "/proc/self")
+    monkeypatch.setattr(gf.gh, "kernel_exe", lambda pid: "/bin/fake")
+
+    # ENOENT and ESRCH mean the process is gone (omitted from result).
+    for exc in (FileNotFoundError(errno.ENOENT, "No such file or directory", "/proc/4242/stat"),
+                ProcessLookupError(errno.ESRCH, "No such process")):
+        def read_gone(self, *a, _exc=exc, **kw):
+            if str(self) == "/proc/4242/stat":
+                raise _exc
+            return orig_read_text(self, *a, **kw)
+        monkeypatch.setattr(Path, "read_text", read_gone)
+        assert gf.Ops(my_uid=ME).info([4242]) == {}
+
+    # EACCES / PermissionError and EIO must raise OSError, never silently read as gone.
+    for exc in (PermissionError(errno.EACCES, "Permission denied", "/proc/4242/stat"),
+                OSError(errno.EIO, "Input/output error", "/proc/4242/stat")):
+        def read_err(self, *a, _exc=exc, **kw):
+            if str(self) == "/proc/4242/stat":
+                raise _exc
+            return orig_read_text(self, *a, **kw)
+        monkeypatch.setattr(Path, "read_text", read_err)
+        with pytest.raises(OSError):
+            gf.Ops(my_uid=ME).info([4242])
+
+    # os.stat("/proc/<pid>") EACCES also raises OSError, while ENOENT after stat read still counts as gone.
+    valid_stat = "4242 (fake) T 1 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 123456 0 0\n"
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: valid_stat if str(self) == "/proc/4242/stat" else orig_read_text(self, *a, **kw))
+    monkeypatch.setattr(gf.os, "stat", lambda p, *a, **kw: (_ for _ in ()).throw(PermissionError(errno.EACCES, "Permission denied"))
+                        if str(p) == "/proc/4242" else orig_stat(p, *a, **kw))
+    with pytest.raises(OSError):
+        gf.Ops(my_uid=ME).info([4242])
+
+    monkeypatch.setattr(gf.os, "stat", lambda p, *a, **kw: (_ for _ in ()).throw(FileNotFoundError(errno.ENOENT, "No such file or directory"))
+                        if str(p) == "/proc/4242" else orig_stat(p, *a, **kw))
+    assert gf.Ops(my_uid=ME).info([4242]) == {}
+
+    # Unparseable /proc/<pid>/stat raises OSError instead of treating the pid as gone.
+    monkeypatch.setattr(gf.os, "stat", lambda p, *a, **kw: type("S", (), {"st_uid": ME})() if str(p) == "/proc/4242" else orig_stat(p, *a, **kw))
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **kw: "truncated" if str(self) == "/proc/4242/stat" else orig_read_text(self, *a, **kw))
+    with pytest.raises(OSError):
+        gf.Ops(my_uid=ME).info([4242])
+
+
+def test_linux_procfs_permission_error_refuses_to_settle_thaw_record(world, monkeypatch):
+    import errno
+    e = world.freeze(minutes=1)
+    orig_read_text = Path.read_text
+    monkeypatch.setattr(gf.os.path, "isdir", lambda p: p == "/proc/self")
+    real_ops = gf.Ops(my_uid=ME)
+
+    # EACCES on /proc/<pid>/stat must defer/refuse instead of settling the frozen record as gone.
+    def deny_proc(self, *a, **kw):
+        if str(self).startswith("/proc/") and str(self).endswith("/stat"):
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", deny_proc)
+    due = gf.thaw_due(world.state, ops=real_ops, now=T0 + 61)
+    assert due == {"resumed": [], "dropped": [], "deferred": 1}
+    assert len(world.entries()) == 1 and world.entries()[0]["state"] == "thawing"
+
+    done, left = gf.thaw_all(world.state, ops=real_ops, now=T0 + 62)
+    assert done == [] and left == [e["id"]]
+    assert len(world.entries()) == 1
+    assert not any(ev["event"] == "drop" for ev in world.events())
+
+    failed = []
+    assert gf.thaw_stopped_apps(real_ops, [e["root"]], failed) == []
+    assert failed == [e["root"]["pid"]]
+
+    # ENOENT still proves the processes are gone and settles the record cleanly.
+    def gone_proc(self, *a, **kw):
+        if str(self).startswith("/proc/") and str(self).endswith("/stat"):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(self))
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", gone_proc)
+    done2, left2 = gf.thaw_all(world.state, ops=real_ops, now=T0 + 63)
+    assert done2 == [e["id"]] and left2 == [] and world.entries() == []
+    assert any(ev["event"] == "drop" and ev.get("why") == "gone" for ev in world.events())
+

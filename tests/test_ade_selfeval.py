@@ -1313,22 +1313,31 @@ def test_guard_stopped_for_good_detector_window_and_hygiene(w, capsys):
 
 
 def test_blocked_repeat_respects_since_window(w, capsys):
-    # Direct detector honors window_s (both shorter and longer than 7d).
+    # Direct detector defaults to 7d and honors explicit window_s (shorter or longer than 7d).
     aged_36h = [blocked(i, " waiting for deploy", age=36 * H) for i in range(3)]
+    assert len(se.detect_blocked_repeat(records(reports=aged_36h), NOW)) == 3
     assert se.detect_blocked_repeat(records(reports=aged_36h), NOW, window_s=24 * H) == []
     assert len(se.detect_blocked_repeat(records(reports=aged_36h), NOW, window_s=48 * H)) == 3
     aged_10d = [blocked(i, " waiting for deploy", age=10 * 24 * H) for i in range(3)]
+    assert se.detect_blocked_repeat(records(reports=aged_10d), NOW) == []
     assert se.detect_blocked_repeat(records(reports=aged_10d), NOW, window_s=7 * 24 * H) == []
     assert len(se.detect_blocked_repeat(records(reports=aged_10d), NOW, window_s=14 * 24 * H)) == 3
 
-    # CLI --since bounds blocked-repeat (default 24h excludes 36h-old reports; 48h includes them; 2h excludes 5h-old).
+    # CLI without --since keeps the 7d default for blocked-repeat (while other windowed detectors keep 24h).
     for i in range(3):
         w.report("lead", f"old{i}", "BLOCKED: waiting on external review", age=36 * H)
-    assert w.run("--dry-run", "--json") == 0
+    w.jsonl("djbclark-ade/gh-audit/writes.jsonl", [ghw(i, age=36 * H) for i in range(3)])
+    assert w.run("--dry-run", "--json") == 1
+    default_causes = [c["cause"] for c in json.loads(capsys.readouterr().out)["causes"]]
+    assert len(default_causes) == 1 and default_causes[0].startswith("blocked:")
+
+    # Explicit --since 24h narrows blocked-repeat to 24h; --since 48h includes 36h-old reports.
+    assert w.run("--since", "24h", "--dry-run", "--json") == 0
     assert json.loads(capsys.readouterr().out)["causes"] == []
     assert w.run("--since", "48h", "--dry-run", "--json") == 1
     causes_48h = [c["cause"] for c in json.loads(capsys.readouterr().out)["causes"]]
-    assert len(causes_48h) == 1 and causes_48h[0].startswith("blocked:")
+    assert any(c.startswith("blocked:") for c in causes_48h)
+    assert "gh-write-failed:pr-create" in causes_48h
 
     for i in range(3):
         w.report("lead", f"recent{i}", "BLOCKED: missing build token", age=5 * H)
@@ -1338,11 +1347,13 @@ def test_blocked_repeat_respects_since_window(w, capsys):
     causes_6h = [c["cause"] for c in json.loads(capsys.readouterr().out)["causes"]]
     assert len(causes_6h) == 1 and causes_6h[0].startswith("blocked:")
 
-    # Reports older than 7d are still found when --since exceeds 7d.
+    # Reports older than 7d are excluded by default and included when --since exceeds 7d.
     for i in range(3):
         w.report("lead", f"ancient{i}", "BLOCKED: legacy infra freeze", age=10 * 24 * H)
+    assert w.run("--dry-run", "--json") == 1
+    assert len([c for c in json.loads(capsys.readouterr().out)["causes"] if c["cause"].startswith("blocked:")]) == 2
     assert w.run("--since", "14d", "--dry-run", "--json") == 1
-    causes_14d = [c["cause"] for c in json.loads(capsys.readouterr().out)["causes"]]
+    causes_14d = [c["cause"] for c in json.loads(capsys.readouterr().out)["causes"] if c["cause"].startswith("blocked:")]
     assert len(causes_14d) == 3
 
 
@@ -1416,4 +1427,122 @@ def test_stale_cause_pruning_cli_dry_run_and_unreadable_source(w, capsys):
     assert json.loads(w.causes.read_text())["causes"] == {}
     assert w.run("--prune-after", "0") == 2
     assert w.run("--prune-after", "bogus") == 2
+
+
+# ---------------------------------------------------------------- issue #1577 follow-ups (#1564 items 1, 2, 4)
+
+def test_pruned_cause_tombstone_suppresses_wide_since_rereport_and_stays_bounded(w, capsys, monkeypatch):
+    # Day 0: 3 failed gh writes are reported as new.
+    initial = [ghw(i, age=H) for i in range(3)]
+    w.jsonl("djbclark-ade/gh-audit/writes.jsonl", initial)
+    assert w.run("--json") == 1
+    capsys.readouterr()
+
+    # Day 31: stale cause is pruned, retaining a compact tombstone watermark.
+    day31 = NOW + 31 * se.DAY
+    assert w.run("--json", now=day31) == 0
+    p_prune = json.loads(capsys.readouterr().out)
+    assert p_prune["pruned"] == ["gh-write-failed:pr-create"]
+    saved = json.loads(w.causes.read_text())
+    assert saved["causes"] == {}
+    assert "gh-write-failed:pr-create" in saved.get("pruned", {})
+
+    # Day 32 with wide --since 60d: the exact same old evidence must NOT re-report as brand new.
+    day32 = NOW + 32 * se.DAY
+    before_bytes = w.causes.read_bytes()
+    assert w.run("--since", "60d", "--dry-run", "--json", now=day32) == 0
+    assert json.loads(capsys.readouterr().out)["causes"] == []
+    assert w.causes.read_bytes() == before_bytes
+    assert w.run("--since", "60d", "--json", now=day32) == 0
+    assert json.loads(capsys.readouterr().out)["causes"] == []
+    assert json.loads(w.causes.read_text())["causes"] == {}
+
+    # Day 32 with genuinely new evidence alongside the old records: only the new 3 are counted and reported.
+    fresh = [{**ghw(100 + i), "time": z(day32 - H - i)} for i in range(3)]
+    w.jsonl("djbclark-ade/gh-audit/writes.jsonl", initial + fresh)
+    assert w.run("--since", "60d", "--json", now=day32) == 1
+    p_new = json.loads(capsys.readouterr().out)
+    assert [(c["cause"], c["status"], c["distinct_count"]) for c in p_new["causes"]] == [
+        ("gh-write-failed:pr-create", "new", 3),
+    ]
+    # A follow-up wide run on Day 33 still ignores the pre-prune evidence even though evidence count < 50.
+    assert w.run("--since", "60d", "--json", now=NOW + 33 * se.DAY) == 0
+    assert json.loads(capsys.readouterr().out)["causes"] == []
+    assert json.loads(w.causes.read_text())["causes"]["gh-write-failed:pr-create"]["distinct_count"] == 3
+
+    # Backward compatibility: a legacy causes.json without "pruned" loads cleanly; corrupt "pruned" fails closed.
+    legacy = {"version": 1, "causes": {}}
+    w.causes.write_text(json.dumps(legacy))
+    assert se.load_state(w.causes)["causes"] == {}
+    bad = {"version": 1, "causes": {}, "pruned": {"c": {"pruned_at": "bad-time"}}}
+    w.causes.write_text(json.dumps(bad))
+    bad_bytes = w.causes.read_bytes()
+    assert w.run("--dry-run") == 3
+    assert w.causes.read_bytes() == bad_bytes
+
+    # Tombstone map stays strictly bounded by MAX_PRUNED (evicting oldest pruned tombstones first).
+    monkeypatch.setattr(se, "MAX_PRUNED", 3)
+    state = fresh_state()
+    for i in range(5):
+        se.apply_evidence(state, [ev(f"c{i}", 1, NOW + i * H)], NOW + i * H, prune_after_s=None)
+        se.apply_evidence(state, [], NOW + (31 + i) * se.DAY, prune_after_s=30 * se.DAY)
+    assert len(state.get("pruned", {})) == 3
+    assert set(state["pruned"]) == {"c2", "c3", "c4"}
+
+
+def test_dynamic_cause_keys_are_bounded_and_overflow_cleanly(w, capsys, monkeypatch):
+    monkeypatch.setattr(se, "MAX_CAUSES_PER_PREFIX", 3)
+    rows = [guard_row(f"com.djbclark.job-{i}", "stopped-for-good", age=H) for i in range(5)]
+    w.jsonl("load-watch/guard.jsonl", rows)
+    w.jsonl("djbclark-ade/gh-audit/writes.jsonl", [ghw(i) for i in range(3)])
+
+    assert w.run("--json") == 1
+    p1 = json.loads(capsys.readouterr().out)
+    causes1 = {c["cause"]: c for c in p1["causes"]}
+    guard_keys = sorted(k for k in causes1 if k.startswith("guard-stopped-for-good:"))
+    assert guard_keys == [
+        "guard-stopped-for-good:_overflow",
+        "guard-stopped-for-good:com.djbclark.job-0",
+        "guard-stopped-for-good:com.djbclark.job-1",
+        "guard-stopped-for-good:com.djbclark.job-2",
+    ]
+    assert causes1["guard-stopped-for-good:_overflow"]["distinct_count"] == 2
+    assert "gh-write-failed:pr-create" in causes1
+
+    # Second run deduplicates cleanly (no re-report).
+    assert w.run("--json", now=NOW + 60) == 0
+    assert json.loads(capsys.readouterr().out)["causes"] == []
+
+    # A 6th distinct label after 24h grows the overflow bucket without adding new keys.
+    later = NOW + 25 * H
+    with open(w.state / "load-watch/guard.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "t": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(later - H)),
+            "label": "com.djbclark.job-9",
+            "event": "stopped-for-good",
+            "detail": "overflow growth",
+        }) + "\n")
+    assert w.run("--json", now=later) == 1
+    p2 = json.loads(capsys.readouterr().out)
+    ov = {c["cause"]: c for c in p2["causes"]}["guard-stopped-for-good:_overflow"]
+    assert ov["status"] == "grown" and ov["distinct_count"] == 3 and ov["previously_reported"] == 2
+    saved_guard = [k for k in json.loads(w.causes.read_text())["causes"] if k.startswith("guard-stopped-for-good:")]
+    assert len(saved_guard) == 4
+
+    # Same per-prefix bound applies to permit-error:<rule>.
+    perm_rows = [permit_err(j, rule=f"list:err-{r}", age=H) for r in range(5) for j in range(3)]
+    state = fresh_state()
+    found = se.detect_permit_error_repeat(records(permits=perm_rows), NOW)
+    se.apply_evidence(state, found, NOW)
+    perm_keys = sorted(k for k in state["causes"] if k.startswith("permit-error:"))
+    assert len(perm_keys) == 4 and "permit-error:_overflow" in perm_keys
+    assert state["causes"]["permit-error:_overflow"]["distinct_count"] == 6
+
+    # Global MAX_CAUSES also bounds total cause entries across distinct prefixes.
+    monkeypatch.setattr(se, "MAX_CAUSES", 2)
+    gstate = fresh_state()
+    se.apply_evidence(gstate, [ev("alpha", 1, NOW), ev("beta", 1, NOW), ev("gamma", 1, NOW), ev("delta", 1, NOW)], NOW)
+    assert set(gstate["causes"]) == {"alpha", "beta", "_overflow"}
+    assert gstate["causes"]["_overflow"]["distinct_count"] == 2
+
 
