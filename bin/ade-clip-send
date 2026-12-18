@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ade-clip-send — send UTF-8 clipboard text to the Mac pasteboard role over ADE NATS coord.sock."""
+"""ade-clip-send — sign (`ADE-CLIP-V1`) and send UTF-8 clipboard text to the Mac role over `ADE_CLIP_V1` via `coord.sock`."""
 from __future__ import annotations
 
 import os

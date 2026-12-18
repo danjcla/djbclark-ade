@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ade-clip-recv — pull authenticated clipboard messages from the Mac ADE NATS coord inbox and apply via clip."""
+"""ade-clip-recv — pull Ed25519-signed clipboard messages from `ADE_CLIP_V1` on the Mac and apply at most once via `clip`."""
 from __future__ import annotations
 
 import os
