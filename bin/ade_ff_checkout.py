@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Shared collision check, fast-forward checkout, detached-HEAD rollback, and unhold guard.
 
 Implements fleet-auto-update F4 (docs/fleet-auto-update.md sections C.4, C.6, F)

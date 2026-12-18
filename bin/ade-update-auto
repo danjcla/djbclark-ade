@@ -84,7 +84,10 @@ sys.dont_write_bytecode = True
 try:
     import tomllib  # type: ignore[import-not-found]
 except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
-    tomllib = None  # type: ignore[assignment]
+    try:
+        import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -235,11 +238,11 @@ def _cli_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in ("PASEO_AGENT_ID", "PASEO_AGENT_CWD")}
 
 
-def _paseo_ls() -> tuple[list[dict[str, Any]] | None, str | None]:
+def _paseo_ls(paseo_bin: str | None = None) -> tuple[list[dict[str, Any]] | None, str | None]:
     """(agents, None) from `paseo ls -g --background --json`; (None, why) when
     there is no paseo, it fails, times out or prints something unexpected.
     Never raises; an unknown fleet reading defers the scheduled apply."""
-    cli = os.environ.get("PASEO_CLI") or "paseo"
+    cli = paseo_bin or os.environ.get("PASEO_CLI") or "paseo"
     try:
         r = subprocess.run(  # noqa: S603 — argv list only
             [cli, *PASEO_LS], capture_output=True, text=True, timeout=30,
@@ -1148,6 +1151,62 @@ def _load_fleet_state() -> Any:
         return None
 
 
+def _load_fleet_config_mod() -> Any:
+    """Load sibling ``bin/ade_fleet_config.py`` if available, else None."""
+    here_str = str(_here())
+    if here_str not in sys.path:
+        sys.path.insert(0, here_str)
+    try:
+        import ade_fleet_config as afc  # noqa: PLC0415
+
+        return afc
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _resolve_interactive_host(
+    *,
+    fleet_state_mod: Any = None,
+    fleet_config_mod: Any = None,
+) -> tuple[str | None, bool, str | None]:
+    """Resolve effective interactive host via ``ade_fleet_state.read_effective_interactive_state()``.
+
+    Matches ``bin/ade-fleet:cmd_interactive_show``.
+    Returns ``(interactive_host, state_known, error)`` where ``state_known=False`` signals
+    unreadable/absent state so callers fail closed to ring 2 on non-Linux hosts.
+    """
+    afs = fleet_state_mod if fleet_state_mod is not None else _load_fleet_state()
+    if afs is None:
+        return None, False, "ade_fleet_state unavailable"
+    afc = fleet_config_mod if fleet_config_mod is not None else _load_fleet_config_mod()
+    config: Any = None
+    if afc is not None:
+        try:
+            config = afc.load_fleet_config()
+        except Exception as exc:  # noqa: BLE001
+            return None, False, f"fleet config unreadable: {exc}"
+    try:
+        eff = afs.read_effective_interactive_state(config=config)
+    except Exception as exc:  # noqa: BLE001
+        return None, False, f"interactive state unreadable: {exc}"
+    if not isinstance(eff, dict):
+        return None, False, "interactive state returned non-dict"
+    rec = eff.get("record")
+    if isinstance(rec, dict):
+        raw = rec.get("interactive_host")
+        if isinstance(raw, str) and raw.strip():
+            val = raw.strip()
+            return (None if val == "none" else val), True, None
+        return None, False, "interactive state record missing interactive_host"
+    default_ih = getattr(config, "default_interactive", None) if config is not None else None
+    if isinstance(default_ih, str) and default_ih.strip():
+        val = default_ih.strip()
+        return (None if val == "none" else val), True, None
+    nats_err = eff.get("nats_error")
+    detail = f"interactive state unavailable (nats_error={nats_err})" if nats_err else "interactive state unknown"
+    return None, False, detail
+
+
 def _kill_switch_off() -> bool:
     """True when ``ADE_UPDATE_AUTO=off`` (or ``0`` / ``false`` / ``no``) disables unattended apply (C.2)."""
     val = (os.environ.get("ADE_UPDATE_AUTO") or "").strip().lower()
@@ -1302,6 +1361,7 @@ def resolve_ring(
     ring1_hosts: list[str] | tuple[str, ...] = DEFAULT_RING1_HOSTS,
     interactive_host: str | None = None,
     os_name: str | None = None,
+    interactive_state_known: bool = True,
 ) -> int:
     """Resolve host update ring: 0 = vps-hub, 1 = non-interactive Mac, 2 = interactive Mac."""
     if explicit_ring is not None:
@@ -1312,9 +1372,11 @@ def resolve_ring(
         return 0
     if interactive_host and host == interactive_host:
         return 2
+    sys_os = (os_name or ("macos" if platform.system().lower() == "darwin" else platform.system().lower())).lower()
+    if not interactive_state_known and (sys_os != "linux" or host in ring1_hosts):
+        return 2
     if host in ring1_hosts:
         return 1
-    sys_os = (os_name or ("macos" if platform.system().lower() == "darwin" else platform.system().lower())).lower()
     if sys_os == "linux":
         return 0
     return 2 if interactive_host == host else 1
@@ -1674,6 +1736,143 @@ def select_target_commit(
         "admitted_without_ring1": False,
         "candidate_count": len(candidates),
     }
+
+
+def _validate_smoke_entries(raw: Any, *, source: str, checkout_name: str) -> tuple[list[Any] | None, str | None]:
+    if not isinstance(raw, list):
+        return None, f"{source}: update_auto.checkouts.{checkout_name}.smoke must be a list"
+    cleaned: list[Any] = []
+    for idx, entry in enumerate(raw):
+        if isinstance(entry, list):
+            if not entry or not all(isinstance(a, str) and a.strip() for a in entry):
+                return None, f"{source}: update_auto.checkouts.{checkout_name}.smoke[{idx}] must be a non-empty argv string list"
+            cleaned.append(list(entry))
+        elif isinstance(entry, dict):
+            argv = entry.get("argv")
+            if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a.strip() for a in argv):
+                return None, f"{source}: update_auto.checkouts.{checkout_name}.smoke[{idx}].argv must be a non-empty string list"
+            ok_rcs = entry.get("ok_rcs")
+            if ok_rcs is not None:
+                if (
+                    not isinstance(ok_rcs, list)
+                    or not ok_rcs
+                    or not all(isinstance(c, int) and not isinstance(c, bool) for c in ok_rcs)
+                ):
+                    return None, f"{source}: update_auto.checkouts.{checkout_name}.smoke[{idx}].ok_rcs must be a non-empty int list"
+                cleaned.append({"argv": list(argv), "ok_rcs": list(ok_rcs)})
+            else:
+                cleaned.append({"argv": list(argv), "ok_rcs": [0]})
+        else:
+            return None, f"{source}: update_auto.checkouts.{checkout_name}.smoke[{idx}] must be an argv list or table"
+    return cleaned, None
+
+
+def _parse_smoke_checks_from_doc(cfg: dict[str, Any], *, source: str) -> tuple[dict[str, list[Any]], str | None]:
+    """Parse ``[update_auto.checkouts.<name>] smoke`` (or list-of-tables form) from a decoded TOML document."""
+    ua = cfg.get("update_auto")
+    if ua is None:
+        return {}, None
+    if not isinstance(ua, dict):
+        return {}, f"{source}: [update_auto] must be a table"
+    checkouts = ua.get("checkouts")
+    if checkouts is None:
+        return {}, None
+    parsed: dict[str, list[Any]] = {}
+    if isinstance(checkouts, dict):
+        for cname, entry in checkouts.items():
+            if not isinstance(cname, str) or not cname.strip() or not isinstance(entry, dict):
+                continue
+            if "smoke" not in entry:
+                continue
+            entries, err = _validate_smoke_entries(entry["smoke"], source=source, checkout_name=cname.strip())
+            if err:
+                return {}, err
+            parsed[cname.strip()] = entries or []
+        return parsed, None
+    if isinstance(checkouts, list):
+        for entry in checkouts:
+            if not isinstance(entry, dict) or "smoke" not in entry:
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name and isinstance(entry.get("path"), str) and entry["path"].strip():
+                name = Path(entry["path"].strip()).expanduser().name
+            if not name:
+                continue
+            entries, err = _validate_smoke_entries(entry["smoke"], source=source, checkout_name=name)
+            if err:
+                return {}, err
+            parsed[name] = entries or []
+        return parsed, None
+    return {}, f"{source}: update_auto.checkouts must be a table or list"
+
+
+def _default_overlay_paths() -> tuple[list[Path], bool]:
+    env_ov = (os.environ.get("ADE_UPDATE_AUTO_OVERLAY") or "").strip()
+    if env_ov:
+        return [Path(env_ov).expanduser()], True
+    home = Path.home()
+    return [
+        home / ".config" / "djbclark-ade" / "local.toml",
+        home / ".config" / "djbclark-ade" / "update-auto.toml",
+        home / ".config" / "ade" / "update-auto.toml",
+    ], False
+
+
+def _load_smoke_checks(
+    *,
+    repo: Path,
+    allow_repo_config: bool = False,
+    overlay_path: Path | None = None,
+) -> tuple[dict[str, list[Any]], str | None]:
+    """Load per-checkout stage 9 smoke checks from canonical config and local overlay (fail closed on bad overlay)."""
+    merged: dict[str, list[Any]] = {}
+
+    if allow_repo_config:
+        toml_path = repo / "config" / "ade.toml"
+        if toml_path.is_file() and tomllib is not None:
+            raw = _read_safe_text(toml_path, max_bytes=512 * 1024)
+            if raw is not None:
+                try:
+                    cfg = tomllib.loads(raw)
+                except ValueError as exc:
+                    return {}, f"invalid TOML in {toml_path}: {exc}"
+                if isinstance(cfg, dict):
+                    part, err = _parse_smoke_checks_from_doc(cfg, source=str(toml_path))
+                    if err:
+                        return {}, err
+                    merged.update(part)
+
+    if overlay_path is not None:
+        candidates, explicit = [overlay_path.expanduser()], True
+    else:
+        candidates, explicit = _default_overlay_paths()
+
+    for path in candidates:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            if explicit:
+                return {}, f"overlay not found: {path}"
+            continue
+        except OSError as exc:
+            return {}, f"cannot stat overlay {path}: {exc}"
+        raw = _read_safe_text(path, max_bytes=512 * 1024)
+        if raw is None:
+            return {}, f"unsafe or unreadable overlay: {path}"
+        if tomllib is None:
+            return {}, f"TOML parser unavailable to read overlay: {path}"
+        try:
+            cfg = tomllib.loads(raw)
+        except ValueError as exc:
+            return {}, f"invalid TOML in overlay {path}: {exc}"
+        if not isinstance(cfg, dict):
+            return {}, f"overlay root must be a table: {path}"
+        part, err = _parse_smoke_checks_from_doc(cfg, source=str(path))
+        if err:
+            return {}, err
+        merged.update(part)
+
+    return merged, None
 
 
 def run_smoke_checks(
@@ -2208,6 +2407,8 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
     ring1_hosts: list[str] | tuple[str, ...] = DEFAULT_RING1_HOSTS,
     online_hosts: set[str] | None = None,
     smoke_checks: dict[str, list[Any]] | None = None,
+    overlay_path: Path | None = None,
+    interactive_host: str | None = None,
     ops_lock_path: Path | None = None,
     run: Any = _run,
     update_bin: Path | None = None,
@@ -2228,7 +2429,19 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
     now_ep = time.time() if now_epoch is None else float(now_epoch)
     now_iso = _format_utc(now_ep)
     hname = host_name or (os.environ.get("LW_HOST_NAME") or "").strip() or socket.gethostname().split(".")[0]
-    eff_ring = resolve_ring(host=hname, explicit_ring=ring, ring0_hosts=ring0_hosts, ring1_hosts=ring1_hosts)
+    eff_interactive_host = interactive_host
+    ih_known = True
+    ih_err: str | None = None
+    if ring is None and eff_interactive_host is None and hname not in ring0_hosts:
+        eff_interactive_host, ih_known, ih_err = _resolve_interactive_host()
+    eff_ring = resolve_ring(
+        host=hname,
+        explicit_ring=ring,
+        ring0_hosts=ring0_hosts,
+        ring1_hosts=ring1_hosts,
+        interactive_host=eff_interactive_host,
+        interactive_state_known=ih_known,
+    )
     state = state_path or (_default_state_dir() / "update-auto.json")
     hold_path = hold_file or _default_hold_file()
     ops_base = ops_dir or _default_ops_dir()
@@ -2236,7 +2449,15 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
     gbin = git_bin or _env_bin("ADE_GIT_BIN", "git")
     pbin = paseo_bin or _env_bin("PASEO_CLI", "paseo")
     is_canonical = _is_canonical_repo(repo, canonical_repo)
-    smoke_map = smoke_checks if isinstance(smoke_checks, dict) else {}
+    smoke_err: str | None = None
+    if smoke_checks is not None:
+        smoke_map = smoke_checks if isinstance(smoke_checks, dict) else {}
+    else:
+        smoke_map, smoke_err = _load_smoke_checks(
+            repo=repo,
+            allow_repo_config=is_canonical,
+            overlay_path=overlay_path,
+        )
 
     existing = _read_existing_state(state) or {}
     first_seen: dict[str, dict[str, str]] = (
@@ -2258,6 +2479,7 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
         "ts": now_iso,
         "host": hname,
         "ring": eff_ring,
+        "interactive_host": eff_interactive_host,
         "repo": str(repo),
         "state_path": str(state),
         "hold_file": str(hold_path),
@@ -2268,6 +2490,8 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
         "pings": pings_out,
         "notes": [],
     }
+    if ih_err is not None:
+        report["interactive_host_error"] = ih_err
 
     def _emit_ping(stage: str, outcome: str, target: str, msg: str) -> dict[str, Any]:
         ev = emit_event_ping(
@@ -2357,36 +2581,48 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
             pass
         return True
 
-    # Stage 0: preflight (kill switch, mid-turn gate, hold check).
+    # Stage 0: preflight (kill switch, overlay config, mid-turn gate, hold check).
     if _kill_switch_off():
         stages.append({"stage": "preflight", "outcome": "skipped", "detail": "ADE_UPDATE_AUTO=off"})
         report["status"] = "disabled"
         return _emit(report, as_json, EXIT_OK)
 
+    if smoke_err is not None:
+        stages.append({"stage": "preflight", "outcome": "failed", "detail": smoke_err})
+        report["status"] = "failed"
+        report["detail"] = smoke_err
+        _emit_ping("preflight", "config_error", hname, f"{hname}: update-auto overlay error: {smoke_err}")
+        _persist("failed")
+        return _emit(report, as_json, EXIT_ERROR)
+
     if paseo_ls is not None:
         agents, why = paseo_ls()
-        if why or agents is None:
-            deferred_nights += 1
-            reason = f"fleet-unknown: {why or 'no agent list'}"
-            stages.append({"stage": "preflight", "outcome": "deferred", "detail": reason})
-            if deferred_nights >= 3:
-                _emit_ping("preflight", "deferred_3_nights", hname, f"{hname}: update-auto deferred {deferred_nights} nights ({reason})")
-            report["status"] = "deferred"
-            report["deferred_reason"] = reason
-            _persist("deferred")
-            return _emit(report, as_json, EXIT_DEFERRED)
-        busy = [a for a in agents if a.get("status") in MID_TURN_STATUSES]
-        if busy:
-            deferred_nights += 1
-            names = ", ".join(str(a.get("short") or a.get("id") or "?") for a in busy)
-            reason = f"mid-turn agents: {names}"
-            stages.append({"stage": "preflight", "outcome": "deferred", "detail": reason})
-            if deferred_nights >= 3:
-                _emit_ping("preflight", "deferred_3_nights", hname, f"{hname}: update-auto deferred {deferred_nights} nights ({reason})")
-            report["status"] = "deferred"
-            report["deferred_reason"] = reason
-            _persist("deferred")
-            return _emit(report, as_json, EXIT_DEFERRED)
+    elif paseo_bin is not None:
+        agents, why = _paseo_ls(paseo_bin)
+    else:
+        agents, why = _paseo_ls()
+    if why or agents is None:
+        deferred_nights += 1
+        reason = f"fleet-unknown: {why or 'no agent list'}"
+        stages.append({"stage": "preflight", "outcome": "deferred", "detail": reason})
+        if deferred_nights >= 3:
+            _emit_ping("preflight", "deferred_3_nights", hname, f"{hname}: update-auto deferred {deferred_nights} nights ({reason})")
+        report["status"] = "deferred"
+        report["deferred_reason"] = reason
+        _persist("deferred")
+        return _emit(report, as_json, EXIT_DEFERRED)
+    busy = [a for a in agents if a.get("status") in MID_TURN_STATUSES]
+    if busy:
+        deferred_nights += 1
+        names = ", ".join(str(a.get("short") or a.get("id") or "?") for a in busy)
+        reason = f"mid-turn agents: {names}"
+        stages.append({"stage": "preflight", "outcome": "deferred", "detail": reason})
+        if deferred_nights >= 3:
+            _emit_ping("preflight", "deferred_3_nights", hname, f"{hname}: update-auto deferred {deferred_nights} nights ({reason})")
+        report["status"] = "deferred"
+        report["deferred_reason"] = reason
+        _persist("deferred")
+        return _emit(report, as_json, EXIT_DEFERRED)
     deferred_nights = 0
 
     hold_text = _read_hold_file(hold_path)
@@ -2562,43 +2798,84 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
                 continue
 
             r_upd, err_upd = _run_safe(run, [str(upd), "--repo", str(cpath), "--to", target_sha], timeout=900)
-            if err_upd or r_upd is None or r_upd.returncode not in (0, 10):
-                rc_val = r_upd.returncode if r_upd is not None else None
-                detail = err_upd or (
-                    " ".join(((r_upd.stderr or r_upd.stdout) if r_upd else "").split())[:200]
+            upd_failed = bool(err_upd or r_upd is None or r_upd.returncode not in (0, 10))
+            rc_val = r_upd.returncode if r_upd is not None else None
+            upd_detail = ""
+            if upd_failed:
+                upd_detail = (
+                    err_upd
+                    or " ".join(((r_upd.stderr or r_upd.stdout) if r_upd else "").split())[:200]
+                    or f"exit {rc_val}"
                 )
-                row.update(outcome="failed", rc=rc_val, detail=detail)
+
+            ok_post, post_raw, _ = ffc.git_out(cpath, "rev-parse", "HEAD", git_bin=gbin)
+            post_head = post_raw.lower() if ok_post and ffc.is_full_sha(post_raw) else None
+
+            if upd_failed and post_head == pre_sha:
+                row.update(outcome="failed", rc=rc_val, detail=upd_detail, head_after=pre_sha)
                 failed_any = True
-                _emit_ping("checkouts", "failed", f"{cname}:{target_sha}", f"{hname}: {cname} --to {target_sha[:12]} failed (rc={rc_val}): {detail}")
+                _emit_ping("checkouts", "failed", f"{cname}:{target_sha}", f"{hname}: {cname} --to {target_sha[:12]} failed (rc={rc_val}): {upd_detail}")
                 continue
 
+            if upd_failed and post_head is None:
+                failed_any = True
+                reason_line = f"{cname} --to {target_sha[:12]} failed and post-command HEAD is unreadable: {upd_detail}"
+                hold_record = {
+                    "checkout": cname,
+                    "rollback_sha": pre_sha,
+                    "bad_sha": target_sha,
+                    "claim_id": None,
+                    "detached": False,
+                    "held_at": now_iso,
+                    "reason": reason_line,
+                }
+                _write_hold_file(hold_path, reason_line, hold_record)
+                row.update(outcome="failed_hold", rc=rc_val, detail=reason_line)
+                _emit_ping("checkouts", "failed", f"{cname}:{target_sha}", f"{hname}: {reason_line}")
+                break
+
+            actual_head = post_head or target_sha
             moved_any = True
             row["moved"] = True
-            row["head_after"] = target_sha
+            row["head_after"] = actual_head
+            if upd_failed:
+                row["rc"] = rc_val
+                row["apply_error"] = upd_detail
 
             # Stage 9 verify: `ade-update --check --to <target> --json` + per-checkout smoke checks.
-            verify_ok = True
-            verify_detail = ""
-            r_chk, err_chk = _run_safe(
-                run, [str(upd), "--check", "--to", target_sha, "--json", "--repo", str(cpath)], timeout=300,
+            verify_ok = not upd_failed
+            verify_detail = (
+                f"ade-update --to {target_sha[:12]} failed after moving HEAD to {actual_head[:12]} (rc={rc_val}): {upd_detail}"
+                if upd_failed
+                else ""
             )
-            if err_chk or r_chk is None or r_chk.returncode != 0:
+            if actual_head != target_sha:
                 verify_ok = False
-                rc_chk = r_chk.returncode if r_chk is not None else None
-                verify_detail = f"ade-update --check --to {target_sha[:12]} failed (rc={rc_chk})"
-            if verify_ok and smoke_map.get(cname):
-                sm = run_smoke_checks(smoke_map[cname], run=run)
-                row["smoke"] = sm
-                if not sm["ok"]:
+                mismatch_msg = f"HEAD moved to {actual_head[:12]} instead of target {target_sha[:12]}"
+                verify_detail = f"{verify_detail}; {mismatch_msg}" if verify_detail else mismatch_msg
+            else:
+                r_chk, err_chk = _run_safe(
+                    run, [str(upd), "--check", "--to", target_sha, "--json", "--repo", str(cpath)], timeout=300,
+                )
+                if err_chk or r_chk is None or r_chk.returncode != 0:
                     verify_ok = False
-                    verify_detail = f"smoke check failed: {sm['failed']}"
+                    rc_chk = r_chk.returncode if r_chk is not None else None
+                    chk_msg = f"ade-update --check --to {target_sha[:12]} failed (rc={rc_chk})"
+                    verify_detail = f"{verify_detail}; {chk_msg}" if verify_detail else chk_msg
+                elif smoke_map.get(cname):
+                    sm = run_smoke_checks(smoke_map[cname], run=run)
+                    row["smoke"] = sm
+                    if not sm["ok"]:
+                        verify_ok = False
+                        sm_msg = f"smoke check failed: {sm['failed']}"
+                        verify_detail = f"{verify_detail}; {sm_msg}" if verify_detail else sm_msg
 
             if not verify_ok:
                 failed_any = True
                 rb = ffc.rollback_detach(
                     cpath,
                     pre_sha,
-                    expected_head=target_sha,
+                    expected_head=actual_head,
                     expected_porcelain=pre_porcelain,
                     claim_owner="update-auto",
                     git_bin=gbin,
@@ -2736,6 +3013,7 @@ def run_unhold(
     ring0_hosts: list[str] | tuple[str, ...] = DEFAULT_RING0_HOSTS,
     ring1_hosts: list[str] | tuple[str, ...] = DEFAULT_RING1_HOSTS,
     online_hosts: set[str] | None = None,
+    interactive_host: str | None = None,
     run: Any = _run,
     update_bin: Path | None = None,
     paseo_bin: str | None = None,
@@ -2752,7 +3030,19 @@ def run_unhold(
     now_ep = time.time() if now_epoch is None else float(now_epoch)
     now_iso = _format_utc(now_ep)
     hname = host_name or (os.environ.get("LW_HOST_NAME") or "").strip() or socket.gethostname().split(".")[0]
-    eff_ring = resolve_ring(host=hname, explicit_ring=ring, ring0_hosts=ring0_hosts, ring1_hosts=ring1_hosts)
+    eff_interactive_host = interactive_host
+    ih_known = True
+    ih_err: str | None = None
+    if ring is None and eff_interactive_host is None and hname not in ring0_hosts:
+        eff_interactive_host, ih_known, ih_err = _resolve_interactive_host()
+    eff_ring = resolve_ring(
+        host=hname,
+        explicit_ring=ring,
+        ring0_hosts=ring0_hosts,
+        ring1_hosts=ring1_hosts,
+        interactive_host=eff_interactive_host,
+        interactive_state_known=ih_known,
+    )
     state = state_path or (_default_state_dir() / "update-auto.json")
     hold_path = hold_file or _default_hold_file()
     upd = update_bin or Path(_env_bin("ADE_UPDATE_BIN", str(_here() / "ade-update")))
@@ -2774,12 +3064,15 @@ def run_unhold(
         "ts": now_iso,
         "host": hname,
         "ring": eff_ring,
+        "interactive_host": eff_interactive_host,
         "repo": str(repo),
         "hold_file": str(hold_path),
         "state_path": str(state),
         "status": "not_held",
         "notes": [],
     }
+    if ih_err is not None:
+        report["interactive_host_error"] = ih_err
 
     if hold_text is None and hold_record is None:
         report["notes"].append("no active hold")
@@ -2954,6 +3247,81 @@ def run_unhold(
             return _emit(report, as_json, EXIT_DEFERRED)
         chosen_target = str(sel["target"])
 
+    def _persist_unhold_failure(
+        reason_code: str,
+        detail: str,
+        *,
+        head_sha: str,
+        keep_detached: bool,
+    ) -> int:
+        updated_hr = dict(hold_record or {})
+        updated_hr["detached"] = keep_detached
+        updated_hr["verify_failed"] = True
+        updated_hr["verify_target"] = chosen_target
+        updated_hr["reason"] = detail
+        if _read_hold_file(hold_path) is None:
+            _write_hold_file(hold_path, f"unhold failed ({reason_code}): {detail}", updated_hr)
+        cur_hold = _read_hold_file(hold_path) or f"unhold failed ({reason_code}): {detail}"
+        ev = emit_event_ping(
+            sent_events,
+            host=hname,
+            stage="unhold",
+            outcome=reason_code,
+            target=chosen_target or bad_sha or "hold",
+            message=f"{hname}: unhold failed ({reason_code}) for {(chosen_target or '')[:12]}: {detail}",
+            ping_fn=ping_fn,
+            now_ts=now_iso,
+        )
+        report["ping"] = ev
+        try:
+            def _fail_rec(cur: dict[str, Any] | None) -> dict[str, Any]:
+                rec = dict(cur) if isinstance(cur, dict) else {}
+                rec["hold"] = cur_hold
+                rec["hold_record"] = updated_hr
+                rec["status"] = "failed"
+                rec["updated_at"] = now_iso
+                rec["first_seen"] = first_seen
+                rec["sent_events"] = sent_events
+                last_run = {"ts": now_iso, "outcome": "failed", "target_commit": chosen_target}
+                rec["last_run"] = last_run
+                ub = dict(rec.get("ade_update")) if isinstance(rec.get("ade_update"), dict) else {}
+                ub["ade_head"] = head_sha
+                ub["hold"] = cur_hold
+                ub["last_run"] = last_run
+                rec["ade_update"] = _load_build_ade_update_block()(ub)
+                return rec
+
+            _update_state(state, _fail_rec, lock_timeout=lock_timeout)
+            report["state_written"] = True
+        except StateLockTimeout as exc:
+            report["state_written"] = False
+            report["state_skipped"] = str(exc)
+        try:
+            _append_jsonl(
+                state,
+                {
+                    "ts": now_iso,
+                    "host": hname,
+                    "ring": eff_ring,
+                    "status": "unhold_failed",
+                    "reason": reason_code,
+                    "target_commit": chosen_target,
+                },
+            )
+        except OSError:
+            pass
+        report.update(status="failed", reason=reason_code, detail=detail, target=chosen_target)
+        report["notes"].append(f"unhold failed ({reason_code}): hold retained; {detail}")
+        return _emit(report, as_json, EXIT_ERROR)
+
+    if not upd.is_file():
+        return _persist_unhold_failure(
+            "missing_ade_update",
+            f"missing ade-update binary: {upd}",
+            head_sha=rollback_sha,
+            keep_detached=True,
+        )
+
     uh = ffc.unhold_checkout(
         repo,
         chosen_target,
@@ -2971,16 +3339,44 @@ def run_unhold(
         _maybe_stuck_ping(str(uh.get("detail") or uh.get("reason") or "unhold refused"))
         return _emit(report, as_json, EXIT_ERROR)
 
-    # Re-run stage 4 relink & verify on the unheld target.
-    if upd.is_file():
-        _run_safe(run, [str(upd), "--repo", str(repo), "--to", chosen_target], timeout=300)
-        r_chk, err_chk = _run_safe(
-            run, [str(upd), "--check", "--to", chosen_target, "--json", "--repo", str(repo)], timeout=300,
-        )
-        if err_chk or r_chk is None or r_chk.returncode != 0:
-            report["verify_warning"] = err_chk or f"ade-update --check --to exited {r_chk.returncode if r_chk else None}"
+    # Re-run stage 4 relink & verify on the unheld target; retain hold on any failure/timeout.
+    r_rel, err_rel = _run_safe(run, [str(upd), "--repo", str(repo), "--to", chosen_target], timeout=300)
+    relink_failed = bool(err_rel or r_rel is None or r_rel.returncode not in (0, 10))
+    relink_detail = ""
+    if relink_failed:
+        rc_rel = r_rel.returncode if r_rel is not None else None
+        relink_detail = err_rel or f"ade-update --to {chosen_target[:12]} exited {rc_rel}"
+        report["relink_error"] = relink_detail
 
-    _clear_hold_file(hold_path)
+    r_chk, err_chk = _run_safe(
+        run, [str(upd), "--check", "--to", chosen_target, "--json", "--repo", str(repo)], timeout=300,
+    )
+    verify_failed = bool(err_chk or r_chk is None or r_chk.returncode != 0)
+    verify_detail = ""
+    if verify_failed:
+        rc_chk = r_chk.returncode if r_chk is not None else None
+        verify_detail = err_chk or f"ade-update --check --to {chosen_target[:12]} exited {rc_chk}"
+        report["verify_error"] = verify_detail
+
+    if relink_failed or verify_failed:
+        fail_parts = [p for p in (relink_detail, verify_detail) if p]
+        fail_detail = "; ".join(fail_parts) or "post-unhold verification failed"
+        reason_code = "relink_failed" if relink_failed and not verify_failed else "verify_failed"
+        return _persist_unhold_failure(
+            reason_code,
+            fail_detail,
+            head_sha=chosen_target,
+            keep_detached=False,
+        )
+
+    if not _clear_hold_file(hold_path):
+        return _persist_unhold_failure(
+            "cannot_remove_hold_file",
+            f"cannot remove hold file: {hold_path}",
+            head_sha=chosen_target,
+            keep_detached=False,
+        )
+
     try:
         def _finish_unhold(cur: dict[str, Any] | None) -> dict[str, Any]:
             rec = dict(cur) if isinstance(cur, dict) else {}
@@ -3124,6 +3520,11 @@ def main(argv: list[str] | None = None) -> int:
         help="override path to update-auto.hold file",
     )
     ap.add_argument(
+        "--overlay",
+        default=None,
+        help="with --promote, override path to TOML overlay file defining [update_auto.checkouts.<name>] smoke checks",
+    )
+    ap.add_argument(
         "--apply-checkout",
         action="store_true",
         help="when --check is behind, run bare ade-update for this checkout only "
@@ -3151,6 +3552,7 @@ def main(argv: list[str] | None = None) -> int:
     state_path = Path(args.state_path).expanduser() if args.state_path else None
     ops_dir = Path(args.ops_dir).expanduser() if args.ops_dir else None
     hold_file = Path(args.hold_file).expanduser() if args.hold_file else None
+    overlay_path = Path(args.overlay).expanduser() if args.overlay else None
     if args.inventory:
         return run_inventory(
             repo=repo,
@@ -3168,6 +3570,7 @@ def main(argv: list[str] | None = None) -> int:
             state_path=state_path,
             ops_dir=ops_dir,
             hold_file=hold_file,
+            overlay_path=overlay_path,
             ring=args.ring,
             soak_hours=args.soak_hours,
             fetch=not args.no_fetch,
