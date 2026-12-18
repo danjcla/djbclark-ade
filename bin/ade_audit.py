@@ -3,10 +3,16 @@
 Implements Slice 1 of the shared tamper-evident audit sink contract (`docs/audit-sink.md`):
 - Envelope `ade-audit-event-v1` with per-`(host, source)` monotonic `seq`, `prev_hash`,
   and SHA-256 `entry_hash` stored in isolated `<spool-dir>/streams/<host>/<source>/` streams.
-- Strict allowlist metadata filtering, forbidden-field stripping, `config/secret-deny.toml`
-  redaction, URL userinfo/query scrubbing, and high-risk token scrubbing.
-- Local `0700` spool/stream directories with `0600` `O_APPEND` + `fsync` emits, atomic
-  `os.replace` state/compaction writes, `flock` serialization, and `O_NOFOLLOW` symlink refusal.
+- Metadata allowlist filtering, forbidden-field stripping, `config/secret-deny.toml`
+  redaction (including other-user home paths), best-effort CLI flag / header / shell `-c`
+  / URL / token scrubbing, and `--argv-mode redact|argv0|drop` / `--reason-mode keep|hash|drop`.
+- Integer-only canonical JSON (`allow_nan=False`, rejecting floats/`NaN`/`Infinity`) for
+  cross-language hash determinism.
+- Local `0700` spool/stream directories (tightened if pre-existing), `0600` `O_APPEND` + `fsync`
+  emits with partial-write rollback and provable unpinned torn-tail recovery (`audit.torn_tail`),
+  atomic `os.replace` state/compaction writes, `flock` serialization (with separate `ship.lock`
+  so `emit` never stalls on slow SSH, and `LOCK_SH` reads for `status`/`verify`), and `O_NOFOLLOW`
+  symlink refusal.
 - Durable pinned watermarks (`checkpoint_seq`/`checkpoint_hash`, `shipped_seq`/`shipped_hash`,
   `last_seq`/`last_hash`) validated fail-closed across `emit`, `ship`, `status`, and `verify`.
 - Argv-only SSH append-only drop (`BatchMode=yes`, `IdentitiesOnly=yes`, zero `shell=True`)
@@ -31,6 +37,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import socket
 import stat
 import subprocess
@@ -50,6 +57,7 @@ STREAMS_DIRNAME = "streams"
 SPOOL_FILENAME = "spool.jsonl"
 STATE_FILENAME = "state.json"
 LOCK_FILENAME = "spool.lock"
+SHIP_LOCK_FILENAME = "ship.lock"
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -65,6 +73,21 @@ _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}\Z")
 _SAFE_STREAM_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+_OTHER_HOME_RE = re.compile(r"^(?:/(?:home|Users|var/home)/[^/]+|/root)(/.*)\Z")
+_SHELL_C_FLAG_RE = re.compile(r"^-[A-Za-z]*c\Z")
+_SHELL_ASSIGN_RE = re.compile(
+    r"""(?<![A-Za-z0-9_.-])([A-Za-z_][A-Za-z0-9_]*)=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s;&|()<>]+)"""
+)
+_PIPE_SECRET_RE = re.compile(
+    r"(?i)\b(echo|printf)\s+[^|;&\n]+(\|\s*[^|;&\n]*\b(?:sudo\s+(?:-[A-Za-z]*S[A-Za-z]*|--stdin)|--password-stdin|--with-token|chpasswd|passwd)\b)"
+)
+_SHELL_SEP_SPLIT_RE = re.compile(r"(\s*(?:&&|\|\||[|;\n])\s*)")
+_INLINE_SENSITIVE_HEADER_RE = re.compile(
+    r"(?i)\b((?:Proxy-)?Authorization|Cookie|Set-Cookie|X-[A-Za-z0-9-]*(?:Token|Key|Secret|Auth|Pass|Cred|Session|Cookie)[A-Za-z0-9-]*)\s*:\s*[^\r\n'\"]+"
+)
+_INLINE_SENSITIVE_KV_RE = re.compile(
+    r"(?i)\b(password|passwd|passphrase|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|secret[_-]?key)\s*([:=])\s*[^\s,'\";]+"
+)
 _SENSITIVE_KEY_WORDS = (
     "secret",
     "token",
@@ -86,6 +109,9 @@ _SENSITIVE_CLI_FLAGS = frozenset({
     "--refresh-token",
     "--password",
     "--passwd",
+    "--pass",
+    "-pass",
+    "--passphrase",
     "--secret",
     "--client-secret",
     "--api-key",
@@ -95,6 +121,51 @@ _SENSITIVE_CLI_FLAGS = frozenset({
     "--bearer",
     "--private-key",
     "--cookie",
+    "--user",
+})
+_OPTIONAL_VALUE_SECRET_FLAGS = frozenset({
+    "--with-token",
+})
+_NON_PASSWORD_DASH_P_CMDS = frozenset({
+    "mkdir",
+    "cp",
+    "ln",
+    "rm",
+    "ls",
+    "patch",
+    "ps",
+    "kill",
+    "lsof",
+    "ss",
+    "netstat",
+    "ssh",
+    "scp",
+    "sftp",
+    "nc",
+    "ncat",
+    "socat",
+})
+_USER_AUTH_DASH_U_CMDS = frozenset({
+    "curl",
+    "wget",
+    "http",
+    "https",
+    "xh",
+    "ftp",
+    "sftp",
+    "smbclient",
+})
+_SHELL_BINARIES = frozenset({
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "ash",
+    "mksh",
+    "fish",
+    "csh",
+    "tcsh",
 })
 _SENSITIVE_HEADERS = frozenset({
     "authorization",
@@ -199,6 +270,7 @@ ALLOWED_META_KEYS = frozenset({
     "backlog",
     "oldest_age_s",
     "dropped_meta_count",
+    "dropped_bytes",
 })
 
 DEFAULT_SECRET_DENY_PATTERNS: tuple[str, ...] = (
@@ -515,6 +587,12 @@ def path_matches_secret_deny(
         candidates.append(home_str + cleaned[7:])
     elif cleaned.startswith(home_str + "/"):
         candidates.append("~" + cleaned[len(home_str) :])
+    else:
+        # Also match `~/` secret-deny patterns against other users' absolute home paths
+        # (e.g. `/home/x/.aws/credentials`, `/Users/alice/.ssh/id_ed25519`, `/root/.netrc`).
+        m_other = _OTHER_HOME_RE.match(cleaned)
+        if m_other:
+            candidates.append("~" + m_other.group(1))
 
     for cand in candidates:
         denied = any(_pattern_matches_candidate(p, cand, home_str) for p in policy.deny)
@@ -525,7 +603,7 @@ def path_matches_secret_deny(
     return False
 
 
-# ---- Strict value, URL, token, and argv redaction -----------------------------------------------
+# ---- Defense-in-depth value, URL, token, shell, and argv redaction ------------------------------
 
 def _scrub_url(url: str) -> str:
     try:
@@ -560,15 +638,11 @@ def _scrub_tokens_only(text: str) -> str:
 
 
 def scrub_text(text: str) -> str:
-    """Scrub PEM private keys, URL userinfo/query secrets, auth headers, and high-risk token prefixes."""
+    """Best-effort scrub of PEM keys, URL credentials, auth/X-*-Token headers, inline secret k=v, and tokens."""
     out = _URL_RE.sub(lambda m: _scrub_url(m.group(0)), text)
     out = _scrub_tokens_only(out)
-    # Scrub `Authorization: ...` header values if present inline
-    out = re.sub(
-        r"(?i)\b(Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|Cookie)\s*:\s*[^\r\n]+",
-        lambda m: f"{m.group(1)}: [REDACTED]",
-        out,
-    )
+    out = _INLINE_SENSITIVE_HEADER_RE.sub(lambda m: f"{m.group(1)}: [REDACTED]", out)
+    out = _INLINE_SENSITIVE_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", out)
     return out
 
 
@@ -577,52 +651,188 @@ def _is_sensitive_name(name: str) -> bool:
     return any(word in low for word in _SENSITIVE_KEY_WORDS)
 
 
+def _scrub_shell_command(
+    cmd: str,
+    policy: SecretDenyPolicy,
+    *,
+    home: Path | None = None,
+    _depth: int = 0,
+) -> str:
+    """Best-effort scrub of shell `-c` command strings (env assignments, piped passwords, nested flags/paths)."""
+    out = scrub_text(cmd)
+    if _depth >= 3:
+        return out
+
+    # Scrub `echo <secret> | sudo -S ...`, `printf <secret> | docker login --password-stdin`, etc.
+    out = _PIPE_SECRET_RE.sub(lambda m: f"{m.group(1)} [REDACTED] {m.group(2)}", out)
+
+    # Scrub `export API_KEY=val` and inline `SECRET_VAR=val` shell assignments
+    def _repl_assign(m: re.Match) -> str:
+        var_name = m.group(1)
+        if var_name.isupper() or _is_sensitive_name(var_name):
+            return f"{var_name}=[REDACTED]"
+        return m.group(0)
+
+    out = _SHELL_ASSIGN_RE.sub(_repl_assign, out)
+
+    # Scrub per-command segments using redact_argv when shell tokenization succeeds
+    parts = _SHELL_SEP_SPLIT_RE.split(out)
+    rebuilt: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1 or not part.strip():
+            rebuilt.append(part)
+            continue
+        try:
+            tokens = shlex.split(part)
+        except ValueError:
+            rebuilt.append(part)
+            continue
+        if not tokens:
+            rebuilt.append(part)
+            continue
+        redacted = redact_argv(tokens, policy, home=home, _depth=_depth + 1)
+        if redacted == tokens:
+            rebuilt.append(part)
+        else:
+            rebuilt.append(" ".join(
+                shlex.quote(t) if (not t or any(ch.isspace() for ch in t)) else t
+                for t in redacted
+            ))
+    return "".join(rebuilt)
+
+
 def redact_argv(
     argv: Sequence[str],
     policy: SecretDenyPolicy,
     *,
     home: Path | None = None,
+    _depth: int = 0,
 ) -> list[str]:
-    """Redact secret file paths (per config/secret-deny.toml), env assignments, CLI secret flags, URLs, and tokens."""
+    """Best-effort redaction of secret file paths, env assignments, CLI secret flags, headers, shell `-c`, URLs, and tokens."""
     out: list[str] = []
+    cmd0 = os.path.basename(str(argv[0])).lower() if argv else ""
+    seen_lower: list[str] = []
+    in_shell = False
     expect_secret_value = False
+    expect_optional_secret_value = False
+    expect_dash_u_value = False
     expect_header_value = False
+    expect_shell_cmd = False
+
     for raw_arg in argv:
         arg = str(raw_arg)
+        low = arg.lower()
+
         if expect_secret_value:
             out.append("[REDACTED]")
             expect_secret_value = False
+            seen_lower.append("[redacted]")
             continue
+
+        if expect_optional_secret_value:
+            expect_optional_secret_value = False
+            if not arg.startswith("-"):
+                out.append("[REDACTED]")
+                seen_lower.append("[redacted]")
+                continue
+            # Flag immediately follows optional-value flag (e.g. `gh auth login --with-token --hostname x`)
+
+        if expect_dash_u_value:
+            expect_dash_u_value = False
+            if not arg.startswith("-") and (":" in arg or cmd0 in _USER_AUTH_DASH_U_CMDS):
+                out.append("[REDACTED]")
+                seen_lower.append("[redacted]")
+                continue
+
         if expect_header_value:
             expect_header_value = False
             if ":" in arg:
                 hdr_name, _ = arg.split(":", 1)
-                if hdr_name.strip().lower() in _SENSITIVE_HEADERS:
-                    out.append(f"{hdr_name.strip()}: [REDACTED]")
+                hdr_clean = hdr_name.strip()
+                if hdr_clean.lower() in _SENSITIVE_HEADERS or _is_sensitive_name(hdr_clean):
+                    out.append(f"{hdr_clean}: [REDACTED]")
+                    seen_lower.append("[redacted]")
                     continue
             out.append(scrub_text(arg))
+            seen_lower.append(low)
             continue
 
-        low = arg.lower()
+        if expect_shell_cmd:
+            expect_shell_cmd = False
+            out.append(_scrub_shell_command(arg, policy, home=home, _depth=_depth))
+            seen_lower.append("[shell-cmd]")
+            continue
+
+        if os.path.basename(arg).lower() in _SHELL_BINARIES:
+            in_shell = True
+
+        if in_shell and _SHELL_C_FLAG_RE.match(arg):
+            out.append(arg)
+            expect_shell_cmd = True
+            seen_lower.append(low)
+            continue
+
         if low in _SENSITIVE_CLI_FLAGS:
             out.append(arg)
             expect_secret_value = True
+            seen_lower.append(low)
             continue
+
+        if low in _OPTIONAL_VALUE_SECRET_FLAGS:
+            out.append(arg)
+            expect_optional_secret_value = True
+            seen_lower.append(low)
+            continue
+
         if arg in ("-H", "--header"):
             out.append(arg)
             expect_header_value = True
+            seen_lower.append(low)
+            continue
+
+        if arg == "-p":
+            out.append(arg)
+            is_non_pw_p = (
+                cmd0 in _NON_PASSWORD_DASH_P_CMDS
+                or (cmd0 in ("docker", "podman") and "login" not in seen_lower)
+            )
+            if not is_non_pw_p:
+                expect_optional_secret_value = True
+            seen_lower.append(low)
+            continue
+
+        # Attached short password flag like `mysql -phunter2` or `sshpass -phunter2`
+        if arg.startswith("-p") and len(arg) > 2 and not arg.startswith("--"):
+            out.append("-p[REDACTED]")
+            seen_lower.append("-p[redacted]")
+            continue
+
+        if arg == "-u":
+            out.append(arg)
+            expect_dash_u_value = True
+            seen_lower.append(low)
+            continue
+
+        # Attached `-ualice:pw` credential form
+        if arg.startswith("-u") and len(arg) > 2 and not arg.startswith("--") and ":" in arg[2:]:
+            out.append("-u[REDACTED]")
+            seen_lower.append("-u[redacted]")
             continue
 
         # `--flag=value` forms
         if arg.startswith("-") and "=" in arg:
             flag, rhs = arg.split("=", 1)
-            if _is_sensitive_name(flag):
+            flag_low = flag.lower()
+            if flag_low in ("-u", "--user") or _is_sensitive_name(flag):
                 out.append(f"{flag}=[REDACTED]")
+                seen_lower.append(flag_low)
                 continue
             if path_matches_secret_deny(rhs, policy, home=home):
                 out.append(f"{flag}=[REDACTED:secret-deny]")
+                seen_lower.append(flag_low)
                 continue
             out.append(f"{flag}={scrub_text(rhs)}")
+            seen_lower.append(flag_low)
             continue
 
         # `ENV_VAR=value` assignments: keep variable name only, never value
@@ -631,15 +841,38 @@ def redact_argv(
             var_name = m_env.group(1)
             if var_name.isupper() or _is_sensitive_name(var_name):
                 out.append(f"{var_name}=[REDACTED]")
+                seen_lower.append(var_name.lower())
                 continue
 
         # Secret-deny path match
         if path_matches_secret_deny(arg, policy, home=home):
             out.append("[REDACTED:secret-deny]")
+            seen_lower.append("[redacted]")
             continue
 
         out.append(scrub_text(arg))
+        seen_lower.append(low)
     return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r} is forbidden")
+
+
+def _assert_canonical_json_value(value: Any, label: str = "entry") -> None:
+    """Enforce integer-only canonical JSON (reject floats, NaN, and Infinity for cross-language determinism)."""
+    if type(value) is float:
+        raise AuditError(f"floating-point values are not allowed in canonical audit JSON ({label}); use integers or strings")
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise AuditError(f"canonical audit JSON keys must be strings ({label})")
+            _assert_canonical_json_value(v, f"{label}.{k}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _assert_canonical_json_value(item, f"{label}[{idx}]")
+    elif value is not None and not isinstance(value, (str, bool, int)):
+        raise AuditError(f"unsupported value type {type(value).__name__} in canonical audit JSON ({label})")
 
 
 def sanitize_meta(
@@ -648,16 +881,20 @@ def sanitize_meta(
     *,
     strict: bool = False,
     reason_mode: str = "keep",
+    argv_mode: str = "redact",
     home: Path | None = None,
 ) -> dict[str, Any]:
     """Validate, allowlist-filter, and scrub structured event metadata.
 
     Forbidden keys (`env`, `prompt`, `model_output`, `message`, `content`, `secret_value`, etc.)
     and non-allowlisted keys are never written to the spool. With `strict=True`, supplying any
-    forbidden or non-allowlisted key raises `AuditError`.
+    forbidden or non-allowlisted key raises `AuditError`. Floats (`NaN`, `Infinity`, decimals)
+    are rejected so canonical JSON hashes remain byte-identical across Python, Rust, and JS.
     """
     if reason_mode not in ("keep", "hash", "drop"):
         raise AuditError(f"invalid reason_mode {reason_mode!r}; expected keep, hash, or drop")
+    if argv_mode not in ("redact", "argv0", "drop"):
+        raise AuditError(f"invalid argv_mode {argv_mode!r}; expected redact, argv0, or drop")
     if not raw_meta:
         return {}
     if not isinstance(raw_meta, Mapping):
@@ -679,9 +916,23 @@ def sanitize_meta(
             continue
 
         if key == "argv":
-            if not isinstance(value, list) or not all(isinstance(x, (str, int, float)) for x in value):
+            if not isinstance(value, list) or not all(
+                isinstance(x, str) or (type(x) is int) for x in value
+            ):
                 raise AuditError("meta.argv must be a list of strings")
-            clean["argv"] = redact_argv([str(x) for x in value], policy, home=home)
+            if argv_mode == "drop":
+                continue
+            if argv_mode == "argv0":
+                if not value:
+                    clean["argv"] = []
+                else:
+                    first = str(value[0])
+                    if path_matches_secret_deny(first, policy, home=home):
+                        clean["argv"] = ["[REDACTED:secret-deny]"]
+                    else:
+                        clean["argv"] = [scrub_text(first)]
+            else:
+                clean["argv"] = redact_argv([str(x) for x in value], policy, home=home)
         elif key == "reason":
             if value is None:
                 continue
@@ -703,16 +954,26 @@ def sanitize_meta(
             if "=" in name_str or any(ch.isspace() for ch in name_str) or _HIGH_RISK_TOKEN_RE.search(name_str):
                 raise AuditError("meta.secret_name must be a secret identifier, not a secret value")
             clean["secret_name"] = name_str
-        elif isinstance(value, bool) or value is None or isinstance(value, (int, float)):
+        elif type(value) is float:
+            raise AuditError(
+                f"floating-point value for meta.{key!r} is not allowed in canonical audit JSON; use an integer or string"
+            )
+        elif isinstance(value, bool) or value is None or type(value) is int:
             clean[key] = value
         elif isinstance(value, str):
             clean[key] = scrub_text(value)
         elif isinstance(value, list):
-            clean[key] = [
-                scrub_text(x) if isinstance(x, str) else x
-                for x in value
-                if isinstance(x, (str, int, float, bool)) or x is None
-            ]
+            sanitized_items: list[Any] = []
+            for item in value:
+                if type(item) is float:
+                    raise AuditError(
+                        f"floating-point value in meta.{key!r} is not allowed in canonical audit JSON; use integers or strings"
+                    )
+                if isinstance(item, str):
+                    sanitized_items.append(scrub_text(item))
+                elif isinstance(item, bool) or item is None or type(item) is int:
+                    sanitized_items.append(item)
+            clean[key] = sanitized_items
         else:
             if strict:
                 raise AuditError(f"unsupported nested metadata value for {key!r}")
@@ -731,7 +992,11 @@ def compute_entry_hash(entry: Mapping[str, Any]) -> str:
     if not isinstance(prev_hash, str) or not _HEX64_RE.match(prev_hash):
         raise AuditError(f"invalid prev_hash: {prev_hash!r}")
     payload = {k: v for k, v in entry.items() if k != "entry_hash"}
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    _assert_canonical_json_value(payload, "entry")
+    try:
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise AuditError(f"cannot serialize canonical audit entry: {exc}") from exc
     digest_input = f"{prev_hash}\n{canonical}".encode("utf-8")
     return hashlib.sha256(digest_input).hexdigest()
 
@@ -747,7 +1012,12 @@ def _refuse_if_symlink(path: Path, label: str) -> None:
         raise AuditError(f"refusing symlinked {label}: {path}")
 
 
-def _check_safe_existing_dir(path: Path, label: str = "spool directory") -> bool:
+def _check_safe_existing_dir(
+    path: Path,
+    label: str = "spool directory",
+    *,
+    tighten_mode: int | None = None,
+) -> bool:
     """Return True if `path` exists and is a non-symlinked directory, False if absent, else raise."""
     _refuse_if_symlink(path, label)
     if not path.exists():
@@ -759,6 +1029,8 @@ def _check_safe_existing_dir(path: Path, label: str = "spool directory") -> bool
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode):
             raise AuditError(f"{label} path is not a directory: {path}")
+        if tighten_mode is not None and stat.S_IMODE(st.st_mode) != tighten_mode:
+            os.fchmod(fd, tighten_mode)
         return True
     except OSError as exc:
         if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
@@ -772,13 +1044,16 @@ def _check_safe_existing_dir(path: Path, label: str = "spool directory") -> bool
 def _ensure_safe_dir(path: Path, label: str = "spool directory") -> None:
     _refuse_if_symlink(path, label)
     if not path.exists():
-        path.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.chmod(path, 0o700)
-    _check_safe_existing_dir(path, label)
+        try:
+            path.mkdir(parents=True, mode=0o700, exist_ok=True)
+            os.chmod(path, 0o700)
+        except OSError as exc:
+            raise AuditError(f"cannot create {label} {path}: {exc}") from exc
+    _check_safe_existing_dir(path, label, tighten_mode=0o700)
 
 
 def _check_no_root_symlinks(spool_dir: Path) -> None:
-    for name in (STREAMS_DIRNAME, SPOOL_FILENAME, STATE_FILENAME, LOCK_FILENAME):
+    for name in (STREAMS_DIRNAME, SPOOL_FILENAME, STATE_FILENAME, LOCK_FILENAME, SHIP_LOCK_FILENAME):
         _refuse_if_symlink(spool_dir / name, f"spool entry ({name})")
 
 
@@ -875,7 +1150,7 @@ def _read_safe_file(path: Path) -> bytes | None:
 
 
 def _append_safe_file(path: Path, data: bytes, *, mode: int = 0o600) -> None:
-    """Append `data` to regular file `path` using `O_APPEND | O_NOFOLLOW` + `fsync` (O(1) per emit)."""
+    """Append `data` via `O_APPEND | O_NOFOLLOW` + `fsync`, rolling back partial writes on error."""
     _refuse_if_symlink(path, "file")
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -884,10 +1159,13 @@ def _append_safe_file(path: Path, data: bytes, *, mode: int = 0o600) -> None:
         if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
             raise AuditError(f"refusing symlinked file: {path}") from exc
         raise AuditError(f"cannot open file for append {path}: {exc}") from exc
+    pre_size: int | None = None
+    wrote_any = False
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise AuditError(f"refusing non-regular file: {path}")
+        pre_size = st.st_size
         os.fchmod(fd, mode)
         view = memoryview(data)
         total = 0
@@ -895,16 +1173,29 @@ def _append_safe_file(path: Path, data: bytes, *, mode: int = 0o600) -> None:
             written = os.write(fd, view[total:])
             if written <= 0:
                 raise AuditError(f"short write appending to {path}")
+            wrote_any = True
             total += written
         os.fsync(fd)
+    except (OSError, AuditError) as exc:
+        if pre_size is not None and wrote_any:
+            try:
+                os.ftruncate(fd, pre_size)
+                os.fsync(fd)
+            except OSError:
+                pass
+        if isinstance(exc, AuditError):
+            raise
+        raise AuditError(f"failed appending to {path}: {exc}") from exc
     finally:
         os.close(fd)
 
 
 def _atomic_write_file(path: Path, data: bytes, *, mode: int = 0o600) -> None:
     _refuse_if_symlink(path, "file")
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_fd = -1
+    tmp_name: str | None = None
     try:
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
         os.fchmod(tmp_fd, mode)
         with os.fdopen(tmp_fd, "wb") as fh:
             tmp_fd = -1
@@ -913,24 +1204,75 @@ def _atomic_write_file(path: Path, data: bytes, *, mode: int = 0o600) -> None:
             os.fsync(fh.fileno())
         _refuse_if_symlink(path, "file")
         os.replace(tmp_name, path)
+    except OSError as exc:
+        if tmp_fd >= 0:
+            os.close(tmp_fd)
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise AuditError(f"failed atomically writing {path}: {exc}") from exc
     except BaseException:
         if tmp_fd >= 0:
             os.close(tmp_fd)
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
         raise
 
 
 @contextlib.contextmanager
-def _spool_lock(stream_dir: Path) -> Iterator[None]:
+def _exclusive_lock(stream_dir: Path, filename: str, label: str) -> Iterator[None]:
     _ensure_safe_dir(stream_dir, "stream directory")
-    lock_path = stream_dir / LOCK_FILENAME
-    _refuse_if_symlink(lock_path, "lock file")
+    lock_path = stream_dir / filename
+    _refuse_if_symlink(lock_path, label)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
+            raise AuditError(f"refusing symlinked {label}: {lock_path}") from exc
+        raise AuditError(f"cannot open {label} {lock_path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AuditError(f"{label} path is not a regular file: {lock_path}")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def _spool_lock(stream_dir: Path) -> Iterator[None]:
+    with _exclusive_lock(stream_dir, LOCK_FILENAME, "lock file"):
+        yield
+
+
+@contextlib.contextmanager
+def _ship_lock(stream_dir: Path) -> Iterator[None]:
+    with _exclusive_lock(stream_dir, SHIP_LOCK_FILENAME, "ship lock file"):
+        yield
+
+
+@contextlib.contextmanager
+def _spool_read_lock(stream_dir: Path) -> Iterator[None]:
+    """Acquire a shared `LOCK_SH` on `spool.lock` if present (read-only safe; never creates files)."""
+    lock_path = stream_dir / LOCK_FILENAME
+    _refuse_if_symlink(lock_path, "lock file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags)
+    except FileNotFoundError:
+        yield
+        return
     except OSError as exc:
         if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
             raise AuditError(f"refusing symlinked lock file: {lock_path}") from exc
@@ -939,8 +1281,7 @@ def _spool_lock(stream_dir: Path) -> Iterator[None]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise AuditError(f"lock path is not a regular file: {lock_path}")
-        os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_SH)
         yield
     finally:
         try:
@@ -981,8 +1322,8 @@ def _load_state_file(
     if raw is None:
         return state, False
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise AuditError(f"corrupt state file {state_path}: {exc}") from exc
     if not isinstance(data, dict):
         raise AuditError(f"corrupt state file {state_path}: expected JSON object")
@@ -1000,7 +1341,7 @@ def _load_state(stream_dir: Path, *, host: str | None = None, source: str | None
 
 def _save_state(stream_dir: Path, state: Mapping[str, Any]) -> None:
     state_path = stream_dir / STATE_FILENAME
-    payload = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    payload = (json.dumps(state, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     _atomic_write_file(state_path, payload, mode=0o600)
 
 
@@ -1170,8 +1511,8 @@ def _parse_jsonl_bytes(raw: bytes, label: str) -> tuple[list[dict[str, Any]], li
         if not line.strip():
             continue
         try:
-            obj = json.loads(line)
-        except json.JSONDecodeError as exc:
+            obj = json.loads(line, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
             findings.append({"kind": "invalid_json", "line": lineno, "seq": None, "detail": f"{label}:{lineno}: {exc}"})
             continue
         if not isinstance(obj, dict):
@@ -1453,6 +1794,109 @@ def _validate_stream_spool(
     return findings, anchor_seq, anchor_hash
 
 
+def _try_recover_torn_tail(
+    *,
+    stream_dir: Path,
+    spool_path: Path,
+    existing_bytes: bytes,
+    spool_exists: bool,
+    state: dict[str, Any],
+    state_exists: bool,
+    host_id: str,
+    source_id: str,
+    ts: str,
+) -> tuple[list[dict[str, Any]], int, str, dict[str, Any]] | None:
+    """Recover only the provable torn-tail case (crash/ENOSPC mid-append before state.last_seq advanced).
+
+    Conditions (all required):
+    1. `spool.jsonl` is non-empty and does NOT end with `\\n`.
+    2. The trailing fragment after the last `\\n` fails to parse as a JSON object.
+    3. Every byte before that fragment validates cleanly against `state.json`.
+    4. The validated prefix tip equals `state.last_seq` (the torn fragment was at `last_seq + 1` and never pinned).
+
+    When all conditions hold, atomically truncates `spool.jsonl` to the last newline, appends an
+    `audit.torn_tail` event recording `dropped_bytes` onto the chain, updates `state.json`, and
+    returns `(entries_with_torn_event, anchor_seq, anchor_hash, torn_record)`.
+    """
+    if not spool_exists or not existing_bytes or existing_bytes.endswith(b"\n"):
+        return None
+
+    last_nl = existing_bytes.rfind(b"\n")
+    if last_nl >= 0:
+        prefix_bytes = existing_bytes[: last_nl + 1]
+        tail_bytes = existing_bytes[last_nl + 1 :]
+    else:
+        prefix_bytes = b""
+        tail_bytes = existing_bytes
+
+    if not tail_bytes:
+        return None
+
+    label = f"spool({host_id}/{source_id})"
+    tail_entries, tail_parse_findings = _parse_jsonl_bytes(tail_bytes, f"{label}:tail")
+    if tail_entries or not tail_parse_findings:
+        return None
+
+    prefix_entries, prefix_parse_findings = _parse_jsonl_bytes(prefix_bytes, str(spool_path))
+    prefix_findings, anchor_seq, anchor_hash = _validate_stream_spool(
+        entries=prefix_entries,
+        parse_findings=prefix_parse_findings,
+        spool_exists=True,
+        state=state,
+        state_exists=state_exists,
+        label=label,
+        expected_host=host_id,
+        expected_source=source_id,
+    )
+    if prefix_findings:
+        return None
+
+    prefix_tip_seq = int(prefix_entries[-1]["seq"]) if prefix_entries else anchor_seq
+    state_last_seq = int(state.get("last_seq", 0))
+    if prefix_tip_seq != state_last_seq:
+        return None
+
+    prev_hash = str(prefix_entries[-1]["entry_hash"]) if prefix_entries else anchor_hash
+    torn_record: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "seq": prefix_tip_seq + 1,
+        "ts": ts,
+        "host": host_id,
+        "source": source_id,
+        "event": "audit.torn_tail",
+        "boot_id": read_boot_id(),
+        "mono_ns": time.monotonic_ns(),
+        "prev_hash": prev_hash,
+        "meta": {
+            "component": "ade-audit",
+            "outcome": "recovered",
+            "dropped_bytes": len(tail_bytes),
+        },
+    }
+    torn_record["entry_hash"] = compute_entry_hash(torn_record)
+    torn_line = (
+        json.dumps(torn_record, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
+
+    # Atomically drop the unpinned partial bytes, then record the repair on the chain.
+    _atomic_write_file(spool_path, prefix_bytes, mode=0o600)
+    _append_safe_file(spool_path, torn_line, mode=0o600)
+
+    state["schema"] = SCHEMA_VERSION
+    state["host"] = host_id
+    state["source"] = source_id
+    if anchor_seq > int(state.get("checkpoint_seq", 0)):
+        state["checkpoint_seq"] = anchor_seq
+        state["checkpoint_hash"] = anchor_hash
+        state["pending_checkpoint_seq"] = None
+        state["pending_checkpoint_hash"] = None
+    state["last_seq"] = torn_record["seq"]
+    state["last_hash"] = torn_record["entry_hash"]
+    _save_state(stream_dir, state)
+
+    return prefix_entries + [torn_record], anchor_seq, anchor_hash, torn_record
+
+
 def _load_jsonl_path(path: Path, label: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Load a single JSONL file or a directory of sorted `*.jsonl` files. Returns `(entries, findings, exists)`."""
     _refuse_if_symlink(path, label)
@@ -1489,6 +1933,7 @@ def emit_event(
     secret_deny_path: Path | None = None,
     strict_meta: bool = False,
     reason_mode: str = "keep",
+    argv_mode: str = "redact",
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Construct a redacted, hash-chained `ade-audit-event-v1` entry and append it to its `(host, source)` stream."""
@@ -1505,6 +1950,7 @@ def emit_event(
         policy,
         strict=strict_meta,
         reason_mode=reason_mode,
+        argv_mode=argv_mode,
     )
 
     ts = format_utc_timestamp(now if now is not None else parse_utc_timestamp(None))
@@ -1530,8 +1976,23 @@ def emit_event(
             expected_host=host_id,
             expected_source=source_id,
         )
+        recovered_tail = False
         if findings:
-            raise AuditError(f"cannot append to tampered/corrupt spool: {findings[0]['detail']}")
+            recovered = _try_recover_torn_tail(
+                stream_dir=stream_dir,
+                spool_path=spool_path,
+                existing_bytes=existing_bytes,
+                spool_exists=spool_exists,
+                state=state,
+                state_exists=state_exists,
+                host_id=host_id,
+                source_id=source_id,
+                ts=ts,
+            )
+            if recovered is None:
+                raise AuditError(f"cannot append to tampered/corrupt spool: {findings[0]['detail']}")
+            entries, anchor_seq, anchor_hash, _ = recovered
+            recovered_tail = True
 
         if entries:
             prev_seq = int(entries[-1]["seq"])
@@ -1553,11 +2014,13 @@ def emit_event(
             "meta": clean_meta,
         }
         record["entry_hash"] = compute_entry_hash(record)
-        line_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
-        if existing_bytes and not existing_bytes.endswith(b"\n"):
+        line_bytes = (
+            json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        if not recovered_tail and existing_bytes and not existing_bytes.endswith(b"\n"):
             line_bytes = b"\n" + line_bytes
 
-        # O(1) append + fsync (never rewrites delivered history)
+        # Append via O_APPEND + fsync (does not rewrite delivered history; validation above is O(unshipped))
         _append_safe_file(spool_path, line_bytes, mode=0o600)
 
         state["schema"] = SCHEMA_VERSION
@@ -1608,7 +2071,7 @@ def _compact_entries_bytes(remaining_entries: Sequence[Mapping[str, Any]]) -> by
     if not remaining_entries:
         return b""
     lines = [
-        json.dumps(e, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        json.dumps(e, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
         for e in remaining_entries
     ]
     return ("\n".join(lines) + "\n").encode("utf-8")
@@ -1628,7 +2091,11 @@ def ship_spool(
     timeout_s: int = DEFAULT_SHIP_TIMEOUT_S,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Ship unshipped spool entries for one `(host, source)` stream, compacting delivered records on exit 0."""
+    """Ship unshipped spool entries for one `(host, source)` stream, compacting delivered records on exit 0.
+
+    Serializes concurrent shippers via `ship.lock` while releasing `spool.lock` during the sink
+    subprocess call so concurrent `emit` hooks never stall on slow or offline SSH links.
+    """
     if sink_argv is not None:
         cmd_argv = [str(x) for x in sink_argv]
         if not cmd_argv:
@@ -1664,78 +2131,97 @@ def ship_spool(
     stream_host, stream_source, stream_dir = streams[0]
     now_ts = format_utc_timestamp(now if now is not None else parse_utc_timestamp(None))
 
-    with _spool_lock(stream_dir):
+    # Lock order: ship.lock (outer) -> spool.lock (inner, held only for brief local disk I/O).
+    with _ship_lock(stream_dir):
         spool_path = stream_dir / SPOOL_FILENAME
-        state, state_exists = _load_state(stream_dir, host=stream_host, source=stream_source)
-        raw_bytes = _read_safe_file(spool_path)
-        spool_exists = raw_bytes is not None
 
-        entries, parse_findings = _parse_jsonl_bytes(raw_bytes or b"", str(spool_path))
-        findings, anchor_seq, anchor_hash = _validate_stream_spool(
-            entries=entries,
-            parse_findings=parse_findings,
-            spool_exists=spool_exists,
-            state=state,
-            state_exists=state_exists,
-            label=f"spool({stream_host}/{stream_source})",
-            expected_host=stream_host,
-            expected_source=stream_source,
-        )
-        if findings:
-            raise AuditError(f"cannot ship tampered/corrupt spool: {findings[0]['detail']}")
+        # Phase 1: validate/recover spool, finish any interrupted compaction, snapshot batch to ship.
+        with _spool_lock(stream_dir):
+            state, state_exists = _load_state(stream_dir, host=stream_host, source=stream_source)
+            raw_bytes = _read_safe_file(spool_path)
+            spool_exists = raw_bytes is not None
+            existing_bytes = raw_bytes or b""
 
-        shipped_seq = int(state.get("shipped_seq", 0))
-        shipped_hash = str(state.get("shipped_hash", GENESIS_HASH))
+            entries, parse_findings = _parse_jsonl_bytes(existing_bytes, str(spool_path))
+            findings, anchor_seq, anchor_hash = _validate_stream_spool(
+                entries=entries,
+                parse_findings=parse_findings,
+                spool_exists=spool_exists,
+                state=state,
+                state_exists=state_exists,
+                label=f"spool({stream_host}/{stream_source})",
+                expected_host=stream_host,
+                expected_source=stream_source,
+            )
+            if findings:
+                recovered = _try_recover_torn_tail(
+                    stream_dir=stream_dir,
+                    spool_path=spool_path,
+                    existing_bytes=existing_bytes,
+                    spool_exists=spool_exists,
+                    state=state,
+                    state_exists=state_exists,
+                    host_id=stream_host,
+                    source_id=stream_source,
+                    ts=now_ts,
+                )
+                if recovered is None:
+                    raise AuditError(f"cannot ship tampered/corrupt spool: {findings[0]['detail']}")
+                entries, anchor_seq, anchor_hash, _ = recovered
 
-        # Reconcile state if emit crashed before saving last_seq or ship crashed mid-compaction
-        state_dirty = False
-        if entries and int(entries[-1]["seq"]) > int(state.get("last_seq", 0)):
-            state["last_seq"] = int(entries[-1]["seq"])
-            state["last_hash"] = str(entries[-1]["entry_hash"])
-            state_dirty = True
-        if anchor_seq > int(state.get("checkpoint_seq", 0)):
-            state["checkpoint_seq"] = anchor_seq
-            state["checkpoint_hash"] = anchor_hash
-            state["pending_checkpoint_seq"] = None
-            state["pending_checkpoint_hash"] = None
-            state_dirty = True
-        if state_dirty:
-            _save_state(stream_dir, state)
+            shipped_seq = int(state.get("shipped_seq", 0))
+            shipped_hash = str(state.get("shipped_hash", GENESIS_HASH))
 
-        pending = [e for e in entries if int(e["seq"]) > shipped_seq]
-        # Compact any already-shipped records left over from an interrupted compaction
-        if shipped_seq > int(state.get("checkpoint_seq", 0)) and any(int(e["seq"]) <= shipped_seq for e in entries):
-            state["pending_checkpoint_seq"] = shipped_seq
-            state["pending_checkpoint_hash"] = shipped_hash
-            _save_state(stream_dir, state)
-            _atomic_write_file(spool_path, _compact_entries_bytes(pending), mode=0o600)
-            state["checkpoint_seq"] = shipped_seq
-            state["checkpoint_hash"] = shipped_hash
-            state["pending_checkpoint_seq"] = None
-            state["pending_checkpoint_hash"] = None
-            _save_state(stream_dir, state)
-            entries = pending
+            # Reconcile state if emit crashed before saving last_seq or ship crashed mid-compaction
+            state_dirty = False
+            if entries and int(entries[-1]["seq"]) > int(state.get("last_seq", 0)):
+                state["last_seq"] = int(entries[-1]["seq"])
+                state["last_hash"] = str(entries[-1]["entry_hash"])
+                state_dirty = True
+            if anchor_seq > int(state.get("checkpoint_seq", 0)):
+                state["checkpoint_seq"] = anchor_seq
+                state["checkpoint_hash"] = anchor_hash
+                state["pending_checkpoint_seq"] = None
+                state["pending_checkpoint_hash"] = None
+                state_dirty = True
+            if state_dirty:
+                _save_state(stream_dir, state)
 
-        if max_batch > 0:
-            batch = pending[:max_batch]
-        else:
-            batch = pending
+            pending = [e for e in entries if int(e["seq"]) > shipped_seq]
+            # Compact any already-shipped records left over from an interrupted compaction
+            if shipped_seq > int(state.get("checkpoint_seq", 0)) and any(int(e["seq"]) <= shipped_seq for e in entries):
+                state["pending_checkpoint_seq"] = shipped_seq
+                state["pending_checkpoint_hash"] = shipped_hash
+                _save_state(stream_dir, state)
+                _atomic_write_file(spool_path, _compact_entries_bytes(pending), mode=0o600)
+                state["checkpoint_seq"] = shipped_seq
+                state["checkpoint_hash"] = shipped_hash
+                state["pending_checkpoint_seq"] = None
+                state["pending_checkpoint_hash"] = None
+                _save_state(stream_dir, state)
+                entries = pending
 
-        if not batch:
-            return {
-                "ok": True,
-                "host": stream_host,
-                "source": stream_source,
-                "shipped_count": 0,
-                "shipped_seq": shipped_seq,
-                "checkpoint_seq": int(state.get("checkpoint_seq", 0)),
-                "backlog": 0,
-                "last_ship_ok_at": state.get("last_ship_ok_at"),
-            }
+            batch = pending[:max_batch] if max_batch > 0 else pending
+            if not batch:
+                return {
+                    "ok": True,
+                    "host": stream_host,
+                    "source": stream_source,
+                    "shipped_count": 0,
+                    "shipped_seq": shipped_seq,
+                    "checkpoint_seq": int(state.get("checkpoint_seq", 0)),
+                    "backlog": 0,
+                    "last_ship_ok_at": state.get("last_ship_ok_at"),
+                }
 
-        payload_bytes = _compact_entries_bytes(batch)
+            payload_bytes = _compact_entries_bytes(batch)
+            batch_count = len(batch)
+            new_seq = int(batch[-1]["seq"])
+            new_hash = str(batch[-1]["entry_hash"])
 
-        state["last_ship_attempt_at"] = now_ts
+        # Phase 2: invoke sink subprocess WITHOUT holding spool.lock so concurrent emits never block.
+        proc: subprocess.CompletedProcess | None = None
+        ship_exc: Exception | None = None
         try:
             proc = subprocess.run(
                 cmd_argv,
@@ -1745,81 +2231,134 @@ def ship_spool(
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            state["consecutive_failures"] = int(state.get("consecutive_failures", 0)) + 1
-            if not state.get("first_failure_at"):
-                state["first_failure_at"] = now_ts
-            state["last_error"] = scrub_text(f"{type(exc).__name__}: {exc}")[:240]
+            ship_exc = exc
+
+        # Phase 3: re-acquire spool.lock, re-validate fresh spool/state (preserving concurrent emits), and commit.
+        with _spool_lock(stream_dir):
+            state, state_exists = _load_state(stream_dir, host=stream_host, source=stream_source)
+            raw_bytes = _read_safe_file(spool_path)
+            spool_exists = raw_bytes is not None
+            existing_bytes = raw_bytes or b""
+
+            entries, parse_findings = _parse_jsonl_bytes(existing_bytes, str(spool_path))
+            findings, anchor_seq, anchor_hash = _validate_stream_spool(
+                entries=entries,
+                parse_findings=parse_findings,
+                spool_exists=spool_exists,
+                state=state,
+                state_exists=state_exists,
+                label=f"spool({stream_host}/{stream_source})",
+                expected_host=stream_host,
+                expected_source=stream_source,
+            )
+            if findings:
+                recovered = _try_recover_torn_tail(
+                    stream_dir=stream_dir,
+                    spool_path=spool_path,
+                    existing_bytes=existing_bytes,
+                    spool_exists=spool_exists,
+                    state=state,
+                    state_exists=state_exists,
+                    host_id=stream_host,
+                    source_id=stream_source,
+                    ts=now_ts,
+                )
+                if recovered is None:
+                    raise AuditError(f"cannot finalize ship on tampered/corrupt spool: {findings[0]['detail']}")
+                entries, anchor_seq, anchor_hash, _ = recovered
+
+            if entries and int(entries[-1]["seq"]) > int(state.get("last_seq", 0)):
+                state["last_seq"] = int(entries[-1]["seq"])
+                state["last_hash"] = str(entries[-1]["entry_hash"])
+
+            cur_shipped_seq = int(state.get("shipped_seq", 0))
+            cur_pending = [e for e in entries if int(e["seq"]) > cur_shipped_seq]
+            state["last_ship_attempt_at"] = now_ts
+
+            if ship_exc is not None:
+                state["consecutive_failures"] = int(state.get("consecutive_failures", 0)) + 1
+                if not state.get("first_failure_at"):
+                    state["first_failure_at"] = now_ts
+                state["last_error"] = scrub_text(f"{type(ship_exc).__name__}: {ship_exc}")[:240]
+                _save_state(stream_dir, state)
+                return {
+                    "ok": False,
+                    "host": stream_host,
+                    "source": stream_source,
+                    "shipped_count": 0,
+                    "shipped_seq": cur_shipped_seq,
+                    "checkpoint_seq": int(state.get("checkpoint_seq", 0)),
+                    "backlog": len(cur_pending),
+                    "error": state["last_error"],
+                }
+
+            assert proc is not None
+            if proc.returncode != 0:
+                stderr_snip = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
+                reason = stderr_snip[0] if stderr_snip else f"sink exited with status {proc.returncode}"
+                state["consecutive_failures"] = int(state.get("consecutive_failures", 0)) + 1
+                if not state.get("first_failure_at"):
+                    state["first_failure_at"] = now_ts
+                state["last_error"] = scrub_text(reason)[:240]
+                _save_state(stream_dir, state)
+                return {
+                    "ok": False,
+                    "host": stream_host,
+                    "source": stream_source,
+                    "shipped_count": 0,
+                    "shipped_seq": cur_shipped_seq,
+                    "checkpoint_seq": int(state.get("checkpoint_seq", 0)),
+                    "backlog": len(cur_pending),
+                    "returncode": proc.returncode,
+                    "error": state["last_error"],
+                }
+
+            # Re-verify that the shipped tip is still intact in the current spool before compacting
+            by_seq = {int(e["seq"]): e for e in entries if type(e.get("seq")) is int}
+            shipped_rec = by_seq.get(new_seq)
+            if shipped_rec is None or shipped_rec.get("entry_hash") != new_hash:
+                raise AuditError(
+                    f"spool changed unexpectedly during ship: shipped tip seq={new_seq} hash no longer matches"
+                )
+
+            # Verified exit 0 -> crash-safe 3-step watermark advance + spool compaction
+            # Preserves any events emitted concurrently during Phase 2!
+            remaining_entries = [e for e in entries if int(e["seq"]) > new_seq]
+
+            state["schema"] = SCHEMA_VERSION
+            state["host"] = stream_host
+            state["source"] = stream_source
+            state["shipped_seq"] = new_seq
+            state["shipped_hash"] = new_hash
+            state["pending_checkpoint_seq"] = new_seq
+            state["pending_checkpoint_hash"] = new_hash
+            state["last_ship_ok_at"] = now_ts
+            state["first_failure_at"] = None
+            state["consecutive_failures"] = 0
+            state["last_error"] = None
             _save_state(stream_dir, state)
+
+            # Compact delivered records out of active spool.jsonl (0 bytes when backlog == 0)
+            _atomic_write_file(spool_path, _compact_entries_bytes(remaining_entries), mode=0o600)
+
+            state["checkpoint_seq"] = new_seq
+            state["checkpoint_hash"] = new_hash
+            state["pending_checkpoint_seq"] = None
+            state["pending_checkpoint_hash"] = None
+            _save_state(stream_dir, state)
+
             return {
-                "ok": False,
+                "ok": True,
                 "host": stream_host,
                 "source": stream_source,
-                "shipped_count": 0,
-                "shipped_seq": shipped_seq,
-                "checkpoint_seq": int(state.get("checkpoint_seq", 0)),
-                "backlog": len(pending),
-                "error": state["last_error"],
+                "shipped_count": batch_count,
+                "shipped_seq": new_seq,
+                "shipped_hash": new_hash,
+                "checkpoint_seq": new_seq,
+                "checkpoint_hash": new_hash,
+                "backlog": len(remaining_entries),
+                "last_ship_ok_at": now_ts,
             }
-
-        if proc.returncode != 0:
-            stderr_snip = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
-            reason = stderr_snip[0] if stderr_snip else f"sink exited with status {proc.returncode}"
-            state["consecutive_failures"] = int(state.get("consecutive_failures", 0)) + 1
-            if not state.get("first_failure_at"):
-                state["first_failure_at"] = now_ts
-            state["last_error"] = scrub_text(reason)[:240]
-            _save_state(stream_dir, state)
-            return {
-                "ok": False,
-                "host": stream_host,
-                "source": stream_source,
-                "shipped_count": 0,
-                "shipped_seq": shipped_seq,
-                "checkpoint_seq": int(state.get("checkpoint_seq", 0)),
-                "backlog": len(pending),
-                "returncode": proc.returncode,
-                "error": state["last_error"],
-            }
-
-        # Verified exit 0 -> crash-safe 3-step watermark advance + spool compaction
-        new_seq = int(batch[-1]["seq"])
-        new_hash = str(batch[-1]["entry_hash"])
-        remaining_entries = [e for e in entries if int(e["seq"]) > new_seq]
-
-        state["schema"] = SCHEMA_VERSION
-        state["host"] = stream_host
-        state["source"] = stream_source
-        state["shipped_seq"] = new_seq
-        state["shipped_hash"] = new_hash
-        state["pending_checkpoint_seq"] = new_seq
-        state["pending_checkpoint_hash"] = new_hash
-        state["last_ship_ok_at"] = now_ts
-        state["first_failure_at"] = None
-        state["consecutive_failures"] = 0
-        state["last_error"] = None
-        _save_state(stream_dir, state)
-
-        # Compact delivered records out of active spool.jsonl (0 bytes when backlog == 0)
-        _atomic_write_file(spool_path, _compact_entries_bytes(remaining_entries), mode=0o600)
-
-        state["checkpoint_seq"] = new_seq
-        state["checkpoint_hash"] = new_hash
-        state["pending_checkpoint_seq"] = None
-        state["pending_checkpoint_hash"] = None
-        _save_state(stream_dir, state)
-
-        return {
-            "ok": True,
-            "host": stream_host,
-            "source": stream_source,
-            "shipped_count": len(batch),
-            "shipped_seq": new_seq,
-            "shipped_hash": new_hash,
-            "checkpoint_seq": new_seq,
-            "checkpoint_hash": new_hash,
-            "backlog": len(remaining_entries),
-            "last_ship_ok_at": now_ts,
-        }
 
 
 def _verify_single_target(
@@ -1834,15 +2373,24 @@ def _verify_single_target(
 
     state = _default_state(host=expected_host, source=expected_source)
     state_exists = False
-    if state_path is not None and (state_path.exists() or state_path.is_symlink()):
-        state, state_exists = _load_state_file(state_path, host=expected_host, source=expected_source)
-
     local_entries: list[dict[str, Any]] = []
     local_exists = False
+    l_parse: list[dict[str, Any]] = []
     anchor_seq = 0
     anchor_hash = GENESIS_HASH
+
+    read_lock_cm: contextlib.AbstractContextManager = (
+        _spool_read_lock(local_path.parent)
+        if local_path is not None and local_path.parent.is_dir()
+        else contextlib.nullcontext()
+    )
+    with read_lock_cm:
+        if state_path is not None and (state_path.exists() or state_path.is_symlink()):
+            state, state_exists = _load_state_file(state_path, host=expected_host, source=expected_source)
+        if local_path is not None:
+            local_entries, l_parse, local_exists = _load_jsonl_path(local_path, "local")
+
     if local_path is not None:
-        local_entries, l_parse, local_exists = _load_jsonl_path(local_path, "local")
         l_findings, anchor_seq, anchor_hash = _validate_stream_spool(
             entries=local_entries,
             parse_findings=l_parse,
@@ -2005,7 +2553,7 @@ def _verify_single_target(
                         "seq": seq,
                         "detail": f"seq={seq} entry_hash differs between local and sink (edited or forked local log)",
                     })
-                elif json.dumps(l_entry, sort_keys=True) != json.dumps(s_entry, sort_keys=True):
+                elif json.dumps(l_entry, sort_keys=True, allow_nan=False) != json.dumps(s_entry, sort_keys=True, allow_nan=False):
                     findings.append({
                         "kind": "local_sink_payload_mismatch",
                         "line": 0,
@@ -2154,9 +2702,10 @@ def _check_single_stream_status(
     refuse_oldest_age_s: int | None,
     refuse_outage_s: int | None,
 ) -> dict[str, Any]:
-    state, state_exists = _load_state(stream_dir, host=host, source=source)
-    spool_path = stream_dir / SPOOL_FILENAME
-    raw_bytes = _read_safe_file(spool_path)
+    with _spool_read_lock(stream_dir):
+        state, state_exists = _load_state(stream_dir, host=host, source=source)
+        spool_path = stream_dir / SPOOL_FILENAME
+        raw_bytes = _read_safe_file(spool_path)
     spool_exists = raw_bytes is not None
 
     entries, parse_findings = _parse_jsonl_bytes(raw_bytes or b"", str(spool_path))

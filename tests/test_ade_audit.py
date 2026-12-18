@@ -1135,3 +1135,436 @@ def test_p2_compacted_bounded_spool_and_tamper_detection(tmp_path: Path) -> None
     assert _run_cli("status", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade").returncode == 1
 
 
+def test_torn_tail_recovery_unpinned_and_fail_closed_when_pinned(tmp_path: Path) -> None:
+    """MEDIUM 1: unpinned torn final line recovers via audit.torn_tail; pinned torn line fails closed."""
+    spool_dir = tmp_path / "spool"
+    ok_script, sink_file = _write_fake_sink(tmp_path, mode="append")
+
+    # Emit 2 committed entries (state.last_seq == 2)
+    e1 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--event", "torn.e1", "--now", "2026-12-18T22:00:00Z", "--json",
+    ).stdout)
+    e2 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--event", "torn.e2", "--now", "2026-12-18T22:01:00Z", "--json",
+    ).stdout)
+    assert e1["seq"] == 1 and e2["seq"] == 2
+
+    sdir = _stream_dir(spool_dir, "mac1", "ade")
+    spool_file = sdir / "spool.jsonl"
+
+    # Case A: simulate crash mid-append of seq 3 (partial JSON line without trailing newline; state.last_seq is still 2)
+    partial_tail = b'{"schema":"ade-audit-event-v1","seq":3,"event":"torn.crashed'
+    with spool_file.open("ab") as fh:
+        fh.write(partial_tail)
+
+    # Next emit MUST recover by truncating torn tail, emitting audit.torn_tail at seq 3, then new event at seq 4
+    e4_res = _run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--event", "torn.after_recover", "--now", "2026-12-18T22:02:00Z", "--json",
+    )
+    assert e4_res.returncode == 0, f"emit should recover unpinned torn tail: {e4_res.stderr}"
+    e4 = json.loads(e4_res.stdout)
+    assert e4["seq"] == 4
+
+    records = [json.loads(ln) for ln in spool_file.read_text(encoding="utf-8").splitlines()]
+    assert [r["seq"] for r in records] == [1, 2, 3, 4]
+    assert records[2]["event"] == "audit.torn_tail"
+    assert records[2]["meta"]["dropped_bytes"] == len(partial_tail)
+    assert records[2]["prev_hash"] == e2["entry_hash"]
+    assert records[3]["prev_hash"] == records[2]["entry_hash"]
+    assert _run_cli("verify", "--spool-dir", str(spool_dir), "--json").returncode == 0
+
+    # Case B: zero-filled ext4 power-loss tail (no trailing newline, seq == state.last_seq + 1) recovered by ship!
+    zero_tail = b"\x00" * 37
+    with spool_file.open("ab") as fh:
+        fh.write(zero_tail)
+
+    sh_res = _run_cli(
+        "ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file),
+        "--now", "2026-12-18T22:03:00Z", "--json",
+    )
+    assert sh_res.returncode == 0, f"ship should recover unpinned zero-filled torn tail: {sh_res.stderr}"
+    sh_data = json.loads(sh_res.stdout)
+    assert sh_data["shipped_count"] == 5
+    assert sh_data["shipped_seq"] == 5
+
+    sink_records = [json.loads(ln) for ln in sink_file.read_text(encoding="utf-8").splitlines()]
+    assert [r["seq"] for r in sink_records] == [1, 2, 3, 4, 5]
+    assert sink_records[4]["event"] == "audit.torn_tail"
+    assert sink_records[4]["meta"]["dropped_bytes"] == 37
+    assert _run_cli(
+        "verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink", str(sink_file), "--json",
+    ).returncode == 0
+
+    # Case C: corrupt line WITH trailing newline MUST still fail closed (not a torn write)
+    with spool_file.open("ab") as fh:
+        fh.write(b'{"broken": true\n')
+    assert _run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--event", "torn.should_fail_nl", "--now", "2026-12-18T22:04:00Z",
+    ).returncode != 0
+    assert _run_cli(
+        "ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file),
+        "--now", "2026-12-18T22:04:00Z",
+    ).returncode != 0
+
+    # Case D: a torn line whose seq IS ALREADY PINNED by state.json MUST fail closed!
+    spool_dir2 = tmp_path / "spool_pinned"
+    sub2 = tmp_path / "sub_pinned"
+    sub2.mkdir()
+    ok_script2, sink_file2 = _write_fake_sink(sub2, mode="append")
+    for idx in range(1, 4):
+        assert _run_cli(
+            "emit", "--spool-dir", str(spool_dir2), "--host", "mac1", "--source", "ade",
+            "--event", f"pinned.e{idx}", "--now", f"2026-12-18T22:1{idx}:00Z",
+        ).returncode == 0
+    spool_file2 = _stream_dir(spool_dir2, "mac1", "ade") / "spool.jsonl"
+    raw = spool_file2.read_bytes()
+    # Truncate last 40 bytes of already-pinned seq 3 -> state.last_seq is 3, prefix only reaches seq 2!
+    spool_file2.write_bytes(raw[:-40])
+
+    assert _run_cli(
+        "emit", "--spool-dir", str(spool_dir2), "--host", "mac1", "--source", "ade",
+        "--event", "pinned.after_trunc", "--now", "2026-12-18T22:15:00Z",
+    ).returncode != 0
+    assert _run_cli(
+        "ship", "--spool-dir", str(spool_dir2), "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script2, sink_file2),
+        "--now", "2026-12-18T22:16:00Z",
+    ).returncode != 0
+
+
+def test_enospc_partial_write_rolls_back_and_raises_audit_error(tmp_path: Path, monkeypatch) -> None:
+    """MEDIUM 1: ENOSPC after a partial os.write raises AuditError and truncates back to pre-append size."""
+    import errno as _errno
+
+    sys.path.insert(0, str(REPO_ROOT / "bin"))
+    import ade_audit  # noqa: E402
+
+    spool_dir = tmp_path / "spool"
+    e1 = ade_audit.emit_event(spool_dir=spool_dir, event="enospc.e1", host="mac1", source="ade")
+    spool_file = _stream_dir(spool_dir, "mac1", "ade") / "spool.jsonl"
+    before_bytes = spool_file.read_bytes()
+
+    real_write = os.write
+    calls = {"n": 0}
+
+    def flaky_write(fd: int, data: bytes) -> int:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Write partial chunk (12 bytes), then fail with ENOSPC on next write
+            return real_write(fd, bytes(data[:12]))
+        raise OSError(_errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "write", flaky_write)
+    try:
+        try:
+            ade_audit.emit_event(spool_dir=spool_dir, event="enospc.fail", host="mac1", source="ade")
+            raise AssertionError("expected AuditError on ENOSPC")
+        except ade_audit.AuditError as exc:
+            assert "space" in str(exc).lower() or "append" in str(exc).lower()
+    finally:
+        monkeypatch.setattr(os, "write", real_write)
+
+    # Spool MUST be rolled back cleanly to pre-append bytes
+    assert spool_file.read_bytes() == before_bytes
+    # Subsequent emit succeeds cleanly at seq 2
+    e2 = ade_audit.emit_event(spool_dir=spool_dir, event="enospc.e2", host="mac1", source="ade")
+    assert e2["seq"] == 2
+    assert e2["prev_hash"] == e1["entry_hash"]
+    assert ade_audit.verify_logs(spool_dir=spool_dir)["ok"] is True
+
+
+def test_expanded_redaction_probes_and_argv0_only_mode(tmp_path: Path) -> None:
+    """MEDIUM 2: credential CLI flags, X-*-Token headers, sh -c scrubbing, other-user homes, and --argv0-only."""
+    sys.path.insert(0, str(REPO_ROOT / "bin"))
+    import ade_audit  # noqa: E402
+
+    policy = ade_audit.load_secret_deny_policy(SECRET_DENY_TOML)
+    pw = "".join(["Synthetic", "Pass", "9981"])
+    tok = "".join(["Synthetic", "Tok", "7742"])
+    hdr_val = "".join(["Synthetic", "Hdr", "5519"])
+
+    cases = [
+        (["curl", "-u", f"alice:{pw}", "https://api.example.com"], pw),
+        (["curl", "--user", f"alice:{pw}", "https://api.example.com"], pw),
+        (["curl", f"--user=alice:{pw}", "https://api.example.com"], pw),
+        (["mysql", "-uroot", f"-p{pw}"], pw),
+        (["sshpass", "-p", pw, "ssh", "host.example"], pw),
+        (["docker", "login", "-u", "alice", "-p", pw], pw),
+        (["gh", "auth", "login", "--with-token", tok], tok),
+        (["openssl", "enc", "-pass", f"pass:{pw}"], pw),
+        (["gpg", "--passphrase", pw, "-d", "file.gpg"], pw),
+        (["sh", "-c", f"echo {pw} | sudo -S ls"], pw),
+        (["bash", "-lc", f"export API_KEY={tok} && run"], tok),
+        (["curl", "-H", f"X-Custom-Token: {hdr_val}", "https://api.example.com"], hdr_val),
+        (["curl", "-H", f"X-Service-Key: {hdr_val}", "https://api.example.com"], hdr_val),
+        (["cat", "/home/otheruser/.aws/credentials"], "/home/otheruser/.aws/credentials"),
+        (["cat", "/Users/otheruser/.ssh/id_ed25519"], "/Users/otheruser/.ssh/id_ed25519"),
+        (["cat", "/root/.netrc"], "/root/.netrc"),
+    ]
+    for raw_argv, forbidden_substr in cases:
+        redacted = ade_audit.redact_argv(raw_argv, policy)
+        joined = " ".join(redacted)
+        assert forbidden_substr not in joined, f"{forbidden_substr!r} leaked in {redacted!r} for {raw_argv!r}"
+
+    # Allow-listed path in another user's home is preserved
+    allowed_other = ade_audit.redact_argv(["cat", "/Users/otheruser/.ssh/known_hosts"], policy)
+    assert allowed_other == ["cat", "/Users/otheruser/.ssh/known_hosts"]
+
+    # CLI --argv0-only and --argv-mode drop keep secret arguments completely off the spool
+    spool_dir = tmp_path / "spool"
+    r_argv0 = _run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--event", "hook.exec",
+        "--argv-json", json.dumps(["custom-cli", "positional-secret-val", pw]),
+        "--argv0-only", "--now", "2026-12-18T22:20:00Z", "--json",
+    )
+    assert r_argv0.returncode == 0, r_argv0.stderr
+    m0 = json.loads(r_argv0.stdout)["meta"]
+    assert m0["argv"] == ["custom-cli"]
+    assert pw not in r_argv0.stdout
+
+    r_drop = _run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--event", "hook.exec",
+        "--argv-json", json.dumps(["custom-cli", pw]),
+        "--argv-mode", "drop", "--now", "2026-12-18T22:21:00Z", "--json",
+    )
+    assert r_drop.returncode == 0, r_drop.stderr
+    md = json.loads(r_drop.stdout)["meta"]
+    assert "argv" not in md
+    assert pw not in r_drop.stdout
+
+
+def test_canonical_json_rejects_nan_infinity_and_floats(tmp_path: Path) -> None:
+    """LOW 3: NaN, Infinity, and floats are rejected so poison lines never enter the spool."""
+    spool_dir = tmp_path / "spool"
+    for bad_meta in (
+        '{"exit_code": NaN}',
+        '{"exit_code": Infinity}',
+        '{"exit_code": -Infinity}',
+        '{"exit_code": 1.5}',
+    ):
+        res = _run_cli(
+            "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--event", "bad.num",
+            "--meta-json", bad_meta, "--json",
+        )
+        assert res.returncode != 0, f"expected rejection for {bad_meta}: {res.stdout}"
+
+    # Spool must remain clean (no poison lines written)
+    spool_file = _stream_dir(spool_dir, "mac1", "ade") / "spool.jsonl"
+    assert not spool_file.exists() or spool_file.read_text(encoding="utf-8") == ""
+
+
+def test_preexisting_permissive_spool_dir_tightened_to_0700(tmp_path: Path) -> None:
+    """LOW 6: pre-existing 0755 spool directory is tightened to 0700 on emit."""
+    spool_dir = tmp_path / "preexisting_spool"
+    spool_dir.mkdir(mode=0o755)
+    os.chmod(spool_dir, 0o755)
+    assert stat.S_IMODE(spool_dir.stat().st_mode) == 0o755
+
+    res = _run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--event", "perm.check",
+        "--now", "2026-12-18T22:30:00Z", "--json",
+    )
+    assert res.returncode == 0, res.stderr
+    assert stat.S_IMODE(spool_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(_stream_dir(spool_dir, "mac1", "ade").stat().st_mode) == 0o700
+
+
+def test_concurrent_emit_not_blocked_by_slow_ship_and_survives_compaction(tmp_path: Path) -> None:
+    """LOW 4 & LOW 8: emit runs concurrently during slow ship without blocking; new event survives compaction."""
+    import threading
+    import time as _time
+
+    spool_dir = tmp_path / "spool"
+    sink_file = tmp_path / "slow_sink.jsonl"
+    started_flag = tmp_path / "sink_started.flag"
+    release_flag = tmp_path / "sink_release.flag"
+
+    slow_sink = tmp_path / "slow_sink.py"
+    slow_sink.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        f"started = Path({str(started_flag)!r})\n"
+        f"release = Path({str(release_flag)!r})\n"
+        f"out = Path({str(sink_file)!r})\n"
+        "data = sys.stdin.buffer.read()\n"
+        "started.write_text('go', encoding='utf-8')\n"
+        "deadline = time.monotonic() + 5.0\n"
+        "while not release.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+        "with out.open('ab') as fh:\n"
+        "    fh.write(data)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    slow_sink.chmod(0o700)
+
+    # Emit initial 2 entries
+    for idx in (1, 2):
+        assert _run_cli(
+            "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+            "--event", f"conc.init_{idx}", "--now", f"2026-12-18T22:4{idx}:00Z",
+        ).returncode == 0
+
+    ship_result: dict[str, subprocess.CompletedProcess] = {}
+
+    def run_ship() -> None:
+        ship_result["res"] = _run_cli(
+            "ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+            "--sink-cmd-json", json.dumps([sys.executable, str(slow_sink)]),
+            "--now", "2026-12-18T22:45:00Z", "--json",
+        )
+
+    t = threading.Thread(target=run_ship)
+    t.start()
+
+    # Wait until fake sink is actively running (ship is mid-subprocess)
+    deadline = _time.monotonic() + 5.0
+    while not started_flag.exists() and _time.monotonic() < deadline:
+        _time.sleep(0.02)
+    assert started_flag.exists(), "slow sink never started"
+
+    # Emit seq 3 WHILE ship is still blocked in slow_sink -> MUST complete immediately without deadlock/stall!
+    t0 = _time.monotonic()
+    e3_res = _run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--event", "conc.during_ship", "--now", "2026-12-18T22:46:00Z", "--json",
+    )
+    emit_elapsed = _time.monotonic() - t0
+    # Release slow sink so ship finishes
+    release_flag.write_text("done", encoding="utf-8")
+    t.join(timeout=10.0)
+
+    assert e3_res.returncode == 0, e3_res.stderr
+    assert emit_elapsed < 2.0, f"emit stalled waiting for ship subprocess ({emit_elapsed:.2f}s)"
+    assert json.loads(e3_res.stdout)["seq"] == 3
+
+    sh1 = ship_result["res"]
+    assert sh1.returncode == 0, sh1.stderr
+    sh1_data = json.loads(sh1.stdout)
+    assert sh1_data["shipped_count"] == 2
+    assert sh1_data["shipped_seq"] == 2
+    assert sh1_data["backlog"] == 1
+
+    # seq 3 MUST survive compaction in spool.jsonl and ship cleanly on the second ship
+    sh2 = _run_cli(
+        "ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", json.dumps([sys.executable, str(slow_sink)]),
+        "--now", "2026-12-18T22:47:00Z", "--json",
+    )
+    assert sh2.returncode == 0, sh2.stderr
+    sh2_data = json.loads(sh2.stdout)
+    assert sh2_data["shipped_count"] == 1
+    assert sh2_data["shipped_seq"] == 3
+    assert sh2_data["backlog"] == 0
+
+    sink_recs = [json.loads(ln) for ln in sink_file.read_text(encoding="utf-8").splitlines()]
+    assert [r["seq"] for r in sink_recs] == [1, 2, 3]
+    assert _run_cli(
+        "verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink", str(sink_file), "--json",
+    ).returncode == 0
+
+
+def test_crash_recovery_between_ship_compaction_steps(tmp_path: Path) -> None:
+    """LOW 8: simulated crashes after ship step 1 and step 2 recover cleanly without data loss or tamper false-positives."""
+    spool_dir = tmp_path / "spool"
+    ok_script, sink_file = _write_fake_sink(tmp_path, mode="append")
+
+    entries = []
+    for idx in range(1, 4):
+        res = _run_cli(
+            "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+            "--event", f"crash.e{idx}", "--now", f"2026-12-18T22:5{idx}:00Z", "--json",
+        )
+        assert res.returncode == 0, res.stderr
+        entries.append(json.loads(res.stdout))
+
+    sdir = _stream_dir(spool_dir, "mac1", "ade")
+    spool_file = sdir / "spool.jsonl"
+    state_file = sdir / "state.json"
+    orig_spool_lines = spool_file.read_text(encoding="utf-8").splitlines()
+
+    # Simulate sink having received seq 1..2
+    sink_file.write_text("\n".join(orig_spool_lines[:2]) + "\n", encoding="utf-8")
+
+    # Crash A: right after Step 1 (shipped_seq=2 & pending_checkpoint_seq=2 saved, spool.jsonl NOT yet compacted)
+    st = json.loads(state_file.read_text(encoding="utf-8"))
+    st["shipped_seq"] = 2
+    st["shipped_hash"] = entries[1]["entry_hash"]
+    st["pending_checkpoint_seq"] = 2
+    st["pending_checkpoint_hash"] = entries[1]["entry_hash"]
+    state_file.write_text(json.dumps(st, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    assert _run_cli(
+        "verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink", str(sink_file), "--json",
+    ).returncode == 0
+    sh_a = _run_cli(
+        "ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file),
+        "--now", "2026-12-18T22:55:00Z", "--json",
+    )
+    assert sh_a.returncode == 0, sh_a.stderr
+    assert json.loads(sh_a.stdout)["shipped_count"] == 1  # only seq 3 shipped (no duplicates!)
+    assert [json.loads(ln)["seq"] for ln in sink_file.read_text(encoding="utf-8").splitlines()] == [1, 2, 3]
+
+    # Crash B: right after Step 2 (spool.jsonl replaced with seq 5 only, checkpoint_seq still 3, pending_checkpoint_seq=4)
+    e4 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--event", "crash.e4", "--now", "2026-12-18T22:56:00Z", "--json",
+    ).stdout)
+    e5 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--event", "crash.e5", "--now", "2026-12-18T22:57:00Z", "--json",
+    ).stdout)
+    spool_lines_45 = spool_file.read_text(encoding="utf-8").splitlines()
+    with sink_file.open("a", encoding="utf-8") as fh:
+        fh.write(spool_lines_45[0] + "\n")  # seq 4 delivered to sink
+
+    st2 = json.loads(state_file.read_text(encoding="utf-8"))
+    st2["shipped_seq"] = 4
+    st2["shipped_hash"] = e4["entry_hash"]
+    st2["pending_checkpoint_seq"] = 4
+    st2["pending_checkpoint_hash"] = e4["entry_hash"]
+    state_file.write_text(json.dumps(st2, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    # Step 2 already compacted spool.jsonl to only seq 5, then crashed before Step 3 cleared pending_checkpoint
+    spool_file.write_text(spool_lines_45[1] + "\n", encoding="utf-8")
+
+    # status, verify, emit, and ship MUST all recover cleanly!
+    st_res = _run_cli("status", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--json")
+    assert st_res.returncode == 0, st_res.stderr
+    assert json.loads(st_res.stdout)["chain_ok"] is True
+
+    assert _run_cli(
+        "verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink", str(sink_file), "--json",
+    ).returncode == 0
+
+    e6 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--event", "crash.e6", "--now", "2026-12-18T22:58:00Z", "--json",
+    ).stdout)
+    assert e6["seq"] == 6 and e6["prev_hash"] == e5["entry_hash"]
+
+    sh_b = _run_cli(
+        "ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file),
+        "--now", "2026-12-18T22:59:00Z", "--json",
+    )
+    assert sh_b.returncode == 0, sh_b.stderr
+    assert json.loads(sh_b.stdout)["shipped_count"] == 2
+    assert [json.loads(ln)["seq"] for ln in sink_file.read_text(encoding="utf-8").splitlines()] == [1, 2, 3, 4, 5, 6]
+    assert _run_cli(
+        "verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink", str(sink_file), "--json",
+    ).returncode == 0
+
+
+

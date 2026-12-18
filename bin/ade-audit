@@ -29,7 +29,7 @@ import ade_audit as aa  # noqa: E402
 
 
 def _print_json(obj: Any) -> None:
-    json.dump(obj, sys.stdout, indent=2, sort_keys=True)
+    json.dump(obj, sys.stdout, indent=2, sort_keys=True, allow_nan=False)
     sys.stdout.write("\n")
 
 
@@ -48,8 +48,8 @@ def cmd_emit(args: argparse.Namespace) -> int:
     meta: dict[str, Any] = {}
     if args.meta_json:
         try:
-            parsed = json.loads(args.meta_json)
-        except json.JSONDecodeError as exc:
+            parsed = json.loads(args.meta_json, parse_constant=aa._reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise aa.AuditError(f"invalid --meta-json: {exc}") from exc
         if not isinstance(parsed, dict):
             raise aa.AuditError("--meta-json must decode to a JSON object")
@@ -60,12 +60,18 @@ def cmd_emit(args: argparse.Namespace) -> int:
     argv_list: list[str] | None = None
     if args.argv_json:
         try:
-            parsed_argv = json.loads(args.argv_json)
-        except json.JSONDecodeError as exc:
+            parsed_argv = json.loads(args.argv_json, parse_constant=aa._reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise aa.AuditError(f"invalid --argv-json: {exc}") from exc
         if not isinstance(parsed_argv, list):
             raise aa.AuditError("--argv-json must decode to a JSON array")
+        if any(type(x) is float for x in parsed_argv):
+            raise aa.AuditError("--argv-json must not contain floating-point numbers")
         argv_list = [str(x) for x in parsed_argv]
+
+    if args.argv0_only and args.argv_mode is not None and args.argv_mode != "argv0":
+        raise aa.AuditError("--argv0-only conflicts with --argv-mode=" + args.argv_mode)
+    argv_mode = "argv0" if args.argv0_only else (args.argv_mode or "redact")
 
     now = aa.parse_utc_timestamp(args.now) if args.now else None
     secret_deny = Path(args.secret_deny).expanduser() if args.secret_deny else None
@@ -80,6 +86,7 @@ def cmd_emit(args: argparse.Namespace) -> int:
         secret_deny_path=secret_deny,
         strict_meta=bool(args.strict_meta),
         reason_mode=args.reason_mode,
+        argv_mode=argv_mode,
         now=now,
     )
     if args.json:
@@ -97,8 +104,8 @@ def cmd_ship(args: argparse.Namespace) -> int:
     sink_argv: list[str] | None = None
     if args.sink_cmd_json:
         try:
-            parsed = json.loads(args.sink_cmd_json)
-        except json.JSONDecodeError as exc:
+            parsed = json.loads(args.sink_cmd_json, parse_constant=aa._reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise aa.AuditError(f"invalid --sink-cmd-json: {exc}") from exc
         if not isinstance(parsed, list) or not parsed or not all(isinstance(x, str) for x in parsed):
             raise aa.AuditError("--sink-cmd-json must be a non-empty JSON array of strings")
@@ -218,6 +225,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_emit.add_argument("--meta-json", default=None, help="JSON object of structured metadata (allowlisted).")
     p_emit.add_argument("--meta", action="append", default=[], help="Repeatable KEY=VALUE metadata entry.")
     p_emit.add_argument("--argv-json", default=None, help="JSON array of command argv strings to redact.")
+    p_emit.add_argument(
+        "--argv-mode",
+        choices=("redact", "argv0", "drop"),
+        default=None,
+        help="How to handle meta.argv: redact (default, best-effort heuristics), argv0 (executable only), or drop.",
+    )
+    p_emit.add_argument(
+        "--argv0-only",
+        action="store_true",
+        help="Shorthand for --argv-mode argv0 (log only argv[0], never argument values).",
+    )
     p_emit.add_argument("--strict-meta", action="store_true", help="Fail instead of dropping forbidden/unknown meta keys.")
     p_emit.add_argument(
         "--reason-mode",
