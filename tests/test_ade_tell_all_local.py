@@ -227,7 +227,7 @@ def test_quiet_notifies_idle_leads_at_start_and_covers_new_workers(monkeypatch, 
 
 
 def test_idle_permission_and_guard_checks_then_ack(monkeypatch, tmp_path, capsys):
-    client = Daemon(row(CALLER), row(WORKER))
+    client = Daemon(row(CALLER), row(WORKER, "starting"))
     clock = Clock()
     guard_calls = []
     send_calls = []
@@ -589,7 +589,7 @@ def test_operator_send_receipt_waits_for_explicit_ack(monkeypatch, tmp_path, cap
     args = tell.parse_args(["quiet", "--interval", "3", "--poll-seconds", "1", "--json"])
     session = tell.Monitor(args, client, "", clock=clock, sleep=clock.sleep)
     assert perform(session, tmp_path) == 0
-    assert sends == [(1, WORKER, sends[0][2])]
+    assert sends == [(0, WORKER, sends[0][2])]
     assert "ack operator " in sends[0][2]
     progress, complete = map(json.loads, capsys.readouterr().out.splitlines())
     assert progress["pending"] == [WORKER]
@@ -1712,3 +1712,314 @@ def test_status_timeout_only_accepts_connected_daemon_handshake(monkeypatch):
     handshake["connectedDaemon"] = "unreachable"
     with pytest.raises(tell.DaemonError):
         tell.paseo_json("daemon", "status", env={}, allow_status_handshake=True)
+
+
+def test_herald_summarizer_excluded_in_snapshot_and_quiet(monkeypatch, tmp_path, capsys):
+    herald_labeled = ident(80)
+    herald_parent_label = ident(81)
+    herald_parent_field = ident(82)
+    bare_herald_title = ident(83)
+    padded_herald_title = ident(84)
+    empty_role_herald = ident(85)
+    announcer_herald = ident(86)
+
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(herald_labeled, "running", title="anything",
+            labels={"herald.role": "summarizer", "paseo.parent-agent-id": LEAD}),
+        row(herald_parent_label, "running", title="Herald summary",
+            labels={"paseo.parent-agent-id": LEAD}),
+        row(herald_parent_field, "running", title="Herald summary", parentAgentId=LEAD),
+        row(bare_herald_title, "running", title="Herald summary"),
+        row(padded_herald_title, "running", title=" Herald summary ",
+            labels={"paseo.parent-agent-id": LEAD}),
+        row(empty_role_herald, "running", title="Herald summary",
+            labels={"herald.role": "", "paseo.parent-agent-id": LEAD}),
+        row(announcer_herald, "running", title="Herald summary",
+            labels={"herald.role": "announcer", "paseo.parent-agent-id": LEAD}),
+    )
+
+    snap = tell.Snapshot.read(client, "local-daemon", CALLER)
+    assert herald_labeled not in snap.agents
+    assert herald_parent_label not in snap.agents
+    assert herald_parent_field not in snap.agents
+    assert bare_herald_title in snap.agents
+    assert padded_herald_title in snap.agents
+    assert empty_role_herald in snap.agents
+    assert announcer_herald in snap.agents
+
+    # In quiet mode, transient Herald summarizers under an idle lead must neither
+    # trigger duplicate quiet messages to the lead nor block completion.
+    quiet_client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(herald_labeled, "running", labels={"herald.role": "summarizer", "paseo.parent-agent-id": LEAD}),
+        row(herald_parent_label, "running", title="Herald summary", labels={"paseo.parent-agent-id": LEAD}),
+        row(herald_parent_field, "running", title="Herald summary", parentAgentId=LEAD),
+    )
+    monkeypatch.setattr(tell, "queue_message", lambda *_a: pytest.fail("unexpected quiet send for Herald helpers"))
+    assert perform(monitor(quiet_client), tmp_path) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["kind"] == "complete"
+    assert report["running"] == []
+    assert report["pending"] == []
+
+
+def test_vanished_ephemeral_non_assigned_helper_cleared_from_pending(monkeypatch, tmp_path, capsys):
+    ephemeral = ident(87)
+    closing = ident(88)
+    client = Daemon(
+        row(CALLER, "running"),
+        row(ephemeral, "starting", title="Herald summary"),
+        row(closing, "starting", title="transient helper"),
+    )
+    clock = Clock()
+
+    def tick(now):
+        if now == 1:
+            client.agents.pop(ephemeral, None)
+            client.agents[closing]["status"] = "closed"
+
+    clock.on_tick = tick
+    monkeypatch.setattr(tell, "queue_message", lambda *_a: pytest.fail("unexpected send to vanished helper"))
+    assert perform(monitor(client, clock), tmp_path) == 0
+    report = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert report["kind"] == "complete"
+    assert report["pending"] == []
+    assert report["running"] == []
+    skipped_ids = {entry["agent"]["id"] for entry in report.get("skipped", [])}
+    assert {ephemeral, closing} <= skipped_ids
+
+
+def test_quiet_enqueues_running_target_with_no_pending_permissions(monkeypatch, tmp_path, capsys):
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "running"),
+        row(WORKER, "running", labels={"ade.lead": LEAD}),
+    )
+    clock = Clock()
+    sends = []
+
+    def send(_client, target, prompt, _env):
+        sends.append((clock.now, target, prompt.splitlines()[-1]))
+        return "queued"
+
+    def tick(now):
+        if now == 2 and sends:
+            client.timeline[LEAD] = [{"type": "assistant_message", "text": sends[0][2]}]
+            client.agents[LEAD]["status"] = "idle"
+            client.agents[WORKER]["status"] = "idle"
+
+    clock.on_tick = tick
+    monkeypatch.setattr(tell, "queue_message", send)
+    assert perform(monitor(client, clock), tmp_path) == 0
+    assert [(when, target) for when, target, _ in sends] == [(0, LEAD)]
+
+    # Pending permissions on a running target must still block queueing until cleared.
+    perm_client = Daemon(row(CALLER, "running"), row(LEAD, "running"))
+    perm_client.permissions = [{"agentId": LEAD, "request": {"id": "p1"}}]
+    perm_clock = Clock()
+    perm_sends = []
+
+    def perm_send(_client, target, prompt, _env):
+        perm_sends.append((perm_clock.now, target, prompt.splitlines()[-1]))
+        return "queued"
+
+    def perm_tick(now):
+        if now == 1:
+            perm_client.permissions = []
+        elif now == 2 and perm_sends:
+            perm_client.timeline[LEAD] = [{"type": "assistant_message", "text": perm_sends[0][2]}]
+            perm_client.agents[LEAD]["status"] = "idle"
+
+    perm_clock.on_tick = perm_tick
+    monkeypatch.setattr(tell, "queue_message", perm_send)
+    assert perform(monitor(perm_client, perm_clock), tmp_path) == 0
+    assert [(when, target) for when, target, _ in perm_sends] == [(1, LEAD)]
+
+
+def test_resume_seeds_acknowledged_and_inflight_deliveries_from_latest_json(monkeypatch, tmp_path, capsys):
+    # 1. Cycle 1 notifies LEAD (which ACKs), while WORKER stays running -> exit 2.
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(WORKER, "running", labels={"ade.lead": LEAD}),
+    )
+    sends = []
+
+    def send(_client, target, prompt, _env):
+        sends.append((target, prompt))
+        ack = prompt.splitlines()[-1]
+        client.timeline[target] = [{"type": "assistant_message", "text": ack}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", send)
+    assert perform(monitor(client, Clock(), ("quiet", "--max-reports", "1")), tmp_path) == 2
+    assert [t for t, _ in sends] == [LEAD]
+    capsys.readouterr()
+
+    # 2. Follow-up Cycle 2 with --resume must NOT re-message LEAD while waiting for WORKER.
+    clock2 = Clock()
+    def tick2(now):
+        if now == 1:
+            client.agents[WORKER]["status"] = "idle"
+
+    clock2.on_tick = tick2
+    assert perform(monitor(client, clock2, ("quiet", "--max-reports", "1", "--resume")), tmp_path) == 0
+    assert [t for t, _ in sends] == [LEAD]
+    report2 = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert report2["kind"] == "complete"
+    assert set(report2["acknowledged"]) == {LEAD, WORKER}
+
+    # 3. Follow-up --resume checks in-flight queued delivery ACK without duplicate send,
+    #    even if resumed by a standalone operator shell (different caller).
+    client3 = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(WORKER, "running", labels={"ade.lead": LEAD}),
+    )
+    queued_sends = []
+
+    def send_no_ack(_client, target, prompt, _env):
+        queued_sends.append((target, prompt.splitlines()[-1]))
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", send_no_ack)
+    state_inflight = tmp_path / "inflight"
+    state_inflight.mkdir()
+    assert perform(monitor(client3, Clock(), ("quiet", "--max-reports", "1")), state_inflight) == 2
+    assert len(queued_sends) == 1
+    capsys.readouterr()
+
+    # Now LEAD posts the ACK from Cycle 1 and WORKER goes idle during Cycle 2.
+    client3.agents[CALLER]["status"] = "idle"
+    clock3 = Clock()
+    def tick3(now):
+        if now == 1:
+            client3.timeline[LEAD] = [{"type": "assistant_message", "text": queued_sends[0][1]}]
+            client3.agents[WORKER]["status"] = "idle"
+
+    clock3.on_tick = tick3
+    op_args = tell.parse_args(["quiet", "--max-reports", "1", "--resume", "--interval", "3", "--poll-seconds", "1", "--json"])
+    op_session = tell.Monitor(op_args, client3, "", clock=clock3, sleep=clock3.sleep)
+    assert perform(op_session, state_inflight) == 0
+    assert len(queued_sends) == 1
+
+    # 4. New worker under an already-ACKed lead still notifies LEAD for ONLY the new worker.
+    client4 = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(WORKER, "idle", labels={"ade.lead": LEAD}),
+        row(LATE, "running", labels={"ade.lead": LEAD}),
+    )
+    sends4 = []
+
+    def send4(_client, target, prompt, _env):
+        sends4.append((target, prompt))
+        client4.timeline[target] = [{"type": "assistant_message", "text": prompt.splitlines()[-1]}]
+        client4.agents[LATE]["status"] = "idle"
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", send4)
+    assert perform(monitor(client4, Clock(), ("quiet", "--max-reports", "1", "--resume")), tmp_path) == 0
+    assert len(sends4) == 1 and sends4[0][0] == LEAD
+    assert LATE in sends4[0][1] and WORKER not in sends4[0][1]
+
+    # 5. Mismatched mode, server_id, or failed send status in latest.json is NOT seeded.
+    bad_state = tmp_path / "mismatch"
+    bad_state.mkdir()
+    (bad_state / tell.LATEST).write_text(json.dumps({
+        "kind": "progress", "mode": "broadcast", "server_id": "local-daemon", "caller": CALLER,
+        "deliveries": [{"target": LEAD, "covered": [LEAD, WORKER], "message_id": "m1", "status": "acknowledged"}],
+    }))
+    client5 = Daemon(row(CALLER, "running"), row(LEAD, "idle"), row(WORKER, "running", labels={"ade.lead": LEAD}))
+    sends5 = []
+
+    def send5(_client, target, prompt, _env):
+        sends5.append(target)
+        client5.timeline[target] = [{"type": "assistant_message", "text": prompt.splitlines()[-1]}]
+        client5.agents[WORKER]["status"] = "idle"
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", send5)
+    assert perform(monitor(client5, Clock(), ("quiet", "--max-reports", "1", "--resume")), bad_state) == 0
+    assert sends5 == [LEAD]
+
+    # Failed delivery status ("send could not start") is retried on --resume.
+    (bad_state / tell.LATEST).write_text(json.dumps({
+        "kind": "progress", "mode": "quiet", "server_id": "local-daemon", "caller": CALLER,
+        "deliveries": [{"target": LEAD, "covered": [LEAD, WORKER], "message_id": "m2", "status": "send could not start"}],
+    }))
+    client5.agents[WORKER]["status"] = "running"
+    client5.timeline.clear()
+    sends5.clear()
+    assert perform(monitor(client5, Clock(), ("quiet", "--max-reports", "1", "--resume")), bad_state) == 0
+    assert sends5 == [LEAD]
+
+
+def test_herald_prelabel_in_idle_mode_and_resume_boundaries(monkeypatch, tmp_path, capsys):
+    prelabel_herald = ident(89)
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(prelabel_herald, "idle", title="Herald summary", parentAgentId=LEAD),
+    )
+    session = monitor(client, command=("idle", "--message", "Run /loose", "--delay", "0"))
+    session.refresh()
+    plan = session.report("plan", 0, 0)
+    assert [entry["target"]["id"] for entry in plan["plan"]] == [LEAD]
+    skipped = {entry["agent"]["id"]: entry["reason"] for entry in plan["skipped"]}
+    assert skipped[prelabel_herald] == "helper (Herald summary)"
+
+    # Broadcast --resume checks message_sha256: same message skips duplicate send, different message sends fresh.
+    b_state = tmp_path / "broadcast"
+    b_state.mkdir()
+    b_client = Daemon(row(CALLER, "running"), row(LEAD, "idle"))
+    b_sends = []
+
+    def b_send(_client, target, prompt, _env):
+        b_sends.append(target)
+        b_client.timeline[target] = [{"type": "assistant_message", "text": prompt.splitlines()[-1]}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", b_send)
+    assert perform(monitor(b_client, Clock(), ("run", "--message", "Notice A")), b_state) == 0
+    assert b_sends == [LEAD]
+    assert perform(monitor(b_client, Clock(), ("run", "--message", "Notice A", "--resume")), b_state) == 0
+    assert b_sends == [LEAD]
+    assert perform(monitor(b_client, Clock(), ("run", "--message", "Notice B", "--resume")), b_state) == 0
+    assert b_sends == [LEAD, LEAD]
+
+    # Missing latest.json with --resume starts cleanly without error.
+    empty_state = tmp_path / "empty"
+    empty_state.mkdir()
+    b_sends.clear()
+    assert perform(monitor(b_client, Clock(), ("run", "--message", "Notice C", "--resume")), empty_state) == 0
+    assert b_sends == [LEAD]
+
+    # Symlink latest.json with --resume is still refused (fail-closed).
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    sym_state = tmp_path / "sym"
+    sym_state.mkdir()
+    (sym_state / tell.LATEST).symlink_to(outside)
+    monkeypatch.setattr(tell, "PaseoClient", lambda **_kw: b_client)
+    monkeypatch.setattr(tell, "resolve_paseo_agent_id", lambda: CALLER)
+    assert tell.main(["quiet", "--resume", "--state-dir", str(sym_state), "--json"]) == 1
+    assert tell.main(["quiet", "--resume", "--dry-run", "--state-dir", str(sym_state), "--json"]) == 1
+
+    # --dry-run --resume reads latest.json without writing or creating missing state_dir.
+    capsys.readouterr()
+    assert tell.main(["run", "--message", "Notice B", "--resume", "--dry-run",
+                      "--state-dir", str(b_state), "--json"]) == 0
+    dry_report = json.loads(capsys.readouterr().out)
+    assert dry_report["kind"] == "plan"
+    assert dry_report["acknowledged"] == [LEAD]
+    assert dry_report["pending"] == []
+
+    absent = tmp_path / "never-created"
+    assert tell.main(["quiet", "--resume", "--dry-run", "--state-dir", str(absent), "--json"]) == 0
+    assert not absent.exists()
+
+
