@@ -2023,3 +2023,62 @@ def test_herald_prelabel_in_idle_mode_and_resume_boundaries(monkeypatch, tmp_pat
     assert not absent.exists()
 
 
+def test_quiet_resume_waits_for_unacknowledged_delivery_after_agents_idle(monkeypatch, tmp_path, capsys):
+    # Cycle 1 queues quiet to LEAD covering {LEAD, WORKER}, times out unacknowledged (exit 2).
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(WORKER, "running", labels={"ade.lead": LEAD}),
+    )
+    sends = []
+
+    def send(_client, target, prompt, _env):
+        sends.append((target, prompt.splitlines()[-1]))
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", send)
+    assert perform(monitor(client, Clock(), ("quiet", "--max-reports", "1")), tmp_path) == 2
+    assert len(sends) == 1
+    capsys.readouterr()
+
+    # WORKER finishes and goes idle before Cycle 2, but LEAD still has not acknowledged quiet.
+    # Without coordination assignments, quiet --resume must still wait for the ACK (exit 2),
+    # not exit 0 prematurely, and must not send a duplicate message.
+    client.agents[WORKER]["status"] = "idle"
+    assert perform(monitor(client, Clock(), ("quiet", "--max-reports", "1", "--resume")), tmp_path) == 2
+    assert len(sends) == 1
+    progress = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert progress["kind"] == "progress"
+    assert progress["running"] == []
+    assert set(progress["pending"]) == {LEAD, WORKER}
+
+    # Once LEAD acknowledges the seeded delivery during a follow-up resume, quiet completes (exit 0).
+    clock3 = Clock()
+    def tick3(now):
+        if now == 1:
+            client.timeline[LEAD] = [{"type": "assistant_message", "text": sends[0][1]}]
+
+    clock3.on_tick = tick3
+    assert perform(monitor(client, clock3, ("quiet", "--max-reports", "1", "--resume")), tmp_path) == 0
+    assert len(sends) == 1
+    complete = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert complete["kind"] == "complete"
+    assert complete["pending"] == []
+    assert set(complete["acknowledged"]) == {LEAD, WORKER}
+
+    # If the unacknowledged delivery target itself vanished before --resume, vanished cleanup still clears pending.
+    vanished_state = tmp_path / "vanished"
+    vanished_state.mkdir()
+    vanished_target = ident(90)
+    (vanished_state / tell.LATEST).write_text(json.dumps({
+        "kind": "progress", "mode": "quiet", "server_id": "local-daemon", "caller": CALLER,
+        "deliveries": [{"target": vanished_target, "covered": [vanished_target], "message_id": "m-gone", "status": "queued"}],
+    }))
+    vanished_client = Daemon(row(CALLER, "running"))
+    assert perform(monitor(vanished_client, Clock(), ("quiet", "--max-reports", "1", "--resume")), vanished_state) == 0
+    vanished_report = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert vanished_report["kind"] == "complete"
+    assert vanished_report["pending"] == []
+
+
+

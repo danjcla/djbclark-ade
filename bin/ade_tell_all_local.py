@@ -1913,6 +1913,13 @@ class Monitor:
                         continue
                     self.required.add(ident)
         elif self.args.quiet:
+            if not self.initialized:
+                self.initialized = True
+                for delivery in self.deliveries:
+                    if delivery.status != "acknowledged":
+                        for ident in delivery.covered:
+                            if ident != caller and (not scoped or ident in scope):
+                                self.required.add(ident)
             self.required.update(self.running)
             for worker, owner in assignments.items():
                 if worker != caller and (not scoped or (worker in scope and owner in scope)) and self.snapshot.status(owner) in LIVE:
