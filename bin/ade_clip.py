@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import errno
+import fcntl
 import hashlib
 import hmac
 import json
@@ -42,7 +44,7 @@ MAX_IPC_RESPONSE_BYTES = 16 * 1024 * 1024
 DEFAULT_TIMEOUT_S = 15.0
 DEFAULT_POLL_INTERVAL_S = 0.25
 DEFAULT_TTL_S = 120
-MAX_TTL_S = 300
+MAX_TTL_S = 120
 MAX_FUTURE_SKEW_MS = 10_000
 DEFAULT_RECV_LIMIT = 10
 DEFAULT_RECV_INTERVAL_S = 1.0
@@ -88,6 +90,8 @@ _NO_ROUTE_COORD_CODES = frozenset({
     "MANAGED_BOUNDARY_UNAVAILABLE",
     "ENROLLMENT_REQUIRED",
     "CLIP_NOT_PROVISIONED",
+    "ROLE_NOT_ENROLLED",
+    "ROLE_NOT_ACTIVE",
 })
 
 
@@ -987,28 +991,49 @@ def _classify_clip_result(returncode: int, stderr_bytes: bytes) -> tuple[str, bo
     return "failed", False
 
 
+def _acquire_recv_lock(replay_db: Path, role_id: str) -> int | None:
+    """Acquire a non-blocking per-role flock derived from replay_db (independent of --attempts-db)."""
+    parent = replay_db.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    uid = os.geteuid()
+    pst = os.lstat(parent)
+    if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or (pst.st_mode & 0o022) or pst.st_uid != uid:
+        raise ClipError("untrusted clip-recv lock directory")
+    lock_path = parent / f"clip-recv-{role_id}.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise ClipError("cannot open clip-recv lock file") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != uid:
+            raise ClipError("untrusted clip-recv lock file")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            return None
+        raise ClipTransportError("clip-recv lock failed") from exc
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 class _SocketClipClient:
-    """Direct coord.sock transport for ade-clip-recv using ADE_CLIP_V1 (zero subprocesses, zero sudo-secretspec)."""
+    """Direct coord.sock transport for ade-clip-recv using ADE_CLIP_V1 (zero subprocesses, zero sudo-secretspec).
+
+    Role ownership for `clip pull` and `clip ack` is enforced daemon-side in `CoordDaemon`.
+    """
 
     def __init__(self, *, sock_override: str | None = None):
         self.cfg = load_coord_config(include_registry=True)
         self.sock_path = resolve_coord_sock(self.cfg, sock_override=sock_override)
         self.generation: str = self.cfg["generation"]
 
-    def verify_local_owner(self, role_id: str) -> None:
-        snap = socket_rpc(self.sock_path, "role get", {"role_id": role_id}, generation=self.generation)
-        if not isinstance(snap, dict) or not isinstance(snap.get("record"), dict):
-            raise NoRouteError(f"role '{role_id}' absent")
-        rec = snap["record"]
-        if rec.get("state") != "active":
-            raise NoRouteError(f"role '{role_id}' not active ({safe_log_token(rec.get('state'))})")
-        owner = rec.get("owner")
-        ident = self.cfg["identity"]
-        if not isinstance(owner, dict) or owner.get("host") != ident["host"] or owner.get("server") != ident["server"]:
-            raise ClipError("CURRENT_OWNER_REQUIRED: local host does not own target clip role")
-
     def pull(self, role_id: str, limit: int) -> dict[str, Any]:
-        self.verify_local_owner(role_id)
         res = socket_rpc(self.sock_path, "clip pull", {"role_id": role_id, "limit": limit}, generation=self.generation)
         if not isinstance(res, dict):
             raise ClipTransportError("malformed clip pull response")
@@ -1018,15 +1043,13 @@ class _SocketClipClient:
         res = socket_rpc(self.sock_path, "role get", {"role_id": role_id}, generation=self.generation)
         return res if isinstance(res, dict) else None
 
-    def ack(self, role_id: str, message_id: str, disposition: str, *, applied: bool, seq: int | None = None) -> dict[str, Any]:
+    def ack(self, role_id: str, message_id: str, disposition: str, *, applied: bool) -> dict[str, Any]:
         body: dict[str, Any] = {
             "role_id": role_id,
             "message_id": message_id,
             "disposition": disposition,
             "applied": bool(applied),
         }
-        if isinstance(seq, int) and seq > 0:
-            body["seq"] = seq
         res = socket_rpc(self.sock_path, "clip ack", body, generation=self.generation)
         return res if isinstance(res, dict) else {}
 
@@ -1080,15 +1103,13 @@ class _SubprocessClipClient:
         res = self._run("role", "get", {"role_id": role_id})
         return res if isinstance(res, dict) else None
 
-    def ack(self, role_id: str, message_id: str, disposition: str, *, applied: bool, seq: int | None = None) -> dict[str, Any]:
+    def ack(self, role_id: str, message_id: str, disposition: str, *, applied: bool) -> dict[str, Any]:
         req: dict[str, Any] = {
             "role_id": role_id,
             "message_id": message_id,
             "disposition": disposition,
             "applied": bool(applied),
         }
-        if isinstance(seq, int) and seq > 0:
-            req["seq"] = seq
         res = self._run("clip", "ack", req)
         return res if isinstance(res, dict) else {}
 
@@ -1120,12 +1141,11 @@ def _try_ack(
     disposition: str,
     *,
     applied: bool,
-    seq: int | None,
     errors: list[dict[str, Any]],
     log_stream: Any,
 ) -> bool:
     try:
-        client.ack(role_id, message_id, disposition, applied=applied, seq=seq)
+        client.ack(role_id, message_id, disposition, applied=applied)
         return True
     except ClipError as exc:
         err_msg = safe_log_token(str(exc), max_len=96)
@@ -1167,221 +1187,237 @@ def recv_once(
 
     clip_bin = resolve_clip_binary(clip_bin_override)
 
-    coord_bin_raw = coord_bin_override if coord_bin_override is not None else os.environ.get("ADE_CLIP_COORD_BIN", "").strip()
-    if coord_bin_raw:
-        coord_path = Path(coord_bin_raw).expanduser()
-        if not coord_path.is_file() or not os.access(coord_path, os.X_OK):
-            raise ClipError(f"configured coord binary is not executable: {coord_path}")
-        client: Any = _SubprocessClipClient(coord_path)
-    else:
-        client = _SocketClipClient(sock_override=sock_override)
+    replay_path = replay_db_path or ade_sign.default_replay_db()
+    attempts_path = attempts_db_path or default_attempts_db()
+    lock_fd = _acquire_recv_lock(replay_path, role_id)
+    if lock_fd is None:
+        return {
+            "ok": True,
+            "role_id": role_id,
+            "busy": True,
+            "applied": [],
+            "rejected": [],
+            "failed": [],
+            "deferred_count": 0,
+            "errors": [],
+        }
 
-    replay_store = ade_sign.ReplayStore(replay_db_path or ade_sign.default_replay_db())
-    attempt_store = AttemptStore(attempts_db_path or default_attempts_db())
+    try:
+        coord_bin_raw = coord_bin_override if coord_bin_override is not None else os.environ.get("ADE_CLIP_COORD_BIN", "").strip()
+        if coord_bin_raw:
+            coord_path = Path(coord_bin_raw).expanduser()
+            if not coord_path.is_file() or not os.access(coord_path, os.X_OK):
+                raise ClipError(f"configured coord binary is not executable: {coord_path}")
+            client: Any = _SubprocessClipClient(coord_path)
+        else:
+            client = _SocketClipClient(sock_override=sock_override)
 
-    pulled = client.pull(role_id, limit)
-    messages = pulled.get("messages") if isinstance(pulled.get("messages"), list) else []
+        replay_store = ade_sign.ReplayStore(replay_path)
+        attempt_store = AttemptStore(attempts_path)
 
-    applied_list: list[dict[str, Any]] = []
-    rejected_list: list[dict[str, Any]] = []
-    failed_list: list[dict[str, Any]] = []
-    deferred_count = 0
-    errors: list[dict[str, Any]] = []
+        pulled = client.pull(role_id, limit)
+        messages = pulled.get("messages") if isinstance(pulled.get("messages"), list) else []
 
-    window = minute_window if minute_window is not None else deque()
-    applies_this_tick = 0
+        applied_list: list[dict[str, Any]] = []
+        rejected_list: list[dict[str, Any]] = []
+        failed_list: list[dict[str, Any]] = []
+        deferred_count = 0
+        errors: list[dict[str, Any]] = []
 
-    for item in messages:
-        if not isinstance(item, dict):
-            errors.append({"message_id": None, "reason": "malformed_item"})
-            continue
-        raw_msg_id = item.get("message_id")
-        seq = item.get("seq") if isinstance(item.get("seq"), int) else None
-        envelope = item.get("envelope")
-        raw_sender = envelope.get("sender_role") if isinstance(envelope, dict) else None
-        raw_key_id = envelope.get("key_id") if isinstance(envelope, dict) else None
+        window = minute_window if minute_window is not None else deque()
+        applies_this_tick = 0
 
-        if not isinstance(raw_msg_id, str) or not SAFE_TOKEN_RE.fullmatch(raw_msg_id):
-            errors.append({"message_id": safe_log_token(raw_msg_id), "reason": "invalid_message_id"})
-            continue
+        for item in messages:
+            if not isinstance(item, dict):
+                errors.append({"message_id": None, "reason": "malformed_item"})
+                continue
+            raw_msg_id = item.get("message_id")
+            envelope = item.get("envelope")
+            raw_sender = envelope.get("sender_role") if isinstance(envelope, dict) else None
+            raw_key_id = envelope.get("key_id") if isinstance(envelope, dict) else None
 
-        # At-most-once guard: if already attempted locally (e.g. earlier ack failed), NEVER re-run clip.
-        try:
-            prior = attempt_store.get(role_id, raw_msg_id)
-        except ClipTransportError as exc:
-            errors.append({"message_id": raw_msg_id, "reason": safe_log_token(str(exc), max_len=96)})
-            continue
-        if prior is not None:
-            if prior["acked"]:
-                # Already applied and acked previously; seeing it again in ADE_CLIP_V1 is a replay.
+            if not isinstance(raw_msg_id, str) or not SAFE_TOKEN_RE.fullmatch(raw_msg_id):
+                errors.append({"message_id": safe_log_token(raw_msg_id), "reason": "invalid_message_id"})
+                continue
+
+            # At-most-once guard: if already attempted locally (e.g. earlier ack failed), NEVER re-run clip.
+            try:
+                prior = attempt_store.get(role_id, raw_msg_id)
+            except ClipTransportError as exc:
+                errors.append({"message_id": raw_msg_id, "reason": safe_log_token(str(exc), max_len=96)})
+                continue
+            if prior is not None:
+                if prior["acked"]:
+                    # Already applied and acked previously; seeing it again in ADE_CLIP_V1 is a replay.
+                    safe_sender = safe_log_token(raw_sender) if raw_sender is not None else "unknown"
+                    safe_key = safe_log_token(raw_key_id) if raw_key_id is not None else "none"
+                    _try_ack(client, role_id, raw_msg_id, "rejected", applied=False, errors=errors, log_stream=log_stream)
+                    rejected_list.append({"message_id": raw_msg_id, "sender": safe_sender, "key_id": safe_key, "reason": "replay_detected"})
+                    if log_stream is not None:
+                        print(
+                            f"ade-clip-recv: rejected msg={raw_msg_id} sender={safe_sender} key={safe_key} reason=replay_detected",
+                            file=log_stream,
+                        )
+                else:
+                    # Earlier ack failed transiently after clip already ran: retry ack only, never re-apply.
+                    if _try_ack(
+                        client,
+                        role_id,
+                        raw_msg_id,
+                        prior["disposition"],
+                        applied=prior["applied"],
+                        errors=errors,
+                        log_stream=log_stream,
+                    ):
+                        try:
+                            attempt_store.mark_acked(role_id, raw_msg_id)
+                        except ClipTransportError as exc:
+                            errors.append({"message_id": raw_msg_id, "reason": safe_log_token(str(exc), max_len=96)})
+                continue
+
+            # Enforce per-tick and per-minute apply caps BEFORE consuming replay nonce or invoking clip.
+            mono_now = time.monotonic()
+            while window and (mono_now - window[0]) >= 60.0:
+                window.popleft()
+            if applies_this_tick >= max_per_tick or len(window) >= max_per_minute:
+                deferred_count += 1
+                continue
+
+            ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+            now_sec = ts_ms // 1000
+
+            try:
+                if item.get("parse_error"):
+                    raise ClipValidationError(f"parse_error:{safe_log_token(item['parse_error'])}")
+                msg_id, sender_role, sender_host, key_rec, raw_bytes, digest_hex, exp_unix = verify_signed_clip_envelope(
+                    envelope,
+                    expected_role=role_id,
+                    expected_message_id=raw_msg_id,
+                    max_bytes=max_bytes,
+                    static_keys_path=static_keys_path,
+                    replay_store=replay_store,
+                    now_ms=ts_ms,
+                )
+                _verify_enrolled_sender_role(client, sender_role, sender_host)
+            except ClipValidationError as exc:
+                reason = safe_log_token(str(exc), max_len=96)
                 safe_sender = safe_log_token(raw_sender) if raw_sender is not None else "unknown"
                 safe_key = safe_log_token(raw_key_id) if raw_key_id is not None else "none"
-                _try_ack(client, role_id, raw_msg_id, "rejected", applied=False, seq=seq, errors=errors, log_stream=log_stream)
-                rejected_list.append({"message_id": raw_msg_id, "sender": safe_sender, "key_id": safe_key, "reason": "replay_detected"})
+                _try_ack(client, role_id, raw_msg_id, "rejected", applied=False, errors=errors, log_stream=log_stream)
+                entry = {"message_id": raw_msg_id, "sender": safe_sender, "key_id": safe_key, "reason": reason}
+                rejected_list.append(entry)
                 if log_stream is not None:
                     print(
-                        f"ade-clip-recv: rejected msg={raw_msg_id} sender={safe_sender} key={safe_key} reason=replay_detected",
+                        f"ade-clip-recv: rejected msg={raw_msg_id} sender={safe_sender} key={safe_key} reason={reason}",
                         file=log_stream,
                     )
-            else:
-                # Earlier ack failed transiently after clip already ran: retry ack only, never re-apply.
-                if _try_ack(
-                    client,
-                    role_id,
-                    raw_msg_id,
-                    prior["disposition"],
-                    applied=prior["applied"],
-                    seq=seq,
-                    errors=errors,
-                    log_stream=log_stream,
-                ):
-                    try:
-                        attempt_store.mark_acked(role_id, raw_msg_id)
-                    except ClipTransportError as exc:
-                        errors.append({"message_id": raw_msg_id, "reason": safe_log_token(str(exc), max_len=96)})
-            continue
-
-        # Enforce per-tick and per-minute apply caps BEFORE consuming replay nonce or invoking clip.
-        mono_now = time.monotonic()
-        while window and (mono_now - window[0]) >= 60.0:
-            window.popleft()
-        if applies_this_tick >= max_per_tick or len(window) >= max_per_minute:
-            deferred_count += 1
-            continue
-
-        ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        now_sec = ts_ms // 1000
-
-        try:
-            if item.get("parse_error"):
-                raise ClipValidationError(f"parse_error:{safe_log_token(item['parse_error'])}")
-            msg_id, sender_role, sender_host, key_rec, raw_bytes, digest_hex, exp_unix = verify_signed_clip_envelope(
-                envelope,
-                expected_role=role_id,
-                expected_message_id=raw_msg_id,
-                max_bytes=max_bytes,
-                static_keys_path=static_keys_path,
-                replay_store=replay_store,
-                now_ms=ts_ms,
-            )
-            _verify_enrolled_sender_role(client, sender_role, sender_host)
-        except ClipValidationError as exc:
-            reason = safe_log_token(str(exc), max_len=96)
-            safe_sender = safe_log_token(raw_sender) if raw_sender is not None else "unknown"
-            safe_key = safe_log_token(raw_key_id) if raw_key_id is not None else "none"
-            _try_ack(client, role_id, raw_msg_id, "rejected", applied=False, seq=seq, errors=errors, log_stream=log_stream)
-            entry = {"message_id": raw_msg_id, "sender": safe_sender, "key_id": safe_key, "reason": reason}
-            rejected_list.append(entry)
-            if log_stream is not None:
-                print(
-                    f"ade-clip-recv: rejected msg={raw_msg_id} sender={safe_sender} key={safe_key} reason={reason}",
-                    file=log_stream,
-                )
-            continue
-        except (ClipTransportError, NoRouteError) as exc:
-            # Never permanently reject on transient transport/storage/broker hiccups; retry next tick.
-            reason = safe_log_token(str(exc), max_len=96)
-            errors.append({"message_id": raw_msg_id, "reason": f"transient:{reason}"})
-            if log_stream is not None:
-                print(f"ade-clip-recv: transient error msg={raw_msg_id} reason={reason} (will retry)", file=log_stream)
-            continue
-
-        # Atomically commit cryptographic replay nonce and local attempted record BEFORE invoking clip.
-        replay_scope = f"clip:{role_id}"
-        try:
-            replay_store.record_nonce_and_audit(
-                replay_scope,
-                key_rec.key_id,
-                key_rec.provenance,
-                msg_id,
-                exp_unix,
-                now_sec,
-            )
-        except ade_sign.SignError as exc:
-            if exc.failure_class == "replay" and "duplicate" in exc.message:
-                _try_ack(client, role_id, msg_id, "rejected", applied=False, seq=seq, errors=errors, log_stream=log_stream)
-                rejected_list.append({"message_id": msg_id, "sender": sender_role, "key_id": key_rec.key_id, "reason": "replay_detected"})
                 continue
-            reason = safe_log_token(exc.message, max_len=96)
-            errors.append({"message_id": msg_id, "reason": f"replay_commit_error:{reason}"})
-            continue
+            except (ClipTransportError, NoRouteError) as exc:
+                # Never permanently reject on transient transport/storage/broker hiccups; retry next tick.
+                reason = safe_log_token(str(exc), max_len=96)
+                errors.append({"message_id": raw_msg_id, "reason": f"transient:{reason}"})
+                if log_stream is not None:
+                    print(f"ade-clip-recv: transient error msg={raw_msg_id} reason={reason} (will retry)", file=log_stream)
+                continue
 
-        try:
-            fresh = attempt_store.begin_attempt(role_id, msg_id, now_sec)
-        except ClipTransportError as exc:
-            errors.append({"message_id": msg_id, "reason": safe_log_token(str(exc), max_len=96)})
-            continue
-        if not fresh:
-            continue
-
-        sha_prefix = digest_hex[:12]
-        applies_this_tick += 1
-        window.append(time.monotonic())
-
-        # Invoke `clip` WITHOUT --quiet to keep its UTF-8 locale fix and AppKit verification.
-        # Capture stderr to distinguish pbcopy failure from mojibake verify warning; never log clipboard text.
-        try:
-            proc = subprocess.run(
-                [str(clip_bin)],
-                input=raw_bytes,
-                capture_output=True,
-                timeout=CLIP_SUBPROCESS_TIMEOUT_S,
-                env=_safe_clip_env(),
-                check=False,
-            )
-            disposition, did_apply = _classify_clip_result(proc.returncode, proc.stderr or b"")
-            clip_rc: int | str = proc.returncode
-        except subprocess.TimeoutExpired:
-            disposition, did_apply, clip_rc = "failed", False, "timeout"
-        except OSError:
-            disposition, did_apply, clip_rc = "failed", False, "exec_error"
-
-        try:
-            attempt_store.record_outcome(role_id, msg_id, disposition, did_apply, int(time.time()))
-        except ClipTransportError as exc:
-            errors.append({"message_id": msg_id, "reason": safe_log_token(str(exc), max_len=96)})
-
-        if _try_ack(client, role_id, msg_id, disposition, applied=did_apply, seq=seq, errors=errors, log_stream=log_stream):
+            # Atomically commit cryptographic replay nonce and local attempted record BEFORE invoking clip.
+            replay_scope = f"clip:{role_id}"
             try:
-                attempt_store.mark_acked(role_id, msg_id)
+                replay_store.record_nonce_and_audit(
+                    replay_scope,
+                    key_rec.key_id,
+                    key_rec.provenance,
+                    msg_id,
+                    exp_unix,
+                    now_sec,
+                )
+            except ade_sign.SignError as exc:
+                if exc.failure_class == "replay" and "duplicate" in exc.message:
+                    _try_ack(client, role_id, msg_id, "rejected", applied=False, errors=errors, log_stream=log_stream)
+                    rejected_list.append({"message_id": msg_id, "sender": sender_role, "key_id": key_rec.key_id, "reason": "replay_detected"})
+                    continue
+                reason = safe_log_token(exc.message, max_len=96)
+                errors.append({"message_id": msg_id, "reason": f"replay_commit_error:{reason}"})
+                continue
+
+            try:
+                fresh = attempt_store.begin_attempt(role_id, msg_id, now_sec)
+            except ClipTransportError as exc:
+                errors.append({"message_id": msg_id, "reason": safe_log_token(str(exc), max_len=96)})
+                continue
+            if not fresh:
+                continue
+
+            sha_prefix = digest_hex[:12]
+            applies_this_tick += 1
+            window.append(time.monotonic())
+
+            # Invoke `clip` WITHOUT --quiet to keep its UTF-8 locale fix and AppKit verification.
+            # Capture stderr to distinguish pbcopy failure from mojibake verify warning; never log clipboard text.
+            try:
+                proc = subprocess.run(
+                    [str(clip_bin)],
+                    input=raw_bytes,
+                    capture_output=True,
+                    timeout=CLIP_SUBPROCESS_TIMEOUT_S,
+                    env=_safe_clip_env(),
+                    check=False,
+                )
+                disposition, did_apply = _classify_clip_result(proc.returncode, proc.stderr or b"")
+                clip_rc: int | str = proc.returncode
+            except subprocess.TimeoutExpired:
+                disposition, did_apply, clip_rc = "failed", False, "timeout"
+            except OSError:
+                disposition, did_apply, clip_rc = "failed", False, "exec_error"
+
+            try:
+                attempt_store.record_outcome(role_id, msg_id, disposition, did_apply, int(time.time()))
             except ClipTransportError as exc:
                 errors.append({"message_id": msg_id, "reason": safe_log_token(str(exc), max_len=96)})
 
-        entry = {
-            "message_id": msg_id,
-            "sender": sender_role,
-            "key_id": key_rec.key_id,
-            "disposition": disposition,
-            "applied": did_apply,
-            "bytes": len(raw_bytes),
-            "sha256_prefix": sha_prefix,
-        }
-        if did_apply:
-            applied_list.append(entry)
-            if log_stream is not None:
-                print(
-                    f"ade-clip-recv: {disposition} msg={msg_id} sender={sender_role} key={key_rec.key_id} "
-                    f"bytes={len(raw_bytes)} sha256={sha_prefix}",
-                    file=log_stream,
-                )
-        else:
-            failed_list.append({**entry, "clip_rc": clip_rc})
-            if log_stream is not None:
-                print(
-                    f"ade-clip-recv: failed rc={clip_rc} msg={msg_id} sender={sender_role} key={key_rec.key_id} "
-                    f"bytes={len(raw_bytes)} sha256={sha_prefix}",
-                    file=log_stream,
-                )
+            if _try_ack(client, role_id, msg_id, disposition, applied=did_apply, errors=errors, log_stream=log_stream):
+                try:
+                    attempt_store.mark_acked(role_id, msg_id)
+                except ClipTransportError as exc:
+                    errors.append({"message_id": msg_id, "reason": safe_log_token(str(exc), max_len=96)})
 
-    return {
-        "ok": len(errors) == 0 and len(failed_list) == 0,
-        "role_id": role_id,
-        "applied": applied_list,
-        "rejected": rejected_list,
-        "failed": failed_list,
-        "deferred_count": deferred_count,
-        "errors": errors,
-    }
+            entry = {
+                "message_id": msg_id,
+                "sender": sender_role,
+                "key_id": key_rec.key_id,
+                "disposition": disposition,
+                "applied": did_apply,
+                "bytes": len(raw_bytes),
+                "sha256_prefix": sha_prefix,
+            }
+            if did_apply:
+                applied_list.append(entry)
+                if log_stream is not None:
+                    print(
+                        f"ade-clip-recv: {disposition} msg={msg_id} sender={sender_role} key={key_rec.key_id} "
+                        f"bytes={len(raw_bytes)} sha256={sha_prefix}",
+                        file=log_stream,
+                    )
+            else:
+                failed_list.append({**entry, "clip_rc": clip_rc})
+                if log_stream is not None:
+                    print(
+                        f"ade-clip-recv: failed rc={clip_rc} msg={msg_id} sender={sender_role} key={key_rec.key_id} "
+                        f"bytes={len(raw_bytes)} sha256={sha_prefix}",
+                        file=log_stream,
+                    )
+
+        return {
+            "ok": len(errors) == 0 and len(failed_list) == 0,
+            "role_id": role_id,
+            "applied": applied_list,
+            "rejected": rejected_list,
+            "failed": failed_list,
+            "deferred_count": deferred_count,
+            "errors": errors,
+        }
+    finally:
+        os.close(lock_fd)
 
 
 def recv_watch(

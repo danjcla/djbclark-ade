@@ -1,6 +1,7 @@
 """Unit tests for bin/ade_clip.py, bin/ade-clip-send, bin/ade-clip-recv, ADE_CLIP_V1 signing, and LaunchAgent."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import threading
 import time
 import tomllib
 import unittest
+from unittest import mock
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,11 +35,13 @@ class FakeClipCoordBroker:
         generation: str = "gen1",
         clip_provisioned: bool = True,
         supports_clip_commands: bool = True,
+        daemon_identity: dict[str, str] | None = None,
     ):
         self.sock_path = sock_path
         self.generation = generation
         self.clip_provisioned = clip_provisioned
         self.supports_clip_commands = supports_clip_commands
+        self.daemon_identity = daemon_identity
         self.roles: dict[str, dict[str, Any]] = {}
         self.clip_msgs: dict[tuple[str, str], dict[str, Any]] = {}
         self.clip_acks: dict[tuple[str, str], dict[str, Any]] = {}
@@ -128,6 +132,17 @@ class FakeClipCoordBroker:
                 seq = self._next_seq()
                 self.clip_msgs[key] = {"message_id": msg_id, "seq": seq, "envelope": inp["envelope"]}
                 return {"ok": True, "result": {"ok": True, "role_id": role_id, "message_id": msg_id, "seq": seq}}
+            if command in ("clip pull", "clip ack") and self.daemon_identity is not None:
+                role_id = inp["role_id"]
+                snap = self.roles.get(role_id)
+                if not snap:
+                    return {"ok": False, "error": {"code": "ROLE_NOT_ENROLLED"}}
+                rec = snap["record"]
+                if rec.get("state") != "active":
+                    return {"ok": False, "error": {"code": "ROLE_NOT_ACTIVE"}}
+                owner = rec.get("owner") or {}
+                if owner.get("host") != self.daemon_identity["host"] or owner.get("server") != self.daemon_identity["server"]:
+                    return {"ok": False, "error": {"code": "CURRENT_OWNER_REQUIRED"}}
             if command == "clip pull":
                 role_id = inp["role_id"]
                 limit = inp.get("limit") or 10
@@ -355,8 +370,19 @@ sys.exit({rc})
     return path
 
 
+def _clean_ade_env() -> dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("ADE_COORD_") and not k.startswith("ADE_CLIP_") and not k.startswith("ADE_SIGN_")
+    }
+
+
 class AdeClipSenderTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._env_patch = mock.patch.dict(os.environ, _clean_ade_env(), clear=True)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
@@ -516,6 +542,9 @@ class AdeClipSenderTests(unittest.TestCase):
 
 class AdeClipReceiverSecurityAndAtMostOnceTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._env_patch = mock.patch.dict(os.environ, _clean_ade_env(), clear=True)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
@@ -665,7 +694,7 @@ class AdeClipReceiverSecurityAndAtMostOnceTests(unittest.TestCase):
                 "--interval",
                 "0.1",
                 "--duration",
-                "2.5",
+                "4.5",
                 "--allow-non-darwin",
                 "--clip-bin",
                 str(fake_clip),
@@ -674,7 +703,7 @@ class AdeClipReceiverSecurityAndAtMostOnceTests(unittest.TestCase):
             capture_output=True,
             text=True,
             env=self._recv_env(marker, fx),
-            timeout=20,
+            timeout=25,
             check=False,
         )
         self.assertEqual(proc.returncode, 1)
@@ -936,7 +965,7 @@ else:
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(out_bytes.read_bytes(), payload_text.encode("utf-8"))
         acks = [json.loads(line) for line in ack_log.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(acks, [{"role_id": "mac_clip", "message_id": "clip-cli1", "disposition": "processed", "applied": True, "seq": 5}])
+        self.assertEqual(acks, [{"role_id": "mac_clip", "message_id": "clip-cli1", "disposition": "processed", "applied": True}])
 
     def test_end_to_end_signed_sender_to_watching_receiver_roundtrip(self) -> None:
         broker_dir = self.root / "broker"
@@ -1010,6 +1039,161 @@ else:
         )
         self.assertEqual(proc.returncode, 3)
         self.assertIn("macOS only", proc.stderr)
+
+    def test_receiver_relies_on_daemon_side_owner_auth_and_omits_ack_seq(self) -> None:
+        """N2: _SocketClipClient does not pre-call role get for mac_clip, propagates daemon auth errors, and omits seq."""
+        broker_dir = self.root / "broker_auth"
+        broker_dir.mkdir(mode=0o700)
+        sock_path = broker_dir / "coord.sock"
+        broker = FakeClipCoordBroker(sock_path, daemon_identity={"host": "vps-hub", "server": "srv-linux"})
+        self.addCleanup(broker.close)
+        broker.add_role("mac_clip", host="bigmac", server="srv-mac")
+        broker.add_role("clip_vps_hub", host="vps-hub", server="srv-linux")
+
+        fx = _setup_signing_fixture(self.root)
+        env_dir = self.root / "auth_env"
+        env_dir.mkdir()
+        _, _, _, marker = _write_coord_env(env_dir, host="vps-hub", server="srv-linux")
+        out_bytes = self.root / "clip_auth.bin"
+        out_meta = self.root / "clip_auth.meta.json"
+        fake_clip = _make_fake_clip(self.root / "fake-clip-auth", out_bytes, out_meta, rc=0)
+
+        self.assertNotIn("ADE_COORD_CONFIG", os.environ)
+        with mock.patch.dict(os.environ, {"ADE_COORD_ENROLLMENT_MARKER": str(marker)}):
+            with self.assertRaises(ade_clip.CoordIpcError) as ctx:
+                ade_clip.recv_once(
+                    sock_override=str(sock_path),
+                    clip_bin_override=str(fake_clip),
+                    static_keys_path=fx["keys_toml"],
+                    replay_db_path=fx["replay_db"],
+                    attempts_db_path=fx["attempts_db"],
+                    allow_non_darwin=True,
+                )
+            self.assertEqual(ctx.exception.code, "CURRENT_OWNER_REQUIRED")
+            # Must NOT have issued a client-side `role get` for mac_clip before `clip pull`.
+            self.assertEqual([cmd for cmd, _ in broker.commands], ["clip pull"])
+
+            # Inactive role maps to NoRouteError.
+            broker.roles["mac_clip"]["record"]["state"] = "draining"
+            with self.assertRaises(ade_clip.NoRouteError):
+                ade_clip.recv_once(
+                    sock_override=str(sock_path),
+                    clip_bin_override=str(fake_clip),
+                    static_keys_path=fx["keys_toml"],
+                    replay_db_path=fx["replay_db"],
+                    attempts_db_path=fx["attempts_db"],
+                    allow_non_darwin=True,
+                )
+
+            # Active role owned by daemon host succeeds and omits `seq` from `clip ack`.
+            broker.roles["mac_clip"]["record"]["state"] = "active"
+            broker.daemon_identity = {"host": "bigmac", "server": "srv-mac"}
+            signed = _make_signed_envelope(fx, "owned-ok", msg_id="clip-owned-1")
+            broker.put_clip_msg("mac_clip", "clip-owned-1", signed)
+            res = ade_clip.recv_once(
+                sock_override=str(sock_path),
+                clip_bin_override=str(fake_clip),
+                static_keys_path=fx["keys_toml"],
+                replay_db_path=fx["replay_db"],
+                attempts_db_path=fx["attempts_db"],
+                allow_non_darwin=True,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["applied"]), 1)
+            ack_cmds = [inp for cmd, inp in broker.commands if cmd == "clip ack"]
+            self.assertEqual(len(ack_cmds), 1)
+            self.assertNotIn("seq", ack_cmds[0])
+
+    def test_receiver_concurrent_flock_skips_without_rejecting(self) -> None:
+        """N3 + L3: overlapping ade-clip-recv skips cleanly via replay-DB-derived flock even with a different attempts DB."""
+        broker_dir = self.root / "broker_lock"
+        broker_dir.mkdir(mode=0o700)
+        sock_path = broker_dir / "coord.sock"
+        broker = FakeClipCoordBroker(sock_path, daemon_identity={"host": "bigmac", "server": "srv-mac"})
+        self.addCleanup(broker.close)
+        broker.add_role("mac_clip", host="bigmac", server="srv-mac")
+        broker.add_role("clip_vps_hub", host="vps-hub", server="srv-linux")
+
+        fx = _setup_signing_fixture(self.root)
+        env_dir = self.root / "lock_env"
+        env_dir.mkdir()
+        _, _, _, marker = _write_coord_env(env_dir, host="bigmac", server="srv-mac")
+        out_bytes = self.root / "clip_lock.bin"
+        out_meta = self.root / "clip_lock.meta.json"
+        fake_clip = _make_fake_clip(self.root / "fake-clip-lock", out_bytes, out_meta, rc=0)
+
+        signed = _make_signed_envelope(fx, "lock-guarded-payload", msg_id="clip-lock-1")
+        broker.put_clip_msg("mac_clip", "clip-lock-1", signed)
+
+        replay_db: Path = fx["replay_db"]
+        replay_db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_file = replay_db.parent / "clip-recv-mac_clip.lock"
+        # Different attempts DB path simulating a manual run with --attempts-db / ADE_CLIP_ATTEMPTS_DB.
+        alt_attempts_db = self.root / "alt-attempts" / "attempts.sqlite"
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        with mock.patch.dict(os.environ, {"ADE_COORD_ENROLLMENT_MARKER": str(marker)}):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                busy_res = ade_clip.recv_once(
+                    sock_override=str(sock_path),
+                    clip_bin_override=str(fake_clip),
+                    static_keys_path=fx["keys_toml"],
+                    replay_db_path=replay_db,
+                    attempts_db_path=alt_attempts_db,
+                    allow_non_darwin=True,
+                )
+            finally:
+                os.close(fd)
+            self.assertTrue(busy_res["ok"])
+            self.assertIs(busy_res.get("busy"), True)
+            self.assertEqual(broker.commands, [])
+            self.assertEqual(broker.clip_acks, {})
+            self.assertFalse(out_bytes.exists())
+            self.assertFalse(alt_attempts_db.exists())
+
+            # Once the lock is released, the message is pulled and applied cleanly.
+            ok_res = ade_clip.recv_once(
+                sock_override=str(sock_path),
+                clip_bin_override=str(fake_clip),
+                static_keys_path=fx["keys_toml"],
+                replay_db_path=replay_db,
+                attempts_db_path=fx["attempts_db"],
+                allow_non_darwin=True,
+            )
+            self.assertTrue(ok_res["ok"])
+            self.assertEqual(len(ok_res["applied"]), 1)
+            self.assertEqual(out_bytes.read_bytes(), b"lock-guarded-payload")
+
+    def test_ttl_capped_at_120s_on_sender_and_receiver(self) -> None:
+        """N5: MAX_TTL_S is 120 s on both sender CLI and receiver verifier."""
+        self.assertEqual(ade_clip.MAX_TTL_S, 120)
+
+        proc_flag = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "ade-clip-send"), "--ttl", "121"],
+            input="hi", capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(proc_flag.returncode, 2)
+
+        env_bad = dict(os.environ)
+        env_bad["ADE_CLIP_TTL"] = "121"
+        proc_env = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "ade-clip-send")],
+            input="hi", capture_output=True, text=True, env=env_bad, timeout=10, check=False,
+        )
+        self.assertEqual(proc_env.returncode, 2)
+
+        fx = _setup_signing_fixture(self.root)
+        over_ttl_env = _make_signed_envelope(fx, "too-long-ttl", msg_id="clip-ttl-121", ttl_ms=121_000)
+        replay_store = ade_sign.ReplayStore(fx["replay_db"])
+        with self.assertRaises(ade_clip.ClipValidationError) as ctx:
+            ade_clip.verify_signed_clip_envelope(
+                over_ttl_env,
+                expected_role="mac_clip",
+                expected_message_id="clip-ttl-121",
+                static_keys_path=fx["keys_toml"],
+                replay_store=replay_store,
+            )
+        self.assertEqual(str(ctx.exception), "ttl_out_of_range")
 
 
 class AdeClipSchedInventoryTests(unittest.TestCase):
