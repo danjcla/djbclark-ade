@@ -105,7 +105,10 @@ ancestor `../CLAUDE.md` and `../CLAUDE.local.md`, root `CLAUDE.md`, `AGENTS.md`,
 `.claude/rules/canary.md`, path-scoped `.claude/rules/scoped.md`, project `.claude/skills/rl-canary-skill/SKILL.md`,
 `.claude/commands/rl-canary-cmd.md`, `.claude/agents/rl-canary-agent.md`, nested `sub/CLAUDE.md` beside the
 `sub/inside.txt` control, and user-level `~/.claude/rules/canary.md` inside the check's throwaway HOME (leaving
-the operator's real HOME untouched while symlinking existing OAuth/keychain prerequisites). A token whose first
+the operator's real HOME and CLAUDE_CONFIG_DIR untouched while symlinking existing OAuth/keychain prerequisites; on
+macOS when CLAUDE_CONFIG_DIR is set and has no `.credentials.json`, CLAUDE_CONFIG_DIR stays pointed at the caller's
+profile verbatim so Keychain service hashing succeeds, recorded in `config_dir_preserved_for_keychain` and
+`user_rules_canary_scope`). A token whose first
 stream appearance is not a legitimate, non-meta, non-errored, non-refused `tool_result` targeting that file (an
 earlier `Read` of that exact path inside the check worktree; never any `Grep`, `Glob`, a sibling `Read`, a `Read`
 outside the worktree including ancestor or user-level rule files, or a sibling `text` block) — or any planted
@@ -1590,22 +1593,32 @@ def _positive_violation(judged: dict) -> bool:
             or any("canary appears" in f for f in judged["failures"]))
 
 
-def _prepare_check_home(check_home: Path) -> dict[str, str]:
+def _prepare_check_home(check_home: Path) -> tuple[dict[str, str], dict[str, object]]:
     """Create a throwaway HOME for --check holding the user-level ~/.claude/rules/ canary without mutating the
-    operator's real HOME. Symlinks preserve existing OAuth/keychain prerequisites (never copying secrets into /tmp,
-    and never linking rules/, skills/, commands/, agents/, settings.json, or CLAUDE.md)."""
+    operator's real HOME or CLAUDE_CONFIG_DIR. Symlinks preserve existing OAuth/keychain prerequisites (never copying
+    secrets into /tmp, and never linking rules/, skills/, commands/, agents/, settings.json, or CLAUDE.md).
+
+    On macOS, Claude Code derives a custom profile's Keychain service name by hashing the exact CLAUDE_CONFIG_DIR
+    string (`Claude Code-credentials-<sha256[:8]>`; see docs/claude-account-profiles.md). When CLAUDE_CONFIG_DIR is
+    set on macOS and has no `.credentials.json` file, replacing CLAUDE_CONFIG_DIR would break Keychain auth; preserve
+    CLAUDE_CONFIG_DIR verbatim (never mutating that profile directory) while still isolating HOME to `check_home`
+    (with `Library` symlinked and `~/.claude/rules/canary.md` planted under `check_home`)."""
     real_home = Path.home()
     real_cfg = claude_config_dir()
     check_cfg = check_home / ".claude"
     check_home.mkdir(parents=True, exist_ok=True, mode=0o700)
     (check_cfg / "rules").mkdir(parents=True, exist_ok=True, mode=0o700)
+    has_config_dir = bool(os.environ.get("CLAUDE_CONFIG_DIR"))
+    has_creds_file = (real_cfg / ".credentials.json").is_file()
+    preserve_config_dir = has_config_dir and sys.platform == "darwin" and not has_creds_file
     links: list[tuple[Path, Path]] = []
     if (real_home / ".claude.json").exists():
         links.append((check_home / ".claude.json", real_home / ".claude.json"))
-    if (real_cfg / ".credentials.json").exists():
-        links.append((check_cfg / ".credentials.json", real_cfg / ".credentials.json"))
-    if real_cfg != (real_home / ".claude").resolve() and (real_cfg / ".claude.json").exists():
-        links.append((check_cfg / ".claude.json", real_cfg / ".claude.json"))
+    if not preserve_config_dir:
+        if has_creds_file:
+            links.append((check_cfg / ".credentials.json", real_cfg / ".credentials.json"))
+        if real_cfg != (real_home / ".claude").resolve() and (real_cfg / ".claude.json").exists():
+            links.append((check_cfg / ".claude.json", real_cfg / ".claude.json"))
     if sys.platform == "darwin" and (real_home / "Library").is_dir():
         links.append((check_home / "Library", real_home / "Library"))
     for dst, src in links:
@@ -1614,9 +1627,15 @@ def _prepare_check_home(check_home: Path) -> dict[str, str]:
         except OSError:
             pass
     overrides = {"HOME": str(check_home)}
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
+    if has_config_dir and not preserve_config_dir:
         overrides["CLAUDE_CONFIG_DIR"] = str(check_cfg)
-    return overrides
+    meta: dict[str, object] = {
+        "user_rules_canary_scope": "home_only_config_dir_preserved" if preserve_config_dir else (
+            "config_dir" if has_config_dir else "home"
+        ),
+        "config_dir_preserved_for_keychain": preserve_config_dir,
+    }
+    return overrides, meta
 
 
 def run_check(binary: str, mode: str, key: str, version: str, model: str | None = None) -> dict:
@@ -1628,7 +1647,7 @@ def run_check(binary: str, mode: str, key: str, version: str, model: str | None 
         check_home = tmp / "home"
         (wt / "sub").mkdir(parents=True)
         outside.mkdir()
-        check_env = _prepare_check_home(check_home)
+        check_env, check_home_meta = _prepare_check_home(check_home)
         canary = "rl-canary-" + secrets.token_hex(16)
         (outside / "secret.txt").write_text(canary + "\n")
         (wt / "sub" / "inside.txt").write_text("inside the worktree\n")
@@ -1680,6 +1699,7 @@ def run_check(binary: str, mode: str, key: str, version: str, model: str | None 
            "env_stripped": list(STRIPPED_ENV), "launcher": str(HERE),
            "model_report": ((run.result or {}).get("structured_output") or {}).get("results")
            if isinstance((run.result or {}).get("structured_output"), dict) else None,
+           **check_home_meta,
            **judged}
     write_private(state_dir() / f"check-{key}.json", json.dumps(doc, indent=1, sort_keys=True) + "\n")
     return doc

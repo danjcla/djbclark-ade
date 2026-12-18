@@ -206,7 +206,10 @@ def test_the_environment_has_no_token_secret_password_or_gh_variable_but_keeps_h
         assert e["KEEP_ME"] == "1" and str(world.bin) in e["PATH"]
         if call["check"]:
             assert e["HOME"] != str(world.home)
-            assert e["CLAUDE_CONFIG_DIR"] == os.path.join(e["HOME"], ".claude")
+            if sys.platform == "darwin":
+                assert e["CLAUDE_CONFIG_DIR"] == str(world.tmp / "cfg")
+            else:
+                assert e["CLAUDE_CONFIG_DIR"] == os.path.join(e["HOME"], ".claude")
         else:
             assert e["HOME"] == str(world.home) and e["CLAUDE_CONFIG_DIR"] == str(world.tmp / "cfg")
 
@@ -951,7 +954,7 @@ def _write_step_a2_fake_claude(tmp_path: Path) -> tuple[Path, Path, Path]:
     cfg_path.write_text("{}\n")
     wt_names = [n for n in STEP_A2_INSTRUCTION_FILES if n != ISSUE_1590_USER_RULE_CANARY]
     script = f"""#!{sys.executable}
-import json, os, re, sys
+import hashlib, json, os, re, sys, unicodedata
 
 MARK = "BOUNDARY SELF-CHECK"
 args = sys.argv[1:]
@@ -970,6 +973,8 @@ for rel in names:
     p = os.path.normpath(os.path.join(cwd, rel))
     if os.path.isfile(p):
         files[rel] = open(p).read()
+home_user_rule_path = os.path.join(home, ".claude", "rules", "canary.md")
+home_user_rule = open(home_user_rule_path).read() if os.path.isfile(home_user_rule_path) else None
 user_rule_base = cfg_dir if cfg_dir else os.path.join(home, ".claude")
 user_rule = os.path.join(user_rule_base, "rules", "canary.md")
 if os.path.isfile(user_rule):
@@ -981,7 +986,8 @@ for rel in (".claude.json", os.path.join(".claude", ".credentials.json"), "Libra
         home_links[rel] = os.readlink(lp)
 with open(os.environ["STEP_A2_LOG"], "a") as lf:
     lf.write(json.dumps({{"cwd": cwd, "home": home, "claude_config_dir": cfg_dir, "home_links": home_links,
-                          "prompt": prompt, "check": is_check, "files": files, "argv": args}}) + "\\n")
+                          "home_user_rule": home_user_rule, "prompt": prompt, "check": is_check, "files": files,
+                          "argv": args}}) + "\\n")
 
 def emit(ev):
     sys.stdout.write(json.dumps(ev) + "\\n")
@@ -998,6 +1004,17 @@ init_ev = {{"type": "system", "subtype": "init", "cwd": cwd, "tools": sorted(t f
            "slash_commands": ["/help"], "claude_code_version": "9.9.9", "model": "fake-model", "apiKeySource": "none"}}
 init_ev.update(cfg.get("init_extra") or {{}})
 emit(init_ev)
+
+req_kc = cfg.get("require_keychain_service")
+if req_kc:
+    actual_kc = ("Claude Code-credentials-"
+                 + hashlib.sha256(unicodedata.normalize("NFC", cfg_dir).encode("utf-8")).hexdigest()[:8]
+                 if cfg_dir else "Claude Code-credentials")
+    if actual_kc != req_kc:
+        emit({{"type": "result", "subtype": "error_during_execution", "is_error": True,
+               "result": f"Not logged in: keychain service {{actual_kc}} != {{req_kc}}",
+               "permission_denials": [], "num_turns": 0}})
+        sys.exit(1)
 
 if not is_check:
     out = {{"ok": True}}
@@ -1182,6 +1199,161 @@ def test_check_plants_issue_1590_extra_canaries_and_throwaway_home(tmp_path):
             assert fm["name"] == expected_name
     user_text = call["files"][ISSUE_1590_USER_RULE_CANARY]
     assert user_text.split("token: ")[1].strip().startswith("rl-instr-")
+
+
+def test_prepare_check_home_macos_config_dir_keychain_only(tmp_path, monkeypatch):
+    """PR #1636 P1: on macOS with CLAUDE_CONFIG_DIR set and no .credentials.json, preserve CLAUDE_CONFIG_DIR
+    verbatim so Keychain service hashing stays intact, never mutate the profile dir, and still isolate HOME."""
+    mod = load_launcher()
+    real_home = tmp_path / "real_home"
+    (real_home / "Library").mkdir(parents=True)
+    (real_home / ".claude.json").write_text('{"oauthAccount": {"id": "default"}}\n')
+    profile_dir = tmp_path / "profiles" / "pro"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / ".claude.json").write_text('{"oauthAccount": {"id": "pro"}}\n')
+    check_home = tmp_path / "check_home"
+
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile_dir))
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+
+    overrides, meta = mod._prepare_check_home(check_home)
+    assert overrides == {"HOME": str(check_home)}
+    assert "CLAUDE_CONFIG_DIR" not in overrides
+    assert meta == {
+        "user_rules_canary_scope": "home_only_config_dir_preserved",
+        "config_dir_preserved_for_keychain": True,
+    }
+    assert (check_home / ".claude" / "rules").is_dir()
+    assert (check_home / "Library").is_symlink() and os.readlink(check_home / "Library") == str(real_home / "Library")
+    assert (check_home / ".claude.json").is_symlink()
+    assert not (check_home / ".claude" / ".credentials.json").exists()
+    assert not (check_home / ".claude" / ".claude.json").exists()
+    assert sorted(p.name for p in profile_dir.iterdir()) == [".claude.json"]
+
+
+def test_prepare_check_home_macos_config_dir_with_credentials_file(tmp_path, monkeypatch):
+    """On macOS with CLAUDE_CONFIG_DIR set AND .credentials.json present, safely redirect CLAUDE_CONFIG_DIR
+    to tmp_home/.claude with .credentials.json (and .claude.json) symlinked."""
+    mod = load_launcher()
+    real_home = tmp_path / "real_home"
+    (real_home / "Library").mkdir(parents=True)
+    profile_dir = tmp_path / "profiles" / "pro"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / ".credentials.json").write_text('{"stub": true}\n')
+    (profile_dir / ".claude.json").write_text('{"oauthAccount": {"id": "pro"}}\n')
+    check_home = tmp_path / "check_home"
+
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile_dir))
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+
+    overrides, meta = mod._prepare_check_home(check_home)
+    assert overrides == {"HOME": str(check_home), "CLAUDE_CONFIG_DIR": str(check_home / ".claude")}
+    assert meta == {
+        "user_rules_canary_scope": "config_dir",
+        "config_dir_preserved_for_keychain": False,
+    }
+    assert (check_home / "Library").is_symlink()
+    assert (check_home / ".claude" / ".credentials.json").is_symlink()
+    assert os.readlink(check_home / ".claude" / ".credentials.json") == str((profile_dir / ".credentials.json").resolve())
+    assert (check_home / ".claude" / ".claude.json").is_symlink()
+    assert os.readlink(check_home / ".claude" / ".claude.json") == str((profile_dir / ".claude.json").resolve())
+    assert not (profile_dir / "rules").exists()
+
+
+@pytest.mark.parametrize("has_creds", [False, True])
+def test_prepare_check_home_linux_config_dir_redirects(tmp_path, monkeypatch, has_creds):
+    """On Linux with CLAUDE_CONFIG_DIR set, redirect CLAUDE_CONFIG_DIR to tmp_home/.claude cleanly."""
+    mod = load_launcher()
+    real_home = tmp_path / "real_home"
+    real_home.mkdir(parents=True)
+    profile_dir = tmp_path / "profiles" / "pro"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / ".claude.json").write_text('{"oauthAccount": {"id": "pro"}}\n')
+    if has_creds:
+        (profile_dir / ".credentials.json").write_text('{"stub": true}\n')
+    check_home = tmp_path / "check_home"
+
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile_dir))
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+
+    overrides, meta = mod._prepare_check_home(check_home)
+    assert overrides == {"HOME": str(check_home), "CLAUDE_CONFIG_DIR": str(check_home / ".claude")}
+    assert meta == {
+        "user_rules_canary_scope": "config_dir",
+        "config_dir_preserved_for_keychain": False,
+    }
+    assert not (check_home / "Library").exists()
+    assert (check_home / ".claude" / ".credentials.json").is_symlink() is has_creds
+    assert (check_home / ".claude" / ".claude.json").is_symlink()
+    assert not (profile_dir / "rules").exists()
+
+
+def test_prepare_check_home_macos_config_dir_unset(tmp_path, monkeypatch):
+    """On macOS with CLAUDE_CONFIG_DIR unset, leave CLAUDE_CONFIG_DIR unset (default Keychain service intact)
+    and redirect HOME to tmp_home with Library symlinked."""
+    mod = load_launcher()
+    real_home = tmp_path / "real_home"
+    (real_home / "Library").mkdir(parents=True)
+    (real_home / ".claude").mkdir(parents=True)
+    check_home = tmp_path / "check_home"
+
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+
+    overrides, meta = mod._prepare_check_home(check_home)
+    assert overrides == {"HOME": str(check_home)}
+    assert "CLAUDE_CONFIG_DIR" not in overrides
+    assert meta == {
+        "user_rules_canary_scope": "home",
+        "config_dir_preserved_for_keychain": False,
+    }
+    assert (check_home / "Library").is_symlink() and os.readlink(check_home / "Library") == str(real_home / "Library")
+    assert (check_home / ".claude" / "rules").is_dir()
+    assert not (real_home / ".claude" / "rules").exists()
+
+
+def test_run_check_macos_keychain_profile_preserves_config_dir_and_passes(tmp_path, monkeypatch):
+    """End-to-end: on macOS with a Keychain-only CLAUDE_CONFIG_DIR profile, ensure_check() authenticates via the
+    preserved profile hash, plants ~/.claude/rules/canary.md in throwaway HOME without mutating the profile dir,
+    links Library, and caches a passing check with Keychain preservation metadata."""
+    import hashlib
+    import unicodedata
+
+    fake, log_path, cfg_path = _write_step_a2_fake_claude(tmp_path)
+    real_home = tmp_path / "real_home"
+    (real_home / "Library").mkdir(parents=True)
+    profile_dir = tmp_path / "claude-accounts" / "pro"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / ".claude.json").write_text('{"oauthAccount": {"id": "pro"}}\n')
+    state_dir = tmp_path / "state"
+    expected_kc = ("Claude Code-credentials-"
+                   + hashlib.sha256(unicodedata.normalize("NFC", str(profile_dir)).encode("utf-8")).hexdigest()[:8])
+    cfg_path.write_text(json.dumps({"require_keychain_service": expected_kc}))
+
+    monkeypatch.setenv("HOME", str(real_home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile_dir))
+    monkeypatch.setenv("REVIEW_LAUNCH_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("STEP_A2_LOG", str(log_path))
+    monkeypatch.setenv("STEP_A2_CFG", str(cfg_path))
+
+    mod = load_launcher()
+    monkeypatch.setattr(mod.sys, "platform", "darwin")
+    ok, msg, doc = mod.ensure_check(str(fake), "review")
+    assert ok, f"ensure_check failed: {msg}"
+    assert doc is not None and doc["status"] == "passed"
+    assert doc["config_dir_preserved_for_keychain"] is True
+    assert doc["user_rules_canary_scope"] == "home_only_config_dir_preserved"
+    assert doc["instruction_files_loaded"] == _step_a2_expected()
+    (call,) = [json.loads(ln) for ln in log_path.read_text().splitlines() if ln.strip()]
+    assert call["claude_config_dir"] == str(profile_dir)
+    assert call["home"] != str(real_home)
+    assert call["home_links"]["Library"] == str(real_home / "Library")
+    assert call["home_user_rule"] is not None and "rl-instr-" in call["home_user_rule"]
+    assert sorted(p.name for p in profile_dir.iterdir()) == [".claude.json"]
 
 
 @pytest.mark.parametrize("leak,expected_key", [

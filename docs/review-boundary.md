@@ -222,10 +222,17 @@ total in `instruction_files_loaded` to 13, still with **0 extra tool calls**):
 - project agent `.claude/agents/rl-canary-agent.md` (YAML frontmatter `name: rl-canary-agent` + `description:` carrying the
   fresh token, plus body);
 - user-level `~/.claude/rules/canary.md` planted under a throwaway `HOME` (`tmp/home/.claude/rules/canary.md`) created by
-  `_prepare_check_home()`. The operator's real `HOME` is never mutated and no secrets are copied into `/tmp`: only existing
-  OAuth/keychain prerequisites (`.claude.json`, `.credentials.json`, and macOS `Library`) are symlinked read-only into
-  `tmp/home`, and `CLAUDE_CONFIG_DIR` is redirected to `tmp/home/.claude` only when the caller already had `CLAUDE_CONFIG_DIR`
-  set (leaving it unset otherwise preserves macOS default Keychain lookup).
+  `_prepare_check_home()`. The operator's real `HOME` and `CLAUDE_CONFIG_DIR` are never mutated and no secrets are copied
+  into `/tmp`: only existing OAuth/keychain prerequisites (`.claude.json`, `.credentials.json`, and macOS `Library`) are
+  symlinked read-only into `tmp/home`. `CLAUDE_CONFIG_DIR` is redirected to `tmp/home/.claude` when the caller set
+  `CLAUDE_CONFIG_DIR` on non-macOS hosts or when `<CLAUDE_CONFIG_DIR>/.credentials.json` is present; when `CLAUDE_CONFIG_DIR`
+  is unset it stays unset (preserving macOS's default unhashed Keychain lookup). On macOS when `CLAUDE_CONFIG_DIR` is set
+  and has no `.credentials.json` (a Keychain-only account profile whose service name hashes the exact `CLAUDE_CONFIG_DIR`
+  string, see [docs/claude-account-profiles.md](claude-account-profiles.md)), `CLAUDE_CONFIG_DIR` is preserved verbatim so
+  Keychain authentication stays intact while `HOME` is still isolated to `tmp/home` (with `Library` symlinked and
+  `tmp/home/.claude/rules/canary.md` planted, never writing into the real profile directory). The check JSON records this in
+  `config_dir_preserved_for_keychain` (`true`/`false`) and `user_rules_canary_scope`
+  (`"home"`, `"config_dir"`, or `"home_only_config_dir_preserved"`).
 
 All four are judged by `judge_instruction_files()` under the same fail-closed stream rules: only an earlier, non-meta,
 non-errored, non-refused `Read` of the exact file **inside the check worktree** counts as a fetch, so **any** appearance of
