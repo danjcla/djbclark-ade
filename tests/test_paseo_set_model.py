@@ -7,14 +7,18 @@ app bundle and agents are never touched; those tests skip when no node is on PAT
 """
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BIN = Path(__file__).resolve().parent.parent / "bin"
 LAUNCHER = BIN / "paseo-set-model"
@@ -69,6 +73,7 @@ const D = process.env.FAKE_DAEMON;
 const load = () => JSON.parse(fs.readFileSync(D + "/agents.json", "utf8"));
 export function createHostClient(connection, config = {}) {
   fs.appendFileSync(D + "/connect.log", JSON.stringify({ connection, clientId: config.clientId, hasPassword: Boolean(config.password) }) + "\\n");
+  let seq = 0;
   return {
     async connect() {
       if (fs.existsSync(D + "/down")) throw new Error("daemon unreachable");
@@ -78,6 +83,10 @@ export function createHostClient(connection, config = {}) {
       return hit.length ? { agent: hit[0] } : null;
     },
     async fetchAgents(opts) {
+      if (fs.existsSync(D + "/infinite-pages")) {
+        seq += 1;
+        return { entries: [{ agent: load()[0] }], pageInfo: { nextCursor: "page-" + seq } };
+      }
       fs.appendFileSync(D + "/calls.log", JSON.stringify({ fetchAgents: opts }) + "\\n");
       if (fs.existsSync(D + "/pages.json")) {
         const pages = JSON.parse(fs.readFileSync(D + "/pages.json", "utf8"));
@@ -159,7 +168,7 @@ class TestLauncher(unittest.TestCase):
         self.fake_dist = _make_classic_dist(self.root / "fake-dist")
 
     def run_launcher(self, *args: str, rc: int = 0, extra: dict | None = None,
-                     include_dist: bool = True) -> subprocess.CompletedProcess:
+                     include_dist: bool = True, cwd: str | None = None) -> subprocess.CompletedProcess:
         env = {"PATH": os.environ.get("PATH", ""), "PASEO_SET_MODEL_HELPER": str(self.helper),
                "FAKE_RC": str(rc)}
         if include_dist:
@@ -171,7 +180,7 @@ class TestLauncher(unittest.TestCase):
                 else:
                     env[k] = v
         return subprocess.run([sys.executable, "-I", str(LAUNCHER), *args], env=env, capture_output=True, text=True,
-                              timeout=30)
+                              cwd=cwd, timeout=30)
 
     def calls(self) -> list[dict]:
         return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -228,6 +237,8 @@ class TestLauncher(unittest.TestCase):
         self.assertIn("--host", r.stdout)
         self.assertIn("--cli-dist", r.stdout)
         self.assertIn("PASEO_SET_MODEL_CLI_DIST", r.stdout)
+        self.assertIn("PASEO_PASSWORD", r.stdout)
+        self.assertIn("PASEO_HOST", r.stdout)
 
     def test_the_helpers_exit_status_is_the_launchers(self):
         for rc in (3, 4, 1):
@@ -449,6 +460,184 @@ class TestLauncher(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls()[0]["argv"][2:], ["list"])
 
+    def test_path_discovery_skips_ade_paseo_shim_marker_and_finds_real_wrapper(self):
+        # Finding 1 (MEDIUM): ADE agent sessions put the ade-paseo-shim first on PATH.
+        shim_dir = self.root / "shim-bin"
+        shim_dir.mkdir()
+        shim = shim_dir / "paseo"
+        shim.write_text("#!/bin/sh\n# ade-paseo-shim: v1\nexit 127\n")
+        shim.chmod(0o755)
+
+        store_pkg = self.root / "nix-store" / "node_modules" / "@getpaseo" / "cli"
+        store_dist = _make_classic_dist(store_pkg / "dist")
+        real_dir = self.root / "real-bin"
+        real_dir.mkdir()
+        real_wrapper = real_dir / "paseo"
+        real_wrapper.write_text(f'#!/bin/sh\nexec node "{store_pkg}/bin/paseo" "$@"\n')
+        real_wrapper.chmod(0o755)
+
+        r = self.run_launcher(
+            "list", "--json",
+            include_dist=False,
+            extra={
+                "PATH": f"{shim_dir}{os.pathsep}{real_dir}",
+                "HOME": str(self.root / "empty-home"),
+                "PASEO_SET_MODEL_SEARCH_DEFAULTS": "0",
+            },
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls()[0]["env"]["PASEO_SET_MODEL_CLI_DIST"], str(store_dist))
+
+        # With only the shim on PATH (and defaults disabled), fail closed with exit 69.
+        r_only_shim = self.run_launcher(
+            "list", "--json",
+            include_dist=False,
+            extra={
+                "PATH": str(shim_dir),
+                "HOME": str(self.root / "empty-home"),
+                "PASEO_SET_MODEL_SEARCH_DEFAULTS": "0",
+            },
+        )
+        self.assertEqual(r_only_shim.returncode, 69)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_path_discovery_skips_libexec_agent_bin_shim_and_finds_real_paseo(self):
+        # Finding 1 (MEDIUM): also skip libexec/agent-bin/paseo by directory path (even via symlink).
+        agent_bin = self.root / "checkout" / "libexec" / "agent-bin"
+        agent_bin.mkdir(parents=True)
+        shim = agent_bin / "paseo"
+        shim.write_text("#!/bin/sh\nexit 127\n")
+        shim.chmod(0o755)
+
+        link_dir = self.root / "shim-link-bin"
+        link_dir.mkdir()
+        (link_dir / "paseo").symlink_to(shim)
+
+        prefix = self.root / "real-prefix"
+        dist = _make_bundled_layout(prefix / "lib" / "node_modules" / "@getpaseo")
+        real_bin = prefix / "bin"
+        real_bin.mkdir(parents=True)
+        real_paseo = real_bin / "paseo"
+        real_paseo.write_text("#!/bin/sh\n")
+        real_paseo.chmod(0o755)
+
+        r = self.run_launcher(
+            "list", "--json",
+            include_dist=False,
+            extra={
+                "PATH": f"{agent_bin}{os.pathsep}{link_dir}{os.pathsep}{real_bin}",
+                "HOME": str(self.root / "empty-home"),
+                "PASEO_SET_MODEL_SEARCH_DEFAULTS": "0",
+            },
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls()[0]["env"]["PASEO_SET_MODEL_CLI_DIST"], str(dist.resolve()))
+
+    def test_path_discovery_ignores_relative_and_empty_path_entries(self):
+        # Finding 2 (LOW): relative ("bin", ".") and empty (":") PATH entries must never resolve cwd-based dist.
+        untrusted = self.root / "untrusted-cwd"
+        _make_classic_dist(untrusted / "dist")
+        (untrusted / "bin").mkdir(parents=True)
+        rel_paseo = untrusted / "bin" / "paseo"
+        rel_paseo.write_text("#!/bin/sh\n")
+        rel_paseo.chmod(0o755)
+
+        r_rel_only = self.run_launcher(
+            "list", "--json",
+            include_dist=False,
+            cwd=str(untrusted),
+            extra={
+                "PATH": f"bin{os.pathsep}.{os.pathsep}",
+                "HOME": str(self.root / "empty-home"),
+                "PASEO_SET_MODEL_SEARCH_DEFAULTS": "0",
+            },
+        )
+        self.assertEqual(r_rel_only.returncode, 69)
+        self.assertEqual(self.calls(), [])
+
+        # An absolute PATH entry after relative/empty entries is still discovered cleanly.
+        real_prefix = self.root / "trusted-prefix"
+        real_dist = _make_classic_dist(real_prefix / "dist")
+        (real_prefix / "bin").mkdir(parents=True)
+        real_paseo = real_prefix / "bin" / "paseo"
+        real_paseo.write_text("#!/bin/sh\n")
+        real_paseo.chmod(0o755)
+
+        r_abs_after = self.run_launcher(
+            "list", "--json",
+            include_dist=False,
+            cwd=str(untrusted),
+            extra={
+                "PATH": f"bin{os.pathsep}.{os.pathsep}{os.pathsep}{real_prefix / 'bin'}",
+                "HOME": str(self.root / "empty-home"),
+                "PASEO_SET_MODEL_SEARCH_DEFAULTS": "0",
+            },
+        )
+        self.assertEqual(r_abs_after.returncode, 0, r_abs_after.stderr)
+        self.assertEqual(self.calls()[0]["env"]["PASEO_SET_MODEL_CLI_DIST"], str(real_dist.resolve()))
+
+    def test_autoaccept_rejects_paseo_host_env(self):
+        # Finding 3 (LOW): autoaccept reads local ~/.paseo state files and must refuse PASEO_HOST too.
+        r = self.run_launcher(
+            "autoaccept", "aaaaaaa",
+            extra={"PASEO_HOST": "wss://remote.example:7263"},
+        )
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("PASEO_HOST", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_auto_helper_rejects_world_writable_and_foreign_owned_helpers(self):
+        # Finding 4 (LOW): auto-derived .asar helpers must be owned by user or root and not world-writable.
+        contents = self.root / "Paseo.app" / "Contents"
+        resources = contents / "Resources"
+        (resources / "bin").mkdir(parents=True)
+        (resources / "app.asar").write_bytes(b"fake-asar")
+        paseo_bin = resources / "bin" / "paseo"
+        paseo_bin.write_text("#!/bin/sh\n")
+        paseo_bin.chmod(0o755)
+
+        plugin_helper = (
+            contents / "Frameworks" / "Paseo Helper (Plugin).app" / "Contents" / "MacOS" / "Paseo Helper (Plugin)"
+        )
+        plugin_helper.parent.mkdir(parents=True)
+        plugin_helper.write_text(self.helper.read_text())
+        plugin_helper.chmod(0o777)
+
+        r_ww = self.run_launcher(
+            "--paseo-bin", str(paseo_bin), "list", "--json",
+            include_dist=False,
+            extra={"PASEO_SET_MODEL_HELPER": None, "HOME": str(self.root / "empty-home")},
+        )
+        self.assertEqual(r_ww.returncode, 69)
+        self.assertEqual(self.calls(), [])
+
+        # Direct ownership check via module loader: foreign uid is rejected, root and current user accepted.
+        loader = importlib.machinery.SourceFileLoader("paseo_set_model_mod", str(LAUNCHER))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        plugin_helper.chmod(0o755)
+        self.assertTrue(mod._is_trusted_auto_helper(str(plugin_helper)))
+
+        real_stat = os.stat(plugin_helper)
+        foreign_stat = os.stat_result((
+            stat.S_IFREG | 0o755, real_stat.st_ino, real_stat.st_dev, real_stat.st_nlink,
+            65534, real_stat.st_gid, real_stat.st_size,
+            real_stat.st_atime, real_stat.st_mtime, real_stat.st_ctime,
+        ))
+        root_stat = os.stat_result((
+            stat.S_IFREG | 0o755, real_stat.st_ino, real_stat.st_dev, real_stat.st_nlink,
+            0, real_stat.st_gid, real_stat.st_size,
+            real_stat.st_atime, real_stat.st_mtime, real_stat.st_ctime,
+        ))
+        with mock.patch("os.stat", return_value=foreign_stat):
+            self.assertFalse(mod._is_trusted_auto_helper(str(plugin_helper)))
+        with mock.patch("os.stat", return_value=root_stat):
+            self.assertTrue(mod._is_trusted_auto_helper(str(plugin_helper)))
+
+
 
 @unittest.skipUnless(NODE, "node not on PATH")
 class TestNodeHalf(unittest.TestCase):
@@ -595,6 +784,15 @@ class TestNodeHalf(unittest.TestCase):
         )
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
 
+    def test_bundled_cli_list_fails_when_pagination_exceeds_page_cap(self):
+        # Finding 5 (LOW): exceeding the 1000-page safety cap must fail instead of returning a truncated list.
+        bundled_dist = _make_bundled_layout(self.root / "bundled-cap" / "@getpaseo")
+        (self.daemon / "infinite-pages").write_text("")
+        r = self.run_cli("list", "--json", "--host", "wss://remote.example:7263", dist=bundled_dist)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout.strip(), "")
+        self.assertIn("1000 pages", r.stderr)
+
     def test_node_script_directly_rejects_autoaccept_with_host(self):
         env = {"PATH": os.environ.get("PATH", ""), "PASEO_SET_MODEL_CLI_DIST": str(self.dist),
                "FAKE_DAEMON": str(self.daemon)}
@@ -604,6 +802,17 @@ class TestNodeHalf(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 2)
         self.assertIn("usage:", r.stderr)
+
+    def test_node_script_directly_rejects_autoaccept_with_paseo_host_env(self):
+        env = {"PATH": os.environ.get("PATH", ""), "PASEO_SET_MODEL_CLI_DIST": str(self.dist),
+               "FAKE_DAEMON": str(self.daemon), "PASEO_HOST": "wss://remote.example:7263"}
+        r = subprocess.run(
+            [NODE, str(BIN / "paseo-set-model.mjs"), "autoaccept", "aaaaaaa"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("PASEO_HOST", r.stderr)
+        self.assertFalse((self.daemon / "connect.log").exists())
 
     def test_dry_run_changes_nothing(self):
         r = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5", "--dry-run")

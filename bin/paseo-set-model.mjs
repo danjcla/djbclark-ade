@@ -13,6 +13,9 @@
 // enabled", and clicking a toggle is not a mechanism an agent can rely on.
 // Exit codes: 0 ok, 1 error, 2 usage, 3 no such agent, 4 the re-fetch shows another model.
 // PASEO_SET_MODEL_CLI_DIST: the resolved @getpaseo/cli dist directory (set by the launcher).
+// PASEO_PASSWORD, if set, is forwarded for authentication to explicit --host / PASEO_HOST endpoints
+// (matching upstream `paseo` CLI behavior). `autoaccept` refuses both --host and PASEO_HOST because
+// its post-write verification reads local ~/.paseo state files.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -88,6 +91,10 @@ if (!parsed) {
   process.exit(2);
 }
 const { cmd, pos, flags, host } = parsed;
+if (cmd === "autoaccept" && (process.env.PASEO_HOST ?? "").trim()) {
+  console.error("error: autoaccept reads local ~/.paseo state files and does not support PASEO_HOST");
+  process.exit(2);
+}
 
 const LEGACY_LOCAL_CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 function readLegacyLocalCredential(home) {
@@ -183,6 +190,8 @@ async function connectClient(hostArg) {
   }
 }
 
+const MAX_LIST_PAGES = 1000;
+
 async function listAllAgents(c, classic) {
   const filter = { includeArchived: true, includeBackground: true };
   if (classic) {
@@ -196,16 +205,18 @@ async function listAllAgents(c, classic) {
   const all = [];
   let cursor;
   const seenCursors = new Set();
-  for (let page = 0; page < 1000; page++) {
+  for (let page = 0; page < MAX_LIST_PAGES; page++) {
     const payload = await c.fetchAgents(cursor ? { filter, cursor } : { filter });
     const entries = Array.isArray(payload?.entries) ? payload.entries : [];
     for (const entry of entries) all.push(entry?.agent ?? entry);
     const nextCursor = payload?.pageInfo?.nextCursor || payload?.nextCursor;
-    if (typeof nextCursor !== "string" || nextCursor.length === 0 || seenCursors.has(nextCursor)) break;
+    if (typeof nextCursor !== "string" || nextCursor.length === 0 || seenCursors.has(nextCursor)) {
+      return all;
+    }
     seenCursors.add(nextCursor);
     cursor = nextCursor;
   }
-  return all;
+  throw new Error(`fetchAgents exceeded ${MAX_LIST_PAGES} pages without completing`);
 }
 
 let client;
