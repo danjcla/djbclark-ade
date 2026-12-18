@@ -43,7 +43,13 @@ const summary = (a) => ({
   ...(a.parentAgentId ? { parentAgentId: a.parentAgentId } : {}),
 });
 
-const hasControlChars = (s) => /[\x00-\x1f\x7f]/.test(s);
+const hasControlChars = (s) => {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
 
 function parseArgv(raw) {
   let host;
