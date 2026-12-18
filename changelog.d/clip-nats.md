@@ -1,0 +1,2 @@
+### Added
+- Added `bin/ade-clip-send`, `bin/ade-clip-recv`, `bin/ade_clip.py`, the read-only `receipt status` coord command, and the unchosen Mac LaunchAgent template `config/launchd/com.djbclark.ade-clip-recv.plist` (`chosen = false`) so Linux `clip` forwards UTF-8 text to the Mac pasteboard over `ADE_COORD_V1` (`mac_clip` role via `coord.sock`, 256 KiB cap, NUL-byte refusal, enrolled-sender verification, and zero clipboard-content logging) (#PR).

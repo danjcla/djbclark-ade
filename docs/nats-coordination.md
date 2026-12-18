@@ -646,3 +646,125 @@ All fleet runtime commands validate `generation` without loading the role regist
 credential-shaped keys/values, and fail closed with `DAEMON_UNAVAILABLE` / `BROKER_UNAVAILABLE`
 (never falling back to spawning `sudo-secretspec`). The daemon heartbeat asynchronously
 refreshes `fleet_beacons.json` and `fleet_interactive_cache.json` (`0600`) in `state_dir`.
+
+## Linux-to-Mac clipboard relay (`ade-clip-send` / `ade-clip-recv`, 2026-12-18)
+
+Operator ruling 2026-12-18 (`/steps 2/2`, option 1): Linux hosts such as `vps-hub`
+deliberately have no SSH path to the Mac (`docs/fleet-load-distribution.md` §IX.12), so
+`clip` on non-macOS hosts forwards UTF-8 text to the Mac pasteboard over the existing
+`ADE_COORD_V1` durable inbox via local `coord.sock` — no second transport and no new
+NATS stream.
+
+### Role, assignment, and subject naming
+
+- **Target Mac-only role:** `mac_clip` (default; overridable with `--role` / `ADE_CLIP_ROLE`,
+  subject `ade.v1.role.mac_clip`), enrolled on the Mac with `controller: false` and
+  `wake: false` (it is driven by the deterministic `ade-clip-recv` job, never a model turn).
+- **Enrolled sender role:** one active enrolled role per permitted sending host, e.g.
+  `clip_vps_hub` (subject `ade.v1.role.clip_vps_hub`, owned by `vps-hub`, `controller: false`,
+  `wake: false`).
+- **Static producer assignment:** configured in `ADE_COORD_CONFIG`'s `assignments` map on
+  both the sending host and the Mac without a fixed `message_id` (so every clipboard copy
+  gets a fresh immutable `message_id = clip-<32-hex>`):
+
+  ```json
+  "assignments": {
+    "clip_vps_hub": {
+      "id": "clip_vps_hub_to_mac_clip",
+      "recipient_role": "mac_clip"
+    }
+  }
+  ```
+
+- **Messages and acks:** each copy publishes a `clip.v1` report to
+  `ade.v1.report.mac_clip.<message_id>` (`report publish`) and awaits the durable
+  `processed` receipt on `ade.v1.receipt.mac_clip.<message_id>.processed` via the
+  read-only `receipt status` command (`{"role_id","message_id","stage":"processed"}`).
+
+### Sender (`bin/ade-clip-send`)
+
+Reads UTF-8 text from stdin and sends it strictly over the local CoordDaemon `coord.sock`
+(never spawns `sudo-secretspec`):
+
+- **Caps & validation:** 256 KiB (`262,144` bytes) raw UTF-8 cap (`--max-bytes`, cannot
+  exceed 256 KiB) and 512 KiB serialized JSON envelope cap (comfortably below NATS's 1 MiB
+  default `max_payload`). Refuses invalid UTF-8 and NUL bytes (`\x00`).
+- **Pre-flight route checks:** before publishing, checks enrollment, trusted same-UID
+  non-symlink `coord.sock`, matching producer assignment, active `mac_clip` role
+  (`role get`), and `receipt status` support on the running `CoordDaemon`.
+- **Exit codes:**
+  - `0`: delivered (receiver `processed` receipt observed within `--timeout`, default 15 s).
+  - `3`: no route (not enrolled, `coord.sock` absent/refused, no sender assignment, Mac role
+    absent/inactive, broker unavailable, or pre-upgrade `CoordDaemon` lacking `receipt status`).
+  - `1`: error (size cap exceeded, NUL byte, invalid UTF-8, untrusted socket, publish failure,
+    receiver `rejected` disposition, or timeout waiting for ack).
+  - `2`: usage error.
+- **Privacy:** never prints or logs clipboard text; diagnostics record only byte count,
+  12-hex `sha256` prefix, role ID, and `message_id`.
+- **Integration with `clip`:** on non-macOS hosts, `~/ops/site-public-djbclark/tools/book-to-kb/bin/clip`
+  runs `ade-clip-send` (when on `PATH`, or overridden via `ADE_CLIP_SEND_BIN` for tests) and
+  reports delivery. On exit `3` or absent sender, it prints one line:
+  `clip: no pbcopy here; Mac clipboard route unavailable (ADE NATS clip relay not live: <reason>)`
+  and exits `3`. macOS `clip` behavior is unchanged.
+
+### Receiver (`bin/ade-clip-recv`) and Mac LaunchAgent
+
+Runs on macOS only (`--allow-non-darwin` exists for unit tests on Linux CI):
+
+- Pulls the `mac_clip` durable inbox via `coord.sock` (default, zero subprocesses and zero
+  `sudo-secretspec` fallback when idle) or via `--coord-bin` (`bin/ade-coord`, JSON on stdin).
+- For every pulled message, verifies `coord`'s producer assignment **and** queries
+  `role get` for `payload.sender` to confirm it is an **active enrolled role on this fleet**
+  matching the current generation and whose `owner.host` matches `payload.sender_host`
+  (rejecting self-targeted senders, mismatched digests/byte lengths, NUL bytes, or oversized
+  payloads by acking `disposition: "rejected"` so poisoned messages cannot wedge the inbox).
+- Pipes verified UTF-8 bytes directly via stdin to `clip` (invoked **without** `--quiet`,
+  with `LC_CTYPE=UTF-8`, no shell, explicit argv list) so `clip` retains its UTF-8 locale fix
+  and AppKit mojibake verification. Captures `clip`'s output without logging clipboard content.
+- Commits `inbox ack` (`disposition: "processed"`) only after `clip` exits `0`. If `clip`
+  fails, it leaves the message un-acked (fail closed).
+- **Scheduled job (`chosen = false`):** `config/launchd/com.djbclark.ade-clip-recv.plist`
+  runs `bin/ade-clip-recv --watch --interval 1 --duration 55` every 60 s through
+  `bin/ade-job-run` (`StartInterval=60`, `platforms = ["mac"]`, `chosen = false` in
+  `config/ade.toml`). It is **not** installed until the Fork 14 r7 window enables the
+  `ade-coord` plugin on the Mac (`fae60843`, issue `#1412` step 4).
+
+### Security: paste-injection threat and byte policy
+
+- **Paste-injection risk:** writing to the Mac pasteboard is a **paste-injection vector**
+  because the operator routinely pastes into terminal emulators and shells. An attacker who
+  can inject text containing embedded newlines or terminal escape sequences can cause
+  unintended command execution or visual spoofing if the terminal lacks Bracketed Paste Mode.
+  Keep Bracketed Paste Mode enabled in the Mac terminal emulator and disable unguarded
+  OSC 52 clipboard writes.
+- **Authentication & execution boundary:** only authenticated coord senders — enrolled fleet
+  roles on the active generation with an explicit producer assignment to `mac_clip` — are
+  accepted. Every command uses explicit argv lists (`shell=False`), strict same-UID
+  non-symlink `coord.sock` checks, and bounded reads/timeouts.
+- **Refuse NUL bytes, strip nothing silently:** both sender and receiver **refuse** payloads
+  containing `\x00` (NUL) or invalid UTF-8 rather than silently stripping them. Silent
+  stripping mutates user data without notice and can break hashes or mask truncation tricks
+  against C-string/AppKit tools, while legitimate copies require newlines, Unicode, and code
+  verbatim.
+- **No secrets over remote `clip`:** `ADE_COORD_V1` retains reports (`deny_delete: true`,
+  `deny_purge: true`) and local `coord.sqlite` buffers outbox intents. Do **not** pipe
+  passwords, API keys, or tokens into remote `clip` (same rule as `lib/ade-coord/DELIVERY.md`).
+
+### Post-Fork 14 r7 enable steps (Mac + Linux)
+
+After Fork 14 r7 (`fae60843`) enables the `ade-coord` plugin on the Mac (`#1412` step 4)
+and both hosts run an `ade-coord` runtime bundle containing `receipt status`:
+
+1. Enroll the Mac-only `mac_clip` role on the Mac (`controller: false`, `wake: false`) and
+   the Linux sender role (e.g. `clip_vps_hub`) on `vps-hub` (`controller: false`, `wake: false`).
+2. Add the static `assignments.clip_vps_hub` entry (`{"id": "clip_vps_hub_to_mac_clip", "recipient_role": "mac_clip"}`)
+   to `ADE_COORD_CONFIG` on both `vps-hub` and the Mac.
+3. On the Mac, install the LaunchAgent from the canonical checkout:
+   ```sh
+   bin/ade-sched install config/launchd/com.djbclark.ade-clip-recv.plist \
+     --set "__STATE__=$HOME/.local/state/djbclark-ade/clip-recv"
+   ```
+   (or flip `chosen = true` on `ade-clip-recv` in `config/ade.toml` and run
+   `bin/ade-sched reconcile --yes --name ade-clip-recv`).
+4. Verify end-to-end from `vps-hub`: `printf 'em-dash — check\n' | clip` (expect exit `0`,
+   delivery confirmation on stderr, and clean UTF-8 pasteboard on the Mac).

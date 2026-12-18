@@ -68,6 +68,11 @@ hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 mean
 `ade-sched reconcile --yes` from `config/ade.toml [install.jobs]`; `--origin queue-age` is added once a fork build with
 `frdminc/paseo#35` runs.
 
+`com.djbclark.ade-clip-recv` (2026-12-18, Mac only, `chosen = false`) runs `bin/ade-clip-recv --watch --interval 1 --duration 55`
+every 60 s through `ade-job-run` so Linux `clip` can forward UTF-8 text to the Mac pasteboard over `ADE_COORD_V1` (`mac_clip`
+role; [nats-coordination.md](nats-coordination.md)). Not installed until Fork 14 r7 (`fae60843`) enables the `ade-coord`
+plugin on the Mac (`#1412` step 4) and `mac_clip` is enrolled.
+
 ### Five-minute agent sweep on macOS
 
 [`launchd/com.djbclark.ade-agent-sweep.plist`](../launchd/com.djbclark.ade-agent-sweep.plist)

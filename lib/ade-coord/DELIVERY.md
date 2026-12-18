@@ -40,6 +40,7 @@ reconciled authority evidence. Commands are exactly these two-token pairs:
 | assignment get / claim get | role_id+worker_id / claim_id |
 | report publish | report, artifacts?: [{base64,media_type}] |
 | report status | role_id, message_id |
+| receipt status | role_id, message_id, stage? |
 | inbox list | snapshot, authority |
 | inbox read | snapshot, authority, message_id |
 | inbox intake | snapshot, authority, message_id |
