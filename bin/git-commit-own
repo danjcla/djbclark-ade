@@ -27,6 +27,10 @@
 # also edits, stage your hunks with `git apply --cached` first and pass --staged: the hooks
 # then run on the staged file names and the commit takes the index only (no pathspec).
 #
+# Publishing checks the effective push URL before contacting any remote. Local paths
+# and file URLs can publish directly. Network destinations require a valid authority
+# and path and must match config/push-allowlist.toml unless explicitly overridden.
+#
 # Forgejo remotes (2026-11-21): the publish step's network git calls (ls-remote, fetch, push)
 # go through `git-forgejo` (sipb-agent-skills forgejo skill, token from sudo-secretspec via
 # GIT_ASKPASS) when the remote's https URL host is in FORGEJO_HOSTS below; plain git fails
@@ -278,24 +282,36 @@ def forgejo_host(url):
 
 
 def push_destination(url):
-    """Return (scheme, host, owner) from Git URL text, or None for a non-URL."""
-    if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", url):
-        parts = urlsplit(url)
-        scheme, host, path = parts.scheme, parts.hostname, parts.path.removeprefix("/")
-        if parts.query or parts.fragment or any(c.isspace() for c in url):
-            path = ""
+    """Classify a push URL without decoding or normalizing its authority or path."""
+    prefix = re.match(r"([a-zA-Z][a-zA-Z0-9+.-]*)://", url)
+    if prefix:
+        scheme = prefix[1].lower()
+        authority, slash, path = url[prefix.end():].partition("/")
+        if scheme == "file":
+            if authority.lower() not in {"", "localhost"} or not slash or not path or "%" in path:
+                raise RuntimeError("invalid local file push URL; commit saved locally")
+            return "file", None, None
+        port = r"(?::[0-9]+)?"
     else:
         # Git uses scp syntax only if the colon comes before the first slash.
-        match = re.fullmatch(r"(?:(?:[^@/:]+)@)?([^@/:]+):(.*)", url)
-        if not match:
+        authority, colon, path = url.partition(":")
+        if not colon or "/" in authority:
+            if "/" in url or (url and (Path(root) / url).exists()):
+                return "file", None, None
             return None
-        scheme, host, path = "ssh", match[1].lower(), match[2]
+        scheme, port = "ssh", ""
 
-    # Only ordinary owner/repo paths can match a namespace. In particular,
-    # reject traversal and encoded path delimiters without trying to decode them.
+    # Git can decode SSH URL text before finding its host. Match the raw authority
+    # so escaping, credentials, and invalid delimiters cannot move that boundary.
+    match = re.fullmatch(r"(?:[a-zA-Z0-9._-]+@)?([a-zA-Z0-9][a-zA-Z0-9.-]*)" + port, authority)
+    if not match:
+        raise RuntimeError("invalid push URL authority; commit saved locally")
+    host = match[1].lower()
+
     namespace = re.fullmatch(r"([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)/([a-zA-Z0-9_.-]+)/?", path)
-    owner = namespace[1] if namespace and namespace[2] not in {".", ".."} else None
-    return scheme, host, owner
+    if not namespace or namespace[2] in {".", ".."}:
+        raise RuntimeError(f"invalid push URL repository path for {host}; commit saved locally")
+    return scheme, host, namespace[1]
 
 
 def check_push_namespace(destination):
@@ -404,7 +420,8 @@ try:
     if destination is None:
         print(f"git-commit-own: push disabled for remote={remote}; commit saved locally", file=sys.stderr)
         sys.exit(0)
-    check_push_namespace(destination)
+    if destination[0] != "file":
+        check_push_namespace(destination)
     if git("remote", "get-url", "--", remote, raw=True) != urls[0] + "\n":
         raise RuntimeError(endpoint_error)
     # A Forgejo https remote needs git-forgejo for every network call (same argv, real exit codes).
