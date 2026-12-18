@@ -548,8 +548,11 @@ def test_1270_sanitize_same_repo_url_allows_only_canonical_check_and_run_urls():
         "https://github.com/frdminc/demo/actions/runs/../issues/1",
         "https://user@github.com/frdminc/demo/actions/runs/12345",
         "https://github.com/frdminc/demo/actions/runs/12345#frag",
+        "https://[bad::host/frdminc/demo/actions/runs/12345",
+        "https://[::1]extra/frdminc/demo/actions/runs/12345",
         "",
         None,
     ):
         assert infra.sanitize_same_repo_url(bad, PR) is None
+
 

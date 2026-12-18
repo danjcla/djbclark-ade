@@ -277,7 +277,10 @@ def sanitize_same_repo_url(url, pr_ref):
     raw = url.strip()
     if not raw or len(raw) > MAX_STATUS_URL_LEN or not _PRINTABLE_ASCII_RE.fullmatch(raw):
         return None
-    parsed = urllib.parse.urlsplit(raw)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return None
     if parsed.scheme != "https" or parsed.fragment or "@" in parsed.netloc:
         return None
     want_host = str(getattr(pr_ref, "host", "") or "").strip().lower()

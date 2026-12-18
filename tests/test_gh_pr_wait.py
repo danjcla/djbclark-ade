@@ -233,6 +233,8 @@ FAKE_GH_SCRIPT = textwrap.dedent(
             resp = cfg["workflow_runs"]
         else:
             resp = {"total_count": 0, "workflow_runs": []}
+        if isinstance(resp, dict) and resp.get("sleep"):
+            time.sleep(float(resp["sleep"]))
         if isinstance(resp, dict) and resp.get("error"):
             print(resp["error"], file=sys.stderr)
             raise SystemExit(int(resp.get("rc", 1)))
@@ -2293,4 +2295,70 @@ def test_1270_e2e_ambiguous_metadata_never_passes(tmp_path):
     assert res_err["classification"] == "unknown_metadata"
     assert res_err["resumable"] is False
     assert res_err["run_url"] is None
+
+
+def test_1270_e2e_empty_rollup_preserves_workflow_on_deadline_error(tmp_path):
+    """If an earlier tick observed an active workflow behind an empty rollup, a deadline-cutoff read preserves it."""
+    sha = "9" * 40
+    cfg = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [pr_state(head=sha, checks=[])],
+        "workflow_runs_seq": [
+            {"total_count": 1, "workflow_runs": [{"id": 7711, "head_sha": sha, "status": "in_progress", "conclusion": None}]},
+            {"sleep": 1.0, "total_count": 1, "workflow_runs": [{"id": 7711, "head_sha": sha, "status": "in_progress", "conclusion": None}]},
+        ],
+    }
+    env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        [
+            "https://github.com/djbclark/demo/pull/42",
+            "--for",
+            "checks",
+            "--fallback-interval",
+            "0.05",
+            "--timeout",
+            "0.45s",
+            "--no-deadline",
+            "--no-cancel-superseded",
+            "--no-auto-rerun",
+            "--json",
+        ],
+        env,
+    )
+    assert r.returncode == 8, r.stderr
+    res = json.loads(r.stdout)
+    assert res["ok"] is False
+    assert res["head"] == sha
+    assert res["classification"] == "active_timeout"
+    assert res["resumable"] is True
+    assert res["run_url"] == "https://github.com/djbclark/demo/actions/runs/7711"
+
+
+def test_1270_empty_rollup_returns_workflow_timeout_when_deadline_exhausted():
+    """Empty-rollup workflow check returns checks_workflow_runs_timeout when call_timeout() is None."""
+    mod = load_module()
+    sha = "a" * 40
+    pr_ref = mod.PRRef(
+        host="github.com",
+        owner="djbclark",
+        repo="demo",
+        number=42,
+        url="https://github.com/djbclark/demo/pull/42",
+    )
+    pr_data = pr_state(head=sha, checks=[])
+    ev_state = mod.EvalState(for_mode="checks")
+    prev_dec = mod.EvalDecision(
+        done=False,
+        reason="checks_pending_workflow_runs",
+        active_workflow_runs=1,
+        active_workflow_runs_detail=((7711, "in_progress"),),
+    )
+    expired = time.monotonic() - 1.0
+    dec, eff_pr, rl = mod._evaluate_core(pr_ref, pr_data, ev_state, deadline_mono=expired)
+    assert rl is False
+    assert dec.reason == "checks_workflow_runs_timeout"
+    merged = mod._merge_last_dec(pr_data, prev_dec, eff_pr, dec, expired)
+    assert merged is prev_dec
+
+
 
