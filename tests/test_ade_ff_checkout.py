@@ -324,3 +324,100 @@ def test_rollback_detach_and_unhold_guard_full_lifecycle(tmp_path: Path, monkeyp
     assert _git(work, "rev-parse", "HEAD") == c2
     assert _git(work, "rev-parse", "--abbrev-ref", "HEAD") == "master"
     assert claims_lib.claim_at(work) is None
+
+
+def test_rollback_detach_refuses_missing_porcelain_unless_opted_in(tmp_path: Path, monkeypatch):
+    """LOW #3: rollback_detach refuses when expected_porcelain is None unless allow_missing_porcelain=True."""
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    _, seed, work, c0 = _make_repo_pair(tmp_path, name="ade-porcelain")
+    c1 = _publish(seed, {"a.txt": "bad v1\n"}, "bad c1")
+    ff = ffc.ff_checkout(work, c1, fetch=True, claims_mod=claims_lib)
+    assert ff["ok"] is True
+
+    rb_refused = ffc.rollback_detach(
+        work, c0, expected_head=c1, expected_porcelain=None, claims_mod=claims_lib,
+    )
+    assert rb_refused["ok"] is False
+    assert rb_refused["rolled_back"] is False
+    assert rb_refused["reason"] == "missing_porcelain_snapshot"
+    assert _git(work, "rev-parse", "HEAD") == c1
+    assert _git(work, "rev-parse", "--abbrev-ref", "HEAD") == "master"
+
+    rb_opt_in = ffc.rollback_detach(
+        work,
+        c0,
+        expected_head=c1,
+        expected_porcelain=None,
+        allow_missing_porcelain=True,
+        claims_mod=claims_lib,
+    )
+    assert rb_opt_in["ok"] is True
+    assert rb_opt_in["rolled_back"] is True
+    assert _git(work, "rev-parse", "HEAD") == c0
+
+
+def test_check_active_claim_fails_closed_when_claims_module_import_fails(tmp_path: Path, monkeypatch):
+    """LOW #6: check_active_claim fails closed when sibling ade_claims fails to import."""
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    _, seed, work, c0 = _make_repo_pair(tmp_path, name="ade-claims-err")
+    c1 = _publish(seed, {"a.txt": "v1\n"}, "c1")
+
+    monkeypatch.setattr(ffc, "_load_claims_module", lambda: None)
+    chk = ffc.check_active_claim(work)
+    assert chk["blocked"] is True
+    assert chk["error"]
+
+    res = ffc.ff_checkout(work, c1, fetch=True)
+    assert res["ok"] is False
+    assert res["outcome"] == "refused"
+    assert res["reason"] == "claimed"
+    assert _git(work, "rev-parse", "HEAD") == c0
+
+
+def test_ff_checkout_and_unhold_hardened_against_merge_autostash(tmp_path: Path, monkeypatch):
+    """LOW #7: git merge --ff-only passes --no-autostash so merge.autostash=true never stashes local work."""
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    _, seed, work, c0 = _make_repo_pair(tmp_path, name="ade-autostash")
+    c1 = _publish(seed, {"a.txt": "v1\n"}, "c1")
+    c2 = _publish(seed, {"a.txt": "v2\n"}, "c2")
+
+    _git(work, "config", "merge.autostash", "true")
+
+    merge_calls: list[tuple[str, ...]] = []
+    real_git_run = ffc.git_run
+
+    def spy_git_run(repo, *args, **kwargs):
+        if args and args[0] == "merge":
+            merge_calls.append(tuple(args))
+        return real_git_run(repo, *args, **kwargs)
+
+    monkeypatch.setattr(ffc, "git_run", spy_git_run)
+
+    # Colliding edit with merge.autostash=true still refuses cleanly with zero stashes.
+    (work / "a.txt").write_text("local edit\n", encoding="utf-8")
+    res_col = ffc.ff_checkout(work, c1, fetch=True, claims_mod=claims_lib)
+    assert res_col["ok"] is False
+    assert res_col["reason"] == "collision"
+    assert _git(work, "rev-parse", "HEAD") == c0
+    assert _git(work, "stash", "list") == ""
+
+    # Non-colliding edit with merge.autostash=true advances using --no-autostash and never stashes.
+    _git(work, "checkout", "--", "a.txt")
+    (work / "keep.txt").write_text("unrelated dirty edit\n", encoding="utf-8")
+    res_ok = ffc.ff_checkout(work, c1, fetch=False, claims_mod=claims_lib)
+    assert res_ok["ok"] is True
+    assert _git(work, "rev-parse", "HEAD") == c1
+    assert (work / "keep.txt").read_text(encoding="utf-8") == "unrelated dirty edit\n"
+    assert _git(work, "stash", "list") == ""
+    assert any("--no-autostash" in call for call in merge_calls), merge_calls
+
+    # Unhold fast-forward also passes --no-autostash.
+    merge_calls.clear()
+    pre_porcelain = ffc.capture_porcelain(work)
+    rb = ffc.rollback_detach(work, c0, expected_head=c1, expected_porcelain=pre_porcelain, claims_mod=claims_lib)
+    assert rb["rolled_back"] is True
+    uh = ffc.unhold_checkout(work, c2, rollback_sha=c0, bad_sha=c1, claim_id=rb["claim_id"], claims_mod=claims_lib)
+    assert uh["ok"] is True
+    assert _git(work, "stash", "list") == ""
+    assert any("--no-autostash" in call for call in merge_calls), merge_calls
+

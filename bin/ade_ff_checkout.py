@@ -315,7 +315,13 @@ def check_active_claim(
     """
     mod = claims_mod if claims_mod is not None else _load_claims_module()
     if mod is None:
-        return {"blocked": False, "claim": None, "owner": None, "error": None}
+        cand = Path(__file__).resolve().parent / "ade_claims.py"
+        why = (
+            f"ade_claims module failed to import ({cand})"
+            if cand.is_file()
+            else f"ade_claims module unavailable ({cand})"
+        )
+        return {"blocked": True, "claim": None, "owner": None, "error": why}
     try:
         # Strict scan catches unreadable/corrupt claim files (fail closed).
         if hasattr(mod, "list_claims"):
@@ -869,7 +875,9 @@ def ff_checkout(
                 return insp
 
             target = str(insp["target"])
-            rc, out, err = git_run(repo, "merge", "--ff-only", target, git_bin=git_bin, timeout=MERGE_TIMEOUT)
+            rc, out, err = git_run(
+                repo, "merge", "--ff-only", "--no-autostash", target, git_bin=git_bin, timeout=MERGE_TIMEOUT,
+            )
             ok_after, after_sha, _ = git_out(repo, "rev-parse", "HEAD", git_bin=git_bin)
             head_after = after_sha.lower() if ok_after and is_full_sha(after_sha) else insp["head_before"]
             insp["head_after"] = head_after
@@ -917,6 +925,7 @@ def rollback_detach(
     *,
     expected_head: str,
     expected_porcelain: Optional[str] = None,
+    allow_missing_porcelain: bool = False,
     claim_owner: str = "update-auto",
     claim_id: Optional[str] = None,
     take_claim: bool = True,
@@ -929,7 +938,8 @@ def rollback_detach(
     - ``prev_sha`` or ``expected_head`` is not a valid 40-hex commit SHA,
     - current HEAD != ``expected_head``,
     - another owner holds an active ``ade_claims`` claim on ``repo``,
-    - ``expected_porcelain`` was provided and current ``git status --porcelain`` differs,
+    - ``expected_porcelain`` is None (unless ``allow_missing_porcelain=True``) or current
+      ``git status --porcelain`` differs from ``expected_porcelain``,
     - working-tree paths collide with ``HEAD -> prev_sha``,
     - ``git switch --detach`` refuses (e.g., local edit would be overwritten).
     """
@@ -989,7 +999,14 @@ def rollback_detach(
         )
         return res
 
-    if expected_porcelain is not None:
+    if expected_porcelain is None:
+        if not allow_missing_porcelain:
+            res.update(
+                reason="missing_porcelain_snapshot",
+                detail="pre-move git status --porcelain snapshot unavailable; refusing rollback",
+            )
+            return res
+    else:
         cur_porcelain = capture_porcelain(repo_path, git_bin=git_bin)
         if cur_porcelain is None or cur_porcelain != expected_porcelain:
             res.update(
@@ -1223,13 +1240,15 @@ def unhold_checkout(
         return res
 
     if branch_sha != norm_target:
-        rc_ff, ff_out, ff_err = git_run(repo_path, "merge", "--ff-only", norm_target, git_bin=git_bin, timeout=MERGE_TIMEOUT)
+        rc_ff, ff_out, ff_err = git_run(
+            repo_path, "merge", "--ff-only", "--no-autostash", norm_target, git_bin=git_bin, timeout=MERGE_TIMEOUT,
+        )
         if rc_ff != 0:
             # Return to rollback detached commit if fast-forward failed unexpectedly.
             git_run(repo_path, "switch", "--detach", norm_rollback, git_bin=git_bin)
             res.update(
                 reason="merge_failed",
-                detail=f"git merge --ff-only {norm_target[:12]} failed: {(ff_err or ff_out).strip()[:240]}",
+                detail=f"git merge --ff-only --no-autostash {norm_target[:12]} failed: {(ff_err or ff_out).strip()[:240]}",
             )
             return res
 

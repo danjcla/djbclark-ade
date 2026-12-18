@@ -2067,15 +2067,16 @@ def test_f4_ops_checkout_never_auto_rolls_back_and_dedupes_events(tmp_path: Path
     t0 = 1_800_000_000.0
 
     # Observe o1 at t0, then advance at t0 + 13h with failing smoke check on site-public-djbclark.
+    ops_lock = tmp_path / "ops_release.lock"
     mod.run_promote(
-        repo=ade_work, ops_dir=ops_dir, as_json=True, state_path=state, hold_file=hold_file,
+        repo=ade_work, ops_dir=ops_dir, ops_lock_path=ops_lock, as_json=True, state_path=state, hold_file=hold_file,
         ring=0, soak_hours=12.0, now_epoch=t0, ping_fn=pings.append, claims_mod=claims_lib,
         host_name="vps-hub", canonical_repo=tmp_path / "other", paseo_ls=lambda: ([], None),
     )
     capsys.readouterr()
 
     rc = mod.run_promote(
-        repo=ade_work, ops_dir=ops_dir, as_json=True, state_path=state, hold_file=hold_file,
+        repo=ade_work, ops_dir=ops_dir, ops_lock_path=ops_lock, as_json=True, state_path=state, hold_file=hold_file,
         ring=0, soak_hours=12.0, now_epoch=t0 + 13 * 3600, ping_fn=pings.append, claims_mod=claims_lib,
         host_name="vps-hub", canonical_repo=tmp_path / "other", paseo_ls=lambda: ([], None),
         smoke_checks={"site-public-djbclark": [{"argv": [sys.executable, "-c", "import sys; sys.exit(3)"], "ok_rcs": [0, 1]}]},
@@ -2333,9 +2334,11 @@ def test_f4_p1_promote_loads_overlay_smoke_checks_when_none(tmp_path: Path, monk
     o1 = _publish_f4(ops_seed, {"file.txt": "ops bad\n"}, "ops bad")
     subprocess.run(["git", "-C", str(ops_work), "fetch", "-q", "origin"], check=True)
 
-    # Configure failing smoke check in local overlay using docs/fleet-auto-update.md stage 9 format.
+    # Configure ops_release_lock + failing smoke check in local overlay using docs/fleet-auto-update.md stage 9 format.
     overlay = overlay_dir / "local.toml"
+    ops_lock = tmp_path / "ops_release.lock"
     overlay.write_text(
+        f"[update_auto]\nops_release_lock = {json.dumps(str(ops_lock))}\n\n"
         "[update_auto.checkouts.site-public-djbclark]\n"
         f"smoke = [{{ argv = [{json.dumps(sys.executable)}, \"-c\", \"import sys; sys.exit(3)\"], ok_rcs = [0, 1] }}]\n",
         encoding="utf-8",
@@ -2570,5 +2573,427 @@ sys.exit(0)
     saved_c = json.loads(st_c.read_text(encoding="utf-8"))
     assert saved_c["last_run"]["outcome"] != "verified"
     assert saved_c["ade_update"]["hold"] is not None
+
+
+def test_f4_read_online_paseo_hosts_real_schema_and_ring2_blocks(tmp_path: Path):
+    """MEDIUM #1: _read_online_paseo_hosts parses real paseo host ls schema and fails closed on unknown schema."""
+    mod = _load_auto()
+    _, seed, work, _ = _make_f4_repo(tmp_path, "ade-r2")
+    c1 = _publish_f4(seed, {"file.txt": "v1\n"}, "c1")
+    subprocess.run(["git", "-C", str(work), "fetch", "-q", "origin"], check=True)
+    now_ep = 1_800_000_000.0
+    fresh_ts = mod._format_utc(now_ep - 30)
+
+    def _fake_run_rows(rows):
+        def _runner(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+
+        return _runner
+
+    # Real paseo host ls --json row: bigmac online, enabled=True -> MUST appear in online set and block ring 2!
+    real_online = [{"label": "bigmac", "serverId": "srv_abc", "enabled": True, "status": "online"}]
+    parsed_online = mod._read_online_paseo_hosts(paseo_bin="paseo", run=_fake_run_rows(real_online))
+    assert parsed_online == {"bigmac"}
+
+    gate_blocked = mod.evaluate_ring_gate(
+        ring=2,
+        checkout_name="djbclark-ade",
+        target_sha=c1,
+        now_epoch=now_ep,
+        beacons={"vps-hub": _beacon(fresh_ts, ade_head=c1)},
+        online_hosts=parsed_online,
+        repo_path=work,
+    )
+    assert gate_blocked["allowed"] is False
+    assert gate_blocked["reason"] == "ring1_beacon_unreadable"
+
+    # Disabled or offline rows -> not online -> ring 2 may admit without ring 1.
+    real_offline = [
+        {"label": "bigmac", "serverId": "srv_abc", "enabled": False, "status": "online"},
+        {"label": "vps-hub", "serverId": "srv_vps", "enabled": True, "status": "offline"},
+    ]
+    parsed_offline = mod._read_online_paseo_hosts(paseo_bin="paseo", run=_fake_run_rows(real_offline))
+    assert parsed_offline == set()
+    gate_admit = mod.evaluate_ring_gate(
+        ring=2,
+        checkout_name="djbclark-ade",
+        target_sha=c1,
+        now_epoch=now_ep,
+        beacons={"vps-hub": _beacon(fresh_ts, ade_head=c1)},
+        online_hosts=parsed_offline,
+        repo_path=work,
+    )
+    assert gate_admit["allowed"] is True
+    assert gate_admit["admitted_without_ring1"] is True
+
+    # Documented fallback: targetDescription / serverId when label is absent.
+    fallback_td = [{"targetDescription": "wss://bigmac.example:7263", "serverId": "srv_abc", "enabled": True, "status": "online"}]
+    assert mod._read_online_paseo_hosts(paseo_bin="paseo", run=_fake_run_rows(fallback_td)) == {"bigmac"}
+    fallback_sid = [{"serverId": "srv_bigmac", "enabled": True, "status": "online"}]
+    assert mod._read_online_paseo_hosts(paseo_bin="paseo", run=_fake_run_rows(fallback_sid)) == {"srv_bigmac"}
+
+    # Unknown/changed schema or unmappable non-empty rows MUST fail closed (None -> ring1_online_status_unknown)!
+    unknown_schema = [{"name": "bigmac", "state": "connected"}]
+    parsed_unknown = mod._read_online_paseo_hosts(paseo_bin="paseo", run=_fake_run_rows(unknown_schema))
+    assert parsed_unknown is None
+    gate_unknown = mod.evaluate_ring_gate(
+        ring=2,
+        checkout_name="djbclark-ade",
+        target_sha=c1,
+        now_epoch=now_ep,
+        beacons={"vps-hub": _beacon(fresh_ts, ade_head=c1)},
+        online_hosts=parsed_unknown,
+        repo_path=work,
+    )
+    assert gate_unknown["allowed"] is False
+    assert gate_unknown["reason"] == "ring1_online_status_unknown"
+
+    missing_enabled = [{"label": "bigmac", "status": "online"}]
+    assert mod._read_online_paseo_hosts(paseo_bin="paseo", run=_fake_run_rows(missing_enabled)) is None
+
+    unmappable = [{"enabled": True, "status": "offline"}]
+    assert mod._read_online_paseo_hosts(paseo_bin="paseo", run=_fake_run_rows(unmappable)) is None
+
+
+def test_f4_ops_release_lock_required_and_wired_from_main(tmp_path: Path, monkeypatch, capsys):
+    """MEDIUM #2: ~/ops fast-forwards defer when ops_release_lock is unconfigured, and main() wires --ops-release-lock."""
+    import fcntl
+
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    sys.path.insert(0, str(REPO / "bin"))
+    import ade_claims as claims_lib  # noqa: E402
+
+    mod = _load_auto()
+    _, _, ade_work, _ = _make_f4_repo(tmp_path, "djbclark-ade")
+    ops_dir = tmp_path / "ops"
+    ops_dir.mkdir()
+    _, ops_seed, ops_work, o0 = _make_f4_repo(ops_dir, "site-public-djbclark")
+    o1 = _publish_f4(ops_seed, {"file.txt": "ops v1\n"}, "ops v1")
+    subprocess.run(["git", "-C", str(ops_work), "fetch", "-q", "origin"], check=True)
+
+    state = tmp_path / "state" / "update-auto.json"
+    hold_file = tmp_path / "cfg" / "update-auto.hold"
+    t0 = time.time()
+    mod._write_state(state, {"schema_version": 1, "first_seen": {"site-public-djbclark": {o1: mod._format_utc(t0 - 15 * 3600)}}})
+
+    # Without ops_lock_path configured -> MUST defer ~/ops and never fast-forward it!
+    rc_unconf = mod.run_promote(
+        repo=ade_work, ops_dir=ops_dir, as_json=True, state_path=state, hold_file=hold_file,
+        ring=0, soak_hours=12.0, now_epoch=t0, claims_mod=claims_lib,
+        host_name="vps-hub", canonical_repo=tmp_path / "other", fetch=False,
+        paseo_ls=lambda: ([], None),
+    )
+    assert rc_unconf == mod.EXIT_DEFERRED
+    out_unconf = json.loads(capsys.readouterr().out)
+    assert out_unconf["checkouts"]["site-public-djbclark"]["outcome"] == "deferred"
+    assert out_unconf["checkouts"]["site-public-djbclark"]["reason"] == "ops_release_lock_unconfigured"
+    assert _git(ops_work, "rev-parse", "HEAD") == o0
+
+    # CLI main(["--promote", "--ops-release-lock", ...]) reaches ff_checkout with the lock path!
+    lock_file = tmp_path / "locks" / "ops_release.lock"
+    idle_paseo = _write_exec(tmp_path / "fake-paseo-idle", f"#!{sys.executable}\nprint('[]')\n")
+    monkeypatch.setenv("PASEO_CLI", str(idle_paseo))
+
+    seen_lock_paths: list[Path | None] = []
+    ffc = mod._load_ff_checkout()
+    real_ff = ffc.ff_checkout
+
+    def spy_ff(*args, **kwargs):
+        seen_lock_paths.append(kwargs.get("ops_lock_path"))
+        return real_ff(*args, **kwargs)
+
+    monkeypatch.setattr(ffc, "ff_checkout", spy_ff)
+
+    rc_cli = mod.main([
+        "--promote", "--json", "--repo", str(ade_work), "--ops-dir", str(ops_dir),
+        "--state-path", str(state), "--hold-file", str(hold_file),
+        "--ring", "0", "--soak-hours", "0", "--no-fetch",
+        "--ops-release-lock", str(lock_file),
+    ])
+    assert rc_cli == mod.EXIT_OK
+    capsys.readouterr()
+    assert seen_lock_paths == [lock_file]
+    assert _git(ops_work, "rev-parse", "HEAD") == o1
+
+    # Also prove a held lock at --ops-release-lock blocks fast-forwarding a second commit o2.
+    _publish_f4(ops_seed, {"file.txt": "ops v2\n"}, "ops v2")
+    subprocess.run(["git", "-C", str(ops_work), "fetch", "-q", "origin"], check=True)
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_file), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr(ffc, "ff_checkout", lambda *a, **kw: real_ff(*a, **{**kw, "ops_lock_timeout": 0.1}))
+        rc_held = mod.main([
+            "--promote", "--json", "--repo", str(ade_work), "--ops-dir", str(ops_dir),
+            "--state-path", str(state), "--hold-file", str(hold_file),
+            "--ring", "0", "--soak-hours", "0", "--no-fetch",
+            "--ops-release-lock", str(lock_file),
+        ])
+        out_held = json.loads(capsys.readouterr().out)
+        assert rc_held == mod.EXIT_DEFERRED
+        assert out_held["checkouts"]["site-public-djbclark"]["outcome"] == "deferred"
+        assert _git(ops_work, "rev-parse", "HEAD") == o1
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def test_f4_promote_refuses_auto_rollback_when_porcelain_snapshot_none(tmp_path: Path, monkeypatch, capsys):
+    """LOW #3: run_promote treats capture_porcelain() is None as no auto rollback (hold and ping only)."""
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    sys.path.insert(0, str(REPO / "bin"))
+    import ade_claims as claims_lib  # noqa: E402
+
+    mod = _load_auto()
+    _, seed, work, c0 = _make_f4_repo(tmp_path, "ade-noporc")
+    c1 = _publish_f4(seed, {"file.txt": "bad v1\n"}, "bad c1")
+    subprocess.run(["git", "-C", str(work), "fetch", "-q", "origin"], check=True)
+
+    state = tmp_path / "state" / "update-auto.json"
+    hold_file = tmp_path / "cfg" / "update-auto.hold"
+    pings: list[str] = []
+    t0 = 1_800_000_000.0
+    mod._write_state(state, {"schema_version": 1, "first_seen": {"djbclark-ade": {c1: mod._format_utc(t0 - 15 * 3600)}}})
+
+    fake_upd = _write_exec(
+        tmp_path / "fake-upd-noporc",
+        f"""#!{sys.executable}
+import subprocess, sys
+args = sys.argv[1:]
+repo = args[args.index("--repo") + 1]
+to_sha = args[args.index("--to") + 1]
+if "--check" in args:
+    sys.exit(0)
+subprocess.run(["git", "-C", repo, "merge", "--ff-only", to_sha], check=True, capture_output=True)
+sys.exit(0)
+""",
+    )
+    ffc = mod._load_ff_checkout()
+    monkeypatch.setattr(ffc, "capture_porcelain", lambda *a, **kw: None)
+
+    rc = mod.run_promote(
+        repo=work, as_json=True, state_path=state, hold_file=hold_file, ring=0, soak_hours=12.0,
+        now_epoch=t0, update_bin=fake_upd, ping_fn=pings.append, claims_mod=claims_lib,
+        host_name="vps-hub", include_ops=False, fetch=False, paseo_ls=lambda: ([], None),
+        smoke_checks={"djbclark-ade": [[sys.executable, "-c", "import sys; sys.exit(2)"]]},
+    )
+    assert rc == mod.EXIT_ERROR
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "failed"
+    assert out["checkouts"]["djbclark-ade"]["outcome"] == "failed_hold"
+    assert out["checkouts"]["djbclark-ade"]["rollback"]["rolled_back"] is False
+    assert _git(work, "rev-parse", "HEAD") == c1
+    assert _git(work, "rev-parse", "--abbrev-ref", "HEAD") == "master"
+    assert hold_file.is_file()
+    assert len(pings) == 1
+
+
+def test_f4_resolve_ring_unknown_linux_fail_closed_and_overlay_rings_and_human_report(tmp_path: Path, monkeypatch, capsys):
+    """LOW #4: unknown Linux host resolves fail-closed to ring 2; overlay configures ring lists; report prints ring."""
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    mod = _load_auto()
+    assert mod.resolve_ring(host="unknown-linux-box", os_name="linux", interactive_state_known=True) == 2
+    assert mod.resolve_ring(host="unknown-mac-box", os_name="macos", interactive_state_known=True) == 2
+    assert mod.resolve_ring(host="custom-r0", ring0_hosts=("custom-r0",), os_name="linux") == 0
+    assert mod.resolve_ring(host="custom-r1", ring1_hosts=("custom-r1",), os_name="macos", interactive_host="mac") == 1
+
+    _, _, work, _ = _make_f4_repo(tmp_path, "ade-ringcfg")
+    state = tmp_path / "state" / "update-auto.json"
+    hold_file = tmp_path / "cfg" / "update-auto.hold"
+    overlay = tmp_path / "overlay.toml"
+    overlay.write_text(
+        '[update_auto]\nring0_hosts = ["canary-linux"]\nring1_hosts = ["stage-mac"]\n',
+        encoding="utf-8",
+    )
+    idle_paseo = _write_exec(tmp_path / "fake-paseo-ring", f"#!{sys.executable}\nprint('[]')\n")
+    monkeypatch.setenv("PASEO_CLI", str(idle_paseo))
+    monkeypatch.setenv("LW_HOST_NAME", "canary-linux")
+
+    rc = mod.main([
+        "--promote", "--repo", str(work), "--state-path", str(state),
+        "--hold-file", str(hold_file), "--overlay", str(overlay), "--no-fetch",
+    ])
+    assert rc == mod.EXIT_OK
+    human_out = capsys.readouterr().out
+    assert "ring=0" in human_out
+
+
+def test_f4_run_level_lock_serializes_promote_and_unhold(tmp_path: Path, monkeypatch, capsys):
+    """LOW #5: update-auto.lock serializes concurrent --promote and --unhold runs."""
+    import fcntl
+
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    mod = _load_auto()
+    _, seed, work, c0 = _make_f4_repo(tmp_path, "ade-runlock")
+    _publish_f4(seed, {"file.txt": "v1\n"}, "c1")
+    subprocess.run(["git", "-C", str(work), "fetch", "-q", "origin"], check=True)
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    state = state_dir / "update-auto.json"
+    hold_file = tmp_path / "cfg" / "update-auto.hold"
+    run_lock = state_dir / "update-auto.lock"
+
+    fd = os.open(str(run_lock), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        rc_p = mod.run_promote(
+            repo=work, as_json=True, state_path=state, hold_file=hold_file, ring=0, soak_hours=0.0,
+            host_name="vps-hub", include_ops=False, fetch=False,
+            paseo_ls=lambda: ([], None), run_lock_timeout=0.1,
+        )
+        assert rc_p == mod.EXIT_OK
+        out_p = json.loads(capsys.readouterr().out)
+        assert out_p["status"] == "already_running"
+        assert _git(work, "rev-parse", "HEAD") == c0
+
+        mod._write_hold_file(hold_file, "manual hold")
+        rc_u = mod.run_unhold(
+            repo=work, as_json=True, state_path=state, hold_file=hold_file,
+            confirm_unhold=True, host_name="vps-hub", run_lock_timeout=0.1,
+        )
+        assert rc_u == mod.EXIT_OK
+        out_u = json.loads(capsys.readouterr().out)
+        assert out_u["status"] == "already_running"
+        assert hold_file.is_file()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def test_f4_low9_dedupe_retry_on_error_persist_on_lock_timeout_and_strict_verified_outcomes(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """LOW #9: failed pings not deduped; sent_events persisted on _mark_applying timeout; strict VERIFIED_OUTCOMES."""
+    import fcntl
+
+    monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    mod = _load_auto()
+
+    # 1. Strict VERIFIED_OUTCOMES: only "verified" counts (never "applied", "ok", or "current").
+    assert mod.VERIFIED_OUTCOMES == frozenset({"verified"})
+    now_ep = 1_800_000_000.0
+    fresh_ts = mod._format_utc(now_ep - 30)
+    sha = "a" * 40
+    for bad_outcome in ("current", "applied", "ok"):
+        ok, why = mod.beacon_verifies_commit(
+            _beacon(fresh_ts, ade_head=sha, outcome=bad_outcome),
+            checkout_name="djbclark-ade",
+            target_sha=sha,
+            now_epoch=now_ep,
+        )
+        assert ok is False, (bad_outcome, why)
+        assert why == f"upstream_outcome:{bad_outcome}"
+    ok_v, why_v = mod.beacon_verifies_commit(
+        _beacon(fresh_ts, ade_head=sha, outcome="verified"),
+        checkout_name="djbclark-ade",
+        target_sha=sha,
+        now_epoch=now_ep,
+    )
+    assert ok_v is True and why_v == "verified"
+
+    # 2. Failed/missing ping tool MUST NOT record dedupe key so event is retried later.
+    ev_store: dict = {}
+    res_err = mod.emit_event_ping(
+        ev_store, host="vps-hub", stage="verify", outcome="failed", target=sha,
+        message="msg", ping_fn=lambda _m: {"tool": "/missing/hermes-ping", "error": "ping tool missing"},
+        now_ts=fresh_ts,
+    )
+    assert res_err["sent"] is False
+    assert ev_store == {}
+
+    res_rc = mod.emit_event_ping(
+        ev_store, host="vps-hub", stage="verify", outcome="failed", target=sha,
+        message="msg", ping_fn=lambda _m: {"tool": "/bin/hermes-ping", "rc": 1},
+        now_ts=fresh_ts,
+    )
+    assert res_rc["sent"] is False
+    assert ev_store == {}
+
+    sent_msgs: list[str] = []
+    res_ok = mod.emit_event_ping(
+        ev_store, host="vps-hub", stage="verify", outcome="failed", target=sha,
+        message="msg", ping_fn=lambda m: (sent_msgs.append(m) or {"tool": "/bin/hermes-ping", "rc": 0}),
+        now_ts=fresh_ts,
+    )
+    assert res_ok["sent"] is True
+    assert len(ev_store) == 1
+    assert sent_msgs == ["msg"]
+
+    # 3. _mark_applying StateLockTimeout persists sent_events so pings from that run do not repeat.
+    _, ade_seed, ade_work, _ = _make_f4_repo(tmp_path, "ade-l9")
+    c1 = _publish_f4(ade_seed, {"file.txt": "v1\n"}, "c1")
+    subprocess.run(["git", "-C", str(ade_work), "fetch", "-q", "origin"], check=True)
+    ops_dir = tmp_path / "ops"
+    ops_dir.mkdir()
+    _, _, ops_work, _ = _make_f4_repo(ops_dir, "site-private-djbclark")
+    # Make ops_work diverged so stage 1 emits a "refused" ping before _mark_applying!
+    (ops_work / "local.txt").write_text("local\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(ops_work), "add", "local.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(ops_work), "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "local"],
+        check=True,
+    )
+
+    state = tmp_path / "state" / "update-auto.json"
+    hold_file = tmp_path / "cfg" / "update-auto.hold"
+    mod._write_state(state, {"schema_version": 1, "first_seen": {"djbclark-ade": {c1: mod._format_utc(now_ep - 15 * 3600)}}})
+    state_lock = state.with_name(state.name + ".lock")
+    pings: list[str] = []
+
+    fd = os.open(str(state_lock), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc1 = mod.run_promote(
+            repo=ade_work, ops_dir=ops_dir, as_json=True, state_path=state, hold_file=hold_file,
+            ring=0, soak_hours=12.0, now_epoch=now_ep, ping_fn=pings.append,
+            host_name="vps-hub", canonical_repo=tmp_path / "other", fetch=False,
+            paseo_ls=lambda: ([], None), lock_timeout=0.1,
+        )
+        assert rc1 == mod.EXIT_DEFERRED
+        capsys.readouterr()
+        assert len(pings) == 1
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    # Next run after lock clears MUST NOT repeat the diverged refusal ping!
+    fake_upd = _write_exec(
+        tmp_path / "fake-upd-l9",
+        f"""#!{sys.executable}
+import subprocess, sys
+args = sys.argv[1:]
+repo = args[args.index("--repo") + 1]
+to_sha = args[args.index("--to") + 1]
+if "--check" in args:
+    sys.exit(0)
+subprocess.run(["git", "-C", repo, "merge", "--ff-only", to_sha], check=True, capture_output=True)
+sys.exit(0)
+""",
+    )
+    rc2 = mod.run_promote(
+        repo=ade_work, ops_dir=ops_dir, as_json=True, state_path=state, hold_file=hold_file,
+        ring=0, soak_hours=12.0, now_epoch=now_ep, update_bin=fake_upd, ping_fn=pings.append,
+        host_name="vps-hub", canonical_repo=tmp_path / "other", fetch=False,
+        paseo_ls=lambda: ([], None), lock_timeout=1.0,
+    )
+    assert rc2 == mod.EXIT_OK
+    capsys.readouterr()
+    assert len(pings) == 1
+
 
 

@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""S4 ``update --auto``: observe-only by default; opt-in apply and F2 inventory paths.
+"""S4/F4 ``update --auto``: observe-only by default; F2 inventory, F4 staged promoter/unhold, and S4 apply paths.
 
-    ade-update-auto [--repo PATH] [--json] [--inventory [--no-write-state] [--no-fetch]]
+    ade-update-auto [--repo PATH] [--json]
+                    [--inventory [--no-write-state] [--no-fetch]]
+                    [--promote [--ring {0,1,2}] [--soak-hours H] [--no-fetch]
+                               [--ops-release-lock PATH] [--overlay PATH]]
+                    [--unhold [--confirm-unhold] [--to SHA] [--ring {0,1,2}]
+                              [--soak-hours H] [--no-fetch] [--overlay PATH]]
+                    [--state-path PATH] [--ops-dir PATH] [--hold-file PATH]
                     [--apply-checkout] [--apply]
     ade-update --auto [--apply-checkout|--apply] …
 
@@ -16,10 +22,40 @@ With ``--inventory`` (fleet-auto-update F2, stage 1 read-only):
   summary for ``load-watch`` / ``ade-fleet status --versions`` unless
   ``--no-write-state`` is passed. Always exits 0 (read-only observe).
 
-Without ``--inventory``, ``--apply-checkout``, or ``--apply`` (and without
-``ADE_UPDATE_AUTO_APPLY=1``): runs observe-only steps (``ade-update --check`` +
-``ade-install keys``) and exits 5 naming that this run was observe-only. Daily
-behind-check remains ``ade-update-check`` / ``just update-check-install``.
+With ``--promote`` (fleet-auto-update F4, docs/fleet-auto-update.md C.2-C.6):
+- Acquires a run-level flock (``<state>/update-auto.lock``) across the run so
+  concurrent ``--promote``/``--unhold`` invocations serialize cleanly (held lock
+  exits 0 with ``status="already_running"``).
+- Enforces kill switches (``ADE_UPDATE_AUTO=off`` and ``update-auto.hold``),
+  mid-turn Paseo agent preflight (fail closed on busy/unknown fleet), 12-hour
+  local first-seen soak (never trusting git commit dates), and fail-closed ring
+  gate (ring 0 -> ring 1 -> ring 2; unknown hosts default fail-closed to ring 2;
+  ring lists configurable via ``[update_auto]`` ``ring0_hosts``/``ring1_hosts``).
+- Fast-forwards ``djbclark-ade`` via ``ade-update --to <sha>`` and extra
+  ``~/ops`` checkouts via ``ade_ff_checkout.ff_checkout`` (refusing/deferring
+  ``~/ops`` fast-forwards unless ``--ops-release-lock`` or
+  ``[update_auto].ops_release_lock`` is configured).
+- Runs stage 9 verification (``ade-update --check --to <sha>`` + overlay smoke
+  checks). On ``djbclark-ade`` failure, performs detached-HEAD rollback under an
+  ``ade_claims`` hold claim (only when the pre-move ``git status --porcelain``
+  snapshot matches) and writes ``update-auto.hold``; ``~/ops`` checkouts never
+  auto-roll back (hold + loud ping only). Deduplicates ``hermes-ping`` events by
+  ``(host, stage, outcome, target)`` (never suppressing failed deliveries) and
+  appends run summaries to sibling ``update-auto.jsonl``.
+
+With ``--unhold`` (fleet-auto-update F4, C.4 rule 3):
+- Under the same run-level flock, clears a detached-HEAD ``djbclark-ade``
+  rollback hold only when HEAD still equals ``<pre>``, a soaked and ring-verified
+  fix strictly newer than the rolled-back commit exists (optionally pinned with
+  ``--to <sha>``), no scoped working-tree collisions exist, and post-unhold
+  relink/check passes. Non-detached (``~/ops`` or manual) holds require explicit
+  ``--confirm-unhold``.
+
+Without ``--inventory``, ``--promote``, ``--unhold``, ``--apply-checkout``, or
+``--apply`` (and without ``ADE_UPDATE_AUTO_APPLY=1``): runs observe-only steps
+(``ade-update --check`` + ``ade-install keys``) and exits 5 naming that this run
+was observe-only. Daily behind-check remains ``ade-update-check`` /
+``just update-check-install``.
 
 With ``--apply-checkout`` / env: when ``--check`` reports behind (rc 10), runs
 bare ``ade-update`` for **this checkout only** (option 1). When already current
@@ -54,8 +90,11 @@ are not an operator interface.
 version comes from the install path (nix store, Homebrew keg) or is ``unknown``
 with the path, a short content hash and the mtime.
 
-This command never installs or loads a launchd/systemd/cron job; the daily
-check job stays check-only and no apply plist exists in this repository.
+This command never installs or loads a launchd/systemd/cron job; the daily check
+job stays check-only. ``config/launchd/com.djbclark.ade-update-auto.plist``
+ships with ``chosen = false`` and is not yet linked or enabled in
+``config/ade.toml`` (linking is deferred until post-#1614/#1583 follow-up and
+operator activation G.1/G.2).
 """
 from __future__ import annotations
 
@@ -64,6 +103,7 @@ import contextlib
 import errno
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import platform
@@ -78,6 +118,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 sys.dont_write_bytecode = True
 
@@ -127,7 +168,7 @@ RING0_UNREADABLE_PING_NIGHTS = 3
 DEFAULT_BEACON_STALE_SECONDS = 300.0
 DEFAULT_RING0_HOSTS: tuple[str, ...] = ("vps-hub",)
 DEFAULT_RING1_HOSTS: tuple[str, ...] = ("bigmac",)
-VERIFIED_OUTCOMES: frozenset[str] = frozenset({"verified", "applied", "ok", "current"})
+VERIFIED_OUTCOMES: frozenset[str] = frozenset({"verified"})
 MAX_FIRST_SEEN_PER_CHECKOUT = 200
 MAX_SENT_EVENTS = 256
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}\Z")
@@ -421,6 +462,93 @@ def _update_state(
         if payload is not None:
             _write_state(path, payload)
         return payload
+
+
+class RunLockBusy(RuntimeError):
+    """The run-level update-auto.lock is held by another active --promote/--unhold run."""
+
+
+def _run_lock_path(state_path: Path) -> Path:
+    """Return run-level flock path (``update-auto.lock`` for ``update-auto.json``), distinct from ``<state>.lock``."""
+    if state_path.suffix:
+        cand = state_path.with_name(state_path.stem + ".lock")
+        if cand.name != state_path.name + ".lock":
+            return cand
+    return state_path.with_name(state_path.name + ".run.lock")
+
+
+@contextlib.contextmanager
+def _run_lock(state_path: Path, *, timeout: float = 5.0):
+    """Exclusive run-level flock across ``--promote`` / ``--unhold`` (C.3 stage 0; kernel-released on crash)."""
+    _ensure_state_dir(state_path.parent)
+    lock_path = _run_lock_path(state_path)
+    fd = os.open(
+        str(lock_path),
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
+    try:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise RunLockBusy(f"{lock_path} held by another run") from exc
+                time.sleep(0.05)
+        try:
+            yield lock_path
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _pending_events_path(state_path: Path) -> Path:
+    return state_path.with_name(state_path.name + ".pending-events.json")
+
+
+def _load_pending_events(state_path: Path) -> dict[str, Any]:
+    raw = _read_safe_text(_pending_events_path(state_path))
+    if raw is None:
+        return {}
+    try:
+        data = json.loads(raw)
+        return dict(data) if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _save_pending_events(state_path: Path, sent_events: dict[str, Any]) -> None:
+    if not sent_events:
+        return
+    merged = _load_pending_events(state_path)
+    merged.update(sent_events)
+    if len(merged) > MAX_SENT_EVENTS:
+        ordered = sorted(
+            merged.items(),
+            key=lambda kv: str((kv[1] or {}).get("ts") or "") if isinstance(kv[1], dict) else "",
+        )
+        merged = dict(ordered[-MAX_SENT_EVENTS:])
+    _write_state(_pending_events_path(state_path), merged)
+
+
+def _clear_pending_events(state_path: Path) -> None:
+    p = _pending_events_path(state_path)
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    if stat.S_ISREG(st.st_mode):
+        try:
+            p.unlink()
+        except OSError:
+            pass
 
 
 def _now() -> str:
@@ -1302,6 +1430,19 @@ def event_key(host: str, stage: str, outcome: str, target: str) -> str:
     return "|".join(parts)
 
 
+def _ping_delivered(result: Any) -> bool:
+    """True unless the ping result reports an error or non-zero exit code."""
+    if isinstance(result, dict):
+        if result.get("error"):
+            return False
+        if "rc" in result and result["rc"] != 0:
+            return False
+        return True
+    if result is False:
+        return False
+    return True
+
+
 def emit_event_ping(
     sent_events: dict[str, Any],
     *,
@@ -1313,12 +1454,18 @@ def emit_event_ping(
     ping_fn: Any = None,
     now_ts: str | None = None,
 ) -> dict[str, Any]:
-    """Send at most one ``hermes-ping`` line per ``(host, stage, outcome, target)`` key (C.6)."""
+    """Send at most one ``hermes-ping`` line per ``(host, stage, outcome, target)`` key (C.6).
+
+    Never records the dedupe key when the ping tool is missing or returns an error/non-zero rc
+    so transient delivery failures are retried rather than lost.
+    """
     key = event_key(host, stage, outcome, target)
     if key in sent_events:
         return {"key": key, "sent": False, "deduped": True}
     ts = now_ts or _now()
     result = (ping_fn or _hermes_ping)(message)
+    if not _ping_delivered(result):
+        return {"key": key, "sent": False, "deduped": False, "result": result}
     sent_events[key] = {"ts": ts, "message": message[:160]}
     if len(sent_events) > MAX_SENT_EVENTS:
         ordered = sorted(
@@ -1363,7 +1510,8 @@ def resolve_ring(
     os_name: str | None = None,
     interactive_state_known: bool = True,
 ) -> int:
-    """Resolve host update ring: 0 = vps-hub, 1 = non-interactive Mac, 2 = interactive Mac."""
+    """Resolve host update ring fail-closed: 0 = ring0_hosts, 1 = non-interactive ring1_hosts, 2 = interactive or unknown."""
+    _ = os_name  # retained for signature compatibility; unknown hosts fail closed to ring 2 on every OS
     if explicit_ring is not None:
         if explicit_ring not in (0, 1, 2):
             raise ValueError(f"ring must be 0, 1, or 2; got {explicit_ring!r}")
@@ -1372,18 +1520,45 @@ def resolve_ring(
         return 0
     if interactive_host and host == interactive_host:
         return 2
-    sys_os = (os_name or ("macos" if platform.system().lower() == "darwin" else platform.system().lower())).lower()
-    if not interactive_state_known and (sys_os != "linux" or host in ring1_hosts):
+    if not interactive_state_known:
         return 2
     if host in ring1_hosts:
         return 1
-    if sys_os == "linux":
-        return 0
-    return 2 if interactive_host == host else 1
+    return 2
+
+
+def _paseo_row_host_name(row: dict[str, Any]) -> str | None:
+    """Map a ``paseo host ls --json`` row to a host name via ``label``, falling back to ``targetDescription`` or ``serverId``."""
+    raw_label = row.get("label")
+    if isinstance(raw_label, str) and raw_label.strip():
+        return raw_label.strip()
+    raw_td = row.get("targetDescription")
+    if isinstance(raw_td, str) and raw_td.strip():
+        td = raw_td.strip()
+        parsed = urlparse(td if "://" in td else f"wss://{td}")
+        host = (parsed.hostname or "").strip().rstrip(".")
+        if host:
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                short = host.split(".", 1)[0].strip()
+                if short:
+                    return short
+    raw_sid = row.get("serverId")
+    if isinstance(raw_sid, str) and raw_sid.strip():
+        return raw_sid.strip()
+    return None
 
 
 def _read_online_paseo_hosts(*, paseo_bin: str, run: Any) -> set[str] | None:
-    """Return set of connected Paseo host names from ``paseo host ls --json``, or None on failure (fail closed)."""
+    """Return set of online enabled Paseo host names from ``paseo host ls --json``, or None on failure/unknown schema (fail closed).
+
+    Real ``paseo host ls --json`` rows carry ``enabled`` (bool) and ``status`` (``"online"`` when
+    connected), identifying hosts via ``label`` with ``targetDescription`` / ``serverId`` fallback.
+    When the returned list is non-empty and either no row carries ``enabled``+``status``, no row
+    can be mapped to a host name, or an online row cannot be mapped, returns ``None`` so callers
+    fail closed to ``ring1_online_status_unknown``.
+    """
     r, err = _run_safe(run, [paseo_bin, "host", "ls", "--json"], timeout=10, env=_cli_env())
     if err or r is None or r.returncode != 0:
         return None
@@ -1394,13 +1569,24 @@ def _read_online_paseo_hosts(*, paseo_bin: str, run: Any) -> set[str] | None:
     if not isinstance(rows, list):
         return None
     connected: set[str] = set()
+    schema_rows = 0
+    mapped_rows = 0
+    unmapped_online = 0
     for row in rows:
         if not isinstance(row, dict):
             continue
-        status = str(row.get("status") or row.get("state") or "").strip().lower()
-        name = str(row.get("name") or row.get("host") or row.get("hostname") or "").strip()
-        if name and status in ("connected", "online", "ready"):
-            connected.add(name)
+        if isinstance(row.get("enabled"), bool) and isinstance(row.get("status"), str):
+            schema_rows += 1
+        name = _paseo_row_host_name(row)
+        if name:
+            mapped_rows += 1
+        if row.get("enabled") is True and str(row.get("status") or "").strip().lower() == "online":
+            if name:
+                connected.add(name)
+            else:
+                unmapped_online += 1
+    if rows and (schema_rows == 0 or mapped_rows == 0 or unmapped_online > 0):
+        return None
     return connected
 
 
@@ -1818,14 +2004,69 @@ def _default_overlay_paths() -> tuple[list[Path], bool]:
     ], False
 
 
-def _load_smoke_checks(
+def _validate_host_list(raw: Any, *, source: str, key: str) -> tuple[tuple[str, ...] | None, str | None]:
+    if not isinstance(raw, list) or not all(isinstance(h, str) and h.strip() for h in raw):
+        return None, f"{source}: update_auto.{key} must be a list of non-empty host strings"
+    return tuple(h.strip() for h in raw), None
+
+
+def _parse_update_auto_config_from_doc(cfg: dict[str, Any], *, source: str) -> tuple[dict[str, Any], str | None]:
+    """Parse ``[update_auto]`` settings (``smoke``, ``ops_release_lock``, ``ring0_hosts``, ``ring1_hosts``)."""
+    out: dict[str, Any] = {
+        "smoke": {},
+        "ops_release_lock": None,
+        "ring0_hosts": None,
+        "ring1_hosts": None,
+    }
+    ua = cfg.get("update_auto")
+    if ua is None:
+        return out, None
+    if not isinstance(ua, dict):
+        return out, f"{source}: [update_auto] must be a table"
+
+    smoke, err = _parse_smoke_checks_from_doc(cfg, source=source)
+    if err:
+        return out, err
+    out["smoke"] = smoke
+
+    if "ops_release_lock" in ua and ua["ops_release_lock"] is not None:
+        raw_lock = ua["ops_release_lock"]
+        if not isinstance(raw_lock, str) or not raw_lock.strip():
+            return out, f"{source}: update_auto.ops_release_lock must be a non-empty path string"
+        out["ops_release_lock"] = Path(raw_lock.strip()).expanduser()
+
+    for key in ("ring0_hosts", "ring1_hosts"):
+        if key in ua and ua[key] is not None:
+            hosts, herr = _validate_host_list(ua[key], source=source, key=key)
+            if herr:
+                return out, herr
+            out[key] = hosts
+
+    return out, None
+
+
+def _load_update_auto_config(
     *,
     repo: Path,
     allow_repo_config: bool = False,
     overlay_path: Path | None = None,
-) -> tuple[dict[str, list[Any]], str | None]:
-    """Load per-checkout stage 9 smoke checks from canonical config and local overlay (fail closed on bad overlay)."""
-    merged: dict[str, list[Any]] = {}
+) -> tuple[dict[str, Any], str | None]:
+    """Load ``[update_auto]`` settings from canonical config and local overlay (fail closed on bad overlay)."""
+    merged: dict[str, Any] = {
+        "smoke": {},
+        "ops_release_lock": None,
+        "ring0_hosts": None,
+        "ring1_hosts": None,
+    }
+
+    def _merge(part: dict[str, Any]) -> None:
+        merged["smoke"].update(part.get("smoke") or {})
+        if part.get("ops_release_lock") is not None:
+            merged["ops_release_lock"] = part["ops_release_lock"]
+        if part.get("ring0_hosts") is not None:
+            merged["ring0_hosts"] = part["ring0_hosts"]
+        if part.get("ring1_hosts") is not None:
+            merged["ring1_hosts"] = part["ring1_hosts"]
 
     if allow_repo_config:
         toml_path = repo / "config" / "ade.toml"
@@ -1835,12 +2076,12 @@ def _load_smoke_checks(
                 try:
                     cfg = tomllib.loads(raw)
                 except ValueError as exc:
-                    return {}, f"invalid TOML in {toml_path}: {exc}"
+                    return merged, f"invalid TOML in {toml_path}: {exc}"
                 if isinstance(cfg, dict):
-                    part, err = _parse_smoke_checks_from_doc(cfg, source=str(toml_path))
+                    part, err = _parse_update_auto_config_from_doc(cfg, source=str(toml_path))
                     if err:
-                        return {}, err
-                    merged.update(part)
+                        return merged, err
+                    _merge(part)
 
     if overlay_path is not None:
         candidates, explicit = [overlay_path.expanduser()], True
@@ -1852,27 +2093,44 @@ def _load_smoke_checks(
             os.lstat(path)
         except FileNotFoundError:
             if explicit:
-                return {}, f"overlay not found: {path}"
+                return merged, f"overlay not found: {path}"
             continue
         except OSError as exc:
-            return {}, f"cannot stat overlay {path}: {exc}"
+            return merged, f"cannot stat overlay {path}: {exc}"
         raw = _read_safe_text(path, max_bytes=512 * 1024)
         if raw is None:
-            return {}, f"unsafe or unreadable overlay: {path}"
+            return merged, f"unsafe or unreadable overlay: {path}"
         if tomllib is None:
-            return {}, f"TOML parser unavailable to read overlay: {path}"
+            return merged, f"TOML parser unavailable to read overlay: {path}"
         try:
             cfg = tomllib.loads(raw)
         except ValueError as exc:
-            return {}, f"invalid TOML in overlay {path}: {exc}"
+            return merged, f"invalid TOML in overlay {path}: {exc}"
         if not isinstance(cfg, dict):
-            return {}, f"overlay root must be a table: {path}"
-        part, err = _parse_smoke_checks_from_doc(cfg, source=str(path))
+            return merged, f"overlay root must be a table: {path}"
+        part, err = _parse_update_auto_config_from_doc(cfg, source=str(path))
         if err:
-            return {}, err
-        merged.update(part)
+            return merged, err
+        _merge(part)
 
     return merged, None
+
+
+def _load_smoke_checks(
+    *,
+    repo: Path,
+    allow_repo_config: bool = False,
+    overlay_path: Path | None = None,
+) -> tuple[dict[str, list[Any]], str | None]:
+    """Load per-checkout stage 9 smoke checks from canonical config and local overlay (fail closed on bad overlay)."""
+    cfg, err = _load_update_auto_config(
+        repo=repo,
+        allow_repo_config=allow_repo_config,
+        overlay_path=overlay_path,
+    )
+    if err:
+        return {}, err
+    return dict(cfg.get("smoke") or {}), None
 
 
 def run_smoke_checks(
@@ -2403,8 +2661,8 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
     soak_hours: float = DEFAULT_SOAK_HOURS,
     now_epoch: float | None = None,
     beacons: dict[str, dict[str, Any]] | None = None,
-    ring0_hosts: list[str] | tuple[str, ...] = DEFAULT_RING0_HOSTS,
-    ring1_hosts: list[str] | tuple[str, ...] = DEFAULT_RING1_HOSTS,
+    ring0_hosts: list[str] | tuple[str, ...] | None = None,
+    ring1_hosts: list[str] | tuple[str, ...] | None = None,
     online_hosts: set[str] | None = None,
     smoke_checks: dict[str, list[Any]] | None = None,
     overlay_path: Path | None = None,
@@ -2421,43 +2679,160 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
     include_ops: bool = True,
     fetch: bool = True,
     lock_timeout: float = 30.0,
+    run_lock_timeout: float = 5.0,
     beacon_stale_s: float = DEFAULT_BEACON_STALE_SECONDS,
     canonical_repo: Path | None = None,
 ) -> int:
     """Run F4 staged checkout promotion: preflight -> observe -> soak/ring gate -> checkouts -> verify/rollback -> report."""
-    ffc = _load_ff_checkout()
     now_ep = time.time() if now_epoch is None else float(now_epoch)
     now_iso = _format_utc(now_ep)
     hname = host_name or (os.environ.get("LW_HOST_NAME") or "").strip() or socket.gethostname().split(".")[0]
-    eff_interactive_host = interactive_host
-    ih_known = True
-    ih_err: str | None = None
-    if ring is None and eff_interactive_host is None and hname not in ring0_hosts:
-        eff_interactive_host, ih_known, ih_err = _resolve_interactive_host()
-    eff_ring = resolve_ring(
-        host=hname,
-        explicit_ring=ring,
-        ring0_hosts=ring0_hosts,
-        ring1_hosts=ring1_hosts,
-        interactive_host=eff_interactive_host,
-        interactive_state_known=ih_known,
-    )
     state = state_path or (_default_state_dir() / "update-auto.json")
     hold_path = hold_file or _default_hold_file()
+
+    if _kill_switch_off():
+        disabled_report: dict[str, Any] = {
+            "mode": "promote",
+            "ts": now_iso,
+            "host": hname,
+            "ring": ring,
+            "repo": str(repo),
+            "state_path": str(state),
+            "hold_file": str(hold_path),
+            "soak_hours": float(soak_hours),
+            "status": "disabled",
+            "stages": [{"stage": "preflight", "outcome": "skipped", "detail": "ADE_UPDATE_AUTO=off"}],
+            "checkouts": {},
+            "pings": [],
+            "notes": [],
+        }
+        return _emit(disabled_report, as_json, EXIT_OK)
+
+    try:
+        with _run_lock(state, timeout=run_lock_timeout):
+            return _run_promote_locked(
+                repo=repo,
+                as_json=as_json,
+                state=state,
+                hold_path=hold_path,
+                ops_dir=ops_dir,
+                ring=ring,
+                soak_hours=soak_hours,
+                now_ep=now_ep,
+                now_iso=now_iso,
+                hname=hname,
+                beacons=beacons,
+                ring0_hosts=ring0_hosts,
+                ring1_hosts=ring1_hosts,
+                online_hosts=online_hosts,
+                smoke_checks=smoke_checks,
+                overlay_path=overlay_path,
+                interactive_host=interactive_host,
+                ops_lock_path=ops_lock_path,
+                run=run,
+                update_bin=update_bin,
+                paseo_bin=paseo_bin,
+                paseo_ls=paseo_ls,
+                ping_fn=ping_fn,
+                claims_mod=claims_mod,
+                git_bin=git_bin,
+                include_ops=include_ops,
+                fetch=fetch,
+                lock_timeout=lock_timeout,
+                beacon_stale_s=beacon_stale_s,
+                canonical_repo=canonical_repo,
+            )
+    except RunLockBusy as exc:
+        busy_report: dict[str, Any] = {
+            "mode": "promote",
+            "ts": now_iso,
+            "host": hname,
+            "ring": ring,
+            "repo": str(repo),
+            "state_path": str(state),
+            "hold_file": str(hold_path),
+            "soak_hours": float(soak_hours),
+            "status": "already_running",
+            "retryable": True,
+            "stages": [{"stage": "preflight", "outcome": "skipped", "detail": f"already running: {exc}"}],
+            "checkouts": {},
+            "pings": [],
+            "notes": [f"already running: {exc}"],
+        }
+        return _emit(busy_report, as_json, EXIT_OK)
+
+
+def _run_promote_locked(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
+    *,
+    repo: Path,
+    as_json: bool,
+    state: Path,
+    hold_path: Path,
+    ops_dir: Path | None,
+    ring: int | None,
+    soak_hours: float,
+    now_ep: float,
+    now_iso: str,
+    hname: str,
+    beacons: dict[str, dict[str, Any]] | None,
+    ring0_hosts: list[str] | tuple[str, ...] | None,
+    ring1_hosts: list[str] | tuple[str, ...] | None,
+    online_hosts: set[str] | None,
+    smoke_checks: dict[str, list[Any]] | None,
+    overlay_path: Path | None,
+    interactive_host: str | None,
+    ops_lock_path: Path | None,
+    run: Any,
+    update_bin: Path | None,
+    paseo_bin: str | None,
+    paseo_ls: Any,
+    ping_fn: Any,
+    claims_mod: Any,
+    git_bin: str | None,
+    include_ops: bool,
+    fetch: bool,
+    lock_timeout: float,
+    beacon_stale_s: float,
+    canonical_repo: Path | None,
+) -> int:
+    ffc = _load_ff_checkout()
     ops_base = ops_dir or _default_ops_dir()
     upd = update_bin or Path(_env_bin("ADE_UPDATE_BIN", str(_here() / "ade-update")))
     gbin = git_bin or _env_bin("ADE_GIT_BIN", "git")
     pbin = paseo_bin or _env_bin("PASEO_CLI", "paseo")
     is_canonical = _is_canonical_repo(repo, canonical_repo)
-    smoke_err: str | None = None
+    cfg_data, cfg_err = _load_update_auto_config(
+        repo=repo,
+        allow_repo_config=is_canonical,
+        overlay_path=overlay_path,
+    )
+    eff_ring0: tuple[str, ...] = (
+        tuple(ring0_hosts) if ring0_hosts is not None else (cfg_data.get("ring0_hosts") or DEFAULT_RING0_HOSTS)
+    )
+    eff_ring1: tuple[str, ...] = (
+        tuple(ring1_hosts) if ring1_hosts is not None else (cfg_data.get("ring1_hosts") or DEFAULT_RING1_HOSTS)
+    )
+    eff_ops_lock: Path | None = (
+        Path(ops_lock_path).expanduser() if ops_lock_path is not None else cfg_data.get("ops_release_lock")
+    )
     if smoke_checks is not None:
         smoke_map = smoke_checks if isinstance(smoke_checks, dict) else {}
     else:
-        smoke_map, smoke_err = _load_smoke_checks(
-            repo=repo,
-            allow_repo_config=is_canonical,
-            overlay_path=overlay_path,
-        )
+        smoke_map = dict(cfg_data.get("smoke") or {})
+
+    eff_interactive_host = interactive_host
+    ih_known = True
+    ih_err: str | None = None
+    if ring is None and eff_interactive_host is None and hname not in eff_ring0:
+        eff_interactive_host, ih_known, ih_err = _resolve_interactive_host()
+    eff_ring = resolve_ring(
+        host=hname,
+        explicit_ring=ring,
+        ring0_hosts=eff_ring0,
+        ring1_hosts=eff_ring1,
+        interactive_host=eff_interactive_host,
+        interactive_state_known=ih_known,
+    )
 
     existing = _read_existing_state(state) or {}
     first_seen: dict[str, dict[str, str]] = (
@@ -2466,6 +2841,8 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
         else {}
     )
     sent_events: dict[str, Any] = dict(existing["sent_events"]) if isinstance(existing.get("sent_events"), dict) else {}
+    for pk, pv in _load_pending_events(state).items():
+        sent_events.setdefault(pk, pv)
     ring0_unreadable_nights = int(existing.get("ring0_unreadable_nights") or 0)
     deferred_nights = int(existing.get("deferred_nights") or 0)
     hold_record: dict[str, Any] | None = (
@@ -2480,6 +2857,7 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
         "host": hname,
         "ring": eff_ring,
         "interactive_host": eff_interactive_host,
+        "ops_release_lock": str(eff_ops_lock) if eff_ops_lock is not None else None,
         "repo": str(repo),
         "state_path": str(state),
         "hold_file": str(hold_path),
@@ -2559,8 +2937,14 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
 
         try:
             _update_state(state, _mutate, lock_timeout=lock_timeout)
+            _clear_pending_events(state)
             report["state_written"] = True
         except StateLockTimeout as exc:
+            if sent_events:
+                try:
+                    _save_pending_events(state, sent_events)
+                except OSError:
+                    pass
             report["state_written"] = False
             report["state_skipped"] = str(exc)
             report["retryable"] = True
@@ -2581,17 +2965,12 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
             pass
         return True
 
-    # Stage 0: preflight (kill switch, overlay config, mid-turn gate, hold check).
-    if _kill_switch_off():
-        stages.append({"stage": "preflight", "outcome": "skipped", "detail": "ADE_UPDATE_AUTO=off"})
-        report["status"] = "disabled"
-        return _emit(report, as_json, EXIT_OK)
-
-    if smoke_err is not None:
-        stages.append({"stage": "preflight", "outcome": "failed", "detail": smoke_err})
+    # Stage 0: preflight (overlay config, mid-turn gate, hold check).
+    if cfg_err is not None:
+        stages.append({"stage": "preflight", "outcome": "failed", "detail": cfg_err})
         report["status"] = "failed"
-        report["detail"] = smoke_err
-        _emit_ping("preflight", "config_error", hname, f"{hname}: update-auto overlay error: {smoke_err}")
+        report["detail"] = cfg_err
+        _emit_ping("preflight", "config_error", hname, f"{hname}: update-auto overlay error: {cfg_err}")
         _persist("failed")
         return _emit(report, as_json, EXIT_ERROR)
 
@@ -2708,8 +3087,8 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
             soak_hours=soak_hours,
             ring=eff_ring,
             beacons=effective_beacons,
-            ring0_hosts=ring0_hosts,
-            ring1_hosts=ring1_hosts,
+            ring0_hosts=eff_ring0,
+            ring1_hosts=eff_ring1,
             online_hosts=effective_online,
             git_bin=gbin,
             beacon_stale_s=beacon_stale_s,
@@ -2723,13 +3102,15 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
             row["outcome"] = "deferred"
             row["reason"] = sel.get("reason")
             continue
-        if sel.get("admitted_without_ring1"):
-            _emit_ping(
-                "soak_ring_gate",
-                "admitted_without_ring1",
-                f"{cname}:{sel['target']}",
-                f"ring 2 admitted {cname} {sel['target']} without ring 1",
+        if cname != "djbclark-ade" and eff_ops_lock is None:
+            any_deferred = True
+            row["outcome"] = "deferred"
+            row["reason"] = "ops_release_lock_unconfigured"
+            row["detail"] = (
+                f"refusing to fast-forward {cname} without configured ops_release_lock "
+                "(--ops-release-lock or [update_auto].ops_release_lock)"
             )
+            continue
         plan.append((cname, cpath, insp, sel))
 
     if any_ring0_unreadable:
@@ -2766,10 +3147,18 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
             rec["apply_seq"] = prev_seq + 1
             rec["updated_at"] = now_iso
             rec["first_seen"] = first_seen
+            rec["sent_events"] = sent_events
+            rec["ring0_unreadable_nights"] = ring0_unreadable_nights
             return rec
 
         _update_state(state, _mark_applying, lock_timeout=lock_timeout)
+        _clear_pending_events(state)
     except StateLockTimeout as exc:
+        if sent_events:
+            try:
+                _save_pending_events(state, sent_events)
+            except OSError:
+                pass
         report["status"] = "deferred"
         report["deferred_reason"] = f"state-lock-timeout: {exc}"
         report["state_skipped"] = str(exc)
@@ -2787,6 +3176,14 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
         pre_sha = str(insp["head"])
         row = report["checkouts"][cname]
         row["target"] = target_sha
+
+        if sel.get("admitted_without_ring1"):
+            _emit_ping(
+                "soak_ring_gate",
+                "admitted_without_ring1",
+                f"{cname}:{target_sha}",
+                f"ring 2 admitted {cname} {target_sha} without ring 1",
+            )
 
         if cname == "djbclark-ade":
             primary_target = target_sha
@@ -2872,15 +3269,29 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
 
             if not verify_ok:
                 failed_any = True
-                rb = ffc.rollback_detach(
-                    cpath,
-                    pre_sha,
-                    expected_head=actual_head,
-                    expected_porcelain=pre_porcelain,
-                    claim_owner="update-auto",
-                    git_bin=gbin,
-                    claims_mod=claims_mod,
-                )
+                if pre_porcelain is None:
+                    rb: dict[str, Any] = {
+                        "ok": False,
+                        "rolled_back": False,
+                        "repo": str(cpath),
+                        "prev_sha": pre_sha,
+                        "expected_head": actual_head,
+                        "head_before": actual_head,
+                        "head_after": actual_head,
+                        "claim_id": None,
+                        "reason": "missing_porcelain_snapshot",
+                        "detail": "pre-move git status --porcelain snapshot unavailable; skipping auto rollback (hold and ping only)",
+                    }
+                else:
+                    rb = ffc.rollback_detach(
+                        cpath,
+                        pre_sha,
+                        expected_head=actual_head,
+                        expected_porcelain=pre_porcelain,
+                        claim_owner="update-auto",
+                        git_bin=gbin,
+                        claims_mod=claims_mod,
+                    )
                 row["rollback"] = rb
                 if rb["rolled_back"]:
                     rolled_back_any = True
@@ -2904,7 +3315,11 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
                             f"{cname}:{pre_sha}",
                             f"{hname}: links broken after rollback of {cname} to {pre_sha[:12]}",
                         )
-                reason_line = f"djbclark-ade rolled back {target_sha[:12]} -> {pre_sha[:12]}: {verify_detail}"
+                if rb["rolled_back"]:
+                    reason_line = f"djbclark-ade rolled back {target_sha[:12]} -> {pre_sha[:12]}: {verify_detail}"
+                else:
+                    rb_why = rb.get("detail") or rb.get("reason") or "rollback refused"
+                    reason_line = f"djbclark-ade verify failed at {target_sha[:12]} (auto rollback refused: {rb_why}): {verify_detail}"
                 hold_record = {
                     "checkout": cname,
                     "rollback_sha": pre_sha,
@@ -2928,28 +3343,34 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
             row["outcome"] = "verified"
             continue
 
-        # Extra ~/ops checkout: ff-only via ade_ff_checkout (NEVER auto-rolled back; C.4 rule 3, C.6).
+        # Extra ~/ops checkout: ff-only via ade_ff_checkout under ops_release_lock (NEVER auto-rolled back; C.4 rule 3/5, C.6).
         ff_res = ffc.ff_checkout(
             cpath,
             target_sha,
             fetch=False,
             require_default_branch=True,
-            ops_lock_path=ops_lock_path,
+            ops_lock_path=eff_ops_lock,
             git_bin=gbin,
             claims_mod=claims_mod,
         )
         row["ff"] = ff_res
         if not ff_res["ok"]:
-            row["outcome"] = ff_res.get("outcome") or "refused"
+            ff_out = str(ff_res.get("outcome") or "refused")
+            row["outcome"] = ff_out
             row["detail"] = ff_res.get("detail")
-            if ff_res.get("outcome") == "failed":
+            if ff_out == "failed":
                 failed_any = True
-            _emit_ping(
-                "checkouts",
-                str(ff_res.get("outcome") or "refused"),
-                f"{cname}:{target_sha}",
-                f"{hname}: {cname} {ff_res.get('outcome')} ({ff_res.get('reason')}): {ff_res.get('detail')}",
-            )
+            elif ff_out == "deferred":
+                any_deferred = True
+            else:
+                any_refused = True
+            if ff_out != "deferred":
+                _emit_ping(
+                    "checkouts",
+                    ff_out,
+                    f"{cname}:{target_sha}",
+                    f"{hname}: {cname} {ff_out} ({ff_res.get('reason')}): {ff_res.get('detail')}",
+                )
             continue
 
         moved_any = True
@@ -2983,11 +3404,23 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
                 break
         row["outcome"] = "verified"
 
+    final_status = (
+        "rolled_back"
+        if rolled_back_any
+        else (
+            "failed"
+            if failed_any
+            else (
+                "verified"
+                if moved_any
+                else ("deferred" if any_deferred else ("refused" if any_refused else "current"))
+            )
+        )
+    )
     stages.append({
         "stage": "checkouts_verify",
-        "outcome": "rolled_back" if rolled_back_any else ("failed" if failed_any else ("verified" if moved_any else "current")),
+        "outcome": final_status,
     })
-    final_status = "rolled_back" if rolled_back_any else ("failed" if failed_any else ("verified" if moved_any else "current"))
     report["status"] = final_status
     saved_ok = _persist(final_status, target_commit=primary_target)
     if not saved_ok:
@@ -2995,7 +3428,8 @@ def run_promote(  # noqa: PLR0912, PLR0915 — linear F4 stage pipeline
         report["status"] = "applied_state_lock_timeout"
         report["retryable"] = True
         return _emit(report, as_json, EXIT_DEFERRED)
-    return _emit(report, as_json, EXIT_ERROR if failed_any else EXIT_OK)
+    exit_rc = EXIT_ERROR if failed_any else (EXIT_DEFERRED if (not moved_any and any_deferred) else EXIT_OK)
+    return _emit(report, as_json, exit_rc)
 
 
 def run_unhold(
@@ -3010,9 +3444,10 @@ def run_unhold(
     soak_hours: float = DEFAULT_SOAK_HOURS,
     now_epoch: float | None = None,
     beacons: dict[str, dict[str, Any]] | None = None,
-    ring0_hosts: list[str] | tuple[str, ...] = DEFAULT_RING0_HOSTS,
-    ring1_hosts: list[str] | tuple[str, ...] = DEFAULT_RING1_HOSTS,
+    ring0_hosts: list[str] | tuple[str, ...] | None = None,
+    ring1_hosts: list[str] | tuple[str, ...] | None = None,
     online_hosts: set[str] | None = None,
+    overlay_path: Path | None = None,
     interactive_host: str | None = None,
     run: Any = _run,
     update_bin: Path | None = None,
@@ -3023,31 +3458,123 @@ def run_unhold(
     host_name: str | None = None,
     fetch: bool = True,
     lock_timeout: float = 30.0,
+    run_lock_timeout: float = 5.0,
     beacon_stale_s: float = DEFAULT_BEACON_STALE_SECONDS,
+    canonical_repo: Path | None = None,
 ) -> int:
     """Unhold command with C.4 rule 3 safety guard (detached-HEAD rollback & manual/ops holds)."""
-    ffc = _load_ff_checkout()
     now_ep = time.time() if now_epoch is None else float(now_epoch)
     now_iso = _format_utc(now_ep)
     hname = host_name or (os.environ.get("LW_HOST_NAME") or "").strip() or socket.gethostname().split(".")[0]
+    state = state_path or (_default_state_dir() / "update-auto.json")
+    hold_path = hold_file or _default_hold_file()
+
+    try:
+        with _run_lock(state, timeout=run_lock_timeout):
+            return _run_unhold_locked(
+                repo=repo,
+                as_json=as_json,
+                state=state,
+                hold_path=hold_path,
+                target_sha=target_sha,
+                confirm_unhold=confirm_unhold,
+                ring=ring,
+                soak_hours=soak_hours,
+                now_ep=now_ep,
+                now_iso=now_iso,
+                hname=hname,
+                beacons=beacons,
+                ring0_hosts=ring0_hosts,
+                ring1_hosts=ring1_hosts,
+                online_hosts=online_hosts,
+                overlay_path=overlay_path,
+                interactive_host=interactive_host,
+                run=run,
+                update_bin=update_bin,
+                paseo_bin=paseo_bin,
+                ping_fn=ping_fn,
+                claims_mod=claims_mod,
+                git_bin=git_bin,
+                fetch=fetch,
+                lock_timeout=lock_timeout,
+                beacon_stale_s=beacon_stale_s,
+                canonical_repo=canonical_repo,
+            )
+    except RunLockBusy as exc:
+        busy_report: dict[str, Any] = {
+            "mode": "unhold",
+            "ts": now_iso,
+            "host": hname,
+            "ring": ring,
+            "repo": str(repo),
+            "hold_file": str(hold_path),
+            "state_path": str(state),
+            "status": "already_running",
+            "retryable": True,
+            "notes": [f"already running: {exc}"],
+        }
+        return _emit(busy_report, as_json, EXIT_OK)
+
+
+def _run_unhold_locked(  # noqa: PLR0912, PLR0915
+    *,
+    repo: Path,
+    as_json: bool,
+    state: Path,
+    hold_path: Path,
+    target_sha: str | None,
+    confirm_unhold: bool,
+    ring: int | None,
+    soak_hours: float,
+    now_ep: float,
+    now_iso: str,
+    hname: str,
+    beacons: dict[str, dict[str, Any]] | None,
+    ring0_hosts: list[str] | tuple[str, ...] | None,
+    ring1_hosts: list[str] | tuple[str, ...] | None,
+    online_hosts: set[str] | None,
+    overlay_path: Path | None,
+    interactive_host: str | None,
+    run: Any,
+    update_bin: Path | None,
+    paseo_bin: str | None,
+    ping_fn: Any,
+    claims_mod: Any,
+    git_bin: str | None,
+    fetch: bool,
+    lock_timeout: float,
+    beacon_stale_s: float,
+    canonical_repo: Path | None,
+) -> int:
+    ffc = _load_ff_checkout()
+    upd = update_bin or Path(_env_bin("ADE_UPDATE_BIN", str(_here() / "ade-update")))
+    gbin = git_bin or _env_bin("ADE_GIT_BIN", "git")
+    pbin = paseo_bin or _env_bin("PASEO_CLI", "paseo")
+    is_canonical = _is_canonical_repo(repo, canonical_repo)
+    cfg_data, cfg_err = _load_update_auto_config(
+        repo=repo,
+        allow_repo_config=is_canonical,
+        overlay_path=overlay_path,
+    )
+    eff_ring0: tuple[str, ...] = (
+        tuple(ring0_hosts) if ring0_hosts is not None else (cfg_data.get("ring0_hosts") or DEFAULT_RING0_HOSTS)
+    )
+    eff_ring1: tuple[str, ...] = (
+        tuple(ring1_hosts) if ring1_hosts is not None else (cfg_data.get("ring1_hosts") or DEFAULT_RING1_HOSTS)
+    )
     eff_interactive_host = interactive_host
     ih_known = True
     ih_err: str | None = None
-    if ring is None and eff_interactive_host is None and hname not in ring0_hosts:
+    if ring is None and eff_interactive_host is None and hname not in eff_ring0:
         eff_interactive_host, ih_known, ih_err = _resolve_interactive_host()
     eff_ring = resolve_ring(
         host=hname,
         explicit_ring=ring,
-        ring0_hosts=ring0_hosts,
-        ring1_hosts=ring1_hosts,
+        ring0_hosts=eff_ring0,
+        ring1_hosts=eff_ring1,
         interactive_host=eff_interactive_host,
         interactive_state_known=ih_known,
     )
-    state = state_path or (_default_state_dir() / "update-auto.json")
-    hold_path = hold_file or _default_hold_file()
-    upd = update_bin or Path(_env_bin("ADE_UPDATE_BIN", str(_here() / "ade-update")))
-    gbin = git_bin or _env_bin("ADE_GIT_BIN", "git")
-    pbin = paseo_bin or _env_bin("PASEO_CLI", "paseo")
 
     existing = _read_existing_state(state) or {}
     hold_text = _read_hold_file(hold_path)
@@ -3058,6 +3585,8 @@ def run_unhold(
         else {}
     )
     sent_events: dict[str, Any] = dict(existing["sent_events"]) if isinstance(existing.get("sent_events"), dict) else {}
+    for pk, pv in _load_pending_events(state).items():
+        sent_events.setdefault(pk, pv)
 
     report: dict[str, Any] = {
         "mode": "unhold",
@@ -3073,6 +3602,10 @@ def run_unhold(
     }
     if ih_err is not None:
         report["interactive_host_error"] = ih_err
+    if cfg_err is not None:
+        report.update(status="failed", reason="config_error", detail=cfg_err)
+        report["notes"].append(f"overlay error: {cfg_err}")
+        return _emit(report, as_json, EXIT_ERROR)
 
     if hold_text is None and hold_record is None:
         report["notes"].append("no active hold")
@@ -3198,8 +3731,8 @@ def run_unhold(
             target_sha=norm_t,
             now_epoch=now_ep,
             beacons=effective_beacons,
-            ring0_hosts=ring0_hosts,
-            ring1_hosts=ring1_hosts,
+            ring0_hosts=eff_ring0,
+            ring1_hosts=eff_ring1,
             online_hosts=effective_online,
             repo_path=repo,
             git_bin=gbin,
@@ -3222,8 +3755,8 @@ def run_unhold(
             soak_hours=soak_hours,
             ring=eff_ring,
             beacons=effective_beacons,
-            ring0_hosts=ring0_hosts,
-            ring1_hosts=ring1_hosts,
+            ring0_hosts=eff_ring0,
+            ring1_hosts=eff_ring1,
             online_hosts=effective_online,
             git_bin=gbin,
             beacon_stale_s=beacon_stale_s,
@@ -3420,7 +3953,8 @@ def _emit(report: dict[str, Any], as_json: bool, rc: int) -> int:
         json.dump(report, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
     else:
-        print(f"ade-update-auto: {report.get('status')} repo={report.get('repo')}")
+        ring_part = f" ring={report['ring']}" if report.get("ring") is not None else ""
+        print(f"ade-update-auto: {report.get('status')}{ring_part} repo={report.get('repo')}")
         for note in report.get("notes") or []:
             for line in str(note).splitlines() or [""]:
                 print(f"  {line}")
@@ -3515,6 +4049,12 @@ def main(argv: list[str] | None = None) -> int:
         help="override directory containing extra primary ~/ops checkouts",
     )
     ap.add_argument(
+        "--ops-release-lock",
+        default=None,
+        help="with --promote, path to ops_release_lock flock file (shared with just ops-release-deploy); "
+             "~/ops fast-forwards are deferred unless configured here or via [update_auto].ops_release_lock",
+    )
+    ap.add_argument(
         "--hold-file",
         default=None,
         help="override path to update-auto.hold file",
@@ -3522,7 +4062,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--overlay",
         default=None,
-        help="with --promote, override path to TOML overlay file defining [update_auto.checkouts.<name>] smoke checks",
+        help="with --promote/--unhold, override path to TOML overlay file defining [update_auto] "
+             "(ring0_hosts, ring1_hosts, ops_release_lock, checkouts.<name>.smoke)",
     )
     ap.add_argument(
         "--apply-checkout",
@@ -3551,6 +4092,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
     state_path = Path(args.state_path).expanduser() if args.state_path else None
     ops_dir = Path(args.ops_dir).expanduser() if args.ops_dir else None
+    ops_release_lock = Path(args.ops_release_lock).expanduser() if args.ops_release_lock else None
     hold_file = Path(args.hold_file).expanduser() if args.hold_file else None
     overlay_path = Path(args.overlay).expanduser() if args.overlay else None
     if args.inventory:
@@ -3563,24 +4105,38 @@ def main(argv: list[str] | None = None) -> int:
             hold_file=hold_file,
             fetch=not args.no_fetch,
         )
-    if args.promote:
-        return run_promote(
+    if args.promote or args.unhold:
+        cfg_data, _cfg_err = _load_update_auto_config(
             repo=repo,
-            as_json=args.json,
-            state_path=state_path,
-            ops_dir=ops_dir,
-            hold_file=hold_file,
+            allow_repo_config=_is_canonical_repo(repo),
             overlay_path=overlay_path,
-            ring=args.ring,
-            soak_hours=args.soak_hours,
-            fetch=not args.no_fetch,
         )
-    if args.unhold:
+        cfg_ring0 = cfg_data.get("ring0_hosts")
+        cfg_ring1 = cfg_data.get("ring1_hosts")
+        cfg_ops_lock = ops_release_lock if ops_release_lock is not None else cfg_data.get("ops_release_lock")
+        if args.promote:
+            return run_promote(
+                repo=repo,
+                as_json=args.json,
+                state_path=state_path,
+                ops_dir=ops_dir,
+                hold_file=hold_file,
+                overlay_path=overlay_path,
+                ops_lock_path=cfg_ops_lock,
+                ring0_hosts=cfg_ring0,
+                ring1_hosts=cfg_ring1,
+                ring=args.ring,
+                soak_hours=args.soak_hours,
+                fetch=not args.no_fetch,
+            )
         return run_unhold(
             repo=repo,
             as_json=args.json,
             state_path=state_path,
             hold_file=hold_file,
+            overlay_path=overlay_path,
+            ring0_hosts=cfg_ring0,
+            ring1_hosts=cfg_ring1,
             target_sha=args.to_sha,
             confirm_unhold=args.confirm_unhold,
             ring=args.ring,

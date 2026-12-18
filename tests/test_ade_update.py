@@ -713,7 +713,7 @@ def test_a_pull_hint_with_a_space_in_the_path_is_quoted(env):
     r = env.run("--check", repo=spaced)
     line = next(l for l in r.stdout.splitlines() if "would run: git" in l)
     assert shlex.split(line.split("would run: ")[1]) == ["git", "-C", str(spaced), "merge", "--ff-only",
-                                                         env.head(env.seed)]
+                                                         "--no-autostash", env.head(env.seed)]
 
 
 def test_repo_inside_a_subdirectory_is_refused_with_exit_4(env):
@@ -2487,4 +2487,32 @@ def test_check_to_sha_offline_no_fetch_and_accepts_detached_head(env):
     # --to <other> --allow-detached refuses when detached HEAD != target.
     r_wrong = env.run("--to", env.first, "--allow-detached", "--json")
     assert r_wrong.returncode == 3
+
+
+def test_merge_ff_only_uses_no_autostash_with_merge_autostash_true(env):
+    """LOW #7: ade-update passes --no-autostash so merge.autostash=true never stashes local edits."""
+    c1 = env.publish({"notes.txt": "v1\n"}, message="c1")
+    sh("git", "config", "merge.autostash", "true", cwd=env.machine)
+
+    # Dry-run hint shows --no-autostash.
+    r_chk = env.run("--check")
+    line = next(l for l in r_chk.stdout.splitlines() if "would run: git" in l)
+    assert "--no-autostash" in shlex.split(line.split("would run: ")[1])
+
+    # Colliding edit refuses cleanly with empty stash list.
+    (env.machine / "notes.txt").write_text("local edit\n")
+    r_col = env.run("--json")
+    assert r_col.returncode == 2
+    assert env.head(env.machine) == env.first
+    assert sh("git", "stash", "list", cwd=env.machine).strip() == ""
+
+    # Non-colliding edit advances cleanly without creating any stash.
+    sh("git", "checkout", "--", "notes.txt", cwd=env.machine)
+    (env.machine / "unrelated.txt").write_text("keep me\n")
+    r_ok = env.run("--json")
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+    assert env.head(env.machine) == c1
+    assert (env.machine / "unrelated.txt").read_text() == "keep me\n"
+    assert sh("git", "stash", "list", cwd=env.machine).strip() == ""
+
 

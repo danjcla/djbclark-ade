@@ -1399,12 +1399,12 @@ def update(rep, args, repo):
                         + ", ".join(shown_hits))
             if check:
                 if not blocked:
-                    rep.say("  would run: " + shlex.join(["git", "-C", str(repo), "merge", "--ff-only", ff_dest]))
+                    rep.say("  would run: " + shlex.join(["git", "-C", str(repo), "merge", "--ff-only", "--no-autostash", ff_dest]))
                 problems.append("behind")
             else:
                 # `ff_dest` is the commit the collision check covered; no second fetch, so a newer upstream commit with
                 # unchecked paths is never brought in (the next run fetches and checks it)
-                rc, out, err = git(repo, "merge", "--ff-only", ff_dest, timeout=MERGE_TIMEOUT)
+                rc, out, err = git(repo, "merge", "--ff-only", "--no-autostash", ff_dest, timeout=MERGE_TIMEOUT)
                 if rc != 0 and git_out(repo, "rev-parse", "HEAD").lower() == ff_dest:
                     # the fast-forward itself landed; a post-merge hook timed out or failed afterwards (Codex pass 10)
                     rep.say(f"  fast-forward applied, then git exited {rc} (a post-merge hook?): {(err or out).strip()[:300]}")
@@ -1412,7 +1412,7 @@ def update(rep, args, repo):
                     problems.append("merge warning")  # the hook may still be running or hold .git/index.lock (adv round 14)
                 elif rc != 0:
                     raise Stop(pull_failure_code(err or out),
-                               f"git merge --ff-only {short(ff_dest)} failed; nothing merged or reset:\n{(err or out).strip()}")
+                               f"git merge --ff-only --no-autostash {short(ff_dest)} failed; nothing merged or reset:\n{(err or out).strip()}")
                 d["pulled"] = True
                 rep.say(f"  fast-forwarded to {short(git_out(repo, 'rev-parse', 'HEAD'))}")
         else:
