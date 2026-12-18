@@ -2261,3 +2261,97 @@ def test_issue_1039_git_pathspec_clean_project_and_heredoc_allowed(env):
     doc_cmd = "cat > notes.md <<'EOF'\nDo not run `git grep --no-index -e . -- ':*'` here.\nEOF\n"
     assert not blocked(env, "Bash", {"command": doc_cmd})
 
+
+def test_issue_1039_comment_brace_spam_blocks_fast(env):
+    """Codex P2 on PR #1585: ~129 KB of `#` comment brace/param spam before `cat .env` must ignore
+    comments and block `.env` quickly (never hit fail-open OutOfTime)."""
+    chunk = "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}${a-x}${b-y}${c-z}${d-w}${e-u}${f-v}:" + "x:" * 10 + " "
+    n = (129 * 1024) // len(chunk)
+    cmd = "# " + chunk * n + "\ncat .env"
+    t0 = time.monotonic()
+    rc, err = run(env, "Bash", {"command": cmd})
+    dt = time.monotonic() - t0
+    assert rc == 2 and ".env" in err and "fail open" not in err, (rc, dt, err)
+    assert dt < 1.0, f"expected < 1.0s, took {dt:.3f}s"
+
+    # Pure comment + brace spam (~129 KB) followed by `cat .env` also blocks fast, and alone is allowed.
+    bchunk = "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l} "
+    bn = (129 * 1024) // len(bchunk)
+    t0 = time.monotonic()
+    rc2, err2 = run(env, "Bash", {"command": "# " + bchunk * bn + "\ncat .env"})
+    dt2 = time.monotonic() - t0
+    assert rc2 == 2 and ".env" in err2 and "fail open" not in err2, (rc2, dt2, err2)
+    assert dt2 < 1.0, f"expected < 1.0s, took {dt2:.3f}s"
+
+    t0 = time.monotonic()
+    rc3, err3 = run(env, "Bash", {"command": "# " + bchunk * bn + "\necho ok"})
+    dt3 = time.monotonic() - t0
+    assert (rc3, err3) == (0, ""), (rc3, dt3, err3)
+    assert dt3 < 1.0, f"expected < 1.0s, took {dt3:.3f}s"
+
+
+def test_issue_1039_midword_hash_not_comment_in_brace_expansion(env):
+    """`#` starts a shell comment only at start of word when unquoted, never mid-word (`foo#bar`, `${x#y}`)."""
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    for cmd in [
+        "cat foo#/{a:,}.env",
+        "cat ${x#y}{a:,}*",
+        "echo $(true)#; cat {a:,}.env",
+    ]:
+        assert blocked(env, "Bash", {"command": cmd}), cmd
+    hook = load_hook()
+    assert hook._split_raw_shell_words("echo foo#bar # {a,b}\ncat .env") == ["echo", "foo#bar", "cat", ".env"]
+    assert hook._split_raw_shell_words("echo ${x#y} ;# {c,d}\necho ok") == ["echo", "${x#y}", "echo", "ok"]
+
+
+def test_issue_1039_live_brace_and_param_expansion_budget_fails_closed(env, monkeypatch, tmp_path):
+    """Excessive live unquoted brace or parameter expansion (or OutOfTime during expansion) must fail closed."""
+    live_brace = "echo " + "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l} " * 40
+    t0 = time.monotonic()
+    rc, err = run(env, "Bash", {"command": live_brace})
+    dt = time.monotonic() - t0
+    assert rc == 2 and "fail closed" in err and "fail open" not in err, (rc, dt, err)
+    assert dt < 1.0, f"expected < 1.0s, took {dt:.3f}s"
+
+    live_param = "echo " + "${a-1}${b-2}${c-3}${d-4}${e-5}${f-6} " * 40
+    t0 = time.monotonic()
+    rc, err = run(env, "Bash", {"command": live_param})
+    dt = time.monotonic() - t0
+    assert rc == 2 and "fail closed" in err and "fail open" not in err, (rc, dt, err)
+    assert dt < 1.0, f"expected < 1.0s, took {dt:.3f}s"
+
+    # Combined brace + param expansions share one aggregate budget.
+    combined = "echo " + "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l} " * 10 + "${a-1}${b-2}${c-3}${d-4}${e-5}${f-6} " * 10
+    rc, err = run(env, "Bash", {"command": combined})
+    assert rc == 2 and "fail closed" in err and "fail open" not in err, (rc, err)
+
+    # Unclosed nested braces must not exhibit exponential backtracking.
+    unclosed_braces = "echo " + ("{" * 16 + "a} ") * 40
+    t0 = time.monotonic()
+    rc, err = run(env, "Bash", {"command": unclosed_braces})
+    dt = time.monotonic() - t0
+    assert dt < 1.0, f"expected < 1.0s, took {dt:.3f}s"
+    assert "fail open" not in err
+
+    # Unclosed nested `${` spam must fail closed quickly instead of O(n^2) stalling into OutOfTime.
+    unclosed_params = "echo " + "${" * 2000 + "}"
+    t0 = time.monotonic()
+    rc, err = run(env, "Bash", {"command": unclosed_params})
+    dt = time.monotonic() - t0
+    assert rc == 2 and "fail closed" in err and "fail open" not in err, (rc, dt, err)
+    assert dt < 1.0, f"expected < 1.0s, took {dt:.3f}s"
+
+    # Forced OutOfTime during brace/param expansion raises GlobBudgetExceeded (fail closed).
+    hook = load_hook()
+    policy = hook.Policy([".env"], [], homes=[str(tmp_path)], fold=False)
+    ck = hook.Checker(policy, str(tmp_path))
+    hook._DEADLINE[0] = time.monotonic() - 1.0
+    try:
+        with pytest.raises(hook.GlobBudgetExceeded):
+            hook.check_command(ck, "echo {a,b}")
+        with pytest.raises(hook.GlobBudgetExceeded):
+            hook.check_command(ck, "echo ${x:-y}")
+    finally:
+        hook._DEADLINE[0] = float("inf")
+
+

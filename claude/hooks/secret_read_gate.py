@@ -1789,14 +1789,32 @@ PROMPT_SUBST_VARS = frozenset({"PS0", "PS1", "PS2", "PS3", "PS4", "PROMPT", "RPR
 PROMPT_EXEC_VARS = frozenset({"PROMPT_COMMAND"})
 MAX_SHELL_WORDS_DEPTH = 3
 MAX_BRACE_DEPTH = 16
+MAX_SHELL_EXPANSIONS = 1024   # aggregate cap across unquoted brace + parameter expansions per command (fail closed)
+MAX_SHELL_SCAN_STEPS = 200000   # aggregate cap on parameter-expansion scanner steps per command (fail closed)
+
+
+def _charge_expansion(budget: list, amount: int, word: str) -> None:
+    """Charge `amount` against the command's aggregate brace/parameter expansion budget, failing closed past cap."""
+    tick()
+    budget[0] += amount
+    if budget[0] > MAX_SHELL_EXPANSIONS:
+        raise GlobBudgetExceeded(word)
 
 
 def _split_raw_shell_words(cmd: str) -> list:
-    """Split a shell command into raw words preserving quotes/escapes so unquoted brace expansion can be identified."""
+    """Split a shell command into raw words preserving quotes/escapes so unquoted brace expansion can be identified.
+
+    Skips unquoted `#` shell comments (only when `#` starts a word after whitespace or a shell delimiter, never
+    mid-word like `foo#bar`, `${x#y}`, or `$(...)#foo`). Periodically ticks so huge inputs respect the budget.
+    """
     words, cur = [], []
     quote = None
     i, n = 0, len(cmd)
+    steps = 0
     while i < n:
+        steps += 1
+        if (steps & SCAN_TICK_MASK) == 0:
+            tick()
         ch = cmd[i]
         if quote == "'":
             cur.append(ch)
@@ -1835,6 +1853,12 @@ def _split_raw_shell_words(cmd: str) -> list:
                 cur.append(ch)
                 quote = ch
                 i += 1
+                continue
+            if ch == "#" and not cur and (i == 0 or cmd[i - 1] in " \t\r\n;|&(<>"):
+                nl = cmd.find("\n", i + 1)
+                if nl < 0:
+                    break
+                i = nl + 1
                 continue
             if ch in " \t\r\n;|&()<>":
                 if cur:
@@ -1934,8 +1958,34 @@ def _skip_quoted_or_param(s: str, i: int, n: int) -> int:
         depth = 1
         while j < n and depth > 0:
             c = s[j]
-            if c in ("\\", "'", '"') or (c == "$" and j + 1 < n and s[j + 1] in ("'", "{")):
-                j = _skip_quoted_or_param(s, j, n)
+            if c == "\\":
+                j = min(j + 2, n)
+                continue
+            if c == "'":
+                k = s.find("'", j + 1)
+                j = n if k < 0 else k + 1
+                continue
+            if c == "$" and j + 1 < n and s[j + 1] == "'":
+                j += 2
+                while j < n:
+                    if s[j] == "\\":
+                        j += 2
+                        continue
+                    if s[j] == "'":
+                        j += 1
+                        break
+                    j += 1
+                continue
+            if c == '"':
+                j += 1
+                while j < n:
+                    if s[j] == "\\":
+                        j += 2
+                        continue
+                    if s[j] == '"':
+                        j += 1
+                        break
+                    j += 1
                 continue
             if c == "{":
                 depth += 1
@@ -1979,6 +2029,7 @@ def _parse_brace_item(s: str, i: int, n: int, in_brace: bool, depth: int):
             group_start = i
             j = i + 1
             items = []
+            total_items = 0
             overflow = False
             sub_expanded = False
             while True:
@@ -1987,7 +2038,11 @@ def _parse_brace_item(s: str, i: int, n: int, in_brace: bool, depth: int):
                     overflow = True
                     break
                 items.append(item_alts)
+                total_items += len(item_alts)
                 sub_expanded = sub_expanded or item_exp
+                if total_items > MAX_BRACE:
+                    overflow = True
+                    break
                 if stop == ",":
                     j += 1
                     continue
@@ -1995,8 +2050,17 @@ def _parse_brace_item(s: str, i: int, n: int, in_brace: bool, depth: int):
             if overflow:
                 return None, n, "", True
             if stop != "}":
-                alts = [a + "{" for a in alts]
-                i = group_start + 1
+                # Unclosed `{`: keep `{` and top-level `,` literal while preserving already-parsed inner
+                # expansions in `items` (strictly linear; avoids O(2^depth) backtracking on `{{{{...a}`).
+                cur_alts = [a + "{" for a in alts]
+                for idx_it, it in enumerate(items):
+                    sep = "," if idx_it > 0 else ""
+                    if len(cur_alts) * len(it) > MAX_BRACE:
+                        return None, n, "", True
+                    cur_alts = [a + sep + b for a in cur_alts for b in it]
+                alts = cur_alts
+                expanded = expanded or sub_expanded
+                i = j
                 continue
             if len(items) >= 2:
                 group_alts = [x for it in items for x in it]
@@ -2019,22 +2083,27 @@ def _parse_brace_item(s: str, i: int, n: int, in_brace: bool, depth: int):
     return alts, i, "", expanded
 
 
-def _expand_unquoted_braces(cmd: str) -> list:
+def _expand_unquoted_braces(cmd: str, budget=None) -> list:
     """Expand unquoted bash brace groups (`{a:,}*`, `{"a b",}*`, `{a\\ b,}*`, nested) while leaving quoted JSON/dicts
-    untouched (Issue #1039, 2026-12-18)."""
+    untouched (Issue #1039, 2026-12-18). Charges `budget` and fails closed via `GlobBudgetExceeded` past cap."""
     if "{" not in cmd or "}" not in cmd:
         return []
+    if budget is None:
+        budget = [0, 0]
     out = []
     for raw in _split_raw_shell_words(cmd)[:MAX_TOKENS]:
         if "{" not in raw or "}" not in raw or len(raw) > MAX_TOKEN:
             continue
+        tick()
         alts, _, _, expanded = _parse_brace_item(raw, 0, len(raw), False, 0)
         if alts is None:
             # Overflow on an unquoted brace group: collapse to `*` (sound superset, matching expand_braces).
+            _charge_expansion(budget, MAX_BRACE, raw)
             out.append("*")
             continue
         if not expanded:
             continue
+        _charge_expansion(budget, len(alts), raw)
         for alt in alts:
             w = _unquote_shell_word(alt)
             if w and len(w) <= MAX_TOKEN:
@@ -2042,7 +2111,7 @@ def _expand_unquoted_braces(cmd: str) -> list:
     return out
 
 
-def _parse_param_expr(s: str, start: int):
+def _parse_param_expr(s: str, start: int, budget=None):
     """Parse `${param<op>word}` at `s[start:start+2] == '${'`.
 
     Returns `(close_idx, param_name, op, word, can_be_empty)` for word-producing operators (`:-`, `-`, `:=`, `=`, `:+`,
@@ -2053,35 +2122,51 @@ def _parse_param_expr(s: str, start: int):
         return None
     j = start + 2
     depth = 1
-    while j < n and depth > 0:
-        ch = s[j]
-        if ch == "\\" and j + 1 < n:
-            j += 2
-            continue
-        if ch == "'":
-            k = s.find("'", j + 1)
-            if k < 0:
-                return None
-            j = k + 1
-            continue
-        if ch == '"':
-            j += 1
-            while j < n and s[j] != '"':
-                if s[j] == "\\":
-                    j += 2
-                    continue
+    scan_limit = (MAX_SHELL_SCAN_STEPS - budget[1]) if budget is not None else 0
+    steps = 0
+    try:
+        while j < n and depth > 0:
+            steps += 1
+            if (steps & SCAN_TICK_MASK) == 0:
+                tick()
+            if budget is not None and steps > scan_limit:
+                raise GlobBudgetExceeded(s[start:start + 64])
+            ch = s[j]
+            if ch == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if ch == "'":
+                k = s.find("'", j + 1)
+                if k < 0:
+                    return None
+                j = k + 1
+                continue
+            if ch == '"':
                 j += 1
-            if j >= n:
-                return None
+                while j < n and s[j] != '"':
+                    steps += 1
+                    if (steps & SCAN_TICK_MASK) == 0:
+                        tick()
+                    if budget is not None and steps > scan_limit:
+                        raise GlobBudgetExceeded(s[start:start + 64])
+                    if s[j] == "\\":
+                        j += 2
+                        continue
+                    j += 1
+                if j >= n:
+                    return None
+                j += 1
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
             j += 1
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                break
-        j += 1
+    finally:
+        if budget is not None:
+            budget[1] += steps
     if depth != 0:
         return None
     end = j
@@ -2158,21 +2243,24 @@ def _parse_param_expr(s: str, start: int):
     return None
 
 
-def _expand_param_token(tok: str) -> tuple:
+def _expand_param_token(tok: str, budget=None) -> tuple:
     """Expand `${param<op>word}` inside one token; returns `(expanded_tokens, nested_cmd_substs)`."""
-    if "${" not in tok:
+    if "${" not in tok or "}" not in tok:
         return [], []
+    if budget is None:
+        budget = [0, 0]
     results, substs = [], []
     seen = {tok}
     todo = [tok]
-    while todo and len(results) < MAX_BRACE:
+    while todo:
+        tick()
         cur = todo.pop(0)
         pos = 0
         while True:
             idx = cur.find("${", pos)
-            if idx < 0:
+            if idx < 0 or "}" not in cur[idx + 2:]:
                 break
-            parsed = _parse_param_expr(cur, idx)
+            parsed = _parse_param_expr(cur, idx, budget)
             if parsed is None:
                 pos = idx + 2
                 continue
@@ -2188,36 +2276,120 @@ def _expand_param_token(tok: str) -> tuple:
             for rep in reps:
                 nxt = prefix + rep + suffix
                 if nxt and len(nxt) <= MAX_TOKEN and nxt not in seen:
+                    if len(results) >= MAX_BRACE:
+                        raise GlobBudgetExceeded(tok)
+                    _charge_expansion(budget, 1, tok)
                     seen.add(nxt)
                     results.append(nxt)
-                    if len(results) < MAX_BRACE:
-                        todo.append(nxt)
+                    todo.append(nxt)
             break
     return results, substs
 
 
-def _extract_cmd_param_words(cmd: str) -> list:
+def _extract_cmd_param_words(cmd: str, budget=None) -> list:
     """Extract parameter-expansion inner words when `${...}` spans characters that shlex splits across tokens
-    (whitespace or punctuation, e.g. `cat ${x:-a *}`, `cat ${x:-* }`, zsh `cat ${(e)x:-*}`)."""
-    if "${" not in cmd:
+    (whitespace or punctuation, e.g. `cat ${x:-a *}`, `cat ${x:-* }`, zsh `cat ${(e)x:-*}`).
+
+    Skips single-quoted spans and unquoted `#` comments, ticks, and charges `budget` (failing closed past cap).
+    """
+    if "${" not in cmd or "}" not in cmd:
         return []
+    if budget is None:
+        budget = [0, 0]
     out = []
-    pos = 0
-    n = len(cmd)
     split_chars = " \t\n();<>|&"
-    while pos < n and len(out) < MAX_BRACE:
-        idx = cmd.find("${", pos)
-        if idx < 0:
-            break
-        parsed = _parse_param_expr(cmd, idx)
-        if parsed is None:
-            pos = idx + 2
+    i, n = 0, len(cmd)
+    quote = None
+    at_word_start = True
+    steps = 0
+    while i < n:
+        steps += 1
+        if (steps & SCAN_TICK_MASK) == 0:
+            tick()
+        ch = cmd[i]
+        if quote == "'":
+            k = cmd.find("'", i)
+            if k < 0:
+                break
+            quote = None
+            i = k + 1
             continue
-        end, _, _, word, _ = parsed
-        span = cmd[idx:end + 1]
-        if word and any(c in span for c in split_chars) and len(word) <= MAX_TOKEN:
-            out.append(word)
-        pos = idx + 2
+        if quote == "$'":
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "{":
+                parsed = _parse_param_expr(cmd, i, budget)
+                if parsed is not None:
+                    end, _, _, word, _ = parsed
+                    span = cmd[i:end + 1]
+                    if word and any(c in span for c in split_chars) and len(word) <= MAX_TOKEN:
+                        _charge_expansion(budget, 1, span)
+                        out.append(word)
+                    i = end + 1
+                    continue
+                i += 2
+                continue
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            at_word_start = False
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "'":
+            quote = "$'"
+            at_word_start = False
+            i += 2
+            continue
+        if ch == "'":
+            quote = "'"
+            at_word_start = False
+            i += 1
+            continue
+        if ch == '"':
+            quote = '"'
+            at_word_start = False
+            i += 1
+            continue
+        if ch == "#" and at_word_start and (i == 0 or cmd[i - 1] in " \t\r\n;|&(<>"):
+            nl = cmd.find("\n", i + 1)
+            if nl < 0:
+                break
+            at_word_start = True
+            i = nl + 1
+            continue
+        if ch in " \t\r\n;|&()<>":
+            at_word_start = True
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and cmd[i + 1] == "{":
+            parsed = _parse_param_expr(cmd, i, budget)
+            if parsed is not None:
+                end, _, _, word, _ = parsed
+                span = cmd[i:end + 1]
+                if word and any(c in span for c in split_chars) and len(word) <= MAX_TOKEN:
+                    _charge_expansion(budget, 1, span)
+                    out.append(word)
+                at_word_start = False
+                i = end + 1
+                continue
+            at_word_start = False
+            i += 2
+            continue
+        at_word_start = False
+        i += 1
     return out
 
 
@@ -2429,15 +2601,20 @@ def _shlex_tokens(text: str) -> list:
         return toks
 
 
-def shell_words(cmd: str, git_cmd: bool = False, _depth: int = 0) -> list:
-    toks = _shlex_tokens(cmd)
-    if _depth < MAX_SHELL_WORDS_DEPTH:
-        brace_words = _expand_unquoted_braces(cmd)
+def shell_words(cmd: str, git_cmd: bool = False, _depth: int = 0, _budget=None, expand: bool = True) -> list:
+    if _budget is None:
+        _budget = [0, 0]
+    toks = _shlex_tokens(cmd)[:MAX_TOKENS]
+    if expand and _depth < MAX_SHELL_WORDS_DEPTH:
+        try:
+            brace_words = _expand_unquoted_braces(cmd, _budget)
+        except OutOfTime as exc:
+            raise GlobBudgetExceeded("brace-expansion") from exc
         if brace_words:
             toks = list(toks) + brace_words
-    has_git = git_cmd or any(os.path.basename(t.strip("`'\"")) == "git" for t in toks[:MAX_TOKENS])
+    has_git = git_cmd or any(os.path.basename(t.strip("`'\"")) == "git" for t in toks)
     out = []
-    for tok in toks[:MAX_TOKENS]:
+    for tok in toks:
         tok = tok.strip("`'\"").lstrip("<>")
         if not tok or len(tok) > MAX_TOKEN or not tok.strip("();<>|&"):
             continue
@@ -2448,28 +2625,54 @@ def shell_words(cmd: str, git_cmd: bool = False, _depth: int = 0) -> list:
             if _depth < MAX_SHELL_WORDS_DEPTH:
                 var = lhs[:-1] if lhs.endswith("+") else lhs
                 if var in PROMPT_EXEC_VARS:
-                    out.extend(shell_words(rhs, _depth=_depth + 1))
+                    try:
+                        _charge_expansion(_budget, 1, rhs)
+                        out.extend(shell_words(rhs, _depth=_depth + 1, _budget=_budget, expand=expand))
+                    except OutOfTime as exc:
+                        raise GlobBudgetExceeded(tok) from exc
                 elif var in PROMPT_SUBST_VARS:
                     for body in _extract_cmd_substs(rhs):
-                        out.extend(shell_words(body, _depth=_depth + 1))
+                        try:
+                            _charge_expansion(_budget, 1, body)
+                            out.extend(shell_words(body, _depth=_depth + 1, _budget=_budget, expand=expand))
+                        except OutOfTime as exc:
+                            raise GlobBudgetExceeded(body) from exc
         if ":" in tok:
             out.extend(part for part in tok.split(":") if part)
             if has_git and tok.startswith(":"):
                 out.extend(_git_pathspec_words(tok))
-        if "${" in tok:
-            expanded, substs = _expand_param_token(tok)
+        if expand and "${" in tok:
+            try:
+                expanded, substs = _expand_param_token(tok, _budget)
+            except OutOfTime as exc:
+                raise GlobBudgetExceeded(tok) from exc
+            seen_ew_parts = set()
             for ew in expanded:
                 out.append(ew)
                 if ":" in ew:
-                    out.extend(part for part in ew.split(":") if part)
+                    for part in ew.split(":"):
+                        if part and part not in seen_ew_parts:
+                            seen_ew_parts.add(part)
+                            out.append(part)
                     if has_git and ew.startswith(":"):
                         out.extend(_git_pathspec_words(ew))
             if _depth < MAX_SHELL_WORDS_DEPTH:
                 for body in substs:
-                    out.extend(shell_words(body, _depth=_depth + 1))
-    if _depth < MAX_SHELL_WORDS_DEPTH and "${" in cmd:
-        for pword in _extract_cmd_param_words(cmd):
-            out.extend(shell_words(pword, git_cmd=has_git, _depth=_depth + 1))
+                    try:
+                        _charge_expansion(_budget, 1, body)
+                        out.extend(shell_words(body, _depth=_depth + 1, _budget=_budget))
+                    except OutOfTime as exc:
+                        raise GlobBudgetExceeded(body) from exc
+    if expand and _depth < MAX_SHELL_WORDS_DEPTH and "${" in cmd:
+        try:
+            pwords = _extract_cmd_param_words(cmd, _budget)
+        except OutOfTime as exc:
+            raise GlobBudgetExceeded("${...") from exc
+        for pword in pwords:
+            try:
+                out.extend(shell_words(pword, git_cmd=has_git, _depth=_depth + 1, _budget=_budget))
+            except OutOfTime as exc:
+                raise GlobBudgetExceeded(pword) from exc
     return out
 
 
@@ -2855,7 +3058,7 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True, ssh_use: bool 
     body_globs = []
     seen_body_globs = set()
     for body in literal_only_bodies:
-        for w in shell_words(body):
+        for w in shell_words(body, expand=False):
             if is_glob(w):
                 if w not in seen_body_globs:
                     seen_body_globs.add(w)
