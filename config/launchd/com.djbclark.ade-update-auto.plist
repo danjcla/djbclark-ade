@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: bin/ade-sched install replaces __ADE__ (checkout), __HOME__, __STATE__ (log dir), __ADMISSION__.
+     Fleet auto-update F4 (docs/fleet-auto-update.md sections C.2-C.6, F): per-host staged promoter
+     (12 h first-seen soak, fail-closed ring gate, ff-only checkouts, detached-HEAD rollback + hold,
+     event dedupe). Scheduled at 05:15 local time (after 03:10 host-updates and 04:00-04:45 UTC
+     nixos-upgrade), RunAtLoad=false.
+     Kill switches: set ADE_UPDATE_AUTO=off in EnvironmentVariables, or create ~/.config/ade/update-auto.hold.
+     Status: chosen=false — NOT installed or enabled in config/ade.toml yet; switching on requires G.1/G.2. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.djbclark.ade-update-auto</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__ADE__/bin/ade-job-run</string><string>--lock-dir</string><string>__ADMISSION__</string><string>com.djbclark.ade-update-auto</string><string>--</string>
+    <string>__ADE__/bin/ade-update-auto</string>
+    <string>--promote</string>
+    <string>--repo</string>
+    <string>__ADE__</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>5</integer>
+    <key>Minute</key><integer>15</integer>
+  </dict>
+  <key>RunAtLoad</key><false/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key><string>__STATE__/ade-update-auto.out</string>
+  <key>StandardErrorPath</key><string>__STATE__/ade-update-auto.err</string>
+</dict>
+</plist>
