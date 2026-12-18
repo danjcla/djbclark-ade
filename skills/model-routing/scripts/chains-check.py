@@ -9,6 +9,9 @@ host only. Does not print secrets.
 Hermes runs on the Hermes host (not every host). Override the local root with
 `--hermes-home` / `HERMES_HOME` (and `--litellm-config` / `LITELLM_CONFIG`),
 or read from the Hermes host over SSH with `--hermes-host HOST` / `HERMES_HOST`.
+Local path overrides check the copied files and `ai-model-switch.py` only and
+report launchd status as `unknown` (skipped) because `launchctl` is host-local;
+use `--hermes-host` / `HERMES_HOST` to check live launchd on the Hermes host.
 """
 
 from __future__ import annotations
@@ -201,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(str(exc))
 
     violations: list[str] = []
+    local_override = False
     if remote_host is not None:
         hermes_text = _ssh_read_text(remote_host, ".hermes/config.yaml", required=True)
         jobs_text = _ssh_read_text(remote_host, ".hermes/cron/jobs.json", required=True)
@@ -211,6 +215,7 @@ def main(argv: list[str] | None = None) -> int:
         litellm = _parse_yaml(litellm_text)
         switch_path: Path | None = None
     else:
+        local_override = args.hermes_home is not None or bool(os.environ.get("HERMES_HOME"))
         hermes_cfg, jobs_path, litellm_path, switch_path = _resolve_paths(args.hermes_home, args.litellm_config)
         hermes = _load_yaml(hermes_cfg)
         jobs_doc = json.loads(jobs_path.read_text(encoding="utf-8"))
@@ -301,15 +306,21 @@ def main(argv: list[str] | None = None) -> int:
     if cycle:
         violations.append("litellm cycle: " + " -> ".join(cycle))
 
-    loaded = _launchd_loaded("com.djbclark.ai-model-switch", host=remote_host)
     refuses = _switch_refuses(text=switch_text, switch_path=switch_path)
     print("f. Second writer")
-    print(f"  ai-model-switch loaded: {'unknown' if loaded is None else loaded}")
+    if local_override:
+        print(
+            "  ai-model-switch loaded: unknown "
+            "(local --hermes-home/HERMES_HOME override; launchd not queried — use --hermes-host to check the Hermes host)"
+        )
+    else:
+        loaded = _launchd_loaded("com.djbclark.ai-model-switch", host=remote_host)
+        print(f"  ai-model-switch loaded: {'unknown' if loaded is None else loaded}")
+        if loaded:
+            violations.append("ai-model-switch is loaded in launchd")
+        elif loaded is None:
+            violations.append("`launchctl list` failed: whether ai-model-switch is loaded is unknown")
     print(f"  write_config refuses: {refuses}")
-    if loaded:
-        violations.append("ai-model-switch is loaded in launchd")
-    elif loaded is None:
-        violations.append("`launchctl list` failed: whether ai-model-switch is loaded is unknown")
     if not refuses:
         violations.append("ai-model-switch write_config can still write the Hermes chain")
 

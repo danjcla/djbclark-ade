@@ -80,7 +80,10 @@ def test_hermes_home_env_and_cli_override(tmp_path, monkeypatch, capsys):
     litellm_cfg = tmp_path / "litellm" / "config.yaml"
     _write_clean_tree(hermes_home, litellm_cfg)
 
-    monkeypatch.setattr(mod, "_launchd_loaded", lambda label, host=None: False)
+    def fail_launchctl(*_a, **_kw):
+        raise AssertionError("local launchctl must not be queried for --hermes-home / HERMES_HOME override")
+
+    monkeypatch.setattr(mod.subprocess, "run", fail_launchctl)
     monkeypatch.setenv("HERMES_HOME", str(hermes_home))
     monkeypatch.setenv("LITELLM_CONFIG", str(litellm_cfg))
     monkeypatch.delenv("HERMES_HOST", raising=False)
@@ -89,6 +92,9 @@ def test_hermes_home_env_and_cli_override(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert rc == 0, out
     assert "primary: xai-oauth / grok-4.7" in out
+    assert "ai-model-switch loaded: unknown" in out
+    assert "ai-model-switch loaded: False" not in out
+    assert "--hermes-host" in out
     assert "none" in out
 
     # Explicit --hermes-home overrides HERMES_HOME env var.
@@ -102,6 +108,8 @@ def test_hermes_home_env_and_cli_override(tmp_path, monkeypatch, capsys):
     out_bad = capsys.readouterr().out
     assert rc_bad == 1
     assert "hermes same-vendor pair" in out_bad
+    assert "ai-model-switch loaded: unknown" in out_bad
+
 
 
 def test_missing_local_hermes_prints_remote_host_guidance(tmp_path):

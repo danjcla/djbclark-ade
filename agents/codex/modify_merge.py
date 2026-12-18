@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import ipaddress
 import re
 import sys
 from pathlib import Path
@@ -44,6 +45,16 @@ def _normalize_host(raw: str) -> str | None:
     return short
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = host.lower()
+    if h in _LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 def _is_loopback_url(url: Any) -> bool:
     if not isinstance(url, str):
         return False
@@ -51,7 +62,8 @@ def _is_loopback_url(url: Any) -> bool:
         parsed = urlsplit(url)
     except ValueError:
         return False
-    return (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+    h = parsed.hostname or ""
+    return bool(h) and _is_loopback_host(h)
 
 
 def _validate_funnel_url(raw: str) -> str:
@@ -62,11 +74,15 @@ def _validate_funnel_url(raw: str) -> str:
     if parsed.scheme != "https":
         raise ValueError("remote Hermes MCP URL must use https:// (Tailscale Funnel)")
     host = (parsed.hostname or "").lower()
-    if not host or host in _LOOPBACK_HOSTS or host.startswith("127."):
+    if not host or _is_loopback_host(host):
         raise ValueError("remote Hermes MCP URL must not point to a loopback address")
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError("remote Hermes MCP URL must not embed credentials, query parameters, or fragments")
     return url
+
+
+def _is_bonjour_near_miss(host: str, hermes_host: str) -> bool:
+    return bool(re.fullmatch(rf"{re.escape(hermes_host)}-\d+", host))
 
 
 def _apply_hermes_mcp(
@@ -86,6 +102,12 @@ def _apply_hermes_mcp(
     if host == hermes_host:
         desired_mcp["hermes"] = {"url": HERMES_LOCAL_URL}
         desired["mcp_servers"] = desired_mcp
+        # Drop any stale remote auth helper when switching back to the Hermes host loopback bridge.
+        live_hermes = live_mcp.get("hermes")
+        if isinstance(live_hermes, dict) and "http_headers_helper" in live_hermes:
+            cleaned = {k: v for k, v in live_hermes.items() if k != "http_headers_helper"}
+            live_mcp["hermes"] = cleaned
+            live["mcp_servers"] = live_mcp
         return desired, live
 
     if hermes_mcp_url is not None:
@@ -100,7 +122,7 @@ def _apply_hermes_mcp(
             live["mcp_servers"] = live_mcp
         return desired, live
 
-    # Non-Hermes host with no Funnel URL: omit from desired and drop dead loopback from live.
+    # Non-Hermes host with no Funnel URL: omit from desired and drop dead loopback from live loudly.
     desired_mcp.pop("hermes", None)
     if "mcp_servers" in desired:
         desired["mcp_servers"] = desired_mcp
@@ -108,6 +130,17 @@ def _apply_hermes_mcp(
     if isinstance(live_hermes, dict) and _is_loopback_url(live_hermes.get("url")):
         live_mcp.pop("hermes", None)
         live["mcp_servers"] = live_mcp
+        bonjour_note = (
+            f" (warning: --host {host!r} looks like a Bonjour-suffixed --hermes-host {hermes_host!r})"
+            if _is_bonjour_near_miss(host, hermes_host)
+            else ""
+        )
+        print(
+            f"modify_merge: notice: removed live loopback [mcp_servers.hermes] "
+            f"(--host {host!r} != --hermes-host {hermes_host!r}; pass --hermes-mcp-url for a remote Funnel route)"
+            f"{bonjour_note}",
+            file=sys.stderr,
+        )
     return desired, live
 
 
@@ -135,12 +168,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--host",
         default=None,
-        help="target hostname for host-conditional [mcp_servers.hermes] wiring",
+        help="target hostname for host-conditional [mcp_servers.hermes] wiring (requires --hermes-host)",
     )
     ap.add_argument(
         "--hermes-host",
-        default="bigmac",
-        help="Hermes host short name (default: bigmac)",
+        default=None,
+        help="Hermes host short name (required with --host; matches config/ade.toml [lead_launch].hosts)",
     )
     ap.add_argument(
         "--hermes-mcp-url",
@@ -153,9 +186,19 @@ def main(argv: list[str] | None = None) -> int:
     norm_hermes_host: str | None = None
     funnel_url: str | None = None
     if args.hermes_mcp_url is not None and args.host is None:
-        print("modify_merge: --hermes-mcp-url requires --host", file=sys.stderr)
+        print("modify_merge: --hermes-mcp-url requires --host and --hermes-host", file=sys.stderr)
         return 2
-    if args.host is not None:
+    if args.hermes_host is not None and args.host is None:
+        print("modify_merge: --hermes-host requires --host", file=sys.stderr)
+        return 2
+    if args.host is not None and args.hermes_host is None:
+        print(
+            "modify_merge: --host requires --hermes-host "
+            "(no hidden default; pass the Hermes host from config/ade.toml [lead_launch].hosts)",
+            file=sys.stderr,
+        )
+        return 2
+    if args.host is not None and args.hermes_host is not None:
         norm_host = _normalize_host(args.host)
         norm_hermes_host = _normalize_host(args.hermes_host)
         if norm_host is None:

@@ -175,7 +175,7 @@ secret reads here) and a live document:
 
 ```
 agents/claude/modify_merge.py --desired RENDERED.json --live LIVE.json [--write OUT.json]
-agents/codex/modify_merge.py  --desired RENDERED.toml --live LIVE.toml [--write OUT.toml] [--host HOST [--hermes-host HOST] [--hermes-mcp-url HTTPS_URL]]
+agents/codex/modify_merge.py  --desired RENDERED.toml --live LIVE.toml [--write OUT.toml] [--host HOST --hermes-host HOST [--hermes-mcp-url HTTPS_URL]]
 ```
 
 `--live` defaults to stdin and omit `--write` to print the merge (chezmoi `modify_` shape). Dicts merge
@@ -190,8 +190,10 @@ vector, preserving repeated flags and allowing an empty desired `args = []` to c
 unowned, each keeps the exact live vector. Scalars and differing types use the template value.
 Live-only keys stay (Claude plugins/tui extras; Codex
 `[hooks.trust.*]`, `/private/tmp` `[projects.*]`, marketplace `last_revision`). When `--host` is passed to
-`agents/codex/modify_merge.py`, `[mcp_servers.hermes]` is wired host-conditionally: loopback `http://127.0.0.1:18790/mcp`
-on `--hermes-host` (default `bigmac`), remote Funnel HTTPS + `sudo-secretspec` `HERMES_MCP_TOKEN` `http_headers_helper`
-when `--hermes-mcp-url` is given on non-Hermes hosts, or omitted (cleaning up stale loopback entries) otherwise.
-`--write` refuses the real `~/.claude/settings.json` and `~/.codex/config.toml`. Shared algorithm: [`modify_merge_lib.py`](modify_merge_lib.py);
-tests in `tests/test_agents_modify_merge.py`.
+`agents/codex/modify_merge.py`, `--hermes-host` is required (no hidden default; pass the host from
+`config/ade.toml [lead_launch].hosts`) and `[mcp_servers.hermes]` is wired host-conditionally: loopback
+`http://127.0.0.1:18790/mcp` on `--hermes-host` (clearing any stale remote `http_headers_helper`), remote
+Funnel HTTPS + `sudo-secretspec` `HERMES_MCP_TOKEN` `http_headers_helper` when `--hermes-mcp-url` is given on
+non-Hermes hosts, or omitted (removing any stale loopback entry with a loud stderr notice naming `--host` and
+`--hermes-host`) otherwise. `--write` refuses the real `~/.claude/settings.json` and `~/.codex/config.toml`.
+Shared algorithm: [`modify_merge_lib.py`](modify_merge_lib.py); tests in `tests/test_agents_modify_merge.py`.

@@ -289,7 +289,14 @@ Local `~/.hermes/...` paths and loopback `127.0.0.1:18790/mcp` in the notes belo
 Hermes host**. On any other Mac or Linux host, Codex either omits `[mcp_servers.hermes]` or points
 at the site's Tailscale Funnel HTTPS route with a bearer token resolved at runtime from
 `sudo-secretspec` (`HERMES_MCP_TOKEN`, never a literal token in config; see
-`agents/codex/modify_merge.py` and `config/mcp-registry.toml`).
+`agents/codex/modify_merge.py` and `config/mcp-registry.toml`). Host-scoped wiring checks
+(`bin/ade_client_wiring.py`) resolve the current host from `ADE_LOCAL_HOST` first, then the short
+`socket.gethostname()`, and warn (`ambiguous-host`) rather than passing silently on Bonjour
+conflict suffixes (e.g. `bigmac-2`) or a host carrying `~/.hermes/config.yaml` under another
+hostname. For routing-chain audits from non-Hermes hosts, `skills/model-routing/scripts/chains-check.py`
+supports `--hermes-host` / `HERMES_HOST` (SSH, including remote `launchctl list`) and local path
+overrides (`--hermes-home` / `HERMES_HOME`, `--litellm-config` / `LITELLM_CONFIG`; local overrides
+skip host-local `launchctl` and report launchd status as `unknown`).
 
 `hermes` (`~/.local/bin/hermes`, on the Hermes host) is the **Hermes Agent** — Nous Research's
 agent CLI, git-installed at `~/.hermes/hermes-agent` (v0.20.5 at snapshot

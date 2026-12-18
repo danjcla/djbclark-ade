@@ -48,6 +48,19 @@ def test_canonical_registry_is_valid_against_tui_roster():
     }
 
 
+def test_hermes_registry_hosts_match_ade_toml_lead_launch_hosts(tmp_path):
+    import tomllib
+    import ade_lead_of as lead_of
+
+    tuis = cw.tui_roster(REPO)
+    by_id = {r["id"]: r for r in cw.load_registry(REGISTRY, tuis=tuis)}
+    ade_doc = tomllib.loads((REPO / "config" / "ade.toml").read_text(encoding="utf-8"))
+    raw_lead_hosts = ade_doc["lead_launch"]["hosts"]
+    loaded_lead_hosts = list(lead_of.load_lead_hosts({"HOME": str(tmp_path)}, root=REPO, home=tmp_path))
+    assert by_id["hermes"]["hosts"] == raw_lead_hosts
+    assert by_id["hermes"]["hosts"] == loaded_lead_hosts
+
+
 def test_legacy_mcp_clients_toml_is_removed():
     assert not (REPO / "config" / "mcp-clients.toml").exists()
 

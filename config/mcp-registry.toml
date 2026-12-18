@@ -214,6 +214,7 @@ usage_30d = { claude_calls = 0, claude_sessions = 0, codex_calls = 0, codex_sess
 id = "hermes"
 transport = "local-http"
 url = "http://127.0.0.1:18790/mcp"
+# Keep in parity with config/ade.toml [lead_launch].hosts (pinned by tests/test_mcp_registry.py).
 hosts = ["bigmac"]
 owner = "launchd:com.djbclark.hermes-mcp-bridge"
 state = "shared-safe"

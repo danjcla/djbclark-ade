@@ -117,9 +117,11 @@ usage_30d = { claude_calls = 0, claude_sessions = 0, codex_calls = 0 }   # bin/m
 ```
 
 Rules: `id` matches the client config key; `keys` hold names, never values (the doctor already never prints `env`);
-`hosts` (optional) scopes a `local-http` server to the short hostnames where its local daemon runs — on any other host
-the doctor treats an absent or disabled entry or an `https://` remote Funnel route as `ok`, and warns on stale loopback
-(`wrong-host-loopback`) or plain HTTP remote URLs;
+`hosts` (optional) scopes a `local-http` server to the short hostnames where its local daemon runs (resolved via
+`ADE_LOCAL_HOST` first, then short `socket.gethostname()`, matching `bin/ade_lead_of.py`) — on any other host
+the doctor treats an absent or disabled entry or an `https://` remote Funnel route as `ok`, warns on stale loopback
+(`wrong-host-loopback`) or plain HTTP remote URLs, and warns (`ambiguous-host`) on Bonjour conflict suffixes
+(e.g. `bigmac-2`) or a host with local `~/.hermes/config.yaml` under a mismatched hostname;
 `expected` replaces `mcp-clients.toml`'s `clients` list and gains the states the doctor cannot express today
 (`on-demand`, `denied`). A generated table (`bin/mcp-registry --md`, Phase 1) replaces the hand table in 2.1, and
 `ade-install doctor` reads the registry instead of `mcp-clients.toml` (one file, one test that keeps them in step;

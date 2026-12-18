@@ -12,6 +12,9 @@ ever edited, no fix command is ever run; the fix is printed):
   ``mcpServers``; ``~/.hermes/config.yaml`` ``mcp_servers``). Never prints
   ``env``, ``headers``, ``http_headers`` or raw secret values. A TUI with no
   file-readable MCP config is ``unknown`` with the reason, never a failure.
+  Host-scoped ``local-http`` servers (``hosts = [...]``) resolve the current
+  host from an explicit ``host`` argument, then ``ADE_LOCAL_HOST`` (same
+  override as ``bin/ade_lead_of.py``), then the short ``socket.gethostname()``.
 * Skills: ``bin/skill-everywhere --check --all`` is run (it is read-only) and
   its per-TUI states are mapped to ok / missing / dangling / elsewhere.
 
@@ -25,6 +28,7 @@ client config, or exactly one of the registry / ``bin/skill-everywhere`` present
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
@@ -655,9 +659,10 @@ def normalize_host(name: Any) -> str | None:
 
 
 def _resolve_host(host: str | None) -> str | None:
+    """Resolve current short lowercase hostname: explicit arg -> ADE_LOCAL_HOST -> socket.gethostname()."""
     if host is not None:
         return normalize_host(host)
-    env_host = os.environ.get("ADE_HOST")
+    env_host = (os.environ.get("ADE_LOCAL_HOST") or "").strip()
     if env_host:
         return normalize_host(env_host)
     try:
@@ -672,7 +677,22 @@ def _is_loopback_url(url: str) -> bool:
     except ValueError:
         return False
     h = (parsed.hostname or "").lower()
-    return h in LOOPBACK_HOSTS or h.startswith("127.")
+    if not h:
+        return False
+    if h in LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_bonjour_near_miss(cur_host: str, hosts: list[str]) -> str | None:
+    """Return the matched owner host if cur_host looks like a macOS Bonjour suffix (e.g. bigmac-2)."""
+    for h in hosts:
+        if re.fullmatch(rf"{re.escape(h)}-\d+", cur_host):
+            return h
+    return None
 
 
 def _judge_host_scoped_remote(
@@ -709,7 +729,8 @@ def _judge_host_scoped_remote(
         return (
             "wrong-host-loopback",
             f"local bridge runs only on {host_list}; remove loopback entry ({fix_remove(tui, sid)}) "
-            f"or point at the site Funnel https:// route{key_hint}",
+            f"or point at the site Funnel https:// route{key_hint} "
+            f"(if this is actually {host_list}, set ADE_LOCAL_HOST={hosts[0]})",
         )
     if got.startswith("https://"):
         return "ok", f"registered via remote HTTPS route (local bridge runs on {host_list})"
@@ -826,21 +847,42 @@ def observe_mcp(
             # exp == "user"
             hosts = r.get("hosts")
             if hosts and r["transport"] == "local-http":
+                host_list = ", ".join(hosts)
                 if cur_host is None:
                     out[tui].append((
                         "mcp",
                         f"{tui}/{sid}",
                         "unknown",
-                        f"host-scoped to {', '.join(hosts)} (current host unknown)",
+                        f"host-scoped to {host_list} (current host unknown; set ADE_LOCAL_HOST)",
                     ))
                     continue
                 if cur_host not in hosts:
+                    near = _is_bonjour_near_miss(cur_host, hosts)
+                    if near is not None:
+                        out[tui].append((
+                            "mcp",
+                            f"{tui}/{sid}",
+                            "warn",
+                            f"ambiguous-host: hostname {cur_host!r} looks like a Bonjour-suffixed {near!r} "
+                            f"(owner hosts: {host_list}); set ADE_LOCAL_HOST={near} if this is the {sid} host, "
+                            f"or fix the hostname",
+                        ))
+                        continue
+                    if sid == "hermes" and (home / ".hermes" / "config.yaml").is_file():
+                        out[tui].append((
+                            "mcp",
+                            f"{tui}/{sid}",
+                            "warn",
+                            f"ambiguous-host: local ~/.hermes/config.yaml exists on host {cur_host!r} "
+                            f"(owner hosts: {host_list}); set ADE_LOCAL_HOST={hosts[0]} if this is the Hermes host",
+                        ))
+                        continue
                     if servers is None:
                         out[tui].append((
                             "mcp",
                             f"{tui}/{sid}",
                             "ok",
-                            f"host-scoped to {', '.join(hosts)} (absent on this host)",
+                            f"host-scoped to {host_list} (absent on this host)",
                         ))
                         continue
                     state, detail = _judge_host_scoped_remote(

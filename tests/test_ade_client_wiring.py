@@ -1107,3 +1107,95 @@ def test_registry_rejects_invalid_hosts_and_remote_auth(tmp_path, extra_toml, er
     with pytest.raises(ValueError, match=err_sub):
         cw.load_registry(p, TUIS)
 
+
+def test_resolve_host_uses_ade_local_host_and_ignores_ade_host(tmp_path, monkeypatch):
+    p = tmp_path / "mcp-registry.toml"
+    p.write_text(HOST_SCOPED_TOML, encoding="utf-8")
+    reg = cw.load_registry(p, TUIS)
+    write_codex(tmp_path, '[mcp_servers.other]\nurl = "http://127.0.0.1:18796/mcp"\n')
+
+    # ADE_LOCAL_HOST overrides socket.gethostname(); ADE_HOST is ignored.
+    monkeypatch.setattr(cw.socket, "gethostname", lambda: "Bigs-Mac-Studio.local")
+    monkeypatch.setenv("ADE_HOST", "mac")
+    monkeypatch.setenv("ADE_LOCAL_HOST", "BigMac.local")
+    rows = {r[1]: (r[2], r[3]) for r in cw.observe_mcp(reg, TUIS, home=tmp_path)["codex"]}
+    assert rows["codex/hermes"][0] == "warn"
+    assert "missing" in rows["codex/hermes"][1]
+
+    # ADE_HOST alone does not override socket.gethostname().
+    monkeypatch.delenv("ADE_LOCAL_HOST", raising=False)
+    monkeypatch.setattr(cw.socket, "gethostname", lambda: "bigmac.local")
+    monkeypatch.setenv("ADE_HOST", "mac")
+    rows_bigmac = {r[1]: (r[2], r[3]) for r in cw.observe_mcp(reg, TUIS, home=tmp_path)["codex"]}
+    assert rows_bigmac["codex/hermes"][0] == "warn"
+    assert "missing" in rows_bigmac["codex/hermes"][1]
+
+    # Malformed/unresolved ADE_LOCAL_HOST fails closed to unknown (never silently falls back to gethostname()).
+    monkeypatch.setenv("ADE_LOCAL_HOST", "localhost")
+    rows_bad_env = {r[1]: (r[2], r[3]) for r in cw.observe_mcp(reg, TUIS, home=tmp_path)["codex"]}
+    assert rows_bad_env["codex/hermes"][0] == "unknown"
+    assert "ADE_LOCAL_HOST" in rows_bad_env["codex/hermes"][1]
+
+
+@pytest.mark.parametrize("near_host", ["bigmac-2", "BigMac-2.local", "bigmac-12"])
+def test_bonjour_near_miss_warns_never_silent_ok(tmp_path, near_host):
+    p = tmp_path / "mcp-registry.toml"
+    p.write_text(HOST_SCOPED_TOML, encoding="utf-8")
+    reg = cw.load_registry(p, TUIS)
+
+    # No Codex config at all -> warn (ambiguous-host), never silent ok.
+    rows_no_cfg = {r[1]: (r[2], r[3]) for r in cw.observe_mcp(reg, TUIS, home=tmp_path, host=near_host)["codex"]}
+    assert rows_no_cfg["codex/hermes"][0] == "warn"
+    assert "ambiguous-host" in rows_no_cfg["codex/hermes"][1]
+    assert "ADE_LOCAL_HOST=bigmac" in rows_no_cfg["codex/hermes"][1]
+
+    # Codex config present without hermes -> warn, never silent ok.
+    write_codex(tmp_path, '[mcp_servers.other]\nurl = "http://127.0.0.1:18796/mcp"\n')
+    rows_absent = {r[1]: (r[2], r[3]) for r in cw.observe_mcp(reg, TUIS, home=tmp_path, host=near_host)["codex"]}
+    assert rows_absent["codex/hermes"][0] == "warn"
+    assert "ambiguous-host" in rows_absent["codex/hermes"][1]
+
+    # Working loopback entry present on Bonjour-suffixed host -> warn ambiguous-host (not wrong-host-loopback).
+    write_codex(tmp_path, '[mcp_servers.hermes]\nurl = "http://127.0.0.1:18790/mcp"\n')
+    rows_loop = {r[1]: (r[2], r[3]) for r in cw.observe_mcp(reg, TUIS, home=tmp_path, host=near_host)["codex"]}
+    assert rows_loop["codex/hermes"][0] == "warn"
+    assert "ambiguous-host" in rows_loop["codex/hermes"][1]
+    assert "ADE_LOCAL_HOST=bigmac" in rows_loop["codex/hermes"][1]
+
+
+def test_computer_name_mismatch_with_local_hermes_or_loopback_warns(tmp_path):
+    p = tmp_path / "mcp-registry.toml"
+    p.write_text(HOST_SCOPED_TOML, encoding="utf-8")
+    reg = cw.load_registry(p, TUIS)
+
+    # ComputerName mismatch with a loopback entry -> warn mentioning ADE_LOCAL_HOST.
+    write_codex(tmp_path, '[mcp_servers.hermes]\nurl = "http://127.0.0.1:18790/mcp"\n')
+    rows_loop = {
+        r[1]: (r[2], r[3])
+        for r in cw.observe_mcp(reg, TUIS, home=tmp_path, host="Bigs-Mac-Studio.local")["codex"]
+    }
+    assert rows_loop["codex/hermes"][0] == "warn"
+    assert "wrong-host-loopback" in rows_loop["codex/hermes"][1]
+    assert "ADE_LOCAL_HOST=bigmac" in rows_loop["codex/hermes"][1]
+
+    # 127.0.0.2 loopback address also caught as wrong-host-loopback.
+    write_codex(tmp_path, '[mcp_servers.hermes]\nurl = "http://127.0.0.2:18790/mcp"\n')
+    rows_loop2 = {
+        r[1]: (r[2], r[3])
+        for r in cw.observe_mcp(reg, TUIS, home=tmp_path, host="mac")["codex"]
+    }
+    assert rows_loop2["codex/hermes"][0] == "warn"
+    assert "wrong-host-loopback" in rows_loop2["codex/hermes"][1]
+
+    # ComputerName mismatch on a host with ~/.hermes/config.yaml and absent Codex entry -> warn, not silent ok.
+    write_codex(tmp_path, '[mcp_servers.other]\nurl = "http://127.0.0.1:18796/mcp"\n')
+    write_hermes(tmp_path, "model:\n  provider: xai-oauth\n")
+    rows_local_hermes = {
+        r[1]: (r[2], r[3])
+        for r in cw.observe_mcp(reg, TUIS, home=tmp_path, host="Bigs-Mac-Studio.local")["codex"]
+    }
+    assert rows_local_hermes["codex/hermes"][0] == "warn"
+    assert "ambiguous-host" in rows_local_hermes["codex/hermes"][1]
+    assert "ADE_LOCAL_HOST=bigmac" in rows_local_hermes["codex/hermes"][1]
+
+
