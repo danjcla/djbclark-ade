@@ -420,6 +420,89 @@ class CodexCliTest(unittest.TestCase):
         self.assertEqual(got["marketplaces"]["composio"]["last_revision"], "deadbeef")
         self.assertIn("github.com/ComposioHQ", got["marketplaces"]["composio"]["source"])
 
+    def test_codex_template_does_not_hardcode_local_hermes_mcp(self):
+        tmpl = (REPO / "agents" / "codex" / "config.toml.tmpl").read_text(encoding="utf-8")
+        rendered = __import__("re").sub(r"\{\{.*?\}\}", "x", tmpl)
+        data = tomllib.loads(rendered)
+        self.assertNotIn("hermes", data.get("mcp_servers", {}))
+        self.assertNotIn("http://127.0.0.1:18790/mcp", tmpl)
+
+    def test_hermes_mcp_host_conditional_loopback_funnel_and_omit(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(root))
+        desired = root / "desired.toml"
+        desired.write_text('model = "gpt-6.1-sol"\n', encoding="utf-8")
+        live_with_loopback = (
+            'model = "old"\n\n[mcp_servers.hermes]\n'
+            'url = "http://127.0.0.1:18790/mcp"\n\n'
+            '[mcp_servers.other]\nurl = "http://127.0.0.1:18796/mcp"\n'
+        )
+
+        # 1. On the Hermes host (short or .local FQDN): loopback URL, no bearer helper.
+        proc = subprocess.run(
+            [sys.executable, str(CODEX), "--desired", str(desired),
+             "--host", "BigMac.local", "--hermes-host", "bigmac"],
+            input="",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = tomllib.loads(proc.stdout)
+        self.assertEqual(got["mcp_servers"]["hermes"], {"url": "http://127.0.0.1:18790/mcp"})
+
+        # 2. On a non-Hermes host with a Funnel HTTPS URL: remote URL + sudo-secretspec helper for HERMES_MCP_TOKEN.
+        proc = subprocess.run(
+            [sys.executable, str(CODEX), "--desired", str(desired),
+             "--host", "mac", "--hermes-host", "bigmac",
+             "--hermes-mcp-url", "https://bigmac.tailnet.ts.net/hermes/mcp"],
+            input=live_with_loopback,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = tomllib.loads(proc.stdout)
+        hermes = got["mcp_servers"]["hermes"]
+        self.assertEqual(hermes["url"], "https://bigmac.tailnet.ts.net/hermes/mcp")
+        self.assertIn("sudo-secretspec", hermes["http_headers_helper"])
+        self.assertIn("HERMES_MCP_TOKEN", hermes["http_headers_helper"])
+        self.assertNotIn("http_headers", hermes)
+        self.assertEqual(got["mcp_servers"]["other"]["url"], "http://127.0.0.1:18796/mcp")
+
+        # 3. On a non-Hermes host with no Funnel URL: omitted and stale loopback dropped from live.
+        proc = subprocess.run(
+            [sys.executable, str(CODEX), "--desired", str(desired),
+             "--host", "mac", "--hermes-host", "bigmac"],
+            input=live_with_loopback,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = tomllib.loads(proc.stdout)
+        self.assertNotIn("hermes", got.get("mcp_servers", {}))
+        self.assertEqual(got["mcp_servers"]["other"]["url"], "http://127.0.0.1:18796/mcp")
+
+        # 4. Unsafe remote URLs (non-HTTPS, loopback, query/userinfo) are rejected.
+        for bad_url in (
+            "http://bigmac.tailnet.ts.net/mcp",
+            "https://127.0.0.1:18790/mcp",
+            "https://user:pass@bigmac.tailnet.ts.net/mcp",
+            "https://bigmac.tailnet.ts.net/mcp?token=abc",
+        ):
+            with self.subTest(bad_url=bad_url):
+                proc = subprocess.run(
+                    [sys.executable, str(CODEX), "--desired", str(desired),
+                     "--host", "mac", "--hermes-host", "bigmac",
+                     "--hermes-mcp-url", bad_url],
+                    input="",
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
+
 
 if __name__ == "__main__":
     unittest.main()

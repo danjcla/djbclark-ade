@@ -40,6 +40,12 @@ def test_canonical_registry_is_valid_against_tui_roster():
     assert by_id["bezalel"]["expected"]["claude"] == "denied"
     assert "photos:app-created-only" in by_id["bezalel"]["capabilities"]
     assert "adb" in by_id["bezalel"].get("instead", "").lower()
+    assert by_id["hermes"]["hosts"] == ["bigmac"]
+    assert by_id["hermes"]["remote_auth"] == {
+        "kind": "bearer",
+        "keys": ["Authorization", "HERMES_MCP_TOKEN"],
+        "store": "sudo-secretspec",
+    }
 
 
 def test_legacy_mcp_clients_toml_is_removed():
@@ -55,6 +61,9 @@ def test_registry_contains_no_secret_fields_or_literal_tokens():
         assert not cw.FORBIDDEN_SERVER_KEYS.intersection(row.keys())
         for key in row["auth"]["keys"]:
             assert cw.SAFE_AUTH_KEY.match(key)
+        if "remote_auth" in row:
+            for key in row["remote_auth"]["keys"]:
+                assert cw.SAFE_AUTH_KEY.match(key)
 
 
 def test_mcp_registry_md_renders_table_with_markers():
@@ -69,6 +78,8 @@ def test_mcp_registry_md_renders_table_with_markers():
     assert "| `bezalel` |" in cp.stdout
     assert "| lazy | lazy |" in cp.stdout
     assert "| absent | absent |" in cp.stdout
+    assert "on bigmac" in cp.stdout
+    assert "HERMES_MCP_TOKEN" in cp.stdout
 
 
 def test_mcp_registry_check_passes_against_repo_doc():
