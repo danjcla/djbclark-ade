@@ -16,6 +16,7 @@ import threading
 import time
 import tomllib
 import unittest
+from unittest import mock
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -369,8 +370,19 @@ sys.exit({rc})
     return path
 
 
+def _clean_ade_env() -> dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("ADE_COORD_") and not k.startswith("ADE_CLIP_") and not k.startswith("ADE_SIGN_")
+    }
+
+
 class AdeClipSenderTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._env_patch = mock.patch.dict(os.environ, _clean_ade_env(), clear=True)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
@@ -530,6 +542,9 @@ class AdeClipSenderTests(unittest.TestCase):
 
 class AdeClipReceiverSecurityAndAtMostOnceTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._env_patch = mock.patch.dict(os.environ, _clean_ade_env(), clear=True)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
@@ -1043,9 +1058,8 @@ else:
         out_meta = self.root / "clip_auth.meta.json"
         fake_clip = _make_fake_clip(self.root / "fake-clip-auth", out_bytes, out_meta, rc=0)
 
-        old_marker = os.environ.get("ADE_COORD_ENROLLMENT_MARKER")
-        os.environ["ADE_COORD_ENROLLMENT_MARKER"] = str(marker)
-        try:
+        self.assertNotIn("ADE_COORD_CONFIG", os.environ)
+        with mock.patch.dict(os.environ, {"ADE_COORD_ENROLLMENT_MARKER": str(marker)}):
             with self.assertRaises(ade_clip.CoordIpcError) as ctx:
                 ade_clip.recv_once(
                     sock_override=str(sock_path),
@@ -1089,14 +1103,9 @@ else:
             ack_cmds = [inp for cmd, inp in broker.commands if cmd == "clip ack"]
             self.assertEqual(len(ack_cmds), 1)
             self.assertNotIn("seq", ack_cmds[0])
-        finally:
-            if old_marker is None:
-                os.environ.pop("ADE_COORD_ENROLLMENT_MARKER", None)
-            else:
-                os.environ["ADE_COORD_ENROLLMENT_MARKER"] = old_marker
 
     def test_receiver_concurrent_flock_skips_without_rejecting(self) -> None:
-        """N3: overlapping ade-clip-recv skips cleanly via per-role flock instead of racing replay_store."""
+        """N3 + L3: overlapping ade-clip-recv skips cleanly via replay-DB-derived flock even with a different attempts DB."""
         broker_dir = self.root / "broker_lock"
         broker_dir.mkdir(mode=0o700)
         sock_path = broker_dir / "coord.sock"
@@ -1116,21 +1125,21 @@ else:
         signed = _make_signed_envelope(fx, "lock-guarded-payload", msg_id="clip-lock-1")
         broker.put_clip_msg("mac_clip", "clip-lock-1", signed)
 
-        attempts_db: Path = fx["attempts_db"]
-        attempts_db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_file = attempts_db.parent / "recv-mac_clip.lock"
+        replay_db: Path = fx["replay_db"]
+        replay_db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock_file = replay_db.parent / "clip-recv-mac_clip.lock"
+        # Different attempts DB path simulating a manual run with --attempts-db / ADE_CLIP_ATTEMPTS_DB.
+        alt_attempts_db = self.root / "alt-attempts" / "attempts.sqlite"
         fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-        old_marker = os.environ.get("ADE_COORD_ENROLLMENT_MARKER")
-        os.environ["ADE_COORD_ENROLLMENT_MARKER"] = str(marker)
-        try:
+        with mock.patch.dict(os.environ, {"ADE_COORD_ENROLLMENT_MARKER": str(marker)}):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 busy_res = ade_clip.recv_once(
                     sock_override=str(sock_path),
                     clip_bin_override=str(fake_clip),
                     static_keys_path=fx["keys_toml"],
-                    replay_db_path=fx["replay_db"],
-                    attempts_db_path=attempts_db,
+                    replay_db_path=replay_db,
+                    attempts_db_path=alt_attempts_db,
                     allow_non_darwin=True,
                 )
             finally:
@@ -1140,24 +1149,20 @@ else:
             self.assertEqual(broker.commands, [])
             self.assertEqual(broker.clip_acks, {})
             self.assertFalse(out_bytes.exists())
+            self.assertFalse(alt_attempts_db.exists())
 
             # Once the lock is released, the message is pulled and applied cleanly.
             ok_res = ade_clip.recv_once(
                 sock_override=str(sock_path),
                 clip_bin_override=str(fake_clip),
                 static_keys_path=fx["keys_toml"],
-                replay_db_path=fx["replay_db"],
-                attempts_db_path=attempts_db,
+                replay_db_path=replay_db,
+                attempts_db_path=fx["attempts_db"],
                 allow_non_darwin=True,
             )
             self.assertTrue(ok_res["ok"])
             self.assertEqual(len(ok_res["applied"]), 1)
             self.assertEqual(out_bytes.read_bytes(), b"lock-guarded-payload")
-        finally:
-            if old_marker is None:
-                os.environ.pop("ADE_COORD_ENROLLMENT_MARKER", None)
-            else:
-                os.environ["ADE_COORD_ENROLLMENT_MARKER"] = old_marker
 
     def test_ttl_capped_at_120s_on_sender_and_receiver(self) -> None:
         """N5: MAX_TTL_S is 120 s on both sender CLI and receiver verifier."""

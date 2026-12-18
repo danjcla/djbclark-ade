@@ -684,10 +684,18 @@ local `coord.sqlite` outbox. Instead, `lib/ade-coord/clip.js` defines the disjoi
     with `CLIP_NOT_PROVISIONED` / `UNSUPPORTED`.
   - `clip publish`, `clip pull`, `clip ack`, `clip status`: persistent `coord.sock` only
     (never spawns `sudo-secretspec`, never writes to `coord.sqlite` outbox). `CoordDaemon`
-    enforces daemon-side ownership on every `clip pull` and `clip ack`: `role_id` must exist
-    in `ADE_COORD_V1` on the current generation with `state == "active"` and
-    `owner.host`/`owner.server` matching the local daemon's `config.identity`, failing closed
-    with `CURRENT_OWNER_REQUIRED` / `ROLE_NOT_ACTIVE` / `ROLE_NOT_ENROLLED`.
+    enforces daemon-side static-pinned ownership on every `clip pull` and `clip ack`:
+    1. The daemon's operator-written static `coord.json` (never the NATS-synced
+       `enrolled_registry.json`) must pin `clip.receive_roles.<role_id>` to
+       `{"host": "<host>", "server": "<server>"}`.
+    2. Local `config.identity` must equal that pinned owner.
+    3. The authoritative broker role record in `ADE_COORD_V1` must exist on the current
+       generation with `state == "active"` and `owner.host`/`owner.server` matching the
+       pinned owner.
+    Any mismatch or missing pin fails closed (`CURRENT_OWNER_REQUIRED`, `ROLE_NOT_ACTIVE`,
+    `ROLE_NOT_ENROLLED`, `GENERATION`, or `INVALID`), so a non-Mac host cannot pull
+    pending clipboard text even if it walks `mac_clip` to itself via `role transition` /
+    `role transfer`.
 
 ### Cryptographic authentication (`ADE-CLIP-V1\x00`), role binding, and replay protection
 
@@ -711,13 +719,16 @@ cryptographically via `lib/ade-sign` / `bin/ade_sign.py` ([signed-agent-message.
 - **Replay store:** receiver reuses the host-local SQLite WAL replay store
   (`~/.local/state/djbclark-ade/sign-replay/replay.sqlite`, scope `clip:<role_id>`),
   pre-checking before verification and committing atomically only after Ed25519 signature
-  verification succeeds. A per-role non-blocking `flock` (`recv-<role_id>.lock` alongside
-  `attempts.sqlite`) prevents overlapping `ade-clip-recv` runs from racing on the replay
-  store and mis-acking a valid message as `rejected`.
+  verification succeeds. A per-role non-blocking `flock` (`clip-recv-<role_id>.lock`
+  derived from the `replay.sqlite` directory, independent of `ADE_CLIP_ATTEMPTS_DB`)
+  prevents overlapping `ade-clip-recv` runs — including a manual run with a custom
+  attempts DB — from racing on the replay store and mis-acking a valid message as
+  `rejected`.
 - **Role authorization (defense in depth):** `CoordDaemon` enforces daemon-side that
-  `mac_clip` is active on the current generation and owned by the local host/server on every
-  `clip pull` and `clip ack` (enrolling `mac_clip` with `controller: false`, `wake: false`
-  is recommended operational practice; the runtime check verifies `state == "active"` and
+  `mac_clip` is pinned in static `coord.json` (`clip.receive_roles.mac_clip`), matches local
+  `config.identity`, and matches the active broker role record on every `clip pull` and
+  `clip ack` (enrolling `mac_clip` with `controller: false`, `wake: false` is recommended
+  operational practice; the runtime check verifies the static pin, `state == "active"`, and
   `owner`). `ade-clip-recv` also verifies via `role get` that `sender_role` is an active
   enrolled role on the current generation whose `owner.host == sender_host`. Transient
   transport/IPC errors on `role get` retry on the next tick and never permanently reject a
@@ -807,15 +818,17 @@ Runs on macOS only (`--allow-non-darwin` exists for unit tests on Linux CI):
   residual limits apply until per-host NATS credentials/ACLs land:
   1. Unpulled messages that expire via `max_age` are dropped by JetStream without secure
      erasure of underlying broker file blocks until storage compaction.
-  2. While `CoordDaemon` blocks non-owning `coord.sock` clients from `clip pull` / `clip ack`,
-     a holder of the shared `ADE_NATS_TOKEN` bypassing `CoordDaemon` can still read or
-     suppress clips in transit, or cause DoS (evicting queued clips via `discard: "old"`,
-     overwriting an unacked subject, or publishing invalid-signature envelopes up to the
-     pull limit) — DoS/confidentiality only, never a forged paste without a host's static
-     Ed25519 private key.
+  2. While `CoordDaemon` blocks non-pinned `coord.sock` clients from `clip pull` / `clip ack`
+     (even if the broker role record is transferred), a holder of the shared
+     `ADE_NATS_TOKEN` bypassing `CoordDaemon` can still read or suppress clips in transit
+     (including via a core-NATS subscriber on `ade.clip.v1.>` or another stream sourcing
+     `ADE_CLIP_V1`), or cause DoS (evicting queued clips via `discard: "old"`, overwriting
+     an unacked subject, or publishing invalid-signature envelopes up to the pull limit) —
+     DoS/confidentiality only, never a forged paste without a host's static Ed25519 private
+     key.
   In addition, sender/receiver diagnostics log an unkeyed 12-hex `sha256` prefix of the
   payload bytes (never the text itself) to correlate deliveries; avoid piping long-lived
-  secrets or short high-entropy OTPs into remote `clip`.
+  secrets or short, low-entropy secrets such as OTPs or PINs into remote `clip`.
 
 ### Post-Fork 14 r7 enable steps (Mac + Linux)
 
@@ -845,8 +858,17 @@ and both hosts run an `ade-coord` runtime bundle containing `lib/ade-coord/clip.
      --expires 2027-12-31T00:00:00Z \
      --confirm
    ```
-3. **Enroll roles:** enroll the Mac-only `mac_clip` role on the Mac (`controller: false`,
-   `wake: false`) and `clip_vps_hub` on `vps-hub` (`controller: false`, `wake: false`).
+3. **Enroll roles and pin `mac_clip` on the Mac:** enroll the Mac-only `mac_clip` role on
+   the Mac (`controller: false`, `wake: false`) and `clip_vps_hub` on `vps-hub`
+   (`controller: false`, `wake: false`). In the Mac's operator-written static `coord.json`
+   (never on Linux hosts), pin `mac_clip` to the Mac's own `identity`:
+   ```json
+   "clip": {
+     "receive_roles": {
+       "mac_clip": { "host": "<mac-host>", "server": "<mac-server>" }
+     }
+   }
+   ```
 4. **Install the Mac LaunchAgent from the canonical checkout:**
    ```sh
    bin/ade-sched install config/launchd/com.djbclark.ade-clip-recv.plist \

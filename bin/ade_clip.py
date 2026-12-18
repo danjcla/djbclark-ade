@@ -991,16 +991,15 @@ def _classify_clip_result(returncode: int, stderr_bytes: bytes) -> tuple[str, bo
     return "failed", False
 
 
-def _acquire_recv_lock(attempts_db: Path, role_id: str) -> int | None:
-    """Acquire a non-blocking per-role flock so concurrent receivers cannot race on replay_store."""
-    parent = attempts_db.parent
+def _acquire_recv_lock(replay_db: Path, role_id: str) -> int | None:
+    """Acquire a non-blocking per-role flock derived from replay_db (independent of --attempts-db)."""
+    parent = replay_db.parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     uid = os.geteuid()
     pst = os.lstat(parent)
     if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode) or (pst.st_mode & 0o022) or pst.st_uid != uid:
-        raise ClipError("untrusted clip-recv state directory")
-    os.chmod(parent, 0o700)
-    lock_path = parent / f"recv-{role_id}.lock"
+        raise ClipError("untrusted clip-recv lock directory")
+    lock_path = parent / f"clip-recv-{role_id}.lock"
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(lock_path, flags, 0o600)
@@ -1188,8 +1187,9 @@ def recv_once(
 
     clip_bin = resolve_clip_binary(clip_bin_override)
 
+    replay_path = replay_db_path or ade_sign.default_replay_db()
     attempts_path = attempts_db_path or default_attempts_db()
-    lock_fd = _acquire_recv_lock(attempts_path, role_id)
+    lock_fd = _acquire_recv_lock(replay_path, role_id)
     if lock_fd is None:
         return {
             "ok": True,
@@ -1212,7 +1212,7 @@ def recv_once(
         else:
             client = _SocketClipClient(sock_override=sock_override)
 
-        replay_store = ade_sign.ReplayStore(replay_db_path or ade_sign.default_replay_db())
+        replay_store = ade_sign.ReplayStore(replay_path)
         attempt_store = AttemptStore(attempts_path)
 
         pulled = client.pull(role_id, limit)
