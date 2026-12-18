@@ -25,7 +25,8 @@ whatever PATH is, so a PR body is judged for a live APPROVE marker like any othe
 marker, and when it is ready its lead merges it with `bin/ade-merge-ready merge-now --prs N --yes`, never asking the operator for one; AGENTS.md "Master is PR-only"). When `remote.origin.url`
 still points to a moved/renamed GitHub repo (e.g. `djbclark/djbclark-ade` -> `frdminc/djbclark-ade`),
 `gh repo view <origin> --json nameWithOwner` resolves the canonical `owner/repo` so `gh pr create`
-gets `-R <canonical>` and `--head <owner>:<branch>` (unless `--head`/`-H` was already passed) and
+gets `-R <canonical>` and `--head <branch>` (unqualified, since `-R` selects the canonical repo and
+`gh` does not support org prefixes in `--head`; omitted if `--head`/`-H` was already passed) and
 `gh pr view` / verification / obsolete-run cancellation target the canonical repo. Before any
 fragment edit the PR number is verified with `gh pr view N`: its head branch must be this branch
 and its repo the resolved owner/repo of remote.origin.url, so a number from another repo or branch
@@ -164,7 +165,9 @@ def create_prefix_for(canon_pair, redirected, branch, gh_args):
         return []
     prefix = ["-R", f"{canon_pair[0]}/{canon_pair[1]}"]
     if not has_head_flag(gh_args):
-        prefix.extend(["--head", f"{canon_pair[0]}:{branch}"])
+        # Unqualified `<branch>`: `-R` already selects the canonical repo, and `gh pr create`
+        # does not support `<org>:<branch>` syntax for organization-owned repositories.
+        prefix.extend(["--head", branch])
     return prefix
 
 

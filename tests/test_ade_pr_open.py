@@ -68,6 +68,23 @@ if [ "$1 $2" = "pr view" ]; then
 fi
 [ -n "$FAKE_GH_SLEEP" ] && exec sleep "$FAKE_GH_SLEEP"
 if [ -n "$FAKE_GH_FAIL" ]; then echo "gh: boom" >&2; exit 1; fi
+if [ "$1 $2" = "pr create" ] && [ -n "$FAKE_REJECT_ORG_HEAD" ]; then
+  prev=""
+  for arg in "$@"; do
+    case "$prev" in
+      -H|--head)
+        case "$arg" in
+          "$FAKE_REJECT_ORG_HEAD":*) echo "gh: org prefix not supported in --head: $arg" >&2; exit 1 ;;
+        esac
+        ;;
+    esac
+    case "$arg" in
+      --head="$FAKE_REJECT_ORG_HEAD":*|-H"$FAKE_REJECT_ORG_HEAD":*)
+        echo "gh: org prefix not supported in --head: $arg" >&2; exit 1 ;;
+    esac
+    prev="$arg"
+  done
+fi
 if [ -n "$FAKE_GH_EXISTS" ]; then
   echo "a pull request for branch already exists:" >&2
   echo "https://github.com/${{FAKE_CANONICAL_REPO:-djbclark/djbclark-ade}}/pull/${{FAKE_PR:-901}}" >&2
@@ -396,13 +413,16 @@ def test_moved_origin_resolves_canonical_owner_for_create_verify_and_fill(env):
     repo, remote, log, e = env
     commit_fragment(repo, "### Fixed\n\n- moved origin (#PR)\n")
 
-    r = open_pr(repo, {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade", "FAKE_PR": "1472"},
-                "--title", "Moved origin", "--body", "Body")
+    r = open_pr(
+        repo,
+        {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade", "FAKE_REJECT_ORG_HEAD": "frdminc", "FAKE_PR": "1472"},
+        "--title", "Moved origin", "--body", "Body",
+    )
 
     assert r.returncode == 0, r.stderr
     calls = log.read_text().splitlines()
     assert calls[0] == "repo view djbclark/djbclark-ade --json nameWithOwner", calls
-    assert (f"pr create -R frdminc/djbclark-ade --head frdminc:{BRANCH} "
+    assert (f"pr create -R frdminc/djbclark-ade --head {BRANCH} "
             f"--title Moved origin --body Body") in calls, calls
     assert "pr view 1472 -R frdminc/djbclark-ade --json number,headRefName,url" in calls, calls
     text = (repo / FRAGMENT).read_text()
@@ -414,12 +434,12 @@ def test_moved_origin_resolves_canonical_owner_for_create_verify_and_fill(env):
 def test_moved_origin_respects_caller_head_flag_and_handles_value_flags(env):
     repo, remote, log, e = env
     commit_fragment(repo, "### Fixed\n\n- one (#PR)\n")
-    e_moved = {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade"}
+    e_moved = {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade", "FAKE_REJECT_ORG_HEAD": "frdminc"}
 
-    r = open_pr(repo, e_moved, "--head", f"frdminc:{BRANCH}", "--title", "T", "--body", "B")
+    r = open_pr(repo, e_moved, "--head", BRANCH, "--title", "T", "--body", "B")
     assert r.returncode == 0, r.stderr
     create_lines = [line for line in log.read_text().splitlines() if line.startswith("pr create ")]
-    assert create_lines == [f"pr create -R frdminc/djbclark-ade --head frdminc:{BRANCH} --title T --body B"]
+    assert create_lines == [f"pr create -R frdminc/djbclark-ade --head {BRANCH} --title T --body B"]
 
     # A title starting with `-H` is a value of `--title`, not a `--head` flag.
     log.unlink()
@@ -427,7 +447,7 @@ def test_moved_origin_respects_caller_head_flag_and_handles_value_flags(env):
     r2 = open_pr(repo, e_moved, "--title", "-Hero", "--body", "B")
     assert r2.returncode == 0, r2.stderr
     create_lines2 = [line for line in log.read_text().splitlines() if line.startswith("pr create ")]
-    assert create_lines2 == [f"pr create -R frdminc/djbclark-ade --head frdminc:{BRANCH} --title -Hero --body B"]
+    assert create_lines2 == [f"pr create -R frdminc/djbclark-ade --head {BRANCH} --title -Hero --body B"]
 
 
 def test_moved_origin_works_with_existing_and_still_rejects_unrelated_repo(env):
@@ -451,12 +471,12 @@ def test_moved_origin_without_changelog_dir_passes_canonical_repo_and_head(env):
     git(repo, "add", "-A")
     git(repo, "commit", "--no-verify", "-m", "drop changelog.d")
 
-    r = open_pr(repo, {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade"},
+    r = open_pr(repo, {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade", "FAKE_REJECT_ORG_HEAD": "frdminc"},
                 "--title", "External PR", "--body", "Body")
 
     assert r.returncode == 0, r.stderr
     calls = log.read_text().splitlines()
-    assert (f"pr create -R frdminc/djbclark-ade --head frdminc:{BRANCH} "
+    assert (f"pr create -R frdminc/djbclark-ade --head {BRANCH} "
             f"--title External PR --body Body") in calls, calls
 
 
@@ -562,12 +582,16 @@ def test_moved_origin_ssh_url_resolves_canonical_owner(env):
     git(repo, "config", "remote.origin.url", ssh_url)
     commit_fragment(repo, "### Fixed\n\n- ssh moved origin (#PR)\n")
 
-    r = open_pr(repo, {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade"}, "--title", "SSH", "--body", "Body")
+    r = open_pr(
+        repo,
+        {**e, "FAKE_CANONICAL_REPO": "frdminc/djbclark-ade", "FAKE_REJECT_ORG_HEAD": "frdminc"},
+        "--title", "SSH", "--body", "Body",
+    )
 
     assert r.returncode == 0, r.stderr
     calls = log.read_text().splitlines()
     assert calls[0] == "repo view djbclark/djbclark-ade --json nameWithOwner", calls
-    assert f"pr create -R frdminc/djbclark-ade --head frdminc:{BRANCH} --title SSH --body Body" in calls, calls
+    assert f"pr create -R frdminc/djbclark-ade --head {BRANCH} --title SSH --body Body" in calls, calls
     assert "ssh moved origin (#901)" in (repo / FRAGMENT).read_text()
 
 
