@@ -11,7 +11,7 @@
 **Verdict: NO — frequent short-context compaction (Belcak et al.'s 16K–48K EoCC or Single-Action Compaction) will NOT cut ADE token use, quota burn, or monthly spend by more than half.**
 
 - **Skip** lowering Claude's `autoCompactWindow` below `300,000` (267k real wall) and **skip** Single-Action Compaction (SAC) for both interactive leads and worker slices.
-- **Do not** launch a frequent-compaction engineering effort on a dollar-saving premise: on ADE's flat-rate subscription mix (`$929.99/month` flat + `$5.11` metered spill in the `2026-12-03` live snapshot), even an optimistic 21% efficiency gain yields **`$0–$2/month`** in cash and drops **zero** subscription tiers.
+- **Do not** launch a frequent-compaction engineering effort on a dollar-saving premise: on ADE's flat-rate subscription mix (`$929.99/month` flat + `$5.11` metered spill in the `2026-12-03` live snapshot), even an optimistic 21% efficiency gain yields **`$0/month`** (if ADE-only) up to **`$5.11/month`** (if it also applied to all Cursor usage and eliminated the full overflow) and drops **zero** subscription tiers.
 - **Measure first, then pilot narrowly on session survival (not threshold tightening):** run the already-shipped `bin/claude-cost-mix` and `bin/claude-cost-whatif` against recent live transcripts to verify ADE's current cache-cost share; if a follow-up pilot is approved, touch **one surface first** — tightening the **forward-looking state shape** in [`skills/self-handoff/SKILL.md`](../skills/self-handoff/SKILL.md) and its deterministic verifier [`bin/ade-handoff-verify`](../bin/ade-handoff-verify) (verbatim task capture, explicit `Done when` checklist, and verified modified-files trail), justified on **post-handoff task recovery and weekly quota headroom**, never on invoice dollars.
 
 Four independent facts converge on this conclusion:
@@ -132,11 +132,13 @@ ADE's own historical measurements (`docs/context-hygiene.md` §2 & §8, `claude/
 | **Flat subscription total** | **`$929.99`** | **Does not shrink when a session uses fewer tokens** |
 | **Metered spend (Cursor on-demand, cycle resetting 2026-12-04)** | **`$5.11`** | Only per-token/usage-metered line (`$5.00` cap; OMP `$200` credits already `$0` left; operator-gated balances excluded) |
 
-Applying CarryOn's generous mean reduction of **`20.8%`** (`NCS = 0.792`, from non-coding AppWorld/OfficeBench/Tau2 Telecom benchmarks) to every movable dollar:
+Applying CarryOn's generous mean reduction of **`20.8%`** (`NCS = 0.792`, from non-coding AppWorld/OfficeBench/Tau2 Telecom benchmarks) to monthly spend requires distinguishing flat seats from pool-plus-overflow metering (`new_spill = max(0, (1 - r) * (included_pool + spill) - included_pool)`):
 
 - **On the `$929.99` flat total:** **`$0/month` cash saved.** Unused quota is forfeited at reset (`aiuse` already flags allotments that will reset unused).
-- **On `$5.11` Cursor on-demand:** **`~$1/month`** (`~$3/month` even at CarryOn's single best non-coding cell, OfficeBench/Gemma `NCS = 0.338`). Even at a hypothetical steady `$30/month` spill (6× observed), `20.8%` would be `~$6/month`.
-- **Expected cash return on current mix:** **`$0–$2/month`**, with **`$0`** coming from the `$930` in flat plans.
+- **On Cursor Ultra (`100%` included pool + `$5.11` overflow):**
+  - If the change only covers ADE-managed harnesses (Claude/Pi) and does not alter Cursor usage: **`$0/month`** cash saved.
+  - If a `20.8%` reduction applied to **all** Cursor Ultra consumption, it applies to total usage *before* subtracting the included pool — dropping Ultra consumption from `100% + $5.11` to `~79%` of the included pool, so `new_spill = $0` and the **full `$5.11/month`** overflow is eliminated (not merely `20.8% × $5.11 ≈ $1`). At larger overflow levels, the same pool-first arithmetic is leverage-amplified: e.g., a `20.8%` total reduction on a `$200` included pool + `$30/month` overflow cuts `~$47.84` of gross usage and eliminates the **entire `$30/month`** overflow.
+- **Expected cash return on the `2026-12-03` mix:** **`$0/month`** (ADE-only) up to **`$5.11/month`** (if Cursor also captured `-20.8%`), with **`$0`** coming from the `$929.99` in flat plans.
 
 ### 2. Tier Step-Down Test (`2026-12-03T13:16Z` Snapshot)
 
@@ -147,12 +149,12 @@ Because flat subscriptions only save cash when a tier is stepped down or cancell
 | **Claude Max (`$200`)** *(corrected same-day from misread pricing page)* | `$100` plan (half allowance) | `2.0×` | Weekly `90%` used, pace ~even | `71%` | `45%` | **No.** `71%` exceeds a half-size plan (`50%`). Even `-50%` (`45%`) leaves almost zero margin; only a `>55%` cut puts `$100` safely in reach. |
 | **Google AI Ultra (`$199.99`)**, upgraded from AI Pro (`$20`) on `2026-11-21` | AI Pro (`$20`) | Outgrown 12 days prior | Gemini weekly `90%`, pace `+174%` | `71%` (still over linear pace) | `45%` | **No.** Recently upgraded because Pro was exhausted; weekly window still pacing to run out early. |
 | **Codex Pro (`$200`)**, upgraded from Pro Lite (`$100`) on `2026-11-16` | Pro Lite (`$100`, half) | `2.0×` | Weekly `9%`, pace `+80%` (resets Dec 10) | `7%` | `4.5%` | **Not on this evidence.** Upgrade is 17 days old and pace is filling faster than the clock; one quiet week is insufficient. |
-| **Cursor Ultra (`$200`)** (`50×` Plus per `cursor.com` `2026-12-03`) | Super (`$100`) | Multiple of Super | Included pool `100%` + `$5.11` spill (resets Dec 4) | `79%` | `50%` | **No.** Already spilling past Ultra; `-21%` still fills Ultra, and `-50%` still exceeds Super on Cursor's published multiples. |
+| **Cursor Ultra (`$200`)** (`50×` Plus per `cursor.com` `2026-12-03`) | Super (`$100`) | Multiple of Super | Included pool `100%` + `$5.11` spill (resets Dec 4) | `~79%` (`$0` spill) | `~50%` (`$0` spill) | **No.** `-21%` eliminates the `$5.11` spill by dropping total usage inside Ultra's pool, but Ultra cannot step down to Super even at `-50%` on Cursor's published multiples. |
 
 - **Small plans (ClinePass `3×$10`, OpenCode Go `$40+$10+$10`, SuperGrok `$30`):** None depend on ADE compaction (OpenCode Go is scoped to `techno-euphora`/Hermes; one ClinePass seat at `0%` was newly added `2026-12-01` and can be evaluated after a month with zero engineering; SuperGrok at `15%` had `+200%` pace).
 - **What efficiency actually buys on this fleet:** **Weekly quota headroom and task throughput** — moving tight `90%` Claude and Gemini weekly windows toward `~71%` so more tasks finish inside the `$930` already paid, **not** a lower monthly invoice.
 - **Financial revisit triggers:**
-  1. Revisit dollar-saving context engineering only if metered spend (Cursor on-demand or per-token API) stays **above `~$50/month` for two consecutive billing cycles**.
+  1. Revisit dollar-saving context engineering if metered overflow/API spend (Cursor on-demand or per-token API) stays **above `~$50/month` for two consecutive billing cycles** (at which point pool-first efficiency savings on the affected harness can reclaim up to the full overflow dollar-for-dollar, rather than only a fraction of the spill).
   2. Revisit stepping Claude Max down to the `$100` tier only if the weekly window stays **under `45%` used for three consecutive resets** (signaling workload contraction, not compaction).
 
 ---
