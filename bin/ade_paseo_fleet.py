@@ -17,6 +17,7 @@ class Fleet:
         self.client = client if client is not None else PaseoClient(timeout=5)
         self.root = self.client.websocket()
         self.local_server = None
+        self.self_host = {}
         self.hosts = {}
         self.unavailable = set()
 
@@ -27,6 +28,7 @@ class Fleet:
             directory = self.root.host_directory()
             if not self.local_server or directory.get("self", {}).get("serverId") != self.local_server:
                 raise DaemonError("Paseo host-directory identity mismatch")
+            self.self_host = dict(directory["self"]) if isinstance(directory.get("self"), dict) else {}
             self.hosts = {
                 row["serverId"]: row for row in directory["hosts"]
                 if isinstance(row, dict) and row.get("enabled") is True
@@ -39,6 +41,22 @@ class Fleet:
 
     def __exit__(self, *_):
         self.root.close()
+
+    def host_name(self, server_id):
+        if not isinstance(server_id, str) or not server_id:
+            return None
+        row = self.self_host if server_id == self.local_server else self.hosts.get(server_id)
+        candidates = []
+        if isinstance(row, dict):
+            candidates.extend(row.get(key) for key in ("name", "label", "hostname", "displayName"))
+        if server_id == self.local_server and isinstance(self.root.server_info, dict):
+            candidates.extend(self.root.server_info.get(key) for key in ("name", "hostname"))
+        for value in candidates:
+            if isinstance(value, str):
+                cleaned = value.strip()
+                if cleaned and cleaned != server_id:
+                    return cleaned
+        return None
 
     @contextmanager
     def connect(self, server):
