@@ -60,9 +60,11 @@ Solves: Drain local work and preserve reporting relationships during cross-host 
 
 Lead-routed `quiet` and `run` retain their ownership routing. The report
 lists agents you own under `caller_owned` without sending to your own agent.
-Ephemeral Herald summarizer helpers (`herald.role=summarizer`, or exact title
+Only ephemeral Herald summarizer helpers (`herald.role=summarizer`, or exact title
 `"Herald summary"` with `paseo.parent-agent-id` / `parentAgentId`) are excluded
-from snapshots, and vanished ephemeral non-assigned helpers are cleared from
+from snapshots and the quiet gate (other running helpers such as Handoff-writer,
+internal, retired, and non-summarizer Herald agents still block quiet completion
+until idle), and vanished ephemeral non-assigned helpers are cleared from
 `pending` instead of stranding completion.
 
 Launch the CLI once in the background with `run_in_background: true` and
@@ -106,7 +108,12 @@ its current state, offer applicable choices, and put the recommendation first.
 
 A follow-up wait should pass `--max-reports 1 --resume` so `ade-tell-all-local`
 seeds acknowledged and in-flight deliveries from `latest.json` before attempting
-another broadcast. Read-only previews and status checks are safe during that wait.
+another broadcast. `--resume` rejects `latest.json` older than `--resume-max-age`
+(default `max(3 * --interval, 1800)` seconds, i.e., 30 minutes at the default
+180-second interval, using `written_at` or file mtime when absent) or skewed
+more than 60 seconds into the future; rerun without `--resume` to start a fresh
+run or pass `--resume-max-age` when intentionally resuming an older wait.
+Read-only previews and status checks are safe during that wait.
 
 ## Five-phase orderly set transfer
 

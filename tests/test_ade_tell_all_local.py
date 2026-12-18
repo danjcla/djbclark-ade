@@ -2081,4 +2081,149 @@ def test_quiet_resume_waits_for_unacknowledged_delivery_after_agents_idle(monkey
     assert vanished_report["pending"] == []
 
 
+def test_quiet_gate_waits_for_non_summarizer_helpers_and_excludes_only_herald_summarizer(
+    monkeypatch, tmp_path, capsys,
+):
+    herald_summarizer = ident(91)
+    herald_prelabel = ident(92)
+    helper_cases = [
+        ("handoff-writer", row(ident(93), "running", title="[Handoff writer]",
+                               labels={"baton-writer": "1", "paseo.parent-agent-id": LEAD})),
+        ("internal-flag", row(ident(94), "running", internal=True)),
+        ("internal-label", row(ident(95), "running", labels={"ade.internal": "1"})),
+        ("retired", row(ident(96), "running", labels={"ade.retired": "1"})),
+        ("herald-announcer", row(ident(97), "running", title="Herald announcer",
+                                 labels={"herald.role": "announcer", "paseo.parent-agent-id": LEAD})),
+    ]
+    monkeypatch.setattr(tell, "queue_message", lambda *_a: pytest.fail("unexpected quiet send to helper"))
+
+    for name, helper_row in helper_cases:
+        helper_id = helper_row["id"]
+        state_dir = tmp_path / name
+        state_dir.mkdir()
+        client = Daemon(
+            row(CALLER, "running"),
+            row(LEAD, "idle"),
+            row(herald_summarizer, "running", labels={"herald.role": "summarizer", "paseo.parent-agent-id": LEAD}),
+            row(herald_prelabel, "running", title="Herald summary", labels={"paseo.parent-agent-id": LEAD}),
+            dict(helper_row),
+        )
+        # While the non-summarizer helper is running, quiet must NOT declare complete (exit 2),
+        # must report it in running, and must exclude only Herald summarizers from running.
+        assert perform(monitor(client, Clock(), ("quiet", "--max-reports", "1")), state_dir) == 2
+        progress = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert progress["kind"] == "progress"
+        assert [entry["id"] for entry in progress["running"]] == [helper_id]
+        assert progress["pending"] == []
+
+        # Once the non-summarizer helper finishes, quiet completes (exit 0) even while
+        # Herald summarizers remain running.
+        client.agents[helper_id]["status"] = "idle"
+        assert perform(monitor(client, Clock(), ("quiet", "--max-reports", "1")), state_dir) == 0
+        complete = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert complete["kind"] == "complete"
+        assert complete["running"] == []
+        assert complete["pending"] == []
+
+
+def test_resume_enforces_freshness_bound_and_max_age(monkeypatch, tmp_path, capsys):
+    base_time = 1_800_000_000.0
+    now = [base_time]
+    monkeypatch.setattr(tell.time, "time", lambda: now[0])
+
+    client = Daemon(
+        row(CALLER, "running"),
+        row(LEAD, "idle"),
+        row(WORKER, "running", labels={"ade.lead": LEAD}),
+    )
+    sends = []
+
+    def send(_client, target, prompt, _env):
+        sends.append(target)
+        client.timeline[target] = [{"type": "assistant_message", "text": prompt.splitlines()[-1]}]
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", send)
+    monkeypatch.setattr(tell, "PaseoClient", lambda **_kw: client)
+    monkeypatch.setattr(tell, "resolve_paseo_agent_id", lambda: CALLER)
+
+    # Cycle 1 writes latest.json with written_at = base_time.
+    state_dir = tmp_path / "freshness"
+    state_dir.mkdir()
+    assert perform(monitor(client, Clock(), ("quiet", "--max-reports", "1")), state_dir) == 2
+    assert sends == [LEAD]
+    saved = json.loads((state_dir / tell.LATEST).read_text())
+    assert saved["written_at"] == int(base_time)
+    capsys.readouterr()
+
+    # Stale beyond default bound (max(3 * 180, 1800) = 1800s): rejected by --resume and --dry-run --resume.
+    now[0] = base_time + 1801.0
+    assert tell.main(["quiet", "--max-reports", "1", "--resume", "--state-dir", str(state_dir), "--json"]) == 1
+    err = capsys.readouterr().err
+    assert "too old to --resume" in err
+    assert "--resume-max-age" in err
+    assert sends == [LEAD]
+
+    assert tell.main(["quiet", "--resume", "--dry-run", "--state-dir", str(state_dir), "--json"]) == 1
+    assert "too old to --resume" in capsys.readouterr().err
+
+    # Larger --interval scales the default bound: 3 * 1000 = 3000s accepts age 2400s, rejects 3001s.
+    now[0] = base_time + 2400.0
+    assert tell.main(["quiet", "--resume", "--dry-run", "--interval", "1000",
+                      "--state-dir", str(state_dir), "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert set(plan["acknowledged"]) == {LEAD, WORKER}
+
+    now[0] = base_time + 3001.0
+    assert tell.main(["quiet", "--resume", "--dry-run", "--interval", "1000",
+                      "--state-dir", str(state_dir), "--json"]) == 1
+    assert "too old to --resume" in capsys.readouterr().err
+
+    # Explicit --resume-max-age overrides the default bound in both directions.
+    now[0] = base_time + 3600.0
+    assert tell.main(["quiet", "--resume", "--dry-run", "--resume-max-age", "7200",
+                      "--state-dir", str(state_dir), "--json"]) == 0
+    capsys.readouterr()
+
+    now[0] = base_time + 61.0
+    assert tell.main(["quiet", "--resume", "--dry-run", "--resume-max-age", "60",
+                      "--state-dir", str(state_dir), "--json"]) == 1
+    assert "too old to --resume" in capsys.readouterr().err
+
+    # Fresh within default bound (age 1799s): accepted and completes without duplicate send.
+    now[0] = base_time + 1799.0
+    client.agents[WORKER]["status"] = "idle"
+    assert perform(monitor(client, Clock(), ("quiet", "--max-reports", "1", "--resume")), state_dir) == 0
+    assert sends == [LEAD]
+    complete = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert complete["kind"] == "complete"
+    assert set(complete["acknowledged"]) == {LEAD, WORKER}
+
+    # Legacy latest.json without written_at falls back to file mtime.
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    legacy_file = legacy_dir / tell.LATEST
+    legacy_file.write_text(json.dumps({
+        "kind": "progress", "mode": "quiet", "server_id": "local-daemon", "caller": CALLER,
+        "deliveries": [{"target": LEAD, "covered": [LEAD], "message_id": "m-old", "status": "acknowledged"}],
+    }))
+    old_mtime = base_time - 3600.0
+    tell.os.utime(legacy_file, (old_mtime, old_mtime))
+    now[0] = base_time
+    assert tell.main(["quiet", "--resume", "--dry-run", "--state-dir", str(legacy_dir), "--json"]) == 1
+    assert "too old to --resume" in capsys.readouterr().err
+
+    # Timestamp far in the future (beyond clock skew limit) is also rejected.
+    future_dir = tmp_path / "future"
+    future_dir.mkdir()
+    (future_dir / tell.LATEST).write_text(json.dumps({
+        "kind": "progress", "mode": "quiet", "server_id": "local-daemon", "caller": CALLER,
+        "written_at": int(base_time + 300),
+        "deliveries": [{"target": LEAD, "covered": [LEAD], "message_id": "m-fut", "status": "acknowledged"}],
+    }))
+    assert tell.main(["quiet", "--resume", "--dry-run", "--state-dir", str(future_dir), "--json"]) == 1
+    assert "in the future" in capsys.readouterr().err
+
+
+
 

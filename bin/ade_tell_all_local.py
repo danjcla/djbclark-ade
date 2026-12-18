@@ -142,6 +142,17 @@ def assignment_owners(config, *, server=None):
 
 HERALD_HELPER_TITLE = "Herald summary"
 RESUMABLE_DELIVERY_STATUSES = {"acknowledged", "queued", "sent", "completed"}
+RESUME_MAX_AGE_INTERVALS = 3
+RESUME_MIN_MAX_AGE_SECONDS = 1800.0
+RESUME_FUTURE_SKEW_SECONDS = 60.0
+
+
+def resume_max_age_seconds(args):
+    explicit = getattr(args, "resume_max_age", None)
+    if explicit is not None:
+        return float(explicit)
+    interval = float(getattr(args, "interval", 180) or 180)
+    return max(RESUME_MAX_AGE_INTERVALS * interval, RESUME_MIN_MAX_AGE_SECONDS)
 
 
 def _row_labels(row):
@@ -633,15 +644,48 @@ class Delivery:
     ack_sender: str = ""
 
 
-def load_resume_deliveries(directory_fd, *, mode, server=None, leads=(), message_sha256="", fleet=False):
+def load_resume_deliveries(
+    directory_fd,
+    *,
+    mode,
+    server=None,
+    leads=(),
+    message_sha256="",
+    fleet=False,
+    max_age=RESUME_MIN_MAX_AGE_SECONDS,
+    now=None,
+):
     """Read and validate acknowledged/in-flight deliveries from latest.json for --resume."""
     empty = {} if fleet else []
     try:
-        saved = bounded_json(LATEST, MAX_MANIFEST, dir_fd=directory_fd)
+        saved, file_stat = _bounded_json_with_stat(LATEST, MAX_MANIFEST, dir_fd=directory_fd)
     except FileNotFoundError:
         return empty
     except ValueError:
         return empty
+    current_time = time.time() if now is None else float(now)
+    if "written_at" in saved:
+        written_at = saved["written_at"]
+        if (isinstance(written_at, bool)
+                or not isinstance(written_at, (int, float))
+                or not math.isfinite(written_at)):
+            raise ValueError(
+                "latest.json has an invalid written_at timestamp; rerun without --resume to start fresh"
+            )
+        recorded_at = float(written_at)
+    else:
+        recorded_at = float(file_stat.st_mtime)
+    age = current_time - recorded_at
+    if age < -RESUME_FUTURE_SKEW_SECONDS:
+        raise ValueError(
+            f"latest.json timestamp is {-age:.0f}s in the future "
+            f"(skew limit {int(RESUME_FUTURE_SKEW_SECONDS)}s); rerun without --resume to start fresh"
+        )
+    if age > max_age:
+        raise ValueError(
+            f"latest.json is too old to --resume (age {int(age)}s > max {int(max_age)}s); "
+            "rerun without --resume to start fresh or raise --resume-max-age"
+        )
     if saved.get("mode") != mode:
         return empty
     if fleet:
@@ -882,7 +926,7 @@ def server_id(value):
     return value
 
 
-def bounded_regular(path, limit, *, dir_fd=None):
+def _bounded_regular_with_stat(path, limit, *, dir_fd=None):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(path, flags, dir_fd=dir_fd), "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -891,13 +935,24 @@ def bounded_regular(path, limit, *, dir_fd=None):
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError("JSON file exceeded the read limit")
+    return data, info
+
+
+def bounded_regular(path, limit, *, dir_fd=None):
+    data, _ = _bounded_regular_with_stat(path, limit, dir_fd=dir_fd)
     return data
 
 
-def bounded_json(path, limit, *, dir_fd=None):
-    value = json.loads(bounded_regular(path, limit, dir_fd=dir_fd))
+def _bounded_json_with_stat(path, limit, *, dir_fd=None):
+    data, info = _bounded_regular_with_stat(path, limit, dir_fd=dir_fd)
+    value = json.loads(data)
     if not isinstance(value, dict):
         raise ValueError("expected a JSON object")
+    return value, info
+
+
+def bounded_json(path, limit, *, dir_fd=None):
+    value, _ = _bounded_json_with_stat(path, limit, dir_fd=dir_fd)
     return value
 
 
@@ -1805,6 +1860,7 @@ class Monitor:
             leads=self.args.lead,
             message_sha256=message_digest(getattr(self.args, "message", None)),
             fleet=False,
+            max_age=resume_max_age_seconds(self.args),
         )
         self.seed_deliveries(deliveries)
 
@@ -1874,11 +1930,11 @@ class Monitor:
                     self.initial_scope = set(scope)
         else:
             scope = self.snapshot.agents.keys()
+        # Only Herald summarizers (excluded in Snapshot.read) bypass the quiet gate;
+        # other running helpers (Handoff-writer, internal, retired, non-summarizer Herald) still block quiet.
         self.running = {
             ident for ident in scope
-            if ident != caller
-            and self.snapshot.status(ident) in ACTIVE
-            and not helper_reason(self.snapshot.agents[ident], _row_labels(self.snapshot.agents[ident]))
+            if ident != caller and self.snapshot.status(ident) in ACTIVE
         }
         if idle_only:
             if not self.initialized:
@@ -2142,6 +2198,7 @@ class Monitor:
         payload = {
             "kind": kind, "mode": mode_name,
             "server_id": self.server, "caller": self.caller,
+            "written_at": int(time.time()),
             "elapsed_seconds": round(self.clock() - start, 2),
             "report": number, "max_reports": getattr(self.args, "max_reports", 0),
             "interval_seconds": getattr(self.args, "interval", 0),
@@ -2302,6 +2359,7 @@ class FleetIdleSweep:
             mode="idle",
             message_sha256=message_digest(getattr(self.args, "message", None)),
             fleet=True,
+            max_age=resume_max_age_seconds(self.args),
         )
         for server, (_, monitor) in self.monitors.items():
             if server in by_server:
@@ -2336,6 +2394,7 @@ class FleetIdleSweep:
 
     def report(self, kind, number, start, *, diagnose=False, writers=None):
         combined = {"kind": kind, "mode": "idle", "scope": "fleet", "caller": self.caller,
+                    "written_at": int(time.time()),
                     "report": number,
                     "elapsed_seconds": round(self.clock() - start, 2),
                     "interval_seconds": self.args.interval, "max_reports": self.args.max_reports,
@@ -2484,7 +2543,11 @@ def parse_args(argv):
             command.add_argument("--max-reports", type=reports, default=3)
             command.add_argument("--poll-seconds", type=positive, default=5)
             command.add_argument("--resume", action="store_true",
-                                 help="seed acknowledged and in-flight deliveries from latest.json")
+                                 help="seed acknowledged and in-flight deliveries from latest.json "
+                                      "(rejects state older than --resume-max-age, default max(3 * --interval, 1800)s)")
+            command.add_argument("--resume-max-age", type=positive, default=None,
+                                 help="maximum age in seconds of latest.json accepted by --resume "
+                                      "(default: max(3 * --interval, 1800))")
     reset = subcommands.add_parser("reset-plan-mode", help="clear Plan Mode on one verified idle local Codex tab")
     reset.add_argument("agent", type=lead_argument)
     reset.add_argument("--json", action="store_true")
