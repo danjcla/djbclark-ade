@@ -1299,6 +1299,36 @@ GLOBAL_CARRIED_VALUE = frozenset({"--namespace", "--super-prefix"})
 GLOBAL_CARRIED_FLAG = frozenset(GLOBAL_FLAG - {"--no-pager", "-P", "-p", "--paginate"})
 
 
+_KEY_ALPHA = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+_KEY_CHAR = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-")
+_C_SPACE = " \t\n\r\v\f"
+_INT_MAX = (1 << 31) - 1
+
+
+def _parse_config_key(key: str) -> Optional[str]:
+    """Git's git_config_parse_key_1 (config.c): validate and canonicalise a config key, or return None.
+    Git splits at the LAST `.` (section[.subsection] vs variable), rejects keys with no section (`dot <= 0`,
+    covering empty keys, `a b`, `.`, `.x`), requires the variable to start with an ASCII letter followed by
+    ASCII alphanumeric or `-`, requires every section character before any first `.` to be ASCII alphanumeric
+    or `-`, and rejects newlines (and NUL) in subsections. Section and variable are ASCII-lowercased;
+    subsections keep their exact bytes (no backslash unescaping on CLI/env keys)."""
+    dot = key.rfind(".")
+    if dot <= 0:
+        return None
+    var = key[dot + 1:]
+    if not var or var[0] not in _KEY_ALPHA or any(c not in _KEY_CHAR for c in var[1:]):
+        return None
+    base = key[:dot]
+    sec, sub_dot, sub = base.partition(".")
+    if any(c not in _KEY_CHAR for c in sec):
+        return None
+    if sub_dot:
+        if "\n" in sub or "\x00" in sub:
+            return None
+        return f"{sec.lower()}.{sub}.{var.lower()}"
+    return f"{sec.lower()}.{var.lower()}"
+
+
 def _ckey(key: str) -> str:
     """git lower-cases a config key's section and variable name, never its subsection."""
     first, dot, rest = key.partition(".")
@@ -1350,17 +1380,48 @@ class GitCall:
 _CONFIG_FILE_ENV = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG")
 
 
-def _env_count_config(env: dict[str, str]) -> list[tuple[str, str]]:
-    """Config git reads from GIT_CONFIG_COUNT/KEY_n/VALUE_n."""
+def _parse_config_count(raw: str) -> Optional[int]:
+    """Git's GIT_CONFIG_COUNT parsing (strtoul base 10, <= INT_MAX): empty string is 0 (N1);
+    leading C whitespace and optional '+' (or '-' on zero) are accepted; trailing junk,
+    underscores, hex, negative non-zero values and overflow are refused (None)."""
+    if raw == "":
+        return 0
+    s = raw.lstrip(_C_SPACE)
+    if not s:
+        return None
+    neg = False
+    if s[0] in "+-":
+        neg = s[0] == "-"
+        s = s[1:]
+    if not s or not s.isascii() or not s.isdigit():
+        return None
+    digits = s.lstrip("0") or "0"
+    if neg:
+        return 0 if digits == "0" else None
+    if len(digits) > 10:
+        return None
+    n = int(digits)
+    return n if n <= _INT_MAX else None
+
+
+def _env_count_config(env: dict[str, str]) -> Optional[list[tuple[str, str]]]:
+    """Config git reads from GIT_CONFIG_COUNT/KEY_n/VALUE_n, or None when git aborts on a bad count/pair/key."""
+    raw = env.get("GIT_CONFIG_COUNT")
+    if raw is None:
+        return []
+    count = _parse_config_count(raw)
+    if count is None or count > len(env):      # every KEY_n is a variable of `env`: len(env) bounds the pairs exactly
+        return None
     out: list[tuple[str, str]] = []
-    try:
-        count = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
-    except ValueError:
-        count = 0
-    for n in range(max(0, min(count, len(env)))):      # every KEY_n is a variable of `env`: len(env) bounds the pairs exactly
+    for n in range(count):
         k = env.get(f"GIT_CONFIG_KEY_{n}")
-        if k:
-            out.append((_ckey(k), env.get(f"GIT_CONFIG_VALUE_{n}", "")))
+        v = env.get(f"GIT_CONFIG_VALUE_{n}")
+        if k is None or v is None:
+            return None
+        canon = _parse_config_key(k)
+        if canon is None:
+            return None
+        out.append((canon, v))
     return out
 
 
@@ -1412,10 +1473,8 @@ def _parse_config_parameters(params: str) -> Optional[list[tuple[str, str]]]:
     splits the dequoted string at the FIRST `=` and keeps later ones in the value. `key`, `key=`, and `key=` followed
     by whitespace are the same implicit boolean, and what follows the whitespace is a NEW entry — never the previous
     entry's value (`'ade.flag'= 'ade.x'='foo'` is two entries, measured against git 2.56). Unquoted keys or values,
-    adjacent quoted strings and trailing junk are git's `bogus format`, after which git runs nothing at all. None
-    means bogus. Key VALIDITY is deliberately not ported: git refuses a run whose key has no section (`a b`) or an
-    invalid one (`a.b=c`) and this returns the entry anyway, exactly as the `-c` path has always done (measured
-    2026-10-30; filed as djbclark-ade#158 M2). It cannot hide config from the guard — git runs nothing in that case."""
+    adjacent quoted strings, trailing junk and invalid config keys (validated by `_parse_config_key`, djbclark-ade#158
+    M2) all abort git before it runs anything, and return None."""
     out: list[tuple[str, str]] = []
     i, n = 0, len(params)
     # git's loop is `while (cur && *cur)` and it skips NO whitespace before the first entry: an empty transport is
@@ -1449,18 +1508,27 @@ def _parse_config_parameters(params: str) -> Optional[list[tuple[str, str]]]:
             return None
         if i < n and params[i] not in _GIT_SPACE:      # a quoted value must be followed by whitespace or the end
             return None
-        out.append((_ckey(key), value))
+        canon = _parse_config_key(key)
+        if canon is None:
+            return None
+        out.append((canon, value))
         while i < n and params[i] in _GIT_SPACE:
             i += 1
     return out
 
 
-def _env_config(env: dict[str, str]) -> list[tuple[str, str]]:
-    """Config git reads from the environment: GIT_CONFIG_COUNT/KEY_n/VALUE_n, then GIT_CONFIG_PARAMETERS."""
+def _env_config(env: dict[str, str]) -> Optional[list[tuple[str, str]]]:
+    """Config git reads from the environment: GIT_CONFIG_COUNT/KEY_n/VALUE_n, then GIT_CONFIG_PARAMETERS.
+    Returns None when either transport is malformed or carries an invalid key (git aborts and runs nothing)."""
     out = _env_count_config(env)
+    if out is None:
+        return None
     params = env.get("GIT_CONFIG_PARAMETERS", "")
     if params:
-        out.extend(_parse_config_parameters(params) or [])
+        parsed = _parse_config_parameters(params)
+        if parsed is None:
+            return None
+        out.extend(parsed)
     return out
 
 
@@ -1473,7 +1541,9 @@ def parse_git_argv(argv: Sequence[str], cwd: str, env: Optional[dict[str, str]] 
     cur = cwd
     gitdir: Optional[str] = env.get("GIT_DIR") or None
     worktree: Optional[str] = env.get("GIT_WORK_TREE") or None
-    config = _env_config(env)
+    env_cfg = _env_config(env)
+    config_invalid = env_cfg is None
+    config: list[tuple[str, str]] = [] if config_invalid else env_cfg
     gopts: list[str] = []
     touched: list[str] = []
     problem = ""
@@ -1492,7 +1562,11 @@ def parse_git_argv(argv: Sequence[str], cwd: str, env: Optional[dict[str, str]] 
             i += 2
         elif a == "-c":
             k, e, v = argv[i + 1].partition("=")
-            config.append((_ckey(k), v if e else "true"))
+            canon = _parse_config_key(k)
+            if canon is None:
+                config_invalid = True
+            elif not config_invalid:
+                config.append((canon, v if e else "true"))
             i += 2
         elif a in ("--git-dir", "--work-tree") or name in ("--git-dir", "--work-tree") and eq:
             v = val if eq else argv[i + 1]
@@ -1503,8 +1577,12 @@ def parse_git_argv(argv: Sequence[str], cwd: str, env: Optional[dict[str, str]] 
             i += 1 if eq else 2
         elif a == "--config-env" or name == "--config-env" and eq:
             spec = val if eq else argv[i + 1]
-            k, _, var = spec.partition("=")
-            config.append((_ckey(k), env.get(var, "")))
+            k, eq2, var = spec.rpartition("=")
+            canon = _parse_config_key(k) if eq2 else None
+            if canon is None or not var or var not in env:
+                config_invalid = True
+            elif not config_invalid:
+                config.append((canon, env[var]))
             i += 1 if eq else 2
         elif a in GLOBAL_CARRIED_VALUE and i + 1 < n:
             gopts += [a, argv[i + 1]]
@@ -1527,6 +1605,8 @@ def parse_git_argv(argv: Sequence[str], cwd: str, env: Optional[dict[str, str]] 
             break
         else:
             break
+    if config_invalid:
+        config = []
     sub = argv[i] if i < n and not problem else ""
     rest = list(argv[i + 1:]) if sub else []
     call = GitCall(cur, gitdir, sub, rest, config, worktree, i,
@@ -2699,7 +2779,7 @@ ACP_RUN_IDENTITY_COMMAND_KEY = "hook.acp-run-identity.command"
 
 
 def _acp_run_guard_path() -> str:
-    return os.path.realpath(str(Path.home() / ".cache/acp-run/git-identity-guard.sh"))
+    return str(Path.home() / ".cache/acp-run/git-identity-guard.sh")
 
 
 def _acp_run_pair(k: str, v: str) -> bool:
@@ -2713,15 +2793,17 @@ def _acp_run_pair(k: str, v: str) -> bool:
         return False
     # The shell executes the command before path resolution: lexical ../ cleanup
     # must not turn a command substitution or shell operator into an exempt path.
-    expected = {str(Path.home() / ".cache/acp-run/git-identity-guard.sh"), _acp_run_guard_path()}
-    return (len(argv) == 1 and argv[0] in expected
+    # Compare against the literal guard path (no realpath), so a symlink pointing
+    # at the guard script is never exempt (L2, djbclark-ade#158).
+    expected = _acp_run_guard_path()
+    return (len(argv) == 1 and argv[0] == expected
             and os.path.normpath(argv[0]) == argv[0] and v == shlex.quote(argv[0]))
 
 
 def _unexempted_config(call: GitCall, env: dict[str, str]) -> list[tuple[str, str]]:
     """Spend exact ACP pairs from environment config once; command-line copies stay judged."""
     budget: dict[tuple[str, str], int] = {}
-    for k, v in _env_config(env):
+    for k, v in (_env_config(env) or ()):
         if _acp_run_pair(k, v):
             budget[(k, v)] = budget.get((k, v), 0) + 1
     out: list[tuple[str, str]] = []
