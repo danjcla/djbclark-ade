@@ -121,26 +121,36 @@ exit `2` errors) describing:
   argv, logs, or temp files) with `len` + `sha8` reporting only and automatic post-flight
   readback digest verification.
   - Every prompt displays the destination vault target (`backend`, `profile`, `provider`,
-    and `cwd`) before accepting input.
+    and `cwd`) before accepting input; when `provider` is omitted on `secretspec`, the
+    prompt notes that SecretSpec resolves the provider from `<cwd>/secretspec.toml` (or
+    user config).
   - Manifest-supplied `file_path` entries require explicit `[y/N]` operator confirmation
-    before the file is opened or stored (declining or EOF exits `4`).
-  - `secretspec` `provider` values are restricted to approved vault providers (`keyring`,
-    `onepassword`, `1password`, `bitwarden`, `lastpass`, `vault`, `pass`, `gopass`,
-    `aws-secrets-manager`, `gcp-secret-manager`, `azure-key-vault`); plaintext/file/URI
-    providers such as `dotenv://...`, `dotenv`, `file://...`, and `env` are refused with
-    exit `2`.
-  - `sudo-secretspec` only supports `profile: "default"` and does not accept `provider`
-    overrides (manifests setting a non-default `profile` or `provider` for
-    `sudo-secretspec` are rejected with exit `2`; use `backend: "secretspec"` for
-    multi-profile or explicit vault providers).
+    with quoted path display before the file is opened or stored (declining or EOF exits
+    `4`); manifest paths (`file_path`, `cwd`, `path`, `declarations_file`) containing
+    control characters (`\x00-\x1f`, `\x7f`, C1) or Unicode format/bidi characters (e.g.,
+    U+202E) are rejected with exit `2`.
+  - `secretspec` `provider` values are restricted to verified bare vault provider names
+    from SecretSpec's provider catalog (`keyring`, `onepassword`, `lastpass`, `pass`,
+    `gopass`, `protonpass`, `passbolt`, `keeper`, `doppler`, `vault`, `openbao`, `bw`,
+    `bws`, `awssm`, `awsps`, `gcsm`, `akv`, `scaleway`, `setec`, `infisical`). Bare
+    names only are accepted — URI spellings (`onepassword://vault`, `dotenv://...`) and
+    plaintext/file/env providers (`dotenv`, `file`, `env`, `null`) are refused with exit
+    `2` (configure URI-scoped aliases in `secretspec.toml` or omit `provider`).
+  - `sudo-secretspec` read/write operations (`secrets`, `secret_present`, and
+    `secretspec` defaults) support `profile: "default"` only and do not accept `provider`
+    overrides (rejected with exit `2`; use `backend: "secretspec"` for multi-profile
+    writes or explicit vault providers). Read-only `preflight` `secret_declared` checks
+    on `sudo-secretspec` may specify any profile because `export-declarations` returns
+    all profiles.
 - `steps`: optional non-secret local steps executed with argv lists only (never
   `shell=True`).
 - `postflight`: independent post-flight measurements (`secret_present`, `file_mode`,
   `path_exists`, `command`) mapped to exit `7` on failure.
 - `notify`: optional `agent_id` (canonical UUID) or `repo` (resolved strictly via
-  `bin/ade-lead-of get <repo> --json` requiring `verified: true`) for
+  `bin/ade-lead-of get <repo> --json` requiring `verified: true`, matching `repo`,
+  `state: "live"`, and canonical UUID `lead`) for
   `paseo send --json --no-wait --behavior queue` carrying non-secret measurements only
-  and verifying the JSON receipt (`.status`).
+  and verifying the top-level JSON receipt `.status`.
 
 Key runtime guarantees:
 
@@ -153,9 +163,10 @@ Key runtime guarantees:
   success and on post-validation runtime failures in live mode (recording `exit_code`,
   `phase`, and `notified`; skipped in `--dry-run` and on CLI/manifest validation errors).
 - `bin/ade-operator-run` rejects manifests that are group/world-writable, symlinked,
-  exceed size/depth/node limits, contain forbidden secret-bearing keys (`value`,
-  `secret`, `token`, `password`, `pem`, etc.), or embed secret-like literals (PEM keys,
-  PATs, API key prefixes, NATS seeds, Bearer tokens).
+  exceed size/depth/node limits, contain control/bidi characters in paths, contain
+  forbidden secret-bearing keys (`value`, `secret`, `token`, `password`, `pem`, etc.),
+  or embed secret-like literals (PEM keys, PATs, API key prefixes, NATS seeds, Bearer
+  tokens).
 - Fake CLIs for offline tests can be injected explicitly via `--sudo-secretspec-bin`,
   `--secretspec-bin`, `--paseo-bin`, `--lead-of-bin` (or the corresponding
   `ADE_OPERATOR_*_BIN` environment variables) without mutating `PATH`.

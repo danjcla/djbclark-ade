@@ -20,8 +20,11 @@ Notes:
     `secret_present`, `skip_if_present`), manifest `file_path` reads, subprocess
     commands/steps, notifications, and report writes so it never triggers Touch ID /
     `sudo-ask` or mutates state.
-  - `sudo-secretspec` only supports `profile="default"` and does not accept `provider`
-    overrides (use `backend="secretspec"` for multi-profile or explicit vault providers).
+  - `sudo-secretspec` read/write operations (`secrets`, `secret_present`) support
+    `profile="default"` only and do not accept `provider` overrides (use
+    `backend="secretspec"` for multi-profile writes or explicit vault providers;
+    read-only `preflight` `secret_declared` checks may specify any profile because
+    `export-declarations` returns all profiles).
   - `--report-json` writes an atomic private (`0600`) non-secret JSON report on success
     and on post-validation runtime failures in live mode (skipped in `--dry-run` and on
     CLI/manifest validation errors).
@@ -59,6 +62,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Callable, NoReturn, Sequence
+import unicodedata
 import uuid
 
 try:
@@ -96,20 +100,30 @@ _VALID_SOURCES = frozenset({"getpass", "file_base64", "file"})
 _VALID_PREFLIGHT_KINDS = frozenset({"binary", "path_exists", "secret_declared", "secret_present", "command"})
 _VALID_POSTFLIGHT_KINDS = frozenset({"secret_present", "file_mode", "path_exists", "command"})
 
-# Only safe vault-backed secretspec providers are allowed; plaintext/file/URI providers
-# (such as `dotenv://...`, `dotenv`, `file://...`, `env`) are refused fail-closed.
+# Only verified encrypted-at-rest read/write vault providers from SecretSpec's provider catalog
+# (bare scheme names only — no URIs such as `onepassword://vault` or `dotenv://...`) are allowed.
+# Plaintext/file/env/null providers (`dotenv`, `file`, `env`, `null`) are refused fail-closed.
 _ALLOWED_PROVIDERS = frozenset({
     "keyring",
     "onepassword",
-    "1password",
-    "bitwarden",
     "lastpass",
-    "vault",
     "pass",
     "gopass",
-    "aws-secrets-manager",
-    "gcp-secret-manager",
-    "azure-key-vault",
+    "protonpass",
+    "passbolt",
+    "keeper",
+    "doppler",
+    "vault",
+    "openbao",
+    "bw",
+    "bws",
+    "awssm",
+    "awsps",
+    "gcsm",
+    "akv",
+    "scaleway",
+    "setec",
+    "infisical",
 })
 
 _SECRET_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
@@ -291,8 +305,31 @@ def _is_strict_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _is_unsafe_display_char(ch: str) -> bool:
+    """True for ASCII/C1 control characters, Unicode format/bidi characters (Cf), and line/paragraph separators."""
+    code = ord(ch)
+    if code < 32 or code == 127:
+        return True
+    return unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
+
+
+def _contains_unsafe_display_chars(text: str) -> bool:
+    return any(_is_unsafe_display_char(ch) for ch in text)
+
+
+def _safe_display_path(path: str | Path) -> str:
+    """Quote a path with repr() and escape any remaining control or Unicode format/bidi characters."""
+    quoted = repr(str(path))
+    if not _contains_unsafe_display_chars(quoted):
+        return quoted
+    return "".join(f"\\u{ord(ch):04x}" if _is_unsafe_display_char(ch) else ch for ch in quoted)
+
+
 def _sanitize_text(text: str) -> str:
-    return _CTRL_RE.sub(" ", text).strip()
+    cleaned = _CTRL_RE.sub(" ", text)
+    if _contains_unsafe_display_chars(cleaned):
+        cleaned = "".join(" " if _is_unsafe_display_char(ch) else ch for ch in cleaned)
+    return cleaned.strip()
 
 
 def _validate_secret_name(name: Any, *, where: str = "secret name") -> str:
@@ -315,9 +352,10 @@ def _validate_provider(provider: Any, *, where: str = "provider") -> str:
         raise StepError(
             EXIT_USAGE,
             f"invalid or disallowed {where}: {provider!r} "
-            f"(plaintext/file/URI providers such as dotenv:// are disallowed; "
+            f"(only bare SecretSpec vault provider names are allowed; URIs such as onepassword://vault or dotenv:// "
+            f"and plaintext/file/env providers are disallowed; "
             f"allowed vault providers: {', '.join(sorted(_ALLOWED_PROVIDERS))})",
-            fix="use an approved vault provider such as 'keyring' or omit provider to use the vault default",
+            fix="use an approved bare vault provider such as 'keyring' or omit provider to use secretspec.toml/user defaults",
         )
     return provider
 
@@ -328,10 +366,17 @@ def _validate_backend(backend: Any, *, where: str = "backend") -> str:
     return backend
 
 
-def _validate_backend_options(backend: str, profile: str, provider: str | None, *, where: str) -> None:
-    """Enforce backend-specific constraints (sudo-secretspec supports default profile only and no provider override)."""
+def _validate_backend_options(
+    backend: str,
+    profile: str,
+    provider: str | None,
+    *,
+    where: str,
+    allow_nondefault_profile: bool = False,
+) -> None:
+    """Enforce backend-specific constraints (sudo-secretspec get/set support default profile only and no provider override)."""
     if backend == "sudo-secretspec":
-        if profile != "default":
+        if profile != "default" and not allow_nondefault_profile:
             raise StepError(
                 EXIT_USAGE,
                 f"{where}: sudo-secretspec backend only supports profile='default' (got {profile!r}); "
@@ -354,11 +399,12 @@ def _resolve_item_backend_profile_provider(
     default_provider: str | None,
     where: str,
     allow_provider: bool = True,
+    allow_nondefault_profile: bool = False,
 ) -> tuple[str, str, str | None]:
     backend = _validate_backend(item.get("backend", default_backend), where=f"{where}.backend")
     if item.get("profile") is not None:
         profile = _validate_profile(item["profile"], where=f"{where}.profile")
-    elif backend == "sudo-secretspec" and default_backend != "sudo-secretspec":
+    elif backend == "sudo-secretspec" and default_backend != "sudo-secretspec" and not allow_nondefault_profile:
         profile = "default"
     else:
         profile = default_profile
@@ -373,7 +419,13 @@ def _resolve_item_backend_profile_provider(
     else:
         provider = None
 
-    _validate_backend_options(backend, profile, provider, where=where)
+    _validate_backend_options(
+        backend,
+        profile,
+        provider,
+        where=where,
+        allow_nondefault_profile=allow_nondefault_profile,
+    )
     return backend, profile, provider
 
 
@@ -618,7 +670,19 @@ def _normalize_optional_path(val: Any, *, where: str) -> str | None:
     if val is None:
         return None
     text = _validate_nonempty_str(val, where=where)
-    return str(Path(text).expanduser())
+    if _contains_unsafe_display_chars(text):
+        raise StepError(
+            EXIT_USAGE,
+            f"{where} must not contain control or Unicode format/bidi characters",
+            fix=f"remove control or hidden Unicode format characters from {where}",
+        )
+    normalized = str(Path(text).expanduser())
+    if _contains_unsafe_display_chars(normalized):
+        raise StepError(
+            EXIT_USAGE,
+            f"{where} expanded to a path containing control or Unicode format/bidi characters",
+        )
+    return normalized
 
 
 def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIMEOUT_SEC) -> dict[str, Any]:
@@ -712,7 +776,13 @@ def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIM
         fix = _sanitize_text(_validate_nonempty_str(item["fix"], where=f"{where}.fix")) if item.get("fix") is not None else None
         norm: dict[str, Any] = {"kind": kind, "label": label, "fix": fix}
         if kind == "binary":
-            norm["name"] = _validate_nonempty_str(item.get("name"), where=f"{where}.name")
+            bin_name = _validate_nonempty_str(item.get("name"), where=f"{where}.name")
+            if _contains_unsafe_display_chars(bin_name):
+                raise StepError(
+                    EXIT_USAGE,
+                    f"{where}.name must not contain control or Unicode format/bidi characters",
+                )
+            norm["name"] = bin_name
         elif kind == "path_exists":
             norm["path"] = _normalize_optional_path(item.get("path"), where=f"{where}.path")
             if norm["path"] is None:
@@ -738,6 +808,7 @@ def load_and_validate_manifest(path: Path, *, default_timeout: int = DEFAULT_TIM
                 default_provider=default_provider,
                 where=where,
                 allow_provider=False,
+                allow_nondefault_profile=True,
             )
             norm["cwd"] = _normalize_optional_path(item.get("cwd"), where=f"{where}.cwd") or default_cwd
             norm["declarations_file"] = (
@@ -1419,12 +1490,20 @@ def _format_vault_target(spec: dict[str, Any]) -> str:
     backend = spec["backend"]
     if backend == "sudo-secretspec":
         return "sudo-secretspec (profile=default)"
+    cwd = spec.get("cwd")
+    provider = spec.get("provider")
+    if provider:
+        provider_desc = provider
+    elif cwd:
+        provider_desc = f"default (from {_safe_display_path(Path(cwd) / 'secretspec.toml')} or user config)"
+    else:
+        provider_desc = "default (from ./secretspec.toml or user config)"
     parts = [
         f"profile={spec['profile']}",
-        f"provider={spec.get('provider') or 'default'}",
+        f"provider={provider_desc}",
     ]
-    if spec.get("cwd"):
-        parts.append(f"cwd={spec['cwd']}")
+    if cwd:
+        parts.append(f"cwd={_safe_display_path(cwd)}")
     return f"secretspec ({', '.join(parts)})"
 
 
@@ -1496,9 +1575,17 @@ def read_secret_from_file(
             )
         file_path = Path(cleaned).expanduser()
     else:
-        file_path = Path(raw_path).expanduser()
+        raw_str = str(raw_path)
+        file_path = Path(raw_str).expanduser()
+        if _contains_unsafe_display_chars(raw_str) or _contains_unsafe_display_chars(str(file_path)):
+            raise StepError(
+                EXIT_USAGE,
+                f"manifest file_path for {name} must not contain control or Unicode format/bidi characters",
+                phase="secrets",
+            )
+        safe_path = _safe_display_path(file_path)
         confirm_prompt = (
-            f"Confirm reading file {file_path} ({spec['source']}) "
+            f"Confirm reading file {safe_path} ({spec['source']}) "
             f"to store as {name} -> {target_desc}? [y/N]: "
         )
         try:
@@ -1511,11 +1598,11 @@ def read_secret_from_file(
             ) from None
         if reply.strip().lower() not in ("y", "yes"):
             if spec["optional"]:
-                say(f"  skipped optional secret {name} (operator declined reading {file_path})")
+                say(f"  skipped optional secret {name} (operator declined reading {safe_path})")
                 return None
             raise StepError(
                 EXIT_CANCELLED,
-                f"operator declined reading manifest file_path {file_path} for {name}",
+                f"operator declined reading manifest file_path {safe_path} for {name}",
                 phase="secrets",
             )
 
@@ -1529,7 +1616,7 @@ def read_secret_from_file(
     if not raw_bytes:
         raise StepError(
             EXIT_USAGE,
-            f"source file for {name} is empty ({file_path})",
+            f"source file for {name} is empty ({_safe_display_path(file_path)})",
             phase="secrets",
         )
     if encode_base64:
@@ -1865,7 +1952,7 @@ def run_secrets(
             skip_note = "; skip_if_present check skipped in dry-run" if spec["skip_if_present"] else ""
             if source in ("file_base64", "file") and spec["file_path"] is not None:
                 say(
-                    f"  [dry-run] would confirm reading {spec['file_path']} ({source}) and store "
+                    f"  [dry-run] would confirm reading {_safe_display_path(spec['file_path'])} ({source}) and store "
                     f"{name} -> {target_desc} (stdin only{skip_note})"
                 )
             else:
@@ -2138,10 +2225,10 @@ def resolve_notify_agent(manifest: dict[str, Any], config: RunnerConfig) -> str 
     if data.get("verified") is not True:
         say(f"  warning: ade-lead-of get {repo} --json did not return a verified live lead; skipped notification")
         return None
-    if data.get("repo") is not None and data.get("repo") != repo:
-        say(f"  warning: ade-lead-of get {repo} --json returned mismatched repo; skipped notification")
+    if data.get("repo") != repo:
+        say(f"  warning: ade-lead-of get {repo} --json returned missing or mismatched repo; skipped notification")
         return None
-    if data.get("state") in ("archived", "gone"):
+    if data.get("state") != "live":
         say(f"  warning: ade-lead-of get {repo} --json returned non-live state {data.get('state')!r}; skipped notification")
         return None
     raw_lead = data.get("lead")
@@ -2156,7 +2243,7 @@ def resolve_notify_agent(manifest: dict[str, Any], config: RunnerConfig) -> str 
 
 
 def _parse_paseo_send_status(raw_stdout: str | None) -> str | None:
-    """Extract the `.status` string from a `paseo send --json` receipt, or None if invalid/missing."""
+    """Extract the top-level `.status` string from a `paseo send --json` receipt, or None if invalid/missing."""
     text = (raw_stdout or "").strip()
     if not text or len(text.encode("utf-8", errors="replace")) > MAX_MANIFEST_BYTES:
         return None
@@ -2165,8 +2252,6 @@ def _parse_paseo_send_status(raw_stdout: str | None) -> str | None:
         parsed = json.loads(text)
     except (StepError, ValueError, RecursionError):
         return None
-    if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
-        parsed = parsed["data"]
     if not isinstance(parsed, dict):
         return None
     status = parsed.get("status")
