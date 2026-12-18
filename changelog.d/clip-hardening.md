@@ -1,0 +1,2 @@
+### Security
+- **ADE NATS clipboard relay hardening (`ADE_CLIP_V1` + `CoordDaemon`):** enforce `checkClipStream` (including `sealed: false`) at runtime on `clip publish`, `clip pull`, `clip ack`, and `clip status`; enforce daemon-side enrolled-owner authorization on `clip pull` and `clip ack` instead of relying on client-side checks; drop the caller-supplied `seq` deletion fallback in `clip ack`; guard `ade-clip-recv` with a per-role non-blocking `flock` against concurrent replay races; cap clip TTL at 120 s; and document shared-token and crash-recovery bounds (#PR)
