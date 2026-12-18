@@ -2355,3 +2355,170 @@ def test_issue_1039_live_brace_and_param_expansion_budget_fails_closed(env, monk
         hook._DEADLINE[0] = float("inf")
 
 
+def test_issue_1039_git_extension_pathspecs_over_500_files_allowed(env):
+    """Lead adversary F1: promoted extension pathspecs (`:*.py`, `:(glob)**/*.py`, `:*.md`, `*.py`)
+    cannot overlap any deny rule in a project tree and must not hit MAX_GLOB_HITS (500)."""
+    src = env["proj"] / "src"
+    docs = env["proj"] / "docs"
+    sub = env["proj"] / "sub"
+    src.mkdir()
+    docs.mkdir()
+    sub.mkdir()
+    for idx in range(560):
+        (src / f"m{idx}.py").write_text("x = 1\n")
+        (docs / f"d{idx}.md").write_text("hi\n")
+    (sub / "server.key").write_text("PRIVATE\n")
+    (sub / ".env").write_text("FAKE=1\n")
+
+    for cmd in [
+        "git grep -n foo -- ':*.py'",
+        "git ls-files ':*.py'",
+        "git ls-files -- ':(glob)**/*.py'",
+        "git grep -n foo -- ':(glob)**/*.py'",
+        "git log --oneline -3 -- ':*.md'",
+        "git grep -n foo -- '*.py'",
+        "git diff -- '*.py'",
+    ]:
+        rc, err = run(env, "Bash", {"command": cmd})
+        assert (rc, err) == (0, ""), (cmd, rc, err)
+
+    # All-wildcard and secret-extension pathspecs must still block, and pattern blocks must name the user's token.
+    rc, err = run(env, "Bash", {"command": "git grep --no-index -e . -- ':*'"})
+    assert rc == 2, (rc, err)
+    rc, err = run(env, "Bash", {"command": "git grep -n foo -- ':*.key'"})
+    assert rc == 2 and ":*.key" in err and "**/*.key" not in err, (rc, err)
+
+
+def test_issue_1039_git_extension_pathspec_inside_ssh_dir_still_blocked(env):
+    """An extension pathspec inside `~/.ssh` still overlaps `~/.ssh/**` and must block."""
+    ssh_dir = env["home"] / ".ssh"
+    ssh_dir.mkdir(exist_ok=True)
+    rc, err = run(env, "Bash", {"command": "git ls-files ':*.py'"}, cwd=ssh_dir)
+    assert rc == 2 and "~/.ssh/**" in err, (rc, err)
+
+
+def test_issue_1039_git_pathspec_budget_error_names_user_token(env):
+    """When a broad promoted pathspec (`:*`) exceeds MAX_GLOB_HITS in a large clean tree, the error names `:*`."""
+    src = env["proj"] / "src"
+    src.mkdir()
+    for idx in range(550):
+        (src / f"f{idx}.txt").write_text("ok\n")
+    rc, err = run(env, "Bash", {"command": "git grep --no-index -e . -- ':*'"})
+    assert rc == 2 and "fail closed" in err and ":*" in err, (rc, err)
+
+
+@pytest.mark.parametrize("cmd", [
+    "x=y; cat ${!x:-*}",
+    "x=y; cat ${!x-*}",
+    "x=y; cat ${!x:=*}",
+    "set -- y; cat ${!1:-*}",
+    "a=(y); cat ${!a[0]:-*}",
+    "cat ${!:-*}",
+])
+def test_issue_1039_param_indirect_expansion_blocked(env, cmd):
+    """Lead adversary F2: bash indirect expansion `${!x:-*}` (and special param `${!:-*}`) must block."""
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+def test_issue_1039_param_indirect_benign_allowed(env):
+    assert not blocked(env, "Bash", {"command": "x=y; echo ${!x:-ok}"})
+    assert not blocked(env, "Bash", {"command": "echo ${!HOME:-ok}"})
+
+
+@pytest.mark.parametrize("cmd", [
+    "git grep --no-index -e . -- ':*env'",
+    "git grep --no-index -e . -- ':(glob)**/*env'",
+    "git grep --no-index -e . -- '*env'",
+    "git grep --no-index -e . '*env'",
+    "git ls-files '*env'",
+])
+def test_issue_1039_git_pathspec_dotfile_wildcards_cwd_and_subdir_blocked(env, cmd):
+    """Lead adversary F3: git pathspec wildcards match dotfiles in both cwd and subdirectories."""
+    (env["proj"] / ".env").write_text("FAKE=1\n")
+    assert blocked(env, "Bash", {"command": cmd}), f"cwd .env: {cmd}"
+    (env["proj"] / ".env").unlink()
+    deep = env["proj"] / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / ".env").write_text("FAKE=1\n")
+    assert blocked(env, "Bash", {"command": cmd}), f"subdir .env: {cmd}"
+
+
+@pytest.mark.parametrize("cmd", [
+    "git grep --no-index -e . -- ':(glob)*env'",
+    "git grep --no-index -e . -- ':?env'",
+    "git grep --no-index -e . -- '?env'",
+])
+def test_issue_1039_git_pathspec_single_level_dotfile_wildcards_blocked(env, cmd):
+    (env["proj"] / ".env").write_text("FAKE=1\n")
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+def test_issue_1039_git_pathspec_dotfile_suffix_and_codex_argv_blocked(env):
+    deep = env["proj"] / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / ".env.local").write_text("FAKE=1\n")
+    assert blocked(env, "Bash", {"command": "git grep --no-index -e . -- ':*env.local'"})
+    assert blocked(env, "exec_command", {"cmd": ["git", "grep", "--no-index", "-e", ".", "--", "*env.local"]})
+
+
+@pytest.mark.parametrize("cmd", [
+    "git grep --no-index -e . -- '*'",
+    "git grep --no-index -e . -- '?*'",
+    "git grep --no-index -e . -- ':/'",
+    "git grep --no-index -e . -- ':(top)'",
+    "git grep --no-index -e . '*'",
+])
+def test_issue_1039_git_pathspec_plain_star_and_top_blocked(env, cmd):
+    """Lead adversary F3: plain `*`/`?*` in git pathspec position and `:/` / `:(top)` walk recursively."""
+    deep = env["proj"] / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / "server.key").write_text("PRIVATE\n")
+    assert blocked(env, "Bash", {"command": cmd}), f"subdir key: {cmd}"
+    (deep / "server.key").unlink()
+    (deep / ".env").write_text("FAKE=1\n")
+    assert blocked(env, "Bash", {"command": cmd}), f"subdir .env: {cmd}"
+
+
+def test_issue_1039_git_pathspec_skips_dot_git_dir_and_keeps_non_pathspec_args_allowed(env):
+    """Git wildcard walk skips `.git/` internals, and non-pathspec git args keep zero false positives."""
+    git_objs = env["proj"] / ".git" / "objects"
+    git_objs.mkdir(parents=True)
+    for idx in range(550):
+        (git_objs / f"obj{idx}").write_text("x\n")
+    (env["proj"] / "README.md").write_text("ok\n")
+    assert not blocked(env, "Bash", {"command": "git grep --no-index -e . -- ':*'"})
+
+    deep = env["proj"] / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / ".env").write_text("FAKE=1\n")
+    (deep / "server.key").write_text("PRIVATE\n")
+    for cmd in [
+        "git grep -n '*env'",
+        "git log --grep='*'",
+        "git tag -l '*'",
+        "git branch --list '*'",
+    ]:
+        assert not blocked(env, "Bash", {"command": cmd}), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "echo a#b; cat server.key",
+    "cat a#b server.key",
+    "echo https://example.com#frag; cat server.key",
+    "echo ${x#y}; cat server.key",
+    "echo foo\\ #; cat server.key",
+    "echo a#b; cat ${x:-*}",
+    "echo a#b; PS4='$(cat *)'; set -x; true",
+    "echo a#b; git grep --no-index -e . -- ':*'",
+])
+def test_issue_1039_midword_hash_does_not_truncate_shlex(env, cmd):
+    """Lead adversary F4: `#` inside a word must not start a comment and drop the rest of the line."""
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+def test_issue_1039_real_comments_still_stripped_by_shlex(env):
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    assert not blocked(env, "Bash", {"command": "echo ok # server.key\necho done"})
+    assert not blocked(env, "Bash", {"command": "# server.key\necho ok"})

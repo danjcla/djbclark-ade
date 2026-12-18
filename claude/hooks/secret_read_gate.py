@@ -425,6 +425,21 @@ class Rule:
         self.regex = to_regex(self.atoms, fold)
         self.prefix = literal_prefix(self.atoms)
         self.runs = literal_runs(self.atoms)
+        seg_start = 0
+        for idx, (k, c) in enumerate(self.atoms):
+            if k == DSLASH or (k == LIT and c == "/"):
+                seg_start = idx + 1
+        last_seg = self.atoms[seg_start:]
+        self.dot_exact = bool(last_seg) and last_seg[0] == (LIT, ".") and all(k == LIT for k, _ in last_seg)
+        if last_seg and last_seg[0] == (LIT, ".") and not self.dot_exact:
+            run = []
+            for k, c in last_seg[1:]:
+                if k != LIT:
+                    break
+                run.append(c)
+            self.dot_run = "".join(run)
+        else:
+            self.dot_run = None
 
 
 class Policy:
@@ -433,6 +448,7 @@ class Policy:
             fold = sys.platform == "darwin"   # APFS is case-insensitive: `.ENV` opens `.env`
         self.fold = fold
         self._verdicts = {}
+        self._overlaps = {}
         homes = homes if homes is not None else home_forms()
         self.deny = []
         self.allow = []
@@ -508,6 +524,31 @@ class Policy:
             if nonempty([ats, r.atoms], allows, dotfile_first=dotfile, pin_first=True):
                 return r.name
         return None
+
+    def can_overlap_deny(self, glob_str: str, prefix: str = "") -> bool:
+        """True when some path matching `glob_str` (with literal `prefix`) could hit a deny rule without being
+        covered by an allow rule (unpinned). Used to skip capped filesystem walks for promoted git pathspecs
+        whose tail cannot name a secret (`**/*.py`, `**/*.md`) while keeping walks for all-wildcard and
+        dotfile-matching tails (`**`, `**/*env`, `**/*env.local`)."""
+        key = (glob_str, prefix)
+        if key not in self._overlaps:
+            self._overlaps[key] = self._can_overlap_deny(glob_str, prefix)
+        return self._overlaps[key]
+
+    def _can_overlap_deny(self, glob_str: str, prefix: str) -> bool:
+        ats = atoms(glob_str.lower() if self.fold else glob_str, prefix.lower() if self.fold else prefix)
+        lead = literal_prefix(ats)
+        items = token_items(ats)
+        allows = [r.atoms for r in self.allow]
+        for r in self.deny:
+            if not (lead.startswith(r.prefix) or r.prefix.startswith(lead)):
+                continue
+            if nonempty([ats, r.atoms], allows, dotfile_first=True, pin_first=False):
+                return True
+            if r.dot_exact or (r.dot_run is not None and (not r.dot_run or spells(items, r.dot_run))):
+                if nonempty([ats, r.atoms], allows, dotfile_first=False, pin_first=False):
+                    return True
+        return False
 
 
 def policy_path() -> str:
@@ -629,7 +670,7 @@ class Checker:
                 return hit, cand
         return None
 
-    def glob(self, raw: str):
+    def glob(self, raw: str, match_dotfiles: bool = False):
         """(rule, shown) for a glob: filesystem matches checked as paths; with none, the pattern itself."""
         if not raw or len(raw) > MAX_TOKEN or "\x00" in raw:
             return None
@@ -637,14 +678,15 @@ class Checker:
         # clear a truncate flag set while walking an earlier secret alt (Security HIGH, PR 413 tip).
         self._glob_budget_hit = False
         for pat in expand_braces(expand_home(raw)):
-            found = self._glob_one(raw, pat)
+            found = self._glob_one(raw, pat, match_dotfiles=match_dotfiles)
             if found:
                 return found
         return None
 
-    def expand(self, base: str, segs: list, state: dict):
+    def expand(self, base: str, segs: list, state: dict, match_dotfiles: bool = False):
         """(path, is_match) under `base` (taken literally) for the glob segments, depth first and lazily, as the shell
-        expands them: a wildcard segment never matches a leading `.`; a literal segment is joined as is (and followed, as
+        expands them: a wildcard segment never matches a leading `.` (unless `match_dotfiles` is True for git pathspec
+        wildcards, which match dotfiles while skipping `.git/`); a literal segment is joined as is (and followed, as
         the shell does); a `**` segment is zero or more non-hidden directory levels (zsh's default, bash's globstar;
         2026-11-04), and as the last segment every non-hidden entry below. A directory a wildcard or `**` reaches is
         entered only when it is not a symlink (`/proc/*/root` and `a -> ..` loop); such a symlink is yielded with
@@ -679,7 +721,7 @@ class Checker:
                 continue
             rec = seg == "**"
             rx = None if rec else seg_regex(seg)
-            dot = seg.startswith(".")
+            dot = match_dotfiles or seg.startswith(".")
             found, sub, links = [], [], []
             if rec and last and i > 0:
                 found.append(d.rstrip("/") + "/")   # bash's `a/**` lists `a/` itself
@@ -698,6 +740,8 @@ class Checker:
                                 tick()   # WordOutOfTime / OutOfTime when those deadlines also elapsed
                                 return
                             name = e.name
+                            if match_dotfiles and name == ".git":
+                                continue
                             if (name[:1] == "." and not dot) or (rx is not None and not rx.match(name)):
                                 continue
                             p = os.path.join(d, name)
@@ -729,7 +773,7 @@ class Checker:
                 sub.insert(0, (d, i + 1))   # zero levels: popped first
             stack.extend(reversed(sub))
 
-    def _glob_one(self, raw: str, pat: str):
+    def _glob_one(self, raw: str, pat: str, match_dotfiles: bool = False):
         base = "/" if os.path.isabs(pat) else self.cwd
         segs = [x for x in pat.split("/") if x]
         state = {"complete": True}
@@ -737,7 +781,7 @@ class Checker:
         # (see `glob()`). Setting True below / in `expand` still latches for check_command.
         n = links = 0
         if segs:
-            for h, is_match in self.expand(base, segs, state):
+            for h, is_match in self.expand(base, segs, state, match_dotfiles=match_dotfiles):
                 if not is_match:
                     links += 1
                     if links <= MAX_GLOB_HITS:
@@ -768,18 +812,21 @@ class Checker:
                 return hit, raw
         return None
 
-    def set_aside(self, raw: str):
+    def set_aside(self, raw: str, match_dotfiles: bool = False, origin=None):
         """Mark a glob word as deferred without spending WORD_S (first-pass cap exhausted, or a timed-out check).
         A second set-aside of the same word (deferred retry also timed out) fails closed."""
-        if self._words.get(raw) is _SET_ASIDE:
+        key = (raw, match_dotfiles)
+        shown = raw if origin is None else origin
+        if self._words.get(key) is _SET_ASIDE:
             return   # already deferred this round (duplicate token or re-entry)
-        n = self._aside_count.get(raw, 0) + 1
-        self._aside_count[raw] = n
+        n = self._aside_count.get(key, 0) + 1
+        self._aside_count[key] = n
         if n > 1:
-            raise GlobBudgetExceeded(raw)
-        self._words[raw] = _SET_ASIDE
-        if raw not in self.deferred:
-            self.deferred.append(raw)
+            raise GlobBudgetExceeded(shown)
+        self._words[key] = _SET_ASIDE
+        entry = (raw, match_dotfiles, shown)
+        if entry not in self.deferred:
+            self.deferred.append(entry)
 
     def glob_pattern_only(self, raw: str):
         """Pattern check only (no filesystem walk): cheap first step of a set-aside retry. Inconclusive for broad
@@ -798,33 +845,48 @@ class Checker:
                     return hit, raw
         return None
 
-    def word(self, raw: str, word_s=None, pattern_only: bool = False):
+    def glob_can_overlap_deny(self, raw: str) -> bool:
+        """True when any brace alternative of `raw` can overlap a deny rule (unpinned)."""
+        if not raw or len(raw) > MAX_TOKEN or "\x00" in raw:
+            return False
+        for pat in expand_braces(expand_home(raw)):
+            if os.path.isabs(pat):
+                if self.policy.can_overlap_deny(pat):
+                    return True
+                continue
+            for base in self.cwds:
+                if self.policy.can_overlap_deny(pat, base.rstrip("/") + "/"):
+                    return True
+        return False
+
+    def word(self, raw: str, word_s=None, pattern_only: bool = False, match_dotfiles: bool = False, origin=None):
         """A word's (rule, shown) or None. With `word_s`, a glob word whose check runs longer than that is set aside in
         self.deferred (answering None for now), so one slow word cannot use up the time the words after it need.
         A set-aside is cached (`_SET_ASIDE`); a deferred retry clears it and, with `pattern_only`, skips the walk
         (caller then walks or fails closed when the pattern cannot decide). A second set-aside of the same word fails
         closed (`GlobBudgetExceeded`)."""
-        if raw in self._words:
-            cached = self._words[raw]
+        key = (raw, match_dotfiles)
+        if key in self._words:
+            cached = self._words[key]
             if cached is not _SET_ASIDE:
                 return cached
             if word_s is not None and not pattern_only:
                 return None   # still first pass; already deferred
-            del self._words[raw]
+            del self._words[key]
         tick()
         if not is_glob(raw):
-            self._words[raw] = self.path(raw)
-            return self._words[raw]
+            self._words[key] = self.path(raw)
+            return self._words[key]
         if word_s is not None:
             _WORD_DEADLINE[0] = time.monotonic() + word_s
         try:
-            res = self.glob_pattern_only(raw) if pattern_only else self.glob(raw)
+            res = self.glob_pattern_only(raw) if pattern_only else self.glob(raw, match_dotfiles=match_dotfiles)
         except WordOutOfTime:
-            self.set_aside(raw)
+            self.set_aside(raw, match_dotfiles=match_dotfiles, origin=origin)
             return None
         finally:
             _WORD_DEADLINE[0] = float("inf")
-        self._words[raw] = res
+        self._words[key] = res
         return res
 
 
@@ -1254,13 +1316,141 @@ def _is_word_boundary(text: str, pos: int, length: int) -> bool:
     return before_ok and after_ok
 
 
+def _strip_shell_comments(text: str) -> str:
+    """Remove unquoted `# ...` shell comments that begin at word start, preserving mid-word `#`
+    (`a#b`, `url#frag`, `${x#y}`, `foo\\ #`) and newlines (Lead adversary F4)."""
+    if "#" not in text:
+        return text
+    out = []
+    stack = []   # "'", "$'", '"', "${"
+    at_word_start = True
+    i, n = 0, len(text)
+    steps = 0
+    while i < n:
+        steps += 1
+        if (steps & SCAN_TICK_MASK) == 0:
+            tick()
+        ch = text[i]
+        top = stack[-1] if stack else None
+        if top == "'":
+            k = text.find("'", i)
+            if k < 0:
+                out.append(text[i:])
+                break
+            out.append(text[i:k + 1])
+            stack.pop()
+            i = k + 1
+            continue
+        if top == "$'":
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            out.append(ch)
+            if ch == "'":
+                stack.pop()
+            i += 1
+            continue
+        if top == '"':
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                out.append(ch)
+                stack.pop()
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "{":
+                out.append("${")
+                stack.append("${")
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if top == "${":
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if ch == "}":
+                out.append(ch)
+                stack.pop()
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "'":
+                out.append("$'")
+                stack.append("$'")
+                i += 2
+                continue
+            if ch == "'":
+                out.append(ch)
+                stack.append("'")
+                i += 1
+                continue
+            if ch == '"':
+                out.append(ch)
+                stack.append('"')
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "{":
+                out.append("${")
+                stack.append("${")
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i:i + 2])
+            at_word_start = False
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            out.append("$'")
+            stack.append("$'")
+            at_word_start = False
+            i += 2
+            continue
+        if ch == "'":
+            out.append(ch)
+            stack.append("'")
+            at_word_start = False
+            i += 1
+            continue
+        if ch == '"':
+            out.append(ch)
+            stack.append('"')
+            at_word_start = False
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "{":
+            out.append("${")
+            stack.append("${")
+            at_word_start = False
+            i += 2
+            continue
+        if ch == "#" and at_word_start:
+            nl = text.find("\n", i + 1)
+            if nl < 0:
+                break
+            i = nl
+            at_word_start = True
+            continue
+        out.append(ch)
+        at_word_start = ch in " \t\r\n;|&(<>"
+        i += 1
+    return "".join(out)
+
+
 def _tokenize_pipeline(pipe_text: str):
     """Split a command/pipeline string into stages of tokens with shlex (POSIX unquoting), or None on error."""
     try:
-        lex = shlex.shlex(pipe_text, posix=True, punctuation_chars=SHLEX_PUNCT)
+        lex = shlex.shlex(_strip_shell_comments(pipe_text), posix=True, punctuation_chars=SHLEX_PUNCT)
         lex.whitespace = " \t\r"
         lex.whitespace_split = True
-        lex.commenters = "#"
+        lex.commenters = ""
         toks = list(lex)
     except ValueError:
         return None
@@ -2187,6 +2377,11 @@ def _parse_param_expr(s: str, start: int, budget=None):
             p += 1
     while p < m and inner[p] in "~=+^":
         p += 1
+    indirect = False
+    # Bash indirect expansion `${!name:-word}` (only when `!` prefixes a name/digit, not special param `${!:-word}`).
+    if p + 1 < m and inner[p] == "!" and (inner[p + 1].isalnum() or inner[p + 1] == "_"):
+        indirect = True
+        p += 1
     if p >= m:
         return None
     if inner[p].isalpha() or inner[p] == "_":
@@ -2217,6 +2412,8 @@ def _parse_param_expr(s: str, start: int, budget=None):
         p += 1
     else:
         return None
+    if indirect:
+        param_name = ""
     if p >= m:
         return None
     two = inner[p:p + 2]
@@ -2486,9 +2683,9 @@ def _extract_cmd_substs(text: str) -> list:
 
 
 def _git_default_pathspec_to_globs(pat: str) -> list:
-    """Convert a default git pathspec (where `*`/`?` match across `/`) into recursive shell globs for `Checker.glob`."""
+    """Convert a default git pathspec (where `*`/`?` match across `/` and leading `.`) into recursive globs."""
     if set(pat) <= set("*?/"):
-        return ["**", "**/.*"]
+        return ["**"]
     segs = [s for s in pat.split("/") if s]
     if not segs:
         return []
@@ -2520,22 +2717,18 @@ def _git_default_pathspec_to_globs(pat: str) -> list:
                     opts.append([head + "*", "**"])
         combos = [c + o for c in combos for o in opts]
         if len(combos) > MAX_BRACE:
-            return ["**", "**/.*"]
+            return ["**"]
     out = []
     for c in combos:
         g = "/".join(c)
         if g not in out:
             out.append(g)
-        if c and c[-1] == "**":
-            dot_g = g + "/.*"
-            if dot_g not in out:
-                out.append(dot_g)
     return out
 
 
 def _git_pathspec_words(tok: str) -> list:
-    """Expand a git magic pathspec (`:*`, `:/*`, `:(top)*`, `:a/*`, `:(glob)**/*`, `:(literal)...`) to paths/globs
-    matching at every depth git searches (Issue #1039, 2026-12-18)."""
+    """Expand a git magic pathspec (`:*`, `:/*`, `:/`, `:(top)`, `:(top)*`, `:a/*`, `:(glob)**/*`, `:(literal)...`)
+    to paths/globs matching at every depth git searches (Issue #1039, 2026-12-18)."""
     if not tok.startswith(":") or len(tok) <= 1:
         return []
     if tok.startswith(":("):
@@ -2557,20 +2750,14 @@ def _git_pathspec_words(tok: str) -> list:
         return []
     pat = pat.lstrip("/")
     if not pat:
-        return []
+        return ["**"] if "top" in magics else []
     forms = [pat]
     if "icase" in magics and pat.lower() != pat:
         forms.append(pat.lower())
     if "literal" in magics:
         return forms
     if "glob" in magics:
-        out = list(forms)
-        for p in forms:
-            if "**" in p and (p.endswith("**") or p.endswith("/**")):
-                out.append(p + "/.*")
-            elif "**" in p and p.endswith("/*"):
-                out.append(p[:-1] + ".*")
-        return out
+        return forms
     out = []
     for p in forms:
         if not GLOB_CHARS.intersection(p):
@@ -2582,17 +2769,143 @@ def _git_pathspec_words(tok: str) -> list:
     return out
 
 
+GIT_GLOBAL_VAL_OPTS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix", "--exec-path",
+})
+GIT_LS_FILES_VAL_OPTS = frozenset({
+    "-x", "--exclude", "-X", "--exclude-from", "--exclude-per-directory",
+    "--abbrev", "--format", "--pathspec-from-file",
+})
+GIT_GREP_VAL_OPTS = frozenset({
+    "-A", "-B", "-C", "-m", "--max-count", "--max-depth", "--threads",
+    "--parent-basename", "-O", "--open-files-in-pager",
+})
+GIT_GREP_PAT_OPTS = frozenset({"-e", "-f", "--regexp", "--file"})
+
+
+def _git_colonless_pathspecs(toks: list) -> set:
+    """Return colon-less glob tokens in `toks` that appear in git pathspec argument position
+    (after `--`, or as positional pathspecs of `git grep` / `git ls-files`; Lead adversary F3)."""
+    out = set()
+    cmds, cur = [], []
+    for t in toks:
+        if t in (";", "&&", "||", "|", "|&", "&", "\n"):
+            if cur:
+                cmds.append(cur)
+                cur = []
+        else:
+            cur.append(t)
+    if cur:
+        cmds.append(cur)
+    for args in cmds:
+        i, n = 0, len(args)
+        while i < n:
+            w = args[i].strip("`'\"")
+            if SHELL_ASSIGN.match(w):
+                i += 1
+                continue
+            if w == "command":
+                i += 1
+                while i < n and args[i].startswith("-"):
+                    i += 1
+                continue
+            if w == "env":
+                i += 1
+                while i < n:
+                    ew = args[i].strip("`'\"")
+                    if ew in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                        i += 2
+                        continue
+                    if ew.startswith("-") or SHELL_ASSIGN.match(ew):
+                        i += 1
+                        continue
+                    break
+                continue
+            break
+        if i >= n or os.path.basename(args[i].strip("`'\"")) != "git":
+            continue
+        i += 1
+        while i < n:
+            w = args[i].strip("`'\"")
+            if w in GIT_GLOBAL_VAL_OPTS:
+                i += 2
+                continue
+            if w.startswith("-"):
+                i += 1
+                continue
+            break
+        if i >= n:
+            continue
+        sub = args[i].strip("`'\"")
+        i += 1
+        after_dd = False
+        grep_has_pat = False
+        while i < n:
+            w = args[i].strip("`'\"")
+            if after_dd:
+                if w and not w.startswith(":") and GLOB_CHARS.intersection(w):
+                    out.add(w)
+                i += 1
+                continue
+            if w == "--":
+                after_dd = True
+                i += 1
+                continue
+            if sub == "ls-files":
+                if w in GIT_LS_FILES_VAL_OPTS:
+                    i += 2
+                    continue
+                if w.startswith("-"):
+                    i += 1
+                    continue
+                if w and not w.startswith(":") and GLOB_CHARS.intersection(w):
+                    out.add(w)
+            elif sub == "grep":
+                if w in GIT_GREP_PAT_OPTS:
+                    grep_has_pat = True
+                    i += 2
+                    continue
+                if w.startswith(("--regexp=", "--file=")):
+                    grep_has_pat = True
+                    i += 1
+                    continue
+                if w.startswith("-") and not w.startswith("--") and len(w) >= 2:
+                    if w[-1] in ("e", "f") and "e" not in w[1:-1] and "f" not in w[1:-1]:
+                        grep_has_pat = True
+                        i += 2
+                        continue
+                    if "e" in w[1:] or "f" in w[1:]:
+                        grep_has_pat = True
+                        i += 1
+                        continue
+                if w in GIT_GREP_VAL_OPTS:
+                    i += 2
+                    continue
+                if w.startswith("-"):
+                    i += 1
+                    continue
+                if not grep_has_pat:
+                    grep_has_pat = True
+                elif w and not w.startswith(":") and GLOB_CHARS.intersection(w):
+                    out.add(w)
+            i += 1
+    return out
+
+
 def _shlex_tokens(text: str) -> list:
+    cleaned = _strip_shell_comments(text)
     try:
-        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lex = shlex.shlex(cleaned, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
+        lex.commenters = ""
         return list(lex)
     except ValueError:
         toks = []
-        for line in text.split("\n"):
+        for line in cleaned.split("\n"):
             try:
                 lex = shlex.shlex(line, posix=True, punctuation_chars=True)
                 lex.whitespace_split = True
+                lex.commenters = ""
                 toks.extend(lex)
             except ValueError:
                 toks.extend(p for p in FALLBACK_SPLIT.split(line) if p)
@@ -2601,7 +2914,8 @@ def _shlex_tokens(text: str) -> list:
         return toks
 
 
-def shell_words(cmd: str, git_cmd: bool = False, _depth: int = 0, _budget=None, expand: bool = True) -> list:
+def shell_words(cmd: str, git_cmd: bool = False, git_pathspec: bool = False, _depth: int = 0, _budget=None,
+                expand: bool = True, _promoted=None) -> list:
     if _budget is None:
         _budget = [0, 0]
     toks = _shlex_tokens(cmd)[:MAX_TOKENS]
@@ -2613,7 +2927,16 @@ def shell_words(cmd: str, git_cmd: bool = False, _depth: int = 0, _budget=None, 
         if brace_words:
             toks = list(toks) + brace_words
     has_git = git_cmd or any(os.path.basename(t.strip("`'\"")) == "git" for t in toks)
+    colonless = _git_colonless_pathspecs(toks) if has_git else set()
     out = []
+
+    def _record_promoted(items: list, origin: str) -> None:
+        for gw in items:
+            if not is_glob(gw) or _promoted is None:
+                out.append(gw)
+            else:
+                _promoted.append((gw, origin))
+
     for tok in toks:
         tok = tok.strip("`'\"").lstrip("<>")
         if not tok or len(tok) > MAX_TOKEN or not tok.strip("();<>|&"):
@@ -2627,26 +2950,31 @@ def shell_words(cmd: str, git_cmd: bool = False, _depth: int = 0, _budget=None, 
                 if var in PROMPT_EXEC_VARS:
                     try:
                         _charge_expansion(_budget, 1, rhs)
-                        out.extend(shell_words(rhs, _depth=_depth + 1, _budget=_budget, expand=expand))
+                        out.extend(shell_words(rhs, _depth=_depth + 1, _budget=_budget, expand=expand,
+                                               _promoted=_promoted))
                     except OutOfTime as exc:
                         raise GlobBudgetExceeded(tok) from exc
                 elif var in PROMPT_SUBST_VARS:
                     for body in _extract_cmd_substs(rhs):
                         try:
                             _charge_expansion(_budget, 1, body)
-                            out.extend(shell_words(body, _depth=_depth + 1, _budget=_budget, expand=expand))
+                            out.extend(shell_words(body, _depth=_depth + 1, _budget=_budget, expand=expand,
+                                                   _promoted=_promoted))
                         except OutOfTime as exc:
                             raise GlobBudgetExceeded(body) from exc
         if ":" in tok:
             out.extend(part for part in tok.split(":") if part)
             if has_git and tok.startswith(":"):
-                out.extend(_git_pathspec_words(tok))
+                _record_promoted(_git_pathspec_words(tok), tok)
+        elif has_git and (tok in colonless or (git_pathspec and GLOB_CHARS.intersection(tok))):
+            _record_promoted(_git_default_pathspec_to_globs(tok), tok)
         if expand and "${" in tok:
             try:
                 expanded, substs = _expand_param_token(tok, _budget)
             except OutOfTime as exc:
                 raise GlobBudgetExceeded(tok) from exc
             seen_ew_parts = set()
+            is_git_ps = has_git and (tok in colonless or git_pathspec)
             for ew in expanded:
                 out.append(ew)
                 if ":" in ew:
@@ -2655,12 +2983,14 @@ def shell_words(cmd: str, git_cmd: bool = False, _depth: int = 0, _budget=None, 
                             seen_ew_parts.add(part)
                             out.append(part)
                     if has_git and ew.startswith(":"):
-                        out.extend(_git_pathspec_words(ew))
+                        _record_promoted(_git_pathspec_words(ew), tok)
+                elif is_git_ps and GLOB_CHARS.intersection(ew):
+                    _record_promoted(_git_default_pathspec_to_globs(ew), tok)
             if _depth < MAX_SHELL_WORDS_DEPTH:
                 for body in substs:
                     try:
                         _charge_expansion(_budget, 1, body)
-                        out.extend(shell_words(body, _depth=_depth + 1, _budget=_budget))
+                        out.extend(shell_words(body, _depth=_depth + 1, _budget=_budget, _promoted=_promoted))
                     except OutOfTime as exc:
                         raise GlobBudgetExceeded(body) from exc
     if expand and _depth < MAX_SHELL_WORDS_DEPTH and "${" in cmd:
@@ -2670,7 +3000,8 @@ def shell_words(cmd: str, git_cmd: bool = False, _depth: int = 0, _budget=None, 
             raise GlobBudgetExceeded("${...") from exc
         for pword in pwords:
             try:
-                out.extend(shell_words(pword, git_cmd=has_git, _depth=_depth + 1, _budget=_budget))
+                out.extend(shell_words(pword, git_cmd=has_git, git_pathspec=git_pathspec, _depth=_depth + 1,
+                                       _budget=_budget, _promoted=_promoted))
             except OutOfTime as exc:
                 raise GlobBudgetExceeded(pword) from exc
     return out
@@ -3011,7 +3342,8 @@ def ssh_key_use_scrub(ck: Checker, cmd: str):
     return " ".join(shlex.quote(w) for w in [head] + out + pieces)
 
 
-def check_command(ck: Checker, cmd: str, shell_tool: bool = True, ssh_use: bool = True, git_cmd: bool = False):
+def check_command(ck: Checker, cmd: str, shell_tool: bool = True, ssh_use: bool = True, git_cmd: bool = False,
+                  git_pathspec: bool = False):
     """Patch headers, then every literal word (cheap), then the glob words without `**` (a bounded walk, then their
     pattern), then those with `**` (the costly ones), each glob word within WORD_S under a shared FIRST_PASS_S cap;
     last, set-aside words are retried: pattern-only first, then a real walk with remaining budget when the pattern
@@ -3046,11 +3378,12 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True, ssh_use: bool 
             raise GlobBudgetExceeded("heredoc") from exc
     else:
         full_text, literal_only_bodies = shell, []
-    words = shell_words(full_text, git_cmd=git_cmd)
+    promoted = []
+    words = shell_words(full_text, git_cmd=git_cmd, git_pathspec=git_pathspec, _promoted=promoted)
     globs = []
     for w in words:
         if is_glob(w):
-            globs.append(w)
+            globs.append((w, False, w))
             continue
         found = ck.word(w)
         if found:
@@ -3078,40 +3411,67 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True, ssh_use: bool 
                 return found
     except OutOfTime as exc:
         raise GlobBudgetExceeded(w) from exc
-    globs.sort(key=lambda w: "**" in w)   # stable: cheap glob words first, in command order
+    # Promoted git pathspecs (F1, F3): check pattern-only first, skip capped filesystem walk when the promoted
+    # pattern cannot overlap any deny rule (e.g. `**/*.py`, `**/*.md`), and walk overlapping patterns with
+    # `match_dotfiles=True` (skipping `.git/`), reporting the user's original token on pattern/budget blocks.
+    seen_promoted = set()
+    cur_origin = ""
+    try:
+        for gw, origin in promoted:
+            if gw in seen_promoted:
+                continue
+            seen_promoted.add(gw)
+            cur_origin = origin
+            tick()
+            found = ck.glob_pattern_only(gw)
+            if found:
+                return (found[0], origin if found[1] == gw else found[1])
+            if ck.glob_can_overlap_deny(gw):
+                globs.append((gw, True, origin))
+    except OutOfTime as exc:
+        raise GlobBudgetExceeded(cur_origin) from exc
+    globs.sort(key=lambda item: "**" in item[0])   # stable: cheap glob words first, in command order
     first_until = time.monotonic() + FIRST_PASS_S
     try:
-        for w in globs:
+        for w, match_dotfiles, origin in globs:
             rem = first_until - time.monotonic()
             if rem <= 0:
-                ck.set_aside(w)
+                ck.set_aside(w, match_dotfiles=match_dotfiles, origin=origin)
                 continue
-            found = ck.word(w, min(WORD_S, rem))
+            if match_dotfiles:
+                found = ck.word(w, min(WORD_S, rem), match_dotfiles=True, origin=origin)
+            else:
+                found = ck.word(w, min(WORD_S, rem))
             if found:
-                return found
+                return (found[0], origin if found[1] == w else found[1])
             # First-pass walk truncated by GLOB_S / MAX_GLOB_SCAN: expand marks _glob_budget_hit and may
             # fall back to an inconclusive pattern check — refuse for relative/cwd and absolute/tilde alike,
             # never cache-allow walk-dependent secrets (`id_*`, `$ABS/id_*`, `*`). Pattern fallback for
             # absolute deep globs remains only when the shared budget did not truncate (and when the
             # pattern itself denies: `if found` above still returns a hit).
             if ck._glob_budget_hit:
-                raise GlobBudgetExceeded(w)
+                raise GlobBudgetExceeded(origin)
         while ck.deferred:
-            w = ck.deferred.pop(0)
+            w, match_dotfiles, origin = ck.deferred.pop(0)
             # Cheap pattern check first (*.key, ~/.ssh/id_*, …). Broad globs (id_*, *) often return None here.
-            found = ck.word(w, WORD_S, pattern_only=True)
+            if match_dotfiles:
+                found = ck.word(w, WORD_S, pattern_only=True, match_dotfiles=True, origin=origin)
+            else:
+                found = ck.word(w, WORD_S, pattern_only=True)
             if found:
-                return found
+                return (found[0], origin if found[1] == w else found[1])
             # Pattern alone cannot decide: never allow a walk-dependent secret glob after set-aside. Retry with a
             # real filesystem walk under the remaining overall budget, or fail closed.
             rem = _DEADLINE[0] - time.monotonic()
             if rem <= 0:
-                raise GlobBudgetExceeded(w)
-            if w in ck._words:
-                del ck._words[w]   # drop the pattern-only None cache so word() walks
-            found = ck.word(w, min(WORD_S, rem), pattern_only=False)
+                raise GlobBudgetExceeded(origin)
+            ck._words.pop((w, match_dotfiles), None)   # drop the pattern-only None cache so word() walks
+            if match_dotfiles:
+                found = ck.word(w, min(WORD_S, rem), pattern_only=False, match_dotfiles=True, origin=origin)
+            else:
+                found = ck.word(w, min(WORD_S, rem), pattern_only=False)
             if found:
-                return found
+                return (found[0], origin if found[1] == w else found[1])
             # Walk timed out: re-enters set_aside and, with aside_count already 1, raises GlobBudgetExceeded.
             # Walk truncated by GLOB_S / MAX_GLOB_SCAN (e.g. completing dummies already burned GLOB_S while
             # FIRST_PASS_S == GLOB_S): expand ticks, but when WORD/DEADLINE still remain the incomplete walk
@@ -3119,11 +3479,11 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True, ssh_use: bool 
             # absolute/tilde alike (same as first-pass). Pattern fallback for absolute deep globs remains
             # only when the shared budget did not truncate; a deny from pattern_verdict still returns above.
             if ck._glob_budget_hit:
-                raise GlobBudgetExceeded(w)
+                raise GlobBudgetExceeded(origin)
             # Else the walk completed with no hit (verified miss).
     except OutOfTime as exc:
         # Overall budget ended with Bash glob words still unresolved: fail closed (secret paths may remain).
-        raise GlobBudgetExceeded(ck.deferred[0] if ck.deferred else (globs[-1] if globs else "")) from exc
+        raise GlobBudgetExceeded(ck.deferred[0][2] if ck.deferred else (globs[-1][2] if globs else "")) from exc
     return None
 
 
@@ -3183,6 +3543,7 @@ def check(payload: dict, policy: Policy):
             and all(ti.get(k) is None for k in COMMAND_KEYS if k != key)
         )
         list_has_git = isinstance(val, list) and any(os.path.basename(p) == "git" for p in parts)
+        list_git_pathspecs = _git_colonless_pathspecs(parts) if list_has_git else set()
         for part in parts:
             found = check_command(
                 ck,
@@ -3190,6 +3551,7 @@ def check(payload: dict, policy: Policy):
                 shell_tool=not patch_payload(tool, part),
                 ssh_use=allow_ssh_use,
                 git_cmd=list_has_git,
+                git_pathspec=part in list_git_pathspecs,
             )
             if found:
                 return (tool,) + found
