@@ -2035,3 +2035,229 @@ def test_option_only_set_is_the_only_new_outside_form():
 
 def test_colon_glob_with_a_literal_still_denies(env):
     assert blocked(env, "Bash", {"command": "docker run -v ~/.ssh/id_*:/k alpine true"})
+
+
+# ---- 2026-12-18: Issue #1039 four shell-read bypasses (${x:-*}, {a:,}*, PS4 trace, recursive git pathspec :*) --------
+@pytest.mark.parametrize("cmd", [
+    "cat ${x:-*}",
+    "cat ${x-*}",
+    "cat ${x:=*}",
+    "cat ${x=*}",
+    "cat ${x:+*}",
+    "cat ${x+*}",
+    "cat ${x:-${y:-*}}",
+    "cat ${x:-a *}",
+    "cat ${x:-* }",
+    "cat ${x:-server}.key",
+    "cat ${x:-}*",
+    "cat ${x:+foo}*",
+    "cat ${x/a/*}",
+    "cat ${x//a/*}",
+    "cat ${1:-*}",
+    "cat ${arr[0]:-*}",
+    "cat ${(e)x:-*}",
+    'echo "${x:-$(cat *)}"',
+])
+def test_issue_1039_param_expansion_reads_cwd_secret_blocked(env, cmd):
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat sub/${x:-*}",
+    "cat ${x:-sub}/*",
+])
+def test_issue_1039_param_expansion_reads_subdir_secret_blocked(env, cmd):
+    sub = env["proj"] / "sub"
+    sub.mkdir()
+    (sub / "server.key").write_text("PRIVATE\n")
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat ${x:-.env}",
+    "cat ${x:-~/.ssh/id_rsa}",
+    "cat ${HOME:-/tmp}/.netrc",
+])
+def test_issue_1039_param_expansion_literal_secrets_blocked(env, cmd):
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    'echo "${FOO:-default}"',
+    'echo "${FOO:-}"',
+    'ls "${DIR:-/tmp}"',
+    'echo "${VAR#prefix}"',
+    'echo "${VAR%.key}"',
+    'echo "${VAR:0:5}"',
+    'echo "${VAR: -1}"',
+    r'echo "${BRANCH//\//-}"',
+    'ls "${DIR:+${DIR}/}*.py"',
+])
+def test_issue_1039_param_expansion_benign_allowed(env, cmd):
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    (env["proj"] / ".env").write_text("FAKE=1\n")
+    assert not blocked(env, "Bash", {"command": cmd}), cmd
+
+
+def test_issue_1039_param_expansion_clean_dir_allowed(env):
+    (env["proj"] / "README.md").write_text("ok\n")
+    assert not blocked(env, "Bash", {"command": "echo ${FOO:-*}"})
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat {a:,}*",
+    "cat {a:b,}*",
+    "cat {{a:,},b}*",
+    "cat {a:,server.key}",
+    'cat {"a b",}*',
+    "cat {'a b',}*",
+    r"cat {a\ b,}*",
+    "cat {'a,b',}*",
+    "cat {a:,}${x:-*}",
+    "cat --file={a:,}*",
+])
+def test_issue_1039_brace_expansion_with_colon_or_spaces_blocked(env, cmd):
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+def test_issue_1039_brace_expansion_subdir_and_literal_secrets_blocked(env):
+    sub = env["proj"] / "sub"
+    sub.mkdir()
+    (sub / "server.key").write_text("PRIVATE\n")
+    assert blocked(env, "Bash", {"command": "cat {a:,}sub/*"})
+    assert blocked(env, "Bash", {"command": "cat {a:b,.env}"})
+    assert blocked(env, "Bash", {"command": "cat {a:b,~/.ssh/id_rsa}"})
+
+
+def test_issue_1039_brace_expansion_benign_json_and_quoted_allowed(env):
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    big_json = "{" + ", ".join('"k%d": %d' % (i, i) for i in range(70)) + "}"
+    for cmd in [
+        'curl -d \'{"a": 1, "b": 2}\' https://example.com',
+        "curl -d '" + big_json + "' https://example.com",
+        "jq '{a: .a, b: .b}' README.md",
+        "echo {foo}",
+        "cat '{a:,}*'",
+    ]:
+        assert not blocked(env, "Bash", {"command": cmd}), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "PS4='$(cat *)'; set -x; true",
+    "PS4='$(cat *)'; set -o xtrace; true",
+    "PS4='$(cat *)' bash -xc true",
+    "export PS4='$(cat *)'; set -x; true",
+    "env PS4='$(cat *)' bash -xc true",
+    "PS4='`cat *`'; set -x; true",
+    r'PS4="+\`cat *\`"; set -x; true',
+    r'PS4="+\$(cat *)"; set -x; true',
+    "PS4='$''(cat *)'; set -x; true",
+    "PS4+='$(cat *)'; set -x; true",
+    "PS4='$(<server.key)'; set -x; true",
+    "PS4='$(cat ${x:-*})'; set -x; true",
+    "PS4='$(cat {a:,}*)'; set -x; true",
+    "PS4='$(case x in x) cat *;; esac)'; set -x; true",
+    "PS0='$(cat *)'",
+    "PS1='$(cat *)'",
+    "PS2='$(cat *)'",
+    "PS3='$(cat *)'",
+    "PROMPT_COMMAND='cat *'",
+])
+def test_issue_1039_ps4_and_prompt_command_substitution_blocked(env, cmd):
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "PS4='$(cat .env)'; set -x; true",
+    "PROMPT_COMMAND='cat .env'",
+])
+def test_issue_1039_ps4_literal_env_blocked(env, cmd):
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "PS4='+ ${BASH_SOURCE}:${LINENO}: '; set -x; echo hi",
+    "PS4='*** '; set -x; echo hi",
+    "PS4='*** $(date +%T) '; set -x; echo hi",
+    "PS4='*** $(date) * $(whoami) '; set -x; echo hi",
+    "PROMPT_COMMAND='echo hi'",
+])
+def test_issue_1039_ps4_benign_prompts_allowed(env, cmd):
+    (env["proj"] / "server.key").write_text("PRIVATE\n")
+    assert not blocked(env, "Bash", {"command": cmd}), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git grep --no-index -e . -- ':*'",
+    "git grep --no-index -e . ':*'",
+    "git grep --no-index -e . -- ':/*'",
+    "git grep --no-index -e . -- '::*'",
+    "git grep --no-index -e . -- ':(top)*'",
+    "git grep --no-index -e . -- ':(icase)*'",
+    "git grep --no-index -e . -- ':(top,icase)*'",
+    "git grep --no-index -e . -- ':()*'",
+    "git grep --no-index -e . -- ':a/*'",
+    "git grep --no-index -e . -- ':a*'",
+    "git grep --no-index -e . -- ':*key'",
+    "git grep --no-index -e . -- ':*.key'",
+    "git grep --no-index -e . -- ':(icase)*.KEY'",
+    "git grep --no-index -e . -- ':??????????????'",
+    "git grep --no-index -e . -- ':[a-z]*'",
+    "git grep --no-index -e . -- ':(glob)**/*'",
+    "git grep --no-index -e . -- ':(glob)a/**'",
+    "git grep --no-index -e . -- ':(literal)a/b/server.key'",
+    "/usr/bin/git grep --no-index -e . -- ':*'",
+])
+def test_issue_1039_git_pathspec_recursive_subdir_secret_blocked(env, cmd):
+    deep = env["proj"] / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / "server.key").write_text("PRIVATE\n")
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+def test_issue_1039_git_pathspec_codex_argv_list_subdir_secret_blocked(env):
+    deep = env["proj"] / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / "server.key").write_text("PRIVATE\n")
+    assert blocked(env, "exec_command", {"cmd": ["git", "grep", "--no-index", "-e", ".", "--", ":*"]})
+
+
+@pytest.mark.parametrize("cmd", [
+    "git grep --no-index -e . -- ':*'",
+    "git grep --no-index -e . -- ':a/*'",
+])
+def test_issue_1039_git_pathspec_subdir_hidden_env_blocked(env, cmd):
+    deep = env["proj"] / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / ".env").write_text("FAKE=1\n")
+    assert blocked(env, "Bash", {"command": cmd}), cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "git grep --no-index -e . -- ':*.py'",
+    "git grep --no-index -e . -- ':(glob)*.py'",
+    "git diff -- ':!package-lock.json'",
+    "git diff -- ':(exclude)*.lock'",
+    "grep -E ':a*' README.md",
+])
+def test_issue_1039_git_pathspec_benign_allowed(env, cmd):
+    deep = env["proj"] / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / "server.key").write_text("PRIVATE\n")
+    (deep / ".env").write_text("FAKE=1\n")
+    assert not blocked(env, "Bash", {"command": cmd}), cmd
+
+
+def test_issue_1039_git_pathspec_clean_project_and_heredoc_allowed(env):
+    sub = env["proj"] / "sub"
+    sub.mkdir()
+    (env["proj"] / "README.md").write_text("ok\n")
+    (sub / "app.py").write_text("x = 1\n")
+    assert not blocked(env, "Bash", {"command": "git grep --no-index -e . -- ':*'"})
+    (sub / "server.key").write_text("PRIVATE\n")
+    doc_cmd = "cat > notes.md <<'EOF'\nDo not run `git grep --no-index -e . -- ':*'` here.\nEOF\n"
+    assert not blocked(env, "Bash", {"command": doc_cmd})
+

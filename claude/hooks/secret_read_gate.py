@@ -1785,6 +1785,631 @@ def split_quoted_heredocs(cmd: str):
     return "\n".join(full_chunks), literal_only_bodies
 
 
+PROMPT_SUBST_VARS = frozenset({"PS0", "PS1", "PS2", "PS3", "PS4", "PROMPT", "RPROMPT", "RPS1", "RPS2"})
+PROMPT_EXEC_VARS = frozenset({"PROMPT_COMMAND"})
+MAX_SHELL_WORDS_DEPTH = 3
+MAX_BRACE_DEPTH = 16
+
+
+def _split_raw_shell_words(cmd: str) -> list:
+    """Split a shell command into raw words preserving quotes/escapes so unquoted brace expansion can be identified."""
+    words, cur = [], []
+    quote = None
+    i, n = 0, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote == "'":
+            cur.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+        elif quote == "$'":
+            if ch == "\\" and i + 1 < n:
+                cur.append(cmd[i:i + 2])
+                i += 2
+                continue
+            cur.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                cur.append(cmd[i:i + 2])
+                i += 2
+                continue
+            cur.append(ch)
+            if ch == '"':
+                quote = None
+            i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                cur.append(cmd[i:i + 2])
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "'":
+                cur.append("$'")
+                quote = "$'"
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                cur.append(ch)
+                quote = ch
+                i += 1
+                continue
+            if ch in " \t\r\n;|&()<>":
+                if cur:
+                    words.append("".join(cur))
+                    cur = []
+                i += 1
+                continue
+            cur.append(ch)
+            i += 1
+    if cur:
+        words.append("".join(cur))
+    return words
+
+
+def _unquote_shell_word(raw: str) -> str:
+    """Apply POSIX shell quote removal to one raw shell word."""
+    out = []
+    quote = None
+    i, n = 0, len(raw)
+    while i < n:
+        ch = raw[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                out.append(ch)
+            i += 1
+        elif quote == "$'":
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                quote = None
+            else:
+                out.append(ch)
+            i += 1
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                nxt = raw[i + 1]
+                out.append(nxt if nxt in '\\"$`' else "\\" + nxt)
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            else:
+                out.append(ch)
+            i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and raw[i + 1] == "'":
+                quote = "$'"
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _skip_quoted_or_param(s: str, i: int, n: int) -> int:
+    """Advance past a quoted span (`'...'`, `$'...'`, `"..."`), escape `\\x`, or `${...}` starting at `i`."""
+    ch = s[i]
+    if ch == "\\":
+        return min(i + 2, n)
+    if ch == "'":
+        k = s.find("'", i + 1)
+        return n if k < 0 else k + 1
+    if ch == "$" and i + 1 < n and s[i + 1] == "'":
+        j = i + 2
+        while j < n:
+            if s[j] == "\\":
+                j += 2
+                continue
+            if s[j] == "'":
+                return j + 1
+            j += 1
+        return n
+    if ch == '"':
+        j = i + 1
+        while j < n:
+            if s[j] == "\\":
+                j += 2
+                continue
+            if s[j] == '"':
+                return j + 1
+            j += 1
+        return n
+    if ch == "$" and i + 1 < n and s[i + 1] == "{":
+        j = i + 2
+        depth = 1
+        while j < n and depth > 0:
+            c = s[j]
+            if c in ("\\", "'", '"') or (c == "$" and j + 1 < n and s[j + 1] in ("'", "{")):
+                j = _skip_quoted_or_param(s, j, n)
+                continue
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            j += 1
+        return j
+    return i + 1
+
+
+def _has_unquoted_dotdot(s: str) -> bool:
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch in ("\\", "'", '"') or (ch == "$" and i + 1 < n and s[i + 1] in ("'", "{")):
+            i = _skip_quoted_or_param(s, i, n)
+            continue
+        if ch == "." and i + 1 < n and s[i + 1] == ".":
+            return True
+        i += 1
+    return False
+
+
+def _parse_brace_item(s: str, i: int, n: int, in_brace: bool, depth: int):
+    """Parse one unquoted brace-expansion item; returns `(alts_or_None, next_i, stopped_ch, expanded)`."""
+    if depth > MAX_BRACE_DEPTH:
+        return None, n, "", True
+    alts = [""]
+    expanded = False
+    while i < n:
+        ch = s[i]
+        if ch in ("\\", "'", '"') or (ch == "$" and i + 1 < n and s[i + 1] in ("'", "{")):
+            j = _skip_quoted_or_param(s, i, n)
+            chunk = s[i:j]
+            alts = [a + chunk for a in alts]
+            i = j
+            continue
+        if in_brace and ch in (",", "}"):
+            return alts, i, ch, expanded
+        if ch == "{":
+            group_start = i
+            j = i + 1
+            items = []
+            overflow = False
+            sub_expanded = False
+            while True:
+                item_alts, j, stop, item_exp = _parse_brace_item(s, j, n, True, depth + 1)
+                if item_alts is None:
+                    overflow = True
+                    break
+                items.append(item_alts)
+                sub_expanded = sub_expanded or item_exp
+                if stop == ",":
+                    j += 1
+                    continue
+                break
+            if overflow:
+                return None, n, "", True
+            if stop != "}":
+                alts = [a + "{" for a in alts]
+                i = group_start + 1
+                continue
+            if len(items) >= 2:
+                group_alts = [x for it in items for x in it]
+                expanded = True
+            else:
+                raw_body = s[group_start + 1:j]
+                if _has_unquoted_dotdot(raw_body):
+                    group_alts = ["*"]
+                    expanded = True
+                else:
+                    group_alts = ["{" + x + "}" for x in items[0]]
+                    expanded = expanded or sub_expanded
+            if len(alts) * len(group_alts) > MAX_BRACE:
+                return None, n, "", True
+            alts = [a + b for a in alts for b in group_alts]
+            i = j + 1
+            continue
+        alts = [a + ch for a in alts]
+        i += 1
+    return alts, i, "", expanded
+
+
+def _expand_unquoted_braces(cmd: str) -> list:
+    """Expand unquoted bash brace groups (`{a:,}*`, `{"a b",}*`, `{a\\ b,}*`, nested) while leaving quoted JSON/dicts
+    untouched (Issue #1039, 2026-12-18)."""
+    if "{" not in cmd or "}" not in cmd:
+        return []
+    out = []
+    for raw in _split_raw_shell_words(cmd)[:MAX_TOKENS]:
+        if "{" not in raw or "}" not in raw or len(raw) > MAX_TOKEN:
+            continue
+        alts, _, _, expanded = _parse_brace_item(raw, 0, len(raw), False, 0)
+        if alts is None:
+            # Overflow on an unquoted brace group: collapse to `*` (sound superset, matching expand_braces).
+            out.append("*")
+            continue
+        if not expanded:
+            continue
+        for alt in alts:
+            w = _unquote_shell_word(alt)
+            if w and len(w) <= MAX_TOKEN:
+                out.append(w)
+    return out
+
+
+def _parse_param_expr(s: str, start: int):
+    """Parse `${param<op>word}` at `s[start:start+2] == '${'`.
+
+    Returns `(close_idx, param_name, op, word, can_be_empty)` for word-producing operators (`:-`, `-`, `:=`, `=`, `:+`,
+    `+`, and `/` pattern substitution), or `None` when not one (e.g. `${VAR}`, `${VAR#p}`, `${VAR%.key}`, `${VAR:0:5}`).
+    """
+    n = len(s)
+    if start + 2 >= n or s[start:start + 2] != "${":
+        return None
+    j = start + 2
+    depth = 1
+    while j < n and depth > 0:
+        ch = s[j]
+        if ch == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if ch == "'":
+            k = s.find("'", j + 1)
+            if k < 0:
+                return None
+            j = k + 1
+            continue
+        if ch == '"':
+            j += 1
+            while j < n and s[j] != '"':
+                if s[j] == "\\":
+                    j += 2
+                    continue
+                j += 1
+            if j >= n:
+                return None
+            j += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    if depth != 0:
+        return None
+    end = j
+    inner = s[start + 2:end]
+    p, m = 0, len(inner)
+    # Optional zsh parameter expansion flags `(...)` and prefix modifiers (`~`, `=`, `+`, `^`).
+    if p < m and inner[p] == "(":
+        pdepth = 1
+        p += 1
+        while p < m and pdepth > 0:
+            if inner[p] == "\\" and p + 1 < m:
+                p += 2
+                continue
+            if inner[p] == "(":
+                pdepth += 1
+            elif inner[p] == ")":
+                pdepth -= 1
+            p += 1
+    while p < m and inner[p] in "~=+^":
+        p += 1
+    if p >= m:
+        return None
+    if inner[p].isalpha() or inner[p] == "_":
+        name_start = p
+        p += 1
+        while p < m and (inner[p].isalnum() or inner[p] == "_"):
+            p += 1
+        param_name = inner[name_start:p]
+        if p < m and inner[p] == "[":
+            bdepth = 1
+            p += 1
+            while p < m and bdepth > 0:
+                if inner[p] == "\\" and p + 1 < m:
+                    p += 2
+                    continue
+                if inner[p] == "[":
+                    bdepth += 1
+                elif inner[p] == "]":
+                    bdepth -= 1
+                p += 1
+    elif inner[p].isdigit():
+        name_start = p
+        while p < m and inner[p].isdigit():
+            p += 1
+        param_name = inner[name_start:p]
+    elif inner[p] in "@*#?$-!_":
+        param_name = inner[p]
+        p += 1
+    else:
+        return None
+    if p >= m:
+        return None
+    two = inner[p:p + 2]
+    if two in (":-", ":=", ":+"):
+        return end, param_name, two, inner[p + 2:], two == ":+"
+    one = inner[p]
+    if one in ("-", "=", "+"):
+        return end, param_name, one, inner[p + 1:], True
+    if one == "/":
+        q = p + 1
+        if q < m and inner[q] in "/#%":
+            q += 1
+        slash = -1
+        while q < m:
+            if inner[q] == "\\" and q + 1 < m:
+                q += 2
+                continue
+            if inner[q] == "/":
+                slash = q
+                break
+            q += 1
+        word = inner[slash + 1:] if slash >= 0 else ""
+        return end, param_name, "/", word, False
+    return None
+
+
+def _expand_param_token(tok: str) -> tuple:
+    """Expand `${param<op>word}` inside one token; returns `(expanded_tokens, nested_cmd_substs)`."""
+    if "${" not in tok:
+        return [], []
+    results, substs = [], []
+    seen = {tok}
+    todo = [tok]
+    while todo and len(results) < MAX_BRACE:
+        cur = todo.pop(0)
+        pos = 0
+        while True:
+            idx = cur.find("${", pos)
+            if idx < 0:
+                break
+            parsed = _parse_param_expr(cur, idx)
+            if parsed is None:
+                pos = idx + 2
+                continue
+            end, param_name, op, word, can_be_empty = parsed
+            prefix, suffix = cur[:idx], cur[end + 1:]
+            if "$(" in word or "`" in word:
+                substs.extend(_extract_cmd_substs(word))
+            reps = [word]
+            if can_be_empty and "" not in reps and not (prefix == "" and suffix.startswith("/")):
+                reps.append("")
+            if param_name == "HOME" and op in (":-", "-", ":=", "="):
+                reps.append("${HOME}")
+            for rep in reps:
+                nxt = prefix + rep + suffix
+                if nxt and len(nxt) <= MAX_TOKEN and nxt not in seen:
+                    seen.add(nxt)
+                    results.append(nxt)
+                    if len(results) < MAX_BRACE:
+                        todo.append(nxt)
+            break
+    return results, substs
+
+
+def _extract_cmd_param_words(cmd: str) -> list:
+    """Extract parameter-expansion inner words when `${...}` spans characters that shlex splits across tokens
+    (whitespace or punctuation, e.g. `cat ${x:-a *}`, `cat ${x:-* }`, zsh `cat ${(e)x:-*}`)."""
+    if "${" not in cmd:
+        return []
+    out = []
+    pos = 0
+    n = len(cmd)
+    split_chars = " \t\n();<>|&"
+    while pos < n and len(out) < MAX_BRACE:
+        idx = cmd.find("${", pos)
+        if idx < 0:
+            break
+        parsed = _parse_param_expr(cmd, idx)
+        if parsed is None:
+            pos = idx + 2
+            continue
+        end, _, _, word, _ = parsed
+        span = cmd[idx:end + 1]
+        if word and any(c in span for c in split_chars) and len(word) <= MAX_TOKEN:
+            out.append(word)
+        pos = idx + 2
+    return out
+
+
+def _extract_cmd_substs(text: str) -> list:
+    """Extract command-substitution bodies (`$(...)` and `` `...` ``) from prompt/assignment text (Issue #1039)."""
+    if "$(" not in text and "`" not in text:
+        return []
+    bodies = []
+    i, n = 0, len(text)
+    first_dp = -1
+    unmatched_close = -1
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            # Python shlex keeps `\$` and `\`` inside double quotes, while POSIX shells unescape them into live
+            # `$(...)` / `` `...` `` in PS4="+\$(cat *)" — never let `\` mask a command-substitution opener.
+            if text[i + 1] == "`" or (text[i + 1] == "$" and i + 2 < n and text[i + 2] == "("):
+                i += 1
+                continue
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            if first_dp < 0:
+                first_dp = i
+            j = i + 2
+            depth = 1
+            quote = None
+            while j < n and depth > 0:
+                c = text[j]
+                if quote == "'":
+                    if c == "'":
+                        quote = None
+                    j += 1
+                    continue
+                if quote == '"':
+                    if c == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if c == '"':
+                        quote = None
+                    j += 1
+                    continue
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c in ("'", '"'):
+                    quote = c
+                    j += 1
+                    continue
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            body = text[i + 2:j]
+            if body:
+                bodies.append(body)
+            i = j + 1 if depth == 0 else n
+            continue
+        if ch == ")" and first_dp >= 0:
+            unmatched_close = i
+            i += 1
+            continue
+        if ch == "`":
+            j = i + 1
+            chars = []
+            while j < n and text[j] != "`":
+                if text[j] == "\\":
+                    if j + 1 >= n or text[j + 1] == "`":
+                        break
+                    if text[j + 1] in "\\$":
+                        chars.append(text[j + 1])
+                        j += 2
+                        continue
+                chars.append(text[j])
+                j += 1
+            body = "".join(chars)
+            if body:
+                bodies.append(body)
+            if j < n and text[j] == "\\" and j + 1 < n and text[j + 1] == "`":
+                i = j + 2
+            else:
+                i = j + 1 if j < n else n
+            continue
+        i += 1
+    # Handles `case x in x) ... ;; esac` inside `$(...)` where the arm's `)` closes `depth` early.
+    if unmatched_close > first_dp >= 0:
+        span = text[first_dp + 2:unmatched_close]
+        if span and span not in bodies:
+            bodies.append(span)
+    return bodies
+
+
+def _git_default_pathspec_to_globs(pat: str) -> list:
+    """Convert a default git pathspec (where `*`/`?` match across `/`) into recursive shell globs for `Checker.glob`."""
+    if set(pat) <= set("*?/"):
+        return ["**", "**/.*"]
+    segs = [s for s in pat.split("/") if s]
+    if not segs:
+        return []
+    combos = [[]]
+    for seg in segs:
+        if not GLOB_CHARS.intersection(seg):
+            opts = [[seg]]
+        elif set(seg) <= set("*?"):
+            opts = [["**"]]
+        elif "*" in seg:
+            head = seg[:seg.find("*")]
+            tail = seg[seg.rfind("*") + 1:]
+            if not head and tail:
+                opts = [["**", "*" + tail]]
+            elif head and not tail:
+                opts = [[seg], [head + "*", "**"]]
+            else:
+                opts = [[seg], [head + "*", "**", "*" + tail]]
+        else:
+            opts = [[seg]]
+            if "?" in seg:
+                head = seg[:seg.find("?")]
+                tail = seg[seg.rfind("?") + 1:]
+                if head and tail:
+                    opts.append([head + "*", "**", "*" + tail])
+                elif not head and tail:
+                    opts.append(["**", "*" + tail])
+                elif head and not tail:
+                    opts.append([head + "*", "**"])
+        combos = [c + o for c in combos for o in opts]
+        if len(combos) > MAX_BRACE:
+            return ["**", "**/.*"]
+    out = []
+    for c in combos:
+        g = "/".join(c)
+        if g not in out:
+            out.append(g)
+        if c and c[-1] == "**":
+            dot_g = g + "/.*"
+            if dot_g not in out:
+                out.append(dot_g)
+    return out
+
+
+def _git_pathspec_words(tok: str) -> list:
+    """Expand a git magic pathspec (`:*`, `:/*`, `:(top)*`, `:a/*`, `:(glob)**/*`, `:(literal)...`) to paths/globs
+    matching at every depth git searches (Issue #1039, 2026-12-18)."""
+    if not tok.startswith(":") or len(tok) <= 1:
+        return []
+    if tok.startswith(":("):
+        end = tok.find(")", 2)
+        if end < 0:
+            return []
+        magics = {m.strip().split("=", 1)[0] for m in tok[2:end].split(",") if m.strip()}
+        pat = tok[end + 1:]
+    else:
+        pos = 1
+        magics = set()
+        while pos < len(tok) and tok[pos] in "/!^":
+            magics.add("top" if tok[pos] == "/" else "exclude")
+            pos += 1
+        if pos < len(tok) and tok[pos] == ":":
+            pos += 1
+        pat = tok[pos:]
+    if "exclude" in magics:
+        return []
+    pat = pat.lstrip("/")
+    if not pat:
+        return []
+    forms = [pat]
+    if "icase" in magics and pat.lower() != pat:
+        forms.append(pat.lower())
+    if "literal" in magics:
+        return forms
+    if "glob" in magics:
+        out = list(forms)
+        for p in forms:
+            if "**" in p and (p.endswith("**") or p.endswith("/**")):
+                out.append(p + "/.*")
+            elif "**" in p and p.endswith("/*"):
+                out.append(p[:-1] + ".*")
+        return out
+    out = []
+    for p in forms:
+        if not GLOB_CHARS.intersection(p):
+            out.append(p)
+        else:
+            for g in _git_default_pathspec_to_globs(p):
+                if g not in out:
+                    out.append(g)
+    return out
+
+
 def _shlex_tokens(text: str) -> list:
     try:
         lex = shlex.shlex(text, posix=True, punctuation_chars=True)
@@ -1804,8 +2429,13 @@ def _shlex_tokens(text: str) -> list:
         return toks
 
 
-def shell_words(cmd: str) -> list:
+def shell_words(cmd: str, git_cmd: bool = False, _depth: int = 0) -> list:
     toks = _shlex_tokens(cmd)
+    if _depth < MAX_SHELL_WORDS_DEPTH:
+        brace_words = _expand_unquoted_braces(cmd)
+        if brace_words:
+            toks = list(toks) + brace_words
+    has_git = git_cmd or any(os.path.basename(t.strip("`'\"")) == "git" for t in toks[:MAX_TOKENS])
     out = []
     for tok in toks[:MAX_TOKENS]:
         tok = tok.strip("`'\"").lstrip("<>")
@@ -1813,10 +2443,35 @@ def shell_words(cmd: str) -> list:
             continue
         out.append(tok)
         if "=" in tok:
-            out.append(tok.split("=", 1)[1])
+            lhs, rhs = tok.split("=", 1)
+            out.append(rhs)
+            if _depth < MAX_SHELL_WORDS_DEPTH:
+                var = lhs[:-1] if lhs.endswith("+") else lhs
+                if var in PROMPT_EXEC_VARS:
+                    out.extend(shell_words(rhs, _depth=_depth + 1))
+                elif var in PROMPT_SUBST_VARS:
+                    for body in _extract_cmd_substs(rhs):
+                        out.extend(shell_words(body, _depth=_depth + 1))
         if ":" in tok:
             out.extend(part for part in tok.split(":") if part)
+            if has_git and tok.startswith(":"):
+                out.extend(_git_pathspec_words(tok))
+        if "${" in tok:
+            expanded, substs = _expand_param_token(tok)
+            for ew in expanded:
+                out.append(ew)
+                if ":" in ew:
+                    out.extend(part for part in ew.split(":") if part)
+                    if has_git and ew.startswith(":"):
+                        out.extend(_git_pathspec_words(ew))
+            if _depth < MAX_SHELL_WORDS_DEPTH:
+                for body in substs:
+                    out.extend(shell_words(body, _depth=_depth + 1))
+    if _depth < MAX_SHELL_WORDS_DEPTH and "${" in cmd:
+        for pword in _extract_cmd_param_words(cmd):
+            out.extend(shell_words(pword, git_cmd=has_git, _depth=_depth + 1))
     return out
+
 
 
 def split_patch(text: str):
@@ -2153,7 +2808,7 @@ def ssh_key_use_scrub(ck: Checker, cmd: str):
     return " ".join(shlex.quote(w) for w in [head] + out + pieces)
 
 
-def check_command(ck: Checker, cmd: str, shell_tool: bool = True, ssh_use: bool = True):
+def check_command(ck: Checker, cmd: str, shell_tool: bool = True, ssh_use: bool = True, git_cmd: bool = False):
     """Patch headers, then every literal word (cheap), then the glob words without `**` (a bounded walk, then their
     pattern), then those with `**` (the costly ones), each glob word within WORD_S under a shared FIRST_PASS_S cap;
     last, set-aside words are retried: pattern-only first, then a real walk with remaining budget when the pattern
@@ -2188,7 +2843,7 @@ def check_command(ck: Checker, cmd: str, shell_tool: bool = True, ssh_use: bool 
             raise GlobBudgetExceeded("heredoc") from exc
     else:
         full_text, literal_only_bodies = shell, []
-    words = shell_words(full_text)
+    words = shell_words(full_text, git_cmd=git_cmd)
     globs = []
     for w in words:
         if is_glob(w):
@@ -2324,8 +2979,15 @@ def check(payload: dict, policy: Policy):
             and isinstance(val, str)
             and all(ti.get(k) is None for k in COMMAND_KEYS if k != key)
         )
+        list_has_git = isinstance(val, list) and any(os.path.basename(p) == "git" for p in parts)
         for part in parts:
-            found = check_command(ck, part, shell_tool=not patch_payload(tool, part), ssh_use=allow_ssh_use)
+            found = check_command(
+                ck,
+                part,
+                shell_tool=not patch_payload(tool, part),
+                ssh_use=allow_ssh_use,
+                git_cmd=list_has_git,
+            )
             if found:
                 return (tool,) + found
     for s in strings({k: v for k, v in ti.items() if k not in COMMAND_KEYS}):

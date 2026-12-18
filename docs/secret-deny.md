@@ -72,7 +72,15 @@ template into live `~/.codex/config.toml` still needs the operator's yes (order 
     `glob: ".env*"` passes in a project with no `.env`-named file and blocks beside one).
   - **B1c.** `Bash` (and Codex shell tools): `command` and Codex `cmd` (string or list; 2026-12-18, issue #1347), split with `shlex` into words; also the part after `=` (`--config=.env`) and each
     `:`-separated part (`-v ~/.aws/credentials:/c`; every part, all-wildcard ones too: git pathspec `:*`, an `IFS=:`
-    split and zsh `${=~v}` expand a part on its own, adversary 2026-11-28), with `~`, `~user`, `$HOME` and `${HOME}` expanded. Every literal
+    split and zsh `${=~v}` expand a part on its own, adversary 2026-11-28), with `~`, `~user`, `$HOME` and `${HOME}` expanded.
+    Four additional shell-read forms are expanded into candidate words (2026-12-18, issue #1039): parameter-expansion
+    default/assign/alternate/substitution words (`${x:-*}`, `${x-*}`, `${x:+foo}*`, `${x/a/*}`, `${HOME:-/tmp}/.netrc`,
+    and whitespace-bearing `${x:-a *}`), unquoted brace groups carrying `:` or quoted/escaped spaces (`{a:,}*`,
+    `{"a b",}*`, leaving quoted JSON/dict strings untouched), command substitutions inside `PS0`-`PS4` / `PROMPT` /
+    `RPROMPT` / `RPS1`-`RPS2` and full commands in `PROMPT_COMMAND` (even without a heredoc, e.g. `PS4='$(cat *)'; set -x; true`),
+    and git magic pathspecs (`:*`, `:/*`, `:(top)*`, `:a/*`, `:(glob)**/*`, `:(literal)…`, including Codex argv-list
+    `git` calls) promoted to recursive `**` / `**/.*` globs so subdirectory secrets and hidden `.env` files are walked
+    at every depth while benign exclusions (`:!…`, `:(exclude)…`) and extension globs (`:*.py`) stay allowed. Every literal
     word is checked first; then the words with glob characters are expanded against the disk by the hook's own walk,
     one path segment at a time (corrected 2026-11-04: the earlier `glob.iglob` checked its time only per match, so `ls
     /*/*/*/*/*/*/*/zzqq*`, which matches nothing and loops through `/proc/*/root`, ran past 60 s). The walk follows the
