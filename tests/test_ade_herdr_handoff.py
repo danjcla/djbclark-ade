@@ -1579,3 +1579,154 @@ def test_rebind_claims_refuses_renamed_record_mismatched_handoff_id(env_box):
     assert _read_claim(claims_state, "wt-main")["owner"]["session"] == "pred-sess-1111"
 
 
+def test_rebind_claims_ade_claim_id_matches_additional_worktrees_owned_via_owner_session(env_box):
+    """PR #1540 review 4973240919: when predecessor has ADE_CLAIM_ID set and creates additional
+    worktrees via bin/ade-new-worktree, their claims record owner.session == pred_claim_id.
+    Both launch snapshot and rebind must include them (while never treating allow as ownership)."""
+    claims_state = env_box["tmp"] / "ade-state"
+    wt_second = env_box["tmp"] / "wt-second"
+    wt_second.mkdir()
+    wt_record = env_box["tmp"] / "wt-record"
+    wt_record.mkdir()
+    wt_allow = env_box["tmp"] / "wt-allow"
+    wt_allow.mkdir()
+    wt_other = env_box["tmp"] / "wt-other"
+    wt_other.mkdir()
+
+    _make_claim_in(claims_state, claim_id="wt-primary-1", path=env_box["repo"], owner_agent="codex")
+    _make_claim_in(claims_state, claim_id="wt-secondary-2", path=wt_second, owner_session="wt-primary-1")
+    _make_claim_in(claims_state, claim_id="wt-record-3", path=wt_record, owner_record="wt-primary-1")
+    _make_claim_in(claims_state, claim_id="wt-allow-only", path=wt_allow, owner_session="other-sess-9999", allow=("wt-primary-1",))
+    _make_claim_in(claims_state, claim_id="wt-other", path=wt_other, owner_session="other-sess-9999")
+
+    rec = _launch_as_predecessor(
+        env_box,
+        claims_state,
+        env_overrides={"CLAUDE_CODE_SESSION_ID": None, "ADE_CLAIM_ID": "wt-primary-1"},
+    )
+    assert rec["predecessor_claim_id"] == "wt-primary-1"
+    assert rec["predecessor_claims"] == ["wt-primary-1", "wt-record-3", "wt-secondary-2"]
+
+    # Refuses rebinding to the predecessor's own ADE_CLAIM_ID
+    r_same = env_box["run"](
+        "--rebind-claims",
+        rec["record_path"],
+        "--confirm-ownership",
+        "--owner-session",
+        "wt-primary-1",
+        env_overrides=_successor_env(claims_state, extra={"CLAUDE_CODE_SESSION_ID": None}),
+    )
+    assert r_same.returncode == hh.EXIT_REFUSED
+    assert json.loads(r_same.stdout)["code"] == "successor_equals_predecessor_session"
+
+    # Rebinds primary + additional worktrees owned via owner.session / owner.record, never allow-only/other
+    r = env_box["run"](
+        "--rebind-claims",
+        rec["record_path"],
+        "--confirm-ownership",
+        env_overrides=_successor_env(claims_state),
+    )
+    assert r.returncode == hh.EXIT_OK, r.stdout + r.stderr
+    out = json.loads(r.stdout)
+    assert out["rebound"] == ["wt-primary-1", "wt-record-3", "wt-secondary-2"]
+    assert out["claims_not_rebound"] == []
+    for cid in ("wt-primary-1", "wt-secondary-2", "wt-record-3"):
+        c = _read_claim(claims_state, cid)
+        assert c["owner"]["session"] == "succ-sess-2222"
+        assert c["owner"]["record"] is None
+    assert _read_claim(claims_state, "wt-allow-only")["owner"]["session"] == "other-sess-9999"
+    assert _read_claim(claims_state, "wt-other")["owner"]["session"] == "other-sess-9999"
+
+
+def test_rebind_claims_codex_guard_identity_export_and_real_hook_ref(env_box, monkeypatch):
+    """PR #1540 review 4973240924: unmodified ade_claims.caller_ident() does not read CODEX_THREAD_ID,
+    while hook_is_agent() recognizes CODEX_*. Rebind must report guard_identity_active=False with
+    required_env/export_command for ADE_CLAIM_ID, and applying required_env must allow real
+    ade_claims.hook_ref and ade_claims.guard_argv while refusing the predecessor."""
+    import ade_claims
+
+    claims_state = env_box["tmp"] / "ade-state"
+    monkeypatch.setenv("ADE_STATE_DIR", str(claims_state))
+    claim = ade_claims.make_claim(
+        id="wt-codex-real",
+        path=env_box["repo"],
+        branch="main",
+        base_sha=env_box["head"],
+        owner_session="pred-codex-1",
+    )
+    ade_claims.create_claim(claim, pointer_for=env_box["repo"])
+
+    rec = _launch_as_predecessor(
+        env_box,
+        claims_state,
+        extra_args=("--kind", "codex"),
+        env_overrides={"CLAUDE_CODE_SESSION_ID": None, "CODEX_THREAD_ID": "pred-codex-1"},
+    )
+
+    r = env_box["run"](
+        "--rebind-claims",
+        rec["record_path"],
+        "--confirm-ownership",
+        env_overrides=_successor_env(
+            claims_state,
+            extra={"CLAUDE_CODE_SESSION_ID": None, "CODEX_THREAD_ID": "succ-codex-2"},
+        ),
+    )
+    assert r.returncode == hh.EXIT_OK, r.stdout + r.stderr
+    out = json.loads(r.stdout)
+    assert out["status"] == "rebound"
+    assert out["rebound"] == ["wt-codex-real"]
+    assert out["guard_identity_active"] is False
+    assert out["required_env"] == {"ADE_CLAIM_ID": "succ-codex-2"}
+    assert out["export_command"] == "export ADE_CLAIM_ID=succ-codex-2"
+    assert "ADE_CLAIM_ID" in out["guard_warning"]
+    assert "ADE_CLAIM_ID" in r.stderr
+
+    ref_update = f"{env_box['head']} {'1' * 40} refs/heads/main\n"
+    base_codex_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(env_box["tmp"] / "home"),
+        "ADE_STATE_DIR": str(claims_state),
+        "CODEX_THREAD_ID": "succ-codex-2",
+    }
+    # Without required_env, unmodified ade_claims.hook_ref refuses Codex (caller_ident is None)
+    assert ade_claims.hook_ref("prepared", ref_update, env=base_codex_env, cwd=str(env_box["repo"])) == ade_claims.EXIT_REFUSED
+
+    # Applying required_env (ADE_CLAIM_ID=succ-codex-2) allows both hook_ref and guard_argv
+    active_codex_env = {**base_codex_env, **out["required_env"]}
+    assert ade_claims.hook_ref("prepared", ref_update, env=active_codex_env, cwd=str(env_box["repo"])) == 0
+    assert ade_claims.guard_argv(["commit", "-m", "test"], env=active_codex_env, cwd=str(env_box["repo"])) == 0
+
+    # Predecessor is refused by both hook_ref and guard_argv
+    pred_codex_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(env_box["tmp"] / "home"),
+        "ADE_STATE_DIR": str(claims_state),
+        "CODEX_THREAD_ID": "pred-codex-1",
+        "ADE_CLAIM_ID": "pred-codex-1",
+    }
+    assert ade_claims.hook_ref("prepared", ref_update, env=pred_codex_env, cwd=str(env_box["repo"])) == ade_claims.EXIT_REFUSED
+    assert ade_claims.guard_argv(["commit", "-m", "test"], env=pred_codex_env, cwd=str(env_box["repo"])) == ade_claims.EXIT_REFUSED
+
+    # Once ADE_CLAIM_ID=succ-codex-2 is exported, re-running --rebind-claims reports guard_identity_active=True
+    r2 = env_box["run"](
+        "--rebind-claims",
+        rec["record_path"],
+        "--confirm-ownership",
+        env_overrides=_successor_env(
+            claims_state,
+            extra={
+                "CLAUDE_CODE_SESSION_ID": None,
+                "CODEX_THREAD_ID": "succ-codex-2",
+                "ADE_CLAIM_ID": "succ-codex-2",
+            },
+        ),
+    )
+    assert r2.returncode == hh.EXIT_OK, r2.stdout + r2.stderr
+    out2 = json.loads(r2.stdout)
+    assert out2["guard_identity_active"] is True
+    assert out2["required_env"] == {}
+    assert "guard_warning" not in out2
+
+
+

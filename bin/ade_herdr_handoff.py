@@ -37,6 +37,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -632,16 +633,24 @@ def _claim_owned_by_predecessor(
     pred_claim_id: str | None,
     pred_claim_owners: dict[str, Any] | None = None,
 ) -> bool:
-    """True when an active claim is owned by the verified predecessor (never matching allow/lead only)."""
+    """True when an active claim is owned by the verified predecessor (never matching allow/lead only).
+
+    Checks ownership fields (`owner.session`, `owner.record`, and non-generic `owner.agent` when
+    session/record are empty) against both `pred_session` and `pred_claim_id` (since
+    `bin/ade-new-worktree` sets `owner.session = ADE_CLAIM_ID` for additional worktrees), plus
+    CAS-verified `claim.id == pred_claim_id`.
+    """
     snap = _claim_owner_snapshot(claim)
-    if pred_session:
-        if snap["session"] == pred_session or snap["record"] == pred_session:
+    for ident in (pred_session, pred_claim_id):
+        if not ident:
+            continue
+        if snap["session"] == ident or snap["record"] == ident:
             return True
         if (
             not snap["session"]
             and not snap["record"]
-            and snap["agent"] == pred_session
-            and pred_session.lower() not in GENERIC_AGENT_LABELS
+            and snap["agent"] == ident
+            and ident.lower() not in GENERIC_AGENT_LABELS
         ):
             return True
     if pred_claim_id and claim.get("id") == pred_claim_id:
@@ -762,6 +771,42 @@ class HerdrHandoffService:
             return None
         return raw
 
+    def _resolve_guard_ident(self, ade_claims_mod: Any) -> str | None:
+        """Return the identity `ade_claims.caller_ident()` resolves for this caller's environment."""
+        try:
+            ident = ade_claims_mod.caller_ident(os.environ if self._uses_os_environ else self.env)
+        except Exception:  # noqa: BLE001
+            return None
+        return str(ident) if ident else None
+
+    def _guard_identity_info(
+        self, ade_claims_mod: Any, succ_session: str, *, has_claims: bool
+    ) -> dict[str, Any]:
+        """Check whether `ade_claims.caller_ident()` already recognizes `succ_session`.
+
+        Unmodified `ade_claims.caller_ident()` reads `ADE_CLAIM_ID` and Claude session identity
+        but not `CODEX_THREAD_ID`, while `hook_is_agent()` treats `CODEX_*` environments as
+        agents. When `caller_ident()` does not equal `succ_session` and claims are held, return
+        exact `ADE_CLAIM_ID` export guidance so subsequent git hooks/shim calls recognize all
+        rebound claims via `owner.session`.
+        """
+        guard_ident = self._resolve_guard_ident(ade_claims_mod)
+        active = guard_ident == succ_session
+        if active or not has_claims:
+            return {"guard_identity_active": active, "required_env": {}}
+        export_cmd = f"export ADE_CLAIM_ID={shlex.quote(succ_session)}"
+        warning = (
+            f"ade_claims.caller_ident() resolved to {guard_ident!r} rather than {succ_session!r} "
+            "(ade_claims does not read CODEX_THREAD_ID, while git hooks guard CODEX_* agents); "
+            f"run `{export_cmd}` (or pass ADE_CLAIM_ID={shlex.quote(succ_session)} to git) before committing or pushing"
+        )
+        return {
+            "guard_identity_active": False,
+            "required_env": {"ADE_CLAIM_ID": succ_session},
+            "export_command": export_cmd,
+            "guard_warning": warning,
+        }
+
     def _snapshot_predecessor_claims(
         self, pred_session: str | None, pred_claim_id: str | None
     ) -> tuple[list[str], dict[str, dict[str, Any]]]:
@@ -783,11 +828,9 @@ class HerdrHandoffService:
             matched = _claim_owned_by_predecessor(
                 c,
                 pred_session=pred_session,
-                pred_claim_id=None,
+                pred_claim_id=pred_claim_id,
                 pred_claim_owners=None,
-            )
-            if not matched and pred_claim_id and cid == pred_claim_id:
-                matched = True
+            ) or (bool(pred_claim_id) and cid == pred_claim_id)
             if matched:
                 ids.append(cid)
                 owners[cid] = _claim_owner_snapshot(c)
@@ -1629,10 +1672,12 @@ class HerdrHandoffService:
             pred_claim_id = None
             legacy_cwd_scoped = True
 
-        if pred_session is not None and succ_session == pred_session:
+        if (pred_session is not None and succ_session == pred_session) or (
+            pred_claim_id is not None and succ_session == pred_claim_id
+        ):
             raise HerdrHandoffError(
-                "successor session id equals predecessor session id (possibly stale inherited CLAUDE_CODE_SESSION_ID); "
-                "pass --owner-session with the successor's own session id",
+                "successor session id equals predecessor identity (possibly stale inherited CLAUDE_CODE_SESSION_ID "
+                "or ADE_CLAIM_ID); pass --owner-session with the successor's own session id",
                 code="successor_equals_predecessor_session",
                 exit_code=EXIT_REFUSED,
             )
@@ -1701,6 +1746,9 @@ class HerdrHandoffService:
                 already_owned, not_rebound = reconcile(
                     snapshot_ids, earlier_ids, [], set(), planned_ids=set(would_rebind)
                 )
+            guard_info = self._guard_identity_info(
+                ade_claims, succ_session, has_claims=bool(would_rebind or already_owned)
+            )
             result: dict[str, Any] = {
                 "schema_version": SCHEMA_VERSION,
                 "status": "conflict" if not_rebound else "dry-run",
@@ -1716,6 +1764,7 @@ class HerdrHandoffService:
                 "would_rebind": would_rebind,
                 "already_owned": already_owned,
                 "claims_not_rebound": not_rebound,
+                **guard_info,
             }
             if not_rebound:
                 result["code"] = "claims_not_rebound"
@@ -1784,6 +1833,12 @@ class HerdrHandoffService:
                 mode=0o600,
             )
 
+            guard_info = self._guard_identity_info(
+                ade_claims, succ_session, has_claims=bool(rebound or already_owned)
+            )
+            if guard_info.get("guard_warning"):
+                self.progress(f"ade-herdr-handoff: warning: {guard_info['guard_warning']}")
+
             out: dict[str, Any] = {
                 "schema_version": SCHEMA_VERSION,
                 "status": "error" if errors else ("conflict" if not_rebound else "rebound"),
@@ -1800,6 +1855,7 @@ class HerdrHandoffService:
                 "already_owned": already_owned,
                 "rebound_claims": all_rebound,
                 "claims_not_rebound": not_rebound,
+                **guard_info,
             }
             if errors:
                 out["code"] = "claims_rebind_failed"

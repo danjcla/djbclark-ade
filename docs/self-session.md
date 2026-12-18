@@ -1100,14 +1100,26 @@ machine:
      `successor_pane_id`, `workspace_id`, `successor_tab_id`, and optional `--tier1`.
    - Resolves the successor's own session ID (explicit `--owner-session`, else
      `claude_identity` live registry before `CLAUDE_CODE_SESSION_ID`, else
-     `CODEX_THREAD_ID`) and refuses if it equals the predecessor's session ID (guarding
-     against stale inherited `CLAUDE_CODE_SESSION_ID`).
+     `CODEX_THREAD_ID`) and refuses if it equals the predecessor's session ID or
+     `ADE_CLAIM_ID` (guarding against stale inherited env vars).
    - Under the successor pane lock and `ade_claims`'s exclusive registry lock, atomically
-     rebinds every active, unexpired claim still owned by the predecessor to the successor's
-     `owner.session` (clearing `owner.record`, updating `owner.agent`/`owner.model`, keeping
-     the same claim ID and `<git-dir>/ade-claim` pointer, and appending a
+     rebinds every active, unexpired claim still owned by the predecessor (matching both
+     `predecessor_session_id` and `predecessor_claim_id` against `owner.session` /
+     `owner.record` — including additional worktrees created via `bin/ade-new-worktree`
+     when `ADE_CLAIM_ID` was set — plus CAS-verified `claim.id == predecessor_claim_id`) to
+     the successor's `owner.session` (clearing `owner.record`, updating
+     `owner.agent`/`owner.model`, keeping the same claim ID and `<git-dir>/ade-claim`
+     pointer, and appending a
      `rebound from <pred> to <succ> by herdr-handoff <handoff_id>` `history` line). Leaves
      released, merged, expired, allow-only, and third-party claims untouched.
+   - Verifies whether `ade_claims.caller_ident()` in the successor's environment already
+     resolves to `successor_session_id` (`guard_identity_active`). For Codex or other
+     non-Claude successors where `ade_claims.caller_ident()` does not read
+     `CODEX_THREAD_ID` (while git hooks guard `CODEX_*` agents), returns
+     `guard_identity_active: false`, `required_env: {"ADE_CLAIM_ID": "<successor_session_id>"}`,
+     `export_command`, and a stderr warning so the successor exports
+     `ADE_CLAIM_ID=<successor_session_id>` (recognized across all rebound claims via
+     `owner.session`) before committing or pushing.
    - Persists `rebound_claims`, `claims_not_rebound`, `successor_session_id`,
      `claims_rebound_at`, and `ownership_confirmed: true` back to the handoff record
      atomically (`0o600`) while keeping `status: "launched"`, so re-runs are idempotent.
