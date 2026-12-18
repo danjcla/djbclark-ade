@@ -6,6 +6,8 @@ import re
 from ade_paseo_client import AgentNotFoundError, DaemonError, PaseoClient, snapshot_to_inspect_dict
 
 AGENT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
+HOST_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
+_UNRESOLVED_HOSTS = frozenset({"local", "localhost"})
 
 
 class AmbiguousAgentError(DaemonError):
@@ -54,8 +56,11 @@ class Fleet:
         for value in candidates:
             if isinstance(value, str):
                 cleaned = value.strip()
-                if cleaned and cleaned != server_id:
-                    return cleaned
+                if not cleaned or cleaned == server_id or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in cleaned):
+                    continue
+                short = cleaned.split(".", 1)[0].lower()
+                if short not in _UNRESOLVED_HOSTS and HOST_NAME.fullmatch(short):
+                    return short
         return None
 
     @contextmanager

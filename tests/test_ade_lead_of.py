@@ -688,7 +688,9 @@ class _FakeFleet:
                 })
         self.unavailable.update(unavailable)
         if len(found) > 1:
-            raise lead_of.paseo_client.DaemonError(f"agent {agent_id} exists on multiple hosts")
+            from ade_paseo_fleet import AmbiguousAgentError
+
+            raise AmbiguousAgentError(f"agent {agent_id} exists on multiple registered hosts")
         if found:
             return found[0]
         if unavailable:
@@ -1019,6 +1021,7 @@ def test_unreachable_remote_host_falls_back_to_stale_record(tmp_path, monkeypatc
     assert "srv_vps_hub" in human
 
     # Case 2: local A is gone (not found locally), local daemon is healthy, remote vps-hub is offline.
+    # Because A may still be alive on the unreachable host, stay record-unconfirmed (never mark stale).
     fleet_gone = _FakeFleet(
         "srv_bigmac",
         hosts,
@@ -1037,10 +1040,458 @@ def test_unreachable_remote_host_falls_back_to_stale_record(tmp_path, monkeypatc
         fleet=fleet_gone,
     )
     assert res2["verified"] is False
+    assert res2["lead"] == A
+    assert res2["source"] == "record-unconfirmed"
+    assert res2["stale_record"] is None
+    assert res2["unavailable_servers"] == ["srv_vps_hub"]
+    human2 = lead_of._format_human(res2)
+    assert "record-unconfirmed" in human2
+    assert "srv_vps_hub" in human2
+    assert "stale record:" not in human2
+
+
+def test_unreachable_remote_with_rival_candidate_stays_record_unconfirmed(tmp_path, monkeypatch):
+    """#1496 (adversary M1): unreachable remote + rival local candidate must not return the rival as the lead."""
+    state = tmp_path / "state"
+    home = tmp_path / "paseo-home"
+    home.mkdir()
+    lead_of.write_repo_lead("tendcf", A, source="finish", state_dir=state, home=home)
+    monkeypatch.setattr(lead_of._coord(), "message_owner_address", lambda *_a, **_k: None)
+
+    hosts = {"srv_vps_hub": {"serverId": "srv_vps_hub", "name": "vps-hub", "enabled": True, "status": "offline"}}
+    rival_local = {
+        "id": C,
+        "archived": False,
+        "status": "idle",
+        "cwd": "/src/tendcf",
+        "workspaceId": WKS_LEAD,
+        "title": "local tendcf",
+        "labels": {"ade.repo": "tendcf", "ade.box": "LEAD"},
+    }
+    fleet = _FakeFleet(
+        "srv_bigmac",
+        hosts,
+        {"srv_bigmac": {C: rival_local}, "srv_vps_hub": {}},
+        self_host={"serverId": "srv_bigmac", "name": "bigmac"},
+    )
+    res = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=fleet.inspect,
+        list_agents=fleet.agents,
+        list_workspaces=fleet.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=fleet,
+    )
+    assert res["verified"] is False
+    assert res["lead"] == A
+    assert res["source"] == "record-unconfirmed"
+    assert res["stale_record"] is None
+    assert res["unavailable_servers"] == ["srv_vps_hub"]
+    human = lead_of._format_human(res)
+    assert "record-unconfirmed" in human
+    assert "unreachable hosts: srv_vps_hub" in human
+    assert C not in human
+
+    # When A IS confirmed archived locally and a remote host is offline, human output must still surface
+    # both stale_record and unavailable_servers on single-candidate and ambiguous branches.
+    fleet_archived_single = _FakeFleet(
+        "srv_bigmac",
+        hosts,
+        {
+            "srv_bigmac": {
+                A: {"id": A, "archived": True, "status": "closed", "cwd": "/src/tendcf", "labels": {}},
+                C: rival_local,
+            },
+            "srv_vps_hub": {},
+        },
+        self_host={"serverId": "srv_bigmac", "name": "bigmac"},
+    )
+    res_single = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=fleet_archived_single.inspect,
+        list_agents=fleet_archived_single.agents,
+        list_workspaces=fleet_archived_single.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=fleet_archived_single,
+    )
+    assert res_single["lead"] == C
+    assert res_single["stale_record"] == A
+    assert res_single["unavailable_servers"] == ["srv_vps_hub"]
+    human_single = lead_of._format_human(res_single)
+    assert f"stale record: {A}" in human_single
+    assert "unreachable hosts: srv_vps_hub" in human_single
+
+    fleet_archived_ambig = _FakeFleet(
+        "srv_bigmac",
+        hosts,
+        {
+            "srv_bigmac": {
+                A: {"id": A, "archived": True, "status": "closed", "cwd": "/src/tendcf", "labels": {}},
+                C: rival_local,
+                D: {**rival_local, "id": D, "title": "second tendcf"},
+            },
+            "srv_vps_hub": {},
+        },
+        self_host={"serverId": "srv_bigmac", "name": "bigmac"},
+    )
+    res_ambig = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=fleet_archived_ambig.inspect,
+        list_agents=fleet_archived_ambig.agents,
+        list_workspaces=fleet_archived_ambig.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=fleet_archived_ambig,
+    )
+    assert res_ambig["source"] == "ambiguous"
+    human_ambig = lead_of._format_human(res_ambig)
+    assert f"stale record: {A}" in human_ambig
+    assert "unreachable hosts: srv_vps_hub" in human_ambig
+
+
+def test_self_stamped_transferred_from_requires_repo_and_server_and_ranks_below_repo_lead(tmp_path, monkeypatch):
+    """#1496 (adversary L2): self-stamped ade.transferred_from cannot beat ade.repo+LEAD or match wrong repo/server."""
+    state = tmp_path / "state"
+    home = tmp_path / "paseo-home"
+    home.mkdir()
+    lead_of.write_repo_lead("tendcf", A, source="finish", state_dir=state, home=home)
+    monkeypatch.setattr(lead_of._coord(), "message_owner_address", lambda *_a, **_k: None)
+
+    hosts = {"srv_vps_hub": {"serverId": "srv_vps_hub", "name": "vps-hub", "enabled": True, "status": "online"}}
+    bogus_other_repo = {
+        "id": D,
+        "archived": False,
+        "status": "running",
+        "cwd": "/src/other-repo",
+        "title": "unrelated",
+        "labels": {"ade.transferred_from": f"srv_zzz:{A}"},
+    }
+    genuine_repo_lead = {
+        "id": C,
+        "archived": False,
+        "status": "idle",
+        "cwd": "/src/tendcf",
+        "title": "LEAD tendcf",
+        "labels": {"ade.repo": "tendcf", "ade.box": "LEAD"},
+    }
+    # Probe 1: wrong-repo + wrong-server self-stamped label must not beat genuine ade.repo+LEAD.
+    fleet1 = _FakeFleet(
+        "srv_bigmac",
+        hosts,
+        {
+            "srv_bigmac": {
+                A: {"id": A, "archived": True, "status": "closed", "cwd": "/src/tendcf", "labels": {}},
+                C: genuine_repo_lead,
+            },
+            "srv_vps_hub": {D: bogus_other_repo},
+        },
+        self_host={"serverId": "srv_bigmac", "name": "bigmac"},
+    )
+    res1 = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=fleet1.inspect,
+        list_agents=fleet1.agents,
+        list_workspaces=fleet1.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=fleet1,
+    )
+    assert res1["lead"] == C
+    assert res1["source"] == "fallback:label:ade.repo"
+
+    # Probe 2: wrong-repo agent even with matching server:<A> must not match tendcf at all.
+    fleet2 = _FakeFleet(
+        "srv_bigmac",
+        hosts,
+        {
+            "srv_bigmac": {},
+            "srv_vps_hub": {D: {**bogus_other_repo, "labels": {"ade.transferred_from": f"srv_bigmac:{A}"}}},
+        },
+        self_host={"serverId": "srv_bigmac", "name": "bigmac"},
+    )
+    res2 = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=fleet2.inspect,
+        list_agents=fleet2.agents,
+        list_workspaces=fleet2.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=fleet2,
+    )
     assert res2["lead"] is None
     assert res2["source"] == "none"
-    assert res2["stale_record"] == A
-    assert res2["unavailable_servers"] == ["srv_vps_hub"]
+
+    # Probe 3: matching server (srv_bigmac:<A>) beats wrong server (srv_zzz:<A>) in the same repo cwd.
+    fleet3 = _FakeFleet(
+        "srv_bigmac",
+        hosts,
+        {
+            "srv_bigmac": {},
+            "srv_vps_hub": {
+                D: {"id": D, "archived": False, "status": "running", "cwd": "/src/tendcf",
+                    "labels": {"ade.transferred_from": f"srv_zzz:{A}"}},
+                B: {"id": B, "archived": False, "status": "running", "cwd": "/src/tendcf",
+                    "labels": {"ade.transferred_from": f"srv_bigmac:{A}"}},
+            },
+        },
+        self_host={"serverId": "srv_bigmac", "name": "bigmac"},
+    )
+    res3 = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=fleet3.inspect,
+        list_agents=fleet3.agents,
+        list_workspaces=fleet3.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=fleet3,
+    )
+    assert res3["lead"] == B
+    assert res3["source"] == "fallback:label:ade.transferred_from"
+
+
+def test_cli_fleet_raises_ambiguous_agent_error_and_blocks_fallthrough(tmp_path, monkeypatch):
+    """#1496 (adversary L3): _CliFleet.inspect raises AmbiguousAgentError and resolve_repo_lead does not fall through."""
+    from ade_paseo_fleet import AmbiguousAgentError
+
+    state = tmp_path / "state"
+    home = tmp_path / "paseo-home"
+    home.mkdir()
+    lead_of.write_repo_lead("tendcf", A, source="finish", state_dir=state, home=home)
+    monkeypatch.setattr(lead_of._coord(), "message_owner_address", lambda *_a, **_k: None)
+
+    fake_paseo = tmp_path / "fake-paseo"
+    fake_paseo.write_text(f"""#!/usr/bin/env python3
+import json, sys
+a = sys.argv[1:]
+host = None
+if len(a) >= 2 and a[0] == "--host":
+    host = a[1]
+    a = a[2:]
+if host == "vps-hub:7263" and a[:2] == ["agent", "inspect"] and a[2] == {A!r}:
+    print(json.dumps({{"Id": {A!r}, "Archived": False, "Status": "idle", "Cwd": "/src/tendcf", "Labels": {{}}}}))
+    sys.exit(0)
+if a[:1] == ["ls"]:
+    print(json.dumps([{{"id": {C!r}, "archived": False, "status": "idle", "cwd": "/src/tendcf", "labels": {{"ade.repo": "tendcf", "ade.box": "LEAD"}}}}]))
+    sys.exit(0)
+sys.exit(1)
+""")
+    fake_paseo.chmod(0o755)
+
+    cli_fleet = lead_of._CliFleet(
+        paseo=str(fake_paseo),
+        env={"HOME": str(tmp_path)},
+        local_server="srv_bigmac",
+        self_host={"serverId": "srv_bigmac", "name": "bigmac"},
+        hosts={
+            "srv_vps_hub": {"serverId": "srv_vps_hub", "name": "vps-hub", "enabled": True, "status": "online", "targetDescription": "vps-hub:7263"},
+            "srv_offline": {"serverId": "srv_offline", "name": "mac", "enabled": True, "status": "offline", "targetDescription": "mac:7263"},
+        },
+        local_inspect=_inspect_map({A: {"Id": A, "Archived": False, "Status": "idle", "Cwd": "/src/tendcf", "Labels": {}}}),
+    )
+    with pytest.raises(AmbiguousAgentError):
+        cli_fleet.inspect(A)
+
+    res = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=cli_fleet.inspect,
+        list_agents=cli_fleet.agents,
+        list_workspaces=cli_fleet.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=cli_fleet,
+    )
+    assert res["verified"] is False
+    assert res["lead"] == A
+    assert res["source"] == "record-unconfirmed"
+    assert res["stale_record"] is None
+    assert "multiple registered hosts" in res["reason"]
+
+
+def test_role_record_coordination_and_fleet_errors_fail_closed(tmp_path, monkeypatch):
+    """#1496 (adversary L4): CoordinationError and fleet-lead transport/transferring errors fail closed instead of heuristic fallback."""
+    state = tmp_path / "state"
+    home = tmp_path / "paseo-home"
+    home.mkdir()
+    lead_of.write_repo_lead("tendcf", A, source="finish", state_dir=state, home=home)
+
+    hosts = {"srv_vps_hub": {"serverId": "srv_vps_hub", "name": "vps-hub", "enabled": True, "status": "online"}}
+    rival = {
+        "id": C,
+        "archived": False,
+        "status": "idle",
+        "cwd": "/src/tendcf",
+        "labels": {"ade.repo": "tendcf", "ade.box": "LEAD"},
+    }
+    fleet = _FakeFleet(
+        "srv_bigmac",
+        hosts,
+        {
+            "srv_bigmac": {
+                A: {"id": A, "archived": True, "status": "closed", "cwd": "/src/tendcf", "labels": {}},
+                C: rival,
+            },
+            "srv_vps_hub": {},
+        },
+        self_host={"serverId": "srv_bigmac", "name": "bigmac"},
+    )
+
+    # Case 1: CoordinationError (ROLE_RETIRED) on lead_<repo> must fail closed, not return heuristic rival C.
+    def raise_retired(ident, *, allow_draining=True):
+        if ident == "lead_tendcf":
+            raise lead_of._coord().CoordinationError("ROLE_RETIRED")
+        return None
+
+    monkeypatch.setattr(lead_of._coord(), "message_owner_address", raise_retired)
+    res_retired = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=fleet.inspect,
+        list_agents=fleet.agents,
+        list_workspaces=fleet.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=fleet,
+    )
+    assert res_retired["verified"] is False
+    assert res_retired["lead"] is None
+    assert res_retired["source"] == "error"
+    assert "ROLE_RETIRED" in res_retired["reason"]
+
+    # Case 2: Fleet-lead transport error must fail closed.
+    monkeypatch.setattr(lead_of._coord(), "message_owner_address", lambda *_a, **_k: None)
+
+    class _ErrFleetLeadClient:
+        def get_lead(self, repo):
+            return 0, None, "fleet_coord_unavailable"
+
+    res_ferr = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=fleet.inspect,
+        list_agents=fleet.agents,
+        list_workspaces=fleet.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=fleet,
+        fleet_lead_client=_ErrFleetLeadClient(),
+    )
+    assert res_ferr["verified"] is False
+    assert res_ferr["lead"] is None
+    assert res_ferr["source"] == "error"
+    assert "fleet_coord_unavailable" in res_ferr["reason"]
+
+    # Case 3: Fleet-lead record in `transferring` state must fail closed.
+    class _TransferringFleetLeadClient:
+        def get_lead(self, repo):
+            return 4, {"repo": repo, "state": "transferring", "owner": {"agent_id": A, "server_id": "srv_bigmac"}}, None
+
+    res_xfer = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=fleet.inspect,
+        list_agents=fleet.agents,
+        list_workspaces=fleet.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=fleet,
+        fleet_lead_client=_TransferringFleetLeadClient(),
+    )
+    assert res_xfer["verified"] is False
+    assert res_xfer["lead"] is None
+    assert res_xfer["source"] == "error"
+    assert "transferring" in res_xfer["reason"]
+
+
+def test_invalid_self_reported_host_dropped_and_config_fleet_preferred(tmp_path, monkeypatch):
+    """#1496 (adversary L5): config/fleet host outranks self-reported owner.host, and invalid hosts are dropped."""
+    state = tmp_path / "state"
+    home = tmp_path / "paseo-home"
+    home.mkdir()
+    lead_of.write_repo_lead("tendcf", A, source="finish", state_dir=state, home=home)
+
+    remote_lead = {
+        "id": B,
+        "archived": False,
+        "status": "idle",
+        "cwd": "/src/tendcf",
+        "labels": {},
+    }
+    hosts = {
+        "srv_vps_hub": {"serverId": "srv_vps_hub", "name": "vps-hub", "enabled": True, "status": "online"},
+        "srv_unnamed": {"serverId": "srv_unnamed", "enabled": True, "status": "online"},
+    }
+    fleet = _FakeFleet(
+        "srv_bigmac",
+        hosts,
+        {
+            "srv_bigmac": {A: {"id": A, "archived": True, "status": "closed", "cwd": "/src/tendcf", "labels": {}}},
+            "srv_vps_hub": {B: remote_lead},
+            "srv_unnamed": {C: {**remote_lead, "id": C}},
+        },
+        self_host={"serverId": "srv_bigmac", "name": "bigmac"},
+    )
+
+    # Case 1: fleet/config name ("vps-hub") takes precedence over self-reported owner.host ("spoofed-host").
+    monkeypatch.setattr(
+        lead_of._coord(),
+        "message_owner_address",
+        lambda ident, **_k: {"host": "spoofed-host", "server": "srv_vps_hub", "agent": B} if ident == "lead_tendcf" else None,
+    )
+    res1 = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=fleet.inspect,
+        list_agents=fleet.agents,
+        list_workspaces=fleet.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=fleet,
+    )
+    assert res1["host"] == "vps-hub"
+    assert res1["server_id"] == "srv_vps_hub"
+
+    # Case 2: invalid self-reported owner.host (ANSI escape / control chars) is dropped when server has no config/fleet name.
+    monkeypatch.setattr(
+        lead_of._coord(),
+        "message_owner_address",
+        lambda ident, **_k: {"host": "evil\x1b[31mhost", "server": "srv_unnamed", "agent": C} if ident == "lead_tendcf" else None,
+    )
+    res2 = lead_of.resolve_repo_lead(
+        "tendcf",
+        inspect=fleet.inspect,
+        list_agents=fleet.agents,
+        list_workspaces=fleet.workspaces,
+        state_dir=state,
+        home=home,
+        ws_state_dir=tmp_path / "empty-ws",
+        env={"HOME": str(tmp_path)},
+        fleet=fleet,
+    )
+    assert "host" not in res2
+    assert res2["server_id"] == "srv_unnamed"
+    human2 = lead_of._format_human(res2)
+    assert "\x1b" not in human2
+    assert "on srv_unnamed [verified]" in human2
 
 
 def test_cli_end_to_end_remote_transferred_lead_and_host_output(tmp_path):

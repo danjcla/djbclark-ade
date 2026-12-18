@@ -704,6 +704,16 @@ def _resolve_local_server_id(
     return None
 
 
+def _valid_host_label(value: Any) -> str | None:
+    """Return a validated short lowercase host name (rejecting control chars, whitespace, and unresolved placeholders)."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or any(ord(ch) <= 32 or ord(ch) >= 127 for ch in cleaned):
+        return None
+    return normalize_host(cleaned)
+
+
 def _resolve_host_and_server_id(
     *,
     server_id: str | None = None,
@@ -727,36 +737,34 @@ def _resolve_host_and_server_id(
             sid = _resolve_local_server_id(env, home, fleet_cfg=cfg)
 
     host: str | None = None
-    if isinstance(explicit_host, str) and explicit_host.strip():
-        host = normalize_host(explicit_host) or explicit_host.strip()
-    if host is None and sid is not None and cfg is not None:
+    if sid is not None and cfg is not None:
         try:
             hcfg = cfg.host_by_server_id(sid)
-            if hcfg and isinstance(hcfg.name, str) and hcfg.name.strip():
-                host = hcfg.name.strip()
+            if hcfg and isinstance(hcfg.name, str):
+                host = _valid_host_label(hcfg.name)
         except Exception:  # noqa: BLE001
             pass
     if host is None and sid is not None and fleet is not None:
         host_name_fn = getattr(fleet, "host_name", None)
         if callable(host_name_fn):
             try:
-                raw_name = host_name_fn(sid)
-                if isinstance(raw_name, str) and raw_name.strip():
-                    host = normalize_host(raw_name) or raw_name.strip()
+                host = _valid_host_label(host_name_fn(sid))
             except Exception:  # noqa: BLE001
                 pass
+    if host is None and isinstance(explicit_host, str):
+        host = _valid_host_label(explicit_host)
     local_match = is_local or (
         fleet is not None and sid is not None and getattr(fleet, "local_server", None) == sid
     )
     if host is None and local_match:
         for key in ("ADE_LOCAL_HOST", "ADE_FLEET_LOCAL_HOST"):
-            cand = normalize_host(env.get(key))
+            cand = _valid_host_label(env.get(key))
             if cand:
                 host = cand
                 break
         if host is None and cfg is not None:
             try:
-                detected = normalize_host(cfg.detect_local_host(environ=dict(env)))
+                detected = _valid_host_label(cfg.detect_local_host(environ=dict(env)))
                 if detected:
                     host = detected
             except Exception:  # noqa: BLE001
@@ -776,6 +784,7 @@ def discover_live_candidates(
     exclude: set[str] | tuple[str, ...] = (),
     local_server: str | None = None,
     transferred_from_ids: set[str] | tuple[str, ...] = (),
+    transferred_from_server: str | None = None,
     fleet: Any | None = None,
     home: Path | None = None,
     fleet_cfg: Any | None = None,
@@ -787,6 +796,11 @@ def discover_live_candidates(
     cfg = fleet_cfg if fleet_cfg is not None else _load_fleet_config_for_env(e)
     excluded = set(exclude)
     transferred_ids = {aid for aid in transferred_from_ids if isinstance(aid, str) and UUID_RE.fullmatch(aid)}
+    expected_from_server = (
+        transferred_from_server
+        if isinstance(transferred_from_server, str) and SERVER_ID_RE.fullmatch(transferred_from_server)
+        else None
+    )
     try:
         rows = list_agents()
     except Exception:  # noqa: BLE001
@@ -853,23 +867,25 @@ def discover_live_candidates(
 
         transferred = _parse_transferred_from(labels.get("ade.transferred_from"))
         label_repo = labels.get("ade.repo")
+        repo_corroborated = (label_repo == clean) or (not label_repo and cwd_repo == clean)
+        different_host_transfer = bool(transferred is not None and (row_server is None or row_server != transferred[0]))
         matches_stale_transfer = bool(
-            transferred is not None
+            different_host_transfer
+            and repo_corroborated
             and transferred[1] in transferred_ids
-            and (row_server is None or row_server != transferred[0])
-            and (not label_repo or label_repo == clean)
+            and (expected_from_server is None or transferred[0] == expected_from_server)
         )
         has_lead_label = labels.get("ade.box") == "LEAD" or labels.get("ade.role") or labels.get("ade.chain")
-        if matches_stale_transfer:
-            tier, reason = 0, "label:ade.transferred_from"
-        elif label_repo == clean and (has_lead_label or transferred is not None):
+        if label_repo == clean and has_lead_label:
             tier, reason = 1, "label:ade.repo"
+        elif matches_stale_transfer:
+            tier, reason = 2, "label:ade.transferred_from"
         elif is_reg_lead:
-            tier, reason = 2, "registry:lead-window"
+            tier, reason = 3, "registry:lead-window"
         elif cwd_repo == clean and has_lead_label and not label_repo:
-            tier, reason = 3, "chain+cwd"
-        elif cwd_repo == clean and transferred is not None and not label_repo:
-            tier, reason = 4, "transferred+cwd"
+            tier, reason = 4, "chain+cwd"
+        elif repo_corroborated and different_host_transfer:
+            tier, reason = 5, "transferred+cwd"
         else:
             continue
         seen_ids.add(address)
@@ -1008,15 +1024,14 @@ def _resolve_role_record_lead(
 ) -> tuple[str, dict[str, Any], str, str | None] | None:
     """Check enrolled coordination role `lead_<repo>` and `ADE_FLEET_LEADS_V1` for a live verified lead.
 
-    Returns `(agent_id, inspect_info, source, explicit_host)` when verified live, else None (fails closed on
-    unreachable servers or coordination errors).
+    Returns `(agent_id, inspect_info, source, explicit_host)` when verified live, None when no active role/fleet
+    record exists or the owner host is unreachable, and raises `CoordinationError` on coordination/authority errors
+    or non-active role/transfer states so callers fail closed instead of falling back to heuristics.
     """
-    owner_addr_fn = getattr(_coord(), "message_owner_address", None)
+    coord = _coord()
+    owner_addr_fn = getattr(coord, "message_owner_address", None)
     if callable(owner_addr_fn):
-        try:
-            owner = owner_addr_fn(f"lead_{clean}", allow_draining=False)
-        except Exception:  # noqa: BLE001
-            owner = None
+        owner = owner_addr_fn(f"lead_{clean}", allow_draining=False)
         if isinstance(owner, Mapping):
             aid = owner.get("agent")
             srv = owner.get("server")
@@ -1036,32 +1051,41 @@ def _resolve_role_record_lead(
                         info = {**info, "ServerId": srv}
                     return aid, info, "role-record", host
 
-    fclient, fprobe = _probe_fleet_lead_client(clean, explicit_client=fleet_lead_client, env=env, home=home)
+    try:
+        fclient, fprobe = _probe_fleet_lead_client(clean, explicit_client=fleet_lead_client, env=env, home=home)
+    except Exception as exc:  # noqa: BLE001
+        raise coord.CoordinationError(f"fleet lead authority error: {type(exc).__name__}") from None
     if fclient is not None:
         try:
             _seq, f_rec, f_err = fprobe if fprobe is not None else fclient.get_lead(clean)
-        except Exception:  # noqa: BLE001
-            f_rec, f_err = None, "fleet_lead_error"
-        if f_err is None and isinstance(f_rec, Mapping) and f_rec.get("state") == "active":
-            owner = f_rec.get("owner")
-            if isinstance(owner, Mapping):
-                aid = owner.get("agent_id")
-                srv = owner.get("server_id")
-                host = owner.get("host") if isinstance(owner.get("host"), str) else None
-                if (
-                    isinstance(aid, str)
-                    and UUID_RE.fullmatch(aid)
-                    and aid not in excluded
-                    and isinstance(srv, str)
-                    and SERVER_ID_RE.fullmatch(srv)
-                ):
-                    info = _inspect_lead_on_server(
-                        aid, srv, fleet=fleet, local_server_id=local_server_id, inspect=inspect,
-                    )
-                    if isinstance(info, dict) and info.get("Archived") is False:
-                        if not info.get("ServerId"):
-                            info = {**info, "ServerId": srv}
-                        return aid, info, "fleet-lead-record", host
+        except Exception as exc:  # noqa: BLE001
+            raise coord.CoordinationError(f"fleet lead authority error: {type(exc).__name__}") from None
+        if f_err is not None:
+            raise coord.CoordinationError(f"fleet lead authority error: {f_err}")
+        if isinstance(f_rec, Mapping):
+            f_state = f_rec.get("state")
+            if f_state in ("transferring", "creating"):
+                raise coord.CoordinationError(f"fleet lead for {clean} is {f_state}")
+            if f_state == "active":
+                owner = f_rec.get("owner")
+                if isinstance(owner, Mapping):
+                    aid = owner.get("agent_id")
+                    srv = owner.get("server_id")
+                    host = owner.get("host") if isinstance(owner.get("host"), str) else None
+                    if (
+                        isinstance(aid, str)
+                        and UUID_RE.fullmatch(aid)
+                        and aid not in excluded
+                        and isinstance(srv, str)
+                        and SERVER_ID_RE.fullmatch(srv)
+                    ):
+                        info = _inspect_lead_on_server(
+                            aid, srv, fleet=fleet, local_server_id=local_server_id, inspect=inspect,
+                        )
+                        if isinstance(info, dict) and info.get("Archived") is False:
+                            if not info.get("ServerId"):
+                                info = {**info, "ServerId": srv}
+                            return aid, info, "fleet-lead-record", host
     return None
 
 
@@ -1157,6 +1181,7 @@ def resolve_repo_lead(
     rec = read_repo_lead(clean, repo_leads_dir=rdir, state_dir=sdir, home=phome, env=e)
     stale_record: str | None = None
     recorded_lineage: set[str] = set()
+    recorded_server_id: str | None = local_server_id if rec is not None else None
     if rec is not None:
         recorded_id = rec["lead"]
         recorded_lineage.add(recorded_id)
@@ -1187,6 +1212,8 @@ def resolve_repo_lead(
             if fleet:
                 resolved = info["Id"]
                 recorded_lineage.add(resolved)
+                if isinstance(info.get("ServerId"), str) and SERVER_ID_RE.fullmatch(info["ServerId"]):
+                    recorded_server_id = info["ServerId"]
         except LookupError:
             stale_record = resolved
             info = None
@@ -1201,30 +1228,25 @@ def resolve_repo_lead(
                 "stale_record": recorded_id,
                 "candidates": [],
             })
-        except Exception as exc:  # noqa: BLE001 - Paseo unavailable: cannot confirm recorded lead is live
+        except Exception as exc:  # noqa: BLE001 - Paseo/remote unavailable or ambiguous: cannot confirm recorded lead
             unavail = getattr(fleet, "unavailable", None) if fleet is not None else None
-            remote_only_unavail = bool(
-                fleet is not None
-                and isinstance(exc, paseo_client.DaemonError)
-                and type(exc).__name__ != "AmbiguousAgentError"
-                and unavail
-                and fleet_local not in unavail
-            )
-            if remote_only_unavail:
-                stale_record = resolved
-                info = None
+            if isinstance(exc, paseo_client.DaemonError) and type(exc).__name__ == "AmbiguousAgentError":
+                reason = str(exc)
+            elif unavail:
+                reason = "registered host unreachable to confirm recorded lead is live"
             else:
-                return _finalize({
-                    "repo": clean,
-                    "lead": resolved,
-                    "short_id": resolved[:7],
-                    "verified": False,
-                    "source": "record-unconfirmed",
-                    "reason": "paseo unavailable to confirm recorded lead is live",
-                    "record": rec,
-                    "stale_record": None,
-                    "candidates": [],
-                })
+                reason = "paseo unavailable to confirm recorded lead is live"
+            return _finalize({
+                "repo": clean,
+                "lead": resolved,
+                "short_id": resolved[:7],
+                "verified": False,
+                "source": "record-unconfirmed",
+                "reason": reason,
+                "record": rec,
+                "stale_record": None,
+                "candidates": [],
+            })
         if isinstance(info, dict) and info.get("Archived") is False and resolved not in excluded:
             return _verified_result(
                 resolved,
@@ -1235,16 +1257,28 @@ def resolve_repo_lead(
         stale_record = resolved
 
     if include_role_records:
-        role_hit = _resolve_role_record_lead(
-            clean,
-            fleet=fleet,
-            fleet_lead_client=fleet_lead_client,
-            local_server_id=local_server_id,
-            inspect=inspect,
-            env=e,
-            home=phome,
-            excluded=excluded,
-        )
+        try:
+            role_hit = _resolve_role_record_lead(
+                clean,
+                fleet=fleet,
+                fleet_lead_client=fleet_lead_client,
+                local_server_id=local_server_id,
+                inspect=inspect,
+                env=e,
+                home=phome,
+                excluded=excluded,
+            )
+        except _coord().CoordinationError as exc:
+            return _finalize({
+                "repo": clean,
+                "lead": None,
+                "short_id": None,
+                "verified": False,
+                "source": "error",
+                "reason": str(exc),
+                "stale_record": stale_record,
+                "candidates": [],
+            })
         if role_hit is not None:
             role_id, role_info, role_source, role_host = role_hit
             return _verified_result(
@@ -1264,6 +1298,7 @@ def resolve_repo_lead(
         exclude=excluded,
         local_server=fleet.local_server if fleet else None,
         transferred_from_ids=recorded_lineage,
+        transferred_from_server=recorded_server_id,
         fleet=fleet,
         home=phome,
         fleet_cfg=fleet_cfg,
@@ -1785,8 +1820,10 @@ class _CliFleet:
         if isinstance(row, Mapping):
             for key in ("name", "label", "hostname", "displayName"):
                 val = row.get(key)
-                if isinstance(val, str) and val.strip() and val.strip() != server_id:
-                    return val.strip()
+                if isinstance(val, str) and val.strip() != server_id:
+                    valid = _valid_host_label(val)
+                    if valid:
+                        return valid
         return None
 
     def _run_json(self, args: list[str], *, target: str | None = None, timeout: int | None = None) -> tuple[int, Any, str]:
@@ -1859,7 +1896,9 @@ class _CliFleet:
                 unavailable.append(candidate)
         self.unavailable.update(unavailable)
         if len(found) > 1:
-            raise paseo_client.DaemonError(f"agent {agent_id} exists on multiple registered hosts")
+            from ade_paseo_fleet import AmbiguousAgentError
+
+            raise AmbiguousAgentError(f"agent {agent_id} exists on multiple registered hosts")
         if found:
             return found[0]
         if unavailable:
@@ -2917,8 +2956,9 @@ def _lead_cwd(repo: str, cwd: str | None, rec: Mapping[str, Any] | None, env: Ma
 
 
 def _format_location(host: Any, server_id: Any) -> str:
-    h = host.strip() if isinstance(host, str) and host.strip() else None
-    s = server_id.strip() if isinstance(server_id, str) and server_id.strip() else None
+    h = _valid_host_label(host)
+    raw_s = server_id.strip() if isinstance(server_id, str) and server_id.strip() else None
+    s = raw_s if raw_s is not None and SERVER_ID_RE.fullmatch(raw_s) else None
     if h and s and h != s:
         return f" on {h} ({s})"
     if h:
@@ -2931,6 +2971,14 @@ def _format_location(host: Any, server_id: Any) -> str:
 def _format_human(res: dict[str, Any], stale_state: str = "unknown",
                   inspect: Callable[[str], dict[str, Any]] | None = None) -> str:
     repo = res["repo"]
+    stale = f" (stale record: {res['stale_record']})" if res.get("stale_record") else ""
+    unavail_list = res.get("unavailable_servers")
+    unavail = (
+        f" (unreachable hosts: {', '.join(unavail_list)})"
+        if isinstance(unavail_list, list) and unavail_list
+        else ""
+    )
+    extra = f" (reason: {res['reason']})" if res.get("reason") else ""
     if res.get("lead"):
         desig = format_designation(
             res["lead"],
@@ -2940,27 +2988,22 @@ def _format_human(res: dict[str, Any], stale_state: str = "unknown",
         )
         tag = "verified" if res.get("verified") else f"unverified ({res.get('source')})"
         loc = _format_location(res.get("host"), res.get("server_id"))
-        text = f"{repo}: {desig}{loc} [{tag}]"
+        suffix = f"{stale}{unavail}"
+        if not res.get("verified") and extra:
+            suffix += extra
+        text = f"{repo}: {desig}{loc} [{tag}]{suffix}"
         if res.get("verified") and res.get("state") in ("closed", "error"):
             text += "\n  " + dead_lead_text(repo, res["lead"], res["state"], inspect)
         return text
     cands = res.get("candidates") or []
     if cands:
-        lines = [f"{repo}: ambiguous ({len(cands)} unverified live candidates):"]
+        lines = [f"{repo}: ambiguous ({len(cands)} unverified live candidates){stale}{unavail}:"]
         for c in cands:
             loc = _format_location(c.get("host"), c.get("server_id"))
             lines.append("  " + format_designation(
                 c["id"], workspace_id=c.get("workspace_id"), window=c.get("window"), tab=c.get("tab")
             ) + f"{loc} [{c['reason']}]")
         return "\n".join(lines)
-    extra = f" (reason: {res['reason']})" if res.get("reason") else ""
-    stale = f" (stale record: {res['stale_record']})" if res.get("stale_record") else ""
-    unavail_list = res.get("unavailable_servers")
-    unavail = (
-        f" (unreachable hosts: {', '.join(unavail_list)})"
-        if isinstance(unavail_list, list) and unavail_list
-        else ""
-    )
     text = f"{repo}: no live lead found{stale}{unavail}{extra}"
     if res.get("source") == "none":
         hold = _hold_for_hint(res.get("stale_record"), stale_state, repo, inspect)
