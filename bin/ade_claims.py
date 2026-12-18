@@ -89,12 +89,15 @@ SHIM RULES (`guard`), evaluated in order. Git is read the way git reads it: opti
 GIT_CONFIG_* plus the repository's, relative --git-dir/--work-tree/GIT_DIR/GIT_WORK_TREE are relative to the cwd after every -C.
   0. FAIL CLOSED (config is asked of git, not parsed, 2026-10-25): a leading option git does not define (or one missing its
      value) -> `unknown-option`; a subcommand that is not a git builtin, not an alias and not in KNOWN_SUBS ->
-     `unknown-subcommand` (an external program too: `git commit-own` is refused, run `git-commit-own` directly); command-line or
-     environment config whose key, after normalisation, is `core.hookspath` or starts with `hook.`, `include.` or
-     `includeif.` (the environment's GIT_CONFIG_COUNT is read in full: the pairs are bounded by the environment's own size,
-     never by a cap), a `git config` that writes such a key (or `--edit`), and `core.hooksPath` set (any value, an empty one
-     too) in the command, global or system scope, as `git config --null --show-scope --get-all core.hooksPath` says under the
-     call's own options and the CALLER's environment (HOME, XDG_CONFIG_HOME, GIT_CONFIG_*, includes) -> `hook-config`; a
+     `unknown-subcommand` (an external program too: `git commit-own` is refused, run `git-commit-own` directly);
+     command-line or environment config whose key, after normalisation, is `core.hookspath` or starts with `hook.`,
+     `include.` or `includeif.` (or any unparsable/invalid key or malformed `-c`/`--config-env`/`GIT_CONFIG_COUNT`/
+     `GIT_CONFIG_PARAMETERS` transport, which fails closed rather than clearing config so Git <= 2.51's whitespace
+     trimming cannot bypass refusals; the environment's GIT_CONFIG_COUNT is read in full: the pairs are bounded by the
+     environment's own size, never by a cap), a `git config` that writes such a key (or `--edit`), and `core.hooksPath`
+     set (any value, an empty one too) in the command, global or system scope, as `git config --null --show-scope
+     --get-all core.hooksPath` says under the call's own options and the CALLER's environment (HOME, XDG_CONFIG_HOME,
+     GIT_CONFIG_*, includes) -> `hook-config`; a
      repository's own (local/worktree) hooksPath is not refused for ordinary calls (husky and the like; the hooks do not
      run there, see docs/git-guard.md), but when it is set and is not the ade-git-guard stubs directory, `push` and
      ref-writing subcommands are refused (`hooks-path`, §10 residual, 2026-11-10). When git answers neither 0 (set) nor 1
@@ -1306,7 +1309,12 @@ _INT_MAX = (1 << 31) - 1
 
 
 def _parse_config_key(key: str) -> Optional[str]:
-    """Git's git_config_parse_key_1 (config.c): validate and canonicalise a config key, or return None.
+    """Git 2.52+'s git_config_parse_key_1 (config.c, verified against Git 2.56.1): validate and canonicalise a config
+    key, or return None. Models Git 2.52+'s strict key grammar with no leading/trailing whitespace trimming; Git 2.51
+    and older trimmed whitespace around keys in `-c` / `GIT_CONFIG_PARAMETERS`, so callers (`parse_git_argv`,
+    `_redirect_decision`) fail closed (`hook-config`, exit 77) whenever this returns None rather than clearing config,
+    preventing Git <= 2.51 from bypassing hook/include refusals via space-padded keys.
+
     Git splits at the LAST `.` (section[.subsection] vs variable), rejects keys with no section (`dot <= 0`,
     covering empty keys, `a b`, `.`, `.x`), requires the variable to start with an ASCII letter followed by
     ASCII alphanumeric or `-`, requires every section character before any first `.` to be ASCII alphanumeric
@@ -1353,6 +1361,7 @@ class GitCall:
     env: dict[str, str] = dataclasses.field(default_factory=dict)   # GIT_CONFIG_GLOBAL/SYSTEM/NOSYSTEM/GIT_CONFIG in force
     gopts: list[str] = dataclasses.field(default_factory=list)      # the other global options git sees (GLOBAL_CARRIED_*)
     problem: str = ""                   # a leading option git does not know, or one with no value: the call is refused
+    config_problem: str = ""            # unparsable/invalid config key or transport in argv/env: refused fail-closed
     touched: list[str] = dataclasses.field(default_factory=list)   # the cwd after each -C, in order (every -C counts)
     ws: Optional["Workspace"] = None    # the workspace the guard decided on (set by evaluate; the lazy hook install uses it)
 
@@ -1474,7 +1483,8 @@ def _parse_config_parameters(params: str) -> Optional[list[tuple[str, str]]]:
     by whitespace are the same implicit boolean, and what follows the whitespace is a NEW entry — never the previous
     entry's value (`'ade.flag'= 'ade.x'='foo'` is two entries, measured against git 2.56). Unquoted keys or values,
     adjacent quoted strings, trailing junk and invalid config keys (validated by `_parse_config_key`, djbclark-ade#158
-    M2) all abort git before it runs anything, and return None."""
+    M2) return None so `parse_git_argv` / `_redirect_decision` refuse fail-closed (preventing Git <= 2.51's
+    whitespace trimming on keys from bypassing hook/include refusals)."""
     out: list[tuple[str, str]] = []
     i, n = 0, len(params)
     # git's loop is `while (cur && *cur)` and it skips NO whitespace before the first entry: an empty transport is
@@ -1519,7 +1529,7 @@ def _parse_config_parameters(params: str) -> Optional[list[tuple[str, str]]]:
 
 def _env_config(env: dict[str, str]) -> Optional[list[tuple[str, str]]]:
     """Config git reads from the environment: GIT_CONFIG_COUNT/KEY_n/VALUE_n, then GIT_CONFIG_PARAMETERS.
-    Returns None when either transport is malformed or carries an invalid key (git aborts and runs nothing)."""
+    Returns None when either transport is malformed or carries an invalid key so callers fail closed."""
     out = _env_count_config(env)
     if out is None:
         return None
@@ -1536,14 +1546,20 @@ def parse_git_argv(argv: Sequence[str], cwd: str, env: Optional[dict[str, str]] 
     """Split git's global options from `<subcommand> <args>`, in order: `-C` is cumulative, `-c` and --config-env
     append to an ordered multi-valued list (after GIT_CONFIG_* from `env`), --git-dir/--work-tree override
     GIT_DIR/GIT_WORK_TREE from `env` (last wins). A leading option git does not know (or one missing its value) sets
-    `problem`: the call is refused, never read as something else (2026-10-25, O2: a parser miss is a false refusal)."""
+    `problem`: the call is refused, never read as something else (2026-10-25, O2: a parser miss is a false refusal).
+    An unparsable/invalid config key or transport in `env`, `-c`, or `--config-env` clears `config` and sets
+    `config_problem` so `_redirect_decision` refuses fail-closed rather than dropping config silently."""
     env = os.environ if env is None else env
     cur = cwd
     gitdir: Optional[str] = env.get("GIT_DIR") or None
     worktree: Optional[str] = env.get("GIT_WORK_TREE") or None
     env_cfg = _env_config(env)
-    config_invalid = env_cfg is None
-    config: list[tuple[str, str]] = [] if config_invalid else env_cfg
+    config_problem = ""
+    if env_cfg is None:
+        config_problem = "unparsable or invalid git config in environment (GIT_CONFIG_COUNT / GIT_CONFIG_PARAMETERS)"
+        config: list[tuple[str, str]] = []
+    else:
+        config = env_cfg
     gopts: list[str] = []
     touched: list[str] = []
     problem = ""
@@ -1564,8 +1580,9 @@ def parse_git_argv(argv: Sequence[str], cwd: str, env: Optional[dict[str, str]] 
             k, e, v = argv[i + 1].partition("=")
             canon = _parse_config_key(k)
             if canon is None:
-                config_invalid = True
-            elif not config_invalid:
+                if not config_problem:
+                    config_problem = f"unparsable or invalid config key `{_esc(k)}` in `-c`"
+            elif not config_problem:
                 config.append((canon, v if e else "true"))
             i += 2
         elif a in ("--git-dir", "--work-tree") or name in ("--git-dir", "--work-tree") and eq:
@@ -1580,8 +1597,14 @@ def parse_git_argv(argv: Sequence[str], cwd: str, env: Optional[dict[str, str]] 
             k, eq2, var = spec.rpartition("=")
             canon = _parse_config_key(k) if eq2 else None
             if canon is None or not var or var not in env:
-                config_invalid = True
-            elif not config_invalid:
+                if not config_problem:
+                    if not eq2 or not var:
+                        config_problem = "malformed `--config-env` option (expected `KEY=ENVVAR`)"
+                    elif canon is None:
+                        config_problem = f"unparsable or invalid config key `{_esc(k)}` in `--config-env`"
+                    else:
+                        config_problem = f"unset environment variable `{_esc(var)}` in `--config-env`"
+            elif not config_problem:
                 config.append((canon, env[var]))
             i += 1 if eq else 2
         elif a in GLOBAL_CARRIED_VALUE and i + 1 < n:
@@ -1605,13 +1628,14 @@ def parse_git_argv(argv: Sequence[str], cwd: str, env: Optional[dict[str, str]] 
             break
         else:
             break
-    if config_invalid:
+    if config_problem:
         config = []
     sub = argv[i] if i < n and not problem else ""
     rest = list(argv[i + 1:]) if sub else []
     call = GitCall(cur, gitdir, sub, rest, config, worktree, i,
                    {k: v for k, v in env.items() if k in _CONFIG_FILE_ENV}, gopts)
     call.problem = problem
+    call.config_problem = config_problem
     call.touched = touched
     return call
 
@@ -2757,6 +2781,8 @@ def _template_decision(call: GitCall, env: dict[str, str], alt: str) -> Optional
             if _hook_key(k) or _ckey(k.strip()) == "init.templatedir":
                 return _closed("hook-config", f"`clone --config {_esc(k)}` writes a key that moves, disables or extends the "
                                               f"new repository's hooks: {alt}")
+            if _parse_config_key(k) is None:
+                return _closed("hook-config", f"`clone --config {_esc(k)}` has an unparsable or invalid config key: {alt}")
     state, scoped = _config_scopes(call, env, "init.templateDir")
     if state == "unknown":
         return _closed("hook-config-unknown", f"git did not say whether init.templateDir is set; `{call.sub}` is refused "
@@ -2800,10 +2826,12 @@ def _acp_run_pair(k: str, v: str) -> bool:
             and os.path.normpath(argv[0]) == argv[0] and v == shlex.quote(argv[0]))
 
 
-def _unexempted_config(call: GitCall, env: dict[str, str]) -> list[tuple[str, str]]:
+def _unexempted_config(call: GitCall, env: dict[str, str],
+                       env_cfg: Optional[list[tuple[str, str]]] = None) -> list[tuple[str, str]]:
     """Spend exact ACP pairs from environment config once; command-line copies stay judged."""
     budget: dict[tuple[str, str], int] = {}
-    for k, v in (_env_config(env) or ()):
+    pairs = _env_config(env) if env_cfg is None else env_cfg
+    for k, v in (pairs or ()):
         if _acp_run_pair(k, v):
             budget[(k, v)] = budget.get((k, v), 0) + 1
     out: list[tuple[str, str]] = []
@@ -2821,9 +2849,17 @@ def _redirect_decision(call: GitCall, env: dict[str, str]) -> Optional[Decision]
     GIT_CONFIG_COUNT/PARAMETERS), global, system (HOME, XDG_CONFIG_HOME, GIT_CONFIG_GLOBAL/SYSTEM, includes). A
     repository's own (local/worktree) hooksPath is a choice of the repository, not of the call: not refused here (the hooks
     do not run there; `install` says so, exit 78). Push and ref-writes against a non-ade local hooksPath are refused by
-    `_local_hooks_path_decision` instead (§10). When git cannot answer, the call is refused with that reason (fail closed)."""
+    `_local_hooks_path_decision` instead (§10). When git cannot answer, or when CLI/env config has an unparsable key or
+    malformed transport, the call is refused (fail closed)."""
     alt = "the ref guard lives in git hooks; nothing may redirect or switch them off. Ask the operator"
-    for k, _ in _unexempted_config(call, env):
+    if call.config_problem:
+        return _closed("hook-config", f"{call.config_problem}: {alt}")
+    env_cfg = _env_config(env)
+    if env_cfg is None:
+        return _closed("hook-config",
+                       "unparsable or invalid git config in environment (GIT_CONFIG_COUNT / GIT_CONFIG_PARAMETERS): "
+                       f"{alt}")
+    for k, _ in _unexempted_config(call, env, env_cfg):
         if _hook_key(k):
             return _closed("hook-config", f"`{_esc(k)}` set on the command line or in the environment: {alt}")
     state, scoped = _config_scopes(call, env)
@@ -3023,6 +3059,7 @@ def evaluate(call: GitCall, env: Optional[dict[str, str]] = None, *, _depth: int
                 nc = GitCall(x.cwd, x.gitdir or call.gitdir, x.sub, x.args, [*call.config, *x.config],
                              x.worktree or call.worktree, call.nglobal, call.env, [*call.gopts, *x.gopts])
                 nc.problem = x.problem
+                nc.config_problem = call.config_problem or x.config_problem
                 nc.touched = [*call.touched, *x.touched]
                 d = evaluate(nc, env, _depth=_depth + 1)
                 call.ws = nc.ws

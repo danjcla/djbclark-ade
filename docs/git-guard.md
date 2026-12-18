@@ -281,7 +281,12 @@ Evaluated in order; the module docstring has every form.
    (confirmed 2026-10-25) while `git-commit-own MSG <paths>` called directly works (it is not a git call; the hooks still guard
    the refs it writes). Same for `git lfs` (run `git-lfs`) and any `git-foo`. The refusal text says so. Config on the command line or in the environment (`-c`,
    `--config-env`, `GIT_CONFIG_COUNT/KEY_n` read in full, `GIT_CONFIG_PARAMETERS`) whose key, after normalisation, is
-   `core.hookspath` or starts with `hook.`, `include.` or `includeif.`; a `git config` write of such a key or `--edit`;
+   `core.hookspath` or starts with `hook.`, `include.` or `includeif.` — or whose key/transport is unparsable or invalid
+   (`_parse_config_key` models Git 2.52+'s strict `git_config_parse_key_1` grammar, verified against Git 2.56.1, with no
+   leading/trailing whitespace trimming; because Git 2.51 and older trimmed whitespace on `-c` / `GIT_CONFIG_PARAMETERS`
+   keys, any unparsable key or malformed transport fails closed as `hook-config` rather than clearing parsed config, so
+   space-padded `include.*` / `includeIf.*` / `hook.*` / `core.hooksPath` keys cannot bypass refusal on Git <= 2.51);
+   a `git config` write of such a key or `--edit`;
    and **`core.hooksPath` set, to any value, an empty one included, in the command, global or system scope as git itself says**
    (`git config --null --show-scope --get-all core.hooksPath`, run through the real git with the call's own options and the
    caller's environment, 5 s timeout: `HOME`, `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL/SYSTEM`, `[include]`d files; exit 0 = set,
@@ -304,7 +309,7 @@ Evaluated in order; the module docstring has every form.
    `hook.acp-run-identity.event=reference-transaction` and `hook.acp-run-identity.command=~/.cache/acp-run/git-identity-guard.sh`
    (a config hook that checks the git identity; a config hook only adds a hook, it cannot switch the hooks directory's off). The
    per-key rule exempts exactly those two pairs from environment configuration (PARAMETERS or legacy COUNT pairs; command value
-   shell-decoded as exactly one argument and matched exactly to the expected guard path (or its realpath),
+   shell-decoded as exactly one argument and matched literally to the expected guard path — never via `realpath`/symlink —
    with canonical shell quoting and no lexical path normalization), spending each environment occurrence once. Another value, a command-line copy via `-c` or
    `--config-env`, and every other `hook.*`,
    `include*` and `core.hooksPath` key stay refused. Native `paseo run` agents do not inherit those pairs. **`clone` and `init` copy a template directory (its `config` and `hooks` included) into the new repository
