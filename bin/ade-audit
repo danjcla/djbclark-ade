@@ -1,0 +1,261 @@
+#!/usr/bin/env -S python3 -I
+"""ade-audit: hash-chained audit spool emitter, offline SSH shipper, tamper verifier, and health checker (issue #1013).
+
+  ade-audit emit --event EVENT [--source SRC] [--host HOST] [--spool-dir DIR] [--meta-json JSON] [--argv-json JSON] [--json]
+  ade-audit ship [--spool-dir DIR] (--ssh-target USER@HOST | --sink-cmd PROG | --sink-cmd-json JSON) [--json]
+  ade-audit verify [--spool-dir DIR] [--local FILE] [--sink FILE_OR_DIR] [--json]
+  ade-audit status [--spool-dir DIR] [--refuse-backlog N] [--refuse-oldest-age S] [--refuse-outage S] [--json]
+
+Implements Slice 1 of the shared tamper-evident audit sink contract (`docs/audit-sink.md`).
+Exit codes: 0 ok/warn, 1 error/tamper/ship failure, 2 usage, 3 opt-in health refusal.
+Stdlib only; Python 3.9+.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+BIN_DIR = Path(__file__).resolve().parent
+if str(BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(BIN_DIR))
+
+import ade_audit as aa  # noqa: E402
+
+
+def _print_json(obj: Any) -> None:
+    json.dump(obj, sys.stdout, indent=2, sort_keys=True)
+    sys.stdout.write("\n")
+
+
+def _parse_meta_pairs(pairs: list[str]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for item in pairs:
+        if "=" not in item:
+            raise aa.AuditError(f"--meta expects KEY=VALUE, got {item!r}")
+        k, v = item.split("=", 1)
+        out[k] = v
+    return out
+
+
+def cmd_emit(args: argparse.Namespace) -> int:
+    spool_dir = Path(args.spool_dir).expanduser() if args.spool_dir else aa.default_spool_dir()
+    meta: dict[str, Any] = {}
+    if args.meta_json:
+        try:
+            parsed = json.loads(args.meta_json)
+        except json.JSONDecodeError as exc:
+            raise aa.AuditError(f"invalid --meta-json: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise aa.AuditError("--meta-json must decode to a JSON object")
+        meta.update(parsed)
+    if args.meta:
+        meta.update(_parse_meta_pairs(args.meta))
+
+    argv_list: list[str] | None = None
+    if args.argv_json:
+        try:
+            parsed_argv = json.loads(args.argv_json)
+        except json.JSONDecodeError as exc:
+            raise aa.AuditError(f"invalid --argv-json: {exc}") from exc
+        if not isinstance(parsed_argv, list):
+            raise aa.AuditError("--argv-json must decode to a JSON array")
+        argv_list = [str(x) for x in parsed_argv]
+
+    now = aa.parse_utc_timestamp(args.now) if args.now else None
+    secret_deny = Path(args.secret_deny).expanduser() if args.secret_deny else None
+
+    entry = aa.emit_event(
+        spool_dir=spool_dir,
+        event=args.event,
+        source=args.source,
+        host=args.host,
+        meta=meta,
+        argv=argv_list,
+        secret_deny_path=secret_deny,
+        strict_meta=bool(args.strict_meta),
+        reason_mode=args.reason_mode,
+        now=now,
+    )
+    if args.json:
+        _print_json(entry)
+    else:
+        print(f"emitted seq={entry['seq']} event={entry['event']} hash={entry['entry_hash'][:12]}")
+    return aa.EXIT_OK
+
+
+def cmd_ship(args: argparse.Namespace) -> int:
+    spool_dir = Path(args.spool_dir).expanduser() if args.spool_dir else aa.default_spool_dir()
+    sink_argv: list[str] | None = None
+    if args.sink_cmd_json:
+        try:
+            parsed = json.loads(args.sink_cmd_json)
+        except json.JSONDecodeError as exc:
+            raise aa.AuditError(f"invalid --sink-cmd-json: {exc}") from exc
+        if not isinstance(parsed, list) or not parsed or not all(isinstance(x, str) for x in parsed):
+            raise aa.AuditError("--sink-cmd-json must be a non-empty JSON array of strings")
+        sink_argv = list(parsed)
+    elif args.sink_cmd:
+        sink_argv = [args.sink_cmd] + list(args.sink_arg or [])
+
+    now = aa.parse_utc_timestamp(args.now) if args.now else None
+    result = aa.ship_spool(
+        spool_dir=spool_dir,
+        sink_argv=sink_argv,
+        ssh_bin=args.ssh_bin,
+        ssh_target=args.ssh_target,
+        ssh_key=args.ssh_key,
+        ssh_known_hosts=args.ssh_known_hosts,
+        max_batch=args.max_batch,
+        timeout_s=args.timeout,
+        now=now,
+    )
+    if args.json:
+        _print_json(result)
+    elif result["ok"]:
+        print(
+            f"ade-audit ship: OK shipped={result['shipped_count']} "
+            f"watermark={result['shipped_seq']} backlog={result['backlog']}"
+        )
+    else:
+        print(
+            f"ade-audit ship: FAIL backlog={result['backlog']} "
+            f"watermark={result['shipped_seq']} error={result.get('error', 'unknown')}",
+            file=sys.stderr,
+        )
+    return aa.EXIT_OK if result["ok"] else aa.EXIT_ERROR
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    spool_dir = Path(args.spool_dir).expanduser() if args.spool_dir else None
+    local_path = Path(args.local).expanduser() if args.local else None
+    sink_path = Path(args.sink).expanduser() if args.sink else None
+    if local_path is None and spool_dir is None and sink_path is None:
+        spool_dir = aa.default_spool_dir()
+
+    result = aa.verify_logs(local_path=local_path, sink_path=sink_path, spool_dir=spool_dir)
+    if args.json:
+        _print_json(result)
+    elif result["ok"]:
+        tail = f" unshipped_tail={result['unshipped_tail']}" if result["unshipped_tail"] else ""
+        print(f"ade-audit verify: OK local={result['local_count']} sink={result['sink_count']}{tail}")
+    else:
+        print(f"ade-audit verify: FAIL ({len(result['findings'])} finding(s))", file=sys.stderr)
+        for item in result["findings"]:
+            print(f"  [{item['kind']}] seq={item['seq']} {item['detail']}", file=sys.stderr)
+    return aa.EXIT_OK if result["ok"] else aa.EXIT_ERROR
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    spool_dir = Path(args.spool_dir).expanduser() if args.spool_dir else aa.default_spool_dir()
+    now = aa.parse_utc_timestamp(args.now) if args.now else None
+    report = aa.check_status(
+        spool_dir=spool_dir,
+        now=now,
+        warn_backlog=args.warn_backlog,
+        warn_oldest_age_s=args.warn_oldest_age,
+        warn_outage_s=args.warn_outage,
+        refuse_backlog=args.refuse_backlog,
+        refuse_oldest_age_s=args.refuse_oldest_age,
+        refuse_outage_s=args.refuse_outage,
+    )
+    if args.json:
+        _print_json(report)
+    else:
+        print(
+            f"ade-audit status: {report['health'].upper()} "
+            f"backlog={report['backlog']} shipped_seq={report['shipped_seq']} "
+            f"oldest_age_s={report['oldest_unshipped_age_s']} "
+            f"last_ship_ok={report['last_ship_ok_at']}"
+        )
+        for msg in report["warnings"]:
+            print(f"  WARN: {msg}", file=sys.stderr)
+        for msg in report["refuse_reasons"]:
+            print(f"  REFUSE: {msg}", file=sys.stderr)
+    return int(report["exit_code"])
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ade-audit",
+        description="Hash-chained, secret-redacted audit spooler, shipper, verifier, and health checker.",
+        allow_abbrev=False,
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_emit = sub.add_parser("emit", help="Append a redacted, hash-chained audit event to the local spool.")
+    p_emit.add_argument("--event", required=True, help="Structured event name (e.g. git_guard.refusal, hook.exec).")
+    p_emit.add_argument("--source", default="ade", help="Emitter source id (default: ade).")
+    p_emit.add_argument("--host", default=None, help="Host identifier (default: short lowercased hostname).")
+    p_emit.add_argument("--spool-dir", default=None, help="Local spool directory override.")
+    p_emit.add_argument("--secret-deny", default=None, help="Path to config/secret-deny.toml (or .json).")
+    p_emit.add_argument("--meta-json", default=None, help="JSON object of structured metadata (allowlisted).")
+    p_emit.add_argument("--meta", action="append", default=[], help="Repeatable KEY=VALUE metadata entry.")
+    p_emit.add_argument("--argv-json", default=None, help="JSON array of command argv strings to redact.")
+    p_emit.add_argument("--strict-meta", action="store_true", help="Fail instead of dropping forbidden/unknown meta keys.")
+    p_emit.add_argument(
+        "--reason-mode",
+        choices=("keep", "hash", "drop"),
+        default="keep",
+        help="How to handle meta.reason: keep (default, scrubbed), hash (SHA-256), or drop.",
+    )
+    p_emit.add_argument("--now", default=None, help="Injectable UTC RFC-3339 timestamp for deterministic runs.")
+    p_emit.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_emit.set_defaults(func=cmd_emit)
+
+    p_ship = sub.add_parser("ship", help="Drain unshipped spool entries to the append-only sink.")
+    p_ship.add_argument("--spool-dir", default=None, help="Local spool directory override.")
+    p_ship.add_argument("--sink-cmd", default=None, help="Injectable sink executable path (argv-only, no shell).")
+    p_ship.add_argument("--sink-arg", action="append", default=[], help="Extra argument for --sink-cmd (repeatable).")
+    p_ship.add_argument("--sink-cmd-json", default=None, help="Injectable JSON array argv for sink command.")
+    p_ship.add_argument("--ssh-bin", default="ssh", help="SSH executable path (default: ssh).")
+    p_ship.add_argument("--ssh-target", default=None, help="SSH destination (e.g. audit-append@nixncus).")
+    p_ship.add_argument("--ssh-key", default=None, help="Write-only SSH identity key path (IdentitiesOnly=yes).")
+    p_ship.add_argument("--ssh-known-hosts", default=None, help="Optional UserKnownHostsFile for SSH drop.")
+    p_ship.add_argument("--max-batch", type=int, default=0, help="Max entries per ship run (0 = all unshipped).")
+    p_ship.add_argument("--timeout", type=int, default=aa.DEFAULT_SHIP_TIMEOUT_S, help="Sink command timeout in seconds.")
+    p_ship.add_argument("--now", default=None, help="Injectable UTC RFC-3339 timestamp for deterministic runs.")
+    p_ship.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_ship.set_defaults(func=cmd_ship)
+
+    p_verify = sub.add_parser("verify", help="Verify hash-chain integrity and detect local tampering against a sink copy.")
+    p_verify.add_argument("--spool-dir", default=None, help="Local spool directory (defaults to spool.jsonl inside it).")
+    p_verify.add_argument("--local", default=None, help="Path to local JSONL spool file.")
+    p_verify.add_argument("--sink", default=None, help="Path to sink JSONL file or directory of YYYY-MM-DD.jsonl files.")
+    p_verify.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_verify.set_defaults(func=cmd_verify)
+
+    p_status = sub.add_parser("status", help="Report backlog, age, outage health (warn by default; opt-in refusal).")
+    p_status.add_argument("--spool-dir", default=None, help="Local spool directory override.")
+    p_status.add_argument("--now", default=None, help="Injectable UTC RFC-3339 timestamp for deterministic runs.")
+    p_status.add_argument("--warn-backlog", type=int, default=aa.DEFAULT_WARN_BACKLOG, help="Backlog warning threshold.")
+    p_status.add_argument("--warn-oldest-age", type=int, default=aa.DEFAULT_WARN_OLDEST_AGE_S, help="Oldest unshipped age warning threshold (s).")
+    p_status.add_argument("--warn-outage", type=int, default=aa.DEFAULT_WARN_OUTAGE_S, help="Outage duration warning threshold (s).")
+    p_status.add_argument("--refuse-backlog", type=int, default=None, help="Opt-in refusal threshold on unshipped backlog count.")
+    p_status.add_argument("--refuse-oldest-age", type=int, default=None, help="Opt-in refusal threshold on oldest unshipped age (s).")
+    p_status.add_argument("--refuse-outage", type=int, default=None, help="Opt-in refusal threshold on sink outage duration (s).")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_status.set_defaults(func=cmd_status)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except aa.AuditError as exc:
+        if getattr(args, "json", False):
+            _print_json({"ok": False, "error": str(exc)})
+        else:
+            print(f"ade-audit: {exc}", file=sys.stderr)
+        return aa.EXIT_ERROR
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
