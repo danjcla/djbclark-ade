@@ -11,9 +11,15 @@ Sources and citations: docs/codex-doc-budget.md.
 
 Public surface:
     check(...)  -> dict   read-only report (never writes, no network)
-    fix(...)    -> dict   raise-only atomic edit of the one top-level key
-    scan_sessions(...)    recent session logs for the over-budget warnings
+    fix(...)    -> dict   raise-only atomic edit of the one top-level key; refuses symlinks
+    scan_sessions(...)    recent session logs for the over-budget warnings (byte & wall-time bounded)
 CLI: bin/ade-codex-doc-budget (check | fix).
+
+Concurrency note (F5): `fix` takes an advisory `flock` on `config.toml.ade-lock` to serialize
+concurrent `ade-codex-doc-budget fix` runs, and commits via `mkstemp` + `fsync` + `os.replace`
+so `config.toml` is never partially written. External writers that do not hold that lock (e.g.,
+a human editor or Codex itself) are not serialized, leaving an accepted narrow lost-update
+window between reading `config.toml` and `os.replace`; the pre-edit backup preserves prior bytes.
 """
 from __future__ import annotations
 
@@ -29,7 +35,7 @@ import time
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 KEY = "project_doc_max_bytes"
 DEFAULT_LIMIT = 32768          # Codex DEFAULT_PROJECT_DOC_MAX_BYTES (32 KiB)
@@ -48,18 +54,28 @@ NESTED_DEPTH = 2
 SKIP_DIRS = {".git", "node_modules", "graft", ".venv", "venv", "target", "dist", "build", "__pycache__"}
 MAX_DOC_READ = 4 << 20         # a doc larger than this is sized by stat, not read
 GIT_TIMEOUT_S = 10
+CHECK_WORKTREE_MAX_SECONDS = 10.0  # total wall-time budget across all git worktree calls in check()
 BACKUP_KEEP = 3
 BACKUP_RE = re.compile(r"^config\.toml\.docbudget-bak-\d{8}T\d{6}Z$")
 LOCK_WAIT_S = 30.0
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 SESSION_FILES = 40             # newest session files examined
 SESSION_HEAD_BYTES = 1 << 20   # per file
-SESSION_TOTAL_BYTES = 16 << 20
+SESSION_TOTAL_BYTES = 16 << 20 # total bytes across all session files
+SESSION_MAX_SECONDS = 5.0      # total wall-time cap for session-log scan
+SESSION_MAX_STAT_ENTRIES = 1000
 COMBINED_RE = re.compile(
-    rb"Combined user instructions use (\d+) bytes, above the (\d+)-byte `project_doc_max_bytes` setting"
+    rb"Combined user instructions use (\d{1,20}) bytes, above the (\d{1,20})-byte `project_doc_max_bytes` setting"
 )
-TRUNC_RE = re.compile(rb"Loaded only (\d+) of (\d+) bytes from `[^`]*`[^\"]{0,200}?under the (\d+)-byte project instruction budget")
-EXHAUSTED_RE = re.compile(rb"The (\d+)-byte project instruction budget was exhausted|because the (\d+)-byte budget was exhausted")
+TRUNC_RE = re.compile(
+    rb"Loaded only (\d{1,20}) of (\d{1,20}) bytes from `[^`\r\n]{0,1024}`[^\"\r\n]{0,200}?under the (\d{1,20})-byte project instruction budget"
+)
+EXHAUSTED_RE = re.compile(
+    rb"The (\d{1,20})-byte project instruction budget was exhausted"
+    rb"|Skipped project (?:instructions|doc)[^\"\r\n]{0,1024}?because the (\d{1,20})-byte budget was exhausted"
+)
 
 
 class BudgetError(Exception):
@@ -229,12 +245,12 @@ def target_limit(largest_combined: int) -> tuple[int, bool]:
 
 # --------------------------------------------------------------------------- projects
 
-def _git_worktrees(repo: Path) -> list[Path]:
+def _git_worktrees(repo: Path, *, timeout: float = GIT_TIMEOUT_S) -> list[Path]:
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     try:
         r = subprocess.run(
             ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
-            capture_output=True, text=True, timeout=GIT_TIMEOUT_S, env=env, check=False,
+            capture_output=True, text=True, timeout=max(0.01, timeout), env=env, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -251,15 +267,22 @@ def _git_worktrees(repo: Path) -> list[Path]:
     return out
 
 
-def enumerate_projects(cfg: dict[str, Any]) -> tuple[list[tuple[Path, str]], list[str]]:
+def enumerate_projects(
+    cfg: dict[str, Any],
+    *,
+    worktree_max_seconds: float = CHECK_WORKTREE_MAX_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[list[tuple[Path, str]], list[str]]:
     """[(path, source)] for every trusted `[projects."<path>"]` entry that exists, plus each git
-    worktree of those repos (bounded). Untrusted projects load no project docs and are skipped."""
+    worktree of those repos (bounded by count and wall-time). Untrusted projects are skipped."""
     notes: list[str] = []
     projects = cfg.get("projects")
     seen: set[Path] = set()
     rows: list[tuple[Path, str]] = []
     if not isinstance(projects, dict):
         return rows, notes
+    wt_deadline = clock() + max(0.0, worktree_max_seconds)
+    wt_capped = False
     for raw, meta in projects.items():
         if len(rows) >= MAX_PROJECTS:
             notes.append(f"project list capped at {MAX_PROJECTS}")
@@ -276,7 +299,14 @@ def enumerate_projects(cfg: dict[str, Any]) -> tuple[list[tuple[Path, str]], lis
         if real not in seen:
             seen.add(real)
             rows.append((real, "config"))
-        for wt in _git_worktrees(real):
+        if wt_capped:
+            continue
+        remaining = wt_deadline - clock()
+        if remaining <= 0:
+            wt_capped = True
+            notes.append(f"worktree enumeration stopped after {worktree_max_seconds:g}s wall-time budget")
+            continue
+        for wt in _git_worktrees(real, timeout=min(float(GIT_TIMEOUT_S), remaining)):
             if len(rows) >= MAX_PROJECTS:
                 break
             try:
@@ -332,11 +362,23 @@ def _string_values(obj: Any, depth: int = 0):
             yield from _string_values(v, depth + 1)
 
 
-def _newest_session_files(root: Path, limit: int) -> list[Path]:
-    """Newest `limit` rollout files by walking the YYYY/MM/DD tree newest-first (bounded)."""
+def _newest_session_files(
+    root: Path,
+    limit: int,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[list[Path], bool, bool]:
+    """Newest `limit` rollout files by walking the YYYY/MM/DD tree newest-first (bounded).
+
+    Returns `(paths, has_more_files, timed_out)`.
+    """
     out: list[tuple[float, Path]] = []
     if not _is_dir(root):
-        return []
+        return [], False, False
+
+    def expired() -> bool:
+        return deadline is not None and clock() >= deadline
 
     def names_desc(d: Path) -> list[os.DirEntry]:
         try:
@@ -344,86 +386,210 @@ def _newest_session_files(root: Path, limit: int) -> list[Path]:
         except OSError:
             return []
 
+    has_more = False
+    stat_count = 0
     for y in names_desc(root):
+        if expired():
+            out.sort(key=lambda t: t[0], reverse=True)
+            return [p for _, p in out[:max(0, limit)]], has_more, True
         if not y.is_dir(follow_symlinks=False):
             continue
         for m in names_desc(Path(y.path)):
+            if expired():
+                out.sort(key=lambda t: t[0], reverse=True)
+                return [p for _, p in out[:max(0, limit)]], has_more, True
             if not m.is_dir(follow_symlinks=False):
                 continue
             for day in names_desc(Path(m.path)):
+                if expired():
+                    out.sort(key=lambda t: t[0], reverse=True)
+                    return [p for _, p in out[:max(0, limit)]], has_more, True
                 if not day.is_dir(follow_symlinks=False):
                     continue
                 for f in names_desc(Path(day.path)):
+                    if expired():
+                        out.sort(key=lambda t: t[0], reverse=True)
+                        return [p for _, p in out[:max(0, limit)]], has_more, True
                     if f.is_file(follow_symlinks=False) and f.name.endswith(".jsonl"):
+                        if limit <= 0:
+                            return [], True, False
+                        stat_count += 1
+                        if stat_count > SESSION_MAX_STAT_ENTRIES:
+                            has_more = True
+                            break
                         try:
-                            out.append((f.stat().st_mtime, Path(f.path)))
+                            out.append((f.stat(follow_symlinks=False).st_mtime, Path(f.path)))
                         except OSError:
                             continue
-                if len(out) >= limit:
+                if len(out) > limit or has_more:
+                    has_more = True
                     break
-            if len(out) >= limit:
+            if has_more:
                 break
-        if len(out) >= limit:
+        if has_more:
             break
     out.sort(key=lambda t: t[0], reverse=True)
-    return [p for _, p in out[:limit]]
+    return [p for _, p in out[:max(0, limit)]], has_more, False
 
 
-def scan_sessions(home: Path, *, max_files: int = SESSION_FILES, head_bytes: int = SESSION_HEAD_BYTES,
-                  total_bytes: int = SESSION_TOTAL_BYTES) -> dict[str, Any]:
+def _parse_session_hit(b: bytes, rel: str, mtime: str) -> dict[str, Any] | None:
+    """Match a Codex budget warning at position 0; guard int() against ValueError (F1)."""
+    try:
+        m = COMBINED_RE.match(b)
+        if m:
+            return {
+                "file": rel, "mtime": mtime, "kind": "combined-over-budget",
+                "bytes": int(m.group(1)), "limit": int(m.group(2)),
+            }
+        m = TRUNC_RE.match(b)
+        if m:
+            return {
+                "file": rel, "mtime": mtime, "kind": "project-doc-truncated",
+                "bytes": int(m.group(2)), "loaded": int(m.group(1)), "limit": int(m.group(3)),
+            }
+        m = EXHAUSTED_RE.match(b)
+        if m:
+            return {
+                "file": rel, "mtime": mtime, "kind": "budget-exhausted",
+                "limit": int(m.group(1) or m.group(2)),
+            }
+    except ValueError:
+        return None
+    return None
+
+
+def scan_sessions(
+    home: Path,
+    *,
+    max_files: int = SESSION_FILES,
+    head_bytes: int = SESSION_HEAD_BYTES,
+    total_bytes: int = SESSION_TOTAL_BYTES,
+    max_seconds: float = SESSION_MAX_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
     """Look for Codex's budget warnings in recent session logs. Ids, paths and numbers only.
 
     A hit is a JSON string value that *starts with* the warning (an agent quoting it mid-sentence
-    does not count). Reads at most `head_bytes` per file and `total_bytes` overall.
+    does not count). Reads at most `head_bytes` per file, `total_bytes` overall, `max_files` files,
+    and stops once `max_seconds` of wall time has elapsed; reports truncation metadata in the result.
     """
     root = home / "sessions"
+    budget = {
+        "max_files": max_files,
+        "head_bytes": head_bytes,
+        "total_bytes": total_bytes,
+        "max_seconds": max_seconds,
+    }
     hits: list[dict[str, Any]] = []
     scanned = 0
     spent = 0
-    for path in _newest_session_files(root, max_files):
-        if spent >= total_bytes:
-            break
-        try:
-            with path.open("rb") as fh:
-                blob = fh.read(min(head_bytes, total_bytes - spent))
-        except OSError:
-            continue
-        spent += len(blob)
-        scanned += 1
-        if not (COMBINED_RE.search(blob) or TRUNC_RE.search(blob) or EXHAUSTED_RE.search(blob)):
-            continue
-        rel = str(path.relative_to(root)) if path.is_relative_to(root) else path.name
-        mtime = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        for line in blob.split(b"\n"):
-            if not (COMBINED_RE.search(line) or TRUNC_RE.search(line) or EXHAUSTED_RE.search(line)):
+    if not _is_dir(root):
+        return {
+            "scanned_files": 0, "scanned_bytes": 0, "hits": [],
+            "truncated": False, "stop_reason": None, "budget": budget,
+        }
+    start = clock()
+    deadline = start + max(0.0, max_seconds)
+    if max_seconds <= 0 or clock() >= deadline:
+        return {
+            "scanned_files": 0, "scanned_bytes": 0, "hits": [],
+            "truncated": True, "stop_reason": "time_budget", "budget": budget,
+        }
+
+    files, has_more_files, timed_out = _newest_session_files(
+        root, max_files, deadline=deadline, clock=clock,
+    )
+    stop_reason: str | None = "time_budget" if timed_out else None
+    truncated = timed_out
+    head_capped = False
+
+    if not timed_out:
+        for path in files:
+            if clock() >= deadline:
+                truncated = True
+                stop_reason = "time_budget"
+                break
+            if spent >= total_bytes:
+                truncated = True
+                stop_reason = "byte_budget"
+                break
+            try:
+                fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+            except OSError:
                 continue
             try:
-                rec = json.loads(line)
-            except ValueError:
+                with os.fdopen(fd, "rb") as fh:
+                    st = os.fstat(fh.fileno())
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    remaining_total = max(0, total_bytes - spent)
+                    to_read = min(max(0, head_bytes), remaining_total)
+                    blob = fh.read(to_read)
+            except OSError:
                 continue
-            for s in _string_values(rec):
-                b = s.encode("utf-8", "replace")
-                m = COMBINED_RE.match(b)
-                if m:
-                    hits.append({"file": rel, "mtime": mtime, "kind": "combined-over-budget",
-                                 "bytes": int(m.group(1)), "limit": int(m.group(2))})
+            spent += len(blob)
+            scanned += 1
+            if st.st_size > to_read:
+                if remaining_total < st.st_size and remaining_total <= max(0, head_bytes):
+                    truncated = True
+                    if stop_reason is None:
+                        stop_reason = "byte_budget"
+                else:
+                    head_capped = True
+            if not (COMBINED_RE.search(blob) or TRUNC_RE.search(blob) or EXHAUSTED_RE.search(blob)):
+                continue
+            rel = str(path.relative_to(root)) if path.is_relative_to(root) else path.name
+            mtime = datetime.fromtimestamp(st.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for line in blob.split(b"\n"):
+                if clock() >= deadline:
+                    truncated = True
+                    stop_reason = "time_budget"
                     break
-                m = TRUNC_RE.match(b)
-                if m:
-                    hits.append({"file": rel, "mtime": mtime, "kind": "project-doc-truncated",
-                                 "bytes": int(m.group(2)), "loaded": int(m.group(1)), "limit": int(m.group(3))})
-                    break
-                m = EXHAUSTED_RE.match(b)
-                if m:
-                    hits.append({"file": rel, "mtime": mtime, "kind": "budget-exhausted",
-                                 "limit": int(m.group(1) or m.group(2))})
-                    break
-    return {"scanned_files": scanned, "scanned_bytes": spent, "hits": hits}
+                if not (COMBINED_RE.search(line) or TRUNC_RE.search(line) or EXHAUSTED_RE.search(line)):
+                    continue
+                try:
+                    rec = json.loads(line, parse_int=str)
+                except ValueError:
+                    continue
+                for s in _string_values(rec):
+                    hit = _parse_session_hit(s.encode("utf-8", "replace"), rel, mtime)
+                    if hit is not None:
+                        hits.append(hit)
+                        break
+            if stop_reason == "time_budget":
+                break
+
+    if stop_reason is None:
+        if has_more_files:
+            truncated = True
+            stop_reason = "file_budget"
+        elif head_capped:
+            truncated = True
+            stop_reason = "head_bytes"
+
+    return {
+        "scanned_files": scanned,
+        "scanned_bytes": spent,
+        "hits": hits,
+        "truncated": truncated,
+        "stop_reason": stop_reason,
+        "budget": budget,
+    }
 
 
 # --------------------------------------------------------------------------- check
 
-def check(home: Path | None = None, *, scan: bool = True) -> dict[str, Any]:
+def check(
+    home: Path | None = None,
+    *,
+    scan: bool = True,
+    session_max_files: int = SESSION_FILES,
+    session_head_bytes: int = SESSION_HEAD_BYTES,
+    session_total_bytes: int = SESSION_TOTAL_BYTES,
+    session_max_seconds: float = SESSION_MAX_SECONDS,
+    worktree_max_seconds: float = CHECK_WORKTREE_MAX_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
     """Read-only report. Raises BudgetError on unreadable/malformed config."""
     home = home or codex_home()
     report: dict[str, Any] = {
@@ -442,7 +608,7 @@ def check(home: Path | None = None, *, scan: bool = True) -> dict[str, Any]:
     gsize = g[1] if g else 0
     report["global"] = {"path": str(g[0]) if g else None, "bytes": gsize}
     rows: list[dict[str, Any]] = []
-    plist, notes = enumerate_projects(cfg)
+    plist, notes = enumerate_projects(cfg, worktree_max_seconds=worktree_max_seconds, clock=clock)
     report["warnings"].extend(notes)
     for path, source in plist:
         docs = project_docs(path, markers, names)
@@ -476,7 +642,14 @@ def check(home: Path | None = None, *, scan: bool = True) -> dict[str, Any]:
     elif limit < target:
         report["status"] = "below"
     if scan:
-        report["sessions"] = scan_sessions(home)
+        report["sessions"] = scan_sessions(
+            home,
+            max_files=session_max_files,
+            head_bytes=session_head_bytes,
+            total_bytes=session_total_bytes,
+            max_seconds=session_max_seconds,
+            clock=clock,
+        )
     return report
 
 
@@ -502,7 +675,11 @@ def format_text(report: dict[str, Any]) -> str:
         lines.append(f"  WARNING {w}")
     s = report.get("sessions")
     if s is not None:
-        lines.append(f"  session logs: {len(s['hits'])} warning(s) in {s['scanned_files']} recent file(s)")
+        suffix = f" (truncated: {s['stop_reason']})" if s.get("truncated") else ""
+        lines.append(
+            f"  session logs: {len(s['hits'])} warning(s) in {s['scanned_files']} recent file(s),"
+            f" {s['scanned_bytes']} B{suffix}"
+        )
         for h in s["hits"][:5]:
             lines.append(f"    {h['mtime']} {h['kind']} {h.get('bytes', '')} limit {h['limit']} {h['file']}")
     return "\n".join(lines)
@@ -544,8 +721,67 @@ def _prune_backups(directory: Path) -> None:
             pass
 
 
-def _acquire_lock(path: Path):
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+def _lstat_regular_or_missing(path: Path, label: str = "config") -> os.stat_result | None:
+    """Return lstat for a regular file, None if absent, or raise BudgetError on symlink/non-regular."""
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise BudgetError(f"cannot stat {label} {path}: {exc.__class__.__name__}") from exc
+    if stat.S_ISLNK(lst.st_mode):
+        raise BudgetError(f"refusing to edit symlinked {label}: {path}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise BudgetError(f"refusing to edit non-regular {label}: {path}")
+    return lst
+
+
+def _read_config_nofollow(path: Path) -> tuple[str, dict[str, Any], int | None]:
+    """Read and parse TOML without following symlinks (F4). Returns (raw, table, file_mode | None)."""
+    if _lstat_regular_or_missing(path, "config") is None:
+        return "", {}, None
+    try:
+        fd = os.open(str(path), os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+    except FileNotFoundError:
+        return "", {}, None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BudgetError(f"refusing to edit symlinked config: {path}") from exc
+        raise BudgetError(f"cannot read {path}: {exc.__class__.__name__}") from exc
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            fst = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fst.st_mode):
+                raise BudgetError(f"refusing to edit non-regular config: {path}")
+            raw_bytes = fh.read()
+            mode = fst.st_mode & 0o777
+    except BudgetError:
+        raise
+    except OSError as exc:
+        raise BudgetError(f"cannot read {path}: {exc.__class__.__name__}") from exc
+    try:
+        raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BudgetError(f"cannot read {path}: {exc.__class__.__name__}") from exc
+    try:
+        return raw, tomllib.loads(raw), mode
+    except tomllib.TOMLDecodeError as exc:
+        raise BudgetError(f"{path} is not valid TOML: {exc}") from exc
+
+
+def _acquire_lock(path: Path) -> int:
+    try:
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise BudgetError(f"refusing to lock symlink: {path}") from exc
+        raise BudgetError(f"cannot lock {path}: {exc.strerror}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise BudgetError(f"refusing to lock non-regular file: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
     deadline = time.monotonic() + LOCK_WAIT_S
     while True:
         try:
@@ -562,16 +798,25 @@ def _acquire_lock(path: Path):
 
 
 def fix(home: Path | None = None, *, dry_run: bool = False, target: int | None = None) -> dict[str, Any]:
-    """Raise `project_doc_max_bytes` to the target; never lower, never touch another key."""
+    """Raise `project_doc_max_bytes` to the target; never lower, never touch another key.
+
+    Refuses a symlinked `config.toml` (fail closed, F4) instead of replacing a symlink with a
+    regular file or writing outside `$CODEX_HOME`. Uses `flock` on `config.toml.ade-lock` to
+    serialize concurrent `fix` runs and commits via atomic `os.replace`. Against a concurrent
+    external editor that does not hold `config.toml.ade-lock`, there is an accepted narrow
+    lost-update window between reading `config.toml` and `os.replace` (F5); the pre-edit backup
+    preserves prior contents and the atomic rename ensures `config.toml` is never half-written.
+    """
     home = home or codex_home()
     if not _is_dir(home):
         return {"action": "skipped", "reason": "no Codex home", "codex_home": str(home)}
     cfg_path = config_path(home)
-    real = Path(os.path.realpath(cfg_path))  # edit through a symlink, atomically, on the real file
+    # Fail closed before taking a lock or touching the directory if config.toml is a symlink (F4).
+    _lstat_regular_or_missing(cfg_path, "config")
     # A dry run changes nothing, so it takes no lock and leaves no lock file behind.
-    lock_fd = None if dry_run else _acquire_lock(real.parent / (real.name + ".ade-lock"))
+    lock_fd = None if dry_run else _acquire_lock(cfg_path.parent / (cfg_path.name + ".ade-lock"))
     try:
-        raw, cfg = read_config(real)           # malformed -> BudgetError before any write
+        raw, cfg, orig_mode = _read_config_nofollow(cfg_path)  # malformed/symlink -> BudgetError
         limit, present = effective_limit(cfg)
         if limit == 0:
             return {"action": "noop", "limit": 0, "key_present": present, "reason": "0 disables project docs; left alone"}
@@ -588,29 +833,40 @@ def fix(home: Path | None = None, *, dry_run: bool = False, target: int | None =
         if new_cfg != expect:
             raise BudgetError("refusing to write: edit would change more than the one key")
         result = {"action": "would-raise" if dry_run else "raised", "from": limit, "limit": wanted,
-                  "target": wanted, "key_present": present, "config": str(real)}
+                  "target": wanted, "key_present": present, "config": str(cfg_path)}
         if dry_run:
             return result
-        mode = 0o600
+        mode = orig_mode if orig_mode is not None else 0o600
         backup = None
-        if _exists(real):
-            mode = real.stat().st_mode & 0o777
+        if orig_mode is not None:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            backup = real.parent / f"config.toml.docbudget-bak-{stamp}"
-            bfd = os.open(str(backup), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            backup = cfg_path.parent / f"config.toml.docbudget-bak-{stamp}"
+            try:
+                bfd = os.open(str(backup), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _O_NOFOLLOW, 0o600)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise BudgetError(f"refusing to write symlinked backup: {backup}") from exc
+                raise BudgetError(f"cannot write backup {backup}: {exc.strerror}") from exc
             with os.fdopen(bfd, "wb") as fh:
+                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    raise BudgetError(f"refusing to write non-regular backup: {backup}")
                 fh.write(raw.encode("utf-8"))
-        fd, tmp = tempfile.mkstemp(prefix=".config.toml.", dir=str(real.parent))
+                fh.flush()
+                os.fsync(fh.fileno())
+        fd, tmp = tempfile.mkstemp(prefix=".config.toml.", dir=str(cfg_path.parent))
         try:
             with os.fdopen(fd, "wb") as fh:
                 fh.write(new_raw.encode("utf-8"))
                 fh.flush()
                 os.fsync(fh.fileno())
             os.chmod(tmp, mode)
-            _, back = read_config(Path(tmp))   # verify the bytes on disk, not the string in memory
+            _, back, _ = _read_config_nofollow(Path(tmp))  # verify the bytes on disk, not in memory
             if back != expect:
                 raise BudgetError("verification failed on the temp file; nothing replaced")
-            os.replace(tmp, real)
+            # Re-verify target is not a symlink immediately before atomic rename (F4).
+            # Accepted narrow lost-update window vs uncoordinated concurrent editors (F5).
+            _lstat_regular_or_missing(cfg_path, "config")
+            os.replace(tmp, cfg_path)
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -619,7 +875,7 @@ def fix(home: Path | None = None, *, dry_run: bool = False, target: int | None =
             raise
         if backup is not None:
             result["backup"] = str(backup)
-            _prune_backups(real.parent)
+            _prune_backups(cfg_path.parent)
         return result
     finally:
         if lock_fd is not None:
