@@ -23,6 +23,15 @@ if str(BIN) not in sys.path:
 import ade_codex_doc_budget as b  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _isolate_codex_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """F6: isolate HOME and CODEX_HOME so no test can ever read the caller's real ~/.codex."""
+    iso_home = tmp_path / "_isolated_home"
+    iso_home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(iso_home))
+    monkeypatch.setenv("CODEX_HOME", str(iso_home / ".codex"))
+
+
 def _git(*args: str, cwd: Path) -> None:
     subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True,
                    env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "t",
@@ -303,14 +312,53 @@ def test_fix_writes_backup_and_keeps_three_newest(tmp_path: Path, monkeypatch) -
     assert (home / "config.toml.bak-20261218T142655Z").exists()
 
 
-def test_fix_follows_a_config_symlink(tmp_path: Path) -> None:
+def test_fix_refuses_symlinked_config_and_leaves_symlink_intact(tmp_path: Path) -> None:
+    """F4: fix refuses symlinked config.toml (fail closed) and leaves symlink + target untouched."""
     home = _fix_home(tmp_path, None)
     real = tmp_path / "elsewhere.toml"
-    real.write_text("model = 'x'\n")
-    (home / "config.toml").symlink_to(real)
-    b.fix(home)
-    assert (home / "config.toml").is_symlink()
-    assert b.read_config(real)[1][b.KEY] == 262144
+    original = "model = 'x'\n"
+    real.write_text(original)
+    cfg = home / "config.toml"
+    cfg.symlink_to(real)
+
+    with pytest.raises(b.BudgetError, match="symlink"):
+        b.fix(home)
+    assert cfg.is_symlink()
+    assert Path(os.readlink(cfg)) == real
+    assert real.read_text() == original
+    assert not list(home.glob("config.toml.*"))
+    assert not list(home.glob(".config.toml.*"))
+    assert not list(tmp_path.glob("config.toml.docbudget-bak-*"))
+
+    with pytest.raises(b.BudgetError, match="symlink"):
+        b.fix(home, dry_run=True)
+    assert cfg.is_symlink() and real.read_text() == original
+
+    r = _run_cli(home, "fix")
+    assert r.returncode == 2 and "symlink" in r.stderr
+    assert cfg.is_symlink() and real.read_text() == original
+
+
+def test_fix_refuses_dangling_symlink_and_symlink_lock(tmp_path: Path) -> None:
+    """F4: dangling config.toml symlink and symlinked lock file both fail closed."""
+    home = _fix_home(tmp_path, None)
+    missing_target = tmp_path / "does-not-exist.toml"
+    cfg = home / "config.toml"
+    cfg.symlink_to(missing_target)
+    with pytest.raises(b.BudgetError, match="symlink"):
+        b.fix(home)
+    assert cfg.is_symlink() and not missing_target.exists()
+
+    home2 = tmp_path / "codex2"
+    home2.mkdir()
+    (home2 / "config.toml").write_text('model = "x"\n')
+    decoy = tmp_path / "decoy.lock"
+    decoy.write_text("keep")
+    (home2 / "config.toml.ade-lock").symlink_to(decoy)
+    with pytest.raises(b.BudgetError, match="symlink"):
+        b.fix(home2)
+    assert (home2 / "config.toml").read_text() == 'model = "x"\n'
+    assert decoy.read_text() == "keep"
 
 
 def test_concurrent_fixes_are_serialised(tmp_path: Path) -> None:
@@ -396,7 +444,9 @@ def test_scan_sessions_caps_files_and_bytes(tmp_path: Path) -> None:
                                                          "`project_doc_max_bytes` setting. x"}}
     for i in range(5):
         _session(home, f"2026/12/1{i}", f"n{i}", [warn])
-    assert b.scan_sessions(home, max_files=2)["scanned_files"] == 2
+    capped_files = b.scan_sessions(home, max_files=2)
+    assert capped_files["scanned_files"] == 2
+    assert capped_files["truncated"] is True and capped_files["stop_reason"] == "file_budget"
     # a warning past the per-file head cap is not read
     _session(home, "2026/12/19", "late", [{"type": "pad"}], pad=5000)
     late = home / "sessions" / "2026/12/19" / "rollout-late.jsonl"
@@ -404,14 +454,136 @@ def test_scan_sessions_caps_files_and_bytes(tmp_path: Path) -> None:
         fh.write(json.dumps(warn) + "\n")
     out = b.scan_sessions(home, max_files=1, head_bytes=2000)
     assert out["hits"] == [] and out["scanned_bytes"] <= 2000
-    # the total-bytes cap stops the scan early
+    assert out["truncated"] is True and out["stop_reason"] in ("file_budget", "head_bytes")
+    # single-file head cap alone reports stop_reason == "head_bytes"
+    single = tmp_path / "single"
+    single.mkdir()
+    _session(single, "2026/12/19", "only", [{"type": "pad"}], pad=5000)
+    out_head = b.scan_sessions(single, max_files=40, head_bytes=2000)
+    assert out_head["truncated"] is True and out_head["stop_reason"] == "head_bytes"
+    # the total-bytes cap stops the scan early with explicit metadata
     out = b.scan_sessions(home, max_files=40, total_bytes=300)
     assert out["scanned_bytes"] <= 300
+    assert out["truncated"] is True and out["stop_reason"] == "byte_budget"
+    assert out["budget"]["total_bytes"] == 300
+
+
+def test_scan_sessions_handles_oversized_decimal_integers_without_crashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1: 5,000-digit integers in session logs must never trip int_max_str_digits ValueError."""
+    import re as _re
+
+    home = _fix_home(tmp_path, "project_doc_max_bytes = 262144\n")
+    big_digits = "9" * 5000
+    bogus_warn = (
+        f"Combined user instructions use {big_digits} bytes, above the 32768-byte "
+        "`project_doc_max_bytes` setting."
+    )
+    valid_warn = (
+        "Combined user instructions use 40000 bytes, above the 32768-byte "
+        "`project_doc_max_bytes` setting."
+    )
+    d = home / "sessions" / "2026" / "12" / "18"
+    d.mkdir(parents=True)
+    # Line 1: 5000-digit number inside warning string (previously crashed int(m.group(1)))
+    # Line 2: 5000-digit raw JSON integer beside a valid warning (handled via parse_int=str)
+    (d / "rollout-big-int.jsonl").write_text(
+        json.dumps({"type": "event_msg", "payload": {"message": bogus_warn}}) + "\n"
+        + f'{{"huge": {big_digits}, "message": {json.dumps(valid_warn)}}}\n',
+        encoding="utf-8",
+    )
+    rep = b.check(home, scan=True)
+    assert rep["status"] == "ok"
+    hits = rep["sessions"]["hits"]
+    assert len(hits) == 1 and hits[0]["bytes"] == 40000 and hits[0]["limit"] == 32768
+
+    # Also verify _parse_session_hit's ValueError guard even if regex captures > 4300 digits
+    unbounded = _re.compile(
+        rb"Combined user instructions use (\d+) bytes, above the (\d+)-byte `project_doc_max_bytes` setting"
+    )
+    monkeypatch.setattr(b, "COMBINED_RE", unbounded)
+    assert b._parse_session_hit(bogus_warn.encode("utf-8"), "rel.jsonl", "2026-12-18T00:00:00Z") is None
+
+
+def test_scan_sessions_counts_skipped_project_doc_warning(tmp_path: Path) -> None:
+    """F2: Codex's 'Skipped project instructions ... because the N-byte budget was exhausted' is counted."""
+    home = _fix_home(tmp_path, "")
+    skipped = (
+        "Skipped project instructions in environment `local` starting at `/x/sub/AGENTS.md` "
+        "because the 32768-byte budget was exhausted. Trim your project instructions to fit the budget."
+    )
+    env_exhausted = (
+        "The 65536-byte project instruction budget was exhausted before checking environment `remote` "
+        "or any later environments."
+    )
+    _session(home, "2026/12/18", "skip", [
+        {"type": "event_msg", "payload": {"type": "warning", "message": skipped}},
+        {"type": "event_msg", "payload": {"type": "warning", "message": env_exhausted}},
+        # mid-sentence quote must still NOT count
+        {"type": "response_item", "payload": {"text": "agent quoted: " + skipped}},
+    ])
+    out = b.scan_sessions(home)
+    assert out["truncated"] is False and out["stop_reason"] is None
+    hits = out["hits"]
+    assert len(hits) == 2
+    assert all(h["kind"] == "budget-exhausted" for h in hits)
+    assert sorted(h["limit"] for h in hits) == [32768, 65536]
+    assert "/x/sub/AGENTS.md" not in json.dumps(out)
+
+
+def test_scan_sessions_enforces_wall_time_budget(tmp_path: Path) -> None:
+    """F3: deterministic wall-time bound stops scan early and records truncation metadata."""
+    home = _fix_home(tmp_path, "project_doc_max_bytes = 262144\n")
+    warn = {"type": "event_msg", "payload": {"message": "Combined user instructions use 5 bytes, above the 3-byte "
+                                                         "`project_doc_max_bytes` setting."}}
+    for i in range(6):
+        _session(home, f"2026/12/1{i}", f"t{i}", [warn])
+
+    # Immediate zero wall-time budget stops before reading any files
+    zero = b.scan_sessions(home, max_seconds=0.0)
+    assert zero["scanned_files"] == 0 and zero["scanned_bytes"] == 0
+    assert zero["truncated"] is True and zero["stop_reason"] == "time_budget"
+
+    # Fake clock advances past max_seconds mid-scan
+    ticks = iter([0.0, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 10.0, 10.0, 10.0, 10.0])
+
+    def fake_clock() -> float:
+        return next(ticks, 10.0)
+
+    rep = b.check(home, scan=True, session_max_seconds=1.0, clock=fake_clock)
+    sess = rep["sessions"]
+    assert sess["truncated"] is True and sess["stop_reason"] == "time_budget"
+    assert sess["scanned_files"] < 6
+    assert sess["budget"]["max_seconds"] == 1.0
+    assert "(truncated: time_budget)" in b.format_text(rep)
+
+
+def test_enumerate_projects_enforces_worktree_wall_time_budget(tmp_path: Path) -> None:
+    """F6: check()/doctor worktree enumeration stops cleanly when its wall-time budget expires."""
+    r1 = _repo(tmp_path / "r1", 10)
+    r2 = _repo(tmp_path / "r2", 20)
+    cfg = {"projects": {str(r1): {"trust_level": "trusted"}, str(r2): {"trust_level": "trusted"}}}
+    ticks = iter([0.0, 10.0, 10.0, 10.0])
+    rows, notes = b.enumerate_projects(cfg, worktree_max_seconds=1.0, clock=lambda: next(ticks, 10.0))
+    paths = {p for p, _ in rows}
+    assert r1.resolve() in paths and r2.resolve() in paths
+    assert any("wall-time budget" in n for n in notes)
+
+
+def test_tests_are_hermetic_and_never_read_real_codex_home(tmp_path: Path) -> None:
+    """F6: autouse fixture isolates CODEX_HOME and HOME inside tmp_path."""
+    resolved = b.codex_home().resolve()
+    assert resolved.is_relative_to(tmp_path.resolve())
+    assert Path.home().resolve().is_relative_to(tmp_path.resolve())
+    assert b.check()["status"] == "not-installed"
 
 
 def test_scan_sessions_tolerates_missing_dir_and_garbage(tmp_path: Path) -> None:
     home = _fix_home(tmp_path, "")
-    assert b.scan_sessions(home) == {"scanned_files": 0, "scanned_bytes": 0, "hits": []}
+    empty = b.scan_sessions(home)
+    assert empty["scanned_files"] == 0 and empty["scanned_bytes"] == 0 and empty["hits"] == []
+    assert empty["truncated"] is False and empty["stop_reason"] is None
     d = home / "sessions" / "2026" / "12" / "18"
     d.mkdir(parents=True)
     (d / "rollout-bad.jsonl").write_bytes(b"\xff\xfe Combined user instructions use 1 bytes, above the 2-byte "
