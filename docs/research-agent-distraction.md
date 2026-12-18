@@ -282,7 +282,7 @@ All recommendations below are **proposals only** (zero live changes made in this
 
 ### P2 — Close Deterministic Lint & Stale-Ref Gaps in CI and `skills/` (0 Bytes in `AGENTS.md`)
 1. **Enable `--check-refs` in CI ([.github/workflows/test.yml](../.github/workflows/test.yml) `context-policy`):**
-   - Run `bin/instruction-lint --root . --check-refs` (already `0` unresolved refs on `origin/master`!) and add an incremental PR check `bin/instruction-lint --root . --check-refs --refs-only --scan-dir skills --scan-dir docs --since origin/master` (or full `skills/` once cleaned) so new dead refs cannot enter silently.
+   - Keep the root check advisory (`bin/instruction-lint --root . --check-refs`, already `0` unresolved refs on `origin/master`, 4 pre-existing non-ref warnings) while adding an incremental **strict** PR gate `bin/instruction-lint --root . --check-refs --refs-only --strict --scan-dir skills --scan-dir docs --since origin/master` (or full `skills/` once cleaned) so new `unresolved-ref` / `retired-toolchain-ref` warnings exit `1` and cannot enter silently.
 2. **Tighten `bin/instruction-lint` discovery & eliminate the 3 observed false-positive edges:**
    - Include `.claude/rules/*.md` in default discovery (matching Claude Code's native rule layout).
    - Expand `RETIRED_MARKER_RE` to recognize `"left in slim-down"` and check a ±1 line context window for wrapped sentences; allow backticks in `SIBLING_CONTEXT_RE`.
