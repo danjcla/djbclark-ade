@@ -1,15 +1,19 @@
 """Hash-chained, secret-redacted audit spooler, shipper, verifier, and health checker (issue #1013).
 
 Implements Slice 1 of the shared tamper-evident audit sink contract (`docs/audit-sink.md`):
-- Envelope `ade-audit-event-v1` with monotonic `seq`, `prev_hash`, and SHA-256 `entry_hash`.
+- Envelope `ade-audit-event-v1` with per-`(host, source)` monotonic `seq`, `prev_hash`,
+  and SHA-256 `entry_hash` stored in isolated `<spool-dir>/streams/<host>/<source>/` streams.
 - Strict allowlist metadata filtering, forbidden-field stripping, `config/secret-deny.toml`
   redaction, URL userinfo/query scrubbing, and high-risk token scrubbing.
-- Local `0700` spool directory with `0600` atomic `os.replace` writes, `flock` serialization,
-  and `O_NOFOLLOW` symlink refusal.
+- Local `0700` spool/stream directories with `0600` `O_APPEND` + `fsync` emits, atomic
+  `os.replace` state/compaction writes, `flock` serialization, and `O_NOFOLLOW` symlink refusal.
+- Durable pinned watermarks (`checkpoint_seq`/`checkpoint_hash`, `shipped_seq`/`shipped_hash`,
+  `last_seq`/`last_hash`) validated fail-closed across `emit`, `ship`, `status`, and `verify`.
 - Argv-only SSH append-only drop (`BatchMode=yes`, `IdentitiesOnly=yes`, zero `shell=True`)
-  or injectable sink command, advancing the shipped watermark only on verified exit 0.
-- Chain and sink-copy tamper verification (`verify`) catching deleted, truncated, edited,
-  reordered, inserted, or forged local lines.
+  or injectable sink command, advancing the watermark and compacting delivered records out of
+  the active spool only on verified exit 0.
+- Chain, checkpoint, and sink-copy tamper verification (`verify`) catching deleted, truncated,
+  edited, reordered, inserted, cross-linked, or forged local or sink records.
 - Warn-by-default health reporting (`status`), with opt-in refusal thresholds for backlog
   count, oldest unshipped age, or sink outage duration.
 
@@ -42,6 +46,7 @@ sys.dont_write_bytecode = True
 
 SCHEMA_VERSION = "ade-audit-event-v1"
 GENESIS_HASH = "0" * 64
+STREAMS_DIRNAME = "streams"
 SPOOL_FILENAME = "spool.jsonl"
 STATE_FILENAME = "state.json"
 LOCK_FILENAME = "spool.lock"
@@ -57,6 +62,7 @@ DEFAULT_WARN_OUTAGE_S = 300
 DEFAULT_SHIP_TIMEOUT_S = 30
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}\Z")
+_SAFE_STREAM_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _ENV_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _SENSITIVE_KEY_WORDS = (
@@ -318,9 +324,9 @@ def format_utc_timestamp(value: dt.datetime) -> str:
 
 
 def default_host() -> str:
-    """Return lowercased short hostname safe for audit envelopes."""
+    """Return lowercased short hostname safe for audit envelopes and stream paths."""
     raw = socket.gethostname().split(".")[0].strip().lower()
-    if raw and _SAFE_ID_RE.match(raw):
+    if raw and ".." not in raw and _SAFE_STREAM_TOKEN_RE.match(raw):
         return raw
     return "unknown-host"
 
@@ -340,6 +346,13 @@ def read_boot_id() -> str:
 
 def _validate_identifier(value: str, label: str) -> str:
     if not isinstance(value, str) or not value or not _SAFE_ID_RE.match(value):
+        raise AuditError(f"invalid {label}: {value!r}")
+    return value
+
+
+def _validate_stream_token(value: str, label: str) -> str:
+    """Validate a path-safe `(host, source)` stream token (alnum + `._-`, no `/` or `..`)."""
+    if not isinstance(value, str) or not value or ".." in value or not _SAFE_STREAM_TOKEN_RE.match(value):
         raise AuditError(f"invalid {label}: {value!r}")
     return value
 
@@ -734,25 +747,108 @@ def _refuse_if_symlink(path: Path, label: str) -> None:
         raise AuditError(f"refusing symlinked {label}: {path}")
 
 
-def _ensure_safe_dir(path: Path) -> None:
-    _refuse_if_symlink(path, "spool directory")
+def _check_safe_existing_dir(path: Path, label: str = "spool directory") -> bool:
+    """Return True if `path` exists and is a non-symlinked directory, False if absent, else raise."""
+    _refuse_if_symlink(path, label)
     if not path.exists():
-        path.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.chmod(path, 0o700)
+        return False
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = -1
     try:
         fd = os.open(path, flags)
         st = os.fstat(fd)
         if not stat.S_ISDIR(st.st_mode):
-            raise AuditError(f"spool path is not a directory: {path}")
+            raise AuditError(f"{label} path is not a directory: {path}")
+        return True
     except OSError as exc:
         if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
-            raise AuditError(f"refusing symlinked spool directory: {path}") from exc
-        raise AuditError(f"cannot open spool directory {path}: {exc}") from exc
+            raise AuditError(f"refusing symlinked {label}: {path}") from exc
+        raise AuditError(f"cannot open {label} {path}: {exc}") from exc
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _ensure_safe_dir(path: Path, label: str = "spool directory") -> None:
+    _refuse_if_symlink(path, label)
+    if not path.exists():
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+    _check_safe_existing_dir(path, label)
+
+
+def _check_no_root_symlinks(spool_dir: Path) -> None:
+    for name in (STREAMS_DIRNAME, SPOOL_FILENAME, STATE_FILENAME, LOCK_FILENAME):
+        _refuse_if_symlink(spool_dir / name, f"spool entry ({name})")
+
+
+def stream_dir_path(spool_dir: Path, host: str, source: str) -> Path:
+    """Return the isolated per-`(host, source)` stream directory `<spool_dir>/streams/<host>/<source>`."""
+    host_id = _validate_stream_token(host, "host")
+    source_id = _validate_stream_token(source, "source")
+    return spool_dir / STREAMS_DIRNAME / host_id / source_id
+
+
+def _ensure_stream_dir(spool_dir: Path, host: str, source: str) -> Path:
+    host_id = _validate_stream_token(host, "host")
+    source_id = _validate_stream_token(source, "source")
+    _ensure_safe_dir(spool_dir, "spool directory")
+    _check_no_root_symlinks(spool_dir)
+    streams_root = spool_dir / STREAMS_DIRNAME
+    _ensure_safe_dir(streams_root, "streams directory")
+    host_dir = streams_root / host_id
+    _ensure_safe_dir(host_dir, "host stream directory")
+    src_dir = host_dir / source_id
+    _ensure_safe_dir(src_dir, "source stream directory")
+    return src_dir
+
+
+def discover_streams(
+    spool_dir: Path,
+    *,
+    host: str | None = None,
+    source: str | None = None,
+) -> list[tuple[str, str, Path]]:
+    """Discover isolated `(host, source, stream_dir)` entries under `<spool_dir>/streams/`."""
+    host_filter = _validate_stream_token(host, "host") if host is not None else None
+    source_filter = _validate_stream_token(source, "source") if source is not None else None
+    if not _check_safe_existing_dir(spool_dir, "spool directory"):
+        return []
+    _check_no_root_symlinks(spool_dir)
+    streams_root = spool_dir / STREAMS_DIRNAME
+    if not _check_safe_existing_dir(streams_root, "streams directory"):
+        return []
+
+    if host_filter is not None and source_filter is not None:
+        host_dir = streams_root / host_filter
+        if not _check_safe_existing_dir(host_dir, "host stream directory"):
+            return []
+        src_dir = host_dir / source_filter
+        if not _check_safe_existing_dir(src_dir, "source stream directory"):
+            return []
+        return [(host_filter, source_filter, src_dir)]
+
+    found: list[tuple[str, str, Path]] = []
+    for host_dir in sorted(streams_root.iterdir(), key=lambda p: p.name):
+        _refuse_if_symlink(host_dir, "host stream directory")
+        if not host_dir.is_dir():
+            continue
+        h_name = host_dir.name
+        if host_filter is not None and h_name != host_filter:
+            continue
+        _validate_stream_token(h_name, "host")
+        _check_safe_existing_dir(host_dir, "host stream directory")
+        for src_dir in sorted(host_dir.iterdir(), key=lambda p: p.name):
+            _refuse_if_symlink(src_dir, "source stream directory")
+            if not src_dir.is_dir():
+                continue
+            s_name = src_dir.name
+            if source_filter is not None and s_name != source_filter:
+                continue
+            _validate_stream_token(s_name, "source")
+            _check_safe_existing_dir(src_dir, "source stream directory")
+            found.append((h_name, s_name, src_dir))
+    return found
 
 
 def _read_safe_file(path: Path) -> bytes | None:
@@ -778,6 +874,33 @@ def _read_safe_file(path: Path) -> bytes | None:
             os.close(fd)
 
 
+def _append_safe_file(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+    """Append `data` to regular file `path` using `O_APPEND | O_NOFOLLOW` + `fsync` (O(1) per emit)."""
+    _refuse_if_symlink(path, "file")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, mode)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
+            raise AuditError(f"refusing symlinked file: {path}") from exc
+        raise AuditError(f"cannot open file for append {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AuditError(f"refusing non-regular file: {path}")
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        total = 0
+        while total < len(view):
+            written = os.write(fd, view[total:])
+            if written <= 0:
+                raise AuditError(f"short write appending to {path}")
+            total += written
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _atomic_write_file(path: Path, data: bytes, *, mode: int = 0o600) -> None:
     _refuse_if_symlink(path, "file")
     tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -801,9 +924,9 @@ def _atomic_write_file(path: Path, data: bytes, *, mode: int = 0o600) -> None:
 
 
 @contextlib.contextmanager
-def _spool_lock(spool_dir: Path) -> Iterator[None]:
-    _ensure_safe_dir(spool_dir)
-    lock_path = spool_dir / LOCK_FILENAME
+def _spool_lock(stream_dir: Path) -> Iterator[None]:
+    _ensure_safe_dir(stream_dir, "stream directory")
+    lock_path = stream_dir / LOCK_FILENAME
     _refuse_if_symlink(lock_path, "lock file")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -826,35 +949,213 @@ def _spool_lock(spool_dir: Path) -> Iterator[None]:
             os.close(fd)
 
 
-def _load_state(spool_dir: Path) -> dict[str, Any]:
-    state_path = spool_dir / STATE_FILENAME
-    raw = _read_safe_file(state_path)
-    default_state: dict[str, Any] = {
+def _default_state(host: str | None = None, source: str | None = None) -> dict[str, Any]:
+    return {
         "schema": SCHEMA_VERSION,
+        "host": host,
+        "source": source,
+        "checkpoint_seq": 0,
+        "checkpoint_hash": GENESIS_HASH,
         "shipped_seq": 0,
         "shipped_hash": GENESIS_HASH,
+        "last_seq": 0,
+        "last_hash": GENESIS_HASH,
+        "pending_checkpoint_seq": None,
+        "pending_checkpoint_hash": None,
         "last_ship_ok_at": None,
         "last_ship_attempt_at": None,
         "first_failure_at": None,
         "consecutive_failures": 0,
         "last_error": None,
     }
+
+
+def _load_state_file(
+    state_path: Path,
+    *,
+    host: str | None = None,
+    source: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    raw = _read_safe_file(state_path)
+    state = _default_state(host=host, source=source)
     if raw is None:
-        return default_state
+        return state, False
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AuditError(f"corrupt state file {state_path}: {exc}") from exc
     if not isinstance(data, dict):
         raise AuditError(f"corrupt state file {state_path}: expected JSON object")
-    default_state.update(data)
-    return default_state
+    state.update(data)
+    # Backward compatibility if a legacy state.json only persisted shipped_seq/shipped_hash
+    if "last_seq" not in data and "shipped_seq" in data:
+        state["last_seq"] = data["shipped_seq"]
+        state["last_hash"] = data.get("shipped_hash", GENESIS_HASH)
+    return state, True
 
 
-def _save_state(spool_dir: Path, state: Mapping[str, Any]) -> None:
-    state_path = spool_dir / STATE_FILENAME
+def _load_state(stream_dir: Path, *, host: str | None = None, source: str | None = None) -> tuple[dict[str, Any], bool]:
+    return _load_state_file(stream_dir / STATE_FILENAME, host=host, source=source)
+
+
+def _save_state(stream_dir: Path, state: Mapping[str, Any]) -> None:
+    state_path = stream_dir / STATE_FILENAME
     payload = (json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8")
     _atomic_write_file(state_path, payload, mode=0o600)
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return type(val) is int and val >= 0
+
+
+def _is_hex64(val: Any) -> bool:
+    return isinstance(val, str) and bool(_HEX64_RE.match(val))
+
+
+def _validate_state_fields(
+    state: Mapping[str, Any],
+    *,
+    expected_host: str | None = None,
+    expected_source: str | None = None,
+    label: str = "state.json",
+) -> list[dict[str, Any]]:
+    """Validate internal invariants of a loaded `state.json` object."""
+    findings: list[dict[str, Any]] = []
+    if state.get("schema") != SCHEMA_VERSION:
+        findings.append({
+            "kind": "corrupt_state",
+            "line": 0,
+            "seq": None,
+            "detail": f"{label}: unexpected schema {state.get('schema')!r}",
+        })
+
+    st_host = state.get("host")
+    st_source = state.get("source")
+    if st_host is not None:
+        if not isinstance(st_host, str) or ".." in st_host or not _SAFE_STREAM_TOKEN_RE.match(st_host):
+            findings.append({
+                "kind": "corrupt_state",
+                "line": 0,
+                "seq": None,
+                "detail": f"{label}: invalid host {st_host!r}",
+            })
+        elif expected_host is not None and st_host != expected_host:
+            findings.append({
+                "kind": "stream_identity_mismatch",
+                "line": 0,
+                "seq": None,
+                "detail": f"{label}: host={st_host!r} does not match stream host {expected_host!r}",
+            })
+    if st_source is not None:
+        if not isinstance(st_source, str) or ".." in st_source or not _SAFE_STREAM_TOKEN_RE.match(st_source):
+            findings.append({
+                "kind": "corrupt_state",
+                "line": 0,
+                "seq": None,
+                "detail": f"{label}: invalid source {st_source!r}",
+            })
+        elif expected_source is not None and st_source != expected_source:
+            findings.append({
+                "kind": "stream_identity_mismatch",
+                "line": 0,
+                "seq": None,
+                "detail": f"{label}: source={st_source!r} does not match stream source {expected_source!r}",
+            })
+
+    cp_seq = state.get("checkpoint_seq")
+    cp_hash = state.get("checkpoint_hash")
+    sh_seq = state.get("shipped_seq")
+    sh_hash = state.get("shipped_hash")
+    last_seq = state.get("last_seq")
+    last_hash = state.get("last_hash")
+
+    for name, seq_val, hash_val in (
+        ("checkpoint", cp_seq, cp_hash),
+        ("shipped", sh_seq, sh_hash),
+        ("last", last_seq, last_hash),
+    ):
+        if not _is_nonneg_int(seq_val):
+            findings.append({
+                "kind": "corrupt_state",
+                "line": 0,
+                "seq": None,
+                "detail": f"{label}: {name}_seq must be a non-negative integer, got {seq_val!r}",
+            })
+        if not _is_hex64(hash_val):
+            findings.append({
+                "kind": "corrupt_state",
+                "line": 0,
+                "seq": None,
+                "detail": f"{label}: {name}_hash must be a 64-hex SHA-256 digest",
+            })
+        elif _is_nonneg_int(seq_val) and seq_val == 0 and hash_val != GENESIS_HASH:
+            findings.append({
+                "kind": "corrupt_state",
+                "line": 0,
+                "seq": 0,
+                "detail": f"{label}: {name}_seq=0 must pin GENESIS hash",
+            })
+
+    if findings:
+        return findings
+
+    if not (cp_seq <= sh_seq <= last_seq):
+        findings.append({
+            "kind": "corrupt_state",
+            "line": 0,
+            "seq": sh_seq,
+            "detail": (
+                f"{label}: invalid watermark ordering "
+                f"(checkpoint_seq={cp_seq}, shipped_seq={sh_seq}, last_seq={last_seq})"
+            ),
+        })
+    if cp_seq == sh_seq and cp_hash != sh_hash:
+        findings.append({
+            "kind": "corrupt_state",
+            "line": 0,
+            "seq": cp_seq,
+            "detail": f"{label}: checkpoint_hash != shipped_hash at seq={cp_seq}",
+        })
+    if sh_seq == last_seq and sh_hash != last_hash:
+        findings.append({
+            "kind": "corrupt_state",
+            "line": 0,
+            "seq": sh_seq,
+            "detail": f"{label}: shipped_hash != last_hash at seq={sh_seq}",
+        })
+    if cp_seq == last_seq and cp_hash != last_hash:
+        findings.append({
+            "kind": "corrupt_state",
+            "line": 0,
+            "seq": cp_seq,
+            "detail": f"{label}: checkpoint_hash != last_hash at seq={cp_seq}",
+        })
+
+    p_seq = state.get("pending_checkpoint_seq")
+    p_hash = state.get("pending_checkpoint_hash")
+    if (p_seq is None) != (p_hash is None):
+        findings.append({
+            "kind": "corrupt_state",
+            "line": 0,
+            "seq": None,
+            "detail": f"{label}: pending_checkpoint_seq and pending_checkpoint_hash must both be set or both null",
+        })
+    elif p_seq is not None:
+        if not _is_nonneg_int(p_seq) or not _is_hex64(p_hash) or not (cp_seq <= p_seq <= sh_seq):
+            findings.append({
+                "kind": "corrupt_state",
+                "line": 0,
+                "seq": None,
+                "detail": f"{label}: invalid pending checkpoint ({p_seq!r})",
+            })
+        elif p_seq == sh_seq and p_hash != sh_hash:
+            findings.append({
+                "kind": "corrupt_state",
+                "line": 0,
+                "seq": p_seq,
+                "detail": f"{label}: pending_checkpoint_hash != shipped_hash at seq={p_seq}",
+            })
+    return findings
 
 
 def _parse_jsonl_bytes(raw: bytes, label: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -880,11 +1181,20 @@ def _parse_jsonl_bytes(raw: bytes, label: str) -> tuple[list[dict[str, Any]], li
     return entries, findings
 
 
-def verify_chain(entries: Sequence[Mapping[str, Any]], *, label: str = "chain") -> list[dict[str, Any]]:
-    """Verify hash-chain contiguity, schema, prev_hash linkage, and SHA-256 entry_hash for `entries`."""
+def verify_chain(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    label: str = "chain",
+    start_seq: int = 1,
+    start_prev_hash: str = GENESIS_HASH,
+    expected_host: str | None = None,
+    expected_source: str | None = None,
+) -> list[dict[str, Any]]:
+    """Verify hash-chain contiguity, schema, stream isolation, prev_hash linkage, and SHA-256 entry_hash."""
     findings: list[dict[str, Any]] = []
     expected_seq: int | None = None
-    expected_prev = GENESIS_HASH
+    expected_prev = start_prev_hash
+    stream_identity: tuple[str, str] | None = None
 
     for idx, entry in enumerate(entries, start=1):
         if entry.get("schema") != SCHEMA_VERSION:
@@ -894,6 +1204,53 @@ def verify_chain(entries: Sequence[Mapping[str, Any]], *, label: str = "chain") 
                 "seq": entry.get("seq"),
                 "detail": f"{label} line {idx}: unexpected schema {entry.get('schema')!r}",
             })
+
+        rec_host = entry.get("host")
+        rec_source = entry.get("source")
+        if not isinstance(rec_host, str) or ".." in rec_host or not _SAFE_STREAM_TOKEN_RE.match(rec_host):
+            findings.append({
+                "kind": "invalid_host",
+                "line": idx,
+                "seq": entry.get("seq"),
+                "detail": f"{label} line {idx}: invalid host {rec_host!r}",
+            })
+        elif expected_host is not None and rec_host != expected_host:
+            findings.append({
+                "kind": "host_mismatch",
+                "line": idx,
+                "seq": entry.get("seq"),
+                "detail": f"{label} line {idx}: record host={rec_host!r} != stream host={expected_host!r}",
+            })
+
+        if not isinstance(rec_source, str) or ".." in rec_source or not _SAFE_STREAM_TOKEN_RE.match(rec_source):
+            findings.append({
+                "kind": "invalid_source",
+                "line": idx,
+                "seq": entry.get("seq"),
+                "detail": f"{label} line {idx}: invalid source {rec_source!r}",
+            })
+        elif expected_source is not None and rec_source != expected_source:
+            findings.append({
+                "kind": "source_mismatch",
+                "line": idx,
+                "seq": entry.get("seq"),
+                "detail": f"{label} line {idx}: record source={rec_source!r} != stream source={expected_source!r}",
+            })
+
+        if isinstance(rec_host, str) and isinstance(rec_source, str):
+            if stream_identity is None:
+                stream_identity = (rec_host, rec_source)
+            elif (rec_host, rec_source) != stream_identity:
+                findings.append({
+                    "kind": "mixed_stream",
+                    "line": idx,
+                    "seq": entry.get("seq"),
+                    "detail": (
+                        f"{label} line {idx}: mixed stream ({rec_host}/{rec_source}) "
+                        f"inside chain ({stream_identity[0]}/{stream_identity[1]})"
+                    ),
+                })
+
         seq = entry.get("seq")
         if type(seq) is not int or seq < 1:
             findings.append({
@@ -904,12 +1261,13 @@ def verify_chain(entries: Sequence[Mapping[str, Any]], *, label: str = "chain") 
             })
             continue
         if expected_seq is None:
-            if seq != 1:
+            if seq != start_seq:
+                kind = "missing_genesis" if start_seq == 1 else "spool_anchor_mismatch"
                 findings.append({
-                    "kind": "missing_genesis",
+                    "kind": kind,
                     "line": idx,
                     "seq": seq,
-                    "detail": f"{label} line {idx}: chain starts at seq={seq}, expected seq=1",
+                    "detail": f"{label} line {idx}: chain starts at seq={seq}, expected seq={start_seq}",
                 })
             expected_seq = seq
         elif seq != expected_seq:
@@ -970,6 +1328,131 @@ def verify_chain(entries: Sequence[Mapping[str, Any]], *, label: str = "chain") 
     return findings
 
 
+def _validate_stream_spool(
+    *,
+    entries: Sequence[Mapping[str, Any]],
+    parse_findings: Sequence[Mapping[str, Any]],
+    spool_exists: bool,
+    state: Mapping[str, Any],
+    state_exists: bool,
+    label: str = "spool",
+    expected_host: str | None = None,
+    expected_source: str | None = None,
+) -> tuple[list[dict[str, Any]], int, str]:
+    """Fail-closed validation of `spool.jsonl` against durable pinned watermarks in `state.json`.
+
+    Returns `(findings, anchor_seq, anchor_hash)`.
+    """
+    findings: list[dict[str, Any]] = [dict(f) for f in parse_findings]
+    if state_exists:
+        state_findings = _validate_state_fields(
+            state,
+            expected_host=expected_host,
+            expected_source=expected_source,
+            label=f"{label} state.json",
+        )
+        if state_findings:
+            findings.extend(state_findings)
+            return findings, 0, GENESIS_HASH
+
+    cp_seq = int(state.get("checkpoint_seq", 0))
+    cp_hash = str(state.get("checkpoint_hash", GENESIS_HASH))
+    sh_seq = int(state.get("shipped_seq", 0))
+    sh_hash = str(state.get("shipped_hash", GENESIS_HASH))
+    last_seq = int(state.get("last_seq", 0))
+    last_hash = str(state.get("last_hash", GENESIS_HASH))
+    p_seq = state.get("pending_checkpoint_seq")
+    p_hash = state.get("pending_checkpoint_hash")
+
+    anchor_seq = cp_seq
+    anchor_hash = cp_hash
+    # Crash-recovery: if ship crashed right after replacing spool.jsonl and before finalizing checkpoint_seq
+    if isinstance(p_seq, int) and isinstance(p_hash, str) and p_seq > cp_seq:
+        if entries:
+            if entries[0].get("seq") == p_seq + 1 and entries[0].get("prev_hash") == p_hash:
+                anchor_seq = p_seq
+                anchor_hash = p_hash
+        elif spool_exists and p_seq == last_seq:
+            anchor_seq = p_seq
+            anchor_hash = p_hash
+
+    if not spool_exists and (last_seq > 0 or sh_seq > 0 or cp_seq > 0):
+        findings.append({
+            "kind": "spool_deleted",
+            "line": 0,
+            "seq": max(last_seq, sh_seq, cp_seq),
+            "detail": (
+                f"{label}: spool file is missing while state.json pins "
+                f"checkpoint_seq={cp_seq}, shipped_seq={sh_seq}, last_seq={last_seq} (rollback/tamper)"
+            ),
+        })
+        return findings, anchor_seq, anchor_hash
+
+    findings.extend(
+        verify_chain(
+            entries,
+            label=label,
+            start_seq=anchor_seq + 1,
+            start_prev_hash=anchor_hash,
+            expected_host=expected_host,
+            expected_source=expected_source,
+        )
+    )
+
+    if entries and type(entries[-1].get("seq")) is int:
+        effective_tip_seq = int(entries[-1]["seq"])
+    else:
+        effective_tip_seq = anchor_seq
+
+    by_seq = {e.get("seq"): e for e in entries if type(e.get("seq")) is int}
+
+    # Validate pinned shipped watermark (`shipped_seq`, `shipped_hash`)
+    if sh_seq > anchor_seq:
+        if effective_tip_seq < sh_seq:
+            findings.append({
+                "kind": "local_below_watermark",
+                "line": 0,
+                "seq": sh_seq,
+                "detail": f"{label}: local tip seq={effective_tip_seq} is behind pinned shipped watermark seq={sh_seq}",
+            })
+        else:
+            rec = by_seq.get(sh_seq)
+            if rec is None or rec.get("entry_hash") != sh_hash:
+                findings.append({
+                    "kind": "watermark_hash_mismatch",
+                    "line": 0,
+                    "seq": sh_seq,
+                    "detail": f"{label}: local seq={sh_seq} hash does not match pinned shipped watermark",
+                })
+    elif sh_seq > 0 and entries and effective_tip_seq < sh_seq:
+        findings.append({
+            "kind": "local_below_watermark",
+            "line": 0,
+            "seq": sh_seq,
+            "detail": f"{label}: local tip seq={effective_tip_seq} is behind pinned shipped watermark seq={sh_seq}",
+        })
+
+    # Validate pinned last emitted tip (`last_seq`, `last_hash`)
+    if effective_tip_seq < last_seq:
+        findings.append({
+            "kind": "local_below_last_seq",
+            "line": 0,
+            "seq": last_seq,
+            "detail": f"{label}: local tip seq={effective_tip_seq} is behind pinned last_seq={last_seq} (truncated or rolled back)",
+        })
+    elif last_seq > anchor_seq:
+        rec_last = by_seq.get(last_seq)
+        if rec_last is None or rec_last.get("entry_hash") != last_hash:
+            findings.append({
+                "kind": "last_hash_mismatch",
+                "line": 0,
+                "seq": last_seq,
+                "detail": f"{label}: local seq={last_seq} hash does not match pinned last_hash",
+            })
+
+    return findings, anchor_seq, anchor_hash
+
+
 def _load_jsonl_path(path: Path, label: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Load a single JSONL file or a directory of sorted `*.jsonl` files. Returns `(entries, findings, exists)`."""
     _refuse_if_symlink(path, label)
@@ -1008,10 +1491,10 @@ def emit_event(
     reason_mode: str = "keep",
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Construct a redacted, hash-chained `ade-audit-event-v1` entry and append it atomically to `spool.jsonl`."""
+    """Construct a redacted, hash-chained `ade-audit-event-v1` entry and append it to its `(host, source)` stream."""
     event_id = _validate_identifier(event, "event")
-    source_id = _validate_identifier(source, "source")
-    host_id = _validate_identifier(host if host is not None else default_host(), "host")
+    source_id = _validate_stream_token(source, "source")
+    host_id = _validate_stream_token(host if host is not None else default_host(), "host")
     policy = load_secret_deny_policy(secret_deny_path)
 
     merged_meta: dict[str, Any] = dict(meta) if meta else {}
@@ -1028,22 +1511,34 @@ def emit_event(
     boot_id = read_boot_id()
     mono_ns = time.monotonic_ns()
 
-    with _spool_lock(spool_dir):
-        spool_path = spool_dir / SPOOL_FILENAME
-        existing_bytes = _read_safe_file(spool_path) or b""
+    stream_dir = _ensure_stream_dir(spool_dir, host_id, source_id)
+    with _spool_lock(stream_dir):
+        spool_path = stream_dir / SPOOL_FILENAME
+        state, state_exists = _load_state(stream_dir, host=host_id, source=source_id)
+        raw_bytes = _read_safe_file(spool_path)
+        spool_exists = raw_bytes is not None
+        existing_bytes = raw_bytes or b""
+
         entries, parse_findings = _parse_jsonl_bytes(existing_bytes, str(spool_path))
-        if parse_findings:
-            raise AuditError(f"cannot append to corrupt spool: {parse_findings[0]['detail']}")
-        chain_findings = verify_chain(entries, label="spool")
-        if chain_findings:
-            raise AuditError(f"cannot append to tampered spool: {chain_findings[0]['detail']}")
+        findings, anchor_seq, anchor_hash = _validate_stream_spool(
+            entries=entries,
+            parse_findings=parse_findings,
+            spool_exists=spool_exists,
+            state=state,
+            state_exists=state_exists,
+            label=f"spool({host_id}/{source_id})",
+            expected_host=host_id,
+            expected_source=source_id,
+        )
+        if findings:
+            raise AuditError(f"cannot append to tampered/corrupt spool: {findings[0]['detail']}")
 
         if entries:
             prev_seq = int(entries[-1]["seq"])
             prev_hash = str(entries[-1]["entry_hash"])
         else:
-            prev_seq = 0
-            prev_hash = GENESIS_HASH
+            prev_seq = anchor_seq
+            prev_hash = anchor_hash
 
         record: dict[str, Any] = {
             "schema": SCHEMA_VERSION,
@@ -1059,12 +1554,23 @@ def emit_event(
         }
         record["entry_hash"] = compute_entry_hash(record)
         line_bytes = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
-
         if existing_bytes and not existing_bytes.endswith(b"\n"):
-            new_bytes = existing_bytes + b"\n" + line_bytes
-        else:
-            new_bytes = existing_bytes + line_bytes
-        _atomic_write_file(spool_path, new_bytes, mode=0o600)
+            line_bytes = b"\n" + line_bytes
+
+        # O(1) append + fsync (never rewrites delivered history)
+        _append_safe_file(spool_path, line_bytes, mode=0o600)
+
+        state["schema"] = SCHEMA_VERSION
+        state["host"] = host_id
+        state["source"] = source_id
+        if anchor_seq > int(state.get("checkpoint_seq", 0)):
+            state["checkpoint_seq"] = anchor_seq
+            state["checkpoint_hash"] = anchor_hash
+            state["pending_checkpoint_seq"] = None
+            state["pending_checkpoint_hash"] = None
+        state["last_seq"] = record["seq"]
+        state["last_hash"] = record["entry_hash"]
+        _save_state(stream_dir, state)
 
     return record
 
@@ -1098,9 +1604,21 @@ def build_ssh_sink_argv(
     return argv
 
 
+def _compact_entries_bytes(remaining_entries: Sequence[Mapping[str, Any]]) -> bytes:
+    if not remaining_entries:
+        return b""
+    lines = [
+        json.dumps(e, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        for e in remaining_entries
+    ]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
 def ship_spool(
     *,
     spool_dir: Path,
+    host: str | None = None,
+    source: str | None = None,
     sink_argv: Sequence[str] | None = None,
     ssh_bin: str = "ssh",
     ssh_target: str | None = None,
@@ -1110,7 +1628,7 @@ def ship_spool(
     timeout_s: int = DEFAULT_SHIP_TIMEOUT_S,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Ship unshipped spool entries to the sink, advancing the watermark ONLY on verified exit 0."""
+    """Ship unshipped spool entries for one `(host, source)` stream, compacting delivered records on exit 0."""
     if sink_argv is not None:
         cmd_argv = [str(x) for x in sink_argv]
         if not cmd_argv:
@@ -1125,21 +1643,79 @@ def ship_spool(
     else:
         raise AuditError("shipping requires --sink-cmd / --sink-cmd-json or --ssh-target")
 
+    streams = discover_streams(spool_dir, host=host, source=source)
+    if not streams:
+        return {
+            "ok": True,
+            "host": host,
+            "source": source,
+            "shipped_count": 0,
+            "shipped_seq": 0,
+            "checkpoint_seq": 0,
+            "backlog": 0,
+            "last_ship_ok_at": None,
+        }
+    if len(streams) > 1:
+        names = ", ".join(f"{h}/{s}" for h, s, _ in streams)
+        raise AuditError(
+            f"multiple streams in {spool_dir} ({names}); specify --host and --source to ship one stream"
+        )
+
+    stream_host, stream_source, stream_dir = streams[0]
     now_ts = format_utc_timestamp(now if now is not None else parse_utc_timestamp(None))
 
-    with _spool_lock(spool_dir):
-        spool_path = spool_dir / SPOOL_FILENAME
-        raw_bytes = _read_safe_file(spool_path) or b""
-        entries, parse_findings = _parse_jsonl_bytes(raw_bytes, str(spool_path))
-        if parse_findings:
-            raise AuditError(f"cannot ship corrupt spool: {parse_findings[0]['detail']}")
-        chain_findings = verify_chain(entries, label="spool")
-        if chain_findings:
-            raise AuditError(f"cannot ship tampered spool: {chain_findings[0]['detail']}")
+    with _spool_lock(stream_dir):
+        spool_path = stream_dir / SPOOL_FILENAME
+        state, state_exists = _load_state(stream_dir, host=stream_host, source=stream_source)
+        raw_bytes = _read_safe_file(spool_path)
+        spool_exists = raw_bytes is not None
 
-        state = _load_state(spool_dir)
+        entries, parse_findings = _parse_jsonl_bytes(raw_bytes or b"", str(spool_path))
+        findings, anchor_seq, anchor_hash = _validate_stream_spool(
+            entries=entries,
+            parse_findings=parse_findings,
+            spool_exists=spool_exists,
+            state=state,
+            state_exists=state_exists,
+            label=f"spool({stream_host}/{stream_source})",
+            expected_host=stream_host,
+            expected_source=stream_source,
+        )
+        if findings:
+            raise AuditError(f"cannot ship tampered/corrupt spool: {findings[0]['detail']}")
+
         shipped_seq = int(state.get("shipped_seq", 0))
+        shipped_hash = str(state.get("shipped_hash", GENESIS_HASH))
+
+        # Reconcile state if emit crashed before saving last_seq or ship crashed mid-compaction
+        state_dirty = False
+        if entries and int(entries[-1]["seq"]) > int(state.get("last_seq", 0)):
+            state["last_seq"] = int(entries[-1]["seq"])
+            state["last_hash"] = str(entries[-1]["entry_hash"])
+            state_dirty = True
+        if anchor_seq > int(state.get("checkpoint_seq", 0)):
+            state["checkpoint_seq"] = anchor_seq
+            state["checkpoint_hash"] = anchor_hash
+            state["pending_checkpoint_seq"] = None
+            state["pending_checkpoint_hash"] = None
+            state_dirty = True
+        if state_dirty:
+            _save_state(stream_dir, state)
+
         pending = [e for e in entries if int(e["seq"]) > shipped_seq]
+        # Compact any already-shipped records left over from an interrupted compaction
+        if shipped_seq > int(state.get("checkpoint_seq", 0)) and any(int(e["seq"]) <= shipped_seq for e in entries):
+            state["pending_checkpoint_seq"] = shipped_seq
+            state["pending_checkpoint_hash"] = shipped_hash
+            _save_state(stream_dir, state)
+            _atomic_write_file(spool_path, _compact_entries_bytes(pending), mode=0o600)
+            state["checkpoint_seq"] = shipped_seq
+            state["checkpoint_hash"] = shipped_hash
+            state["pending_checkpoint_seq"] = None
+            state["pending_checkpoint_hash"] = None
+            _save_state(stream_dir, state)
+            entries = pending
+
         if max_batch > 0:
             batch = pending[:max_batch]
         else:
@@ -1148,17 +1724,16 @@ def ship_spool(
         if not batch:
             return {
                 "ok": True,
+                "host": stream_host,
+                "source": stream_source,
                 "shipped_count": 0,
                 "shipped_seq": shipped_seq,
+                "checkpoint_seq": int(state.get("checkpoint_seq", 0)),
                 "backlog": 0,
                 "last_ship_ok_at": state.get("last_ship_ok_at"),
             }
 
-        payload_lines = [
-            json.dumps(e, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-            for e in batch
-        ]
-        payload_bytes = ("\n".join(payload_lines) + "\n").encode("utf-8")
+        payload_bytes = _compact_entries_bytes(batch)
 
         state["last_ship_attempt_at"] = now_ts
         try:
@@ -1174,11 +1749,14 @@ def ship_spool(
             if not state.get("first_failure_at"):
                 state["first_failure_at"] = now_ts
             state["last_error"] = scrub_text(f"{type(exc).__name__}: {exc}")[:240]
-            _save_state(spool_dir, state)
+            _save_state(stream_dir, state)
             return {
                 "ok": False,
+                "host": stream_host,
+                "source": stream_source,
                 "shipped_count": 0,
                 "shipped_seq": shipped_seq,
+                "checkpoint_seq": int(state.get("checkpoint_seq", 0)),
                 "backlog": len(pending),
                 "error": state["last_error"],
             }
@@ -1190,62 +1768,108 @@ def ship_spool(
             if not state.get("first_failure_at"):
                 state["first_failure_at"] = now_ts
             state["last_error"] = scrub_text(reason)[:240]
-            _save_state(spool_dir, state)
+            _save_state(stream_dir, state)
             return {
                 "ok": False,
+                "host": stream_host,
+                "source": stream_source,
                 "shipped_count": 0,
                 "shipped_seq": shipped_seq,
+                "checkpoint_seq": int(state.get("checkpoint_seq", 0)),
                 "backlog": len(pending),
                 "returncode": proc.returncode,
                 "error": state["last_error"],
             }
 
-        # Verified exit 0 -> atomically advance watermark
+        # Verified exit 0 -> crash-safe 3-step watermark advance + spool compaction
         new_seq = int(batch[-1]["seq"])
         new_hash = str(batch[-1]["entry_hash"])
+        remaining_entries = [e for e in entries if int(e["seq"]) > new_seq]
+
+        state["schema"] = SCHEMA_VERSION
+        state["host"] = stream_host
+        state["source"] = stream_source
         state["shipped_seq"] = new_seq
         state["shipped_hash"] = new_hash
+        state["pending_checkpoint_seq"] = new_seq
+        state["pending_checkpoint_hash"] = new_hash
         state["last_ship_ok_at"] = now_ts
         state["first_failure_at"] = None
         state["consecutive_failures"] = 0
         state["last_error"] = None
-        _save_state(spool_dir, state)
+        _save_state(stream_dir, state)
 
-        remaining = len(pending) - len(batch)
+        # Compact delivered records out of active spool.jsonl (0 bytes when backlog == 0)
+        _atomic_write_file(spool_path, _compact_entries_bytes(remaining_entries), mode=0o600)
+
+        state["checkpoint_seq"] = new_seq
+        state["checkpoint_hash"] = new_hash
+        state["pending_checkpoint_seq"] = None
+        state["pending_checkpoint_hash"] = None
+        _save_state(stream_dir, state)
+
         return {
             "ok": True,
+            "host": stream_host,
+            "source": stream_source,
             "shipped_count": len(batch),
             "shipped_seq": new_seq,
             "shipped_hash": new_hash,
-            "backlog": remaining,
+            "checkpoint_seq": new_seq,
+            "checkpoint_hash": new_hash,
+            "backlog": len(remaining_entries),
             "last_ship_ok_at": now_ts,
         }
 
 
-def verify_logs(
+def _verify_single_target(
     *,
-    local_path: Path | None = None,
-    sink_path: Path | None = None,
-    spool_dir: Path | None = None,
+    local_path: Path | None,
+    state_path: Path | None,
+    sink_path: Path | None,
+    expected_host: str | None = None,
+    expected_source: str | None = None,
 ) -> dict[str, Any]:
-    """Verify hash-chain integrity of local spool and compare against sink copy (or state watermark)."""
     findings: list[dict[str, Any]] = []
-    if local_path is None and spool_dir is not None:
-        local_path = spool_dir / SPOOL_FILENAME
+
+    state = _default_state(host=expected_host, source=expected_source)
+    state_exists = False
+    if state_path is not None and (state_path.exists() or state_path.is_symlink()):
+        state, state_exists = _load_state_file(state_path, host=expected_host, source=expected_source)
 
     local_entries: list[dict[str, Any]] = []
     local_exists = False
+    anchor_seq = 0
+    anchor_hash = GENESIS_HASH
     if local_path is not None:
         local_entries, l_parse, local_exists = _load_jsonl_path(local_path, "local")
-        findings.extend(l_parse)
-        findings.extend(verify_chain(local_entries, label="local"))
+        l_findings, anchor_seq, anchor_hash = _validate_stream_spool(
+            entries=local_entries,
+            parse_findings=l_parse,
+            spool_exists=local_exists,
+            state=state,
+            state_exists=state_exists,
+            label="local",
+            expected_host=expected_host,
+            expected_source=expected_source,
+        )
+        findings.extend(l_findings)
 
     sink_entries: list[dict[str, Any]] = []
     sink_exists = False
     if sink_path is not None:
         sink_entries, s_parse, sink_exists = _load_jsonl_path(sink_path, "sink")
         findings.extend(s_parse)
-        findings.extend(verify_chain(sink_entries, label="sink"))
+        findings.extend(
+            verify_chain(
+                sink_entries,
+                label="sink",
+                start_seq=1,
+                start_prev_hash=GENESIS_HASH,
+                expected_host=expected_host,
+                expected_source=expected_source,
+            )
+        )
         if not sink_exists:
             findings.append({
                 "kind": "sink_missing",
@@ -1256,6 +1880,42 @@ def verify_logs(
 
     unshipped_tail = 0
     if sink_path is not None and local_path is not None and sink_exists:
+        cp_seq = anchor_seq if state_exists else 0
+        cp_hash = anchor_hash if state_exists else GENESIS_HASH
+        sh_seq = int(state.get("shipped_seq", 0)) if state_exists and _is_nonneg_int(state.get("shipped_seq")) else 0
+        sh_hash = str(state.get("shipped_hash", GENESIS_HASH)) if state_exists else GENESIS_HASH
+        last_seq = int(state.get("last_seq", 0)) if state_exists and _is_nonneg_int(state.get("last_seq")) else 0
+        last_hash = str(state.get("last_hash", GENESIS_HASH)) if state_exists else GENESIS_HASH
+
+        if sink_entries:
+            sink_host = sink_entries[0].get("host")
+            sink_source = sink_entries[0].get("source")
+            if state_exists:
+                if state.get("host") and sink_host != state.get("host"):
+                    findings.append({
+                        "kind": "stream_identity_mismatch",
+                        "line": 0,
+                        "seq": 1,
+                        "detail": f"sink host={sink_host!r} != local state host={state.get('host')!r}",
+                    })
+                if state.get("source") and sink_source != state.get("source"):
+                    findings.append({
+                        "kind": "stream_identity_mismatch",
+                        "line": 0,
+                        "seq": 1,
+                        "detail": f"sink source={sink_source!r} != local state source={state.get('source')!r}",
+                    })
+            if local_entries:
+                l_host = local_entries[0].get("host")
+                l_source = local_entries[0].get("source")
+                if l_host != sink_host or l_source != sink_source:
+                    findings.append({
+                        "kind": "stream_identity_mismatch",
+                        "line": 0,
+                        "seq": local_entries[0].get("seq"),
+                        "detail": f"local stream ({l_host}/{l_source}) != sink stream ({sink_host}/{sink_source})",
+                    })
+
         if sink_entries and not local_exists:
             findings.append({
                 "kind": "local_deleted",
@@ -1263,7 +1923,7 @@ def verify_logs(
                 "seq": sink_entries[0].get("seq"),
                 "detail": f"local log missing ({local_path}) while sink holds {len(sink_entries)} entries",
             })
-        elif sink_entries and not local_entries:
+        elif sink_entries and not local_entries and cp_seq == 0:
             findings.append({
                 "kind": "local_truncated",
                 "line": 0,
@@ -1271,12 +1931,65 @@ def verify_logs(
                 "detail": f"local log is empty while sink holds {len(sink_entries)} entries",
             })
         else:
+            sink_by_seq = {e.get("seq"): e for e in sink_entries if type(e.get("seq")) is int}
             local_by_seq = {e.get("seq"): e for e in local_entries if type(e.get("seq")) is int}
+            sink_tip_seq = int(sink_entries[-1]["seq"]) if sink_entries and type(sink_entries[-1].get("seq")) is int else 0
+            sink_tip_hash = str(sink_entries[-1].get("entry_hash", GENESIS_HASH)) if sink_entries else GENESIS_HASH
+
+            if cp_seq > 0:
+                if cp_seq > sink_tip_seq:
+                    findings.append({
+                        "kind": "checkpoint_ahead_of_sink",
+                        "line": 0,
+                        "seq": cp_seq,
+                        "detail": f"local checkpoint_seq={cp_seq} is ahead of sink tip seq={sink_tip_seq}",
+                    })
+                else:
+                    s_cp = sink_by_seq.get(cp_seq)
+                    if s_cp is None or s_cp.get("entry_hash") != cp_hash:
+                        findings.append({
+                            "kind": "checkpoint_sink_mismatch",
+                            "line": 0,
+                            "seq": cp_seq,
+                            "detail": f"local checkpoint_hash at seq={cp_seq} does not match sink record",
+                        })
+
+            if sh_seq > 0:
+                if sh_seq > sink_tip_seq:
+                    findings.append({
+                        "kind": "watermark_ahead_of_sink",
+                        "line": 0,
+                        "seq": sh_seq,
+                        "detail": f"local shipped_seq={sh_seq} is ahead of sink tip seq={sink_tip_seq}",
+                    })
+                else:
+                    s_sh = sink_by_seq.get(sh_seq)
+                    if s_sh is None or s_sh.get("entry_hash") != sh_hash:
+                        findings.append({
+                            "kind": "watermark_sink_mismatch",
+                            "line": 0,
+                            "seq": sh_seq,
+                            "detail": f"local shipped_hash at seq={sh_seq} does not match sink record",
+                        })
+
+            if last_seq > 0 and last_seq <= sink_tip_seq:
+                s_last = sink_by_seq.get(last_seq)
+                if s_last is None or s_last.get("entry_hash") != last_hash:
+                    findings.append({
+                        "kind": "last_hash_sink_mismatch",
+                        "line": 0,
+                        "seq": last_seq,
+                        "detail": f"local last_hash at seq={last_seq} does not match sink record",
+                    })
+
             for s_entry in sink_entries:
                 seq = s_entry.get("seq")
                 if type(seq) is not int:
                     continue
                 l_entry = local_by_seq.get(seq)
+                if seq <= cp_seq and l_entry is None:
+                    # Compacted away after shipping; cryptographically anchored by cp_hash verified above
+                    continue
                 if l_entry is None:
                     findings.append({
                         "kind": "local_missing_seq",
@@ -1299,40 +2012,27 @@ def verify_logs(
                         "seq": seq,
                         "detail": f"seq={seq} payload differs between local and sink",
                     })
-            if sink_entries and local_entries:
-                sink_tip_seq = int(sink_entries[-1]["seq"])
-                local_tip_seq = int(local_entries[-1]["seq"])
-                if local_tip_seq > sink_tip_seq:
-                    unshipped_tail = local_tip_seq - sink_tip_seq
 
-    # Also compare against pinned watermark in state.json when spool_dir is provided
-    if spool_dir is not None and sink_path is None:
-        state_path = spool_dir / STATE_FILENAME
-        if state_path.exists() or state_path.is_symlink():
-            state = _load_state(spool_dir)
-            shipped_seq = int(state.get("shipped_seq", 0))
-            shipped_hash = str(state.get("shipped_hash", GENESIS_HASH))
-            if shipped_seq > 0:
-                local_tip_seq = int(local_entries[-1]["seq"]) if local_entries and type(local_entries[-1].get("seq")) is int else 0
-                if local_tip_seq < shipped_seq:
+            local_effective_tip_seq = (
+                int(local_entries[-1]["seq"])
+                if local_entries and type(local_entries[-1].get("seq")) is int
+                else cp_seq
+            )
+            if sink_tip_seq > 0 and local_effective_tip_seq > sink_tip_seq:
+                first_tail = local_by_seq.get(sink_tip_seq + 1)
+                if first_tail is None or first_tail.get("prev_hash") != sink_tip_hash:
                     findings.append({
-                        "kind": "local_below_watermark",
+                        "kind": "tail_link_mismatch",
                         "line": 0,
-                        "seq": shipped_seq,
-                        "detail": f"local tip seq={local_tip_seq} is behind shipped watermark seq={shipped_seq}",
+                        "seq": sink_tip_seq + 1,
+                        "detail": f"local unshipped tail seq={sink_tip_seq + 1} does not chain from sink tip seq={sink_tip_seq}",
                     })
-                else:
-                    match = [e for e in local_entries if e.get("seq") == shipped_seq]
-                    if not match or match[0].get("entry_hash") != shipped_hash:
-                        findings.append({
-                            "kind": "watermark_hash_mismatch",
-                            "line": 0,
-                            "seq": shipped_seq,
-                            "detail": f"local seq={shipped_seq} hash does not match shipped watermark",
-                        })
+                unshipped_tail = local_effective_tip_seq - sink_tip_seq
 
     return {
         "ok": len(findings) == 0,
+        "host": expected_host,
+        "source": expected_source,
         "local_count": len(local_entries),
         "sink_count": len(sink_entries) if sink_path is not None else None,
         "unshipped_tail": unshipped_tail,
@@ -1340,42 +2040,142 @@ def verify_logs(
     }
 
 
-def check_status(
+def verify_logs(
     *,
-    spool_dir: Path,
-    now: dt.datetime | None = None,
-    warn_backlog: int = DEFAULT_WARN_BACKLOG,
-    warn_oldest_age_s: int = DEFAULT_WARN_OLDEST_AGE_S,
-    warn_outage_s: int = DEFAULT_WARN_OUTAGE_S,
-    refuse_backlog: int | None = None,
-    refuse_oldest_age_s: int | None = None,
-    refuse_outage_s: int | None = None,
+    local_path: Path | None = None,
+    sink_path: Path | None = None,
+    spool_dir: Path | None = None,
+    state_path: Path | None = None,
+    host: str | None = None,
+    source: str | None = None,
 ) -> dict[str, Any]:
-    """Compute spool health status: warn by default, refuse ONLY when explicit refusal thresholds trigger."""
-    now_dt = now if now is not None else parse_utc_timestamp(None)
-    _refuse_if_symlink(spool_dir, "spool directory")
-    if spool_dir.exists():
-        _ensure_safe_dir(spool_dir)
-        state = _load_state(spool_dir)
-        spool_path = spool_dir / SPOOL_FILENAME
-        raw_bytes = _read_safe_file(spool_path) or b""
-    else:
-        state = {
-            "shipped_seq": 0,
-            "shipped_hash": GENESIS_HASH,
-            "last_ship_ok_at": None,
-            "last_ship_attempt_at": None,
-            "first_failure_at": None,
-            "consecutive_failures": 0,
-            "last_error": None,
-        }
-        raw_bytes = b""
+    """Verify hash-chain integrity, pinned checkpoints/watermarks, and local-vs-sink consistency."""
+    host_id = _validate_stream_token(host, "host") if host is not None else None
+    source_id = _validate_stream_token(source, "source") if source is not None else None
 
-    entries, parse_findings = _parse_jsonl_bytes(raw_bytes, str(spool_dir / SPOOL_FILENAME))
-    chain_findings = parse_findings + verify_chain(entries, label="spool")
+    if local_path is not None:
+        effective_state = state_path
+        if effective_state is None and local_path.name == SPOOL_FILENAME:
+            sibling = local_path.parent / STATE_FILENAME
+            if sibling.exists() or sibling.is_symlink():
+                effective_state = sibling
+        return _verify_single_target(
+            local_path=local_path,
+            state_path=effective_state,
+            sink_path=sink_path,
+            expected_host=host_id,
+            expected_source=source_id,
+        )
+
+    if spool_dir is not None:
+        streams = discover_streams(spool_dir, host=host_id, source=source_id)
+        if not streams:
+            if sink_path is not None:
+                missing_local = (
+                    stream_dir_path(spool_dir, host_id, source_id) / SPOOL_FILENAME
+                    if host_id and source_id
+                    else spool_dir / STREAMS_DIRNAME / SPOOL_FILENAME
+                )
+                return _verify_single_target(
+                    local_path=missing_local,
+                    state_path=None,
+                    sink_path=sink_path,
+                    expected_host=host_id,
+                    expected_source=source_id,
+                )
+            return {
+                "ok": True,
+                "host": host_id,
+                "source": source_id,
+                "local_count": 0,
+                "sink_count": None,
+                "unshipped_tail": 0,
+                "findings": [],
+            }
+        if len(streams) == 1:
+            sh, ss, sdir = streams[0]
+            return _verify_single_target(
+                local_path=sdir / SPOOL_FILENAME,
+                state_path=state_path if state_path is not None else sdir / STATE_FILENAME,
+                sink_path=sink_path,
+                expected_host=sh,
+                expected_source=ss,
+            )
+        if sink_path is not None:
+            names = ", ".join(f"{h}/{s}" for h, s, _ in streams)
+            raise AuditError(
+                f"multiple streams in {spool_dir} ({names}); specify --host and --source when comparing against --sink"
+            )
+        per_stream: list[dict[str, Any]] = []
+        all_findings: list[dict[str, Any]] = []
+        total_local = 0
+        for sh, ss, sdir in streams:
+            res = _verify_single_target(
+                local_path=sdir / SPOOL_FILENAME,
+                state_path=sdir / STATE_FILENAME,
+                sink_path=None,
+                expected_host=sh,
+                expected_source=ss,
+            )
+            per_stream.append(res)
+            total_local += int(res["local_count"])
+            for f in res["findings"]:
+                tagged = dict(f)
+                tagged["stream"] = f"{sh}/{ss}"
+                all_findings.append(tagged)
+        return {
+            "ok": len(all_findings) == 0,
+            "local_count": total_local,
+            "sink_count": None,
+            "unshipped_tail": 0,
+            "findings": all_findings,
+            "streams": per_stream,
+        }
+
+    return _verify_single_target(
+        local_path=None,
+        state_path=None,
+        sink_path=sink_path,
+        expected_host=host_id,
+        expected_source=source_id,
+    )
+
+
+def _check_single_stream_status(
+    *,
+    stream_dir: Path,
+    host: str,
+    source: str,
+    now_dt: dt.datetime,
+    warn_backlog: int,
+    warn_oldest_age_s: int,
+    warn_outage_s: int,
+    refuse_backlog: int | None,
+    refuse_oldest_age_s: int | None,
+    refuse_outage_s: int | None,
+) -> dict[str, Any]:
+    state, state_exists = _load_state(stream_dir, host=host, source=source)
+    spool_path = stream_dir / SPOOL_FILENAME
+    raw_bytes = _read_safe_file(spool_path)
+    spool_exists = raw_bytes is not None
+
+    entries, parse_findings = _parse_jsonl_bytes(raw_bytes or b"", str(spool_path))
+    chain_findings, anchor_seq, _ = _validate_stream_spool(
+        entries=entries,
+        parse_findings=parse_findings,
+        spool_exists=spool_exists,
+        state=state,
+        state_exists=state_exists,
+        label=f"spool({host}/{source})",
+        expected_host=host,
+        expected_source=source,
+    )
     chain_ok = len(chain_findings) == 0
 
-    shipped_seq = int(state.get("shipped_seq", 0))
+    shipped_seq = int(state.get("shipped_seq", 0)) if _is_nonneg_int(state.get("shipped_seq")) else 0
+    checkpoint_seq = int(state.get("checkpoint_seq", 0)) if _is_nonneg_int(state.get("checkpoint_seq")) else 0
+    last_seq = int(state.get("last_seq", 0)) if _is_nonneg_int(state.get("last_seq")) else 0
+    effective_tip = int(entries[-1]["seq"]) if entries and type(entries[-1].get("seq")) is int else anchor_seq
     unshipped = [e for e in entries if type(e.get("seq")) is int and int(e["seq"]) > shipped_seq]
     backlog = len(unshipped)
 
@@ -1400,7 +2200,7 @@ def check_status(
         except AuditError:
             outage_duration_s = None
 
-    consecutive_failures = int(state.get("consecutive_failures", 0))
+    consecutive_failures = int(state.get("consecutive_failures", 0)) if _is_nonneg_int(state.get("consecutive_failures")) else 0
     warnings: list[str] = []
     refuse_reasons: list[str] = []
 
@@ -1435,12 +2235,17 @@ def check_status(
         exit_code = EXIT_OK
 
     return {
+        "host": host,
+        "source": source,
         "health": health,
         "exit_code": exit_code,
         "chain_ok": chain_ok,
         "chain_findings": chain_findings,
-        "total_entries": len(entries),
+        "total_entries": max(last_seq, effective_tip) if chain_ok else len(entries),
+        "spool_entries": len(entries),
+        "checkpoint_seq": checkpoint_seq,
         "shipped_seq": shipped_seq,
+        "last_seq": last_seq,
         "backlog": backlog,
         "oldest_unshipped_ts": oldest_unshipped_ts,
         "oldest_unshipped_age_s": oldest_unshipped_age_s,
@@ -1453,3 +2258,125 @@ def check_status(
         "warnings": warnings,
         "refuse_reasons": refuse_reasons,
     }
+
+
+def check_status(
+    *,
+    spool_dir: Path,
+    host: str | None = None,
+    source: str | None = None,
+    now: dt.datetime | None = None,
+    warn_backlog: int = DEFAULT_WARN_BACKLOG,
+    warn_oldest_age_s: int = DEFAULT_WARN_OLDEST_AGE_S,
+    warn_outage_s: int = DEFAULT_WARN_OUTAGE_S,
+    refuse_backlog: int | None = None,
+    refuse_oldest_age_s: int | None = None,
+    refuse_outage_s: int | None = None,
+) -> dict[str, Any]:
+    """Compute spool health status across one or all `(host, source)` streams (warn by default, opt-in refusal)."""
+    now_dt = now if now is not None else parse_utc_timestamp(None)
+    streams = discover_streams(spool_dir, host=host, source=source)
+
+    if not streams:
+        return {
+            "host": host,
+            "source": source,
+            "health": "ok",
+            "exit_code": EXIT_OK,
+            "chain_ok": True,
+            "chain_findings": [],
+            "total_entries": 0,
+            "spool_entries": 0,
+            "checkpoint_seq": 0,
+            "shipped_seq": 0,
+            "last_seq": 0,
+            "backlog": 0,
+            "oldest_unshipped_ts": None,
+            "oldest_unshipped_age_s": None,
+            "last_ship_ok_at": None,
+            "last_ship_attempt_at": None,
+            "first_failure_at": None,
+            "outage_duration_s": None,
+            "consecutive_failures": 0,
+            "last_error": None,
+            "warnings": [],
+            "refuse_reasons": [],
+        }
+
+    if len(streams) == 1:
+        sh, ss, sdir = streams[0]
+        return _check_single_stream_status(
+            stream_dir=sdir,
+            host=sh,
+            source=ss,
+            now_dt=now_dt,
+            warn_backlog=warn_backlog,
+            warn_oldest_age_s=warn_oldest_age_s,
+            warn_outage_s=warn_outage_s,
+            refuse_backlog=refuse_backlog,
+            refuse_oldest_age_s=refuse_oldest_age_s,
+            refuse_outage_s=refuse_outage_s,
+        )
+
+    reports: list[dict[str, Any]] = []
+    all_findings: list[dict[str, Any]] = []
+    all_warnings: list[str] = []
+    all_refuse: list[str] = []
+    for sh, ss, sdir in streams:
+        rep = _check_single_stream_status(
+            stream_dir=sdir,
+            host=sh,
+            source=ss,
+            now_dt=now_dt,
+            warn_backlog=warn_backlog,
+            warn_oldest_age_s=warn_oldest_age_s,
+            warn_outage_s=warn_outage_s,
+            refuse_backlog=refuse_backlog,
+            refuse_oldest_age_s=refuse_oldest_age_s,
+            refuse_outage_s=refuse_outage_s,
+        )
+        reports.append(rep)
+        tag = f"{sh}/{ss}"
+        for f in rep["chain_findings"]:
+            tagged = dict(f)
+            tagged["stream"] = tag
+            all_findings.append(tagged)
+        all_warnings.extend(f"[{tag}] {w}" for w in rep["warnings"])
+        all_refuse.extend(f"[{tag}] {r}" for r in rep["refuse_reasons"])
+
+    chain_ok = all(r["chain_ok"] for r in reports)
+    if not chain_ok:
+        health = "error"
+        exit_code = EXIT_ERROR
+    elif all_refuse:
+        health = "refuse"
+        exit_code = EXIT_REFUSE
+    elif all_warnings:
+        health = "warn"
+        exit_code = EXIT_OK
+    else:
+        health = "ok"
+        exit_code = EXIT_OK
+
+    ages = [r["oldest_unshipped_age_s"] for r in reports if r["oldest_unshipped_age_s"] is not None]
+    outages = [r["outage_duration_s"] for r in reports if r["outage_duration_s"] is not None]
+    ship_oks = [r["last_ship_ok_at"] for r in reports if r["last_ship_ok_at"]]
+
+    return {
+        "health": health,
+        "exit_code": exit_code,
+        "chain_ok": chain_ok,
+        "chain_findings": all_findings,
+        "total_entries": sum(int(r["total_entries"]) for r in reports),
+        "spool_entries": sum(int(r["spool_entries"]) for r in reports),
+        "shipped_seq": sum(int(r["shipped_seq"]) for r in reports),
+        "backlog": sum(int(r["backlog"]) for r in reports),
+        "oldest_unshipped_age_s": max(ages) if ages else None,
+        "outage_duration_s": max(outages) if outages else None,
+        "last_ship_ok_at": max(ship_oks) if ship_oks else None,
+        "consecutive_failures": max(int(r["consecutive_failures"]) for r in reports),
+        "warnings": all_warnings,
+        "refuse_reasons": all_refuse,
+        "streams": reports,
+    }
+

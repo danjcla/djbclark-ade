@@ -87,7 +87,7 @@ The forced command:
 - Sets `chattr +a` on newly created log files and calls `fsync` before exiting `0`.
 - Grants the client key **zero** read, list, rename, truncate, or delete capability.
 
-The client (`bin/ade-audit ship`) advances `state.json`'s `shipped_seq` watermark atomically (`os.replace`) **only** after the sink exits `0`. Any outage or non-zero exit preserves every unshipped entry in `spool.jsonl` so subsequent runs resume cleanly from `shipped_seq + 1` with no loss and no duplicate sequences.
+The client (`bin/ade-audit ship`) advances `state.json`'s durable `shipped_seq` / `shipped_hash` watermark atomically (`os.replace`) **only** after the sink exits `0`, then atomically compacts delivered records (`seq <= shipped_seq`) out of the active `spool.jsonl` and advances `checkpoint_seq` / `checkpoint_hash`. Any outage or non-zero exit preserves every unshipped entry in `spool.jsonl` so subsequent runs resume cleanly from `shipped_seq + 1` with no loss and no duplicate sequences.
 
 ### Production storage layout on nixncus (decided 2026-11-28)
 
@@ -118,14 +118,28 @@ Clients **warn by default** when the sink is behind, silent, or the local spool 
 
 | Health state | Exit code | Default triggers |
 |---|---|---|
-| `ok` | `0` | Chain valid, zero consecutive failures, backlog and age below warning thresholds. |
+| `ok` | `0` | Chain and pinned watermarks valid, zero consecutive failures, backlog and age below warning thresholds. |
 | `warn` | `0` | Any consecutive ship failure (`sink unreachable / behind`), backlog `>= 100` (`spool behind`), oldest unshipped age `>= 300s` (`spool stuck`), or outage duration `>= 300s` (`sink silent`). Intended for [`docs/harden-check.md`](harden-check.md) / `just harden-check` reporting. |
 | `refuse` | `3` | **Opt-in only.** Triggered strictly when an explicit refusal flag is configured and breached: `--refuse-backlog N`, `--refuse-oldest-age SECONDS`, or `--refuse-outage SECONDS`. |
-| `error` | `1` | Local spool or state file is corrupt, tampered, or a symlink. |
+| `error` | `1` | Local spool or state file is deleted, truncated/rolled back below pinned watermarks, corrupt, tampered, cross-linked, or a symlink. |
 
 ## CLI reference (`bin/ade-audit`)
 
-Local spool state lives in `~/.local/state/djbclark-ade/audit-spool` (override with `--spool-dir` or `ADE_AUDIT_SPOOL_DIR`). The spool directory is `0700`; `spool.jsonl`, `state.json`, and `spool.lock` are `0600`. Every file write uses a same-directory temp file + `fsync` + `os.replace` under an exclusive `flock`, and all directory/file opens enforce `O_NOFOLLOW` symlink refusal.
+### Per-`(host, source)` stream layout and checkpointed compaction
+
+Local spool state lives under `~/.local/state/djbclark-ade/audit-spool` (override with `--spool-dir` or `ADE_AUDIT_SPOOL_DIR`), partitioned into isolated per-`(host, source)` stream directories mirroring the sink layout:
+
+```text
+<spool-dir>/streams/<host>/<source>/
+  spool.jsonl   # active unshipped tail (0600); compacted to 0 bytes after delivery
+  state.json    # durable checkpoint_seq/hash, shipped_seq/hash, last_seq/hash, health (0600)
+  spool.lock    # per-stream exclusive flock file (0600)
+```
+
+- **Stream isolation:** `host` and `source` must be path-safe tokens (`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, no `/` or `..`). Multiple producers (such as `ade` and `tendcf`) sharing one `--spool-dir` maintain completely independent genesis chains starting at `seq=1`, `prev_hash="0" * 64` and never cross-link. Every read/write also rejects records whose `(host, source)` does not match the stream. When multiple streams exist under `--spool-dir`, `ship` (and `verify --sink`) require `--host` / `--source` to select one stream unambiguously.
+- **Bounded active spool & checkpointed compaction:** `emit` appends each new line with `O_APPEND | O_NOFOLLOW` + `fsync` (no quadratic rewrite of delivered history) and atomically updates `state.json` (`last_seq`, `last_hash`) via temp file + `fsync` + `os.replace`. On verified exit `0`, `ship` uses a crash-safe 3-step transition under `flock`: (1) persist `shipped_seq`/`shipped_hash` and `pending_checkpoint_*` in `state.json`, (2) atomically replace `spool.jsonl` with only remaining unshipped records (0 bytes when fully drained), and (3) finalize `checkpoint_seq`/`checkpoint_hash` in `state.json`. Subsequent `emit` calls anchor cleanly at `seq = checkpoint_seq + 1` with `prev_hash = checkpoint_hash`.
+- **Fail-closed watermark validation:** `emit`, `ship`, `status`, and `verify` all validate `spool.jsonl` against `state.json`'s pinned `checkpoint_seq`/`checkpoint_hash`, `shipped_seq`/`shipped_hash`, and `last_seq`/`last_hash`. Deleting `spool.jsonl`, truncating below `shipped_seq` or `last_seq`, or breaking the anchor/chain fails closed with an explicit rollback/tamper error rather than reusing sequence numbers, skipping records, or reporting `ok`.
+- **Filesystem hardening:** every spool and stream directory is `0700`; `spool.jsonl`, `state.json`, and `spool.lock` are `0600`; all directory and file opens enforce `O_NOFOLLOW` symlink refusal.
 
 ```text
 bin/ade-audit emit --event EVENT [--source SRC] [--host HOST] [--spool-dir DIR]
@@ -133,15 +147,16 @@ bin/ade-audit emit --event EVENT [--source SRC] [--host HOST] [--spool-dir DIR]
                    [--argv-json JSON] [--strict-meta] [--reason-mode keep|hash|drop]
                    [--now RFC3339] [--json]
 
-bin/ade-audit ship [--spool-dir DIR]
+bin/ade-audit ship [--spool-dir DIR] [--host HOST] [--source SRC]
                    (--ssh-target USER@HOST [--ssh-key PATH] [--ssh-known-hosts PATH]
                     | --sink-cmd PROG [--sink-arg ARG]...
                     | --sink-cmd-json JSON)
                    [--max-batch N] [--timeout SECONDS] [--now RFC3339] [--json]
 
-bin/ade-audit verify [--spool-dir DIR] [--local FILE] [--sink FILE_OR_DIR] [--json]
+bin/ade-audit verify [--spool-dir DIR] [--host HOST] [--source SRC]
+                     [--local FILE] [--state FILE] [--sink FILE_OR_DIR] [--json]
 
-bin/ade-audit status [--spool-dir DIR] [--now RFC3339]
+bin/ade-audit status [--spool-dir DIR] [--host HOST] [--source SRC] [--now RFC3339]
                      [--warn-backlog N] [--warn-oldest-age S] [--warn-outage S]
                      [--refuse-backlog N] [--refuse-oldest-age S] [--refuse-outage S]
                      [--json]
@@ -156,13 +171,14 @@ When a client machine is suspected of compromise:
    zfs snapshot <pool>/incus/virtual-machines/nixncus@incident-YYYY-MM-DD-HHMM
    ```
 2. **Export the authoritative sink copy to an analysis workstation.** Copy `/srv/audit/<host>/<src>/` (all daily `YYYY-MM-DD.jsonl` files, plus any quarantine files) read-only from the ZFS snapshot or nixncus guest to a clean investigator machine.
-3. **Acquire the suspect local spool (if still present).** Copy the suspect machine's `~/.local/state/djbclark-ade/audit-spool/spool.jsonl` and `state.json` read-only onto the analysis workstation without modifying timestamps.
+3. **Acquire the suspect local stream (if still present).** Copy the suspect machine's `~/.local/state/djbclark-ade/audit-spool/streams/<host>/<src>/spool.jsonl` and `state.json` read-only onto the analysis workstation without modifying timestamps.
 4. **Verify internal integrity and cross-check local against sink:**
    ```text
-   bin/ade-audit verify --local /evidence/<host>/spool.jsonl --sink /evidence/sink/<host>/<src>/ --json
+   bin/ade-audit verify --local /evidence/<host>/<src>/spool.jsonl --sink /evidence/sink/<host>/<src>/ --json
    ```
-   - Exit `0` confirms every sink entry matches the local copy hash-for-hash and any extra local tail (`unshipped_tail > 0`) chains cleanly from the sink tip.
-   - Exit `1` lists structured findings: `local_deleted`, `local_truncated`, `local_missing_seq`, `local_sink_mismatch` (catches both naive edits and recomputed forged local chains), `broken_link`, `hash_mismatch`, or `seq_gap_or_order`.
+   (When `state.json` sits beside `spool.jsonl` — or is passed via `--state` / `--spool-dir` — `verify` validates the full genesis-to-tip chain on the sink copy, checks the local `checkpoint_hash` / `shipped_hash` / `last_hash` against the sink, verifies every retained local record hash-for-hash, and checks that any unshipped local tail chains directly from the sink tip.)
+   - Exit `0` confirms full genesis-to-tip integrity on the sink, checkpoint/watermark agreement, and clean chaining of any extra local tail (`unshipped_tail > 0`).
+   - Exit `1` lists structured findings: `spool_deleted`, `local_deleted`, `local_truncated`, `local_below_watermark`, `local_below_last_seq`, `local_missing_seq`, `local_sink_mismatch`, `checkpoint_sink_mismatch`, `watermark_sink_mismatch`, `stream_identity_mismatch`, `mixed_stream`, `broken_link`, `hash_mismatch`, or `seq_gap_or_order`.
 5. **Establish the compromise boundary.** Inspect the last valid `seq` and sink receive timestamp before the first discrepancy, gap, or unexpected silence window. Treat every event received by the sink before that boundary as forensic ground truth and every local entry after it as untrusted.
 6. **Cross-check ZFS snapshot history.** If guest-side tampering on nixncus is suspected, compare `/srv/audit/<host>/<src>/` across earlier host ZFS snapshots to confirm no daily file was rewritten or truncated after initial append.
 

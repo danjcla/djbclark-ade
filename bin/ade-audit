@@ -2,10 +2,11 @@
 """ade-audit: hash-chained audit spool emitter, offline SSH shipper, tamper verifier, and health checker (issue #1013).
 
   ade-audit emit --event EVENT [--source SRC] [--host HOST] [--spool-dir DIR] [--meta-json JSON] [--argv-json JSON] [--json]
-  ade-audit ship [--spool-dir DIR] (--ssh-target USER@HOST | --sink-cmd PROG | --sink-cmd-json JSON) [--json]
-  ade-audit verify [--spool-dir DIR] [--local FILE] [--sink FILE_OR_DIR] [--json]
-  ade-audit status [--spool-dir DIR] [--refuse-backlog N] [--refuse-oldest-age S] [--refuse-outage S] [--json]
+  ade-audit ship [--spool-dir DIR] [--host HOST] [--source SRC] (--ssh-target USER@HOST | --sink-cmd PROG | --sink-cmd-json JSON) [--json]
+  ade-audit verify [--spool-dir DIR] [--host HOST] [--source SRC] [--local FILE] [--state FILE] [--sink FILE_OR_DIR] [--json]
+  ade-audit status [--spool-dir DIR] [--host HOST] [--source SRC] [--refuse-backlog N] [--refuse-oldest-age S] [--refuse-outage S] [--json]
 
+Streams are isolated per `(host, source)` under `<spool-dir>/streams/<host>/<source>/` (`spool.jsonl`, `state.json`, `spool.lock`).
 Implements Slice 1 of the shared tamper-evident audit sink contract (`docs/audit-sink.md`).
 Exit codes: 0 ok/warn, 1 error/tamper/ship failure, 2 usage, 3 opt-in health refusal.
 Stdlib only; Python 3.9+.
@@ -84,7 +85,10 @@ def cmd_emit(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(entry)
     else:
-        print(f"emitted seq={entry['seq']} event={entry['event']} hash={entry['entry_hash'][:12]}")
+        print(
+            f"emitted stream={entry['host']}/{entry['source']} "
+            f"seq={entry['seq']} event={entry['event']} hash={entry['entry_hash'][:12]}"
+        )
     return aa.EXIT_OK
 
 
@@ -105,6 +109,8 @@ def cmd_ship(args: argparse.Namespace) -> int:
     now = aa.parse_utc_timestamp(args.now) if args.now else None
     result = aa.ship_spool(
         spool_dir=spool_dir,
+        host=args.host,
+        source=args.source,
         sink_argv=sink_argv,
         ssh_bin=args.ssh_bin,
         ssh_target=args.ssh_target,
@@ -133,11 +139,19 @@ def cmd_ship(args: argparse.Namespace) -> int:
 def cmd_verify(args: argparse.Namespace) -> int:
     spool_dir = Path(args.spool_dir).expanduser() if args.spool_dir else None
     local_path = Path(args.local).expanduser() if args.local else None
+    state_path = Path(args.state).expanduser() if args.state else None
     sink_path = Path(args.sink).expanduser() if args.sink else None
     if local_path is None and spool_dir is None and sink_path is None:
         spool_dir = aa.default_spool_dir()
 
-    result = aa.verify_logs(local_path=local_path, sink_path=sink_path, spool_dir=spool_dir)
+    result = aa.verify_logs(
+        local_path=local_path,
+        sink_path=sink_path,
+        spool_dir=spool_dir,
+        state_path=state_path,
+        host=args.host,
+        source=args.source,
+    )
     if args.json:
         _print_json(result)
     elif result["ok"]:
@@ -155,6 +169,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     now = aa.parse_utc_timestamp(args.now) if args.now else None
     report = aa.check_status(
         spool_dir=spool_dir,
+        host=args.host,
+        source=args.source,
         now=now,
         warn_backlog=args.warn_backlog,
         warn_oldest_age_s=args.warn_oldest_age,
@@ -182,16 +198,22 @@ def cmd_status(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ade-audit",
-        description="Hash-chained, secret-redacted audit spooler, shipper, verifier, and health checker.",
+        description=(
+            "Hash-chained, secret-redacted audit spooler, shipper, verifier, and health checker. "
+            "Streams are isolated per (host, source) under <spool-dir>/streams/<host>/<source>/."
+        ),
         allow_abbrev=False,
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_emit = sub.add_parser("emit", help="Append a redacted, hash-chained audit event to the local spool.")
+    p_emit = sub.add_parser(
+        "emit",
+        help="Append a redacted, hash-chained audit event to <spool-dir>/streams/<host>/<source>/spool.jsonl.",
+    )
     p_emit.add_argument("--event", required=True, help="Structured event name (e.g. git_guard.refusal, hook.exec).")
-    p_emit.add_argument("--source", default="ade", help="Emitter source id (default: ade).")
-    p_emit.add_argument("--host", default=None, help="Host identifier (default: short lowercased hostname).")
-    p_emit.add_argument("--spool-dir", default=None, help="Local spool directory override.")
+    p_emit.add_argument("--source", default="ade", help="Path-safe emitter source id (default: ade).")
+    p_emit.add_argument("--host", default=None, help="Path-safe host identifier (default: short lowercased hostname).")
+    p_emit.add_argument("--spool-dir", default=None, help="Root local spool directory override.")
     p_emit.add_argument("--secret-deny", default=None, help="Path to config/secret-deny.toml (or .json).")
     p_emit.add_argument("--meta-json", default=None, help="JSON object of structured metadata (allowlisted).")
     p_emit.add_argument("--meta", action="append", default=[], help="Repeatable KEY=VALUE metadata entry.")
@@ -207,8 +229,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_emit.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_emit.set_defaults(func=cmd_emit)
 
-    p_ship = sub.add_parser("ship", help="Drain unshipped spool entries to the append-only sink.")
-    p_ship.add_argument("--spool-dir", default=None, help="Local spool directory override.")
+    p_ship = sub.add_parser(
+        "ship",
+        help="Drain unshipped entries for one (host, source) stream to the append-only sink and compact delivered records.",
+    )
+    p_ship.add_argument("--spool-dir", default=None, help="Root local spool directory override.")
+    p_ship.add_argument("--host", default=None, help="Stream host filter (required when multiple streams exist).")
+    p_ship.add_argument("--source", default=None, help="Stream source filter (required when multiple streams exist).")
     p_ship.add_argument("--sink-cmd", default=None, help="Injectable sink executable path (argv-only, no shell).")
     p_ship.add_argument("--sink-arg", action="append", default=[], help="Extra argument for --sink-cmd (repeatable).")
     p_ship.add_argument("--sink-cmd-json", default=None, help="Injectable JSON array argv for sink command.")
@@ -222,15 +249,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_ship.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_ship.set_defaults(func=cmd_ship)
 
-    p_verify = sub.add_parser("verify", help="Verify hash-chain integrity and detect local tampering against a sink copy.")
-    p_verify.add_argument("--spool-dir", default=None, help="Local spool directory (defaults to spool.jsonl inside it).")
+    p_verify = sub.add_parser(
+        "verify",
+        help="Verify per-(host, source) hash-chain integrity, pinned checkpoints/watermarks, and sink consistency.",
+    )
+    p_verify.add_argument("--spool-dir", default=None, help="Root local spool directory (contains streams/<host>/<source>/).")
+    p_verify.add_argument("--host", default=None, help="Stream host filter under --spool-dir (or expected host).")
+    p_verify.add_argument("--source", default=None, help="Stream source filter under --spool-dir (or expected source).")
     p_verify.add_argument("--local", default=None, help="Path to local JSONL spool file.")
+    p_verify.add_argument("--state", default=None, help="Optional path to state.json paired with --local.")
     p_verify.add_argument("--sink", default=None, help="Path to sink JSONL file or directory of YYYY-MM-DD.jsonl files.")
     p_verify.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_verify.set_defaults(func=cmd_verify)
 
-    p_status = sub.add_parser("status", help="Report backlog, age, outage health (warn by default; opt-in refusal).")
-    p_status.add_argument("--spool-dir", default=None, help="Local spool directory override.")
+    p_status = sub.add_parser(
+        "status",
+        help="Report backlog, age, outage health across one or all (host, source) streams (warn by default; opt-in refusal).",
+    )
+    p_status.add_argument("--spool-dir", default=None, help="Root local spool directory override.")
+    p_status.add_argument("--host", default=None, help="Optional stream host filter.")
+    p_status.add_argument("--source", default=None, help="Optional stream source filter.")
     p_status.add_argument("--now", default=None, help="Injectable UTC RFC-3339 timestamp for deterministic runs.")
     p_status.add_argument("--warn-backlog", type=int, default=aa.DEFAULT_WARN_BACKLOG, help="Backlog warning threshold.")
     p_status.add_argument("--warn-oldest-age", type=int, default=aa.DEFAULT_WARN_OLDEST_AGE_S, help="Oldest unshipped age warning threshold (s).")

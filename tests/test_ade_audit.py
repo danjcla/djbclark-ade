@@ -83,6 +83,10 @@ def _synthetic_secrets() -> dict[str, str]:
     }
 
 
+def _stream_dir(spool_dir: Path, host: str, source: str = "ade") -> Path:
+    return spool_dir / "streams" / host / source
+
+
 def test_cli_help_and_subcommand_help() -> None:
     res = _run_cli("--help")
     assert res.returncode == 0, res.stderr
@@ -119,10 +123,15 @@ def test_hash_chain_integrity_and_permissions(tmp_path: Path) -> None:
     assert entries[2]["prev_hash"] == entries[1]["entry_hash"]
     assert all(len(e["entry_hash"]) == 64 for e in entries)
 
-    # Check permissions: 0700 spool dir, 0600 spool file
+    # Check permissions: 0700 spool & stream dirs, 0600 spool & state files
+    sdir = _stream_dir(spool_dir, "testmac", "ade")
     assert stat.S_IMODE(spool_dir.stat().st_mode) == 0o700
-    spool_file = spool_dir / "spool.jsonl"
+    assert stat.S_IMODE((spool_dir / "streams").stat().st_mode) == 0o700
+    assert stat.S_IMODE(sdir.stat().st_mode) == 0o700
+    spool_file = sdir / "spool.jsonl"
+    state_file = sdir / "state.json"
     assert stat.S_IMODE(spool_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
 
     # Verify passes cleanly
     ver = _run_cli("verify", "--spool-dir", str(spool_dir), "--json")
@@ -157,7 +166,7 @@ def test_offline_spool_survival_and_resume_shipping(tmp_path: Path) -> None:
     assert s_fail_data["ok"] is False
     assert s_fail_data["shipped_seq"] == 0
     assert s_fail_data["backlog"] == 2
-    assert stat.S_IMODE((spool_dir / "state.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((_stream_dir(spool_dir, "mac1", "ade") / "state.json").stat().st_mode) == 0o600
 
     # Emit 2 more entries while still offline
     for idx, ts in enumerate(("2026-12-18T17:03:00Z", "2026-12-18T17:04:00Z"), start=3):
@@ -215,7 +224,8 @@ def test_offline_spool_survival_and_resume_shipping(tmp_path: Path) -> None:
         "--event", "shipper.heartbeat", "--host", "mac1", "--now", "2026-12-18T17:09:00Z", "--json",
     )
     assert r6.returncode == 0
-    ver = _run_cli("verify", "--local", str(spool_dir / "spool.jsonl"), "--sink", str(sink_file), "--json")
+    spool_file = _stream_dir(spool_dir, "mac1", "ade") / "spool.jsonl"
+    ver = _run_cli("verify", "--local", str(spool_file), "--sink", str(sink_file), "--json")
     assert ver.returncode == 0, ver.stderr
     vdata = json.loads(ver.stdout)
     assert vdata["ok"] is True
@@ -284,15 +294,15 @@ def test_tamper_detection_deleted_edited_truncated_and_forged(tmp_path: Path) ->
             "--now", f"2026-12-18T17:0{idx}:00Z",
         )
         assert r.returncode == 0
+    spool_file = _stream_dir(spool_dir, "mac1", "ade") / "spool.jsonl"
+    orig_lines = spool_file.read_text(encoding="utf-8").splitlines()
+
     s = _run_cli(
         "ship", "--spool-dir", str(spool_dir),
         "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file),
         "--now", "2026-12-18T17:05:00Z",
     )
     assert s.returncode == 0
-
-    spool_file = spool_dir / "spool.jsonl"
-    orig_lines = spool_file.read_text(encoding="utf-8").splitlines()
 
     # 1. Deleted middle line (seq 2 removed)
     deleted_mid = tmp_path / "deleted_mid.jsonl"
@@ -353,7 +363,7 @@ def test_tamper_detection_deleted_edited_truncated_and_forged(tmp_path: Path) ->
     assert v6.returncode != 0
     assert json.loads(v6.stdout)["ok"] is False
 
-    # 7. Sink as a directory of daily YYYY-MM-DD.jsonl files
+    # 7. Sink as a directory of daily YYYY-MM-DD.jsonl files (compacted local spool + state.json)
     daily_dir = tmp_path / "daily_sink"
     daily_dir.mkdir()
     (daily_dir / "2026-12-17.jsonl").write_text("\n".join(orig_lines[:2]) + "\n", encoding="utf-8")
@@ -410,6 +420,9 @@ def test_strict_redaction_and_secret_deny_scrubbing(tmp_path: Path) -> None:
     assert res.returncode == 0, res.stderr
     emitted = json.loads(res.stdout)
 
+    spool_file = _stream_dir(spool_dir, "mac1", "ade") / "spool.jsonl"
+    spool_raw = spool_file.read_text(encoding="utf-8")
+
     ship_res = _run_cli(
         "ship",
         "--spool-dir", str(spool_dir),
@@ -419,7 +432,6 @@ def test_strict_redaction_and_secret_deny_scrubbing(tmp_path: Path) -> None:
     )
     assert ship_res.returncode == 0, ship_res.stderr
 
-    spool_raw = (spool_dir / "spool.jsonl").read_text(encoding="utf-8")
     sink_raw = sink_file.read_text(encoding="utf-8")
 
     # Zero secret values, env values, prompt text, message text, file contents, or URL tokens
@@ -448,16 +460,17 @@ def test_strict_redaction_and_secret_deny_scrubbing(tmp_path: Path) -> None:
     strict_res = _run_cli(
         "emit",
         "--spool-dir", str(spool_dir),
+        "--host", "mac1",
         "--event", "hook.exec",
         "--meta-json", json.dumps({"env": {"X": "Y"}}),
         "--strict-meta",
     )
     assert strict_res.returncode != 0
-    assert len((spool_dir / "spool.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+    assert len(spool_file.read_text(encoding="utf-8").splitlines()) == 0
 
     # --reason-mode hash and drop (aligned with sudo-secretspec #16)
     r_hash = _run_cli(
-        "emit", "--spool-dir", str(spool_dir), "--event", "secret.get",
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--event", "secret.get",
         "--meta-json", json.dumps({"reason": "deploying prod release"}),
         "--reason-mode", "hash", "--json",
     )
@@ -467,7 +480,7 @@ def test_strict_redaction_and_secret_deny_scrubbing(tmp_path: Path) -> None:
     assert len(meta_h["reason_sha256"]) == 64
 
     r_drop = _run_cli(
-        "emit", "--spool-dir", str(spool_dir), "--event", "secret.get",
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--event", "secret.get",
         "--meta-json", json.dumps({"reason": "deploying prod release"}),
         "--reason-mode", "drop", "--json",
     )
@@ -483,23 +496,24 @@ def test_symlink_and_nofollow_refusal(tmp_path: Path) -> None:
     real_dir.mkdir()
     link_dir = tmp_path / "link_dir"
     link_dir.symlink_to(real_dir)
-    r1 = _run_cli("emit", "--spool-dir", str(link_dir), "--event", "test.symlink_dir")
+    r1 = _run_cli("emit", "--spool-dir", str(link_dir), "--host", "mac1", "--event", "test.symlink_dir")
     assert r1.returncode != 0
     assert "symlink" in r1.stderr.lower()
-    assert not (real_dir / "spool.jsonl").exists()
+    assert not (real_dir / "streams").exists()
 
-    # 2. Symlinked spool.jsonl refused
-    spool_dir = tmp_path / "spool_file_link"
-    spool_dir.mkdir(mode=0o700)
+    # 2. Symlinked stream spool.jsonl refused (and legacy top-level spool.jsonl refused)
     decoy = tmp_path / "decoy.txt"
     decoy.write_text("untouched\n", encoding="utf-8")
-    (spool_dir / "spool.jsonl").symlink_to(decoy)
-    r2 = _run_cli("emit", "--spool-dir", str(spool_dir), "--event", "test.symlink_file")
+    spool_dir = tmp_path / "spool_file_link"
+    sdir = _stream_dir(spool_dir, "mac1", "ade")
+    sdir.mkdir(parents=True, mode=0o700)
+    (sdir / "spool.jsonl").symlink_to(decoy)
+    r2 = _run_cli("emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--event", "test.symlink_file")
     assert r2.returncode != 0
     assert "symlink" in r2.stderr.lower()
     assert decoy.read_text(encoding="utf-8") == "untouched\n"
 
-    # 3. Symlinked state.json refused on status and ship
+    # 3. Symlinked state.json refused on status and ship (both root-level and stream-level)
     spool_dir2 = tmp_path / "spool_state_link"
     spool_dir2.mkdir(mode=0o700)
     (spool_dir2 / "state.json").symlink_to(decoy)
@@ -507,13 +521,30 @@ def test_symlink_and_nofollow_refusal(tmp_path: Path) -> None:
     assert r3.returncode != 0
     assert "symlink" in r3.stderr.lower()
 
+    spool_dir2b = tmp_path / "spool_stream_state_link"
+    sdir2b = _stream_dir(spool_dir2b, "mac1", "ade")
+    sdir2b.mkdir(parents=True, mode=0o700)
+    (sdir2b / "state.json").symlink_to(decoy)
+    r3b = _run_cli("status", "--spool-dir", str(spool_dir2b))
+    assert r3b.returncode != 0
+    assert "symlink" in r3b.stderr.lower()
+
     # 4. Symlinked spool.lock refused
     spool_dir3 = tmp_path / "spool_lock_link"
-    spool_dir3.mkdir(mode=0o700)
-    (spool_dir3 / "spool.lock").symlink_to(decoy)
-    r4 = _run_cli("emit", "--spool-dir", str(spool_dir3), "--event", "test.symlink_lock")
+    sdir3 = _stream_dir(spool_dir3, "mac1", "ade")
+    sdir3.mkdir(parents=True, mode=0o700)
+    (sdir3 / "spool.lock").symlink_to(decoy)
+    r4 = _run_cli("emit", "--spool-dir", str(spool_dir3), "--host", "mac1", "--event", "test.symlink_lock")
     assert r4.returncode != 0
     assert "symlink" in r4.stderr.lower()
+
+    # 5. Symlinked streams/ directory refused
+    spool_dir4 = tmp_path / "spool_streams_link"
+    spool_dir4.mkdir(mode=0o700)
+    (spool_dir4 / "streams").symlink_to(real_dir)
+    r5 = _run_cli("emit", "--spool-dir", str(spool_dir4), "--host", "mac1", "--event", "test.symlink_streams")
+    assert r5.returncode != 0
+    assert "symlink" in r5.stderr.lower()
 
 
 def test_status_warn_by_default_and_opt_in_refusal(tmp_path: Path) -> None:
@@ -635,9 +666,9 @@ def test_direct_shebang_batch_shipping_watermark_and_corrupt_status(tmp_path: Pa
     vs_data = json.loads(v_sink.stdout)
     assert vs_data["ok"] is True and vs_data["sink_count"] == 4
 
-    # Truncating local spool below state.json shipped_seq watermark is caught even without --sink
-    spool_file = spool_dir / "spool.jsonl"
-    orig_lines = spool_file.read_text(encoding="utf-8").splitlines()
+    # Truncating/rolling back local spool below state.json shipped_seq watermark is caught even without --sink
+    spool_file = _stream_dir(spool_dir, "mac1", "ade") / "spool.jsonl"
+    orig_lines = sink_file.read_text(encoding="utf-8").splitlines()
     spool_file.write_text("\n".join(orig_lines[:2]) + "\n", encoding="utf-8")
     v_wm = _run_cli("verify", "--spool-dir", str(spool_dir), "--json")
     assert v_wm.returncode != 0
@@ -660,4 +691,447 @@ def test_direct_shebang_batch_shipping_watermark_and_corrupt_status(tmp_path: Pa
     )
     assert r_link.returncode != 0
     assert "symlink" in r_link.stderr.lower()
+
+
+def test_p1_pinned_watermark_spool_deleted_fails_closed(tmp_path: Path) -> None:
+    """P1 (#4980954512): deleting spool.jsonl while state.json survives fails emit, ship, status, and verify."""
+    spool_dir = tmp_path / "spool"
+    ok_script, sink_file = _write_fake_sink(tmp_path, mode="append")
+
+    for idx in range(1, 4):
+        r = _run_cli(
+            "emit", "--spool-dir", str(spool_dir),
+            "--host", "mac1", "--source", "ade",
+            "--event", f"wm.del_{idx}",
+            "--now", f"2026-12-18T19:0{idx}:00Z",
+            "--json",
+        )
+        assert r.returncode == 0, r.stderr
+
+    # Ship first 2 records so shipped_seq=2, last_seq=3 (unshipped tail present)
+    s = _run_cli(
+        "ship", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file),
+        "--max-batch", "2",
+        "--now", "2026-12-18T19:05:00Z",
+        "--json",
+    )
+    assert s.returncode == 0, s.stderr
+
+    sdir = _stream_dir(spool_dir, "mac1", "ade")
+    spool_file = sdir / "spool.jsonl"
+    state_file = sdir / "state.json"
+    assert state_file.is_file()
+    assert spool_file.is_file()
+
+    # Delete spool.jsonl while state.json survives
+    spool_file.unlink()
+
+    # emit MUST fail closed and NEVER recreate spool.jsonl or reuse seq=1
+    e_res = _run_cli(
+        "emit", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--event", "wm.after_delete",
+        "--now", "2026-12-18T19:06:00Z",
+        "--json",
+    )
+    assert e_res.returncode != 0, f"emit must fail when spool deleted: {e_res.stdout}"
+    assert not spool_file.exists(), "emit must not recreate deleted spool.jsonl"
+
+    # ship MUST fail closed (never return ok=True with 0 shipped)
+    sh_res = _run_cli(
+        "ship", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file),
+        "--now", "2026-12-18T19:07:00Z",
+        "--json",
+    )
+    assert sh_res.returncode != 0, f"ship must fail when spool deleted: {sh_res.stdout}"
+
+    # status MUST report error (exit 1), NEVER healthy / 0 backlog
+    st_res = _run_cli(
+        "status", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--now", "2026-12-18T19:08:00Z",
+        "--json",
+    )
+    assert st_res.returncode == 1, f"status must fail closed: {st_res.stdout}"
+    st_data = json.loads(st_res.stdout)
+    assert st_data["health"] == "error"
+    assert st_data["chain_ok"] is False
+
+    # verify MUST fail closed
+    v_res = _run_cli(
+        "verify", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--json",
+    )
+    assert v_res.returncode != 0
+    assert json.loads(v_res.stdout)["ok"] is False
+
+    # Also test deleting a fully-shipped (compacted 0-byte) spool.jsonl
+    spool_dir2 = tmp_path / "spool_compacted_del"
+    sub2 = tmp_path / "sub2"
+    sub2.mkdir(exist_ok=True)
+    ok_script2, sink_file2 = _write_fake_sink(sub2, mode="append")
+    r_c = _run_cli(
+        "emit", "--spool-dir", str(spool_dir2),
+        "--host", "mac1", "--source", "ade",
+        "--event", "wm.compacted_1", "--now", "2026-12-18T19:10:00Z",
+    )
+    assert r_c.returncode == 0
+    s_c = _run_cli(
+        "ship", "--spool-dir", str(spool_dir2),
+        "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script2, sink_file2),
+        "--now", "2026-12-18T19:11:00Z",
+    )
+    assert s_c.returncode == 0
+    (_stream_dir(spool_dir2, "mac1", "ade") / "spool.jsonl").unlink()
+    assert _run_cli(
+        "emit", "--spool-dir", str(spool_dir2),
+        "--host", "mac1", "--source", "ade",
+        "--event", "wm.compacted_after_del", "--now", "2026-12-18T19:12:00Z",
+    ).returncode != 0
+    assert _run_cli(
+        "ship", "--spool-dir", str(spool_dir2),
+        "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script2, sink_file2),
+        "--now", "2026-12-18T19:13:00Z",
+    ).returncode != 0
+    st_c = _run_cli(
+        "status", "--spool-dir", str(spool_dir2),
+        "--host", "mac1", "--source", "ade",
+        "--now", "2026-12-18T19:14:00Z", "--json",
+    )
+    assert st_c.returncode == 1
+    assert json.loads(st_c.stdout)["health"] == "error"
+
+
+def test_p1_pinned_watermark_spool_truncated_below_shipped_fails_closed(tmp_path: Path) -> None:
+    """P1 (#4980954512): truncating spool below shipped_seq/last_seq or replacing with rolled-back seq fails emit/ship/status."""
+    spool_dir = tmp_path / "spool"
+    ok_script, sink_file = _write_fake_sink(tmp_path, mode="append")
+
+    emitted = []
+    for idx in range(1, 5):
+        r = _run_cli(
+            "emit", "--spool-dir", str(spool_dir),
+            "--host", "mac1", "--source", "ade",
+            "--event", f"wm.trunc_{idx}",
+            "--now", f"2026-12-18T19:2{idx}:00Z",
+            "--json",
+        )
+        assert r.returncode == 0, r.stderr
+        emitted.append(json.loads(r.stdout))
+
+    # Ship first 3 records -> shipped_seq=3, checkpoint_seq=3, last_seq=4
+    s = _run_cli(
+        "ship", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file),
+        "--max-batch", "3",
+        "--now", "2026-12-18T19:25:00Z",
+        "--json",
+    )
+    assert s.returncode == 0, s.stderr
+
+    sdir = _stream_dir(spool_dir, "mac1", "ade")
+    spool_file = sdir / "spool.jsonl"
+    state_file = sdir / "state.json"
+
+    # Case 1: Roll back spool to [seq 1, seq 2] (valid genesis chain, but below shipped_seq=3!)
+    sink_lines = sink_file.read_text(encoding="utf-8").splitlines()
+    spool_file.write_text("\n".join(sink_lines[:2]) + "\n", encoding="utf-8")
+
+    # Even if state.json had checkpoint_seq=0 (uncompacted rollback simulation), still MUST fail closed!
+    state_orig = json.loads(state_file.read_text(encoding="utf-8"))
+    state_uncompacted = dict(state_orig)
+    state_uncompacted["checkpoint_seq"] = 0
+    state_uncompacted["checkpoint_hash"] = "0" * 64
+    state_file.write_text(json.dumps(state_uncompacted, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    for cmd in (
+        ("emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--event", "wm.reuse_seq", "--now", "2026-12-18T19:26:00Z"),
+        ("ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file), "--now", "2026-12-18T19:27:00Z"),
+        ("status", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--now", "2026-12-18T19:28:00Z", "--json"),
+        ("verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--json"),
+    ):
+        res = _run_cli(*cmd)
+        assert res.returncode != 0, f"{cmd[0]} must fail on tail truncation below shipped_seq: {res.stdout}"
+        if cmd[0] == "status":
+            assert json.loads(res.stdout)["health"] == "error"
+
+    # Case 2: Restore compacted state (checkpoint_seq=3, last_seq=4) and truncate spool to empty (0 bytes)
+    state_file.write_text(json.dumps(state_orig, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    spool_file.write_text("", encoding="utf-8")
+    for cmd in (
+        ("emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--event", "wm.after_trunc", "--now", "2026-12-18T19:29:00Z"),
+        ("ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file), "--now", "2026-12-18T19:30:00Z"),
+        ("status", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--now", "2026-12-18T19:31:00Z", "--json"),
+        ("verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--json"),
+    ):
+        res = _run_cli(*cmd)
+        assert res.returncode != 0, f"{cmd[0]} must fail when unshipped tail truncated: {res.stdout}"
+        if cmd[0] == "status":
+            assert json.loads(res.stdout)["health"] == "error"
+
+
+def test_p2_host_source_chain_isolation(tmp_path: Path) -> None:
+    """P2 (#4980954493): ade and tendcf sharing one --spool-dir maintain independent genesis chains."""
+    spool_dir = tmp_path / "shared_spool"
+    ade_dir = tmp_path / "ade_sink"
+    tendcf_dir = tmp_path / "tendcf_sink"
+    ade_dir.mkdir()
+    tendcf_dir.mkdir()
+    ade_script, ade_sink = _write_fake_sink(ade_dir, mode="append")
+    tendcf_script, tendcf_sink = _write_fake_sink(tendcf_dir, mode="append")
+
+    # Interleaved emits for (mac1, ade), (mac1, tendcf), and (mac2, ade) into the SAME spool_dir
+    a1 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--event", "git_guard.refusal", "--now", "2026-12-18T20:00:00Z", "--json",
+    ).stdout)
+    t1 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "tendcf",
+        "--event", "compliance.check", "--now", "2026-12-18T20:01:00Z", "--json",
+    ).stdout)
+    a2 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--event", "hook.exec", "--now", "2026-12-18T20:02:00Z", "--json",
+    ).stdout)
+    t2 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "tendcf",
+        "--event", "compliance.drift", "--now", "2026-12-18T20:03:00Z", "--json",
+    ).stdout)
+    m2 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir), "--host", "mac2", "--source", "ade",
+        "--event", "shipper.heartbeat", "--now", "2026-12-18T20:04:00Z", "--json",
+    ).stdout)
+
+    # Completely independent genesis chains starting at seq=1, prev_hash=GENESIS
+    genesis = "0" * 64
+    assert a1["seq"] == 1 and a1["prev_hash"] == genesis
+    assert a2["seq"] == 2 and a2["prev_hash"] == a1["entry_hash"]
+    assert t1["seq"] == 1 and t1["prev_hash"] == genesis
+    assert t2["seq"] == 2 and t2["prev_hash"] == t1["entry_hash"]
+    assert m2["seq"] == 1 and m2["prev_hash"] == genesis
+    assert a1["entry_hash"] != t1["entry_hash"]
+
+    # Ambiguous ship without --host/--source MUST fail closed when multiple streams exist
+    ambig = _run_cli(
+        "ship", "--spool-dir", str(spool_dir),
+        "--sink-cmd-json", _sink_cmd_json(ade_script, ade_sink),
+        "--now", "2026-12-18T20:05:00Z", "--json",
+    )
+    assert ambig.returncode != 0
+
+    # Ship each stream independently
+    s_ade = _run_cli(
+        "ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ade_script, ade_sink),
+        "--now", "2026-12-18T20:05:00Z", "--json",
+    )
+    assert s_ade.returncode == 0, s_ade.stderr
+    assert json.loads(s_ade.stdout)["shipped_count"] == 2
+
+    s_tendcf = _run_cli(
+        "ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "tendcf",
+        "--sink-cmd-json", _sink_cmd_json(tendcf_script, tendcf_sink),
+        "--now", "2026-12-18T20:06:00Z", "--json",
+    )
+    assert s_tendcf.returncode == 0, s_tendcf.stderr
+    assert json.loads(s_tendcf.stdout)["shipped_count"] == 2
+
+    # Each sink received ONLY its own stream
+    ade_records = [json.loads(ln) for ln in ade_sink.read_text(encoding="utf-8").splitlines()]
+    tendcf_records = [json.loads(ln) for ln in tendcf_sink.read_text(encoding="utf-8").splitlines()]
+    assert [(r["host"], r["source"], r["seq"]) for r in ade_records] == [("mac1", "ade", 1), ("mac1", "ade", 2)]
+    assert [(r["host"], r["source"], r["seq"]) for r in tendcf_records] == [("mac1", "tendcf", 1), ("mac1", "tendcf", 2)]
+
+    # Verify each stream independently against its own sink
+    assert _run_cli(
+        "verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink", str(ade_sink), "--json",
+    ).returncode == 0
+    assert _run_cli(
+        "verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "tendcf",
+        "--sink", str(tendcf_sink), "--json",
+    ).returncode == 0
+    # Cross-verifying ade against tendcf sink MUST fail
+    assert _run_cli(
+        "verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade",
+        "--sink", str(tendcf_sink), "--json",
+    ).returncode != 0
+
+    # Aggregate verify & status across all streams in spool_dir
+    v_all = _run_cli("verify", "--spool-dir", str(spool_dir), "--json")
+    assert v_all.returncode == 0, v_all.stderr
+    assert json.loads(v_all.stdout)["ok"] is True
+
+    st_all = _run_cli("status", "--spool-dir", str(spool_dir), "--now", "2026-12-18T20:07:00Z", "--json")
+    assert st_all.returncode == 0, st_all.stderr
+    st_all_data = json.loads(st_all.stdout)
+    assert st_all_data["backlog"] == 1  # only mac2/ade has 1 unshipped record
+    assert len(st_all_data["streams"]) == 3
+
+    # Unsafe host/source path traversal tokens MUST be rejected
+    for bad in ("../evil", "a/b", "foo:bar", "..", "."):
+        assert _run_cli("emit", "--spool-dir", str(spool_dir), "--host", bad, "--event", "test.bad").returncode != 0
+        assert _run_cli("emit", "--spool-dir", str(spool_dir), "--source", bad, "--event", "test.bad").returncode != 0
+
+    # Injecting a foreign-source record into a stream's spool MUST be caught
+    sys.path.insert(0, str(REPO_ROOT / "bin"))
+    import ade_audit  # noqa: E402
+
+    mac2_spool = _stream_dir(spool_dir, "mac2", "ade") / "spool.jsonl"
+    rec = json.loads(mac2_spool.read_text(encoding="utf-8").splitlines()[0])
+    rec["source"] = "tendcf"
+    rec["entry_hash"] = ade_audit.compute_entry_hash(rec)
+    mac2_spool.write_text(json.dumps(rec, sort_keys=True) + "\n", encoding="utf-8")
+    assert _run_cli("verify", "--spool-dir", str(spool_dir), "--host", "mac2", "--source", "ade").returncode != 0
+    assert _run_cli("status", "--spool-dir", str(spool_dir), "--host", "mac2", "--source", "ade").returncode == 1
+    assert _run_cli("emit", "--spool-dir", str(spool_dir), "--host", "mac2", "--source", "ade", "--event", "x").returncode != 0
+
+
+def test_p2_compacted_bounded_spool_and_tamper_detection(tmp_path: Path) -> None:
+    """P2 (#4980954524): ship compacts delivered records to 0 bytes; next emit continues at seq+1; tamper still caught."""
+    spool_dir = tmp_path / "spool"
+    ok_script, sink_file = _write_fake_sink(tmp_path, mode="append")
+
+    entries = []
+    for idx in range(1, 6):
+        r = _run_cli(
+            "emit", "--spool-dir", str(spool_dir),
+            "--host", "mac1", "--source", "ade",
+            "--event", f"compact.e{idx}",
+            "--now", f"2026-12-18T21:0{idx}:00Z",
+            "--json",
+        )
+        assert r.returncode == 0, r.stderr
+        entries.append(json.loads(r.stdout))
+
+    sdir = _stream_dir(spool_dir, "mac1", "ade")
+    spool_file = sdir / "spool.jsonl"
+    state_file = sdir / "state.json"
+    assert len(spool_file.read_text(encoding="utf-8").splitlines()) == 5
+
+    # Ship all 5 -> active spool MUST be compacted to 0 bytes!
+    s1 = _run_cli(
+        "ship", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file),
+        "--now", "2026-12-18T21:06:00Z",
+        "--json",
+    )
+    assert s1.returncode == 0, s1.stderr
+    assert spool_file.is_file()
+    assert spool_file.stat().st_size == 0, "delivered spool must be compacted to 0 bytes"
+    assert stat.S_IMODE(spool_file.stat().st_mode) == 0o600
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state["checkpoint_seq"] == 5
+    assert state["checkpoint_hash"] == entries[4]["entry_hash"]
+    assert state["shipped_seq"] == 5
+    assert state["shipped_hash"] == entries[4]["entry_hash"]
+    assert state["last_seq"] == 5
+    assert state["last_hash"] == entries[4]["entry_hash"]
+
+    # Verify passes cleanly on 0-byte compacted spool against sink
+    v0 = _run_cli(
+        "verify", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--sink", str(sink_file), "--json",
+    )
+    assert v0.returncode == 0, v0.stderr
+    assert json.loads(v0.stdout)["ok"] is True
+
+    # Emit 6th & 7th events -> seamlessly continues from checkpoint_seq=5 with bounded 2-line spool
+    e6 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--event", "compact.e6", "--now", "2026-12-18T21:07:00Z", "--json",
+    ).stdout)
+    assert e6["seq"] == 6
+    assert e6["prev_hash"] == entries[4]["entry_hash"]
+    assert len(spool_file.read_text(encoding="utf-8").splitlines()) == 1
+
+    e7 = json.loads(_run_cli(
+        "emit", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--event", "compact.e7", "--now", "2026-12-18T21:08:00Z", "--json",
+    ).stdout)
+    assert e7["seq"] == 7
+    assert e7["prev_hash"] == e6["entry_hash"]
+    assert len(spool_file.read_text(encoding="utf-8").splitlines()) == 2
+
+    # Partial ship (--max-batch 1) compacts seq 6, leaves ONLY seq 7 in spool.jsonl
+    s_part = _run_cli(
+        "ship", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file),
+        "--max-batch", "1", "--now", "2026-12-18T21:09:00Z", "--json",
+    )
+    assert s_part.returncode == 0, s_part.stderr
+    rem_lines = spool_file.read_text(encoding="utf-8").splitlines()
+    assert len(rem_lines) == 1
+    assert json.loads(rem_lines[0])["seq"] == 7
+
+    # Verify with compacted spool + 1 unshipped tail against sink (seq 1..6) passes
+    v_tail = _run_cli(
+        "verify", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--sink", str(sink_file), "--json",
+    )
+    assert v_tail.returncode == 0, v_tail.stderr
+    vt_data = json.loads(v_tail.stdout)
+    assert vt_data["ok"] is True
+    assert vt_data["sink_count"] == 6
+    assert vt_data["local_count"] == 1
+    assert vt_data["unshipped_tail"] == 1
+
+    # Tamper A: editing sink record 2 (even recomputing forged chain 2..6) is caught via checkpoint_hash!
+    sys.path.insert(0, str(REPO_ROOT / "bin"))
+    import ade_audit  # noqa: E402
+
+    orig_sink = sink_file.read_text(encoding="utf-8")
+    forged_sink_recs = [json.loads(ln) for ln in orig_sink.splitlines()]
+    forged_sink_recs[1]["event"] = "forged.sink.edit"
+    prev = forged_sink_recs[0]["entry_hash"]
+    for rec in forged_sink_recs[1:]:
+        rec["prev_hash"] = prev
+        rec["entry_hash"] = ade_audit.compute_entry_hash(rec)
+        prev = rec["entry_hash"]
+    forged_sink = tmp_path / "forged_sink.jsonl"
+    forged_sink.write_text("\n".join(json.dumps(r, sort_keys=True) for r in forged_sink_recs) + "\n", encoding="utf-8")
+    v_forged_sink = _run_cli(
+        "verify", "--spool-dir", str(spool_dir),
+        "--host", "mac1", "--source", "ade",
+        "--sink", str(forged_sink), "--json",
+    )
+    assert v_forged_sink.returncode != 0
+    assert json.loads(v_forged_sink.stdout)["ok"] is False
+
+    # Tamper B: editing unshipped local record (seq 7) is caught by verify, emit, ship, status
+    orig_spool = spool_file.read_text(encoding="utf-8")
+    edited_rec = json.loads(orig_spool.splitlines()[0])
+    edited_rec["event"] = "tampered.unshipped"
+    spool_file.write_text(json.dumps(edited_rec, sort_keys=True) + "\n", encoding="utf-8")
+    assert _run_cli("verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--sink", str(sink_file)).returncode != 0
+    assert _run_cli("emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--event", "x").returncode != 0
+    assert _run_cli("ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file)).returncode != 0
+    assert _run_cli("status", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade").returncode == 1
+
+    # Restore spool, Tamper C: forging checkpoint_hash in state.json is caught by verify, emit, ship, status
+    spool_file.write_text(orig_spool, encoding="utf-8")
+    bad_state = json.loads(state_file.read_text(encoding="utf-8"))
+    bad_state["checkpoint_hash"] = "f" * 64
+    bad_state["shipped_hash"] = "f" * 64
+    state_file.write_text(json.dumps(bad_state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    assert _run_cli("verify", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--sink", str(sink_file)).returncode != 0
+    assert _run_cli("emit", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--event", "x").returncode != 0
+    assert _run_cli("ship", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade", "--sink-cmd-json", _sink_cmd_json(ok_script, sink_file)).returncode != 0
+    assert _run_cli("status", "--spool-dir", str(spool_dir), "--host", "mac1", "--source", "ade").returncode == 1
+
 
