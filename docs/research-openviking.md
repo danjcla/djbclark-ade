@@ -154,13 +154,13 @@ This research report relies strictly on verified documentation, source inspectio
 
 ### 1. Fixed Public Corpus & Pinning
 
-- **Corpus:** A clean read-only export of **40–60 public Markdown files** from `frdminc/djbclark-ade` (`AGENTS.md`, `README.md`, and `docs/*.md` excluding `docs/handoffs/` and `docs/history/`), pinned to an explicit Git commit SHA (`CORPUS_SHA_A`).
-- **Mutation commit (`CORPUS_SHA_B`):** A synthetic local Git branch with **5 controlled mutations** applied on top of `CORPUS_SHA_A`:
+- **Baseline corpus (`CORPUS_SHA_A`):** A clean read-only export of **40–60 public Markdown files** from `frdminc/djbclark-ade` (`AGENTS.md`, `README.md`, and `docs/*.md` excluding `docs/handoffs/` and `docs/history/`) **plus** a nested synthetic freshness fixture directory (`synthetic-freshness/` containing **35** small synthetic child entries — above OpenViking's default `semantic.overview_sample_limit = 32`), committed together and pinned to an explicit Git commit SHA (`CORPUS_SHA_A`). Wait for initial indexing and L0/L1 summary generation to complete so every directory, including `synthetic-freshness/`, has an established freshness baseline (`total_entries: 35`, `pending_child_changes: 0`).
+- **Mutation commit (`CORPUS_SHA_B`):** A synthetic local Git branch with **5 controlled incremental mutations** applied on top of `CORPUS_SHA_A`:
   1. **Edit (fact reversal):** Change a concrete numeric threshold or policy line in 2 docs (e.g., a synthetic port or retention limit).
   2. **Add:** Add 2 new Markdown docs in a new subdirectory.
   3. **Rename:** `git mv` 1 doc across directories.
   4. **Delete:** `git rm` 1 doc whose content is targeted by a dedicated query.
-  5. **Large-directory freshness test:** Place 35 small synthetic Markdown files in one directory and modify 2 of them (~5.7%, below OpenViking's 10% `freshness_refresh_ratio` threshold) to test parent L0/L1 staleness.
+  5. **Large-directory freshness churn:** Modify only **2** of the 35 pre-seeded entries inside `synthetic-freshness/` (~5.7% churn, below OpenViking's 10% `semantic.freshness_refresh_ratio` threshold) to test whether parent L0/L1 summaries refresh or remain stale.
 
 ### 2. Fixed 20-Query Evaluation Set (5 Categories × 4 Queries)
 
@@ -170,7 +170,7 @@ This research report relies strictly on verified documentation, source inspectio
 | **B. Conceptual / paraphrase (4)** | *"How does ADE prevent idle MCP processes from exhausting Mac memory?"* (without naming `mcp-lazy` or `config/mcp-registry.toml`) | Semantic recall across phrasing gaps |
 | **C. Cross-document synthesis (4)** | *"What connects secret-file read blocking, review boundaries, and `sudo-secretspec`?"* | Multi-file recall and L0/L1 triage efficiency |
 | **D. Post-update supersession (4)** | Queries targeting the 2 edited docs, 2 added docs, and 1 renamed doc after `CORPUS_SHA_B` | Update convergence, rename URI handling, and citation resolution to `CORPUS_SHA_B` |
-| **E. Deletion & staleness (4)** | Queries targeting the deleted doc + the 2 modified files in the 35-file directory | Ghost-hit elimination after delete; parent L0/L1 freshness |
+| **E. Deletion & staleness (4)** | Queries targeting the deleted doc + the 2 modified entries in `synthetic-freshness/` | Ghost-hit elimination after delete; parent L0/L1 freshness |
 
 ### 3. Three Systems Compared (Read-Only Derived Mode)
 
@@ -179,7 +179,7 @@ This research report relies strictly on verified documentation, source inspectio
 3. **Candidate C — OpenViking (strictly sandboxed, local-only):**
    - `openviking-server` bound to `127.0.0.1` with `api_key` auth, `ingest.enabled: false`, `memory.extraction_enabled: false`, `disabled_tools` blocking all mutating MCP tools.
    - Local-only Ollama embedder (English-capable, e.g. `nomic-embed-text` or `bge-m3`, NOT the default Chinese `bge-small-zh-v1.5-f16`) + local Ollama VLM for L0/L1; run a second pass with `processing_mode="vectors_only"` to isolate VLM cost/benefit.
-   - Ingest pinned `CORPUS_SHA_A` with `args.parse_mode="no_split"`, run all 20 queries; then sync `CORPUS_SHA_B`, re-run all 20 queries, and test full delete + clean rebuild.
+   - Ingest pinned `CORPUS_SHA_A` with `args.parse_mode="no_split"`, wait for all background semantic/embedding tasks to complete (verifying `synthetic-freshness/` baseline sidecars exist), and run all 20 queries; then apply `CORPUS_SHA_B` via an incremental update path that does not target `synthetic-freshness/` directly as a manual refresh root (e.g., child-level updates or root-level incremental sync, inspecting `pending_child_changes` in raw sidecars), re-run all 20 queries, and test full delete + clean rebuild.
 
 ### 4. Metrics & Pass/Fail Gates (Aligned with `site-djbclark#139`)
 
