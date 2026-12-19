@@ -15,7 +15,7 @@ This file is generated from `docs/queue.d/` (one fragment per item, since 2026-1
 
 ## Carried
 
-173. **VM workload evidence** (2026-12-19): Verify non-disruptive guest-idle probes for unleased Tart, Lima and Kiri machine workloads, and a graceful local control surface for Try Omarchy. Until then opaque guests need a completed lease to be classified overdue, and the Try Omarchy GUI remains operator-controlled. See [VM reaper](vm-reaper.md).
+176. **VM workload evidence** (2026-12-19): Verify non-disruptive guest-idle probes for unleased Tart, Lima and Kiri machine workloads, and a graceful local control surface for Try Omarchy. Until then opaque guests need a completed lease to be classified overdue, and the Try Omarchy GUI remains operator-controlled. See [VM reaper](vm-reaper.md).
 
 172. **Depot Review Agents bounded trial** (2026-12-19; operator `/steps` option 1): a manual-only run of Depot's hosted, sandboxed PR reviewer against five past djbclark-ade heads with known findings, with no Depot Checks app connected, so nothing posts to PRs. US$10 model budget. Waits on operator setup (Depot account, read-only Code Access for frdminc/djbclark-ade, `DEPOT_TOKEN` in sudo-secretspec). Plan and results: [docs/depot-review-agents.md](depot-review-agents.md).
 
