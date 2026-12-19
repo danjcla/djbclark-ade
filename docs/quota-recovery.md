@@ -2,7 +2,8 @@
 
 Status: design only. No code, schedule or config changes ship with this doc. Revised 2026-12-19 after the adversary
 review of PR #1683 at head `057d2ddf` (findings H1, H2, M1 to M8, L1 to L7), the operator rulings in section VII, and
-the round-2 review at `3670e5c9` (N0 to N11, the L2 remainder).
+the round-2 review at `3670e5c9` (N0 to N11, the L2 remainder), and the round-3 review at `5753ed93` (M1, M2,
+L1 to L7: `ade-worker-run` now reserves the worktree before it launches, and every lock state has a lease).
 
 Operator directive, 2026-12-19: "We need to have a robust, failsafe system to recover whenever an agent runs out of
 quota, and also to try to do handoffs in time". Standing directive, Carried 70 (2026-11-17): re-handoff a stuck,
@@ -17,7 +18,8 @@ review) automates the latch for that one case. This doc builds the rest around i
 Umbrella item: Carried 173 (`docs/queue.d/carried/173-failsafe-quota-recovery.md`). It folds in Carried 59, 65, 68, 69, 70, 73, 82, 156 and 159.
 
 **Invariant: never two writers in one worktree.** Every rung first wins the worktree's arbitration (IV.L) against
-the lead's own manual recovery, so the pass never acts on a worker the lead already replaced or resumed. A recovery
+the lead's own manual recovery: the pass and `ade-worker-run` take the same leased lock file before they act or
+launch, so the pass never acts on a worker the lead already replaced, resumed or is replacing right now. A recovery
 then either continues the same agent (rung 0, III.A) or starts a successor only after a durable tombstone (IV.J) and
 a process fence (IV.K) prove the old agent cannot resume and nothing of it still writes. Until the tombstone slice
 (slice T) and the daemon-side guard check (slice 4b) land, the pass may not start a second agent: it observes,
@@ -135,7 +137,9 @@ latches and notifies (VI).
      `ade.retired=1`, so Paseo rolls back `archivedAt`. That covers prompts from MCP (`send_agent_prompt` from any
      client), WebSocket and CLI, which no PATH shim or Claude hook sees. Read-only history opens pass; the escape
      hatches are `ade.retired=0` or `ADE_ALLOW_RETIRED_OPEN=<exact uuid>`. `bin/ade-archive-retired` (scheduled through
-     `bin/ade-pin-sweep`) re-archives retired agents as a backstop. Not verified here: that it is installed on every
+     `bin/ade-pin-sweep`) re-archives retired agents as a backstop, **on macOS only**: the `ade-pin-sweep` job row
+     has `platforms = ["mac"]` (`config/ade.toml:1821-1833`), so on vps-hub, where #1677 happened, nothing
+     re-archives and the plugin alone covers these opens (slice 4b adds a Linux job). Not verified here: that it is installed on every
      host, and that `agent.open.before` fires for reopen-archived's `unarchiveAgent` and for `paseo agent reload`
      (`refresh_agent_request`, `bin/ade-revive:23-25`).
    The third-party plugins read none of ADE's ledgers and honour only `archivedAt`, so they are safe only while the
@@ -300,14 +304,21 @@ fence plus launches can overrun; L4).
    services in slice 2.
 4. **Tell the lead at once.** One queued message at detection, before any act: "quota-recover holds episode X for
    worker Y in worktree Z; do not re-dispatch it. To handle it yourself, run `ade-quota-recover episode preempt
-   --episode X`, or launch with `ade-worker-run --preempt-recovery X`." The pass acts at the earliest on its next run
-   (`act_grace_minutes = 5`), so the lead has a window to take the episode.
+   --episode X`, or launch with `ade-worker-run --preempt-recovery X`." The pass has no `PASEO_AGENT_ID`, so it sends
+   through the shared `--origin` helper (`bin/ade_send_origin.py`, label `ade:quota-recover`) as a Class 2 item
+   (actionable asynchronous, docs/messaging-architecture.md). On fork 13 an unmarked script send stays held after a
+   Stop, and a script cannot promote its own message to a soft steer, so a busy lead may read it late. The pass acts
+   at the earliest on its next run after `act_grace_minutes = 5`. **The grace is a courtesy window, not a safety
+   property:** nothing depends on the lead reading the notice in time. Safety rests on the worktree lock that the
+   pass and `ade-worker-run` both take (IV.L).
 5. **Wait or re-route** (II.D). On wait, record the resumer and the deadline in the episode, and stop.
-6. **Win the worktree arbitration** (IV.L) and hold the worktree's episode lock (IV.A.4). The arbitration checks run
-   again under the state lock right before every act: before the rung 0 `set`, before the rung 0 continue message,
-   before the rung 1 archive, and before the rung 1 launch. Any check that fails makes the pass stand down: it closes
-   the episode as `preempted` (the lead or another agent acted) or `self-recovered` (step 13), acts no further, and
-   tells the lead which check failed.
+6. **Win the worktree arbitration** (IV.L) and hold the worktree's episode lock (IV.A.4). If the lock cannot be
+   created because an `ade-worker-run` reservation holds it, the pass has lost (IV.L.4). With the lock held, the
+   arbitration facts are read again right before every act (before the rung 0 `set`, before the rung 0 continue
+   message, before the rung 1 tombstone, and before the rung 1 launch) and re-validated under the state lock with
+   local reads only (IV.A.1). Any check that fails makes the pass stand down: it closes the episode as `preempted`
+   (the lead or another agent acted) or `self-recovered` (step 13), moves the lock to history (IV.A.4), acts no
+   further, and tells the lead which check failed.
 7. **Receipt inputs (needed by every rung).** Slice 4 extends the receipt with:
    - `kind`, `role`, `work_profile`, `thinking`, and the original `provider`, `model` and `service`;
    - the brief: its path and SHA-256, or, for an inline brief, its text in the receipt (mode 0600);
@@ -329,8 +340,9 @@ fence plus launches can overrun; L4).
      `ade_venice_guard` and fresh headroom (Carried 68);
    - the arbitration (step 6) holds.
 
-   The pass runs `paseo-set-model set <agent> <model>`, requires exit 0 and the re-fetched model, re-checks the
-   arbitration, then sends one queued continue message to the same agent (`paseo send --json --no-wait --behavior
+   The pass marks `acting:set` (rung 0's point of no return, IV.L.3), runs `paseo-set-model set <agent> <model>`,
+   requires exit 0 and the re-fetched model, re-checks the arbitration, marks `acting:continue`, then sends one
+   queued continue message to the same agent (`paseo send --json --no-wait --behavior
    queue`): the class, the old and new model, "verify the tree, then continue the slice from where you stopped".
    usage-auto-resume cancels its own pending resume on a model change (I.C.4), and session-guard cancels on the new
    `lastUserMessageAt`, so nothing resumes it a second time. Slice 4 verifies, on a fake and then in the canary, that
@@ -342,7 +354,9 @@ fence plus launches can overrun; L4).
       agent carries `ade.recovery_episode=<episode>` (the successor label, step 9.9).
    2. Refuse (`fence-failed`) unless the workspace kind is local (`local_checkout` or `directory`). Archiving the last
       agent of a managed `worktree` workspace can remove its directory (AGENTS.md order 15).
-   3. Write the tombstone `fenced` (IV.J). From here every ADE resume path refuses this agent.
+   3. Re-validate the arbitration and mark `acting:fence` under the state lock: rung 1's point of no return
+      (IV.L.3) comes **before** the tombstone, so a preempt never leaves a `fenced` tombstone without a successor.
+      Then write the tombstone `fenced` (IV.J). From here every ADE resume path refuses this agent.
    4. Set labels `ade.retired=1` (ade-retired-guard now refuses every interactive open, I.C.4) and
       `ade.recovery_fenced=<episode>` on the old agent, then archive it with `paseo agent archive` (no `--force`). The
       third-party resumers now cancel any pending resume.
@@ -354,8 +368,8 @@ fence plus launches can overrun; L4).
    8. Preserve work: in the `worktree` only, record HEAD, `git status --porcelain`, `git diff --stat` and the commits
       since the slice base. Save `git diff` and the untracked file list to `<state>/episodes/<id>/worktree.patch`
       (mode 0600). Never stash, reset, commit or clean the tree. The successor works in the same tree.
-   9. **Launch.** Under the state lock, re-run the arbitration, re-check the successor label, and record
-      `launch_started` in the episode. Then launch through `bin/ade-worker-run --recover-from <old agent> --episode
+   9. **Launch.** Re-read the arbitration facts and the successor label, then, under the state lock, re-validate
+      them, mark `acting:launch` and record `launch_started` in the episode. Then launch through `bin/ade-worker-run --recover-from <old agent> --episode
       <id>` (a new recovery mode, slice 4), with the labels `ade.recovery_episode=<episode>` and
       `ade.recovery_of=<old id>`, into the same box, with the same `worktree` in the brief. Plan with
       `route_agent.py plan --kinds <kind> --role <role> --exclude-pool <failed service> --lead <lead> --slice <slice>
@@ -391,8 +405,10 @@ fence plus launches can overrun; L4).
     If the continued or new agent also dies on a quota class, the pass latches that pool too, does not recover again,
     and escalates. Never a third agent.
 
-**Never a duplicate writer.** The arbitration (IV.L) runs before every act, so the pass never acts on a worker the
-lead already replaced, resumed or preempted. Rung 0 keeps one agent. Rung 1 launches only after the tombstone, the
+**Never a duplicate writer.** The arbitration (IV.L) runs before every act, and `ade-worker-run` holds the same lock
+file while it launches, so the pass never acts on a worker the lead already replaced, is replacing, resumed or
+preempted. This holds while the pass is on: with `STOP` or `mode` other than `act`, `ade-worker-run` ignores the
+pass's locks (IV.A.4) and the lead is back on today's manual practice. Rung 0 keeps one agent. Rung 1 launches only after the tombstone, the
 archive, the plugin check and the process fence have all passed, re-reading the snapshot before the archive and again
 before the launch, and never launches twice for one episode. Any failure stops the pass at `fence-failed` and notifies;
 the old agent stays archived, `ade.retired=1` and tombstoned `fenced`, so nothing resumes it until the lead
@@ -521,12 +537,22 @@ deliberately lifts the fence (`ade-quota-recover unfence --episode ID`, logged).
 
 1. **Scripted.** No recurring model prompt. Two locks, both `fcntl` (the pattern of `bin/ade_no_report.py`):
    - the **run lock** `<state>/run.lock`, held for a whole pass; a held run lock skips the run;
-   - the **state lock** `<state>/state.lock`, held only for one read-check-write of an episode or lock record
-     (milliseconds, never across a fence, a `paseo` call or a launch), with a bounded blocking wait of 5 s. Every
-     `ade-quota-recover episode ...` command, `ade-worker-run --preempt-recovery` and the pass's own record writes take
-     it, so the watcher and the lead never wait on a running pass.
+   - the **state lock** `<state>/state.lock`, held only for one read-check-write of an episode or lock record, with
+     a bounded blocking wait of 5 s. Under it a holder does **local file reads and writes only**: never a `paseo`
+     call, a claim or receipt scan through a subprocess, a fence or a launch, so it lasts milliseconds. Every
+     `ade-quota-recover episode ...` command, every `ade-worker-run` reservation and the pass's own record writes
+     take it, so the watcher and the lead never wait on a running pass.
+   - **Snapshot, then re-validate.** A check that needs the daemon or the claim and receipt records (the
+     arbitration of IV.L.2, the lead precheck of III.B.2) runs outside the state lock, and only while the actor
+     already holds its episode lock. The snapshot records the lock's `generation` and `changed_at` at its start.
+     Under the state lock the actor then re-reads the lock record (a local file), requires the same owner,
+     `generation` and `changed_at` and an unexpired lease, and marks `acting:<step>`; otherwise it discards the
+     snapshot and reads again. A launch through `ade-worker-run` cannot slip between the snapshot and the mark: it
+     must create or convert the same lock file first (IV.L.3), which either fails or changes `generation`. The
+     residual window is a launch that takes no lock, a bare `paseo run` or a hand-moved claim, issued between the
+     snapshot and the mark (IV.L.3).
 2. **State** in `~/.local/state/djbclark-ade/quota-recovery/` (0700): `episodes/<episode>.json` (0600, atomic
-   replace), `episodes/<lock key>.lock.json`, `audit.jsonl`, `run.lock`, `state.lock`, `STOP`.
+   replace), `episodes/<lock key>.lock.json`, `episodes/history/`, `audit.jsonl`, `run.lock`, `state.lock`, `STOP`.
 3. **Episode key:** `sha256(agent_id, model, class)`, computed once at detection while the agent is in `error`.
    Neither `UpdatedAt` nor `lastError` is in the key: idle collection turns `error` into `closed` and drops
    `lastError` (docs/net-resume.md:150-152), so both change on the same death. The `lastError` SHA-256 is kept as
@@ -535,15 +561,53 @@ deliberately lifts the fence (`ade-quota-recover unfence --episode ID`, logged).
    continues from its last recorded step. A step that started and was not confirmed is never repeated blindly: the
    pass first looks for its effect (the successor label, the model, the tombstone), the `sending` pattern of
    `bin/ade_no_report.py:52`.
-4. **Episode lock** (ruling 2; workers and leads alike). Key: the receipt's `worktree` for a worker (so a manual
-   re-dispatch into the same tree meets the same lock, IV.L), the agent id for a lead. The holder writes the full
-   record to a temp file and `link()`s it to `episodes/<lock key>.lock.json`: the link is atomic and fails if the lock
-   exists, so a crash never leaves a half-written lock. The record holds `owner` (`watcher:<agent id>`,
-   `lead:<agent id>` or `pass:<host>:<pass_id>`), `episode`, `generation`, `acquired_at`, `lease_expires`
-   (10 minutes), `launch_started`, `successor`, `state` (`open`, `acting:<step>`, `preempted`, `closed`). Renew,
-   takeover, preempt and release go through `ade-quota-recover episode` under the state lock, by temp file and rename,
-   and each checks owner and generation first. A lock file that does not parse is a fail-closed state: nobody acts on
-   that episode, and the operator is pinged once. For a worker the pass is the only automatic actor.
+4. **Episode lock** (ruling 2; workers and leads alike).
+   - **Key and file.** The lock key is `sha256(realpath(worktree))` of the receipt's `worktree` for a worker (so a
+     manual re-dispatch into the same tree meets the same file, IV.L), and `sha256(agent id)` for a lead. The file is
+     `episodes/<lock key>.lock.json`; the record keeps the plain path or id for people. The creator writes the full
+     record to a temp file and `link()`s it to that name: the link is atomic and fails if the file exists, so a crash
+     never leaves a half-written lock.
+   - **Record.** `kind` (`episode` or `reservation`), `owner` (`watcher:<agent id>`, `lead:<agent id>` or
+     `pass:<host>:<pass_id>`), `episode` (none for a plain reservation), `launch_id` (a reservation), `generation`,
+     `acquired_at`, `changed_at`, `lease_expires`, `launch_started`, `successor`, `state`. Renew, takeover, preempt,
+     convert and release go through `ade-quota-recover episode` (or the same library in `ade-worker-run`) under the
+     state lock, by temp file and rename, and each checks owner and generation first. A lock file that does not
+     parse is a fail-closed state: nobody acts on that episode, `ade-worker-run` refuses that worktree and names the
+     file, and the operator is pinged once.
+   - **Every state has a lease** (`lease_minutes = 10` unless named):
+
+     | State | Holder | Renewed by | When the lease expires |
+     |---|---|---|---|
+     | `open` | pass, watcher or lead | the holder, at least every 5 min | takeover by a claimant (generation + 1), III.B.2 step 7 |
+     | `acting:<step>` (`set`, `continue`, `fence`, `launch`) | the pass or watcher that marked it | each pass run while the step lasts (a fence that waits across runs, IV.K.3) | resolved by its effect (below), never repeated blindly |
+     | `manual` | `ade-worker-run`, the lead's launch (IV.L.3) | `ade-worker-run` every 2 min while it runs | released; a receipt or agent the launch left behind is what the pass sees next |
+     | `preempted` | the lead (`lead:<id>`) | nobody; `preempt_lease_minutes = 30` | resolved (below) |
+
+   - **Resolving an expired `acting:<step>` lock** (`ade-quota-recover episode resolve`, also called by
+     `ade-worker-run`, so a dead pass never locks the lead out). It reads the step's effect and records it:
+     - `set`: the agent's model is the new one: the switch happened, so the next pass sends the continue (in `act`
+       mode) or, with the pass off, the lead is told "model switched to X, no continue sent"; the old model: nothing
+       happened; release.
+     - `continue`: the message receipt or a running agent: the rung is done, close; neither: as `set` with the switch.
+     - `fence`: the tombstone and archive state as found; a running pass continues the fence from its last recorded
+       step; with the pass off, the tombstone stays `fenced`, the lock is released, and the lead is told the old
+       agent is fenced but the process fence did not finish (`unfence` to resume it, IV.J.5).
+     - `launch`: an agent labelled `ade.recovery_episode=<episode>`: adopt it as the successor; none 10 minutes after
+       `launch_started`: release and escalate (IV.G).
+   - **Resolving an expired `preempted` lock.** A receipt or a live agent newer than the preempt that names the
+     worktree: the lead acted; release. Neither: the lead preempted and then launched nothing (it may have died on
+     the same wall): re-notify the lead and the host's watcher once, release the lock, and return the episode to
+     `detected`, so the pass may claim it again after a fresh `act_grace_minutes`.
+   - **Terminal states remove the file.** `closed`, `self-recovered`, `fence-failed`, a stand-down as `preempted`,
+     and a released reservation rename the lock file, under the state lock, to
+     `episodes/history/<lock key>-<generation>-<UTC>.json`. The episode file keeps the outcome. The next episode or
+     launch on the same worktree can therefore always `link()` a fresh lock.
+   - **The kill switch never locks a lead out.** While `<state>/STOP` exists or `mode` is not `act`, `ade-worker-run`
+     ignores the pass's `open` and `preempted` locks and every expired lock, launches without a reservation, and says
+     so on stderr and in `audit.jsonl` (`ignored lock <key>: STOP` or `mode=<mode>`). The one lock it still honours is
+     an unexpired `acting:<step>`, because an act already under way cannot be interrupted: it refuses with the step
+     and the lease end, at most `lease_minutes` away (a stopped pass does not renew), and then resolves it as above.
+   - For a worker the pass is the only automatic actor.
 5. **Real bound:** one automatic recovery per launch chain (the receipt's root `launch_id`), whatever the episodes,
    and at most one per `(lead, slice)` in 24 h.
 6. **Rate bounds:** at most `max_actions_per_run = 3` and `max_actions_per_hour = 6` recoveries fleet-wide per host.
@@ -610,7 +674,8 @@ roles = ["worker"]        # roles allowed to act; "lead" needs slice 5
 act_grace_minutes = 5     # detection notice to the lead, then no act before this (III.A.4)
 wait_max_minutes_worker = 30
 wait_max_minutes_lead = 20
-lease_minutes = 10
+lease_minutes = 10        # every lock state (IV.A.4)
+preempt_lease_minutes = 30
 max_actions_per_run = 3
 max_actions_per_hour = 6
 ```
@@ -624,6 +689,8 @@ only for the rungs in `act_rungs`.
 2. **The real emergency switch is the `STOP` file**, `<state>/STOP`, which forces `off` without a commit. It is per
    host: a fleet stop is one `STOP` file on each host. A `config/ade.toml` change needs a PR (master is PR-only), so it
    is for planned changes, not emergencies.
+3. **Off never strands a lock.** With `STOP` or a `mode` other than `act`, `ade-worker-run` ignores the pass's locks
+   except an unexpired `acting:<step>`, and logs that it did (IV.A.4).
 
 ### I. The lead is the one out of quota
 
@@ -659,7 +726,9 @@ Workers of a dead lead are not re-dispatched by the pass unless they died themse
    - Prompts from any MCP client, WebSocket or CLI, including a human prompt typed into the archived agent's tab, are
      already refused in the daemon by **`plugins/ade-retired-guard`** (I.C.4): the fence sets `ade.retired=1`
      before the archive, and the guard throws on every interactive open of such an agent, so Paseo rolls back
-     `archivedAt`. `bin/ade-archive-retired` re-archives as a backstop.
+     `archivedAt`. `bin/ade-archive-retired` re-archives as a backstop, but only on macOS (`ade-pin-sweep` is
+     `platforms = ["mac"]`, I.C.4); on vps-hub the plugin is the only daemon-side cover until slice 4b adds a
+     Linux job.
    - **Slice 4b** is the gap ade-retired-guard may leave, not a new guard:
      - verify that the plugin is installed and enabled on every host that runs workers or leads (a rung 1 or lead
        recovery on a host without it is refused, checked each run);
@@ -667,14 +736,17 @@ Workers of a dead lead are not re-dispatched by the pass unless they died themse
        `paseo agent reload` / `refresh_agent_request`; where it does not, extend the plugin with the hook that does,
        or fall back to a Paseo fork change (outside this repo: operator yes under order 11, upstream under order 8);
      - optionally have the plugin also refuse an agent labelled `ade.recovery_fenced`, so an operator who sets
-       `ade.retired=0` by habit still meets the episode.
+       `ade.retired=0` by habit still meets the episode;
+     - schedule `bin/ade-archive-retired --apply` on Linux too (a job row with `platforms = ["linux"]`), or refuse
+       rung 1 and lead recovery on a host where no re-archive backstop runs.
    - Until 4b lands, rung 1 stays off (`act_rungs` without `"1"`). Rung 0 needs neither T nor 4b: it starts no second
      agent.
 4. **Detection backstop.** Every pass checks each tombstoned agent: if it reads `Archived: false` or `running`, the
    pass notifies the lead and pings the operator at once. It does not kill it (IV.D). The claim already belongs to the
    successor, so `ade-git-guard` refuses the revived agent's git writes.
-5. **Lifting.** `ade-quota-recover unfence --episode ID` (the lead or the operator, logged) removes a `fenced`
-   tombstone that has no successor, sets `ade.retired=0` and removes `ade.recovery_fenced`, so the old agent can be
+5. **Lifting.** `ade-quota-recover unfence --episode ID` (the lead or the operator, logged; built in slice T, VI)
+   removes a `fenced` tombstone that has no successor (after `fence-failed`, or a fence the resolver left unfinished,
+   IV.A.4; a preempt can no longer cause one, IV.L.3), sets `ade.retired=0` and removes `ade.recovery_fenced`, so the old agent can be
    revived by hand. A `superseded` tombstone is permanent.
 
 ### K. Process fence (H2)
@@ -716,35 +788,75 @@ The lead hears of a death on its own, and often first: supervisor-scan and the N
 worker the lead already replaced, and two agents would edit one tree; `ade-git-guard` refuses only the git writes of
 the agent that does not own the claim, never its file edits.
 
-1. **One lock per worktree.** The worker episode lock is keyed by the worktree (IV.A.4), so the pass and a lead
-   acting through ADE tools meet the same lock. Whoever creates it first wins.
-2. **Checks, run under the state lock before every act** (III.A.6): all must hold, else the pass stands down.
+1. **One lock file per worktree, two kinds of holder.** The file is keyed by `sha256(realpath(worktree))`
+   (IV.A.4). The pass creates it as an episode lock; `ade-worker-run` creates it as a `manual` reservation before it
+   launches (item 3). Both use `link()`, so whoever links first wins and the other finds the file.
+2. **Checks.** Gathered outside the state lock while the pass holds the lock, then re-validated under the state lock
+   with local reads (IV.A.1), before every act (III.A.6). All must hold, else the pass stands down. "The pass's own"
+   below means the successor labelled `ade.recovery_episode=<this episode>` and the receipt of its own
+   `ade-worker-run --recover-from <dead> --episode <this episode>` launch; they carry `ade.lead` and `slice` like
+   every launch (`bin/ade-worker-run:37`) and are never competitors.
    - the worktree claim (`claim_id`) is active and its owner is still the dead agent;
-   - no live agent other than the dead one carries `ade.lead=<lead>` and `slice=<slice>`, and no receipt newer than
-     the dead agent's names the same `worktree`;
+   - no live agent other than the dead one and the pass's own carries `ade.lead=<lead>` and `slice=<slice>`;
+   - no live agent other than the dead one and the pass's own **names the same worktree**, whatever its slice
+     name: its cwd, its receipt's `worktree`, or its brief (the brief file the receipt names, or the first prompt
+     where the daemon exposes it; slice 4 confirms the field), compared by realpath (`same_path`,
+     `bin/ade_claims.py:957`);
+   - no receipt newer than the dead agent's names the same `worktree`, except the pass's own;
    - no `handoff-<dead>.json` record and no tombstone from another episode exists for the dead agent;
    - the dead agent is still in `error` or `closed` (else `self-recovered`, III.A.13);
-   - the lock's `state` is not `preempted`.
+   - the lock file is still the pass's own episode lock, with the `generation` and `changed_at` the snapshot began
+     with, an unexpired lease and a state other than `preempted`.
 3. **The lead's manual path takes the same lock.**
-   - `ade-worker-run` (slice 4), before launching any worker whose `--cwd` is a linked worktree, looks for an open
-     episode lock on that worktree. If one exists and is not `preempted`, it refuses and names the episode, unless the
-     lead passes `--preempt-recovery <episode>`.
-   - `ade-quota-recover episode preempt --episode X` (or `--preempt-recovery`) sets `state = preempted`, owner
-     `lead:<id>`, under the state lock, **only while the pass is not past a point of no return**: the rung 0 `set`
-     call or the rung 1 archive. The pass marks `acting:<step>` under the state lock just before each of those, so
-     preempt and act are serialized. A preempt that arrives after the point of no return is refused and tells the lead
-     what the pass already did (model switched, or old agent archived and the successor id when known).
+   - **Reservation.** `ade-worker-run` (slice 4), for every launch into a linked worktree (its `--cwd`, or the
+     worktree its brief names), takes a `manual` reservation **before `paseo run`**: owner `lead:<id>`, its
+     `launch_id`, a 10-minute lease renewed every 2 minutes while it runs, created by `link()`. It keeps the
+     reservation through `paseo run`, the claim handover and the receipt write (`bin/ade-worker-run:2572`), then
+     moves it to history. A launch in flight is therefore always visible to the pass: as the reservation until the
+     receipt exists, as the receipt after. This is the check the claim cannot give: without `--rebind-claim` the new
+     worker leaves the dead agent's claim untouched, and `--rebind-claim` refuses on it (`:1248-1250`).
+   - **If the link fails**, `ade-worker-run` reads the lock:
+     - the pass's own recovery launch (`--recover-from <dead> --episode <holder's episode>`, run by the holder):
+       exempt; it launches under the pass's lock and takes no reservation;
+     - another valid `manual` reservation: refuse (two launches into one tree);
+     - an episode lock in `open`: refuse and name the episode, unless the lead passes `--preempt-recovery <episode>`;
+       that preempts and converts the lock into this launch's `manual` reservation in one write under the state lock
+       (`generation + 1`), so the pass's next re-validation fails;
+     - an episode lock in `acting:<step>`: refuse; the pass is past its point of no return, and the message says what
+       it did (model switched, or old agent fenced and the successor id when known);
+     - an expired lock: resolve it (IV.A.4), then retry the link once;
+     - `STOP`, or `mode` other than `act`: ignore it as IV.A.4 says, and log that.
+   - **Preempt without a launch.** `ade-quota-recover episode preempt --episode X` sets `state = preempted`, owner
+     `lead:<id>`, with `preempt_lease_minutes`, under the state lock, **only before the point of no return**.
+   - **Points of no return.** Rung 0: `acting:set`, marked just before the `paseo-set-model set` call. Rung 1:
+     `acting:fence`, marked just before the tombstone write (III.A.9 step 3), so a preempt can never strand a `fenced`
+     tombstone without a successor. Preempt, conversion and the mark all run under the state lock, so they are
+     serialized. After the mark the pass finishes the rung or stops at `fence-failed`.
    - A lead that resumes the dead worker itself with a message is safe: under rung 0 it is the same agent, and once
      rung 1 has written the tombstone the send guard refuses the message.
-   - A lead that launches by bare `paseo run` or moves the claim by hand is seen by the label, receipt or claim-owner
-     checks on the pass's next re-check.
-4. **Who wins and how the loser stands down.** The first to hold the lock, or a lead's preempt before the point of
-   no return, wins. If the pass loses, it closes its episode as `preempted`, keeps the latch, acts no further, and
-   sends the lead one line. If the lead loses (after the point of no return), `ade-worker-run` refuses the launch, and
-   the lead uses the pass's successor or model switch. Neither side ever reverses the other's act.
-5. **Tests** (slice 4): the lead re-dispatches first, and the pass only notifies; the lead preempts during the grace
-   window; a preempt after the `set` call is refused; a bare `paseo run` by the lead between two pass re-checks makes
-   the second re-check stand down before the archive.
+   - **Residual window.** A lead that launches by bare `paseo run` or moves the claim by hand takes no lock. The label,
+     cwd, brief and claim-owner checks see it at the pass's next re-check; only such a launch issued between the
+     pass's last snapshot and its `acting:<step>` mark can slip through. Leads launch through `ade-worker-run`
+     (`~/CLAUDE.md` item 26, `Choice.dispatch`), which closes that window.
+4. **Who wins and how the loser stands down.** The first `link()` wins.
+   - The lead's reservation first: the pass cannot create its lock, records `preempted` for the episode once the
+     reservation's receipt or agent appears, keeps the latch, acts no further, and sends the lead one line. If the
+     reservation expires with no receipt and no agent, the pass may try again on its next run.
+   - The pass's lock first: the lead's `ade-worker-run` refuses, unless it preempts before the point of no return.
+     Then the lead wins: the pass's re-validation sees the new `generation` and owner, and it stands down as above.
+   - After the point of no return the lead is refused, and uses the pass's successor or model switch.
+   - Neither side ever reverses the other's act.
+5. **Tests** (slice 4; the lock lifecycle cases are slice 3):
+   - the lead's `ade-worker-run` is in flight (reservation held, no receipt yet, the claim still on the dead agent,
+     a new slice name) when the pass reaches its check: the pass stands down;
+   - the lead re-dispatched first and finished: the pass only notifies;
+   - an agent under another slice name whose cwd or brief names the worktree: the pass stands down;
+   - the pass's own successor and its own `--recover-from` launch are neither competitors nor refused;
+   - the lead preempts during the grace window; `--preempt-recovery` converts the lock and the pass stands down;
+   - a preempt after `acting:set`, or after `acting:fence` (no tombstone written yet), is refused, and no `fenced`
+     tombstone is left without a successor;
+   - a bare `paseo run` between two re-checks makes the second re-check stand down before the tombstone;
+   - with `STOP`, `ade-worker-run` ignores an `open` lock and logs it, and waits out an unexpired `acting:set`.
 
 
 ## V. In time: before the wall
@@ -797,14 +909,14 @@ Every slice ships behind `mode` (IV.H), uses fake Paseo and fake provider errors
 |---|---|---|---|---|---|
 | 1 Classifier | one provider-agnostic table (II.B), reset-date parsing, confidence, rule ids; covers the #1678 gaps (400 credit balance, workspace variant); `ade_subagent_stalls` keeps class `api-error-quota` and adds a `subclass` field (`quota`, `auth`, `unknown`) | new `bin/ade_quota_classify.py`; `bin/pi_defaults.py` (calls it); `bin/ade_subagent_stalls.py`; `docs/subagent-stalls.md` (`:122`); the AGENTS.md subagent-stalls row | fixture per signature in II.B, including the issue #1677 string, the 400 credit-balance and workspace-variant envelopes, a bare 429, an auth 401, a Codex "try again later", a Gemini per-minute vs per-day `QuotaFailure`; `tests/test_subagent_stalls.py:924-927` unchanged | all fixtures green; #1678's tests unchanged | **#1678 merged** |
 | 2 Latch v2 | `until`, `rule`, `episode`; all services; expiry; `known_caps`; #1678's latch under `mode`; no whole-service latch from a bare model (#1679) | `bin/pi_defaults.py`, `bin/route_agent.py`, `bin/ade-progress`, `config/ade.toml`, `docs/pi-defaults.md` | v1 file still reads; malformed blocks all; expiry by fake clock; non-Pi service skipped by `plan`; `mode = off` writes no latch | `route_agent.py plan` JSON names the latched pool under `skipped` | slice 1; #1679 fixed here or before |
-| 3 Observe pass | own sweep step and Linux job; run lock and state lock; episodes and the episode lock CLI (`claim`, `renew`, `precheck`, `takeover`, `preempt`, `release`) with `link()` creation; local-daemon-only detection; detection notice to the lead; resumer coverage read (II.D); audit; kill switch; deduped notices | new `bin/ade-quota-recover`, `bin/ade_quota_recover.py`; `bin/ade-agent-sweep`; `config/ade.toml` (job row) | two passes, one notice; state-lock contention never waits on a running pass; lease expiry and takeover by fake clock; stale generation refused; malformed lock fails closed and pings; claim from another host refused; `STOP` file; uncovered pool re-routes; `error` then `closed` keeps one episode; audit has no raw text | one week of `observe` logs on vps-hub and mac | slices 1, 2 |
-| T Tombstone and fence | `recovery-<agent>.json`; readers in the send guard (tombstone first, by full UUID), `ade-revive`, the shim and hook (`send` and `agent reload`), the succession ledger, `ade-net-resume`; session-guard pending-pause read; the process fence (IV.K) with the required agent-pid tree walk; `unfence` | new `bin/ade_recovery_fence.py` (its own module, so it shares no file with slice 3); `bin/ade_send_guard.py`, `bin/ade-paseo-guard`, `bin/ade-revive`, `bin/ade_lead_succession.py`, `bin/ade-net-resume`, `claude/hooks/archived_send_gate.py`, `docs/archived-send-guard.md` | owner send to a `fenced` agent refused, to a `superseded` one redirected, also when Paseo cannot inspect the target; `ade-revive --allow-any` and `paseo agent reload` refused; IV.K.5 fence fixtures | fixtures green; a manual tombstone on a scratch agent refuses its lead's send | none of 1 to 3 (builds in parallel with 3) |
-| 4 Worker recovery | receipt inputs including `worktree` and `claim_id` (III.A.7); worktree arbitration and `--preempt-recovery` (IV.L); rung 0 through `paseo-set-model` (verify `set` and a turn-starting continue on an `error` agent); rung 1 with `ade-worker-run --recover-from` and the `ade.recovery_episode` / `ade.recovery_fenced` label split; worktree patch; `recover-transfer`; net-resume `superseded`; local workspace kinds only; chain bound | `bin/ade-worker-run`, `bin/ade_no_report.py`, `bin/ade_claims.py`, `bin/ade-net-resume`, `bin/ade_quota_recover.py` | fake daemon: rung 0 switch then continue; `set` refused falls to rung 1; missing receipt input or a primary-checkout `worktree` notifies only; IV.L.5 arbitration cases; rung 1 launches although the old agent carries `ade.recovery_fenced`; a timed-out create is never retried; fence failure stops; second death escalates; recovery mode reuses report and `.done` and always writes a receipt; `worktree` workspace refused | rung 0: one operator-approved canary (a throwaway Pi slice with an injected 402), then `act_rungs = ["0"]`; rung 1: a second canary after 4b | slice 3, slice T |
-| 4b Daemon-side guard check | close the gap `plugins/ade-retired-guard` may leave (IV.J.3): install status on every host, `agent.open.before` coverage of reopen-archived and `paseo agent reload`, optional `ade.recovery_fenced` read | `plugins/ade-retired-guard`, `docs/archived-send-guard.md`; a Paseo fork change only if the hook cannot cover a path (operator yes, order 11; upstream, order 8) | on a scratch agent with `ade.retired=1`: an MCP send, the UI reopen action and `paseo agent reload` are refused or rolled back | live check on each host | slice T |
+| 3 Observe pass | own sweep step and Linux job; run lock and state lock (local reads only; snapshot then re-validate); episodes and the episode lock CLI (`claim`, `renew`, `precheck`, `takeover`, `preempt`, `resolve`, `release`) with `link()` creation, `sha256(realpath)` keys, a lease on every state and terminal states moved to `history/`; local-daemon-only detection; detection notice to the lead; resumer coverage read (II.D); audit; kill switch; deduped notices | new `bin/ade-quota-recover`, `bin/ade_quota_recover.py`; `bin/ade-agent-sweep`; `config/ade.toml` (job row) | two passes, one notice; state-lock contention never waits on a running pass; lease expiry and takeover by fake clock; stale generation refused; malformed lock fails closed and pings; an expired `acting:set` resolved by the model it finds, never repeated; an expired `acting:launch` adopts the labelled successor; an expired `preempted` lock with no launch re-notifies the lead and the watcher, is released, and the episode re-opens after the grace; an expired `manual` reservation is released; every terminal state leaves no lock file and the next `link()` succeeds; claim from another host refused; `STOP` file; uncovered pool re-routes; `error` then `closed` keeps one episode; audit has no raw text | one week of `observe` logs on vps-hub and mac | slices 1, 2 |
+| T Tombstone and fence | `recovery-<agent>.json`; readers in the send guard (tombstone first, by full UUID), `ade-revive`, the shim and hook (`send` and `agent reload`), the succession ledger, `ade-net-resume`; session-guard pending-pause read; the process fence (IV.K) with the required agent-pid tree walk; `unfence` | new `bin/ade_recovery_fence.py` (its own module); `bin/ade-quota-recover` (slice 3's CLI, for the `unfence` verb only, wired after slice 3 lands); `bin/ade_send_guard.py`, `bin/ade-paseo-guard`, `bin/ade-revive`, `bin/ade_lead_succession.py`, `bin/ade-net-resume`, `claude/hooks/archived_send_gate.py`, `docs/archived-send-guard.md` | owner send to a `fenced` agent refused, to a `superseded` one redirected, also when Paseo cannot inspect the target; `ade-revive --allow-any` and `paseo agent reload` refused; IV.K.5 fence fixtures | fixtures green; a manual tombstone on a scratch agent refuses its lead's send | none of 1 to 3 for the readers and the fence (in parallel with 3); slice 3 for the `unfence` verb |
+| 4 Worker recovery | receipt inputs including `worktree` and `claim_id` (III.A.7); worktree arbitration, the `manual` reservation in `ade-worker-run` before `paseo run`, the cwd and brief competitor check, `--preempt-recovery` and the `STOP` / `mode` bypass (IV.L, IV.A.4); rung 0 through `paseo-set-model` (verify `set` and a turn-starting continue on an `error` agent); rung 1 with `ade-worker-run --recover-from` and the `ade.recovery_episode` / `ade.recovery_fenced` label split; worktree patch; `recover-transfer`; net-resume `superseded`; local workspace kinds only; chain bound | `bin/ade-worker-run`, `bin/ade_no_report.py`, `bin/ade_claims.py`, `bin/ade-net-resume`, `bin/ade_quota_recover.py` | fake daemon: rung 0 switch then continue; `set` refused falls to rung 1; missing receipt input or a primary-checkout `worktree` notifies only; IV.L.5 arbitration cases, including the in-flight `ade-worker-run`; `ade-worker-run` with `STOP` ignores a lock and writes the stderr and audit line; rung 1 launches although the old agent carries `ade.recovery_fenced`; a timed-out create is never retried; fence failure stops; second death escalates; recovery mode reuses report and `.done` and always writes a receipt; `worktree` workspace refused | rung 0: one operator-approved canary (a throwaway Pi slice with an injected 402), then `act_rungs = ["0"]`; rung 1: a second canary after 4b | slice 3, slice T |
+| 4b Daemon-side guard check | close the gap `plugins/ade-retired-guard` may leave (IV.J.3): install status on every host, `agent.open.before` coverage of reopen-archived and `paseo agent reload`, optional `ade.recovery_fenced` read, a Linux job for `bin/ade-archive-retired` | `plugins/ade-retired-guard`, `docs/archived-send-guard.md`, `config/ade.toml` (job row); a Paseo fork change only if the hook cannot cover a path (operator yes, order 11; upstream, order 8) | on a scratch agent with `ade.retired=1`: an MCP send, the UI reopen action and `paseo agent reload` are refused or rolled back | live check on each host | slice T |
 | 5 Lead and watcher | rolling checkpoint; non-Pi first-turn adapters; Hermes explicit provider; episode flags and service mode inside the existing `handoff-<predecessor>` transaction; precheck treating any handoff record as in flight; watcher claim flow; worker repoint; watcher pool diversity | `bin/ade_self_session.py`, `docs/self-session.md`, `skills/watch/SKILL.md`, `bin/load-watch` | fake runner: dead Claude lead to Codex successor with first-turn proof; Hermes to Hermes by `hermes-chain`; watcher claims and launches; watcher fences then dies, the pass takes over and launches (the fenced predecessor is not adopted); watcher's create in flight, the pass meets the transaction and adopts; a second handoff for the same predecessor refused; both dead pings | canary on a scratch lead chain, then `roles` gains `"lead"` | slices 3, T, 4b |
 | 6 In-time forecast | burn rate, tiers, worker checkpoint notice, no-thrash rules; then the lead tiers through `lifecycle` | new `bin/ade_quota_forecast.py`; `bin/quota_signals.py`; `bin/ade_quota_recover.py`; then `bin/ade_self_session.py` | V.D fixtures | forecast lines in the pass log match aiuse within one sample for a week | slice 3 for the forecast and worker notices; **slice 5** for the lead tiers (rolling checkpoint) |
 
-Order: 1, 2, 3 in sequence after #1678; T in parallel with 3 (its own module); 4 after 3 and T; 4b after T; 5 after 4b. Slice 6 ships its
+Order: 1, 2, 3 in sequence after #1678; T in parallel with 3 (its own module), except its `unfence` verb, which goes into slice 3's `bin/ade-quota-recover` after 3 lands; 4 after 3 and T; 4b after T; 5 after 4b. Slice 6 ships its
 forecast and worker parts after 3, and its lead part only after 5: both edit `bin/ade_self_session.py`, a merge
 hot spot (docs/parallel-dev.md), so they never run in parallel.
 
