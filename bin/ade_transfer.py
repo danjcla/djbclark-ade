@@ -26,6 +26,7 @@ import os
 import posixpath
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -33,7 +34,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 try:
     import tomllib  # type: ignore[import-not-found]
@@ -455,8 +456,15 @@ class SyncPolicy:
             seen[pat] = None
         return tuple(seen.keys())
 
+    @staticmethod
+    def _norm_rel(rel_path: str) -> str:
+        norm = rel_path.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        return norm.lstrip("/")
+
     def is_build_cache(self, rel_path: str) -> bool:
-        norm = rel_path.replace("\\", "/").lstrip("./")
+        norm = self._norm_rel(rel_path)
         parts = [p for p in norm.split("/") if p]
         for excl in self.cache_excludes:
             if "/" in excl:
@@ -467,7 +475,7 @@ class SyncPolicy:
         return False
 
     def _matches_pattern(self, rel_path: str, pattern: str) -> bool:
-        norm = rel_path.replace("\\", "/").lstrip("./")
+        norm = self._norm_rel(rel_path)
         parts = [p for p in norm.split("/") if p]
         name = parts[-1] if parts else norm
         if pattern.startswith("~/"):
@@ -486,7 +494,7 @@ class SyncPolicy:
         return any(fnmatch.fnmatchcase(seg, pattern) for seg in parts) or fnmatch.fnmatchcase(name, pattern)
 
     def is_secret_denied(self, rel_path: str) -> Tuple[bool, Optional[str]]:
-        norm = rel_path.replace("\\", "/").lstrip("./")
+        norm = self._norm_rel(rel_path)
         # Check explicit allow exceptions (such as .env.example, *.pub) ONLY against .env.* / *.pub-compatible rules.
         allowed = any(self._matches_pattern(norm, pat) for pat in self.secret_allow_patterns)
         for pat in self.fleet_deny_patterns:
@@ -763,6 +771,106 @@ def _replace_prefix(value: str, old_prefix: str, new_prefix: str) -> Optional[st
     return None
 
 
+def _replace_prefix_mappings(value: str, mappings: Sequence[Tuple[str, str]]) -> Optional[str]:
+    for old_prefix, new_prefix in mappings:
+        replaced = _replace_prefix(value, old_prefix, new_prefix)
+        if replaced is not None:
+            return replaced
+    return None
+
+
+def _normalize_path_mappings(
+    old_root: Optional[str],
+    new_root: Optional[str],
+    path_mappings: Optional[Sequence[Tuple[str, str]]],
+) -> List[Tuple[str, str]]:
+    pairs: List[Tuple[str, str]] = []
+    seen: Dict[str, str] = {}
+    if path_mappings is not None:
+        for old_p, new_p in path_mappings:
+            o_norm = validate_abs_path(old_p, "old_prefix")
+            n_norm = validate_abs_path(new_p, "new_prefix")
+            if o_norm in seen and seen[o_norm] != n_norm:
+                raise TransferValidationError(f"conflicting path mapping for {o_norm!r}")
+            seen[o_norm] = n_norm
+        pairs = sorted(seen.items(), key=lambda kv: len(kv[0]), reverse=True)
+    if old_root and new_root:
+        o_norm = validate_abs_path(old_root, "old_root")
+        n_norm = validate_abs_path(new_root, "new_root")
+        if o_norm not in seen:
+            pairs.append((o_norm, n_norm))
+    if not pairs:
+        raise TransferValidationError("at least one path mapping is required")
+    return pairs
+
+
+def collect_workspace_mappings(
+    manifest: Mapping[str, Any],
+    dest_root: str,
+) -> List[Dict[str, str]]:
+    """Extract validated manifest (source_cwd, destination_cwd) workspace mappings."""
+    dst_root_norm = validate_abs_path(dest_root, "dest_root")
+    workspaces = manifest.get("workspaces")
+    if not isinstance(workspaces, list) or not workspaces:
+        raise TransferValidationError("transfer-plan manifest must contain at least one workspace")
+
+    out: List[Dict[str, str]] = []
+    seen_dests: set[str] = set()
+    seen_labels: set[str] = set()
+    for idx, ws in enumerate(workspaces):
+        if not isinstance(ws, dict):
+            raise TransferValidationError(f"manifest workspace entry #{idx} must be a JSON object")
+        src_raw = ws.get("source_cwd") or ws.get("cwd")
+        dst_raw = ws.get("destination_cwd")
+        if not isinstance(src_raw, str) or not src_raw:
+            raise TransferValidationError(f"manifest workspace entry #{idx} missing source_cwd/cwd")
+        if not isinstance(dst_raw, str) or not dst_raw:
+            raise TransferValidationError(f"manifest workspace entry #{idx} missing destination_cwd")
+        src_norm = validate_abs_path(src_raw, "source_cwd")
+        dst_norm = validate_abs_path(dst_raw, "destination_cwd")
+        if dst_norm != dst_root_norm and not dst_norm.startswith(dst_root_norm.rstrip("/") + "/"):
+            raise TransferValidationError(
+                f"manifest destination_cwd {dst_norm!r} escapes dest_root {dst_root_norm!r}"
+            )
+        if dst_norm in seen_dests:
+            raise TransferValidationError(f"duplicate manifest destination_cwd: {dst_norm!r}")
+        seen_dests.add(dst_norm)
+        label = str(ws.get("source_workspace_id") or ws.get("repo") or f"ws-{idx}")
+        if label in seen_labels:
+            label = f"{label}-{idx}"
+        seen_labels.add(label)
+        out.append({
+            "label": label,
+            "source_cwd": src_norm,
+            "destination_cwd": dst_norm,
+        })
+    return out
+
+
+def _ordered_path_mappings(
+    workspaces: Sequence[Mapping[str, str]],
+    *,
+    source_root: Optional[str] = None,
+    dest_root: Optional[str] = None,
+) -> List[Tuple[str, str]]:
+    pairs = [(str(w["source_cwd"]), str(w["destination_cwd"])) for w in workspaces]
+    return _normalize_path_mappings(source_root, dest_root, pairs)
+
+
+def _resolve_scan_dirs(root: Path, scan_dirs: Optional[Sequence[Path]]) -> List[Path]:
+    if scan_dirs is None:
+        return [root]
+    resolved: List[Path] = []
+    for raw in scan_dirs:
+        p = Path(validate_abs_path(str(raw), "scan_dir"))
+        _assert_not_symlink(p, "scan_dir")
+        if not p.is_dir():
+            raise TransferValidationError(f"destination workspace directory does not exist: {p}")
+        _ensure_within(p, root, "destination workspace")
+        resolved.append(p)
+    return resolved
+
+
 def _ensure_within(target: Path, boundary: Path, label: str) -> None:
     try:
         target.resolve().relative_to(boundary.resolve())
@@ -776,83 +884,86 @@ def rewrite_git_pointers(
     new_root: str,
     *,
     dry_run: bool = False,
+    path_mappings: Optional[Sequence[Tuple[str, str]]] = None,
+    scan_dirs: Optional[Sequence[Path]] = None,
 ) -> Dict[str, Any]:
     """Rewrite linked-worktree ``.git`` files and ``.git/worktrees/*/gitdir`` pointers safely."""
     root = Path(validate_abs_path(str(dest_root), "dest_root"))
-    old_norm = validate_abs_path(old_root, "old_root")
-    new_norm = validate_abs_path(new_root, "new_root")
+    mappings = _normalize_path_mappings(old_root, new_root, path_mappings)
     if not root.is_dir():
         raise TransferValidationError(f"destination root does not exist: {root}")
+    targets = _resolve_scan_dirs(root, scan_dirs)
 
     rewritten: List[Dict[str, str]] = []
     unchanged = 0
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        current_dir = Path(dirpath)
-        # 1. Linked worktree `.git` pointer files (`gitdir: <path>`)
-        if ".git" in filenames:
-            dot_git = current_dir / ".git"
-            _assert_not_symlink(dot_git, ".git pointer file")
-            _ensure_within(dot_git, root, ".git pointer")
-            raw = dot_git.read_text(encoding="utf-8")
-            lines = raw.splitlines(keepends=True)
-            if lines and lines[0].startswith("gitdir:"):
-                raw_target = lines[0][len("gitdir:"):].strip()
-                if os.path.isabs(raw_target):
-                    if ".." in Path(raw_target).parts:
-                        raise TransferValidationError(f"path traversal in .git gitdir pointer: {dot_git}")
-                else:
-                    _ensure_within(current_dir / raw_target, root, ".git relative gitdir")
-                replaced = _replace_prefix(raw_target, old_norm, new_norm)
-                if replaced is not None and replaced != raw_target:
-                    ending = "\n" if lines[0].endswith("\n") else ""
-                    new_text = f"gitdir: {replaced}{ending}" + "".join(lines[1:])
-                    if not dry_run:
-                        mode = stat.S_IMODE(os.lstat(dot_git).st_mode)
-                        atomic_write_bytes(dot_git, new_text.encode("utf-8"), mode=mode)
-                    rewritten.append({
-                        "file": str(dot_git),
-                        "kind": "dot_git",
-                        "before": raw_target,
-                        "after": replaced,
-                    })
-                else:
-                    unchanged += 1
+    for scan_base in targets:
+        for dirpath, dirnames, filenames in os.walk(scan_base, followlinks=False):
+            current_dir = Path(dirpath)
+            # 1. Linked worktree `.git` pointer files (`gitdir: <path>`)
+            if ".git" in filenames:
+                dot_git = current_dir / ".git"
+                _assert_not_symlink(dot_git, ".git pointer file")
+                _ensure_within(dot_git, root, ".git pointer")
+                raw = dot_git.read_text(encoding="utf-8")
+                lines = raw.splitlines(keepends=True)
+                if lines and lines[0].startswith("gitdir:"):
+                    raw_target = lines[0][len("gitdir:"):].strip()
+                    if os.path.isabs(raw_target):
+                        if ".." in Path(raw_target).parts:
+                            raise TransferValidationError(f"path traversal in .git gitdir pointer: {dot_git}")
+                    else:
+                        _ensure_within(current_dir / raw_target, root, ".git relative gitdir")
+                    replaced = _replace_prefix_mappings(raw_target, mappings)
+                    if replaced is not None and replaced != raw_target:
+                        ending = "\n" if lines[0].endswith("\n") else ""
+                        new_text = f"gitdir: {replaced}{ending}" + "".join(lines[1:])
+                        if not dry_run:
+                            mode = stat.S_IMODE(os.lstat(dot_git).st_mode)
+                            atomic_write_bytes(dot_git, new_text.encode("utf-8"), mode=mode)
+                        rewritten.append({
+                            "file": str(dot_git),
+                            "kind": "dot_git",
+                            "before": raw_target,
+                            "after": replaced,
+                        })
+                    else:
+                        unchanged += 1
 
-        # 2. Common `.git/worktrees/<name>/gitdir` (and absolute `commondir` if any)
-        if ".git" in dirnames:
-            wt_root = current_dir / ".git" / "worktrees"
-            if wt_root.is_dir() and not wt_root.is_symlink():
-                for entry in sorted(wt_root.iterdir()):
-                    if not entry.is_dir() or entry.is_symlink():
-                        continue
-                    for fname in ("gitdir", "commondir"):
-                        ptr = entry / fname
-                        if not ptr.exists():
+            # 2. Common `.git/worktrees/<name>/gitdir` (and absolute `commondir` if any)
+            if ".git" in dirnames:
+                wt_root = current_dir / ".git" / "worktrees"
+                if wt_root.is_dir() and not wt_root.is_symlink():
+                    for entry in sorted(wt_root.iterdir()):
+                        if not entry.is_dir() or entry.is_symlink():
                             continue
-                        _assert_not_symlink(ptr, f".git/worktrees/{entry.name}/{fname}")
-                        _ensure_within(ptr, root, f"worktree {fname}")
-                        raw = ptr.read_text(encoding="utf-8")
-                        stripped = raw.strip()
-                        if os.path.isabs(stripped):
-                            if ".." in Path(stripped).parts:
-                                raise TransferValidationError(f"path traversal in {ptr}: {stripped!r}")
-                            replaced = _replace_prefix(stripped, old_norm, new_norm)
-                            if replaced is not None and replaced != stripped:
-                                new_text = replaced + ("\n" if raw.endswith("\n") else "")
-                                if not dry_run:
-                                    mode = stat.S_IMODE(os.lstat(ptr).st_mode)
-                                    atomic_write_bytes(ptr, new_text.encode("utf-8"), mode=mode)
-                                rewritten.append({
-                                    "file": str(ptr),
-                                    "kind": f"worktree_{fname}",
-                                    "before": stripped,
-                                    "after": replaced,
-                                })
+                        for fname in ("gitdir", "commondir"):
+                            ptr = entry / fname
+                            if not ptr.exists():
+                                continue
+                            _assert_not_symlink(ptr, f".git/worktrees/{entry.name}/{fname}")
+                            _ensure_within(ptr, root, f"worktree {fname}")
+                            raw = ptr.read_text(encoding="utf-8")
+                            stripped = raw.strip()
+                            if os.path.isabs(stripped):
+                                if ".." in Path(stripped).parts:
+                                    raise TransferValidationError(f"path traversal in {ptr}: {stripped!r}")
+                                replaced = _replace_prefix_mappings(stripped, mappings)
+                                if replaced is not None and replaced != stripped:
+                                    new_text = replaced + ("\n" if raw.endswith("\n") else "")
+                                    if not dry_run:
+                                        mode = stat.S_IMODE(os.lstat(ptr).st_mode)
+                                        atomic_write_bytes(ptr, new_text.encode("utf-8"), mode=mode)
+                                    rewritten.append({
+                                        "file": str(ptr),
+                                        "kind": f"worktree_{fname}",
+                                        "before": stripped,
+                                        "after": replaced,
+                                    })
+                                else:
+                                    unchanged += 1
                             else:
                                 unchanged += 1
-                        else:
-                            unchanged += 1
 
     return {"rewritten": rewritten, "unchanged": unchanged, "dry_run": dry_run}
 
@@ -863,59 +974,62 @@ def rewrite_hook_shebangs(
     new_root: str,
     *,
     dry_run: bool = False,
+    path_mappings: Optional[Sequence[Tuple[str, str]]] = None,
+    scan_dirs: Optional[Sequence[Path]] = None,
 ) -> Dict[str, Any]:
     """Migrate hardcoded bash hook shebangs to ``#!/usr/bin/env bash`` and rewrite old_root prefixes."""
     root = Path(validate_abs_path(str(dest_root), "dest_root"))
-    old_norm = validate_abs_path(old_root, "old_root")
-    new_norm = validate_abs_path(new_root, "new_root")
+    mappings = _normalize_path_mappings(old_root, new_root, path_mappings)
     if not root.is_dir():
         raise TransferValidationError(f"destination root does not exist: {root}")
+    targets = _resolve_scan_dirs(root, scan_dirs)
 
     rewritten: List[Dict[str, str]] = []
     scanned = 0
-    for dirpath, dirnames, _filenames in os.walk(root, followlinks=False):
-        if ".git" not in dirnames:
-            continue
-        hooks_dir = Path(dirpath) / ".git" / "hooks"
-        if not hooks_dir.is_dir() or hooks_dir.is_symlink():
-            continue
-        for hook in sorted(hooks_dir.iterdir()):
-            if hook.name.endswith(".sample") or hook.is_symlink() or not hook.is_file():
+    for scan_base in targets:
+        for dirpath, dirnames, _filenames in os.walk(scan_base, followlinks=False):
+            if ".git" not in dirnames:
                 continue
-            _ensure_within(hook, root, "git hook")
-            raw_bytes = hook.read_bytes()
-            if b"\x00" in raw_bytes or not raw_bytes.startswith(b"#!"):
+            hooks_dir = Path(dirpath) / ".git" / "hooks"
+            if not hooks_dir.is_dir() or hooks_dir.is_symlink():
                 continue
-            scanned += 1
-            newline_idx = raw_bytes.find(b"\n")
-            first_bytes = raw_bytes if newline_idx == -1 else raw_bytes[:newline_idx]
-            rest_bytes = b"" if newline_idx == -1 else raw_bytes[newline_idx:]
-            try:
-                first_line = first_bytes.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            shebang_body = first_line[2:].strip()
-            tokens = shebang_body.split(None, 1)
-            if not tokens:
-                continue
-            interp = tokens[0]
-            trailing = (" " + tokens[1]) if len(tokens) > 1 else ""
-            new_first: Optional[str] = None
-            if interp in _BASH_SHEBANG_TARGETS:
-                new_first = f"#!/usr/bin/env bash{trailing}"
-            else:
-                replaced = _replace_prefix(interp, old_norm, new_norm)
-                if replaced is not None and replaced != interp:
-                    new_first = f"#!{replaced}{trailing}"
-            if new_first is not None and new_first != first_line:
-                if not dry_run:
-                    mode = stat.S_IMODE(os.lstat(hook).st_mode)
-                    atomic_write_bytes(hook, new_first.encode("utf-8") + rest_bytes, mode=mode)
-                rewritten.append({
-                    "file": str(hook),
-                    "before": first_line,
-                    "after": new_first,
-                })
+            for hook in sorted(hooks_dir.iterdir()):
+                if hook.name.endswith(".sample") or hook.is_symlink() or not hook.is_file():
+                    continue
+                _ensure_within(hook, root, "git hook")
+                raw_bytes = hook.read_bytes()
+                if b"\x00" in raw_bytes or not raw_bytes.startswith(b"#!"):
+                    continue
+                scanned += 1
+                newline_idx = raw_bytes.find(b"\n")
+                first_bytes = raw_bytes if newline_idx == -1 else raw_bytes[:newline_idx]
+                rest_bytes = b"" if newline_idx == -1 else raw_bytes[newline_idx:]
+                try:
+                    first_line = first_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                shebang_body = first_line[2:].strip()
+                tokens = shebang_body.split(None, 1)
+                if not tokens:
+                    continue
+                interp = tokens[0]
+                trailing = (" " + tokens[1]) if len(tokens) > 1 else ""
+                new_first: Optional[str] = None
+                if interp in _BASH_SHEBANG_TARGETS:
+                    new_first = f"#!/usr/bin/env bash{trailing}"
+                else:
+                    replaced = _replace_prefix_mappings(interp, mappings)
+                    if replaced is not None and replaced != interp:
+                        new_first = f"#!{replaced}{trailing}"
+                if new_first is not None and new_first != first_line:
+                    if not dry_run:
+                        mode = stat.S_IMODE(os.lstat(hook).st_mode)
+                        atomic_write_bytes(hook, new_first.encode("utf-8") + rest_bytes, mode=mode)
+                    rewritten.append({
+                        "file": str(hook),
+                        "before": first_line,
+                        "after": new_first,
+                    })
 
     return {"rewritten": rewritten, "scanned": scanned, "dry_run": dry_run}
 
@@ -948,46 +1062,100 @@ def rewrite_symlinks(
     new_root: str,
     *,
     dry_run: bool = False,
+    path_mappings: Optional[Sequence[Tuple[str, str]]] = None,
+    scan_dirs: Optional[Sequence[Path]] = None,
 ) -> Dict[str, Any]:
-    """Rewrite absolute symlinks pointing under old_root -> new_root and refuse escaping symlinks."""
+    """Rewrite absolute symlinks pointing under old_root/source_cwd -> dest_cwd and refuse escaping symlinks."""
     root = Path(validate_abs_path(str(dest_root), "dest_root"))
-    old_norm = validate_abs_path(old_root, "old_root")
-    new_norm = validate_abs_path(new_root, "new_root")
+    mappings = _normalize_path_mappings(old_root, new_root, path_mappings)
     real_root = root.resolve()
     if not root.is_dir():
         raise TransferValidationError(f"destination root does not exist: {root}")
+    targets = _resolve_scan_dirs(root, scan_dirs)
 
     rewritten: List[Dict[str, str]] = []
     verified = 0
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        entries = list(sorted(dirnames)) + list(sorted(filenames))
-        for name in entries:
-            cand = Path(dirpath) / name
-            if not cand.is_symlink():
-                continue
-            target = os.readlink(cand)
-            if os.path.isabs(target):
-                if ".." in Path(target).parts:
-                    raise TransferValidationError(f"refusing symlink with path traversal: {cand} -> {target!r}")
-                replaced = _replace_prefix(target, old_norm, new_norm)
-                if replaced is not None and replaced != target:
-                    if not dry_run:
-                        _atomic_replace_symlink(cand, replaced)
-                    rewritten.append({"link": str(cand), "before": target, "after": replaced})
+    for scan_base in targets:
+        for dirpath, dirnames, filenames in os.walk(scan_base, followlinks=False):
+            entries = list(sorted(dirnames)) + list(sorted(filenames))
+            for name in entries:
+                cand = Path(dirpath) / name
+                if not cand.is_symlink():
+                    continue
+                target = os.readlink(cand)
+                if os.path.isabs(target):
+                    if ".." in Path(target).parts:
+                        raise TransferValidationError(f"refusing symlink with path traversal: {cand} -> {target!r}")
+                    replaced = _replace_prefix_mappings(target, mappings)
+                    if replaced is not None and replaced != target:
+                        if not dry_run:
+                            _atomic_replace_symlink(cand, replaced)
+                        rewritten.append({"link": str(cand), "before": target, "after": replaced})
+                    else:
+                        verified += 1
                 else:
+                    resolved = (cand.parent / target).resolve()
+                    try:
+                        resolved.relative_to(real_root)
+                    except ValueError as exc:
+                        raise TransferValidationError(
+                            f"refusing relative symlink escaping destination root: {cand} -> {target!r}"
+                        ) from exc
                     verified += 1
-            else:
-                resolved = (cand.parent / target).resolve()
-                try:
-                    resolved.relative_to(real_root)
-                except ValueError as exc:
-                    raise TransferValidationError(
-                        f"refusing relative symlink escaping destination root: {cand} -> {target!r}"
-                    ) from exc
-                verified += 1
 
     return {"rewritten": rewritten, "verified": verified, "dry_run": dry_run}
+
+
+def rewrite_destination_workspaces(
+    dest_root: Path,
+    workspaces: Sequence[Mapping[str, str]],
+    *,
+    source_root: Optional[str] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Run pointer, hook-shebang, and symlink rewrites across mapped destination workspaces."""
+    root_norm = validate_abs_path(str(dest_root), "dest_root")
+    root = Path(root_norm)
+    if not workspaces:
+        raise TransferValidationError("rewrite_destination_workspaces requires at least one workspace mapping")
+    validated = collect_workspace_mappings({"workspaces": list(workspaces)}, root_norm)
+    mappings = _ordered_path_mappings(validated, source_root=source_root, dest_root=root_norm)
+    scan_dirs = [Path(w["destination_cwd"]) for w in validated]
+    fallback_old = validate_abs_path(source_root, "source_root") if source_root else mappings[-1][0]
+
+    ptr_report = rewrite_git_pointers(
+        root,
+        fallback_old,
+        root_norm,
+        dry_run=dry_run,
+        path_mappings=mappings,
+        scan_dirs=scan_dirs,
+    )
+    hook_report = rewrite_hook_shebangs(
+        root,
+        fallback_old,
+        root_norm,
+        dry_run=dry_run,
+        path_mappings=mappings,
+        scan_dirs=scan_dirs,
+    )
+    sym_report = rewrite_symlinks(
+        root,
+        fallback_old,
+        root_norm,
+        dry_run=dry_run,
+        path_mappings=mappings,
+        scan_dirs=scan_dirs,
+    )
+    return {
+        "ok": True,
+        "dest_root": root_norm,
+        "workspace_count": len(validated),
+        "pointers": ptr_report,
+        "hooks": hook_report,
+        "symlinks": sym_report,
+    }
 
 
 def read_git_head(repo_path: Path, *, git_bin: str = "git", timeout_s: int = 30) -> str:
@@ -1070,10 +1238,15 @@ def _rewrite_cwd_value(
     new_cwd: str,
     old_root: Optional[str],
     new_root: Optional[str],
+    path_mappings: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> Tuple[str, bool]:
     replaced = _replace_prefix(value, old_cwd, new_cwd)
     if replaced is not None:
         return replaced, replaced != value
+    if path_mappings:
+        replaced_map = _replace_prefix_mappings(value, path_mappings)
+        if replaced_map is not None:
+            return replaced_map, replaced_map != value
     if old_root and new_root:
         replaced_root = _replace_prefix(value, old_root, new_root)
         if replaced_root is not None:
@@ -1087,24 +1260,25 @@ def _rewrite_obj_cwds(
     new_cwd: str,
     old_root: Optional[str],
     new_root: Optional[str],
+    path_mappings: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> Tuple[Any, bool]:
     changed = False
     if isinstance(obj, dict):
         out: Dict[str, Any] = {}
         for k, v in obj.items():
             if k == "cwd" and isinstance(v, str) and v.startswith("/"):
-                new_v, did = _rewrite_cwd_value(v, old_cwd, new_cwd, old_root, new_root)
+                new_v, did = _rewrite_cwd_value(v, old_cwd, new_cwd, old_root, new_root, path_mappings)
                 out[k] = new_v
                 changed = changed or did
             else:
-                new_v, did = _rewrite_obj_cwds(v, old_cwd, new_cwd, old_root, new_root)
+                new_v, did = _rewrite_obj_cwds(v, old_cwd, new_cwd, old_root, new_root, path_mappings)
                 out[k] = new_v
                 changed = changed or did
         return out, changed
     if isinstance(obj, list):
         out_list: List[Any] = []
         for item in obj:
-            new_item, did = _rewrite_obj_cwds(item, old_cwd, new_cwd, old_root, new_root)
+            new_item, did = _rewrite_obj_cwds(item, old_cwd, new_cwd, old_root, new_root, path_mappings)
             out_list.append(new_item)
             changed = changed or did
         return out_list, changed
@@ -1119,6 +1293,7 @@ def rewrite_transcript_jsonl(
     *,
     old_root: Optional[str] = None,
     new_root: Optional[str] = None,
+    path_mappings: Optional[Sequence[Tuple[str, str]]] = None,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     """Rewrite ``cwd`` fields in a provider JSONL transcript atomically; fail closed on malformed JSON."""
@@ -1148,7 +1323,7 @@ def rewrite_transcript_jsonl(
             raise TransferError(f"malformed JSON in transcript {src} line {idx}: {exc}") from exc
         if not isinstance(record, dict):
             raise TransferError(f"transcript {src} line {idx} is not a JSON object")
-        updated, did_change = _rewrite_obj_cwds(record, old_c, new_c, old_r, new_r)
+        updated, did_change = _rewrite_obj_cwds(record, old_c, new_c, old_r, new_r, path_mappings)
         if did_change:
             lines_rewritten += 1
         out_lines.append(json.dumps(updated, ensure_ascii=False, separators=(",", ":")))
@@ -1177,6 +1352,7 @@ def stage_claude_transcript(
     *,
     old_root: Optional[str] = None,
     new_root: Optional[str] = None,
+    path_mappings: Optional[Sequence[Tuple[str, str]]] = None,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
     """Rewrite a Claude transcript JSONL into its destination sanitized project-slug directory."""
@@ -1195,6 +1371,7 @@ def stage_claude_transcript(
         new_cwd,
         old_root=old_root,
         new_root=new_root,
+        path_mappings=path_mappings,
         dry_run=dry_run,
     )
     result["old_slug"] = old_slug
@@ -1282,14 +1459,24 @@ class ToolPaths:
     ade_coord: str
     ade_lead_of: str
     ade_send_guard: str
+    ade_transfer: str
+    paseo_bin: str
     git_bin: str
     rsync_bin: str
     ssh_bin: str
     import_cmd: Optional[str] = None
     retire_cmd: Optional[str] = None
     dest_head_cmd: Optional[str] = None
+    dest_cmd: Optional[str] = None
+    dest_ssh: Optional[str] = None
+    dest_ade_root: Optional[str] = None
     fleet_config: Optional[Path] = None
     secret_deny_policy: Optional[Path] = None
+    explicit_tools: FrozenSet[str] = frozenset()
+
+    @property
+    def paseo_bin_explicit(self) -> bool:
+        return "paseo" in self.explicit_tools
 
 
 def resolve_tool_paths(
@@ -1298,13 +1485,18 @@ def resolve_tool_paths(
 ) -> ToolPaths:
     source = os.environ if env is None else env
     bdir = _bin_dir()
+    explicit: set[str] = set()
 
-    def _pick(attr: str, env_key: str, default: Optional[str]) -> Optional[str]:
+    def _pick(attr: str, env_key: str, default: Optional[str], logical_name: Optional[str] = None) -> Optional[str]:
         val = getattr(args, attr, None) if args is not None else None
         if val:
+            if logical_name:
+                explicit.add(logical_name)
             return str(val)
         from_env = (source.get(env_key) or "").strip()
         if from_env:
+            if logical_name:
+                explicit.add(logical_name)
             return from_env
         return default
 
@@ -1312,20 +1504,26 @@ def resolve_tool_paths(
     secret_raw = _pick("secret_deny_policy", "ADE_TRANSFER_SECRET_DENY_POLICY", None)
 
     return ToolPaths(
-        ade_host_parity=_pick("ade_host_parity", "ADE_TRANSFER_HOST_PARITY_BIN", str(bdir / "ade-host-parity")) or "",
-        ade_tell_all_local=_pick("ade_tell_all_local", "ADE_TRANSFER_TELL_ALL_BIN", str(bdir / "ade-tell-all-local")) or "",
-        paseo_set_model=_pick("paseo_set_model", "ADE_TRANSFER_PASEO_SET_MODEL_BIN", str(bdir / "paseo-set-model")) or "",
-        ade_coord=_pick("ade_coord", "ADE_TRANSFER_COORD_BIN", str(bdir / "ade-coord")) or "",
-        ade_lead_of=_pick("ade_lead_of", "ADE_TRANSFER_LEAD_OF_BIN", str(bdir / "ade-lead-of")) or "",
-        ade_send_guard=_pick("ade_send_guard", "ADE_TRANSFER_SEND_GUARD_BIN", str(bdir / "ade_send_guard.py")) or "",
-        git_bin=_pick("git_bin", "ADE_TRANSFER_GIT_BIN", shutil.which("git") or "git") or "git",
-        rsync_bin=_pick("rsync_bin", "ADE_TRANSFER_RSYNC_BIN", shutil.which("rsync") or "rsync") or "rsync",
-        ssh_bin=_pick("ssh_bin", "ADE_TRANSFER_SSH_BIN", shutil.which("ssh") or "ssh") or "ssh",
+        ade_host_parity=_pick("ade_host_parity", "ADE_TRANSFER_HOST_PARITY_BIN", str(bdir / "ade-host-parity"), "ade-host-parity") or "",
+        ade_tell_all_local=_pick("ade_tell_all_local", "ADE_TRANSFER_TELL_ALL_BIN", str(bdir / "ade-tell-all-local"), "ade-tell-all-local") or "",
+        paseo_set_model=_pick("paseo_set_model", "ADE_TRANSFER_PASEO_SET_MODEL_BIN", str(bdir / "paseo-set-model"), "paseo-set-model") or "",
+        ade_coord=_pick("ade_coord", "ADE_TRANSFER_COORD_BIN", str(bdir / "ade-coord"), "ade-coord") or "",
+        ade_lead_of=_pick("ade_lead_of", "ADE_TRANSFER_LEAD_OF_BIN", str(bdir / "ade-lead-of"), "ade-lead-of") or "",
+        ade_send_guard=_pick("ade_send_guard", "ADE_TRANSFER_SEND_GUARD_BIN", str(bdir / "ade_send_guard.py"), "ade-send-guard") or "",
+        ade_transfer=_pick("ade_transfer", "ADE_TRANSFER_BIN", str(bdir / "ade-transfer"), "ade-transfer") or "",
+        paseo_bin=_pick("paseo_bin", "ADE_TRANSFER_PASEO_BIN", shutil.which("paseo") or "paseo", "paseo") or "paseo",
+        git_bin=_pick("git_bin", "ADE_TRANSFER_GIT_BIN", shutil.which("git") or "git", "git") or "git",
+        rsync_bin=_pick("rsync_bin", "ADE_TRANSFER_RSYNC_BIN", shutil.which("rsync") or "rsync", "rsync") or "rsync",
+        ssh_bin=_pick("ssh_bin", "ADE_TRANSFER_SSH_BIN", shutil.which("ssh") or "ssh", "ssh") or "ssh",
         import_cmd=_pick("import_cmd", "ADE_TRANSFER_IMPORT_BIN", None),
         retire_cmd=_pick("retire_cmd", "ADE_TRANSFER_RETIRE_BIN", None),
         dest_head_cmd=_pick("dest_head_cmd", "ADE_TRANSFER_DEST_HEAD_BIN", None),
+        dest_cmd=_pick("dest_cmd", "ADE_TRANSFER_DEST_CMD", None),
+        dest_ssh=_pick("dest_ssh", "ADE_TRANSFER_DEST_SSH", None),
+        dest_ade_root=_pick("dest_ade_root", "ADE_TRANSFER_DEST_ADE_ROOT", None),
         fleet_config=Path(fleet_raw) if fleet_raw else None,
         secret_deny_policy=Path(secret_raw) if secret_raw else None,
+        explicit_tools=frozenset(explicit),
     )
 
 
@@ -1381,6 +1579,184 @@ def _parse_json_stdout(proc: subprocess.CompletedProcess, label: str) -> Any:  #
         raise TransferError(f"{label} produced invalid JSON: {exc}") from exc
 
 
+@dataclass(frozen=True)
+class DestinationTransport:
+    """Explicit transport for destination-local primitives (parity, rewrites, HEAD, transfer-rebind)."""
+
+    kind: str  # "dest_cmd" | "ssh" | "local" | "none"
+    dest_host: str
+    tools: ToolPaths
+    dest_cmd: Optional[str] = None
+    dest_ssh: Optional[str] = None
+    dest_ade_root: Optional[str] = None
+
+    @property
+    def is_configured(self) -> bool:
+        return self.kind != "none"
+
+    def resolve_tool(self, tool_name: str) -> str:
+        ade_tools = {
+            "ade-host-parity": self.tools.ade_host_parity,
+            "ade-tell-all-local": self.tools.ade_tell_all_local,
+            "ade-transfer": self.tools.ade_transfer,
+        }
+        other_tools = {
+            "git": self.tools.git_bin,
+            "paseo": self.tools.paseo_bin,
+        }
+        if self.dest_ade_root and tool_name in ade_tools:
+            return posixpath.join(self.dest_ade_root.rstrip("/"), "bin", tool_name)
+        if self.kind == "ssh":
+            if tool_name in self.tools.explicit_tools:
+                return ade_tools.get(tool_name) or other_tools.get(tool_name) or tool_name
+            return tool_name
+        if tool_name in ade_tools:
+            return ade_tools[tool_name]
+        if tool_name in other_tools:
+            return other_tools[tool_name]
+        return tool_name
+
+    def build_argv(self, remote_argv: Sequence[str], *, operation: str = "destination command") -> List[str]:
+        cmd = list(remote_argv)
+        if not cmd:
+            raise TransferValidationError("empty destination command argv")
+        if self.kind == "local":
+            return cmd
+        if self.kind == "dest_cmd":
+            if not self.dest_cmd:
+                raise TransferValidationError("dest_cmd transport missing executable")
+            return _command_argv(self.dest_cmd, "--dest-host", self.dest_host, "--", *cmd)
+        if self.kind == "ssh":
+            if not self.dest_ssh:
+                raise TransferValidationError("ssh transport missing --dest-ssh target")
+            target = validate_host_or_server(self.dest_ssh, "--dest-ssh")
+            quoted_cmd = " ".join(shlex.quote(arg) for arg in cmd)
+            return [self.tools.ssh_bin, "-o", "BatchMode=yes", "--", target, quoted_cmd]
+        raise TransferError(
+            f"refusing to execute destination-local {operation} on source host for remote destination "
+            f"{self.dest_host!r}: configure an explicit destination transport (--dest-ssh, --dest-cmd, or --local-dest)"
+        )
+
+    def run(
+        self,
+        remote_argv: Sequence[str],
+        *,
+        operation: str = "destination command",
+        stdin_text: Optional[str] = None,
+        timeout_s: int = DEFAULT_TIMEOUT_S,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> subprocess.CompletedProcess:  # type: ignore[type-arg]
+        argv = self.build_argv(remote_argv, operation=operation)
+        return run_tool(argv, stdin_text=stdin_text, timeout_s=timeout_s, env=env)
+
+
+def resolve_destination_transport(cfg: "TransferConfig") -> DestinationTransport:
+    """Resolve the explicit destination transport, failing closed (kind='none') if unconfigured for remote dest."""
+    dest_cmd = cfg.dest_cmd or cfg.tools.dest_cmd
+    dest_ssh = cfg.dest_ssh or cfg.tools.dest_ssh
+    dest_ade_root = cfg.dest_ade_root or cfg.tools.dest_ade_root
+    if dest_ade_root is not None:
+        dest_ade_root = validate_abs_path(dest_ade_root, "--dest-ade-root")
+    if dest_cmd and dest_ssh:
+        raise TransferValidationError("cannot combine --dest-cmd and --dest-ssh")
+    if cfg.local_dest and (dest_cmd or dest_ssh):
+        raise TransferValidationError("cannot combine --local-dest with --dest-cmd or --dest-ssh")
+    if dest_cmd:
+        return DestinationTransport(
+            kind="dest_cmd",
+            dest_host=cfg.dest_host,
+            tools=cfg.tools,
+            dest_cmd=dest_cmd,
+            dest_ade_root=dest_ade_root,
+        )
+    if dest_ssh:
+        return DestinationTransport(
+            kind="ssh",
+            dest_host=cfg.dest_host,
+            tools=cfg.tools,
+            dest_ssh=validate_host_or_server(dest_ssh, "--dest-ssh"),
+            dest_ade_root=dest_ade_root,
+        )
+    if cfg.local_dest or cfg.source_host == cfg.dest_host:
+        return DestinationTransport(
+            kind="local",
+            dest_host=cfg.dest_host,
+            tools=cfg.tools,
+            dest_ade_root=dest_ade_root,
+        )
+    return DestinationTransport(
+        kind="none",
+        dest_host=cfg.dest_host,
+        tools=cfg.tools,
+        dest_ade_root=dest_ade_root,
+    )
+
+
+def _clean_setting_value(raw: Any) -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or val in ("-", "?"):
+        return None
+    return val
+
+
+def _extract_model_value(info: Mapping[str, Any]) -> Optional[str]:
+    for key in ("Model", "model"):
+        val = _clean_setting_value(info.get(key))
+        if val is not None:
+            return val
+    for nested_key in ("config", "runtimeInfo"):
+        nested = info.get(nested_key)
+        if isinstance(nested, Mapping):
+            val = _clean_setting_value(nested.get("model"))
+            if val is not None:
+                return val
+    return None
+
+
+def _extract_permission_mode_value(info: Mapping[str, Any]) -> Optional[str]:
+    for key in ("Mode", "permission_mode", "permissionMode", "currentModeId", "mode"):
+        val = _clean_setting_value(info.get(key))
+        if val is not None:
+            return val
+    cfg = info.get("config")
+    if isinstance(cfg, Mapping):
+        for key in ("permissionMode", "permission_mode", "mode", "currentModeId"):
+            val = _clean_setting_value(cfg.get(key))
+            if val is not None:
+                return val
+    return None
+
+
+_ACTIVE_AGENT_STATUSES = frozenset({
+    "running",
+    "busy",
+    "streaming",
+    "working",
+    "queued",
+    "pending",
+    "active",
+    "starting",
+})
+
+
+def _assess_source_retirement_state(info: Mapping[str, Any]) -> Dict[str, Any]:
+    archived = bool(
+        info.get("Archived") is True
+        or info.get("archived") is True
+        or bool(info.get("ArchivedAt"))
+        or bool(info.get("archivedAt"))
+    )
+    status = str(info.get("Status") or info.get("status") or "").strip().lower()
+    retired = archived and (status not in _ACTIVE_AGENT_STATUSES)
+    return {
+        "archived": archived,
+        "status": status or "unknown",
+        "retired": retired,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Deterministic plan generation & 6-stage controller
 # ---------------------------------------------------------------------------
@@ -1407,6 +1783,11 @@ class TransferConfig:
     sync_mode: str = "local"
     dest_parity_report: Optional[Path] = None
     source_proof_path: Optional[Path] = None
+    dest_cmd: Optional[str] = None
+    dest_ssh: Optional[str] = None
+    dest_ade_root: Optional[str] = None
+    local_dest: bool = False
+    retire_via_paseo_archive: bool = False
     env: Optional[Mapping[str, str]] = None
 
 
@@ -1416,11 +1797,19 @@ def build_transfer_plan(cfg: TransferConfig) -> Dict[str, Any]:
         fleet_toml=cfg.tools.fleet_config,
         secret_deny_json=cfg.tools.secret_deny_policy,
     )
-    parity_cmd = _command_argv(cfg.tools.ade_host_parity, "--expect-server", cfg.dest_server_id, "--json")
+    transport = resolve_destination_transport(cfg)
+
+    parity_remote = _command_argv(
+        transport.resolve_tool("ade-host-parity"),
+        "--expect-server",
+        cfg.dest_server_id,
+        "--json",
+    )
     for prov in cfg.providers:
-        parity_cmd.extend(["--provider", prov])
+        parity_remote.extend(["--provider", prov])
     for cdir in cfg.claude_config_dirs:
-        parity_cmd.extend(["--claude-config-dir", cdir])
+        parity_remote.extend(["--claude-config-dir", cdir])
+    parity_cmd = transport.build_argv(parity_remote) if transport.is_configured else parity_remote
 
     tplan_cmd = _command_argv(cfg.tools.ade_tell_all_local, "transfer-plan")
     if cfg.leads:
@@ -1439,8 +1828,8 @@ def build_transfer_plan(cfg: TransferConfig) -> Dict[str, Any]:
         quiet_cmd.extend(["--lead", lead])
     quiet_cmd.extend(["--reason", f"ade-transfer {cfg.transfer_id}", "--json"])
 
-    rebind_cmd = _command_argv(
-        cfg.tools.ade_tell_all_local,
+    rebind_remote = _command_argv(
+        transport.resolve_tool("ade-tell-all-local"),
         "transfer-rebind",
         "--source-manifest",
         str(cfg.state_dir / f"{cfg.transfer_id}.manifest.json"),
@@ -1449,7 +1838,11 @@ def build_transfer_plan(cfg: TransferConfig) -> Dict[str, Any]:
         "--apply" if cfg.apply else "--json",
     )
     if cfg.apply:
-        rebind_cmd.append("--json")
+        rebind_remote.append("--json")
+    rebind_cmd = transport.build_argv(rebind_remote) if transport.is_configured else rebind_remote
+
+    rewrite_remote = _command_argv(transport.resolve_tool("ade-transfer"), "rewrite-dest", "--mapping-stdin", "--json")
+    rewrite_cmd = transport.build_argv(rewrite_remote) if transport.is_configured else rewrite_remote
 
     return {
         "schema": PLAN_SCHEMA,
@@ -1463,6 +1856,7 @@ def build_transfer_plan(cfg: TransferConfig) -> Dict[str, Any]:
         "dest_root": cfg.dest_root,
         "mode": "apply" if cfg.apply else "dry-run",
         "sync_mode": cfg.sync_mode,
+        "dest_transport": transport.kind,
         "sync_deny_count": len(policy.all_deny_patterns),
         "cache_exclude_count": len(policy.cache_excludes),
         "stages": [
@@ -1473,13 +1867,22 @@ def build_transfer_plan(cfg: TransferConfig) -> Dict[str, Any]:
             },
             {
                 "stage": "quiesce_fence",
-                "commands": [quiet_cmd],
-                "checks": ["drain_active_turns", "checkpoint_snapshot"],
+                "commands": [quiet_cmd, _command_argv(cfg.tools.paseo_bin, "agent", "inspect", "<old_agent_id>", "--json")],
+                "checks": ["drain_active_turns", "capture_source_model_mode", "checkpoint_snapshot"],
             },
             {
                 "stage": "sync_repo_worktrees",
                 "sync_mode": cfg.sync_mode,
-                "checks": ["sync_deny_filter", "cache_exclude", "git_pointer_rewrite", "hook_shebang_rewrite", "symlink_rewrite", "head_parity"],
+                "commands": [rewrite_cmd],
+                "checks": [
+                    "manifest_destination_cwd_copy",
+                    "sync_deny_filter",
+                    "cache_exclude",
+                    "git_pointer_rewrite",
+                    "hook_shebang_rewrite",
+                    "symlink_rewrite",
+                    "head_parity",
+                ],
             },
             {
                 "stage": "stage_transcripts_import",
@@ -1496,8 +1899,13 @@ def build_transfer_plan(cfg: TransferConfig) -> Dict[str, Any]:
                 "commands": [
                     _command_argv(cfg.tools.ade_lead_of, "get", cfg.repo, "--json"),
                     _command_argv(cfg.tools.ade_send_guard, "<old_agent_id>"),
+                    _command_argv(cfg.tools.paseo_bin, "agent", "inspect", "<old_agent_id>", "--json"),
                 ],
-                "checks": ["lead_of_dest_resolution", "send_guard_redirect", "source_retirement_after_verify"],
+                "checks": [
+                    "lead_of_dest_resolution",
+                    "send_guard_redirect",
+                    "source_retirement_and_archive_verify",
+                ],
             },
         ],
     }
@@ -1510,6 +1918,7 @@ class TransferController:
         self.cfg = cfg
         self.ledger_path = ledger_path
         self.ledger = ledger
+        self.dest_transport = resolve_destination_transport(cfg)
         self.policy = load_sync_deny_policy(
             fleet_toml=cfg.tools.fleet_config,
             secret_deny_json=cfg.tools.secret_deny_policy,
@@ -1530,6 +1939,134 @@ class TransferController:
             raise TransferError("missing manifest_path from preflight_parity stage")
         return read_private_json(Path(mpath_str))
 
+    def _inspect_source_agent(self, agent_id: str) -> Dict[str, Any]:
+        proc = run_tool(
+            _command_argv(self.cfg.tools.paseo_bin, "agent", "inspect", agent_id, "--json"),
+            env=self.cfg.env,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()[:240]
+            raise TransferError(f"source paseo agent inspect failed for {agent_id} (exit {proc.returncode}): {err}")
+        info = _parse_json_stdout(proc, "paseo agent inspect (source)")
+        if not isinstance(info, dict):
+            raise TransferError(f"source paseo agent inspect returned non-object JSON for {agent_id}")
+        return info
+
+    def _inspect_dest_agent(self, agent_id: str) -> Dict[str, Any]:
+        if self.dest_transport.is_configured:
+            remote_argv = _command_argv(
+                self.dest_transport.resolve_tool("paseo"),
+                "agent",
+                "inspect",
+                agent_id,
+                "--json",
+            )
+            proc = self.dest_transport.run(
+                remote_argv,
+                operation="paseo agent inspect",
+                env=self.cfg.env,
+            )
+        else:
+            proc = run_tool(
+                _command_argv(self.cfg.tools.paseo_bin, "--host", self.cfg.dest_host, "agent", "inspect", agent_id, "--json"),
+                env=self.cfg.env,
+            )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()[:240]
+            raise TransferError(f"destination paseo agent inspect failed for {agent_id} (exit {proc.returncode}): {err}")
+        info = _parse_json_stdout(proc, "paseo agent inspect (destination)")
+        if not isinstance(info, dict):
+            raise TransferError(f"destination paseo agent inspect returned non-object JSON for {agent_id}")
+        return info
+
+    def _capture_source_agent_settings(
+        self,
+        manifest: Mapping[str, Any],
+        *,
+        existing: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> Dict[str, Dict[str, str]]:
+        """Capture source model and permission mode for every manifest agent before import (fail closed)."""
+        captured: Dict[str, Dict[str, str]] = {}
+        if isinstance(existing, Mapping):
+            for aid, row in existing.items():
+                if isinstance(row, Mapping):
+                    m_val = _clean_setting_value(row.get("model"))
+                    p_val = _clean_setting_value(row.get("permission_mode"))
+                    if m_val and p_val:
+                        captured[validate_uuid(str(aid), "old_agent_id")] = {
+                            "model": m_val,
+                            "permission_mode": p_val,
+                            "capture_source": str(row.get("capture_source") or "checkpoint"),
+                        }
+
+        workspaces = manifest.get("workspaces") if isinstance(manifest.get("workspaces"), list) else []
+        for ws in workspaces:
+            if not isinstance(ws, dict):
+                continue
+            for row in ws.get("agents") or ():
+                if not isinstance(row, dict):
+                    continue
+                raw_id = row.get("old_agent_id")
+                if not isinstance(raw_id, str) or not raw_id.strip():
+                    raise TransferError("manifest agent entry missing old_agent_id")
+                old_id = validate_uuid(raw_id, "old_agent_id")
+                if old_id in captured:
+                    continue
+
+                manifest_model = _extract_model_value(row)
+                manifest_mode = _extract_permission_mode_value(row)
+                model_val = manifest_model
+                mode_val = manifest_mode
+                sources_used: List[str] = []
+                if manifest_model or manifest_mode:
+                    sources_used.append("manifest")
+
+                if model_val is None or mode_val is None:
+                    inspect_info = self._inspect_source_agent(old_id)
+                    sources_used.append("paseo_inspect")
+                    if model_val is None:
+                        model_val = _extract_model_value(inspect_info)
+                    if mode_val is None:
+                        mode_val = _extract_permission_mode_value(inspect_info)
+
+                if model_val is None:
+                    mproc = run_tool(
+                        _command_argv(self.cfg.tools.paseo_set_model, "get", old_id, "--json"),
+                        env=self.cfg.env,
+                    )
+                    if mproc.returncode == 0:
+                        minfo = _parse_json_stdout(mproc, "paseo-set-model get (source)")
+                        if isinstance(minfo, dict):
+                            model_val = _extract_model_value(minfo)
+                            if model_val is not None:
+                                sources_used.append("paseo_set_model")
+
+                if model_val is None:
+                    raise TransferError(
+                        f"failed to capture source model for agent {old_id} before import; refusing silent skip"
+                    )
+                if mode_val is None:
+                    raise TransferError(
+                        f"failed to capture source permission mode for agent {old_id} before import; refusing silent skip"
+                    )
+                captured[old_id] = {
+                    "model": model_val,
+                    "permission_mode": mode_val,
+                    "capture_source": "+".join(sources_used) or "paseo_inspect",
+                }
+        return captured
+
+    def _verify_source_agents_retired(self, agent_ids: Sequence[str]) -> Tuple[bool, List[Dict[str, Any]], List[str]]:
+        details: List[Dict[str, Any]] = []
+        live_ids: List[str] = []
+        for old_id in sorted(set(agent_ids)):
+            info = self._inspect_source_agent(old_id)
+            assessed = _assess_source_retirement_state(info)
+            details.append({"agent_id": old_id, **assessed})
+            if not assessed["retired"]:
+                live_ids.append(old_id)
+        return (len(live_ids) == 0), details, live_ids
+
     # -- Stage 1: preflight_parity -----------------------------------------
 
     def stage_preflight_parity(self) -> Tuple[str, Dict[str, Any]]:
@@ -1538,17 +2075,21 @@ class TransferController:
             parity_report = read_private_json(self.cfg.dest_parity_report)
             atomic_write_json(parity_path, parity_report, mode=0o600)
         else:
-            argv = _command_argv(
-                self.cfg.tools.ade_host_parity,
+            parity_argv = _command_argv(
+                self.dest_transport.resolve_tool("ade-host-parity"),
                 "--expect-server",
                 self.cfg.dest_server_id,
                 "--json",
             )
             for prov in self.cfg.providers:
-                argv.extend(["--provider", prov])
+                parity_argv.extend(["--provider", prov])
             for cdir in self.cfg.claude_config_dirs:
-                argv.extend(["--claude-config-dir", cdir])
-            proc = run_tool(argv, env=self.cfg.env)
+                parity_argv.extend(["--claude-config-dir", cdir])
+            proc = self.dest_transport.run(
+                parity_argv,
+                operation="ade-host-parity",
+                env=self.cfg.env,
+            )
             if proc.returncode != 0:
                 err = (proc.stderr or proc.stdout).strip()[:300]
                 raise TransferError(f"ade-host-parity failed (exit {proc.returncode}): {err}")
@@ -1599,6 +2140,8 @@ class TransferController:
         if src_srv == self.cfg.dest_server_id:
             raise TransferError("source_server_id and dest_server_id must differ")
 
+        workspace_mappings = collect_workspace_mappings(manifest, self.cfg.dest_root)
+
         atomic_write_json(manifest_path, manifest, mode=0o600)
         self.ledger["source_server_id"] = validate_host_or_server(src_srv, "source_server_id")
 
@@ -1608,14 +2151,15 @@ class TransferController:
         )
         summary = (
             f"parity ok for {self.cfg.dest_server_id}; transfer-plan eligible "
-            f"({len(workspaces)} workspaces, {agent_count} agents, {len(self.policy.all_deny_patterns)} sync_deny rules)"
+            f"({len(workspace_mappings)} workspaces, {agent_count} agents, {len(self.policy.all_deny_patterns)} sync_deny rules)"
         )
         artifacts = {
             "parity_report_path": str(parity_path),
             "manifest_path": str(manifest_path),
             "source_server_id": src_srv,
             "dest_server_id": self.cfg.dest_server_id,
-            "workspace_count": len(workspaces),
+            "dest_transport": self.dest_transport.kind,
+            "workspace_count": len(workspace_mappings),
             "agent_count": agent_count,
             "sync_deny_pattern_count": len(self.policy.all_deny_patterns),
         }
@@ -1648,6 +2192,8 @@ class TransferController:
                 if isinstance(val, int) and val > 0:
                     raise TransferError(f"quiesce incomplete: {blocker_key}={val}")
 
+        source_agent_settings = self._capture_source_agent_settings(manifest)
+
         checkpoint = {
             "schema": CHECKPOINT_SCHEMA,
             "transfer_id": self.cfg.transfer_id,
@@ -1660,6 +2206,7 @@ class TransferController:
             "mode": "apply" if self.cfg.apply else "dry-run",
             "manifest_path": self._stage_artifact("preflight_parity", "manifest_path"),
             "leads": list(manifest.get("leads") or ()),
+            "source_agent_settings": source_agent_settings,
             "quiet_summary": {
                 "status": qreport.get("status", "quiet"),
                 "idle_count": qreport.get("idle_count", 0),
@@ -1668,36 +2215,30 @@ class TransferController:
         checkpoint_path = self._artifact_path("checkpoint.json")
         atomic_write_json(checkpoint_path, checkpoint, mode=0o600)
         self.ledger["checkpoint"] = checkpoint
-        summary = f"quiesced source ({checkpoint['quiet_summary'].get('status')}); checkpoint saved"
-        return summary, {"checkpoint_path": str(checkpoint_path), "quiet_report": qreport}
+        summary = (
+            f"quiesced source ({checkpoint['quiet_summary'].get('status')}); "
+            f"captured {len(source_agent_settings)} agent setting(s); checkpoint saved"
+        )
+        return summary, {
+            "checkpoint_path": str(checkpoint_path),
+            "quiet_report": qreport,
+            "source_agent_settings_count": len(source_agent_settings),
+        }
 
     # -- Stage 3: sync_repo_worktrees --------------------------------------
 
-    def _collect_repo_pairs(self, manifest: Mapping[str, Any]) -> Tuple[Dict[str, Path], Dict[str, Path]]:
+    def _collect_repo_pairs(
+        self,
+        workspace_mappings: Sequence[Mapping[str, str]],
+    ) -> Tuple[Dict[str, Path], Dict[str, Path]]:
         src_repos: Dict[str, Path] = {}
         dst_repos: Dict[str, Path] = {}
-        workspaces = manifest.get("workspaces")
-        if isinstance(workspaces, list):
-            for idx, ws in enumerate(workspaces):
-                if not isinstance(ws, dict):
-                    continue
-                src_cwd = ws.get("source_cwd") or ws.get("cwd")
-                dst_cwd = ws.get("destination_cwd")
-                if isinstance(src_cwd, str) and isinstance(dst_cwd, str) and src_cwd.startswith("/") and dst_cwd.startswith("/"):
-                    label = str(ws.get("source_workspace_id") or ws.get("repo") or f"ws-{idx}")
-                    src_repos[label] = Path(validate_abs_path(src_cwd, "source_cwd"))
-                    dst_repos[label] = Path(validate_abs_path(dst_cwd, "destination_cwd"))
-        if not src_repos:
-            src_root = Path(self.cfg.source_root)
-            dst_root = Path(self.cfg.dest_root)
-            if (src_root / ".git").exists():
-                src_repos[self.cfg.repo] = src_root
-                dst_repos[self.cfg.repo] = dst_root
-            else:
-                for child in sorted(src_root.iterdir()):
-                    if child.is_dir() and not child.is_symlink() and (child / ".git").exists():
-                        src_repos[child.name] = child
-                        dst_repos[child.name] = dst_root / child.name
+        for ws in workspace_mappings:
+            src_path = Path(ws["source_cwd"])
+            dst_path = Path(ws["destination_cwd"])
+            if (src_path / ".git").exists():
+                src_repos[ws["label"]] = src_path
+                dst_repos[ws["label"]] = dst_path
         return src_repos, dst_repos
 
     def _make_dest_head_reader(self) -> Optional[Callable[[str, Path], str]]:
@@ -1719,63 +2260,154 @@ class TransferController:
 
             return _read_via_cmd
 
-        if self.cfg.sync_mode == "rsync":
-            ssh_bin = self.cfg.tools.ssh_bin
-            git_bin = self.cfg.tools.git_bin
+        if self.dest_transport.kind == "local":
+            return None
 
-            def _read_via_ssh(name: str, path: Path) -> str:
-                safe_path = validate_abs_path(str(path), "dest_repo_path")
-                proc = run_tool(
-                    [ssh_bin, self.cfg.dest_host, git_bin, "-C", safe_path, "rev-parse", "--verify", "HEAD"],
-                    env=self.cfg.env,
-                )
-                if proc.returncode != 0:
-                    err = (proc.stderr or proc.stdout).strip()[:240]
-                    raise TransferError(f"remote git rev-parse HEAD failed for {name}: {err}")
-                sha = proc.stdout.strip()
-                if not re.fullmatch(r"[0-9a-fA-F]{40,64}", sha):
-                    raise TransferError(f"unexpected remote git HEAD output for {name}: {sha!r}")
-                return sha.lower()
+        git_bin = self.dest_transport.resolve_tool("git")
 
-            return _read_via_ssh
-        return None
+        def _read_via_transport(name: str, path: Path) -> str:
+            safe_path = validate_abs_path(str(path), "dest_repo_path")
+            proc = self.dest_transport.run(
+                [git_bin, "-C", safe_path, "rev-parse", "--verify", "HEAD"],
+                operation=f"git rev-parse HEAD ({name})",
+                env=self.cfg.env,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip()[:240]
+                raise TransferError(f"destination git rev-parse HEAD failed for {name}: {err}")
+            sha = proc.stdout.strip()
+            if not re.fullmatch(r"[0-9a-fA-F]{40,64}", sha):
+                raise TransferError(f"unexpected destination git HEAD output for {name}: {sha!r}")
+            return sha.lower()
+
+        return _read_via_transport
+
+    def _run_dest_rewrites(
+        self,
+        workspace_mappings: Sequence[Mapping[str, str]],
+        *,
+        dry_run: bool,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+        if dry_run:
+            return (
+                {"rewritten": [], "unchanged": 0, "dry_run": True},
+                {"rewritten": [], "scanned": 0, "dry_run": True},
+                {"rewritten": [], "verified": 0, "dry_run": True},
+            )
+        if self.dest_transport.kind == "local":
+            res = rewrite_destination_workspaces(
+                Path(self.cfg.dest_root),
+                workspace_mappings,
+                source_root=self.cfg.source_root,
+                dry_run=False,
+            )
+            return res["pointers"], res["hooks"], res["symlinks"]
+
+        payload = {
+            "source_root": self.cfg.source_root,
+            "dest_root": self.cfg.dest_root,
+            "workspaces": list(workspace_mappings),
+        }
+        remote_argv = _command_argv(
+            self.dest_transport.resolve_tool("ade-transfer"),
+            "rewrite-dest",
+            "--mapping-stdin",
+            "--json",
+        )
+        proc = self.dest_transport.run(
+            remote_argv,
+            operation="ade-transfer rewrite-dest",
+            stdin_text=json.dumps(payload),
+            env=self.cfg.env,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()[:300]
+            raise TransferError(f"destination rewrite-dest failed (exit {proc.returncode}): {err}")
+        parsed = _parse_json_stdout(proc, "ade-transfer rewrite-dest")
+        if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+            raise TransferError(f"destination rewrite-dest returned failure: {parsed}")
+        for key in ("pointers", "hooks", "symlinks"):
+            if not isinstance(parsed.get(key), dict):
+                raise TransferError(f"destination rewrite-dest response missing {key!r}")
+        return parsed["pointers"], parsed["hooks"], parsed["symlinks"]
 
     def stage_sync_repo_worktrees(self) -> Tuple[str, Dict[str, Any]]:
         manifest = self._load_manifest()
-        src_root = Path(self.cfg.source_root)
-        dst_root = Path(self.cfg.dest_root)
+        workspace_mappings = collect_workspace_mappings(manifest, self.cfg.dest_root)
         dry_run = not self.cfg.apply
 
-        if self.cfg.sync_mode == "rsync":
-            dest_spec = f"{self.cfg.dest_host}:{self.cfg.dest_root.rstrip('/')}/"
-            rsync_argv = build_rsync_args(
-                src_root,
-                dest_spec,
-                self.policy,
-                rsync_bin=self.cfg.tools.rsync_bin,
-                dry_run=dry_run,
+        if not dry_run and not self.dest_transport.is_configured:
+            raise TransferError(
+                f"refusing to sync/rewrite destination workspaces for remote host {self.cfg.dest_host!r} "
+                "without an explicit destination transport (--dest-ssh, --dest-cmd, or --local-dest)"
             )
-            sync_report: Dict[str, Any] = {"sync_mode": "rsync", "rsync_argv": rsync_argv}
-            if not dry_run:
-                proc = run_tool(rsync_argv, env=self.cfg.env)
-                if proc.returncode != 0:
-                    err = (proc.stderr or proc.stdout).strip()[:300]
-                    raise TransferError(f"rsync failed (exit {proc.returncode}): {err}")
-            ptr_report: Dict[str, Any] = {"rewritten": [], "unchanged": 0, "dry_run": dry_run}
-            hook_report: Dict[str, Any] = {"rewritten": [], "scanned": 0, "dry_run": dry_run}
-            sym_report: Dict[str, Any] = {"rewritten": [], "verified": 0, "dry_run": dry_run}
-        else:
-            sync_report = copy_safe_tree(src_root, dst_root, self.policy, dry_run=dry_run)
-            if not dry_run:
-                ptr_report = rewrite_git_pointers(dst_root, self.cfg.source_root, self.cfg.dest_root, dry_run=False)
-                hook_report = rewrite_hook_shebangs(dst_root, self.cfg.source_root, self.cfg.dest_root, dry_run=False)
-                sym_report = rewrite_symlinks(dst_root, self.cfg.source_root, self.cfg.dest_root, dry_run=False)
-            else:
-                ptr_report = {"rewritten": [], "unchanged": 0, "dry_run": True}
-                hook_report = {"rewritten": [], "scanned": 0, "dry_run": True}
-                sym_report = {"rewritten": [], "verified": 0, "dry_run": True}
 
-        src_repos, dst_repos = self._collect_repo_pairs(manifest)
+        total_copied = 0
+        excluded_cache: List[str] = []
+        excluded_secret: List[Dict[str, str]] = []
+        rsync_invocations: List[List[str]] = []
+
+        if self.cfg.sync_mode == "rsync":
+            if not dry_run and self.dest_transport.kind == "ssh":
+                mkdir_argv = ["mkdir", "-p", *(ws["destination_cwd"] for ws in workspace_mappings)]
+                mproc = self.dest_transport.run(
+                    mkdir_argv,
+                    operation="prepare destination workspace directories",
+                    env=self.cfg.env,
+                )
+                if mproc.returncode != 0:
+                    err = (mproc.stderr or mproc.stdout).strip()[:300]
+                    raise TransferError(f"failed to prepare destination directories (exit {mproc.returncode}): {err}")
+
+            for ws in workspace_mappings:
+                src_ws = Path(ws["source_cwd"])
+                dst_ws = Path(ws["destination_cwd"])
+                classified = filter_sync_tree(src_ws, self.policy)
+                if classified["refused"]:
+                    reasons = "; ".join(f"{r['path']}: {r['reason']}" for r in classified["refused"][:5])
+                    raise TransferError(f"sync refused unsafe paths in {ws['label']}: {reasons}")
+                excluded_cache.extend(f"{ws['label']}/{p}" for p in classified["excluded_cache"])
+                excluded_secret.extend(
+                    {"path": f"{ws['label']}/{item['path']}", "pattern": item["pattern"]}
+                    for item in classified["excluded_secret"]
+                )
+                if self.dest_transport.kind == "local":
+                    if not dry_run:
+                        dst_ws.mkdir(parents=True, exist_ok=True)
+                    dest_spec = f"{str(dst_ws).rstrip('/')}/"
+                elif self.dest_transport.kind == "ssh":
+                    dest_spec = f"{self.dest_transport.dest_ssh}:{str(dst_ws).rstrip('/')}/"
+                else:
+                    dest_spec = f"{self.cfg.dest_host}:{str(dst_ws).rstrip('/')}/"
+                rsync_argv = build_rsync_args(
+                    src_ws,
+                    dest_spec,
+                    self.policy,
+                    rsync_bin=self.cfg.tools.rsync_bin,
+                    dry_run=dry_run,
+                )
+                rsync_invocations.append(rsync_argv)
+                if not dry_run:
+                    proc = run_tool(rsync_argv, env=self.cfg.env)
+                    if proc.returncode != 0:
+                        err = (proc.stderr or proc.stdout).strip()[:300]
+                        raise TransferError(f"rsync failed for {ws['label']} (exit {proc.returncode}): {err}")
+                    total_copied += len(classified["included"])
+            ptr_report, hook_report, sym_report = self._run_dest_rewrites(workspace_mappings, dry_run=dry_run)
+        else:
+            for ws in workspace_mappings:
+                src_ws = Path(ws["source_cwd"])
+                dst_ws = Path(ws["destination_cwd"])
+                res = copy_safe_tree(src_ws, dst_ws, self.policy, dry_run=dry_run)
+                total_copied += int(res.get("copied", 0))
+                excluded_cache.extend(f"{ws['label']}/{p}" for p in res.get("excluded_cache", []))
+                excluded_secret.extend(
+                    {"path": f"{ws['label']}/{item['path']}", "pattern": item["pattern"]}
+                    for item in res.get("excluded_secret", [])
+                )
+            ptr_report, hook_report, sym_report = self._run_dest_rewrites(workspace_mappings, dry_run=dry_run)
+
+        src_repos, dst_repos = self._collect_repo_pairs(workspace_mappings)
         head_report: Dict[str, Any] = {"ok": True, "repos": {}}
         if not dry_run and src_repos:
             head_report = verify_head_parity(
@@ -1786,7 +2418,7 @@ class TransferController:
             )
 
         summary = (
-            f"synced worktrees ({self.cfg.sync_mode}); "
+            f"synced {len(workspace_mappings)} workspace(s) ({self.cfg.sync_mode}); "
             f"pointers_rewritten={len(ptr_report['rewritten'])}, "
             f"hooks_rewritten={len(hook_report['rewritten'])}, "
             f"symlinks_rewritten={len(sym_report['rewritten'])}, "
@@ -1795,9 +2427,11 @@ class TransferController:
         artifacts = {
             "sync": {
                 "mode": self.cfg.sync_mode,
-                "copied": sync_report.get("copied", 0),
-                "excluded_cache_count": len(sync_report.get("excluded_cache", [])),
-                "excluded_secret_count": len(sync_report.get("excluded_secret", [])),
+                "workspaces": workspace_mappings,
+                "copied": total_copied,
+                "excluded_cache_count": len(excluded_cache),
+                "excluded_secret_count": len(excluded_secret),
+                "rsync_invocations": rsync_invocations,
             },
             "pointers": ptr_report,
             "hooks": hook_report,
@@ -1808,7 +2442,12 @@ class TransferController:
 
     # -- Stage 4: stage_transcripts_import ---------------------------------
 
-    def _verify_and_restore_model(self, agent_id: str, expected_model: str, expected_mode: Optional[str]) -> Dict[str, Any]:
+    def _verify_and_restore_model(self, agent_id: str, expected_model: str, expected_mode: str) -> Dict[str, Any]:
+        if not expected_model:
+            raise TransferError(f"missing expected source model for destination agent {agent_id}")
+        if not expected_mode:
+            raise TransferError(f"missing expected source permission mode for destination agent {agent_id}")
+
         get_argv = _command_argv(
             self.cfg.tools.paseo_set_model,
             "get",
@@ -1825,7 +2464,7 @@ class TransferController:
         if not isinstance(info, dict):
             raise TransferError(f"paseo-set-model get returned non-object JSON for {agent_id}")
 
-        current_model = info.get("model")
+        current_model = _extract_model_value(info)
         restored = False
         if current_model != expected_model:
             if self.cfg.apply:
@@ -1847,17 +2486,21 @@ class TransferController:
                 if verify_proc.returncode != 0:
                     raise TransferError(f"post-set paseo-set-model get failed for {agent_id}")
                 verified_info = _parse_json_stdout(verify_proc, "paseo-set-model get (post-set)")
-                if not isinstance(verified_info, dict) or verified_info.get("model") != expected_model:
+                if not isinstance(verified_info, dict) or _extract_model_value(verified_info) != expected_model:
                     raise TransferError(
                         f"model restore readback mismatch for {agent_id}: "
-                        f"expected {expected_model!r}, got {verified_info.get('model') if isinstance(verified_info, dict) else None!r}"
+                        f"expected {expected_model!r}, got {_extract_model_value(verified_info) if isinstance(verified_info, dict) else None!r}"
                     )
                 info = verified_info
-                current_model = info.get("model")
+                current_model = _extract_model_value(info)
                 restored = True
 
-        current_mode = info.get("permission_mode") or info.get("permissionMode") or info.get("mode")
-        if expected_mode and self.cfg.apply and current_mode != expected_mode:
+        current_mode = _extract_permission_mode_value(info)
+        if current_mode is None and self.cfg.apply:
+            dest_inspect = self._inspect_dest_agent(agent_id)
+            current_mode = _extract_permission_mode_value(dest_inspect)
+
+        if self.cfg.apply and current_mode != expected_mode:
             raise TransferError(
                 f"permission mode mismatch for {agent_id} under destination fence: "
                 f"expected {expected_mode!r}, got {current_mode!r}"
@@ -1875,8 +2518,23 @@ class TransferController:
     def stage_stage_transcripts_import(self) -> Tuple[str, Dict[str, Any]]:
         manifest = self._load_manifest()
         dry_run = not self.cfg.apply
-        workspaces = manifest.get("workspaces") if isinstance(manifest.get("workspaces"), list) else []
+        workspace_mappings = collect_workspace_mappings(manifest, self.cfg.dest_root)
+        path_mappings = _ordered_path_mappings(
+            workspace_mappings,
+            source_root=self.cfg.source_root,
+            dest_root=self.cfg.dest_root,
+        )
 
+        # Ensure every transferred agent's source model & permission mode were captured before import.
+        existing_settings = self.ledger.get("checkpoint", {}).get("source_agent_settings")
+        captured_settings = self._capture_source_agent_settings(
+            manifest,
+            existing=existing_settings if isinstance(existing_settings, Mapping) else None,
+        )
+        if isinstance(self.ledger.get("checkpoint"), dict):
+            self.ledger["checkpoint"]["source_agent_settings"] = captured_settings
+
+        workspaces = manifest.get("workspaces") if isinstance(manifest.get("workspaces"), list) else []
         staged_transcripts: List[Dict[str, Any]] = []
         agent_specs: List[Dict[str, Any]] = []
         for ws in workspaces:
@@ -1887,15 +2545,19 @@ class TransferController:
             for row in ws.get("agents") or ():
                 if not isinstance(row, dict):
                     continue
-                old_id = row.get("old_agent_id")
+                old_id = validate_uuid(str(row.get("old_agent_id") or ""), "old_agent_id")
                 session_id = row.get("session_id")
                 provider = row.get("provider")
+                src_settings = captured_settings.get(old_id)
+                if not isinstance(src_settings, dict):
+                    raise TransferError(f"missing captured source model/permission settings for {old_id}")
                 agent_specs.append({
                     "old_agent_id": old_id,
                     "session_id": session_id,
                     "provider": provider,
-                    "model": row.get("model"),
-                    "permission_mode": row.get("permission_mode") or row.get("permissionMode") or row.get("mode"),
+                    "model": src_settings["model"],
+                    "permission_mode": src_settings["permission_mode"],
+                    "capture_source": src_settings.get("capture_source", "paseo_inspect"),
                     "new_agent_id": row.get("new_agent_id"),
                 })
                 if (
@@ -1913,6 +2575,7 @@ class TransferController:
                         str(new_cwd),
                         old_root=self.cfg.source_root,
                         new_root=self.cfg.dest_root,
+                        path_mappings=path_mappings,
                         dry_run=dry_run,
                     )
                     staged_transcripts.append(staged)
@@ -1955,20 +2618,18 @@ class TransferController:
         model_checks: List[Dict[str, Any]] = []
         if not dry_run:
             for spec in agent_specs:
-                old_id = spec.get("old_agent_id")
-                expected_model = spec.get("model")
-                expected_mode = spec.get("permission_mode")
-                if not isinstance(old_id, str):
-                    continue
+                old_id = str(spec["old_agent_id"])
+                expected_model = str(spec["model"])
+                expected_mode = str(spec["permission_mode"])
                 target_new_id = imported_map.get(old_id.lower())
-                if expected_model:
-                    if not target_new_id:
-                        raise TransferError(
-                            f"cannot verify explicit model {expected_model!r} for {old_id}: no imported destination agent ID"
-                        )
-                    model_checks.append(
-                        self._verify_and_restore_model(target_new_id, str(expected_model), expected_mode)
+                if not target_new_id:
+                    raise TransferError(
+                        f"cannot verify explicit model {expected_model!r} and permission mode {expected_mode!r} "
+                        f"for {old_id}: no imported destination agent ID"
                     )
+                model_checks.append(
+                    self._verify_and_restore_model(target_new_id, expected_model, expected_mode)
+                )
 
         summary = (
             f"staged {len(staged_transcripts)} transcripts, "
@@ -1978,6 +2639,7 @@ class TransferController:
         artifacts = {
             "staged_transcripts": staged_transcripts,
             "agent_map": imported_map,
+            "source_agent_settings": captured_settings,
             "model_checks": model_checks,
             "fenced": True,
         }
@@ -1985,17 +2647,49 @@ class TransferController:
 
     # -- Stage 5: rebind_labels_coord --------------------------------------
 
-    def stage_rebind_labels_coord(self) -> Tuple[str, Dict[str, Any]]:
-        manifest_path = self._stage_artifact("preflight_parity", "manifest_path")
-        checkpoint_path = self._stage_artifact("quiesce_fence", "checkpoint_path")
-        if not manifest_path:
-            raise TransferError("missing manifest_path from preflight_parity")
+    def _stage_manifest_on_dest(self, local_manifest_path: Path) -> str:
+        """Return manifest path usable by destination-side transfer-rebind (staging over SSH when needed)."""
+        if self.dest_transport.kind != "ssh":
+            return str(local_manifest_path)
+        manifest_text = json.dumps(read_private_json(local_manifest_path), ensure_ascii=True)
+        stage_argv = _command_argv(
+            self.dest_transport.resolve_tool("ade-transfer"),
+            "stage-manifest",
+            "--transfer-id",
+            self.cfg.transfer_id,
+            "--json",
+        )
+        sproc = self.dest_transport.run(
+            stage_argv,
+            operation="ade-transfer stage-manifest",
+            stdin_text=manifest_text,
+            env=self.cfg.env,
+        )
+        if sproc.returncode != 0:
+            err = (sproc.stderr or sproc.stdout).strip()[:300]
+            raise TransferError(f"failed to stage manifest on destination (exit {sproc.returncode}): {err}")
+        sjson = _parse_json_stdout(sproc, "ade-transfer stage-manifest")
+        if not isinstance(sjson, dict) or sjson.get("ok") is not True or not isinstance(sjson.get("manifest_path"), str):
+            raise TransferError(f"destination stage-manifest returned invalid response: {sjson}")
+        return validate_abs_path(sjson["manifest_path"], "staged_manifest_path")
 
+    def stage_rebind_labels_coord(self) -> Tuple[str, Dict[str, Any]]:
+        manifest_path_str = self._stage_artifact("preflight_parity", "manifest_path")
+        checkpoint_path = self._stage_artifact("quiesce_fence", "checkpoint_path")
+        if not manifest_path_str:
+            raise TransferError("missing manifest_path from preflight_parity")
+        if not self.dest_transport.is_configured:
+            raise TransferError(
+                f"refusing to run destination-local transfer-rebind on source host for remote destination "
+                f"{self.cfg.dest_host!r}: configure --dest-ssh, --dest-cmd, or --local-dest"
+            )
+
+        dest_manifest_path = self._stage_manifest_on_dest(Path(manifest_path_str))
         rebind_argv = _command_argv(
-            self.cfg.tools.ade_tell_all_local,
+            self.dest_transport.resolve_tool("ade-tell-all-local"),
             "transfer-rebind",
             "--source-manifest",
-            str(manifest_path),
+            dest_manifest_path,
             "--dest-server",
             self.cfg.dest_server_id,
         )
@@ -2005,7 +2699,11 @@ class TransferController:
             rebind_argv.append("--apply")
         rebind_argv.append("--json")
 
-        rproc = run_tool(rebind_argv, env=self.cfg.env)
+        rproc = self.dest_transport.run(
+            rebind_argv,
+            operation="ade-tell-all-local transfer-rebind",
+            env=self.cfg.env,
+        )
         if rproc.returncode != 0:
             err = (rproc.stderr or rproc.stdout).strip()[:300]
             raise TransferError(f"ade-tell-all-local transfer-rebind failed (exit {rproc.returncode}): {err}")
@@ -2131,6 +2829,7 @@ class TransferController:
             "workspace_ids": rebind_res.get("workspace_ids", {}),
             "coord_results": coord_results,
             "bidirectional_proof": proof_result,
+            "dest_transport": self.dest_transport.kind,
         }
         return summary, artifacts
 
@@ -2226,8 +2925,12 @@ class TransferController:
                 "action": "redirect",
             })
 
-        # 3. Destination verified — now retire/archive source originals.
-        retirement_receipt: Dict[str, Any] = {"method": "ledger_recorded", "retired_agents": sorted(agent_map.keys() or lead_ids.keys())}
+        # 3. Destination verified — require actual source retirement and/or verified archived state.
+        source_agent_ids = sorted(set(agent_map.keys()) | set(lead_ids.keys()))
+        if not source_agent_ids:
+            raise TransferError("no source agent IDs available for retirement verification")
+
+        retirement_receipt: Dict[str, Any]
         if self.cfg.tools.retire_cmd:
             retire_payload = {
                 "transfer_id": self.cfg.transfer_id,
@@ -2247,11 +2950,69 @@ class TransferController:
             rjson = _parse_json_stdout(rproc, "retire-cmd")
             if not isinstance(rjson, dict) or rjson.get("ok") is not True:
                 raise TransferError(f"source retirement command returned failure: {rjson}")
-            retirement_receipt = {"method": "retire_cmd", "response": rjson}
+            reported_retired = rjson.get("retired")
+            if isinstance(reported_retired, list):
+                reported_set = {str(x).lower() for x in reported_retired}
+                missing_retired = [aid for aid in source_agent_ids if aid.lower() not in reported_set]
+                if missing_retired:
+                    raise TransferError(
+                        f"source retirement command did not report all transferred agents retired: {missing_retired}"
+                    )
+            verified_details: List[Dict[str, Any]] = []
+            if self.cfg.tools.paseo_bin_explicit:
+                all_retired, verified_details, live_ids = self._verify_source_agents_retired(source_agent_ids)
+                if not all_retired:
+                    raise TransferError(
+                        f"source agents still live/unarchived after --retire-cmd: {', '.join(live_ids)}"
+                    )
+            retirement_receipt = {
+                "method": "retire_cmd",
+                "retired_agents": source_agent_ids,
+                "response": rjson,
+                "source_inventory_checks": verified_details,
+            }
+        elif self.cfg.retire_via_paseo_archive:
+            archived_now: List[str] = []
+            for old_id in source_agent_ids:
+                pre_state = _assess_source_retirement_state(self._inspect_source_agent(old_id))
+                if pre_state["retired"]:
+                    continue
+                aproc = run_tool(
+                    _command_argv(self.cfg.tools.paseo_bin, "agent", "archive", old_id),
+                    env=self.cfg.env,
+                )
+                if aproc.returncode != 0:
+                    err = (aproc.stderr or aproc.stdout).strip()[:300]
+                    raise TransferError(f"paseo agent archive failed for {old_id} (exit {aproc.returncode}): {err}")
+                archived_now.append(old_id)
+            all_retired, verified_details, live_ids = self._verify_source_agents_retired(source_agent_ids)
+            if not all_retired:
+                raise TransferError(
+                    f"source agents still live/unarchived after paseo agent archive: {', '.join(live_ids)}"
+                )
+            retirement_receipt = {
+                "method": "paseo_agent_archive",
+                "archived_agents": archived_now,
+                "retired_agents": source_agent_ids,
+                "source_inventory_checks": verified_details,
+            }
+        else:
+            all_retired, verified_details, live_ids = self._verify_source_agents_retired(source_agent_ids)
+            if not all_retired:
+                raise TransferError(
+                    "refusing to mark source retired: --retire-cmd omitted and source agent(s) remain "
+                    f"live/unarchived ({', '.join(live_ids)}); pass --retire-cmd, pass --retire-via-paseo-archive, "
+                    "or archive source agents before resuming"
+                )
+            retirement_receipt = {
+                "method": "verified_already_retired",
+                "retired_agents": source_agent_ids,
+                "source_inventory_checks": verified_details,
+            }
 
         summary = (
             f"verified ade-lead-of ({resolved_host}/{resolved_server}) and "
-            f"{len(guard_checks)} ade-send-guard redirect(s); source retired"
+            f"{len(guard_checks)} ade-send-guard redirect(s); source retired ({retirement_receipt['method']})"
         )
         artifacts = {
             "verified_destination": True,
@@ -2318,12 +3079,23 @@ def _add_tool_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ade-coord", default=None, help="Path to ade-coord executable")
     parser.add_argument("--ade-lead-of", default=None, help="Path to ade-lead-of executable")
     parser.add_argument("--ade-send-guard", default=None, help="Path to ade_send_guard.py or wrapper executable")
+    parser.add_argument("--ade-transfer", default=None, help="Path to destination ade-transfer executable")
+    parser.add_argument("--paseo-bin", default=None, help="Path to paseo CLI executable")
     parser.add_argument("--git-bin", default=None, help="Path to git binary")
     parser.add_argument("--rsync-bin", default=None, help="Path to rsync binary")
     parser.add_argument("--ssh-bin", default=None, help="Path to ssh binary")
     parser.add_argument("--import-cmd", default=None, help="Path to fenced session import helper")
     parser.add_argument("--retire-cmd", default=None, help="Path to source retirement helper")
     parser.add_argument("--dest-head-cmd", default=None, help="Path to destination HEAD reader helper")
+    parser.add_argument("--dest-cmd", default=None, help="Injectable destination runner for destination-local primitives")
+    parser.add_argument("--dest-ssh", default=None, help="SSH target ([user@]host) for destination-local primitives")
+    parser.add_argument("--dest-ade-root", default=None, help="ADE checkout root path on destination host")
+    parser.add_argument("--local-dest", action="store_true", help="Explicitly allow local execution of destination-local primitives")
+    parser.add_argument(
+        "--retire-via-paseo-archive",
+        action="store_true",
+        help="Archive live source agents via `paseo agent archive` in Stage 6 when --retire-cmd is omitted",
+    )
     parser.add_argument("--fleet-config", default=None, help="Path to config/fleet.toml")
     parser.add_argument("--secret-deny-policy", default=None, help="Path to config/secret_deny_policy.json")
 
@@ -2378,6 +3150,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--ledger", type=Path, default=None, help="Explicit path to ledger JSON")
     p_status.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
+    p_rewrite = sub.add_parser(
+        "rewrite-dest",
+        help="Destination-side worktree pointer, hook shebang, and symlink rewriter driven by manifest mappings",
+    )
+    src_grp = p_rewrite.add_mutually_exclusive_group(required=True)
+    src_grp.add_argument("--mapping-json", type=Path, default=None, help="JSON file describing destination workspace mappings")
+    src_grp.add_argument("--mapping-stdin", action="store_true", help="Read workspace mapping JSON from stdin")
+    src_grp.add_argument("--manifest", type=Path, default=None, help="transfer-plan manifest JSON file")
+    p_rewrite.add_argument("--source-root", default=None, help="Optional fallback source root path")
+    p_rewrite.add_argument("--dest-root", default=None, help="Optional override for destination root path")
+    p_rewrite.add_argument("--dry-run", action="store_true", help="Preview rewrites without mutating files")
+    p_rewrite.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    p_stage_manifest = sub.add_parser(
+        "stage-manifest",
+        help="Atomically stage a private 0600 transfer-plan manifest from stdin onto the destination host",
+    )
+    p_stage_manifest.add_argument("--state-dir", type=Path, default=None, help="Private 0700 state directory on destination")
+    p_stage_manifest.add_argument("--transfer-id", required=True, help="Transfer ID for staged manifest naming")
+    p_stage_manifest.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
     return parser
 
 
@@ -2402,7 +3195,7 @@ def _format_status_human(ledger: Mapping[str, Any]) -> str:
 def _format_plan_human(plan: Mapping[str, Any]) -> str:
     lines = [
         f"ade-transfer plan: {plan.get('transfer_id')} (repo={plan.get('repo')}, mode={plan.get('mode')})",
-        f"route: {plan.get('source_host')} -> {plan.get('dest_host')} (dest_server={plan.get('dest_server_id')})",
+        f"route: {plan.get('source_host')} -> {plan.get('dest_host')} (dest_server={plan.get('dest_server_id')}, transport={plan.get('dest_transport')})",
         f"roots: {plan.get('source_root')} -> {plan.get('dest_root')}",
         f"sync_deny_rules={plan.get('sync_deny_count')}, cache_excludes={plan.get('cache_exclude_count')}",
         "stages:",
@@ -2461,8 +3254,9 @@ def _resolve_config_from_args(
                     f"resume mismatch for {key}: ledger has {existing_ledger.get(key)!r}, argument has {actual!r}"
                 )
 
+    tools = resolve_tool_paths(args, env=env)
     leads = tuple(validate_uuid(x, "--lead") for x in (args.lead or ()))
-    return TransferConfig(
+    cfg = TransferConfig(
         transfer_id=tid,
         repo=validate_repo(str(repo)),
         source_host=validate_host_or_server(str(source_host), "source_host"),
@@ -2472,7 +3266,7 @@ def _resolve_config_from_args(
         source_root=validate_abs_path(str(source_root), "source_root"),
         dest_root=validate_abs_path(str(dest_root), "dest_root"),
         state_dir=Path(validate_abs_path(str(state_dir), "state_dir")),
-        tools=resolve_tool_paths(args, env=env),
+        tools=tools,
         apply=apply,
         leads=leads,
         providers=tuple(args.provider or ()),
@@ -2482,8 +3276,89 @@ def _resolve_config_from_args(
         sync_mode=str(args.sync_mode),
         dest_parity_report=args.dest_parity_report,
         source_proof_path=args.source_proof,
+        dest_cmd=tools.dest_cmd,
+        dest_ssh=tools.dest_ssh,
+        dest_ade_root=tools.dest_ade_root,
+        local_dest=bool(getattr(args, "local_dest", False)),
+        retire_via_paseo_archive=bool(getattr(args, "retire_via_paseo_archive", False)),
         env=env,
     )
+    # Validate destination transport options up front (e.g., reject conflicting --dest-ssh + --dest-cmd).
+    resolve_destination_transport(cfg)
+    return cfg
+
+
+def _cmd_rewrite_dest(args: argparse.Namespace) -> int:
+    if args.mapping_stdin:
+        raw = sys.stdin.read(4 * 1024 * 1024 + 1)
+        if len(raw) > 4 * 1024 * 1024:
+            raise TransferValidationError("mapping JSON on stdin exceeds 4 MiB limit")
+        try:
+            doc = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise TransferValidationError(f"invalid mapping JSON on stdin: {exc}") from exc
+    elif args.mapping_json is not None:
+        p = Path(validate_abs_path(str(args.mapping_json), "--mapping-json"))
+        _assert_not_symlink(p, "--mapping-json")
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise TransferValidationError(f"failed to read --mapping-json {p}: {exc}") from exc
+    else:
+        p = Path(validate_abs_path(str(args.manifest), "--manifest"))
+        _assert_not_symlink(p, "--manifest")
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise TransferValidationError(f"failed to read --manifest {p}: {exc}") from exc
+
+    if not isinstance(doc, dict):
+        raise TransferValidationError("rewrite-dest input must be a JSON object")
+    dest_root = args.dest_root or doc.get("dest_root")
+    if not isinstance(dest_root, str) or not dest_root:
+        raise TransferValidationError("rewrite-dest requires dest_root in input JSON or --dest-root")
+    source_root = args.source_root or doc.get("source_root")
+    if source_root is not None and not isinstance(source_root, str):
+        raise TransferValidationError("source_root must be a string")
+    workspaces = collect_workspace_mappings(doc, dest_root)
+    result = rewrite_destination_workspaces(
+        Path(validate_abs_path(dest_root, "dest_root")),
+        workspaces,
+        source_root=source_root,
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
+    else:
+        print(
+            f"rewrite-dest: ok workspaces={result['workspace_count']} "
+            f"pointers={len(result['pointers']['rewritten'])} "
+            f"hooks={len(result['hooks']['rewritten'])} "
+            f"symlinks={len(result['symlinks']['rewritten'])}"
+        )
+    return EXIT_OK
+
+
+def _cmd_stage_manifest(args: argparse.Namespace, *, env: Optional[Mapping[str, str]] = None) -> int:
+    tid = validate_transfer_id(args.transfer_id)
+    raw = sys.stdin.read(4 * 1024 * 1024 + 1)
+    if len(raw) > 4 * 1024 * 1024:
+        raise TransferValidationError("manifest JSON on stdin exceeds 4 MiB limit")
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise TransferValidationError(f"invalid manifest JSON on stdin: {exc}") from exc
+    if not isinstance(doc, dict) or doc.get("version") != 1:
+        raise TransferValidationError("stage-manifest requires a version 1 transfer-plan JSON object")
+    sdir = ensure_state_dir(args.state_dir if args.state_dir is not None else default_state_dir(env))
+    out_path = sdir / f"{tid}.staged-manifest.json"
+    atomic_write_json(out_path, doc, mode=0o600)
+    payload = {"ok": True, "manifest_path": str(out_path)}
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True))
+    else:
+        print(str(out_path))
+    return EXIT_OK
 
 
 def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str]] = None) -> int:
@@ -2494,6 +3369,12 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
         return int(exc.code) if isinstance(exc.code, int) else EXIT_USAGE
 
     try:
+        if args.command == "rewrite-dest":
+            return _cmd_rewrite_dest(args)
+
+        if args.command == "stage-manifest":
+            return _cmd_stage_manifest(args, env=env)
+
         if args.command == "status":
             if args.ledger is not None:
                 lpath = Path(validate_abs_path(str(args.ledger), "--ledger"))
