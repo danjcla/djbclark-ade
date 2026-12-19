@@ -12,7 +12,7 @@ ade-selfeval [--json] [--since 24h] [--prune-after 30d] [--dry-run] [--home DIR]
 |---|---|
 | `--home DIR` | home holding `.local/state` (default the real one; tests pass a fake, like `ade-subagent-stalls`) |
 | `--json` | machine-readable report (`causes`, `pruned`, `sources`, `exit`, `dry_run`) |
-| `--since W` | window for the windowed detectors: `24h` (default), `90m`, `2d`, or a bare number of hours |
+| `--since W` | window for the windowed detectors: `24h` (default; `blocked-repeat` keeps its `7d` default unless `--since` is passed explicitly), `90m`, `2d`, or a bare number of hours |
 | `--prune-after W` | prune quiet causes with no unreported growth after this long: `30d` (default), `14d`, etc. (skipped if any source is unreadable) |
 | `--dry-run` | report what a real run would report; create and update nothing |
 
@@ -48,12 +48,12 @@ Dropped or deferred, with the reason: **`WAITING:` / `waits.jsonl`** (`docs/wait
 ## II. Detectors
 
 Each is a pure function `(records, now) -> list[Evidence]`; `Evidence` is `{cause, id, time, line}`. A detector returns nothing below its
-threshold. Windowed detectors take `--since` (default 24 h); the others have a fixed window.
+threshold. Windowed detectors take `--since` (default 24 h; `blocked-repeat` keeps a 7 d default unless `--since` is explicitly passed); the others have a fixed window.
 
 | Detector | Rule | Cause key | Evidence id |
 |---|---|---|---|
 | `stall-repeat` | >= 3 distinct stalled sub-agents of the same class in the window (live `scan()` plus `stall-audit.jsonl`, one entry per agent) | `stall:<class>` | `stall:<agent_id>` |
-| `blocked-repeat` | >= 3 reports in the window (`--since`, default 24 h) whose first line is `BLOCKED: <reason>` with the same normalized reason (lower-cased; paths, long hex ids and digits removed; non-letters collapsed) | `blocked:<hash8>` (first 8 hex of SHA-256 of the normalized reason) | `report:<hash12 of path>` |
+| `blocked-repeat` | >= 3 reports in the window (`7 d` by default; overridden when `--since` is explicitly passed) whose first line is `BLOCKED: <reason>` with the same normalized reason (lower-cased; paths, long hex ids and digits removed; non-letters collapsed) | `blocked:<hash8>` (first 8 hex of SHA-256 of the normalized reason) | `report:<hash12 of path>` |
 | `done-unacked` | a `<report>.done` older than 2 h with no `<report>.done.ack` **from this completion round** (an ack older than its marker is a previous round's: a re-tasked worker renames `.done` to `.done.rN` and leaves the old ack; same test as `bin/ade-tidy`), in a folder where this lead acks at least one other marker (`--since` bounds how old) | `done-unacked` | `done:<hash12 of path + marker time>` (each round has its own id) |
 | `incident-lingers` | a load-watch incident with no `ack`, aged 1 h to 7 d | `health:load-watch` | `incident:<id>` |
 | `guard-stopped-for-good` | a load-watch `guard.jsonl` `stopped-for-good` event in the window (`detail` text is never emitted) | `guard-stopped-for-good:<label>` (label reduced to `[A-Za-z0-9:_.-]`) | `guard:<hash12>` |
@@ -81,14 +81,19 @@ under an exclusive `flock` on the sidecar `causes.json.lock`; the `ade-nightly-l
 {"version": 1, "causes": {"<cause key>": {
   "first_seen": "…Z", "last_seen": "…Z", "distinct_count": 4,
   "last_reported_at": "…Z", "reported_count": 3,
-  "evidence": [{"id": "…", "time": "…Z", "line": "…"}]}}}
+  "evidence": [{"id": "…", "time": "…Z", "line": "…"}]}},
+ "pruned": {"<pruned cause key>": {
+  "pruned_at": "…Z", "cutoff_time": "…Z", "cutoff_id": "…"}},
+ "folded": {"<folded cause key>": {
+  "target": "<overflow cause key>", "last_seen": "…Z"}}}
 ```
 
 * **Counting.** An evidence `id` already stored is not counted again. Once the list holds 50 entries, a piece older than the oldest kept one (ordered by `(time, id)`) is not counted either. The list keeps the newest 50; `distinct_count` counts every piece ever counted, not the list length.
 * **New** = the cause key is not in the state. **Grown** = `distinct_count > reported_count` **and** `last_reported_at` is at least 24 h old. Only new and grown causes are reported; reporting sets `last_reported_at` and snapshots `reported_count`. Growth inside the 24 h is counted, not reported, and is reported on the first run after the 24 h pass, even when the cause no longer fires (the check covers the whole state, not only this run's evidence).
 * **Dry run** reads the state (a corrupt one still exits 3), computes the same report in memory, and writes and creates nothing, not even the directory.
 * **Corrupt state** (not JSON, wrong version or shape, malformed entry or timestamp, empty file, unreadable): exit 3 before any scan, message on stderr, the file never touched. A human fixes or moves it.
-* **Stale-cause pruning.** A cause that did not fire in the current run, has no unreported growth (`distinct_count == reported_count`), and whose `last_seen` is at least `--prune-after` (default `30d`) old is removed from `causes.json` after the 24 h growth check (so unreported growth is always reported before a stale cause is removed). Pruning is skipped when any source is `unreadable` (exit 3), never writes under `--dry-run`, and keeps exit code `0` when no new or grown causes are reported. If a pruned cause fires again later, it is reported as `new`.
+* **Stale-cause pruning & retired-evidence tombstones.** A cause that did not fire in the current run, has no unreported growth (`distinct_count == reported_count`), and whose `last_seen` is at least `--prune-after` (default `30d`) old is removed from `causes.json` after the 24 h growth check (so unreported growth is always reported before a stale cause is removed). Pruning is skipped when any source is `unreadable` (exit 3), never writes under `--dry-run`, and keeps exit code `0` when no new or grown causes are reported. When a cause is pruned, a compact watermark (`pruned_at`, `cutoff_time`, `cutoff_id`) is retained under the optional `pruned` map (capped at 500 entries, evicting oldest tombstones first; absent in legacy files and read via `.get()` for backward compatibility) so a later wide `--since` run ignores evidence at or before the retired watermark instead of re-reporting old evidence as `new`. Only genuinely newer evidence (strictly after `(cutoff_time, cutoff_id)`) re-creates the cause and reports it as `new`.
+* **Bounded cause-key cardinality.** Alongside the 30-day prune, dynamic-suffix cause prefixes (`blocked:`, `fleet-drift-repeat:`, `gh-write-failed:`, `guard-stopped-for-good:`, `permit-error:`, `permit-kept:`, `sign-verify-failed:`, `silent-success:`, `stall:`) are capped at 50 active keys per prefix (`MAX_CAUSES_PER_PREFIX`) and total active causes at 256 (`MAX_CAUSES`). Additional distinct keys fold into `<prefix>:_overflow` (or `_overflow` globally, including static causes arriving at the global cap): per-prefix caps keep a single noisy dynamic prefix from filling all 256 slots on its own, while the 256 global cap bounds total state size without dropping events. Folded cause assignments are persisted under the optional bounded `folded` map (`MAX_FOLDED = 500`, read via `.get()` for backward compatibility, validated strictly on load, zero-write under `--dry-run`) and reconciled against live overflow evidence IDs on admission so previously folded causes stay routed to their overflow bucket instead of double-counting or re-reporting unchanged evidence as `new` when an ordinary slot later reopens.
 * `distinct_count` is exact until a cause holds more than 50 pieces. After that the dedup key (the id) can no longer see an evicted piece, so an item whose evidence time moves later (a report or marker `mtime`, a stall's newest transcript time) can be counted again: a drift upward, never a miss.
 
 ## IV. Evidence hygiene

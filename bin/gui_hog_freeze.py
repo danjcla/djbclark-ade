@@ -136,16 +136,27 @@ class Ops:
 
     def info(self, pids):
         """{pid: {start, uid, state, exe}} for the pids that exist (a gone pid is absent). start is gui_hog.proc_start's string. Raises OSError
-        when ps times out: an unreadable identity is never a match."""
+        when ps fails/times out or /proc cannot be read (other than ENOENT/ESRCH): an unreadable identity is never treated as gone or a match."""
         pids = [int(p) for p in pids]
         out = {}
         if os.path.isdir("/proc/self"):
             for p in pids:
                 try:
-                    st = Path(f"/proc/{p}/stat").read_text().rsplit(")", 1)[1].split()
-                    out[p] = {"start": "proc:" + st[19], "uid": os.stat(f"/proc/{p}").st_uid, "state": st[0], "exe": gh.kernel_exe(p)}
-                except (OSError, IndexError, ValueError):
+                    raw = Path(f"/proc/{p}/stat").read_bytes().decode("utf-8", "replace")
+                    uid = os.stat(f"/proc/{p}").st_uid
+                except (FileNotFoundError, ProcessLookupError):
                     continue
+                except OSError as e:
+                    if e.errno in (errno.ENOENT, errno.ESRCH):
+                        continue
+                    msg = f"cannot read /proc/{p}/stat: {e.strerror or e}"
+                    raise (OSError(e.errno, msg) if e.errno is not None else OSError(msg)) from e
+                try:
+                    st = raw.rsplit(")", 1)[1].split()
+                    start, state = "proc:" + st[19], st[0]
+                except (IndexError, ValueError) as e:
+                    raise OSError(f"unparseable /proc/{p}/stat") from e
+                out[p] = {"start": start, "uid": uid, "state": state, "exe": gh.kernel_exe(p)}
             return out
         for i in range(0, len(pids), 200):
             chunk = pids[i:i + 200]

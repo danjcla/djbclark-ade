@@ -31,6 +31,21 @@ STATE_VERSION = 1
 KEEP_EVIDENCE = 50                 # newest evidence entries kept per cause
 GROW_AFTER_S = 24 * 3600.0         # a cause is reported again only after this long since it was last reported
 PRUNE_AFTER_S = 30 * 86400.0       # causes quiet for this long (with no unreported growth) are pruned from state
+MAX_PRUNED = 500                   # bounded tombstones kept for pruned causes so wide --since runs do not re-report retired evidence
+MAX_FOLDED = 500                   # bounded overflow-fold alias map so folded causes stay routed to their overflow bucket across slot reopens
+MAX_CAUSES_PER_PREFIX = 50         # cap distinct dynamic cause keys per prefix; excess folds into `<prefix>:_overflow`
+MAX_CAUSES = 256                   # global cap on distinct cause keys in state["causes"]; excess folds into `:_overflow`
+BOUNDED_CAUSE_PREFIXES = frozenset({
+    "blocked",
+    "fleet-drift-repeat",
+    "gh-write-failed",
+    "guard-stopped-for-good",
+    "permit-error",
+    "permit-kept",
+    "sign-verify-failed",
+    "silent-success",
+    "stall",
+})
 TAIL_BYTES = 8 * 1024 * 1024       # a JSONL source is read from its last 8 MiB only (bounded memory)
 DAY = 86400.0
 FLEET_STATE_FILE = ".local/state/djbclark-ade/fleet-doctor/causes.json"
@@ -39,6 +54,7 @@ FLEET_MAX_GAP = 45 * 60  # three scheduled observations
 # detector thresholds (docs/selfeval.md "Detectors")
 STALL_MIN = 3                      # same class, within the window
 BLOCKED_MIN = 3                    # same normalized reason, within the window
+BLOCKED_WINDOW_S = 7 * DAY         # default window for blocked-repeat unless --since is explicitly passed
 DONE_MIN_AGE_S = 2 * 3600.0        # a `.done` with no `.done.ack` for at least this long
 INCIDENT_MIN_AGE_S = 3600.0        # a load-watch incident unacknowledged for at least this long
 INCIDENT_MAX_AGE_S = 7 * DAY       # older ones are history, not a live problem
@@ -430,7 +446,14 @@ def collect_stalls(home: Path, now: float, statuses: list[SourceStatus]) -> list
     return list(out.values())
 
 
-def collect_reports(home: Path, now: float, window_s: float, statuses: list[SourceStatus]) -> tuple[list[dict], list[dict]]:
+def collect_reports(
+    home: Path,
+    now: float,
+    window_s: float,
+    statuses: list[SourceStatus],
+    *,
+    blocked_window_s: float | None = None,
+) -> tuple[list[dict], list[dict]]:
     """(BLOCKED first-line reports, `.done` markers) under `<home>/.local/state/agent-reports/<session>/`. Only the first line of a report is read
     and only its hash leaves this function; the body is never read."""
     root = home / ".local/state/agent-reports"
@@ -438,6 +461,7 @@ def collect_reports(home: Path, now: float, window_s: float, statuses: list[Sour
     statuses.append(st)
     reports: list[dict] = []
     dones: list[dict] = []
+    bwin = window_s if blocked_window_s is None else blocked_window_s
     if not root.exists():
         st.state = "absent"
         return reports, dones
@@ -452,7 +476,7 @@ def collect_reports(home: Path, now: float, window_s: float, statuses: list[Sour
             if not p.is_file():
                 continue
             mtime = p.stat().st_mtime
-            if now - mtime <= window_s:
+            if now - mtime <= bwin:
                 with open(p, "rb") as f:
                     first = f.readline(512).decode("utf-8", "replace").strip()
                 if first.startswith("BLOCKED:") and mtime <= now + SKEW_S:
@@ -663,11 +687,17 @@ def load_fleet_causes(path: Path) -> dict[str, dict]:
     return causes
 
 
-def load_records(home: Path, now: float, window_s: float) -> Records:
+def load_records(
+    home: Path,
+    now: float,
+    window_s: float,
+    *,
+    blocked_window_s: float | None = None,
+) -> Records:
     rec = Records()
     st = rec.statuses
     rec.stalls = collect_stalls(home, now, st)
-    rec.reports, rec.dones = collect_reports(home, now, window_s, st)
+    rec.reports, rec.dones = collect_reports(home, now, window_s, st, blocked_window_s=blocked_window_s)
     lw = home / ".local/state/load-watch"
     rec.incidents = read_jsonl("load-watch-incidents", lw / "incidents.jsonl", st)
     rec.guard = read_jsonl("load-watch-guard", lw / "guard.jsonl", st, include_offsets=True)
@@ -729,7 +759,7 @@ def normalize_reason(first_line: str) -> str:
     return " ".join(_NONWORD_RE.sub(" ", text).split())
 
 
-def detect_blocked_repeat(records: Records, now: float, window_s: float = DAY) -> list[Evidence]:
+def detect_blocked_repeat(records: Records, now: float, window_s: float = BLOCKED_WINDOW_S) -> list[Evidence]:
     """>= BLOCKED_MIN reports inside the window whose first line is `BLOCKED: <reason>` with the same normalized reason -> `blocked:<hash8>`.
     The evidence line carries the report path and the hash, never the reason text."""
     items = []
@@ -980,10 +1010,22 @@ WINDOWED = {
 }     # take --since; the others have their own fixed windows
 
 
-def run_detectors(records: Records, now: float, window_s: float) -> list[Evidence]:
+def run_detectors(
+    records: Records,
+    now: float,
+    window_s: float,
+    *,
+    blocked_window_s: float | None = None,
+) -> list[Evidence]:
     found: list[Evidence] = []
+    bwin = window_s if blocked_window_s is None else blocked_window_s
     for name, fn in DETECTORS:
-        found.extend(fn(records, now, window_s) if name in WINDOWED else fn(records, now))
+        if name == "blocked-repeat":
+            found.extend(fn(records, now, bwin))
+        elif name in WINDOWED:
+            found.extend(fn(records, now, window_s))
+        else:
+            found.extend(fn(records, now))
     # scrub every line and cause key once, here, so nothing downstream can emit an unscrubbed one
     return [Evidence(scrub(e.cause), scrub(e.id), e.time, scrub(e.line)) for e in found if e.time <= now + SKEW_S]
 
@@ -1014,6 +1056,29 @@ def _valid_cause(c: Any) -> bool:
                and isinstance(e.get("line"), str) for e in ev)
 
 
+def _valid_pruned_entry(rec: Any) -> bool:
+    return (
+        isinstance(rec, dict)
+        and time_key(rec.get("pruned_at")) is not None
+        and time_key(rec.get("cutoff_time")) is not None
+        and isinstance(rec.get("cutoff_id"), str)
+    )
+
+
+def _is_overflow_key(key: Any) -> bool:
+    return isinstance(key, str) and (
+        key == "_overflow" or (key.endswith(":_overflow") and len(key) > len(":_overflow"))
+    )
+
+
+def _valid_folded_entry(rec: Any) -> bool:
+    return (
+        isinstance(rec, dict)
+        and _is_overflow_key(rec.get("target"))
+        and time_key(rec.get("last_seen")) is not None
+    )
+
+
 def load_state(path: Path) -> dict:
     """The cause state, or an empty one when the file does not exist. A file that exists and is not a valid state raises CorruptState."""
     try:
@@ -1031,6 +1096,20 @@ def load_state(path: Path) -> dict:
     for key, c in data["causes"].items():
         if not isinstance(key, str) or not _valid_cause(c):
             raise CorruptState("a cause entry is malformed")
+    pruned = data.get("pruned")
+    if pruned is not None:
+        if not isinstance(pruned, dict):
+            raise CorruptState("pruned tombstones malformed")
+        for key, rec in pruned.items():
+            if not isinstance(key, str) or not _valid_pruned_entry(rec):
+                raise CorruptState("a pruned tombstone is malformed")
+    folded = data.get("folded")
+    if folded is not None:
+        if not isinstance(folded, dict):
+            raise CorruptState("folded aliases malformed")
+        for key, rec in folded.items():
+            if not isinstance(key, str) or not key or _is_overflow_key(key) or not _valid_folded_entry(rec):
+                raise CorruptState("a folded alias is malformed")
     return data
 
 
@@ -1064,6 +1143,88 @@ def atomic_write(path: Path, data: dict) -> None:
 
 def _key(e: dict) -> tuple[tuple[int, int], str]:
     return (time_key(e["time"]) or (0, 0), e["id"])
+
+
+def _ev_key(ev: Evidence) -> tuple[tuple[int, int], str]:
+    return (time_key(iso_us(ev.time)) or (0, 0), ev.id)
+
+
+def _pruned_cutoff(state: dict, name: str) -> tuple[tuple[int, int], str] | None:
+    pruned = state.get("pruned")
+    if not isinstance(pruned, dict):
+        return None
+    rec = pruned.get(name)
+    if not isinstance(rec, dict):
+        return None
+    tk = time_key(rec.get("cutoff_time"))
+    cid = rec.get("cutoff_id")
+    if tk is None or not isinstance(cid, str):
+        return None
+    return (tk, cid)
+
+
+def _overflow_targets(name: str) -> tuple[str, ...]:
+    prefix = name.split(":", 1)[0] if ":" in name else ""
+    if prefix in BOUNDED_CAUSE_PREFIXES:
+        return (f"{prefix}:_overflow", "_overflow")
+    return ("_overflow",)
+
+
+def _find_live_overflow_for_evidence(state: dict, name: str, evs: list[Evidence]) -> str | None:
+    """Return a live overflow bucket in `state["causes"]` that already holds any `<hash8>:<id>` for `name`."""
+    if _is_overflow_key(name):
+        return None
+    causes = state.get("causes")
+    if not isinstance(causes, dict):
+        return None
+    tag_prefix = f"{short_hash(name, 8)}:"
+    tagged_ids = {f"{tag_prefix}{ev.id}" for ev in evs}
+    for cand in _overflow_targets(name):
+        cause = causes.get(cand)
+        if not isinstance(cause, dict):
+            continue
+        if any(e.get("id") in tagged_ids for e in cause.get("evidence", ())):
+            return cand
+    return None
+
+
+def _trim_folded(state: dict) -> None:
+    folded = state.get("folded")
+    if not isinstance(folded, dict):
+        return
+    if len(folded) > MAX_FOLDED:
+        causes = state.get("causes") if isinstance(state.get("causes"), dict) else {}
+        ranked = sorted(
+            folded.items(),
+            key=lambda kv: (
+                1 if kv[1].get("target") in causes else 0,
+                time_key(kv[1].get("last_seen")) or (0, 0),
+                kv[0],
+            ),
+        )
+        for old_name, _ in ranked[:len(folded) - MAX_FOLDED]:
+            del folded[old_name]
+    if not folded:
+        state.pop("folded", None)
+
+
+def _bounded_cause_key(known: set[str], name: str) -> str:
+    """Bound cause-key cardinality per dynamic prefix and globally by folding excess distinct keys into `:_overflow`."""
+    if name in known:
+        return name
+    prefix = name.split(":", 1)[0] if ":" in name else ""
+    if prefix in BOUNDED_CAUSE_PREFIXES:
+        pref_tag = prefix + ":"
+        overflow = pref_tag + "_overflow"
+        if name == overflow:
+            return name
+        pref_count = sum(1 for k in known if k.startswith(pref_tag) and k != overflow)
+        if pref_count >= MAX_CAUSES_PER_PREFIX:
+            return overflow
+    non_overflow = sum(1 for k in known if k != "_overflow" and not k.endswith(":_overflow"))
+    if non_overflow >= MAX_CAUSES:
+        return f"{prefix}:_overflow" if prefix in BOUNDED_CAUSE_PREFIXES else "_overflow"
+    return name
 
 
 def merge_evidence(cause: dict, evidence: list[Evidence]) -> int:
@@ -1118,8 +1279,11 @@ def prune_stale_causes(
     prune_after_s: float = PRUNE_AFTER_S,
     *,
     active: set[str] | frozenset[str] = frozenset(),
+    active_raw: set[str] | frozenset[str] = frozenset(),
 ) -> list[str]:
-    """Remove causes that did not fire in this run, have no unreported growth, and have been quiet for at least `prune_after_s`."""
+    """Remove causes that did not fire in this run, have no unreported growth, and have been quiet for at least `prune_after_s`.
+    Retains a compact bounded tombstone watermark per pruned cause under `state["pruned"]` so a later wide `--since` run does
+    not re-report retired evidence as brand new."""
     pruned: list[str] = []
     causes = state.get("causes")
     if not isinstance(causes, dict):
@@ -1132,8 +1296,54 @@ def prune_stale_causes(
             continue
         last_seen = parse_time(cause.get("last_seen"))
         if last_seen is not None and now - last_seen >= prune_after_s:
+            ev_list = cause.get("evidence") or []
+            if ev_list:
+                newest = max(ev_list, key=_key)
+                cutoff_time, cutoff_id = newest["time"], newest["id"]
+            else:
+                cutoff_time, cutoff_id = cause["last_seen"], ""
+            prev_cutoff = _pruned_cutoff(state, name)
+            new_cutoff = (time_key(cutoff_time) or (0, 0), cutoff_id)
+            tombstones = state.get("pruned")
+            if not isinstance(tombstones, dict):
+                tombstones = {}
+                state["pruned"] = tombstones
+            if prev_cutoff is not None and prev_cutoff > new_cutoff:
+                prev_rec = tombstones[name]
+                cutoff_time, cutoff_id = prev_rec["cutoff_time"], prev_rec["cutoff_id"]
+            tombstones[name] = {
+                "pruned_at": iso(now),
+                "cutoff_time": cutoff_time,
+                "cutoff_id": cutoff_id,
+            }
             del causes[name]
             pruned.append(name)
+    tombstones = state.get("pruned")
+    if isinstance(tombstones, dict) and len(tombstones) > MAX_PRUNED:
+        ranked = sorted(
+            tombstones.items(),
+            key=lambda kv: (time_key(kv[1].get("pruned_at")) or (0, 0), time_key(kv[1].get("cutoff_time")) or (0, 0), kv[0]),
+        )
+        for old_name, _ in ranked[:len(tombstones) - MAX_PRUNED]:
+            del tombstones[old_name]
+    folded = state.get("folded")
+    if isinstance(folded, dict):
+        tombstone_map = state.get("pruned") if isinstance(state.get("pruned"), dict) else {}
+        for alias_name in sorted(list(folded)):
+            rec = folded[alias_name]
+            target = rec.get("target")
+            if alias_name in causes or (target not in causes and target not in tombstone_map):
+                del folded[alias_name]
+                continue
+            if alias_name in active_raw:
+                continue
+            last_seen = parse_time(rec.get("last_seen"))
+            if last_seen is not None and now - last_seen >= prune_after_s and target in causes:
+                tag_prefix = f"{short_hash(alias_name, 8)}:"
+                ev_list = causes[target].get("evidence") or []
+                if not any(isinstance(e.get("id"), str) and e["id"].startswith(tag_prefix) for e in ev_list):
+                    del folded[alias_name]
+        _trim_folded(state)
     return pruned
 
 
@@ -1148,9 +1358,59 @@ def apply_evidence(
     last report AND that report is at least GROW_AFTER_S old). Reporting records the time and the count it reported. A cause that grew inside the
     24 h gate and has stopped firing is still reported once the gate has passed (it is checked against the whole state, not only this run's evidence).
     Quiet causes with no unreported growth older than `prune_after_s` are pruned after growth checks."""
-    by_cause: dict[str, list[Evidence]] = {}
+    raw_by_cause: dict[str, list[Evidence]] = {}
     for ev in found:
-        by_cause.setdefault(ev.cause, []).append(ev)
+        raw_by_cause.setdefault(ev.cause, []).append(ev)
+    by_cause: dict[str, list[Evidence]] = {}
+    known_causes = set(state["causes"])
+    folded_map = state.get("folded") if isinstance(state.get("folded"), dict) else {}
+    for name in sorted(raw_by_cause):
+        cutoff = _pruned_cutoff(state, name)
+        evs = [ev for ev in raw_by_cause[name] if cutoff is None or _ev_key(ev) > cutoff]
+        if not evs:
+            continue
+        if name in known_causes:
+            target = name
+        else:
+            alias = folded_map.get(name)
+            alias_target = alias.get("target") if isinstance(alias, dict) else None
+            if alias_target and alias_target in state["causes"]:
+                target = alias_target
+            else:
+                if alias_target:
+                    alias_cutoff = _pruned_cutoff(state, alias_target)
+                    if alias_cutoff is not None:
+                        tag = short_hash(name, 8)
+                        evs = [
+                            ev
+                            for ev in evs
+                            if (time_key(iso_us(ev.time)) or (0, 0), f"{tag}:{ev.id}") > alias_cutoff
+                        ]
+                        if not evs:
+                            continue
+                matched_ov = _find_live_overflow_for_evidence(state, name, evs)
+                target = matched_ov if matched_ov is not None else _bounded_cause_key(known_causes, name)
+        if target != name:
+            tag = short_hash(name, 8)
+            evs = [Evidence(target, f"{tag}:{ev.id}", ev.time, ev.line) for ev in evs]
+            ov_cutoff = _pruned_cutoff(state, target)
+            if ov_cutoff is not None:
+                evs = [ev for ev in evs if _ev_key(ev) > ov_cutoff]
+                if not evs:
+                    continue
+            folded_state = state.get("folded")
+            if not isinstance(folded_state, dict):
+                folded_state = {}
+                state["folded"] = folded_state
+            folded_state[name] = {"target": target, "last_seen": iso(now)}
+            folded_map = folded_state
+        elif name in folded_map:
+            folded_state = state.get("folded")
+            if isinstance(folded_state, dict):
+                folded_state.pop(name, None)
+        known_causes.add(target)
+        by_cause.setdefault(target, []).extend(evs)
+    _trim_folded(state)
     reports: list[Reported] = []
     for name in sorted(by_cause):
         cause = state["causes"].get(name)
@@ -1169,7 +1429,7 @@ def apply_evidence(
         if name not in by_cause and _is_grown(state["causes"][name], now):
             reports.append(_report(name, state["causes"][name], "grown", now))
     if prune_after_s is not None:
-        prune_stale_causes(state, now, prune_after_s, active=frozenset(by_cause))
+        prune_stale_causes(state, now, prune_after_s, active=frozenset(by_cause), active_raw=frozenset(raw_by_cause))
     return sorted(reports, key=lambda r: r.cause)
 
 
@@ -1246,7 +1506,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = _Parser(prog="ade-selfeval", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--home", type=Path, default=None, help="home directory holding .local/state (default: the real one; tests pass a fake)")
     ap.add_argument("--json", action="store_true", help="print the report as JSON")
-    ap.add_argument("--since", default="24h", help="evidence window for the windowed detectors, e.g. 24h, 90m, 2d (default 24h)")
+    ap.add_argument("--since", default=None, help="evidence window for the windowed detectors, e.g. 24h, 90m, 2d (default 24h; blocked-repeat keeps 7d unless --since is explicit)")
     ap.add_argument("--prune-after", default="30d", help="prune quiet causes after this long, e.g. 30d, 14d (default 30d)")
     ap.add_argument("--dry-run", action="store_true", help="report without creating or updating the cause state")
     return ap
@@ -1255,7 +1515,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _main(argv: list[str] | None, now: float | None) -> int:
     try:
         args = build_parser().parse_args(argv)
-        window_h = parse_since(args.since)
+        window_h = 24.0 if args.since is None else parse_since(args.since)
         prune_h = parse_duration(args.prune_after, "--prune-after")
     except SelfevalError as exc:
         print(f"ade-selfeval: {exc}", file=sys.stderr)
@@ -1265,6 +1525,7 @@ def _main(argv: list[str] | None, now: float | None) -> int:
     home = Path(args.home) if args.home else Path.home()
     now = time.time() if now is None else now
     window_s = window_h * 3600.0
+    blocked_window_s = BLOCKED_WINDOW_S if args.since is None else window_s
     prune_s = prune_h * 3600.0
     state_path = home / ".local/state/djbclark-ade/selfeval/causes.json"
 
@@ -1274,8 +1535,8 @@ def _main(argv: list[str] | None, now: float | None) -> int:
         print(f"ade-selfeval: {state_path} is corrupt ({exc}); left untouched, fix or move it by hand", file=sys.stderr)
         return EXIT_SOURCE
 
-    records = load_records(home, now, window_s)
-    found = run_detectors(records, now, window_s)
+    records = load_records(home, now, window_s, blocked_window_s=blocked_window_s)
+    found = run_detectors(records, now, window_s, blocked_window_s=blocked_window_s)
 
     unreadable = any(s.state == "unreadable" for s in records.statuses)
     effective_prune_s = None if unreadable else prune_s  # degraded scan cannot prove a cause stopped firing
