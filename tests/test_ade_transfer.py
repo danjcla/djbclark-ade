@@ -1069,10 +1069,11 @@ def test_ledger_security_permissions_symlinks_bad_ids_and_concurrent_flock(tmp_p
 
 def _make_dest_runner(path: Path, call_log: Path) -> Path:
     """Create an injectable --dest-cmd runner that logs routed calls and executes remote argv."""
+    dest_state_dir = path.parent / "dest-state"
     return _write_exec(
         path,
         f"""
-import json, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 argv = sys.argv[1:]
 dest_host = None
@@ -1086,7 +1087,9 @@ else:
     remote_argv = argv
 with open({str(call_log)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"tool": "dest-cmd", "dest_host": dest_host, "remote_argv": remote_argv}}) + "\\n")
-proc = subprocess.run(remote_argv, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, check=False)
+env = dict(os.environ)
+env["ADE_TRANSFER_STATE_DIR"] = {str(dest_state_dir)!r}
+proc = subprocess.run(remote_argv, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, env=env, check=False)
 sys.exit(proc.returncode)
 """,
     )
@@ -1567,7 +1570,7 @@ sys.exit(0)
     ]
     assert len(rsync_indices) == 2
     assert len(rewrite_indices) == 1
-    assert len(head_indices) == 2
+    assert len(head_indices) == 4  # 2 in Stage 3 parity + 2 in Stage 6 pre-retire ref parity
     assert max(rsync_indices) < rewrite_indices[0] < min(head_indices)
 
     # Destination linked worktree pointer, hook, and symlink must all be rewritten on disk.
@@ -1785,6 +1788,7 @@ print(json.dumps({{"ok": True, "retired": sorted(req.get("agent_map", {{}}).keys
             str(BIN_DIR / "ade-transfer"),
             "run",
             "--apply",
+            "--allow-nonempty-dest",
             "--dest-cmd", str(dest_runner),
             "--paseo-bin", str(fake_paseo),
             *_base_cli_args(
@@ -1922,7 +1926,7 @@ def test_p1_5_omitted_retire_cmd_fails_closed_against_live_source_agents(tmp_pat
         for x in cli_no_retire
     ]
     archive_proc = subprocess.run(
-        [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--retire-via-paseo-archive", *cli_archive],
+        [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--allow-nonempty-dest", "--retire-via-paseo-archive", *cli_archive],
         capture_output=True,
         text=True,
         check=False,
@@ -2030,7 +2034,7 @@ def test_copy_safe_tree_rejects_symlinked_dest_dir_component(tmp_path: Path) -> 
 
     policy = ade_transfer.SyncPolicy((), (), ())
     with pytest.raises(ade_transfer.TransferError, match="symlink"):
-        ade_transfer.copy_safe_tree(src, dst, policy)
+        ade_transfer.copy_safe_tree(src, dst, policy, allow_nonempty_dest=True)
     assert not (outside / "sub" / "payload.txt").exists()
 
 
@@ -2848,7 +2852,7 @@ def test_m4_retire_cmd_requires_retired_list_and_always_reads_back_via_paseo_ins
         transfer_id="xfer-m4-lying",
         include_paseo_bin=False,
     )
-    p2 = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *base2], capture_output=True, text=True, check=False, env=path_env)
+    p2 = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", "--allow-nonempty-dest", *base2], capture_output=True, text=True, check=False, env=path_env)
     assert p2.returncode == ade_transfer.EXIT_ERROR
     assert "archived=false" in p2.stderr.lower() or "readback failed" in p2.stderr.lower()
 
@@ -2963,7 +2967,7 @@ def test_m7_claude_transcript_required_in_apply_and_remote_staged_via_transport(
     # With --importer-handles-transcripts, importer WITHOUT transcripts_handled=true still fails closed!
     cli_opt_in = [x if x != "xfer-m7-01" else "xfer-m7-02" for x in cli_no_claude]
     proc_no_att = subprocess.run(
-        [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--importer-handles-transcripts", *cli_opt_in],
+        [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--allow-nonempty-dest", "--importer-handles-transcripts", *cli_opt_in],
         capture_output=True,
         text=True,
         check=False,
@@ -2980,7 +2984,7 @@ def test_m7_claude_transcript_required_in_apply_and_remote_staged_via_transport(
         "--src-claude-dir", str(src_claude),
         "--dest-claude-dir", str(dst_claude),
     ]
-    proc_ok = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *cli_staged], capture_output=True, text=True, check=False)
+    proc_ok = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", "--allow-nonempty-dest", *cli_staged], capture_output=True, text=True, check=False)
     assert proc_ok.returncode == 0, proc_ok.stderr
     assert any(c["tool"] == "dest-cmd" and "stage-transcript" in c["remote_argv"] for c in _read_calls(call_log))
 
@@ -3199,6 +3203,814 @@ sys.exit(proc.returncode)
     )
     assert tamper_res.returncode == ade_transfer.EXIT_USAGE
     assert "sha-256 mismatch" in tamper_res.stderr.lower()
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Adversary BLOCK Regression Tests (HIGH #1, MEDIUM #2-#5, LOW L1-L8)
+# ---------------------------------------------------------------------------
+
+
+def _git_env() -> Dict[str, str]:
+    return {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test Author",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "Test Author",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+
+
+def test_r2_high1_dry_run_then_transcript_growth_apply_resume_reaches_stage6_success(tmp_path: Path) -> None:
+    """HIGH #1: Dry-run artifacts/fingerprints MUST NOT leak into --apply; growing source transcript between
+    --dry-run and --apply --resume MUST reach Stage 6 success cleanly without duplicate fingerprint entries."""
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    tfile = _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+    base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id="xfer-r2-h1",
+    )
+
+    # 1. Dry-run records skipped_dry_run stages.
+    dry = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", *base], capture_output=True, text=True, check=False)
+    assert dry.returncode == 0, dry.stderr
+
+    # 2. Simulate agent activity between dry-run and apply by appending new JSONL line to source transcript.
+    with tfile.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "assistant", "cwd": str(repos["main"]), "text": "post-dry-run turn"}) + "\n")
+
+    # 3. Promote to --apply --resume -> MUST reach Stage 6 cleanly!
+    apply_res = subprocess.run(
+        [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--resume", "xfer-r2-h1", *base],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert apply_res.returncode == 0, apply_res.stderr
+    ledger = json.loads(apply_res.stdout)
+    for stage in ade_transfer.STAGES:
+        assert ledger["stages"][stage]["status"] == ade_transfer.STAGE_STATUS_DONE
+    tx_fps = ledger["stages"]["stage_transcripts_import"]["artifacts"]["source_transcript_fingerprints"]
+    assert len(tx_fps) == 1, f"expected 1 deduplicated transcript fingerprint, got {tx_fps}"
+    assert tx_fps[0]["size"] == tfile.stat().st_size
+
+
+def test_r2_med2_h3_content_parity_already_modified_and_copied_gitignored_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """MEDIUM #2: (a) edit during Stage 3 copy fails closed, (b) different content edit to an already-modified
+    tracked file fails parity, (c) edit to a copied gitignored non-cache file is detected by fingerprint."""
+    genv = _git_env()
+    policy = ade_transfer.load_sync_deny_policy()
+
+    # (b) Already-modified tracked file with different content on source vs dest MUST fail verify_head_parity!
+    src_repo = tmp_path / "src-mod"
+    src_repo.mkdir()
+    subprocess.run(["git", "-C", str(src_repo), "init", "-b", "main"], check=True, capture_output=True, env=genv)
+    (src_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (src_repo / ".gitignore").write_text("local_notes.txt\nbuild/\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(src_repo), "add", "app.py", ".gitignore"], check=True, capture_output=True, env=genv)
+    subprocess.run(["git", "-C", str(src_repo), "commit", "-m", "init"], check=True, capture_output=True, env=genv)
+
+    # Modify tracked file on source AND add a copied gitignored non-cache file.
+    (src_repo / "app.py").write_text("x = 2  # source edit\n", encoding="utf-8")
+    (src_repo / "local_notes.txt").write_text("copied gitignored v1\n", encoding="utf-8")
+
+    dst_repo = tmp_path / "dst-mod"
+    ade_transfer.copy_safe_tree(src_repo, dst_repo, policy)
+    assert (dst_repo / "local_notes.txt").is_file()
+
+    # Parity passes when content matches.
+    ade_transfer.verify_head_parity({"main": src_repo}, {"main": dst_repo})
+
+    # Make a SECOND different edit to already-modified app.py on dest (same ` M app.py` porcelain status!).
+    (dst_repo / "app.py").write_text("x = 999  # different dest edit\n", encoding="utf-8")
+    with pytest.raises(ade_transfer.TransferError, match="diff|content|tracked|parity"):
+        ade_transfer.verify_head_parity({"main": src_repo}, {"main": dst_repo})
+
+    # (c) compute_workspace_fingerprint MUST detect edits to copied gitignored non-cache files!
+    fp_before = ade_transfer.compute_workspace_fingerprint(src_repo, policy)
+    (src_repo / "local_notes.txt").write_text("copied gitignored v2 MODIFIED\n", encoding="utf-8")
+    fp_after = ade_transfer.compute_workspace_fingerprint(src_repo, policy)
+    assert fp_after != fp_before, "expected compute_workspace_fingerprint to detect edit to copied gitignored file"
+
+    # (a) Concurrent edit DURING Stage 3 copy fails closed immediately in Stage 3!
+    sub_a = tmp_path / "part-a"
+    sub_a.mkdir()
+    src_root = sub_a / "src-root"
+    dst_root = sub_a / "dst-root"
+    state_dir = sub_a / "state"
+    call_log = sub_a / "calls.jsonl"
+    cfg_file = sub_a / "fake-cfg.json"
+    repos_a = _make_git_repo_with_worktree(src_root)
+    tools_a = _make_fake_tools(sub_a, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+    orig_copy = ade_transfer.copy_safe_tree
+
+    def _mutating_copy(src_p: Path, dst_p: Path, pol: ade_transfer.SyncPolicy, **kw: Any) -> Dict[str, Any]:
+        res = orig_copy(src_p, dst_p, pol, **kw)
+        if src_p == repos_a["main"] and not kw.get("dry_run"):
+            (repos_a["main"] / "README.md").write_text("# Mutated during copy!\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(ade_transfer, "copy_safe_tree", _mutating_copy)
+    tpaths = ade_transfer.ToolPaths(
+        ade_host_parity=str(tools_a["parity"]),
+        ade_tell_all_local=str(tools_a["tell_all"]),
+        paseo_set_model=str(tools_a["set_model"]),
+        ade_coord=str(tools_a["coord"]),
+        ade_lead_of=str(tools_a["lead_of"]),
+        ade_send_guard=str(tools_a["send_guard"]),
+        ade_transfer=str(BIN_DIR / "ade-transfer"),
+        paseo_bin=str(tools_a["paseo"]),
+        git_bin="git",
+        rsync_bin="rsync",
+        ssh_bin="ssh",
+        dest_cmd=str(tools_a["dest_runner"]),
+    )
+    cfg_obj = ade_transfer.TransferConfig(
+        transfer_id="xfer-r2-midcopy",
+        repo="demo-repo",
+        source_host="host-src",
+        dest_host="host-dst",
+        dest_server_id="srv-dst",
+        source_root=str(src_root),
+        dest_root=str(dst_root),
+        state_dir=state_dir,
+        tools=tpaths,
+        apply=True,
+        dest_cmd=str(tools_a["dest_runner"]),
+    )
+    lpath = ade_transfer.ledger_path_for(state_dir, "xfer-r2-midcopy")
+    ledger = ade_transfer.init_ledger(
+        transfer_id="xfer-r2-midcopy",
+        repo="demo-repo",
+        source_host="host-src",
+        dest_host="host-dst",
+        dest_server_id="srv-dst",
+        source_root=str(src_root),
+        dest_root=str(dst_root),
+        mode="apply",
+    )
+    ade_transfer.create_new_ledger(lpath, ledger)
+    ctrl = ade_transfer.TransferController(cfg_obj, lpath, ledger)
+    s1_sum, s1_art = ctrl.stage_preflight_parity()
+    ledger["stages"]["preflight_parity"].update({"status": ade_transfer.STAGE_STATUS_DONE, "summary": s1_sum, "artifacts": s1_art})
+    with pytest.raises(ade_transfer.TransferError, match="changed during|concurrent|modified|parity|diff"):
+        ctrl.stage_sync_repo_worktrees()
+
+
+def test_r2_med3_git_refs_build_target_dist_secret_survive_and_missing_ref_fails_closed(tmp_path: Path) -> None:
+    """MEDIUM #3: Local branches named build, fix/target, release/dist, feat/secret-note (and reflogs) MUST
+    survive copy_safe_tree and real rsync intact; missing destination ref MUST fail parity closed."""
+    genv = _git_env()
+    src_repo = tmp_path / "src-refs"
+    src_repo.mkdir()
+    subprocess.run(["git", "-C", str(src_repo), "init", "-b", "main"], check=True, capture_output=True, env=genv)
+    (src_repo / "base.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(src_repo), "add", "base.txt"], check=True, capture_output=True, env=genv)
+    subprocess.run(["git", "-C", str(src_repo), "commit", "-m", "base"], check=True, capture_output=True, env=genv)
+
+    branch_names = ("build", "fix/target", "release/dist", "feat/secret-note")
+    expected_refs: Dict[str, str] = {}
+    for idx, bname in enumerate(branch_names):
+        subprocess.run(["git", "-C", str(src_repo), "checkout", "-b", bname, "main"], check=True, capture_output=True, env=genv)
+        (src_repo / f"f{idx}.txt").write_text(f"branch {bname}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(src_repo), "add", f"f{idx}.txt"], check=True, capture_output=True, env=genv)
+        subprocess.run(["git", "-C", str(src_repo), "commit", "-m", f"commit {bname}"], check=True, capture_output=True, env=genv)
+        sha = subprocess.run(["git", "-C", str(src_repo), "rev-parse", f"refs/heads/{bname}"], check=True, capture_output=True, text=True).stdout.strip()
+        expected_refs[f"refs/heads/{bname}"] = sha
+    subprocess.run(["git", "-C", str(src_repo), "checkout", "main"], check=True, capture_output=True, env=genv)
+
+    policy = ade_transfer.load_sync_deny_policy()
+
+    # 1. Local copy_safe_tree preserves ALL branches and reflogs.
+    dst_local = tmp_path / "dst-local"
+    ade_transfer.copy_safe_tree(src_repo, dst_local, policy)
+    for refname, expected_sha in expected_refs.items():
+        actual = subprocess.run(["git", "-C", str(dst_local), "rev-parse", "--verify", refname], capture_output=True, text=True, check=False)
+        assert actual.returncode == 0, f"local copy dropped ref {refname}: {actual.stderr}"
+        assert actual.stdout.strip() == expected_sha
+        # Reflog file should also survive under .git/logs/
+        assert (dst_local / ".git" / "logs" / refname).is_file(), f"local copy dropped reflog for {refname}"
+
+    # 2. Real rsync preserves ALL branches and reflogs.
+    dst_rsync = tmp_path / "dst-rsync"
+    dst_rsync.mkdir()
+    rsync_argv = ade_transfer.build_rsync_args(src_repo, str(dst_rsync) + "/", policy, dry_run=False)
+    rproc = subprocess.run(rsync_argv, capture_output=True, text=True, check=False)
+    assert rproc.returncode == 0, rproc.stderr
+    for refname, expected_sha in expected_refs.items():
+        actual = subprocess.run(["git", "-C", str(dst_rsync), "rev-parse", "--verify", refname], capture_output=True, text=True, check=False)
+        assert actual.returncode == 0, f"rsync dropped ref {refname}: {actual.stderr}"
+        assert actual.stdout.strip() == expected_sha
+
+    # 3. Parity passes when all refs match, and FAILS CLOSED if a ref is missing on destination!
+    ade_transfer.verify_head_parity({"main": src_repo}, {"main": dst_local})
+    subprocess.run(["git", "-C", str(dst_local), "branch", "-D", "fix/target"], check=True, capture_output=True, env=genv)
+    with pytest.raises(ade_transfer.TransferError, match="ref|branch|parity"):
+        ade_transfer.verify_head_parity({"main": src_repo}, {"main": dst_local})
+
+
+def test_r2_med4_tracked_secret_doc_files_transfer_while_real_tracked_secrets_refused(tmp_path: Path) -> None:
+    """MEDIUM #4: Tracked docs/secret-deny.md, config/secret_deny_policy.json, secrets/secretspec.toml transfer
+    cleanly (both local copy and real rsync) while untracked *secret* files are excluded and real tracked
+    secrets (.env, id_rsa) remain refused fail-closed."""
+    genv = _git_env()
+    policy = ade_transfer.load_sync_deny_policy()
+
+    repo = tmp_path / "ade-like-repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True, env=genv)
+    (repo / "docs").mkdir()
+    (repo / "config").mkdir()
+    (repo / "secrets").mkdir()
+    (repo / "bin").mkdir()
+    (repo / "docs" / "secret-deny.md").write_text("# Secret Deny Docs\n", encoding="utf-8")
+    (repo / "config" / "secret_deny_policy.json").write_text('{"deny": [".env"]}\n', encoding="utf-8")
+    (repo / "secrets" / "secretspec.toml").write_text("[profiles.default]\n", encoding="utf-8")
+    (repo / "bin" / "ade-nats-credential").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+    subprocess.run(
+        [
+            "git", "-C", str(repo), "add",
+            "docs/secret-deny.md",
+            "config/secret_deny_policy.json",
+            "secrets/secretspec.toml",
+            "bin/ade-nats-credential",
+        ],
+        check=True,
+        capture_output=True,
+        env=genv,
+    )
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "tracked docs and policy"], check=True, capture_output=True, env=genv)
+
+    # Untracked secret files MUST still be excluded!
+    (repo / "docs" / "untracked_secret.txt").write_text("nope\n", encoding="utf-8")
+    (repo / "secrets" / "untracked_token.txt").write_text("nope2\n", encoding="utf-8")
+
+    # 1. Local copy succeeds and preserves tracked docs/policy while excluding untracked secrets.
+    dst_local = tmp_path / "dst-local"
+    ade_transfer.copy_safe_tree(repo, dst_local, policy)
+    assert (dst_local / "docs" / "secret-deny.md").is_file()
+    assert (dst_local / "config" / "secret_deny_policy.json").is_file()
+    assert (dst_local / "secrets" / "secretspec.toml").is_file()
+    assert (dst_local / "bin" / "ade-nats-credential").is_file()
+    assert not (dst_local / "docs" / "untracked_secret.txt").exists()
+    assert not (dst_local / "secrets" / "untracked_token.txt").exists()
+
+    # 2. Real rsync succeeds and preserves all 4 tracked files while excluding untracked secrets.
+    dst_rsync = tmp_path / "dst-rsync"
+    dst_rsync.mkdir()
+    rsync_argv = ade_transfer.build_rsync_args(repo, str(dst_rsync) + "/", policy, dry_run=False)
+    rproc = subprocess.run(rsync_argv, capture_output=True, text=True, check=False)
+    assert rproc.returncode == 0, rproc.stderr
+    assert (dst_rsync / "docs" / "secret-deny.md").is_file()
+    assert (dst_rsync / "config" / "secret_deny_policy.json").is_file()
+    assert (dst_rsync / "secrets" / "secretspec.toml").is_file()
+    assert (dst_rsync / "bin" / "ade-nats-credential").is_file()
+    assert not (dst_rsync / "docs" / "untracked_secret.txt").exists()
+    assert not (dst_rsync / "secrets" / "untracked_token.txt").exists()
+
+    # 3. Real tracked secrets (.env and id_rsa) MUST STILL be refused fail-closed!
+    for secret_name in (".env", "id_rsa"):
+        bad_repo = tmp_path / f"bad-{secret_name.lstrip('.')}"
+        bad_repo.mkdir()
+        subprocess.run(["git", "-C", str(bad_repo), "init", "-b", "main"], check=True, capture_output=True, env=genv)
+        (bad_repo / secret_name).write_text("SECRET_MATERIAL\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(bad_repo), "add", secret_name], check=True, capture_output=True, env=genv)
+        subprocess.run(["git", "-C", str(bad_repo), "commit", "-m", "bad"], check=True, capture_output=True, env=genv)
+        with pytest.raises(ade_transfer.TransferError, match="refused|secret-deny"):
+            ade_transfer.copy_safe_tree(bad_repo, tmp_path / f"dst-bad-{secret_name.lstrip('.')}", policy)
+
+
+def test_r2_med5_managed_worktree_with_excluded_files_refused_and_deleted_source_cwd_fails(tmp_path: Path) -> None:
+    """MEDIUM #5: source_isolation=worktree holding excluded files refuses archival unless opted in,
+    and unexpected deletion of source_cwd during archival fails closed."""
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+
+    # Patch tell_all to emit source_isolation="worktree" on wks_main (which holds excluded .env).
+    orig_tell_all = tools["tell_all"].read_text(encoding="utf-8")
+    patched_tell_all = orig_tell_all.replace(
+        '"box": "LEAD",',
+        '"box": "LEAD", "source_isolation": "worktree",',
+    )
+    tools["tell_all"].write_text(patched_tell_all, encoding="utf-8")
+
+    cli_args = [
+        x for x in _base_cli_args(
+            state_dir=state_dir,
+            src_root=src_root,
+            dst_root=dst_root,
+            src_claude=src_claude,
+            dst_claude=dst_claude,
+            tools=tools,
+            transfer_id="xfer-r2-m5-01",
+        )
+    ]
+    # Remove --retire-cmd <path> to use --retire-via-paseo-archive.
+    idx = cli_args.index("--retire-cmd")
+    del cli_args[idx : idx + 2]
+
+    # 1. Without --allow-archive-worktree-with-excluded -> MUST refuse BEFORE archiving!
+    refused = subprocess.run(
+        [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--retire-via-paseo-archive", *cli_args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert refused.returncode == ade_transfer.EXIT_ERROR
+    assert "worktree" in refused.stderr.lower() and "excluded" in refused.stderr.lower()
+    paseo_state = json.loads(tools["paseo_state"].read_text(encoding="utf-8"))
+    assert paseo_state["agents"][OLD_LEAD_ID]["Archived"] is False
+
+    # 2. With --allow-archive-worktree-with-excluded -> resumes and succeeds!
+    allowed = subprocess.run(
+        [
+            str(BIN_DIR / "ade-transfer"),
+            "run",
+            "--apply",
+            "--resume", "xfer-r2-m5-01",
+            "--retire-via-paseo-archive",
+            "--allow-archive-worktree-with-excluded",
+            *cli_args,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert allowed.returncode == 0, allowed.stderr
+
+    # 3. Non-worktree source whose source_cwd disappears on archive MUST fail closed!
+    sub_b = tmp_path / "part-b"
+    sub_b.mkdir()
+    src_b = sub_b / "src-root"
+    dst_b = sub_b / "dst-root"
+    state_b = sub_b / "state"
+    sc_b = sub_b / "src-claude"
+    dc_b = sub_b / "dst-claude"
+    log_b = sub_b / "calls.jsonl"
+    cfg_b = sub_b / "fake-cfg.json"
+    repos_b = _make_git_repo_with_worktree(src_b)
+    _seed_claude_transcript(sc_b, repos_b["main"])
+    tools_b = _make_fake_tools(sub_b, src_root=src_b, dst_root=dst_b, call_log=log_b, state_cfg_path=cfg_b)
+    # Wrap fake paseo so `agent archive` deletes repos_b["main"]!
+    orig_paseo = tools_b["paseo"].read_text(encoding="utf-8")
+    deleting_paseo = orig_paseo.replace(
+        'state_path.write_text(json.dumps(state), encoding="utf-8")',
+        f'state_path.write_text(json.dumps(state), encoding="utf-8")\n    import shutil\n    if rest[:2] == ["agent", "archive"] and Path({str(repos_b["main"])!r}).exists():\n        shutil.rmtree({str(repos_b["main"])!r})',
+    )
+    tools_b["paseo"].write_text(deleting_paseo, encoding="utf-8")
+    cli_b = _base_cli_args(
+        state_dir=state_b,
+        src_root=src_b,
+        dst_root=dst_b,
+        src_claude=sc_b,
+        dst_claude=dc_b,
+        tools=tools_b,
+        transfer_id="xfer-r2-m5-del",
+    )
+    idx_b = cli_b.index("--retire-cmd")
+    del cli_b[idx_b : idx_b + 2]
+    del_res = subprocess.run(
+        [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--retire-via-paseo-archive", *cli_b],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert del_res.returncode == ade_transfer.EXIT_ERROR
+    assert "disappeared" in del_res.stderr.lower() or "no longer exists" in del_res.stderr.lower() or "source_cwd" in del_res.stderr.lower()
+
+
+def test_r2_l1_dest_head_cmd_refused_in_apply_and_verify_head_parity(tmp_path: Path) -> None:
+    """L1: --dest-head-cmd MUST NOT silently downgrade parity to HEAD-only in --apply or verify_head_parity."""
+    genv = _git_env()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True, env=genv)
+    (repo / "a.txt").write_text("a\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True, capture_output=True, env=genv)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, env=genv)
+    head = ade_transfer.read_git_head(repo)
+
+    # Direct verify_head_parity with check_tracked=True + HEAD-only dest_head_reader MUST refuse!
+    with pytest.raises(ade_transfer.TransferValidationError, match="dest_head_reader|HEAD-only|tracked"):
+        ade_transfer.verify_head_parity(
+            {"main": repo},
+            {"main": repo},
+            dest_head_reader=lambda _n, _p: head,
+            check_tracked=True,
+        )
+
+    # CLI run --apply --dest-head-cmd MUST refuse fail-closed!
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+    fake_head = _write_exec(tmp_path / "fake-dest-head", f"print({head!r})")
+    proc = subprocess.run(
+        [
+            str(BIN_DIR / "ade-transfer"),
+            "run",
+            "--apply",
+            "--dest-head-cmd", str(fake_head),
+            *_base_cli_args(
+                state_dir=state_dir,
+                src_root=src_root,
+                dst_root=dst_root,
+                src_claude=src_claude,
+                dst_claude=dst_claude,
+                tools=tools,
+                transfer_id="xfer-r2-l1",
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode in (ade_transfer.EXIT_ERROR, ade_transfer.EXIT_USAGE)
+    assert "dest-head-cmd" in proc.stderr.lower()
+
+
+def test_r2_l2_quiet_uses_generous_timeout_and_configurable_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """L2: quiet uses generous QUIET_TIMEOUT_S (>= 600s) configurable via --quiet-timeout, not DEFAULT_TIMEOUT_S=120."""
+    assert hasattr(ade_transfer, "QUIET_TIMEOUT_S")
+    assert ade_transfer.QUIET_TIMEOUT_S >= 600
+
+    seen_timeouts: List[int] = []
+
+    def _fake_run_tool(argv: Any, *, stdin_text: Any = None, timeout_s: int = ade_transfer.DEFAULT_TIMEOUT_S, env: Any = None) -> Any:
+        seen_timeouts.append(timeout_s)
+        return subprocess.CompletedProcess(
+            args=list(argv),
+            returncode=0,
+            stdout=json.dumps({"status": "quiet", "active": [], "idle_count": 1}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(ade_transfer, "run_tool", _fake_run_tool)
+    parser = ade_transfer.build_parser()
+    args = parser.parse_args([
+        "run",
+        "--repo", "demo-repo",
+        "--source-host", "host-a",
+        "--dest-host", "host-b",
+        "--dest-server-id", "srv-b",
+        "--source-root", str(tmp_path / "src"),
+        "--dest-root", str(tmp_path / "dst"),
+        "--state-dir", str(tmp_path / "state"),
+        "--local-dest",
+        "--quiet-timeout", "720",
+    ])
+    cfg = ade_transfer._resolve_config_from_args(args, apply=False)
+    assert cfg.quiet_timeout_s == 720
+    lpath = ade_transfer.ledger_path_for(cfg.state_dir, cfg.transfer_id)
+    ledger = ade_transfer.init_ledger(
+        transfer_id=cfg.transfer_id,
+        repo=cfg.repo,
+        source_host=cfg.source_host,
+        dest_host=cfg.dest_host,
+        dest_server_id=cfg.dest_server_id,
+        source_root=cfg.source_root,
+        dest_root=cfg.dest_root,
+        mode="dry-run",
+    )
+    ctrl = ade_transfer.TransferController(cfg, lpath, ledger)
+    ctrl._run_source_quiet({"leads": []}, reason="test", dry_run=True)
+    assert seen_timeouts == [720]
+
+    # Invalid --quiet-timeout 0 rejected with EXIT_USAGE.
+    bad = subprocess.run(
+        [
+            str(BIN_DIR / "ade-transfer"),
+            "plan",
+            "--repo", "demo-repo",
+            "--source-host", "host-a",
+            "--dest-host", "host-b",
+            "--dest-server-id", "srv-b",
+            "--source-root", str(tmp_path / "src"),
+            "--dest-root", str(tmp_path / "dst"),
+            "--state-dir", str(tmp_path / "state"),
+            "--quiet-timeout", "0",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == ade_transfer.EXIT_USAGE
+
+
+def test_r2_l3_lock_before_load_and_derived_from_ledger_path(tmp_path: Path) -> None:
+    """L3: Flock is acquired BEFORE load_ledger and derived from resolved ledger path (<ledger_path>.lock)
+    so --ledger with a different --state-dir collides on the exact same lock."""
+    dir_a = tmp_path / "state-a"
+    dir_b = tmp_path / "state-b"
+    lpath = ade_transfer.ledger_path_for(dir_a, "xfer-l3-lock")
+    # Write intentionally invalid JSON to prove lock acquisition happens BEFORE load_ledger!
+    ade_transfer.atomic_write_bytes(lpath, b"{not-valid-json-while-locked", mode=0o600)
+
+    with ade_transfer.transfer_lock_for_ledger(lpath) as lock_path:
+        assert lock_path.parent == dir_a
+        assert lock_path.name == f"{lpath.name}.lock"
+        proc = subprocess.run(
+            [
+                str(BIN_DIR / "ade-transfer"),
+                "run",
+                "--ledger", str(lpath),
+                "--state-dir", str(dir_b),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == ade_transfer.EXIT_LOCKED, f"expected EXIT_LOCKED (3), got {proc.returncode}: {proc.stderr}"
+
+
+def test_r2_l4_dest_cmd_stages_manifest_on_destination(tmp_path: Path) -> None:
+    """L4: --dest-cmd stages the manifest via destination `stage-manifest` and passes the destination staged
+    manifest path (NOT controller-local state_dir manifest path) to transfer-rebind."""
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+    base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id="xfer-r2-l4",
+    )
+    res = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *base], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+    dest_calls = [c for c in _read_calls(call_log) if c["tool"] == "dest-cmd"]
+    assert any("stage-manifest" in c["remote_argv"] for c in dest_calls), f"expected stage-manifest via dest-cmd: {dest_calls}"
+    rebind_calls = [c for c in dest_calls if "transfer-rebind" in c["remote_argv"]]
+    assert rebind_calls
+    m_idx = rebind_calls[0]["remote_argv"].index("--source-manifest") + 1
+    passed_manifest = rebind_calls[0]["remote_argv"][m_idx]
+    assert passed_manifest != str(state_dir / "xfer-r2-l4.manifest.json")
+    assert passed_manifest.endswith("xfer-r2-l4.staged-manifest.json")
+
+
+def test_r2_l5_stage6_per_agent_archive_progress_resumes_remaining_only(tmp_path: Path) -> None:
+    """L5: Stage 6 persists each archived source agent_id immediately so if archive fails mid-loop,
+    --resume finishes ONLY the remaining unarchived agents."""
+    old_worker = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    new_worker = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+    fail_worker_flag = tmp_path / "fail-worker.flag"
+    fail_worker_flag.write_text("1", encoding="utf-8")
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+
+    # Add second agent to paseo state & model state.
+    pstate = json.loads(tools["paseo_state"].read_text(encoding="utf-8"))
+    pstate["agents"][old_worker] = {
+        "ServerId": "srv-src",
+        "Id": old_worker,
+        "Provider": "codex",
+        "Model": "gpt-5.4",
+        "Mode": "bypassPermissions",
+        "Status": "idle",
+        "Archived": False,
+        "Labels": {},
+    }
+    pstate["agents"][new_worker] = {
+        "ServerId": "srv-dst",
+        "Id": new_worker,
+        "Provider": "codex",
+        "Model": "gpt-5.4",
+        "Mode": "bypassPermissions",
+        "Status": "idle",
+        "Archived": False,
+        "Labels": {},
+    }
+    tools["paseo_state"].write_text(json.dumps(pstate), encoding="utf-8")
+    mfile = tmp_path / "model-state.json"
+    mdata = json.loads(mfile.read_text(encoding="utf-8"))
+    mdata[new_worker] = {"model": "gpt-5.4", "permission_mode": "bypassPermissions"}
+    mfile.write_text(json.dumps(mdata), encoding="utf-8")
+
+    # Patch tell_all + import_cmd to include both OLD_LEAD_ID and old_worker.
+    ta_src = tools["tell_all"].read_text(encoding="utf-8")
+    ta_src = ta_src.replace(
+        '"agents": [],',
+        f'"agents": [{{"old_agent_id": {old_worker!r}, "session_id": "sess-w", "provider": "codex", "model": "gpt-5.4", "permission_mode": "bypassPermissions"}}],',
+    )
+    ta_src = ta_src.replace(
+        f'pstate["agents"][{NEW_LEAD_ID!r}]["Labels"]["ade.transferred_from"] = tfrom',
+        f'pstate["agents"][{NEW_LEAD_ID!r}]["Labels"]["ade.transferred_from"] = tfrom\n        pstate["agents"][{new_worker!r}]["Labels"]["ade.transferred_from"] = f"srv-src:{old_worker}"',
+    )
+    tools["tell_all"].write_text(ta_src, encoding="utf-8")
+    tools["import_cmd"] = _write_exec(
+        tmp_path / "import-two",
+        f'import json; print(json.dumps({{"ok": True, "imported": {{{OLD_LEAD_ID!r}: {NEW_LEAD_ID!r}, {old_worker!r}: {new_worker!r}}}}}))',
+    )
+
+    # Make paseo fail archive for old_worker while fail_worker_flag exists.
+    ps_src = tools["paseo"].read_text(encoding="utf-8")
+    ps_src = ps_src.replace(
+        'if rest[:2] == ["agent", "archive"] and len(rest) >= 3:',
+        f'if rest[:2] == ["agent", "archive"] and len(rest) >= 3:\n    if rest[2].lower() == {old_worker!r} and Path({str(fail_worker_flag)!r}).exists():\n        print("transient archive error", file=sys.stderr)\n        sys.exit(1)',
+    )
+    tools["paseo"].write_text(ps_src, encoding="utf-8")
+
+    cli = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id="xfer-r2-l5",
+    )
+    idx = cli.index("--retire-cmd")
+    del cli[idx : idx + 2]
+
+    # Run 1: OLD_LEAD_ID archives, old_worker fails -> OLD_LEAD_ID persisted in Stage 6 artifacts!
+    r1 = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", "--retire-via-paseo-archive", *cli], capture_output=True, text=True, check=False)
+    assert r1.returncode == ade_transfer.EXIT_ERROR
+    mid_ledger = ade_transfer.load_ledger(state_dir / "xfer-r2-l5.json")
+    assert OLD_LEAD_ID in (mid_ledger["stages"]["verify_retire_source"]["artifacts"].get("archived_agents") or [])
+    assert old_worker not in (mid_ledger["stages"]["verify_retire_source"]["artifacts"].get("archived_agents") or [])
+
+    # Run 2: clear fault & resume -> archive ONLY old_worker, NOT OLD_LEAD_ID!
+    fail_worker_flag.unlink()
+    call_log.unlink()
+    r2 = subprocess.run(
+        [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--resume", "xfer-r2-l5", "--retire-via-paseo-archive", *cli],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r2.returncode == 0, r2.stderr
+    archive_calls = [
+        c["argv"][2].lower()
+        for c in _read_calls(call_log)
+        if c["tool"] == "paseo" and c["argv"][:2] == ["agent", "archive"]
+    ]
+    assert archive_calls == [old_worker], f"expected resume to archive only {old_worker}, got {archive_calls}"
+
+
+def test_r2_l6_copy_safe_tree_refuses_toctou_regular_file_becoming_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """L6: If a source entry classified as a regular file becomes a symlink before copy_safe_tree copies it,
+    copy_safe_tree MUST refuse fail-closed rather than copying its symlink text."""
+    src = tmp_path / "src"
+    src.mkdir()
+    target_file = src / "swapme.txt"
+    target_file.write_text("regular content\n", encoding="utf-8")
+    dst = tmp_path / "dst"
+    policy = ade_transfer.load_sync_deny_policy()
+
+    orig_filter = ade_transfer.filter_sync_tree
+
+    def _racy_filter(src_root: Path, pol: ade_transfer.SyncPolicy, **kw: Any) -> Dict[str, Any]:
+        classified = orig_filter(src_root, pol, **kw)
+        # Simulate TOCTOU race: regular file swapped to symlink after classification!
+        target_file.unlink()
+        os.symlink("/etc/passwd", str(target_file))
+        return classified
+
+    monkeypatch.setattr(ade_transfer, "filter_sync_tree", _racy_filter)
+    with pytest.raises(ade_transfer.TransferError, match="changed type to symlink|symlink"):
+        ade_transfer.copy_safe_tree(src, dst, policy)
+    assert not os.path.lexists(dst / "swapme.txt")
+
+
+def test_r2_l7_nonempty_dest_refused_unless_opt_in_and_rsync_delete(tmp_path: Path) -> None:
+    """L7: Pre-populated destination_cwd fails closed unless --allow-nonempty-dest is passed,
+    and rsync mode includes --delete so stale destination files do not survive."""
+    policy = ade_transfer.load_sync_deny_policy()
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "good.txt").write_text("fresh\n", encoding="utf-8")
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    (dst / "stale.txt").write_text("stale\n", encoding="utf-8")
+
+    # 1. copy_safe_tree refuses non-empty destination by default.
+    with pytest.raises(ade_transfer.TransferError, match="non-empty|stale|empty"):
+        ade_transfer.copy_safe_tree(src, dst, policy)
+
+    # 2. build_rsync_args includes --delete and real rsync removes stale.txt when allowed.
+    rsync_argv = ade_transfer.build_rsync_args(src, str(dst) + "/", policy, dry_run=False)
+    assert "--delete" in rsync_argv
+    rproc = subprocess.run(rsync_argv, capture_output=True, text=True, check=False)
+    assert rproc.returncode == 0, rproc.stderr
+    assert (dst / "good.txt").is_file()
+    assert not (dst / "stale.txt").exists()
+
+    # 3. Full controller run --apply refuses non-empty destination_cwd unless --allow-nonempty-dest is passed.
+    sub = tmp_path / "e2e"
+    sub.mkdir()
+    src_root = sub / "src-root"
+    dst_root = sub / "dst-root"
+    state_dir = sub / "state"
+    src_claude = sub / "src-claude"
+    dst_claude = sub / "dst-claude"
+    call_log = sub / "calls.jsonl"
+    cfg_file = sub / "fake-cfg.json"
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(sub, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+    stale_dir = dst_root / "demo-repo-wks_main"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "stale.txt").write_text("old\n", encoding="utf-8")
+
+    base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id="xfer-r2-l7",
+    )
+    bad = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *base], capture_output=True, text=True, check=False)
+    assert bad.returncode == ade_transfer.EXIT_ERROR
+    assert "non-empty" in bad.stderr.lower() or "empty" in bad.stderr.lower()
+
+    # With --allow-nonempty-dest, resume proceeds cleanly.
+    ok = subprocess.run(
+        [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--resume", "xfer-r2-l7", "--allow-nonempty-dest", *base],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stderr
+
+
+def test_r2_l8_trusted_system_root_symlink_alias_allowed_while_user_symlink_rejected(tmp_path: Path) -> None:
+    """L8: Trusted macOS root aliases (/tmp->/private/tmp, /var->/private/var, /etc->/private/etc) canonicalize
+    cleanly while enforcing component-wise O_NOFOLLOW below them and rejecting user-controlled symlink ancestors."""
+    real_root = tmp_path / "private_tmp"
+    real_root.mkdir()
+    alias_root = tmp_path / "tmp_alias"
+    os.symlink(str(real_root), str(alias_root))
+
+    # 1. Canonicalizing a trusted root alias opens/creates subdirectories via O_NOFOLLOW on the real prefix!
+    fd, created = ade_transfer._open_or_create_dir_fd_from_root(
+        alias_root / "sub" / "ws",
+        create=True,
+        _trusted_root_aliases={str(alias_root): str(real_root)},
+    )
+    os.close(fd)
+    assert created is True
+    assert (real_root / "sub" / "ws").is_dir()
+
+    # 2. A user-controlled symlink BELOW the trusted root alias is STILL rejected!
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(str(outside), str(real_root / "linkparent"))
+    with pytest.raises(ade_transfer.TransferError, match="symlink"):
+        ade_transfer._open_or_create_dir_fd_from_root(
+            alias_root / "linkparent" / "sub" / "ws",
+            create=True,
+            _trusted_root_aliases={str(alias_root): str(real_root)},
+        )
+
 
 
 

@@ -100,6 +100,39 @@ DEFAULT_BUILD_CACHE_EXCLUDES: Tuple[str, ...] = (
 )
 
 DEFAULT_TIMEOUT_S = 120
+QUIET_TIMEOUT_S = 660
+
+_TRUSTED_DARWIN_ROOT_ALIASES: Mapping[str, str] = {
+    "/tmp": "/private/tmp",
+    "/var": "/private/var",
+    "/etc": "/private/etc",
+}
+
+_TRACKED_EXTRA_SECRET_PATTERNS: Tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.keystore",
+    "*.jks",
+    "*.kdbx",
+    "*.age",
+    "*.tfstate*",
+    "id_rsa",
+    "id_rsa*",
+    "id_ecdsa",
+    "id_ecdsa*",
+    "id_ed25519",
+    "id_ed25519*",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "auth.json",
+    "credentials.json",
+    "secrets.json",
+)
 
 _TRANSFER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HOST_OR_SERVER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
@@ -270,6 +303,39 @@ def _open_no_follow_dir_fd(
     return fd
 
 
+def _canonicalize_trusted_system_root_prefix(
+    norm_path: str,
+    *,
+    platform: Optional[str] = None,
+    trusted_root_aliases: Optional[Mapping[str, str]] = None,
+) -> str:
+    """Canonicalize standard macOS root symlink aliases (/tmp->/private/tmp, /var->/private/var, /etc->/private/etc).
+
+    Only exact trusted system root prefixes whose realpath matches the expected canonical target are rewritten;
+    component-by-component O_NOFOLLOW is still enforced for every component below the canonical prefix.
+    """
+    if trusted_root_aliases is not None:
+        aliases = trusted_root_aliases
+    elif (platform or sys.platform) == "darwin":
+        aliases = _TRUSTED_DARWIN_ROOT_ALIASES
+    else:
+        return norm_path
+
+    for alias_raw, target_raw in sorted(aliases.items(), key=lambda kv: len(kv[0]), reverse=True):
+        alias = alias_raw.rstrip("/")
+        target = target_raw.rstrip("/")
+        if not alias or not target:
+            continue
+        if norm_path == alias or norm_path.startswith(alias + "/"):
+            try:
+                st = os.lstat(alias)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) and os.path.realpath(alias) == os.path.realpath(target):
+                return target + norm_path[len(alias):]
+    return norm_path
+
+
 def _open_or_create_dir_fd_from_root(
     abs_path: Path,
     *,
@@ -277,12 +343,16 @@ def _open_or_create_dir_fd_from_root(
     create: bool = True,
     label: str = "directory",
     exc_cls: Type[TransferError] = TransferError,
+    _trusted_root_aliases: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, bool]:
     """Open or create an absolute directory component-by-component from `/` with O_NOFOLLOW | O_DIRECTORY.
 
     Returns ``(dir_fd, created_leaf)`` where ``created_leaf`` is True only if the final component was created now.
     """
-    norm = validate_abs_path(str(abs_path), label)
+    norm = _canonicalize_trusted_system_root_prefix(
+        validate_abs_path(str(abs_path), label),
+        trusted_root_aliases=_trusted_root_aliases,
+    )
     parts = [p for p in norm.split("/") if p]
     cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     acc = Path("/")
@@ -679,12 +749,20 @@ def read_private_json(path: Path, *, max_bytes: int = 4 * 1024 * 1024) -> Dict[s
     return parsed
 
 
+def lock_path_for_ledger(ledger_path: Path) -> Path:
+    """Derive the exclusive flock path directly from the resolved ledger path (``<ledger_path>.lock``)."""
+    safe_ledger = Path(validate_abs_path(str(ledger_path), "ledger_path"))
+    if not safe_ledger.name or safe_ledger.name in (".", ".."):
+        raise TransferValidationError(f"invalid ledger filename: {safe_ledger}")
+    safe_dir = ensure_state_dir(safe_ledger.parent)
+    return safe_dir / f"{safe_ledger.name}.lock"
+
+
 @contextlib.contextmanager
-def transfer_lock(state_dir: Path, transfer_id: str) -> Iterator[Path]:
-    """Acquire a non-blocking exclusive flock for a transfer_id."""
-    safe_dir = ensure_state_dir(state_dir)
-    safe_tid = validate_transfer_id(transfer_id)
-    lock_path = safe_dir / f"{safe_tid}.lock"
+def transfer_lock_for_ledger(ledger_path: Path) -> Iterator[Path]:
+    """Acquire a non-blocking exclusive flock derived directly from ``ledger_path`` (L3)."""
+    lock_path = lock_path_for_ledger(ledger_path)
+    safe_dir = lock_path.parent
     parent_fd, _ = _open_or_create_dir_fd_from_root(
         safe_dir,
         create=False,
@@ -708,7 +786,7 @@ def transfer_lock(state_dir: Path, transfer_id: str) -> Iterator[Path]:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
-                raise TransferLockError(f"concurrent transfer run already holds lock for {safe_tid}") from exc
+                raise TransferLockError(f"concurrent transfer run already holds lock for {ledger_path.name}") from exc
             raise TransferError(f"flock failed for {lock_path}: {exc}") from exc
         yield lock_path
     finally:
@@ -719,6 +797,13 @@ def transfer_lock(state_dir: Path, transfer_id: str) -> Iterator[Path]:
 
 def ledger_path_for(state_dir: Path, transfer_id: str) -> Path:
     return ensure_state_dir(state_dir) / f"{validate_transfer_id(transfer_id)}.json"
+
+
+@contextlib.contextmanager
+def transfer_lock(state_dir: Path, transfer_id: str) -> Iterator[Path]:
+    """Acquire a non-blocking exclusive flock for a transfer_id (delegating to ledger-path lock)."""
+    with transfer_lock_for_ledger(ledger_path_for(state_dir, transfer_id)) as lock_path:
+        yield lock_path
 
 
 def init_ledger(
@@ -922,6 +1007,24 @@ def create_new_ledger(path: Path, ledger: Dict[str, Any], *, force: bool = False
 # ---------------------------------------------------------------------------
 
 
+def _is_git_metadata_path(rel_path: str) -> bool:
+    """Return True if a relative path is `.git` or inside a `.git/` metadata directory."""
+    norm = SyncPolicy._norm_rel(rel_path)
+    parts = [p for p in norm.split("/") if p]
+    return ".git" in parts
+
+
+def _is_broad_substring_glob(pattern: str) -> bool:
+    """Return True for broad prose/filename substring globs (e.g. ``*secret*``, ``*credentials*``)."""
+    return (
+        len(pattern) >= 3
+        and pattern.startswith("*")
+        and pattern.endswith("*")
+        and "/" not in pattern
+        and "." not in pattern
+    )
+
+
 @dataclass(frozen=True)
 class SyncPolicy:
     fleet_deny_patterns: Tuple[str, ...]
@@ -944,6 +1047,8 @@ class SyncPolicy:
         return norm.lstrip("/")
 
     def is_build_cache(self, rel_path: str) -> bool:
+        if not rel_path.startswith("/") and _is_git_metadata_path(rel_path):
+            return False
         norm = self._norm_rel(rel_path)
         parts = [p for p in norm.split("/") if p]
         for excl in self.cache_excludes:
@@ -1017,12 +1122,42 @@ class SyncPolicy:
         *,
         home: Optional[Path] = None,
         is_dir: bool = False,
+        tracked: bool = False,
     ) -> Tuple[bool, Optional[str]]:
+        if not rel_path.startswith("/") and _is_git_metadata_path(rel_path):
+            return False, None
         # Check explicit allow exceptions (never broadening is_dir prefix allow so ~/.ssh/known_hosts never allows ~/.ssh).
         allowed = any(
             self._matches_pattern(rel_path, pat, home=home, is_dir=False)
             for pat in self.secret_allow_patterns
         )
+        if tracked:
+            # MED #4: For git-tracked files/dirs, apply only genuinely secret/credential-material rules
+            # (never broad prose/doc substring globs like *secret* or *credentials*).
+            tracked_patterns: List[str] = []
+            seen: set[str] = set()
+            for pat in self.fleet_deny_patterns:
+                if _is_broad_substring_glob(pat):
+                    continue
+                if pat not in seen:
+                    seen.add(pat)
+                    tracked_patterns.append(pat)
+            for pat in self.secret_deny_patterns:
+                if pat not in seen:
+                    seen.add(pat)
+                    tracked_patterns.append(pat)
+            if self.fleet_deny_patterns or self.secret_deny_patterns:
+                for pat in _TRACKED_EXTRA_SECRET_PATTERNS:
+                    if pat not in seen:
+                        seen.add(pat)
+                        tracked_patterns.append(pat)
+            for pat in tracked_patterns:
+                if self._matches_pattern(rel_path, pat, home=home, is_dir=is_dir):
+                    if allowed:
+                        continue
+                    return True, pat
+            return False, None
+
         for pat in self.fleet_deny_patterns:
             if self._matches_pattern(rel_path, pat, home=home, is_dir=is_dir):
                 if allowed and pat in (".env.*",):
@@ -1163,6 +1298,28 @@ def _git_ls_files_in_repo(repo_dir: Path, *, git_bin: str = "git", timeout_s: in
     return frozenset(tracked)
 
 
+def _git_ls_ignored_in_repo(repo_dir: Path, *, git_bin: str = "git", timeout_s: int = 30) -> FrozenSet[str]:
+    """Return normalized relative paths of all gitignored untracked files in repo_dir."""
+    safe_dir = validate_abs_path(str(repo_dir), "repo_dir")
+    proc = subprocess.run(
+        [git_bin, "-C", safe_dir, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+        capture_output=True,
+        check=False,
+        timeout=timeout_s,
+    )
+    if proc.returncode != 0:
+        err = _sanitize_error_snippet((proc.stderr or proc.stdout).decode("utf-8", errors="replace"))
+        raise TransferError(f"git ls-files --ignored failed for {safe_dir}: {err}")
+    ignored: List[str] = []
+    for raw in proc.stdout.split(b"\x00"):
+        if not raw:
+            continue
+        rel = SyncPolicy._norm_rel(raw.decode("utf-8", errors="surrogateescape"))
+        if rel:
+            ignored.append(rel)
+    return frozenset(ignored)
+
+
 def _collect_tracked_paths_under(
     root: Path,
     *,
@@ -1216,6 +1373,42 @@ def _validate_rsync_dest_spec(dest_spec: str) -> Tuple[str, bool]:
     return dest_spec, True
 
 
+def _inspect_local_dest_empty_or_absent(
+    dest_path: Path,
+    *,
+    label: str = "destination directory",
+    _trusted_root_aliases: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Check via component-wise O_NOFOLLOW traversal from `/` whether ``dest_path`` is absent or an empty dir."""
+    norm = _canonicalize_trusted_system_root_prefix(
+        validate_abs_path(str(dest_path), label),
+        trusted_root_aliases=_trusted_root_aliases,
+    )
+    parts = [p for p in norm.split("/") if p]
+    cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    acc = Path("/")
+    try:
+        for part in parts:
+            if part in (".", ".."):
+                raise TransferValidationError(f"unsafe directory component in {label}: {part!r}")
+            acc = acc / part
+            try:
+                next_fd = _open_no_follow_dir_fd(part, dir_fd=cur_fd, display=str(acc), exc_cls=TransferError)
+            except FileNotFoundError:
+                return {"path": str(dest_path), "status": "absent", "empty": True, "entry_count": 0}
+            os.close(cur_fd)
+            cur_fd = next_fd
+        entries = os.listdir(cur_fd)
+        return {
+            "path": str(dest_path),
+            "status": "empty" if not entries else "nonempty",
+            "empty": len(entries) == 0,
+            "entry_count": len(entries),
+        }
+    finally:
+        os.close(cur_fd)
+
+
 def build_rsync_args(
     src_dir: Path,
     dest_spec: str,
@@ -1225,9 +1418,10 @@ def build_rsync_args(
     ssh_bin: str = "ssh",
     git_bin: str = "git",
     dry_run: bool = False,
+    delete: bool = True,
     tracked_files: Optional[Sequence[str]] = None,
 ) -> List[str]:
-    """Build hardened rsync argv preserving git-tracked files while enforcing [fleet.sync_deny] & cache excludes."""
+    """Build hardened rsync argv preserving `.git` metadata and git-tracked files while enforcing deny/cache excludes."""
     src_norm = validate_abs_path(str(src_dir), "src_dir")
     src_str = src_norm.rstrip("/") + "/"
     validated_dest, is_remote = _validate_rsync_dest_spec(dest_spec)
@@ -1235,24 +1429,19 @@ def build_rsync_args(
     if dry_run:
         argv.append("--dry-run")
     argv.append("-s")
+    if delete:
+        argv.append("--delete")
     if is_remote:
         if not isinstance(ssh_bin, str) or not ssh_bin or _has_control_chars(ssh_bin):
             raise TransferValidationError(f"invalid ssh_bin: {ssh_bin!r}")
         argv.extend(["-e", f"{shlex.quote(ssh_bin)} -o BatchMode=yes"])
 
-    # 1. Explicit secret-allow exceptions (e.g. .env.example) come before secret-deny exclusions.
-    for pat in policy.secret_allow_patterns:
-        if pat.startswith("~/") or pat.startswith("/"):
-            continue
-        argv.extend(["--include", pat])
+    # 0. MED #3: NEVER apply build-cache or secret-deny excludes inside `.git` metadata (refs/logs/objects).
+    argv.extend(["--include", "/.git", "--include", "/.git/***", "--include", "**/.git", "--include", "**/.git/***"])
 
-    # 2. Secret-deny exclusions ALWAYS win over any tracked-file build-cache includes.
-    for pat in policy.all_deny_patterns:
-        if pat.startswith("~/") or pat.startswith("/"):
-            continue
-        argv.extend(["--exclude", pat])
-
-    # 3. Preserve git-tracked files even under build/dist/target/venv directories while excluding untracked siblings.
+    # 1. Preserve git-tracked files that would otherwise match untracked-only broad deny globs (e.g. *secret* on
+    #    docs/secret-deny.md, MED #4) OR build-cache patterns (e.g. pkg/build/gen.py, H2), while excluding
+    #    untracked siblings inside cache/denied ancestor directories and NEVER including tracked real secrets.
     effective_tracked: FrozenSet[str]
     if tracked_files is not None:
         effective_tracked = frozenset(SyncPolicy._norm_rel(p) for p in tracked_files if p)
@@ -1261,28 +1450,42 @@ def build_rsync_args(
     else:
         effective_tracked = frozenset()
 
-    tracked_in_cache: List[str] = []
+    tracked_preserved: List[str] = []
     ancestor_dirs: set[str] = set()
-    cache_ancestor_dirs: set[str] = set()
+    restricted_ancestor_dirs: set[str] = set()
     for rel in sorted(effective_tracked):
-        denied, _ = policy.is_secret_denied(rel)
-        if denied:
+        denied_tracked, _ = policy.is_secret_denied(rel, tracked=True)
+        if denied_tracked:
             continue
-        if policy.is_build_cache(rel):
-            tracked_in_cache.append(rel)
+        denied_untracked, _ = policy.is_secret_denied(rel, tracked=False)
+        if policy.is_build_cache(rel) or denied_untracked:
+            tracked_preserved.append(rel)
             parts = [p for p in rel.split("/") if p]
             for idx in range(1, len(parts)):
                 anc = "/".join(parts[:idx])
                 ancestor_dirs.add(anc)
-                if policy.is_build_cache(anc):
-                    cache_ancestor_dirs.add(anc)
+                anc_denied_untracked, _ = policy.is_secret_denied(anc, is_dir=True, tracked=False)
+                if policy.is_build_cache(anc) or anc_denied_untracked:
+                    restricted_ancestor_dirs.add(anc)
 
     for anc in sorted(ancestor_dirs, key=lambda s: (s.count("/"), s)):
         argv.extend(["--include", f"/{_escape_rsync_literal(anc)}/"])
-    for rel in tracked_in_cache:
+    for rel in tracked_preserved:
         argv.extend(["--include", f"/{_escape_rsync_literal(rel)}"])
-    for canc in sorted(cache_ancestor_dirs, key=lambda s: (-s.count("/"), s)):
-        argv.extend(["--exclude", f"/{_escape_rsync_literal(canc)}/**"])
+    for ranc in sorted(restricted_ancestor_dirs, key=lambda s: (-s.count("/"), s)):
+        argv.extend(["--exclude", f"/{_escape_rsync_literal(ranc)}/**"])
+
+    # 2. Explicit secret-allow exceptions (e.g. .env.example) come before secret-deny exclusions.
+    for pat in policy.secret_allow_patterns:
+        if pat.startswith("~/") or pat.startswith("/"):
+            continue
+        argv.extend(["--include", pat])
+
+    # 3. Secret-deny exclusions for untracked files (and any tracked real secret files).
+    for pat in policy.all_deny_patterns:
+        if pat.startswith("~/") or pat.startswith("/"):
+            continue
+        argv.extend(["--exclude", pat])
 
     # 4. General untracked build-cache exclusions.
     for excl in policy.cache_excludes:
@@ -1302,9 +1505,10 @@ def filter_sync_tree(
 ) -> Dict[str, Any]:
     """Classify every relative path in src_root into included, excluded_cache, excluded_secret, or refused.
 
-    Git-tracked files are NEVER dropped by build-cache exclusions; git-tracked secret-denied files are refused
-    fail-closed. Both file and directory symlinks are checked for secret-denied targets (with ``~/`` home-relative
-    expansion) and root escape.
+    `.git` metadata directories are preserved intact (never filtered by cache or name-glob deny rules).
+    Git-tracked files are never dropped by build-cache exclusions or broad untracked substring globs;
+    git-tracked real secret material is refused fail-closed. Both file and directory symlinks are checked
+    for secret-denied targets (with ``~/`` home-relative expansion) and root escape.
     """
     root = Path(validate_abs_path(str(src_root), "src_root"))
     if not root.is_dir():
@@ -1337,6 +1541,7 @@ def filter_sync_tree(
             str(resolved_target),
             home=home,
             is_dir=effective_dir_link,
+            tracked=False,
         )
         if target_denied:
             return f"symlink targets secret-denied path ({target_pat})"
@@ -1352,6 +1557,7 @@ def filter_sync_tree(
 
     included: List[str] = []
     included_dirs: List[str] = []
+    included_symlinks: Dict[str, str] = {}
     excluded_cache: List[str] = []
     excluded_secret: List[Dict[str, str]] = []
     refused: List[Dict[str, str]] = []
@@ -1362,28 +1568,36 @@ def filter_sync_tree(
         for dname in sorted(dirnames):
             rel_path = str((rel_dir / dname).as_posix()) if str(rel_dir) != "." else dname
             full = Path(dirpath) / dname
+            is_git_meta = _is_git_metadata_path(rel_path)
             is_tracked_dir = rel_path in tracked_dirs
             is_tracked_file = rel_path in tracked_files
 
             if full.is_symlink():
-                denied, pat = policy.is_secret_denied(rel_path, home=home, is_dir=True)
-                if denied:
-                    if is_tracked_file:
-                        refused.append({"path": rel_path, "reason": f"git-tracked symlink matches secret-deny ({pat})"})
-                    else:
-                        excluded_secret.append({"path": rel_path, "pattern": pat or ""})
-                    continue
-                if policy.is_build_cache(rel_path) and not is_tracked_file:
-                    excluded_cache.append(rel_path)
-                    continue
+                if not is_git_meta:
+                    denied, pat = policy.is_secret_denied(rel_path, home=home, is_dir=True, tracked=is_tracked_file)
+                    if denied:
+                        if is_tracked_file:
+                            refused.append({"path": rel_path, "reason": f"git-tracked symlink matches secret-deny ({pat})"})
+                        else:
+                            excluded_secret.append({"path": rel_path, "pattern": pat or ""})
+                        continue
+                    if policy.is_build_cache(rel_path) and not is_tracked_file:
+                        excluded_cache.append(rel_path)
+                        continue
                 sym_err = _check_symlink_target(full, is_dir_link=True)
                 if sym_err is not None:
                     refused.append({"path": rel_path, "reason": sym_err})
                     continue
                 included.append(rel_path)
+                included_symlinks[rel_path] = os.readlink(full)
                 continue
 
-            denied, pat = policy.is_secret_denied(rel_path, home=home, is_dir=True)
+            if is_git_meta:
+                kept_dirs.append(dname)
+                included_dirs.append(rel_path)
+                continue
+
+            denied, pat = policy.is_secret_denied(rel_path, home=home, is_dir=True, tracked=is_tracked_dir)
             if denied:
                 if is_tracked_dir:
                     refused.append({"path": rel_path, "reason": f"git-tracked directory matches secret-deny ({pat})"})
@@ -1400,28 +1614,32 @@ def filter_sync_tree(
         for fname in sorted(filenames):
             rel_path = str((rel_dir / fname).as_posix()) if str(rel_dir) != "." else fname
             full = Path(dirpath) / fname
+            is_git_meta = _is_git_metadata_path(rel_path)
             is_tracked = rel_path in tracked_files
 
-            denied, pat = policy.is_secret_denied(rel_path, home=home, is_dir=False)
-            if denied:
-                if is_tracked:
-                    refused.append({"path": rel_path, "reason": f"git-tracked file matches secret-deny ({pat})"})
-                else:
-                    excluded_secret.append({"path": rel_path, "pattern": pat or ""})
-                continue
-            if policy.is_build_cache(rel_path) and not is_tracked:
-                excluded_cache.append(rel_path)
-                continue
+            if not is_git_meta:
+                denied, pat = policy.is_secret_denied(rel_path, home=home, is_dir=False, tracked=is_tracked)
+                if denied:
+                    if is_tracked:
+                        refused.append({"path": rel_path, "reason": f"git-tracked file matches secret-deny ({pat})"})
+                    else:
+                        excluded_secret.append({"path": rel_path, "pattern": pat or ""})
+                    continue
+                if policy.is_build_cache(rel_path) and not is_tracked:
+                    excluded_cache.append(rel_path)
+                    continue
             if full.is_symlink():
                 sym_err = _check_symlink_target(full, is_dir_link=False)
                 if sym_err is not None:
                     refused.append({"path": rel_path, "reason": sym_err})
                     continue
+                included_symlinks[rel_path] = os.readlink(full)
             included.append(rel_path)
 
     return {
         "included": included,
         "included_dirs": included_dirs,
+        "included_symlinks": included_symlinks,
         "excluded_cache": excluded_cache,
         "excluded_secret": excluded_secret,
         "refused": refused,
@@ -1435,6 +1653,7 @@ def copy_safe_tree(
     policy: SyncPolicy,
     *,
     dry_run: bool = False,
+    allow_nonempty_dest: bool = False,
     git_bin: str = "git",
     allowed_abs_roots: Sequence[Path] = (),
     home: Optional[Path] = None,
@@ -1455,6 +1674,17 @@ def copy_safe_tree(
 
     src = Path(validate_abs_path(str(src_root), "src_root"))
     dst = Path(validate_abs_path(str(dest_root), "dest_root"))
+
+    # L7: Require destination root to be absent or an empty directory unless explicitly opted in.
+    if not allow_nonempty_dest:
+        dest_check = _inspect_local_dest_empty_or_absent(dst, label="destination root")
+        if not dest_check["empty"]:
+            raise TransferError(
+                f"destination root is non-empty ({dest_check['entry_count']} entries): {dst}; "
+                "refusing to copy over stale files (pass --allow-nonempty-dest to override)"
+            )
+
+    expected_symlinks: Mapping[str, str] = classified.get("included_symlinks") or {}
     src_root_fd, _ = _open_or_create_dir_fd_from_root(
         src,
         create=False,
@@ -1487,10 +1717,17 @@ def copy_safe_tree(
                 dst_display = str(dst / rel)
                 st = os.lstat(leaf, dir_fd=src_parent_fd)
                 if stat.S_ISLNK(st.st_mode):
+                    # L6: Never copy a symlink if entry was classified as a regular file or its target changed!
+                    if rel not in expected_symlinks:
+                        raise TransferError(f"source entry changed type to symlink during copy: {rel!r}")
                     target = os.readlink(leaf, dir_fd=src_parent_fd)
+                    if target != expected_symlinks[rel]:
+                        raise TransferError(f"source symlink target changed during copy: {rel!r}")
                     _atomic_replace_symlink_in_dir_fd(dst_parent_fd, leaf, target, display=dst_display)
                     copied += 1
                 elif stat.S_ISREG(st.st_mode):
+                    if rel in expected_symlinks:
+                        raise TransferError(f"source symlink changed type to regular file during copy: {rel!r}")
                     _stream_copy_file_between_dir_fds(src_parent_fd, dst_parent_fd, leaf, display=dst_display)
                     copied += 1
             finally:
@@ -2013,8 +2250,37 @@ def read_git_head(repo_path: Path, *, git_bin: str = "git", timeout_s: int = 30)
     return sha.lower()
 
 
+def _parse_for_each_ref_output(raw_text: str) -> Tuple[Dict[str, str], str]:
+    refs: Dict[str, str] = {}
+    for line in (raw_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) == 2:
+            refs[parts[0]] = parts[1].lower()
+    canonical = "\n".join(f"{k} {refs[k]}" for k in sorted(refs))
+    return refs, _sha256_bytes(canonical.encode("utf-8"))
+
+
+def read_git_refs(repo_path: Path, *, git_bin: str = "git", timeout_s: int = 30) -> Tuple[Dict[str, str], str]:
+    """Return ``(refs_dict, refs_sha256)`` from ``git for-each-ref --format=%(refname) %(objectname)``."""
+    path_str = validate_abs_path(str(repo_path), "repo_path")
+    proc = subprocess.run(
+        [git_bin, "-C", path_str, "for-each-ref", "--format=%(refname) %(objectname)"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout_s,
+    )
+    if proc.returncode != 0:
+        detail = _sanitize_error_snippet(proc.stderr or proc.stdout)
+        raise TransferError(f"git for-each-ref failed for {path_str}: {detail}")
+    return _parse_for_each_ref_output(proc.stdout)
+
+
 def read_git_tracked_state(repo_path: Path, *, git_bin: str = "git", timeout_s: int = 30) -> Dict[str, Any]:
-    """Read HEAD SHA, tracked file manifest SHA-256 (`git ls-files -z`), and tracked status (`status --porcelain=v1 -z -uno`)."""
+    """Read HEAD SHA, tracked file manifest, tracked porcelain status, binary diffs, and full ref map."""
     path_str = validate_abs_path(str(repo_path), "repo_path")
     head = read_git_head(repo_path, git_bin=git_bin, timeout_s=timeout_s)
 
@@ -2045,13 +2311,93 @@ def read_git_tracked_state(repo_path: Path, *, git_bin: str = "git", timeout_s: 
         for item in st_proc.stdout.split(b"\x00")
         if item
     ][:10]
+
+    diff_head_proc = subprocess.run(
+        [git_bin, "-C", path_str, "diff", "HEAD", "--binary"],
+        capture_output=True,
+        check=False,
+        timeout=timeout_s,
+    )
+    if diff_head_proc.returncode != 0:
+        detail = _sanitize_error_snippet((diff_head_proc.stderr or diff_head_proc.stdout).decode("utf-8", errors="replace"))
+        raise TransferError(f"git diff HEAD failed for {path_str}: {detail}")
+
+    diff_cached_proc = subprocess.run(
+        [git_bin, "-C", path_str, "diff", "--cached", "--binary"],
+        capture_output=True,
+        check=False,
+        timeout=timeout_s,
+    )
+    if diff_cached_proc.returncode != 0:
+        detail = _sanitize_error_snippet((diff_cached_proc.stderr or diff_cached_proc.stdout).decode("utf-8", errors="replace"))
+        raise TransferError(f"git diff --cached failed for {path_str}: {detail}")
+
+    refs, refs_sha = read_git_refs(repo_path, git_bin=git_bin, timeout_s=timeout_s)
     return {
         "head": head,
         "tracked_count": len(tracked_entries),
         "ls_files_sha256": ls_sha,
         "tracked_porcelain_sha256": porcelain_sha,
         "tracked_porcelain_preview": porcelain_preview,
+        "diff_head_sha256": _sha256_bytes(diff_head_proc.stdout),
+        "diff_cached_sha256": _sha256_bytes(diff_cached_proc.stdout),
+        "refs": refs,
+        "refs_sha256": refs_sha,
+        "refs_count": len(refs),
     }
+
+
+def hash_relative_entries(root: Path, rel_paths: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """Hash regular files (size + sha256) and symlinks (target) under ``root`` via O_NOFOLLOW dir-FDs."""
+    safe_root = Path(validate_abs_path(str(root), "root"))
+    root_fd, _ = _open_or_create_dir_fd_from_root(safe_root, create=False, label="root", exc_cls=TransferError)
+    entries: Dict[str, Dict[str, Any]] = {}
+    try:
+        for raw_rel in sorted(set(rel_paths)):
+            rel = SyncPolicy._norm_rel(raw_rel)
+            parts = Path(rel).parts
+            if not rel or not parts or any(p in ("", ".", "..") for p in parts):
+                raise TransferValidationError(f"unsafe relative path for hash: {raw_rel!r}")
+            parent_parts, leaf = parts[:-1], parts[-1]
+            try:
+                parent_fd = _open_subdir_fd_readonly(root_fd, parent_parts, safe_root, exc_cls=TransferError)
+            except (FileNotFoundError, TransferError):
+                entries[rel] = {"kind": "missing"}
+                continue
+            try:
+                try:
+                    st = os.lstat(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    entries[rel] = {"kind": "missing"}
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    entries[rel] = {"kind": "symlink", "target": os.readlink(leaf, dir_fd=parent_fd)}
+                elif stat.S_ISREG(st.st_mode):
+                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    fd = os.open(leaf, flags, dir_fd=parent_fd)
+                    try:
+                        fst = os.fstat(fd)
+                        if not stat.S_ISREG(fst.st_mode):
+                            entries[rel] = {"kind": "other"}
+                            continue
+                        hasher = hashlib.sha256()
+                        size = 0
+                        while True:
+                            chunk = os.read(fd, _STREAM_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            size += len(chunk)
+                            hasher.update(chunk)
+                        entries[rel] = {"kind": "file", "size": size, "sha256": hasher.hexdigest()}
+                    finally:
+                        os.close(fd)
+                else:
+                    entries[rel] = {"kind": "other"}
+            finally:
+                os.close(parent_fd)
+    finally:
+        os.close(root_fd)
+    return entries
 
 
 def compute_workspace_fingerprint(
@@ -2059,12 +2405,21 @@ def compute_workspace_fingerprint(
     policy: SyncPolicy,
     *,
     git_bin: str = "git",
+    allowed_abs_roots: Sequence[Path] = (),
     timeout_s: int = 30,
 ) -> Dict[str, Any]:
-    """Compute a deterministic source workspace freshness fingerprint for Stage 3 -> Stage 6 drift detection."""
+    """Compute a deterministic source workspace freshness fingerprint covering HEAD, refs, diffs, and all copied files."""
     safe_path = Path(validate_abs_path(str(ws_path), "ws_path"))
+    classified = filter_sync_tree(
+        safe_path,
+        policy,
+        git_bin=git_bin,
+        allowed_abs_roots=allowed_abs_roots,
+    )
     if (safe_path / ".git").exists():
         head = read_git_head(safe_path, git_bin=git_bin, timeout_s=timeout_s)
+        _refs, refs_sha = read_git_refs(safe_path, git_bin=git_bin, timeout_s=timeout_s)
+        tracked_files = _git_ls_files_in_repo(safe_path, git_bin=git_bin, timeout_s=timeout_s)
         st_proc = subprocess.run(
             [git_bin, "-C", str(safe_path), "status", "--porcelain=v1", "-z"],
             capture_output=True,
@@ -2083,46 +2438,51 @@ def compute_workspace_fingerprint(
         if diff_proc.returncode != 0:
             detail = _sanitize_error_snippet((diff_proc.stderr or diff_proc.stdout).decode("utf-8", errors="replace"))
             raise TransferError(f"git diff HEAD failed for {safe_path}: {detail}")
-        oth_proc = subprocess.run(
-            [git_bin, "-C", str(safe_path), "ls-files", "--others", "--exclude-standard", "-z"],
+        cached_proc = subprocess.run(
+            [git_bin, "-C", str(safe_path), "diff", "--cached", "--binary"],
             capture_output=True,
             check=False,
             timeout=timeout_s,
         )
-        if oth_proc.returncode != 0:
-            detail = _sanitize_error_snippet((oth_proc.stderr or oth_proc.stdout).decode("utf-8", errors="replace"))
-            raise TransferError(f"git ls-files --others failed for {safe_path}: {detail}")
-        untracked_hasher = hashlib.sha256()
-        for raw_rel in sorted(p for p in oth_proc.stdout.split(b"\x00") if p):
-            rel = SyncPolicy._norm_rel(raw_rel.decode("utf-8", errors="surrogateescape"))
-            if not rel or policy.is_build_cache(rel):
-                continue
-            denied, _ = policy.is_secret_denied(rel)
-            if denied:
-                continue
-            full = safe_path / rel
-            if full.is_symlink():
-                untracked_hasher.update(f"L:{rel}:{os.readlink(full)}\0".encode("utf-8", errors="surrogateescape"))
-            elif full.is_file():
-                fsize, fsha = _sha256_file_nofollow(full)
-                untracked_hasher.update(f"F:{rel}:{fsize}:{fsha}\0".encode("utf-8", errors="surrogateescape"))
+        if cached_proc.returncode != 0:
+            detail = _sanitize_error_snippet((cached_proc.stderr or cached_proc.stdout).decode("utf-8", errors="replace"))
+            raise TransferError(f"git diff --cached failed for {safe_path}: {detail}")
+
+        # MED #2(c): Hash ALL non-.git, non-tracked files actually copied by filter_sync_tree,
+        # including BOTH untracked non-ignored files AND copied gitignored non-cache files!
+        extra_rel_paths = [
+            rel
+            for rel in sorted(classified["included"])
+            if not _is_git_metadata_path(rel) and rel not in tracked_files
+        ]
+        extras_hashed = hash_relative_entries(safe_path, extra_rel_paths)
+        extras_hasher = hashlib.sha256()
+        for rel in sorted(extras_hashed):
+            item = extras_hashed[rel]
+            kind = item.get("kind")
+            if kind == "symlink":
+                extras_hasher.update(f"L:{rel}:{item.get('target', '')}\0".encode("utf-8", errors="surrogateescape"))
+            elif kind == "file":
+                extras_hasher.update(f"F:{rel}:{item.get('size', 0)}:{item.get('sha256', '')}\0".encode("utf-8", errors="surrogateescape"))
         return {
             "is_git": True,
             "head": head,
+            "refs_sha256": refs_sha,
             "status_sha256": _sha256_bytes(st_proc.stdout),
             "diff_sha256": _sha256_bytes(diff_proc.stdout),
-            "untracked_sha256": untracked_hasher.hexdigest(),
+            "cached_diff_sha256": _sha256_bytes(cached_proc.stdout),
+            "copied_extras_sha256": extras_hasher.hexdigest(),
         }
 
-    classified = filter_sync_tree(safe_path, policy, git_bin=git_bin)
+    included_hashed = hash_relative_entries(safe_path, classified["included"])
     tree_hasher = hashlib.sha256()
-    for rel in sorted(classified["included"]):
-        full = safe_path / rel
-        if full.is_symlink():
-            tree_hasher.update(f"L:{rel}:{os.readlink(full)}\0".encode("utf-8", errors="surrogateescape"))
-        elif full.is_file():
-            fsize, fsha = _sha256_file_nofollow(full)
-            tree_hasher.update(f"F:{rel}:{fsize}:{fsha}\0".encode("utf-8", errors="surrogateescape"))
+    for rel in sorted(included_hashed):
+        item = included_hashed[rel]
+        kind = item.get("kind")
+        if kind == "symlink":
+            tree_hasher.update(f"L:{rel}:{item.get('target', '')}\0".encode("utf-8", errors="surrogateescape"))
+        elif kind == "file":
+            tree_hasher.update(f"F:{rel}:{item.get('size', 0)}:{item.get('sha256', '')}\0".encode("utf-8", errors="surrogateescape"))
     return {
         "is_git": False,
         "tree_sha256": tree_hasher.hexdigest(),
@@ -2138,18 +2498,24 @@ def verify_head_parity(
     dest_tracked_reader: Optional[Callable[[str, Path], Dict[str, Any]]] = None,
     check_tracked: bool = True,
 ) -> Dict[str, Any]:
-    """Verify exact ``git rev-parse HEAD`` AND tracked-file/porcelain parity across source and destination."""
+    """Verify exact ``HEAD``, tracked-file manifest, content diffs (`diff HEAD` + `diff --cached`), and ALL refs."""
     if not source_repos:
         raise TransferValidationError("verify_head_parity requires at least one repository/worktree")
     if set(source_repos.keys()) != set(dest_repos.keys()):
         raise TransferError("source and destination repo sets do not match")
+    if check_tracked and dest_head_reader is not None and dest_tracked_reader is None:
+        raise TransferValidationError(
+            "refusing HEAD-only dest_head_reader when check_tracked=True; "
+            "provide dest_tracked_reader or omit dest_head_reader for full tracked-file, diff, and ref parity"
+        )
 
     results: Dict[str, Dict[str, Any]] = {}
     head_mismatches: List[Dict[str, str]] = []
     tracked_mismatches: List[str] = []
+    ref_mismatches: List[str] = []
 
     for name in sorted(source_repos.keys()):
-        if check_tracked and (dest_tracked_reader is not None or dest_head_reader is None):
+        if check_tracked:
             src_state = read_git_tracked_state(source_repos[name], git_bin=git_bin)
             dst_state = (
                 dest_tracked_reader(name, dest_repos[name])
@@ -2158,24 +2524,51 @@ def verify_head_parity(
             )
             src_sha = str(src_state["head"])
             dst_sha = str(dst_state["head"])
+            ls_ok = src_state["ls_files_sha256"] == dst_state["ls_files_sha256"]
+            porcelain_ok = src_state["tracked_porcelain_sha256"] == dst_state["tracked_porcelain_sha256"]
+            diff_head_ok = src_state["diff_head_sha256"] == dst_state.get("diff_head_sha256")
+            diff_cached_ok = src_state["diff_cached_sha256"] == dst_state.get("diff_cached_sha256")
+            tracked_ok = ls_ok and porcelain_ok and diff_head_ok and diff_cached_ok
+
+            src_refs: Mapping[str, str] = src_state.get("refs") or {}
+            dst_refs: Mapping[str, str] = dst_state.get("refs") or {}
+            missing_refs = sorted(r for r in src_refs if r not in dst_refs)
+            changed_refs = sorted(r for r in src_refs if r in dst_refs and dst_refs[r] != src_refs[r])
+            refs_ok = (not missing_refs) and (not changed_refs)
+
             results[name] = {
                 "source_head": src_sha,
                 "dest_head": dst_sha,
                 "source_tracked_count": src_state["tracked_count"],
                 "dest_tracked_count": dst_state["tracked_count"],
-                "tracked_parity_ok": (
-                    src_state["ls_files_sha256"] == dst_state["ls_files_sha256"]
-                    and src_state["tracked_porcelain_sha256"] == dst_state["tracked_porcelain_sha256"]
-                ),
+                "source_refs_count": len(src_refs),
+                "dest_refs_count": len(dst_refs),
+                "tracked_parity_ok": tracked_ok,
+                "diff_head_parity_ok": diff_head_ok,
+                "diff_cached_parity_ok": diff_cached_ok,
+                "refs_parity_ok": refs_ok,
             }
             if src_sha != dst_sha:
                 head_mismatches.append({"name": name, "source_head": src_sha, "dest_head": dst_sha})
-            elif not results[name]["tracked_parity_ok"]:
-                preview = ", ".join(dst_state.get("tracked_porcelain_preview") or ())[:160]
-                tracked_mismatches.append(
-                    f"{name} (tracked_count {src_state['tracked_count']} vs {dst_state['tracked_count']}; "
-                    f"dest_porcelain={preview or 'differs'})"
-                )
+            elif not tracked_ok:
+                reasons: List[str] = []
+                if not ls_ok:
+                    reasons.append(f"tracked_count {src_state['tracked_count']} vs {dst_state['tracked_count']}")
+                if not porcelain_ok:
+                    preview = ", ".join(dst_state.get("tracked_porcelain_preview") or ())[:120]
+                    reasons.append(f"porcelain={preview or 'differs'}")
+                if not diff_head_ok:
+                    reasons.append("git diff HEAD content differs")
+                if not diff_cached_ok:
+                    reasons.append("git diff --cached content differs")
+                tracked_mismatches.append(f"{name} ({'; '.join(reasons)})")
+            if not refs_ok:
+                parts_msg: List[str] = []
+                if missing_refs:
+                    parts_msg.append(f"missing refs={missing_refs[:5]}")
+                if changed_refs:
+                    parts_msg.append(f"mismatched refs={changed_refs[:5]}")
+                ref_mismatches.append(f"{name} ({'; '.join(parts_msg)})")
         else:
             src_sha = read_git_head(source_repos[name], git_bin=git_bin)
             dst_sha = (
@@ -2192,7 +2585,11 @@ def verify_head_parity(
         raise TransferError(f"HEAD parity mismatch between source and destination: {detail}")
     if tracked_mismatches:
         raise TransferError(
-            f"tracked-file parity mismatch between source and destination: {'; '.join(tracked_mismatches)}"
+            f"tracked-file/content parity mismatch between source and destination: {'; '.join(tracked_mismatches)}"
+        )
+    if ref_mismatches:
+        raise TransferError(
+            f"git ref parity mismatch between source and destination: {'; '.join(ref_mismatches)}"
         )
     return {"ok": True, "repos": results}
 
@@ -2887,6 +3284,9 @@ class TransferConfig:
     local_dest: bool = False
     retire_via_paseo_archive: bool = False
     importer_handles_transcripts: bool = False
+    allow_nonempty_dest: bool = False
+    allow_archive_worktree_with_excluded: bool = False
+    quiet_timeout_s: int = QUIET_TIMEOUT_S
     caller_agent_id: Optional[str] = None
     env: Optional[Mapping[str, str]] = None
 
@@ -3439,7 +3839,7 @@ class TransferController:
         if dry_run:
             quiet_argv.append("--dry-run")
         quiet_argv.extend(["--reason", reason, "--json"])
-        proc = run_tool(quiet_argv, env=self.cfg.env)
+        proc = run_tool(quiet_argv, timeout_s=self.cfg.quiet_timeout_s, env=self.cfg.env)
         if proc.returncode != 0:
             err = _sanitize_error_snippet(proc.stderr or proc.stdout)
             raise TransferError(f"ade-tell-all-local quiet failed (exit {proc.returncode}): {err}")
@@ -3605,15 +4005,178 @@ class TransferController:
                 raise TransferError(f"destination git status failed for {name}: {err}")
             porcelain_bytes = (sproc.stdout or "").encode("utf-8", errors="surrogateescape")
             porcelain_preview = [item for item in (sproc.stdout or "").split("\x00") if item][:10]
+
+            dhproc = self.dest_transport.run(
+                [git_bin, "-C", safe_path, "diff", "HEAD", "--binary"],
+                operation=f"git diff HEAD ({name})",
+                env=self.cfg.env,
+            )
+            if dhproc.returncode != 0:
+                err = _sanitize_error_snippet(dhproc.stderr or dhproc.stdout)
+                raise TransferError(f"destination git diff HEAD failed for {name}: {err}")
+            diff_head_bytes = (dhproc.stdout or "").encode("utf-8", errors="surrogateescape")
+
+            dcproc = self.dest_transport.run(
+                [git_bin, "-C", safe_path, "diff", "--cached", "--binary"],
+                operation=f"git diff --cached ({name})",
+                env=self.cfg.env,
+            )
+            if dcproc.returncode != 0:
+                err = _sanitize_error_snippet(dcproc.stderr or dcproc.stdout)
+                raise TransferError(f"destination git diff --cached failed for {name}: {err}")
+            diff_cached_bytes = (dcproc.stdout or "").encode("utf-8", errors="surrogateescape")
+
+            rproc = self.dest_transport.run(
+                [git_bin, "-C", safe_path, "for-each-ref", "--format=%(refname) %(objectname)"],
+                operation=f"git for-each-ref ({name})",
+                env=self.cfg.env,
+            )
+            if rproc.returncode != 0:
+                err = _sanitize_error_snippet(rproc.stderr or rproc.stdout)
+                raise TransferError(f"destination git for-each-ref failed for {name}: {err}")
+            refs, refs_sha = _parse_for_each_ref_output(rproc.stdout or "")
+
             return {
                 "head": head.lower(),
                 "tracked_count": len(tracked_entries),
                 "ls_files_sha256": ls_sha,
                 "tracked_porcelain_sha256": _sha256_bytes(porcelain_bytes),
                 "tracked_porcelain_preview": porcelain_preview,
+                "diff_head_sha256": _sha256_bytes(diff_head_bytes),
+                "diff_cached_sha256": _sha256_bytes(diff_cached_bytes),
+                "refs": refs,
+                "refs_sha256": refs_sha,
+                "refs_count": len(refs),
             }
 
         return _read_tracked_via_transport
+
+    def _check_dest_workspaces_empty_or_absent(
+        self,
+        workspace_mappings: Sequence[Mapping[str, str]],
+    ) -> None:
+        """L7: Verify every destination_cwd is absent or empty before copying/rsyncing (unless opted in)."""
+        if self.cfg.allow_nonempty_dest:
+            return
+        if self.dest_transport.kind == "local":
+            for ws in workspace_mappings:
+                dst_ws = Path(ws["destination_cwd"])
+                chk = _inspect_local_dest_empty_or_absent(dst_ws, label=f"destination workspace {ws['label']}")
+                if not chk["empty"]:
+                    raise TransferError(
+                        f"destination workspace {ws['label']!r} ({dst_ws}) is non-empty "
+                        f"({chk['entry_count']} entries); refusing to sync over stale files "
+                        "(pass --allow-nonempty-dest to override)"
+                    )
+            return
+
+        payload = {"paths": [ws["destination_cwd"] for ws in workspace_mappings]}
+        remote_argv = _command_argv(
+            self.dest_transport.resolve_tool("ade-transfer"),
+            "check-dest-empty",
+            "--paths-stdin",
+            "--json",
+        )
+        proc = self.dest_transport.run(
+            remote_argv,
+            operation="ade-transfer check-dest-empty",
+            stdin_text=json.dumps(payload),
+            env=self.cfg.env,
+        )
+        if proc.returncode != 0:
+            err = _sanitize_error_snippet(proc.stderr or proc.stdout)
+            raise TransferError(f"destination empty-directory check failed (exit {proc.returncode}): {err}")
+        parsed = _parse_json_stdout(proc, "ade-transfer check-dest-empty")
+        results = parsed.get("results") if isinstance(parsed, dict) else None
+        if not isinstance(results, list) or len(results) != len(workspace_mappings):
+            raise TransferError(f"destination check-dest-empty returned invalid response: {parsed}")
+        for idx, ws in enumerate(workspace_mappings):
+            res = results[idx]
+            if not isinstance(res, dict) or not res.get("empty"):
+                cnt = res.get("entry_count", "?") if isinstance(res, dict) else "?"
+                raise TransferError(
+                    f"destination workspace {ws['label']!r} ({ws['destination_cwd']}) is non-empty "
+                    f"({cnt} entries); refusing to sync over stale files "
+                    "(pass --allow-nonempty-dest to override)"
+                )
+
+    def _verify_copied_extras_parity(
+        self,
+        workspace_mappings: Sequence[Mapping[str, str]],
+        classified_by_label: Mapping[str, Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        """MED #2(b)/(c): Verify content parity of copied untracked & gitignored non-cache files across hosts."""
+        path_mappings = _ordered_path_mappings(
+            workspace_mappings,
+            source_root=self.cfg.source_root,
+            dest_root=self.cfg.dest_root,
+        )
+        checked_counts: Dict[str, int] = {}
+        for ws in workspace_mappings:
+            label = ws["label"]
+            src_ws = Path(ws["source_cwd"])
+            dst_ws = Path(ws["destination_cwd"])
+            classified = classified_by_label[label]
+            is_git = (src_ws / ".git").exists()
+            tracked = _git_ls_files_in_repo(src_ws, git_bin=self.cfg.tools.git_bin) if is_git else frozenset()
+            extra_rel_paths = [
+                rel
+                for rel in sorted(classified["included"])
+                if (not is_git or (not _is_git_metadata_path(rel) and rel not in tracked))
+            ]
+            checked_counts[label] = len(extra_rel_paths)
+            if not extra_rel_paths:
+                continue
+            src_hashes = hash_relative_entries(src_ws, extra_rel_paths)
+            if self.dest_transport.kind == "local":
+                dst_hashes = hash_relative_entries(dst_ws, extra_rel_paths)
+            else:
+                remote_argv = _command_argv(
+                    self.dest_transport.resolve_tool("ade-transfer"),
+                    "hash-files",
+                    "--root",
+                    str(dst_ws),
+                    "--paths-stdin",
+                    "--json",
+                )
+                proc = self.dest_transport.run(
+                    remote_argv,
+                    operation=f"ade-transfer hash-files ({label})",
+                    stdin_text=json.dumps({"paths": extra_rel_paths}),
+                    env=self.cfg.env,
+                )
+                if proc.returncode != 0:
+                    err = _sanitize_error_snippet(proc.stderr or proc.stdout)
+                    raise TransferError(f"destination hash-files failed for {label} (exit {proc.returncode}): {err}")
+                parsed = _parse_json_stdout(proc, "ade-transfer hash-files")
+                dst_hashes = parsed.get("entries") if isinstance(parsed, dict) else None
+                if not isinstance(dst_hashes, dict):
+                    raise TransferError(f"destination hash-files returned invalid response for {label}")
+
+            for rel in extra_rel_paths:
+                s_item = src_hashes.get(rel) or {}
+                d_item = dst_hashes.get(rel) or {}
+                if s_item.get("kind") == "file":
+                    if (
+                        d_item.get("kind") != "file"
+                        or d_item.get("size") != s_item.get("size")
+                        or d_item.get("sha256") != s_item.get("sha256")
+                    ):
+                        raise TransferError(
+                            f"copied file content parity mismatch for {label}/{rel}: "
+                            f"source={s_item.get('size')}B/{str(s_item.get('sha256'))[:12]} vs "
+                            f"dest={d_item.get('kind')}/{d_item.get('size')}B/{str(d_item.get('sha256'))[:12]}"
+                        )
+                elif s_item.get("kind") == "symlink":
+                    src_target = str(s_item.get("target") or "")
+                    expected_target = _replace_prefix_mappings(src_target, path_mappings) if os.path.isabs(src_target) else None
+                    exp = expected_target if expected_target is not None else src_target
+                    if d_item.get("kind") != "symlink" or d_item.get("target") != exp:
+                        raise TransferError(
+                            f"copied symlink parity mismatch for {label}/{rel}: "
+                            f"expected target {exp!r}, got {d_item!r}"
+                        )
+        return {"ok": True, "checked_files_by_workspace": checked_counts}
 
     def _run_dest_rewrites(
         self,
@@ -3675,11 +4238,57 @@ class TransferController:
                 "without an explicit destination transport (--dest-ssh, --dest-cmd, or --local-dest)"
             )
 
+        # L1: Never silently downgrade parity to HEAD-only via --dest-head-cmd in --apply!
+        if not dry_run and self.cfg.tools.dest_head_cmd:
+            raise TransferError(
+                "refusing --dest-head-cmd in --apply: HEAD-only checks omit tracked-file, content diff, and ref parity; "
+                "use --dest-ssh, --dest-cmd, or --local-dest instead"
+            )
+
         total_copied = 0
         excluded_cache: List[str] = []
         excluded_secret: List[Dict[str, str]] = []
+        workspace_exclusions: Dict[str, Dict[str, Any]] = {}
+        classified_by_label: Dict[str, Dict[str, Any]] = {}
         rsync_invocations: List[List[str]] = []
         allowed_roots = (Path(self.cfg.source_root),)
+
+        # L7: Require every destination_cwd to be absent or empty before copying/rsyncing (unless opted in).
+        if not dry_run:
+            self._check_dest_workspaces_empty_or_absent(workspace_mappings)
+
+        # MED #2(a): Compute source workspace fingerprints BEFORE copying so edits during copy fail closed!
+        pre_copy_fingerprints: Dict[str, Dict[str, Any]] = {}
+        if not dry_run:
+            for ws in workspace_mappings:
+                pre_copy_fingerprints[ws["label"]] = {
+                    "source_cwd": ws["source_cwd"],
+                    **compute_workspace_fingerprint(
+                        Path(ws["source_cwd"]),
+                        self.policy,
+                        git_bin=self.cfg.tools.git_bin,
+                        allowed_abs_roots=allowed_roots,
+                    ),
+                }
+
+        def _record_ws_exclusions(ws: Mapping[str, str], classified: Mapping[str, Any]) -> None:
+            src_ws = Path(ws["source_cwd"])
+            ws_exc_secret = [str(item["path"]) for item in (classified.get("excluded_secret") or ())]
+            ws_exc_cache = [str(p) for p in (classified.get("excluded_cache") or ())]
+            ws_exc_ignored: List[str] = []
+            if (src_ws / ".git").exists():
+                ignored_all = _git_ls_ignored_in_repo(src_ws, git_bin=self.cfg.tools.git_bin)
+                included_set = set(classified.get("included") or ())
+                ws_exc_ignored = sorted(p for p in ignored_all if p not in included_set)
+            workspace_exclusions[ws["source_cwd"]] = {
+                "label": ws["label"],
+                "excluded_secret_count": len(ws_exc_secret),
+                "excluded_cache_count": len(ws_exc_cache),
+                "excluded_gitignored_count": len(ws_exc_ignored),
+                "excluded_secret_sample": ws_exc_secret[:10],
+                "excluded_gitignored_sample": ws_exc_ignored[:10],
+                "has_excluded_files": bool(ws_exc_secret or ws_exc_ignored),
+            }
 
         if self.cfg.sync_mode == "rsync":
             # L1: When --dest-cmd is used without --dest-ssh, refuse default plain-ssh rsync bypassing --dest-cmd.
@@ -3711,6 +4320,8 @@ class TransferController:
                 if classified["refused"]:
                     reasons = "; ".join(f"{r['path']}: {r['reason']}" for r in classified["refused"][:5])
                     raise TransferError(f"sync refused unsafe paths in {ws['label']}: {reasons}")
+                classified_by_label[ws["label"]] = classified
+                _record_ws_exclusions(ws, classified)
                 excluded_cache.extend(f"{ws['label']}/{p}" for p in classified["excluded_cache"])
                 excluded_secret.extend(
                     {"path": f"{ws['label']}/{item['path']}", "pattern": item["pattern"]}
@@ -3733,6 +4344,7 @@ class TransferController:
                     ssh_bin=self.cfg.tools.ssh_bin,
                     git_bin=self.cfg.tools.git_bin,
                     dry_run=dry_run,
+                    delete=True,
                 )
                 rsync_invocations.append(rsync_argv)
                 if not dry_run:
@@ -3751,9 +4363,12 @@ class TransferController:
                     dst_ws,
                     self.policy,
                     dry_run=dry_run,
+                    allow_nonempty_dest=self.cfg.allow_nonempty_dest,
                     git_bin=self.cfg.tools.git_bin,
                     allowed_abs_roots=allowed_roots,
                 )
+                classified_by_label[ws["label"]] = res
+                _record_ws_exclusions(ws, res)
                 total_copied += int(res.get("copied", 0))
                 excluded_cache.extend(f"{ws['label']}/{p}" for p in res.get("excluded_cache", []))
                 excluded_secret.extend(
@@ -3764,28 +4379,38 @@ class TransferController:
 
         src_repos, dst_repos = self._collect_repo_pairs(workspace_mappings)
         head_report: Dict[str, Any] = {"ok": True, "repos": {}}
-        if not dry_run and src_repos:
-            head_report = verify_head_parity(
-                src_repos,
-                dst_repos,
-                git_bin=self.cfg.tools.git_bin,
-                dest_head_reader=self._make_dest_head_reader(),
-                dest_tracked_reader=self._make_dest_tracked_reader(),
-                check_tracked=True,
-            )
+        extras_parity_report: Dict[str, Any] = {"ok": True, "checked_files_by_workspace": {}}
+        if not dry_run:
+            if src_repos:
+                head_report = verify_head_parity(
+                    src_repos,
+                    dst_repos,
+                    git_bin=self.cfg.tools.git_bin,
+                    dest_head_reader=self._make_dest_head_reader(),
+                    dest_tracked_reader=self._make_dest_tracked_reader(),
+                    check_tracked=True,
+                )
+            extras_parity_report = self._verify_copied_extras_parity(workspace_mappings, classified_by_label)
 
-        # H3: record source workspace fingerprints at Stage 3 completion for Stage 6 freshness re-verification.
+        # MED #2(a) + H3: Recompute source workspace fingerprints AFTER copy & parity, fail closed if modified during copy!
         source_workspace_fingerprints: Dict[str, Dict[str, Any]] = {}
         if not dry_run:
             for ws in workspace_mappings:
-                source_workspace_fingerprints[ws["label"]] = {
+                post_fp = {
                     "source_cwd": ws["source_cwd"],
                     **compute_workspace_fingerprint(
                         Path(ws["source_cwd"]),
                         self.policy,
                         git_bin=self.cfg.tools.git_bin,
+                        allowed_abs_roots=allowed_roots,
                     ),
                 }
+                if post_fp != pre_copy_fingerprints.get(ws["label"]):
+                    raise TransferError(
+                        f"source workspace {ws['label']!r} changed during Stage 3 copy (concurrent modification detected); "
+                        "refusing to proceed"
+                    )
+                source_workspace_fingerprints[ws["label"]] = post_fp
 
         summary = (
             f"synced {len(workspace_mappings)} workspace(s) ({self.cfg.sync_mode}); "
@@ -3801,12 +4426,14 @@ class TransferController:
                 "copied": total_copied,
                 "excluded_cache_count": len(excluded_cache),
                 "excluded_secret_count": len(excluded_secret),
+                "workspace_exclusions": workspace_exclusions,
                 "rsync_invocations": rsync_invocations,
             },
             "pointers": ptr_report,
             "hooks": hook_report,
             "symlinks": sym_report,
             "head_parity": head_report,
+            "extras_parity": extras_parity_report,
             "source_workspace_fingerprints": source_workspace_fingerprints,
         }
         return summary, artifacts
@@ -4004,7 +4631,11 @@ class TransferController:
             self.ledger["checkpoint"]["source_agent_settings"] = captured_settings
 
         stage_entry = self.ledger["stages"]["stage_transcripts_import"]
-        prior_artifacts = dict(stage_entry.get("artifacts") or {})
+        # HIGH #1: Never carry dry-run stage artifacts into an --apply run!
+        if not dry_run and stage_entry.get("status") == STAGE_STATUS_SKIPPED_DRY_RUN:
+            prior_artifacts: Dict[str, Any] = {}
+        else:
+            prior_artifacts = dict(stage_entry.get("artifacts") or {})
 
         workspaces = manifest.get("workspaces") if isinstance(manifest.get("workspaces"), list) else []
         agent_specs: List[Dict[str, Any]] = []
@@ -4036,15 +4667,32 @@ class TransferController:
                 if provider == "claude":
                     claude_specs.append((spec, old_cwd, new_cwd))
 
-        # M7: Never silently skip Claude transcript staging in --apply.
-        staged_transcripts: List[Dict[str, Any]] = list(prior_artifacts.get("staged_transcripts") or [])
-        source_transcript_fingerprints: List[Dict[str, Any]] = list(
-            prior_artifacts.get("source_transcript_fingerprints") or []
-        )
+        # HIGH #1 + M7: Key staged transcripts & fingerprints by session_id (replacing on re-stage,
+        # never carrying dry-run records into --apply, and never silently skipping Claude transcripts in --apply).
+        staged_by_key: Dict[str, Dict[str, Any]] = {}
+        for item in prior_artifacts.get("staged_transcripts") or ():
+            if not isinstance(item, dict):
+                continue
+            if not dry_run and item.get("dry_run"):
+                continue
+            key = str(item.get("session_id") or item.get("src_file") or "")
+            if key:
+                staged_by_key[key] = dict(item)
+
+        fp_by_key: Dict[str, Dict[str, Any]] = {}
+        for item in prior_artifacts.get("source_transcript_fingerprints") or ():
+            if not isinstance(item, dict):
+                continue
+            if not dry_run and item.get("dry_run"):
+                continue
+            key = str(item.get("session_id") or item.get("src_file") or "")
+            if key and (dry_run or key in staged_by_key):
+                fp_by_key[key] = dict(item)
+
         already_staged_sids = {
             str(item.get("session_id"))
-            for item in staged_transcripts
-            if isinstance(item, dict) and item.get("session_id") and not item.get("dry_run")
+            for item in staged_by_key.values()
+            if item.get("session_id") and not item.get("dry_run")
         }
 
         if claude_specs:
@@ -4076,8 +4724,13 @@ class TransferController:
                         path_mappings=path_mappings,
                         dry_run=dry_run,
                     )
-                    staged_transcripts.append(staged_rec)
-                    source_transcript_fingerprints.append(fp)
+                    fp_entry = {**fp, "dry_run": dry_run}
+                    key = str(staged_rec.get("session_id") or staged_rec.get("src_file") or sid)
+                    staged_by_key[key] = staged_rec
+                    fp_by_key[key] = fp_entry
+
+        staged_transcripts: List[Dict[str, Any]] = [staged_by_key[k] for k in sorted(staged_by_key)]
+        source_transcript_fingerprints: List[Dict[str, Any]] = [fp_by_key[k] for k in sorted(fp_by_key)]
 
         # M1: Resumable import — reuse persisted agent_map if prior import already completed!
         imported_map: Dict[str, str] = {}
@@ -4183,8 +4836,8 @@ class TransferController:
     # -- Stage 5: rebind_labels_coord --------------------------------------
 
     def _stage_manifest_on_dest(self, local_manifest_path: Path) -> str:
-        """Return manifest path usable by destination-side transfer-rebind (staging over SSH only in apply)."""
-        if self.dest_transport.kind != "ssh":
+        """Return manifest path usable by destination-side transfer-rebind (stage for any non-local transport, L4)."""
+        if self.dest_transport.kind == "local":
             return str(local_manifest_path)
         manifest_text = json.dumps(read_private_json(local_manifest_path), ensure_ascii=True)
         stage_argv = _command_argv(
@@ -4282,11 +4935,11 @@ class TransferController:
                 f"{self.cfg.dest_host!r}: configure --dest-ssh, --dest-cmd, or --local-dest"
             )
 
-        # L4: Never write a staged manifest onto a remote SSH destination during --dry-run!
-        if not self.cfg.apply and self.dest_transport.kind == "ssh":
+        # L4: Never write a staged manifest onto any remote destination (ssh or dest_cmd) during --dry-run!
+        if not self.cfg.apply and self.dest_transport.kind != "local":
             agent_map = dict(self._stage_artifact("stage_transcripts_import", "agent_map", {}) or {})
             return (
-                "dry-run: skipped remote stage-manifest and transfer-rebind over SSH (no destination file mutations)",
+                f"dry-run: skipped remote stage-manifest and transfer-rebind over {self.dest_transport.kind} (no destination file mutations)",
                 {
                     "agent_map": agent_map,
                     "lead_ids": {},
@@ -4462,7 +5115,8 @@ class TransferController:
     # -- Stage 6: verify_retire_source -------------------------------------
 
     def _reverify_source_freshness_before_retire(self, manifest: Mapping[str, Any]) -> Dict[str, Any]:
-        """H3: Re-run source quiet AND verify source workspaces and transcripts did not advance after Stage 3/4."""
+        """H3 + MED #3: Re-run source quiet, verify source workspaces & transcripts did not advance,
+        and verify every source git ref still exists with identical SHA on destination before retiring source."""
         qreport = self._run_source_quiet(
             manifest,
             reason=f"ade-transfer {self.cfg.transfer_id} pre-retire",
@@ -4470,6 +5124,7 @@ class TransferController:
         )
         _check_quiet_report_blockers(qreport, context="pre-retire quiesce")
 
+        allowed_roots = (Path(self.cfg.source_root),)
         recorded_ws = self._stage_artifact("sync_repo_worktrees", "source_workspace_fingerprints")
         if not isinstance(recorded_ws, dict) or not recorded_ws:
             raise TransferError(
@@ -4481,7 +5136,12 @@ class TransferController:
             src_ws = Path(validate_abs_path(expected["source_cwd"], "source_cwd"))
             current = {
                 "source_cwd": str(src_ws),
-                **compute_workspace_fingerprint(src_ws, self.policy, git_bin=self.cfg.tools.git_bin),
+                **compute_workspace_fingerprint(
+                    src_ws,
+                    self.policy,
+                    git_bin=self.cfg.tools.git_bin,
+                    allowed_abs_roots=allowed_roots,
+                ),
             }
             if current != expected:
                 raise TransferError(
@@ -4489,13 +5149,32 @@ class TransferController:
                     "refusing source retirement — invalidate Stages 2-4 and re-sync"
                 )
 
+        # MED #3: Verify every source git ref exists on destination with identical object hash before retiring!
+        workspace_mappings = collect_workspace_mappings(manifest, self.cfg.dest_root)
+        src_repos, dst_repos = self._collect_repo_pairs(workspace_mappings)
+        refs_verified_repos = 0
+        if src_repos:
+            verify_head_parity(
+                src_repos,
+                dst_repos,
+                git_bin=self.cfg.tools.git_bin,
+                dest_head_reader=self._make_dest_head_reader(),
+                dest_tracked_reader=self._make_dest_tracked_reader(),
+                check_tracked=True,
+            )
+            refs_verified_repos = len(src_repos)
+
         recorded_tx = self._stage_artifact("stage_transcripts_import", "source_transcript_fingerprints")
+        checked_tx = 0
         if isinstance(recorded_tx, list):
             for entry in recorded_tx:
                 if not isinstance(entry, dict) or not isinstance(entry.get("src_file"), str):
                     continue
+                if entry.get("dry_run"):
+                    continue
                 tx_path = Path(validate_abs_path(entry["src_file"], "source transcript"))
                 cur_size, cur_sha = _sha256_file_nofollow(tx_path)
+                checked_tx += 1
                 if cur_size != entry.get("size") or cur_sha != entry.get("sha256"):
                     raise TransferError(
                         f"source transcript {tx_path} changed after Stage 4 staging "
@@ -4505,9 +5184,116 @@ class TransferController:
         return {
             "quiet_status": str(qreport.get("status", "quiet")),
             "workspaces_checked": len(recorded_ws),
-            "transcripts_checked": len(recorded_tx) if isinstance(recorded_tx, list) else 0,
+            "refs_verified_repos": refs_verified_repos,
+            "transcripts_checked": checked_tx,
             "verified_at": utc_now_iso(),
         }
+
+    def _check_managed_worktree_retirement_safety(
+        self,
+        manifest: Mapping[str, Any],
+    ) -> set[str]:
+        """MED #5: Refuse retiring managed worktree sources holding excluded files unless explicitly opted in.
+
+        Returns the set of managed worktree ``source_cwd`` paths.
+        """
+        sync_art = self._stage_artifact("sync_repo_worktrees", "sync") or {}
+        ws_exclusions = sync_art.get("workspace_exclusions") if isinstance(sync_art, dict) else {}
+        if not isinstance(ws_exclusions, dict):
+            ws_exclusions = {}
+
+        managed_worktree_cwds: set[str] = set()
+        workspaces = manifest.get("workspaces") if isinstance(manifest.get("workspaces"), list) else []
+        for idx, ws in enumerate(workspaces):
+            if not isinstance(ws, dict):
+                continue
+            src_raw = ws.get("source_cwd") or ws.get("cwd")
+            if not isinstance(src_raw, str) or not src_raw:
+                continue
+            src_cwd = validate_abs_path(src_raw, "source_cwd")
+            label = str(ws.get("source_workspace_id") or ws.get("repo") or f"ws-{idx}")
+
+            isolation = str(ws.get("source_isolation") or ws.get("isolation") or "").strip().lower()
+            is_managed_wt = isolation == "worktree"
+
+            ws_agents = ws.get("agents") if isinstance(ws.get("agents"), list) else []
+            if not is_managed_wt and ws_agents:
+                for row in ws_agents:
+                    if not isinstance(row, dict):
+                        continue
+                    aid_raw = row.get("old_agent_id")
+                    if not isinstance(aid_raw, str) or not aid_raw.strip():
+                        continue
+                    info = self._inspect_source_agent(validate_uuid(aid_raw, "old_agent_id"))
+                    nested_ws = info.get("workspace") if isinstance(info.get("workspace"), Mapping) else {}
+                    agent_iso = str(
+                        info.get("source_isolation")
+                        or info.get("isolation")
+                        or nested_ws.get("isolation")
+                        or nested_ws.get("source_isolation")
+                        or ""
+                    ).strip().lower()
+                    if agent_iso == "worktree" or info.get("worktree") is True:
+                        is_managed_wt = True
+                        break
+
+            if not is_managed_wt:
+                continue
+            managed_worktree_cwds.add(src_cwd)
+
+            if not ws_agents:
+                continue
+
+            exc_rec = ws_exclusions.get(src_cwd)
+            if isinstance(exc_rec, Mapping):
+                has_excluded = bool(exc_rec.get("has_excluded_files"))
+                sample = list(exc_rec.get("excluded_secret_sample") or ()) + list(exc_rec.get("excluded_gitignored_sample") or ())
+            else:
+                classified = filter_sync_tree(
+                    Path(src_cwd),
+                    self.policy,
+                    git_bin=self.cfg.tools.git_bin,
+                    allowed_abs_roots=(Path(self.cfg.source_root),),
+                )
+                sample = [str(item["path"]) for item in (classified.get("excluded_secret") or ())]
+                has_excluded = bool(sample)
+                if not has_excluded and (Path(src_cwd) / ".git").exists():
+                    ignored_all = _git_ls_ignored_in_repo(Path(src_cwd), git_bin=self.cfg.tools.git_bin)
+                    included_set = set(classified.get("included") or ())
+                    exc_ign = sorted(p for p in ignored_all if p not in included_set)
+                    if exc_ign:
+                        has_excluded = True
+                        sample = exc_ign[:5]
+
+            if has_excluded and not self.cfg.allow_archive_worktree_with_excluded:
+                preview = ", ".join(sample[:5]) or "excluded files"
+                raise TransferError(
+                    f"refusing to archive managed worktree workspace {label!r} ({src_cwd}) holding excluded file(s) "
+                    f"({preview}): archiving a source_isolation=worktree agent may delete the directory and lose "
+                    "excluded secrets/ignored files (pass --allow-archive-worktree-with-excluded to override)"
+                )
+        return managed_worktree_cwds
+
+    def _assert_source_cwds_survive_archive(
+        self,
+        manifest: Mapping[str, Any],
+        managed_worktree_cwds: set[str],
+    ) -> None:
+        """MED #5: Assert every source_cwd still exists after archiving source agents (unless managed teardown allowed)."""
+        workspaces = manifest.get("workspaces") if isinstance(manifest.get("workspaces"), list) else []
+        for ws in workspaces:
+            if not isinstance(ws, dict):
+                continue
+            src_raw = ws.get("source_cwd") or ws.get("cwd")
+            if not isinstance(src_raw, str) or not src_raw:
+                continue
+            src_cwd = validate_abs_path(src_raw, "source_cwd")
+            if not Path(src_cwd).is_dir():
+                if src_cwd in managed_worktree_cwds and self.cfg.allow_archive_worktree_with_excluded:
+                    continue
+                raise TransferError(
+                    f"source_cwd unexpectedly disappeared after archiving source agent(s): {src_cwd!r}"
+                )
 
     def stage_verify_retire_source(self) -> Tuple[str, Dict[str, Any]]:
         rebind_artifacts = self.ledger.get("stages", {}).get("rebind_labels_coord", {}).get("artifacts", {})
@@ -4595,11 +5381,14 @@ class TransferController:
                 )
             dest_labels_by_agent[new_id] = dst_labels
 
-        # 6.2 H3: Re-verify source quiescence AND workspace/transcript freshness BEFORE retiring source!
+        # 6.2 H3 + MED #3: Re-verify source quiescence, workspace/transcript freshness, AND destination refs BEFORE retiring!
         manifest = self._load_manifest()
         freshness_check = self._reverify_source_freshness_before_retire(manifest)
 
-        # 6.3 H1 + M4: Stamp source transfer/retirement labels and archive/retire source agents + ALWAYS read back!
+        # 6.2b MED #5: Refuse archiving managed worktree sources holding excluded files unless explicitly opted in.
+        managed_worktree_cwds = self._check_managed_worktree_retirement_safety(manifest)
+
+        # 6.3 H1 + M4 + L5: Stamp source transfer/retirement labels and archive/retire source agents + ALWAYS read back!
         retirement_labels_by_agent = {
             old_id: {
                 "ade.transferred_to": f"{self.cfg.dest_server_id}:{agent_map[old_id]}",
@@ -4608,6 +5397,8 @@ class TransferController:
             }
             for old_id in source_agent_ids
         }
+        stage6_entry = self.ledger["stages"]["verify_retire_source"]
+        prior_stage6_artifacts = dict(stage6_entry.get("artifacts") or {})
         retirement_receipt: Dict[str, Any]
         if self.cfg.tools.retire_cmd:
             retire_payload = {
@@ -4651,6 +5442,8 @@ class TransferController:
                 raise TransferError(
                     f"source retirement readback failed after --retire-cmd: {'; '.join(failures)}"
                 )
+            # MED #5: Assert source_cwd still exists after archiving unless explicitly allowed.
+            self._assert_source_cwds_survive_archive(manifest, managed_worktree_cwds)
             retirement_receipt = {
                 "method": "retire_cmd",
                 "retired_agents": source_agent_ids,
@@ -4658,22 +5451,45 @@ class TransferController:
                 "source_inventory_checks": verified_details,
             }
         elif self.cfg.retire_via_paseo_archive:
-            labeled_now: List[str] = []
-            archived_now: List[str] = []
+            # L5: Persist per-agent label & archive progress immediately so resume skips completed agents!
+            labeled_set = {
+                validate_uuid(str(x), "labeled agent_id")
+                for x in (prior_stage6_artifacts.get("labeled_agents") or ())
+                if isinstance(x, str) and x.strip()
+            }
+            archived_set = {
+                validate_uuid(str(x), "archived agent_id")
+                for x in (prior_stage6_artifacts.get("archived_agents") or ())
+                if isinstance(x, str) and x.strip()
+            }
             for old_id in source_agent_ids:
                 new_id = agent_map[old_id]
-                self._stamp_source_retirement_labels(old_id, new_id, self.cfg.dest_server_id)
-                labeled_now.append(old_id)
-                pre_state = _assess_source_retirement_state(self._inspect_source_agent(old_id))
-                if not pre_state["retired"]:
-                    aproc = run_tool(
-                        _command_argv(self.cfg.tools.paseo_bin, "agent", "archive", old_id),
-                        env=self.cfg.env,
-                    )
-                    if aproc.returncode != 0:
-                        err = _sanitize_error_snippet(aproc.stderr or aproc.stdout)
-                        raise TransferError(f"paseo agent archive failed for {old_id} (exit {aproc.returncode}): {err}")
-                    archived_now.append(old_id)
+                if old_id not in labeled_set:
+                    self._stamp_source_retirement_labels(old_id, new_id, self.cfg.dest_server_id)
+                    labeled_set.add(old_id)
+                    stage6_entry["artifacts"] = {
+                        **prior_stage6_artifacts,
+                        "labeled_agents": sorted(labeled_set),
+                        "archived_agents": sorted(archived_set),
+                    }
+                    self._persist()
+                if old_id not in archived_set:
+                    pre_state = _assess_source_retirement_state(self._inspect_source_agent(old_id))
+                    if not pre_state["retired"]:
+                        aproc = run_tool(
+                            _command_argv(self.cfg.tools.paseo_bin, "agent", "archive", old_id),
+                            env=self.cfg.env,
+                        )
+                        if aproc.returncode != 0:
+                            err = _sanitize_error_snippet(aproc.stderr or aproc.stdout)
+                            raise TransferError(f"paseo agent archive failed for {old_id} (exit {aproc.returncode}): {err}")
+                    archived_set.add(old_id)
+                    stage6_entry["artifacts"] = {
+                        **prior_stage6_artifacts,
+                        "labeled_agents": sorted(labeled_set),
+                        "archived_agents": sorted(archived_set),
+                    }
+                    self._persist()
             all_retired, verified_details, failures, source_labels_by_agent = self._verify_source_agents_retired(
                 source_agent_ids,
                 agent_map=agent_map,
@@ -4683,10 +5499,12 @@ class TransferController:
                 raise TransferError(
                     f"source retirement readback failed after paseo label+archive: {'; '.join(failures)}"
                 )
+            # MED #5: Assert source_cwd still exists after archiving unless explicitly allowed.
+            self._assert_source_cwds_survive_archive(manifest, managed_worktree_cwds)
             retirement_receipt = {
                 "method": "paseo_label_and_archive",
-                "labeled_agents": labeled_now,
-                "archived_agents": archived_now,
+                "labeled_agents": sorted(labeled_set),
+                "archived_agents": sorted(archived_set),
                 "retired_agents": source_agent_ids,
                 "source_inventory_checks": verified_details,
             }
@@ -4768,6 +5586,8 @@ class TransferController:
             "freshness_recheck": freshness_check,
             "source_retired": True,
             "retirement": retirement_receipt,
+            "labeled_agents": retirement_receipt.get("labeled_agents", source_agent_ids),
+            "archived_agents": retirement_receipt.get("archived_agents", source_agent_ids),
             "bidirectional_proof": bidirectional_proof,
             "send_guard": guard_checks,
         }
@@ -4784,6 +5604,17 @@ class TransferController:
             "rebind_labels_coord": self.stage_rebind_labels_coord,
             "verify_retire_source": self.stage_verify_retire_source,
         }
+        # HIGH #1: When entering --apply, NEVER carry dry-run stage artifacts or dry-run checkpoints forward!
+        if self.cfg.apply:
+            if isinstance(self.ledger.get("checkpoint"), dict) and self.ledger["checkpoint"].get("mode") == "dry-run":
+                self.ledger["checkpoint"] = {}
+            for st_name in STAGES:
+                st_entry = self.ledger["stages"][st_name]
+                if st_entry.get("status") == STAGE_STATUS_SKIPPED_DRY_RUN:
+                    st_entry["status"] = STAGE_STATUS_PENDING
+                    st_entry["artifacts"] = {}
+                    st_entry["summary"] = ""
+                    st_entry["error"] = None
         self.ledger["mode"] = "apply" if self.cfg.apply else "dry-run"
         self._persist()
 
@@ -4840,6 +5671,22 @@ def _add_tool_args(parser: argparse.ArgumentParser) -> None:
         "--retire-via-paseo-archive",
         action="store_true",
         help="Stamp retirement labels and archive live source agents via `paseo` in Stage 6 when --retire-cmd is omitted",
+    )
+    parser.add_argument(
+        "--allow-nonempty-dest",
+        action="store_true",
+        help="Explicitly allow copying/rsyncing into a pre-populated destination workspace (with rsync --delete)",
+    )
+    parser.add_argument(
+        "--allow-archive-worktree-with-excluded",
+        action="store_true",
+        help="Explicitly allow archiving a source_isolation=worktree agent whose workspace holds excluded secret/ignored files",
+    )
+    parser.add_argument(
+        "--quiet-timeout",
+        type=int,
+        default=QUIET_TIMEOUT_S,
+        help=f"Timeout in seconds for `ade-tell-all-local quiet` (default: {QUIET_TIMEOUT_S})",
     )
     parser.add_argument("--fleet-config", default=None, help="Path to config/fleet.toml")
     parser.add_argument("--secret-deny-policy", default=None, help="Path to config/secret_deny_policy.json")
@@ -4936,6 +5783,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_stage_tx.add_argument("--session-id", required=True, help="Claude session ID")
     p_stage_tx.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
+    p_check_empty = sub.add_parser(
+        "check-dest-empty",
+        help="Read-only check verifying destination workspace paths are absent or empty directories",
+    )
+    p_check_empty.add_argument("--path", action="append", default=[], help="Absolute destination directory path to check")
+    p_check_empty.add_argument("--paths-stdin", action="store_true", help="Read JSON {\"paths\": [...]} from stdin")
+    p_check_empty.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    p_hash_files = sub.add_parser(
+        "hash-files",
+        help="Read-only O_NOFOLLOW content/symlink hash reader for cross-host parity checks",
+    )
+    p_hash_files.add_argument("--root", type=Path, required=True, help="Absolute root directory")
+    p_hash_files.add_argument("--paths-stdin", action="store_true", help="Read JSON {\"paths\": [...]} relative paths from stdin")
+    p_hash_files.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
     return parser
 
 
@@ -5019,6 +5882,10 @@ def _resolve_config_from_args(
                     f"resume mismatch for {key}: ledger has {existing_ledger.get(key)!r}, argument has {actual!r}"
                 )
 
+    quiet_timeout_raw = getattr(args, "quiet_timeout", QUIET_TIMEOUT_S)
+    if not isinstance(quiet_timeout_raw, int) or quiet_timeout_raw <= 0:
+        raise TransferValidationError(f"--quiet-timeout must be a positive integer, got {quiet_timeout_raw!r}")
+
     tools = resolve_tool_paths(args, env=env)
     leads = tuple(validate_uuid(x, "--lead") for x in (args.lead or ()))
     caller_agent_id = _capture_caller_agent_id(env)
@@ -5048,6 +5915,9 @@ def _resolve_config_from_args(
         local_dest=bool(getattr(args, "local_dest", False)),
         retire_via_paseo_archive=bool(getattr(args, "retire_via_paseo_archive", False)),
         importer_handles_transcripts=bool(getattr(args, "importer_handles_transcripts", False)),
+        allow_nonempty_dest=bool(getattr(args, "allow_nonempty_dest", False)),
+        allow_archive_worktree_with_excluded=bool(getattr(args, "allow_archive_worktree_with_excluded", False)),
+        quiet_timeout_s=quiet_timeout_raw,
         caller_agent_id=caller_agent_id,
         env=env,
     )
@@ -5190,6 +6060,56 @@ def _cmd_stage_transcript(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_check_dest_empty(args: argparse.Namespace) -> int:
+    paths: List[str] = [validate_abs_path(p, "--path") for p in (args.path or ())]
+    if args.paths_stdin:
+        raw = sys.stdin.read(4 * 1024 * 1024 + 1)
+        if len(raw) > 4 * 1024 * 1024:
+            raise TransferValidationError("paths JSON on stdin exceeds 4 MiB limit")
+        try:
+            doc = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise TransferValidationError(f"invalid paths JSON on stdin: {exc}") from exc
+        raw_paths = doc.get("paths") if isinstance(doc, dict) else None
+        if not isinstance(raw_paths, list) or not all(isinstance(p, str) and p for p in raw_paths):
+            raise TransferValidationError("check-dest-empty stdin JSON must contain a 'paths' list of strings")
+        paths.extend(validate_abs_path(p, "path") for p in raw_paths)
+    if not paths:
+        raise TransferValidationError("check-dest-empty requires --path or --paths-stdin")
+    results = [_inspect_local_dest_empty_or_absent(Path(p), label="destination workspace") for p in paths]
+    payload = {"ok": all(r["empty"] for r in results), "results": results}
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True))
+    else:
+        for r in results:
+            print(f"{r['path']}: {r['status']} (entries={r['entry_count']})")
+    return EXIT_OK
+
+
+def _cmd_hash_files(args: argparse.Namespace) -> int:
+    root = Path(validate_abs_path(str(args.root), "--root"))
+    paths: List[str] = []
+    if args.paths_stdin:
+        raw = sys.stdin.read(4 * 1024 * 1024 + 1)
+        if len(raw) > 4 * 1024 * 1024:
+            raise TransferValidationError("paths JSON on stdin exceeds 4 MiB limit")
+        try:
+            doc = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise TransferValidationError(f"invalid paths JSON on stdin: {exc}") from exc
+        raw_paths = doc.get("paths") if isinstance(doc, dict) else None
+        if not isinstance(raw_paths, list) or not all(isinstance(p, str) and p for p in raw_paths):
+            raise TransferValidationError("hash-files stdin JSON must contain a 'paths' list of strings")
+        paths = list(raw_paths)
+    entries = hash_relative_entries(root, paths)
+    payload = {"ok": True, "root": str(root), "entries": entries}
+    if args.json:
+        print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True))
+    else:
+        print(f"hash-files: hashed {len(entries)} entries under {root}")
+    return EXIT_OK
+
+
 def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str]] = None) -> int:
     parser = build_parser()
     try:
@@ -5206,6 +6126,12 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
 
         if args.command == "stage-transcript":
             return _cmd_stage_transcript(args)
+
+        if args.command == "check-dest-empty":
+            return _cmd_check_dest_empty(args)
+
+        if args.command == "hash-files":
+            return _cmd_hash_files(args)
 
         if args.command == "status":
             if args.ledger is not None:
@@ -5226,8 +6152,8 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
             cfg = _resolve_config_from_args(args, apply=False, env=env)
             plan = build_transfer_plan(cfg)
             if getattr(args, "write_ledger", False):
-                with transfer_lock(cfg.state_dir, cfg.transfer_id):
-                    lpath = ledger_path_for(cfg.state_dir, cfg.transfer_id)
+                lpath = ledger_path_for(cfg.state_dir, cfg.transfer_id)
+                with transfer_lock_for_ledger(lpath):
                     ledger = init_ledger(
                         transfer_id=cfg.transfer_id,
                         repo=cfg.repo,
@@ -5250,26 +6176,29 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
             return EXIT_OK
 
         # command == "run"
-        existing_ledger: Optional[Dict[str, Any]] = None
-        explicit_ledger_path: Optional[Path] = None
+        # L3: Acquire flock derived from the resolved ledger path FIRST, BEFORE calling load_ledger!
+        apply_mode = bool(args.apply)
         if args.ledger is not None:
-            explicit_ledger_path = Path(validate_abs_path(str(args.ledger), "--ledger"))
-            existing_ledger = load_ledger(explicit_ledger_path)
-            if args.state_dir is None:
-                args.state_dir = explicit_ledger_path.parent
+            lpath = Path(validate_abs_path(str(args.ledger), "--ledger"))
+            with transfer_lock_for_ledger(lpath):
+                existing_ledger = load_ledger(lpath)
+                if args.state_dir is None:
+                    args.state_dir = lpath.parent
+                cfg = _resolve_config_from_args(args, existing_ledger=existing_ledger, apply=apply_mode, env=env)
+                controller = TransferController(cfg, lpath, existing_ledger)
+                result = controller.run_all()
         elif args.resume:
             sdir = args.state_dir if args.state_dir is not None else default_state_dir(env)
-            explicit_ledger_path = ledger_path_for(sdir, args.resume)
-            existing_ledger = load_ledger(explicit_ledger_path)
-
-        apply_mode = bool(args.apply)
-        cfg = _resolve_config_from_args(args, existing_ledger=existing_ledger, apply=apply_mode, env=env)
-        lpath = explicit_ledger_path if explicit_ledger_path is not None else ledger_path_for(cfg.state_dir, cfg.transfer_id)
-
-        with transfer_lock(cfg.state_dir, cfg.transfer_id):
-            if existing_ledger is not None:
-                ledger = existing_ledger
-            else:
+            lpath = ledger_path_for(sdir, args.resume)
+            with transfer_lock_for_ledger(lpath):
+                existing_ledger = load_ledger(lpath)
+                cfg = _resolve_config_from_args(args, existing_ledger=existing_ledger, apply=apply_mode, env=env)
+                controller = TransferController(cfg, lpath, existing_ledger)
+                result = controller.run_all()
+        else:
+            cfg = _resolve_config_from_args(args, existing_ledger=None, apply=apply_mode, env=env)
+            lpath = ledger_path_for(cfg.state_dir, cfg.transfer_id)
+            with transfer_lock_for_ledger(lpath):
                 ledger = init_ledger(
                     transfer_id=cfg.transfer_id,
                     repo=cfg.repo,
@@ -5282,13 +6211,14 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
                     mode="apply" if apply_mode else "dry-run",
                 )
                 create_new_ledger(lpath, ledger, force=False)
-            controller = TransferController(cfg, lpath, ledger)
-            result = controller.run_all()
-            if args.json:
-                print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
-            else:
-                print(_format_status_human(result))
-            return EXIT_OK
+                controller = TransferController(cfg, lpath, ledger)
+                result = controller.run_all()
+
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
+        else:
+            print(_format_status_human(result))
+        return EXIT_OK
     except TransferLockError as exc:
         print(f"ade-transfer: {exc}", file=sys.stderr)
         return EXIT_LOCKED
