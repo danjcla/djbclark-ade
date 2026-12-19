@@ -1498,3 +1498,41 @@ def test_files_claim_non_overlap_failure_still_keeps_worktree_and_exits_5(tmp_pa
     assert (env["root"] / "proj-keep-slice-wt").exists()
     assert git("branch", "--list", "keep-slice", cwd=co) != ""
 
+
+def test_new_worktree_without_files_succeeds_beside_corrupt_claim_file(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["master"], "master"))
+    state_dir = tmp_path / "ade-state"
+    claims_dir = state_dir / "claims"
+    claims_dir.mkdir(parents=True, exist_ok=True)
+    (claims_dir / "broken.json").write_text("{trunc", encoding="utf-8")
+    (claims_dir / "my claim.json").write_text("{}", encoding="utf-8")
+
+    real_claims = ROOT / "bin" / "ade_claims.py"
+    run_env = {**caller_env(), "ADE_STATE_DIR": str(state_dir)}
+    env["root"].mkdir(exist_ok=True)
+
+    r = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "--repo",
+            str(co),
+            "--name",
+            "t1",
+            "--ownerless",
+            "--root",
+            str(env["root"]),
+            "--claims-bin",
+            str(real_claims),
+        ],
+        capture_output=True,
+        text=True,
+        env=run_env,
+    )
+    assert r.returncode == 0, r.stderr
+    j = json.loads(r.stdout)
+    assert j["claim_id"]
+    assert Path(j["path"]).is_dir()
+    assert (claims_dir / f"{j['claim_id']}.json").is_file()
+
+

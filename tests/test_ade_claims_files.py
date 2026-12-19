@@ -588,3 +588,220 @@ def test_check_cli_human_and_json_modes(tmp_path: Path) -> None:
     # Files overlapping existing shared -> exit 5
     r_sh = _run_cli("check", "--path", str(wt), "--files", "changelog.d/foo.md")
     assert r_sh.returncode == ade_claims.EXIT_FILES_CLAIMED == 5
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression tests for adversary findings (strict-read scope, glob syntax,
+#    Unicode NFC/NFD, fail-closed stored invalid patterns, create_claim norm)
+# ---------------------------------------------------------------------------
+
+
+def test_new_without_files_succeeds_beside_corrupt_and_stray_claim_files(tmp_path: Path) -> None:
+    origin = "https://github.com/frdminc/djbclark-ade.git"
+    wt1 = _make_repo(tmp_path / "wt1", origin=origin, branch="b1")
+    wt2 = _make_repo(tmp_path / "wt2", origin=origin, branch="b2")
+    cdir = ade_claims.claims_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "broken.json").write_text("{trunc", encoding="utf-8")
+    (cdir / "my claim.json").write_text("{}", encoding="utf-8")
+
+    # Ordinary `new` without --files/--shared must stay lenient and succeed.
+    r_ok = _run_cli("new", "--id", "c-nofiles", "--path", str(wt1), "--owner-agent", AGENT_A)
+    assert r_ok.returncode == 0, r_ok.stderr
+    saved = ade_claims.read_claim("c-nofiles")
+    assert saved is not None and saved["state"] == "active"
+
+    # `new` WITH --files must still fail closed (exit 2) beside corrupt/stray claim files.
+    r_fail = _run_cli("new", "--id", "c-withfiles", "--path", str(wt2), "--owner-agent", AGENT_A, "--files", "bin/a.py")
+    assert r_fail.returncode == 2
+    assert ade_claims.read_claim("c-withfiles") is None
+
+
+def test_set_state_active_strict_only_when_claim_has_files(tmp_path: Path) -> None:
+    origin = "https://github.com/frdminc/djbclark-ade.git"
+    wt1 = _make_repo(tmp_path / "wt1", origin=origin, branch="b1")
+    wt2 = _make_repo(tmp_path / "wt2", origin=origin, branch="b2")
+
+    c_no = ade_claims.make_claim(
+        id="c-no", path=wt1, branch="b1", base_sha="a" * 40, repo_origin=origin, owner_agent=AGENT_A, owner_record=AGENT_A
+    )
+    c_yes = ade_claims.make_claim(
+        id="c-yes",
+        path=wt2,
+        branch="b2",
+        base_sha="a" * 40,
+        repo_origin=origin,
+        owner_agent=AGENT_A,
+        owner_record=AGENT_A,
+        files=["bin/a.py"],
+    )
+    ade_claims.create_claim(c_no)
+    ade_claims.create_claim(c_yes)
+    assert ade_claims.set_state("c-no", "released") is not None
+    assert ade_claims.set_state("c-yes", "released") is not None
+
+    (ade_claims.claims_dir() / "broken.json").write_text("{trunc", encoding="utf-8")
+
+    # Reactivating a claim without files/shared stays lenient and succeeds.
+    reactivated = ade_claims.set_state("c-no", "active")
+    assert reactivated is not None and reactivated["state"] == "active"
+
+    # Reactivating a claim WITH files/shared still fails closed with ClaimsUnreadableError.
+    with pytest.raises(ade_claims.ClaimsUnreadableError):
+        ade_claims.set_state("c-yes", "active")
+    assert ade_claims.read_claim("c-yes")["state"] == "released"
+
+
+@pytest.mark.parametrize(
+    "bad_pattern",
+    [
+        "bin/{a,b}.py",
+        "src/**/*.{ts,tsx}",
+        "bin/{a.py",
+        "bin/a}.py",
+        "!src/a.py",
+        "!*.py",
+        "a\\b.py",
+        "src\\a.py",
+        "src/**.py",
+        "src/a**b.py",
+        "src/a**.py",
+        "src/**a.py",
+        "src/***/a.py",
+        "src/a.py ",
+        " src/a.py",
+        "\tsrc/a.py",
+        "src/a.py\t",
+        " ",
+    ],
+)
+def test_normalize_file_pattern_refuses_unsupported_glob_syntax_and_whitespace(bad_pattern: str) -> None:
+    with pytest.raises(ValueError):
+        ade_claims.normalize_file_pattern(bad_pattern)
+
+
+def test_cli_refuses_unsupported_glob_syntax_exit_2(tmp_path: Path) -> None:
+    wt = _make_repo(tmp_path / "wt", origin="https://github.com/frdminc/djbclark-ade.git")
+    for bad in ("bin/{a,b}.py", "src/**.py", "!src/a.py", "src/a.py ", "a\\b.py"):
+        r_chk = _run_cli("check", "--path", str(wt), "--files", bad)
+        assert r_chk.returncode == 2, (bad, r_chk.stdout, r_chk.stderr)
+        r_new = _run_cli("new", "--id", "c-bad", "--path", str(wt), "--owner-agent", AGENT_A, "--files", bad)
+        assert r_new.returncode == 2, (bad, r_new.stdout, r_new.stderr)
+        assert ade_claims.read_claim("c-bad") is None
+
+
+def test_unicode_nfc_nfd_normalization_overlaps(tmp_path: Path) -> None:
+    nfc = "caf\u00e9.py"
+    nfd = "cafe\u0301.py"
+    assert nfc != nfd
+    assert ade_claims.normalize_file_pattern(nfd) == nfc
+    assert ade_claims.patterns_overlap(nfc, nfd) is True
+    assert ade_claims.patterns_overlap(nfd, nfc) is True
+    assert ade_claims.patterns_overlap("CAF\u00c9.py", nfd) is True
+
+    origin = "https://github.com/frdminc/djbclark-ade.git"
+    wt1 = _make_repo(tmp_path / "wt1", origin=origin, branch="b1")
+    wt2 = _make_repo(tmp_path / "wt2", origin=origin, branch="b2")
+    r1 = _run_cli("new", "--id", "c-nfc", "--path", str(wt1), "--owner-agent", AGENT_A, "--files", nfc)
+    assert r1.returncode == 0, r1.stderr
+    r2 = _run_cli("new", "--id", "c-nfd", "--path", str(wt2), "--owner-agent", AGENT_B, "--files", nfd)
+    assert r2.returncode == ade_claims.EXIT_FILES_CLAIMED == 5
+    assert ade_claims.read_claim("c-nfd") is None
+
+
+@pytest.mark.parametrize(
+    "bad_stored",
+    [
+        "/abs/bin/a.py",
+        "bin//a.py/..",
+        "bin/{a,b}.py",
+        "!bin/a.py",
+    ],
+)
+def test_stored_record_with_invalid_pattern_fails_closed(tmp_path: Path, bad_stored: str) -> None:
+    origin = "https://github.com/frdminc/djbclark-ade.git"
+    wt1 = _make_repo(tmp_path / "wt1", origin=origin, branch="b1")
+    wt2 = _make_repo(tmp_path / "wt2", origin=origin, branch="b2")
+
+    cdir = ade_claims.claims_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "bad-stored.json").write_text(
+        json.dumps(
+            {
+                "v": 1,
+                "id": "bad-stored",
+                "path": str(wt1),
+                "repo_origin": origin,
+                "branch": "b1",
+                "owner": {"agent": AGENT_A, "record": AGENT_A, "session": None, "model": ""},
+                "state": "active",
+                "files": [bad_stored],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    r_new = _run_cli("new", "--id", "c-blocked", "--path", str(wt2), "--owner-agent", AGENT_B, "--files", "bin/a.py")
+    assert r_new.returncode == ade_claims.EXIT_FILES_CLAIMED == 5, (bad_stored, r_new.stdout, r_new.stderr)
+    assert "bad-stored" in r_new.stderr
+    assert bad_stored in r_new.stderr
+    assert ade_claims.read_claim("c-blocked") is None
+
+    r_chk = _run_cli("check", "--path", str(wt2), "--files", "docs/unrelated.md", "--json")
+    assert r_chk.returncode == ade_claims.EXIT_FILES_CLAIMED == 5
+    payload = json.loads(r_chk.stdout)
+    assert payload["ok"] is False
+    assert payload["conflicts"][0]["claim_id"] == "bad-stored"
+    assert bad_stored in payload["conflicts"][0]["pair"][1]
+
+
+def test_create_claim_library_api_normalizes_and_rejects_invalid_patterns(tmp_path: Path) -> None:
+    origin = "https://github.com/frdminc/djbclark-ade.git"
+    wt1 = _make_repo(tmp_path / "wt1", origin=origin, branch="b1")
+    wt2 = _make_repo(tmp_path / "wt2", origin=origin, branch="b2")
+
+    raw_valid = {
+        "v": 1,
+        "id": "lib-norm",
+        "path": str(wt1),
+        "repo_origin": origin,
+        "branch": "b1",
+        "base_sha": "a" * 40,
+        "owner": {"record": AGENT_A, "session": None, "agent": AGENT_A, "model": ""},
+        "allow": [],
+        "role": "worker",
+        "state": "active",
+        "files": ["./bin//a.py", "cafe\u0301.py"],
+        "shared": ["./changelog.d//*.md"],
+    }
+    ade_claims.create_claim(raw_valid)
+    saved = json.loads((ade_claims.claims_dir() / "lib-norm.json").read_text(encoding="utf-8"))
+    assert saved["files"] == ["bin/a.py", "caf\u00e9.py"]
+    assert saved["shared"] == ["changelog.d/*.md"]
+
+    for idx, bad_fields in enumerate(
+        [
+            {"files": ["/abs/bin/a.py"]},
+            {"files": ["bin/{a,b}.py"]},
+            {"shared": ["!changelog.d/*"]},
+            {"files": "bin/a.py"},
+        ]
+    ):
+        cid = f"lib-bad-{idx}"
+        bad_claim = {
+            "v": 1,
+            "id": cid,
+            "path": str(wt2),
+            "repo_origin": origin,
+            "branch": "b2",
+            "base_sha": "a" * 40,
+            "owner": {"record": AGENT_B, "session": None, "agent": AGENT_B, "model": ""},
+            "allow": [],
+            "role": "worker",
+            "state": "active",
+            **bad_fields,
+        }
+        with pytest.raises(ValueError):
+            ade_claims.create_claim(bad_claim)
+        assert ade_claims.read_claim(cid) is None
+

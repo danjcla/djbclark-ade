@@ -408,13 +408,29 @@ def create_claim(claim: dict[str, Any], pointer_for: Optional[str | os.PathLike[
     if marker is not None:
         claim = {**claim, "coordination": marker, "expires_at": None}
     target = claim_file(str(claim.get("id") or ""))
-    raw_files = claim.get("files") if isinstance(claim.get("files"), list) else []
-    raw_shared = claim.get("shared") if isinstance(claim.get("shared"), list) else []
+    raw_files_field = claim.get("files")
+    raw_shared_field = claim.get("shared")
+    if raw_files_field is not None and not isinstance(raw_files_field, list):
+        raise ValueError(f"invalid files field {raw_files_field!r}: expected list of patterns")
+    if raw_shared_field is not None and not isinstance(raw_shared_field, list):
+        raise ValueError(f"invalid shared field {raw_shared_field!r}: expected list of patterns")
+    raw_files = [normalize_file_pattern(p) for p in (raw_files_field or [])]
+    raw_shared = [normalize_file_pattern(p) for p in (raw_shared_field or [])]
     has_files = bool(raw_files or raw_shared)
+    if raw_files_field is not None or raw_shared_field is not None:
+        claim = {**claim}
+        if raw_files:
+            claim["files"] = raw_files
+        else:
+            claim.pop("files", None)
+        if raw_shared:
+            claim["shared"] = raw_shared
+        else:
+            claim.pop("shared", None)
     with _claims_lock():
         if target.exists():
             raise ClaimExists(f"claim {claim.get('id')!r} already exists ({target})")
-        active = list_claims("active", strict=True)
+        active = list_claims("active", strict=has_files)
         mine = _owner_keys(claim)
         older: list[str] = []
         for c in active:
@@ -791,7 +807,10 @@ def set_state(claim_id: str, state: str) -> Optional[dict[str, Any]]:
         if c is None:
             return None
         if state == "active":
-            active = list_claims("active", strict=True)
+            c_files = c.get("files") if isinstance(c.get("files"), list) else []
+            c_shared = c.get("shared") if isinstance(c.get("shared"), list) else []
+            has_files = bool(c_files or c_shared)
+            active = list_claims("active", strict=has_files)
             mine = _owner_keys(c)
             older: list[str] = []
             for o in active:
@@ -800,9 +819,7 @@ def set_state(claim_id: str, state: str) -> Optional[dict[str, Any]]:
                         older.append(str(o.get("id")))
                     else:
                         raise PathClaimed(f"{c.get('path')} is already claimed by {o.get('id')!r} ({owner_label(o)})")
-            c_files = c.get("files") if isinstance(c.get("files"), list) else []
-            c_shared = c.get("shared") if isinstance(c.get("shared"), list) else []
-            if c_files or c_shared:
+            if has_files:
                 conflicts = check_file_overlaps(
                     c_files,
                     c_shared,
@@ -1336,21 +1353,47 @@ _GIT_READ_SAFE = ("-c", "core.fsmonitor=", "-c", "core.fsmonitorHook=")
 _MAX_SYMLINK_HOPS = 16
 
 
+def _fold_path(value: str) -> str:
+    """Unicode NFC-normalized casefold for case- and normalization-insensitive path comparison."""
+    import unicodedata
+
+    return unicodedata.normalize("NFC", value).casefold()
+
+
 def normalize_file_pattern(raw: Any) -> str:
     """Normalize a repo-relative POSIX path or glob (docs/parallel-dev.md IV.2.b):
-    drop leading `./` and repeated `/`, preserve a trailing `/` (subtree), refuse empty strings,
-    control characters, absolute paths, and `..` segments."""
+    NFC-normalize Unicode, drop leading `./` and repeated `/`, preserve a trailing `/` (subtree),
+    and refuse empty strings, control characters, leading/trailing whitespace, leading `!` negation,
+    brace globs (`{...}`), backslashes (`\\`), absolute paths, `..` segments, and `**` inside a
+    segment."""
+    import unicodedata
+
     if not isinstance(raw, str):
         raise ValueError(f"invalid file pattern {raw!r}: expected string")
     if not raw or "\0" in raw or "\n" in raw or "\r" in raw:
         raise ValueError(f"invalid file pattern {raw!r}: empty or contains control characters")
-    if raw.startswith("/"):
+    if raw != raw.strip():
+        raise ValueError(f"invalid file pattern {raw!r}: leading or trailing whitespace is not allowed")
+    norm_raw = unicodedata.normalize("NFC", raw)
+    if norm_raw.startswith("!"):
+        raise ValueError(f"invalid file pattern {raw!r}: negation patterns ('!') are not supported")
+    if "{" in norm_raw or "}" in norm_raw:
+        raise ValueError(
+            f"invalid file pattern {raw!r}: brace globs ('{{...}}') are not supported; pass separate patterns"
+        )
+    if "\\" in norm_raw:
+        raise ValueError(f"invalid file pattern {raw!r}: backslashes are not allowed; use POSIX '/' separators")
+    if norm_raw.startswith("/"):
         raise ValueError(f"invalid file pattern {raw!r}: absolute paths are not allowed")
-    trailing_slash = raw.endswith("/")
-    raw_parts = raw.split("/")
+    trailing_slash = norm_raw.endswith("/")
+    raw_parts = norm_raw.split("/")
     for seg in raw_parts:
         if seg == "..":
             raise ValueError(f"invalid file pattern {raw!r}: '..' segments are not allowed")
+        if "**" in seg and seg != "**":
+            raise ValueError(
+                f"invalid file pattern {raw!r}: '**' must be a full path segment (e.g. 'src/**/*.py', not 'src/**.py')"
+            )
     cleaned = [seg for seg in raw_parts if seg and seg != "."]
     if not cleaned:
         raise ValueError(f"invalid file pattern {raw!r}: pattern resolves to empty path")
@@ -1371,11 +1414,11 @@ def _is_wildcard_segment(seg: str) -> bool:
 
 
 def _pattern_matches_path(pat_segs: Sequence[str], path_segs: Sequence[str]) -> bool:
-    """Exact glob match of `pat_segs` against a concrete path `path_segs` (case-folded, `**` = 0+ segments)."""
+    """Exact glob match of `pat_segs` against a concrete path `path_segs` (NFC + case-folded, `**` = 0+ segments)."""
     import fnmatch
 
-    p_fold = [s.casefold() for s in pat_segs]
-    s_fold = [s.casefold() for s in path_segs]
+    p_fold = [_fold_path(s) for s in pat_segs]
+    s_fold = [_fold_path(s) for s in path_segs]
     lp, ls = len(p_fold), len(s_fold)
     memo: dict[tuple[int, int], bool] = {}
 
@@ -1412,8 +1455,8 @@ def _segments_overlap(segs_a: Sequence[str], segs_b: Sequence[str]) -> bool:
             return True
         if i >= la or i >= lb:
             return la == lb
-        sa = segs_a[i].casefold()
-        sb = segs_b[i].casefold()
+        sa = _fold_path(segs_a[i])
+        sb = _fold_path(segs_b[i])
         wa = _is_wildcard_segment(sa)
         wb = _is_wildcard_segment(sb)
         if not wa and not wb:
@@ -1468,7 +1511,7 @@ def _git_tracked_symlinks(repo_root: Optional[Path]) -> tuple[dict[str, tuple[st
         norm_p = path.strip("/")
         if not norm_p:
             continue
-        pf = norm_p.casefold()
+        pf = _fold_path(norm_p)
         all_folded.add(pf)
         if mode == "120000":
             raw_links[norm_p] = (oid, "")
@@ -1477,7 +1520,7 @@ def _git_tracked_symlinks(repo_root: Optional[Path]) -> tuple[dict[str, tuple[st
 
     # Read blob contents for tracked symlinks (works even without working-tree checkout).
     direct_targets: dict[str, tuple[Optional[str], bool]] = {}
-    folded_to_link = {k.casefold(): k for k in raw_links}
+    folded_to_link = {_fold_path(k): k for k in raw_links}
     for link, (oid, _) in raw_links.items():
         brc, target = _run_git([*_GIT_READ_SAFE, "-C", str(repo_root), "cat-file", "blob", oid], env_extra=env_drop)
         if brc != 0:
@@ -1492,7 +1535,7 @@ def _git_tracked_symlinks(repo_root: Optional[Path]) -> tuple[dict[str, tuple[st
                 if (repo_root / link).is_dir():
                     dir_hint = True
         if not dir_hint and resolved:
-            prefix = resolved.casefold() + "/"
+            prefix = _fold_path(resolved) + "/"
             if any(p.startswith(prefix) for p in all_folded):
                 dir_hint = True
             else:
@@ -1505,7 +1548,7 @@ def _git_tracked_symlinks(repo_root: Optional[Path]) -> tuple[dict[str, tuple[st
     symlinks_map: dict[str, tuple[str, bool]] = {}
     for link in raw_links:
         cur = link
-        visited = {cur.casefold()}
+        visited = {_fold_path(cur)}
         is_dir = False
         final_target = ""
         for _ in range(_MAX_SYMLINK_HOPS):
@@ -1516,14 +1559,14 @@ def _git_tracked_symlinks(repo_root: Optional[Path]) -> tuple[dict[str, tuple[st
                 final_target = ""
                 break
             final_target = resolved
-            nxt = folded_to_link.get(resolved.casefold())
+            nxt = folded_to_link.get(_fold_path(resolved))
             if nxt is None:
                 break
-            if nxt.casefold() in visited:
+            if _fold_path(nxt) in visited:
                 # Cycle: treat as unresolvable symlinked dir so crossing it is refused.
                 is_dir = True
                 break
-            visited.add(nxt.casefold())
+            visited.add(_fold_path(nxt))
             cur = nxt
         symlinks_map[link] = (final_target, is_dir)
 
@@ -1583,9 +1626,9 @@ def expand_file_pattern(
                 raise ValueError(f"file pattern {raw!r} crosses symlink {link!r}")
 
     if is_literal:
-        nf = norm.casefold()
+        nf = _fold_path(norm)
         for link, (target, is_dir) in sym_map.items():
-            if link.casefold() == nf and not is_dir and target:
+            if _fold_path(link) == nf and not is_dir and target:
                 return norm, [target]
         # Treat CLAUDE.md as AGENTS.md unless the repo explicitly tracks CLAUDE.md as a regular file.
         if nf == "claude.md" and "claude.md" not in reg_folded and symlinks is None:
@@ -1635,6 +1678,15 @@ def _safe_expand_existing(
                 raw, repo_root=repo_root, symlinks=symlinks, strict_fs=False, _tracked_cache=tracked_cache
             )
         except ValueError:
+            # Fail closed: an unparseable stored pattern overlaps everything and preserves the
+            # offending pattern text in the conflict report.
+            esc = _esc(raw)
+            label = (
+                f"{esc!r} (invalid stored pattern)"
+                if not raw or raw != raw.strip()
+                else f"{esc} (invalid stored pattern)"
+            )
+            out.append((label, [["**"]]))
             continue
         out.append((disp, [_pattern_segments(e) for e in exp]))
     return out
