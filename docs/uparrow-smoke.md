@@ -19,8 +19,8 @@ ade-uparrow-smoke run --host NAME [--peer-host URL --self-url URL] [--quick] [--
 
 | Exit | Meaning |
 |---|---|
-| 0 | every case that ran was delivered with no click, and the final `ade-queue-age` scan shows 0 `held-idle` and 0 `stuck-idle` |
-| 1 | a case was not delivered, a case failed to set up, or the scan found a `held-idle` or `stuck-idle` item |
+| 0 | case `c` ran and every case that ran was delivered with no click, and the final `ade-queue-age` scan shows 0 `held-idle` and 0 `stuck-idle` |
+| 1 | case `c` was skipped, a case was not delivered, a case failed to set up, or the scan found a `held-idle` or `stuck-idle` item |
 | 2 | usage error (nothing started) |
 | 3 | fail closed: the daemon is unreadable (`paseo daemon status --json`) or the scratch agent could not start |
 
@@ -41,7 +41,7 @@ another agent also fails the gate (that is the point: nobody should need to clic
 |---|---|---|---|
 | `a` | `peer_idle` | a peer message to an idle agent drains by itself (`idle_drain`) | pass |
 | `b` | `peer_long_class1` | a Class 1 peer message during a long turn (many separate `sleep 20` tool calls, so tool boundaries exist) soft-steers at about 120 s (`soft_steer`) | pass |
-| `c` | `sourceless_after_stop` | a send with no `PASEO_AGENT_ID` (a script or launchd job), marked through `ade_send_origin`, queued during a long turn that is then Stopped, drains once the agent is idle | **fail** (held as a human prompt) |
+| `c` | `sourceless_after_stop` | a send with no `PASEO_AGENT_ID` (a script or launchd job), marked through `ade_send_origin`, queued during a long turn that is then Stopped, drains once the agent is idle | **skip** (system origin unavailable, exit 1) |
 | `d` | `human_after_stop` | a human-source prompt (no origin at all) queued during a long turn that is then Stopped drains once idle: the operator's "everything auto-drains" | **fail** (held until the GUI click) |
 | `e` | `peer_long_class3` | a Class 3 peer item during a long turn soft-steers at about 600 s (skipped by `--quick`) | fail (queue-only) |
 | `f` | `cross_host` | a cross-host peer item, sent with an explicit `--delivery-class 1`, is promoted (needs `--peer-host` and `--self-url`; skipped otherwise; not verifiable until a Fork 15 pair exists) | fail (queue-only) |
@@ -82,17 +82,25 @@ A rollout gate should require `exit == 0`, `daemon.systemMessageOrigin == true`,
 `bin/ade_send_origin.py` decides whether a send may be marked as a non-human `system` origin. Fork 15's `paseo send --origin LABEL`
 (`PASEO_SEND_ORIGIN`) queues the item, never Stop-holds it, drains it on idle and does not un-archive its target. The helper:
 
+- **Client compatibility:** `[messaging].system_origin_hosts` in `config/ade.toml` is empty by default. Add the target's exact
+  `--host` or `PASEO_HOST` selector, or the machine's short lowercase hostname for a local send. Enable a host only after
+  every client that connects to its daemon (desktop, mobile, and web) runs a build whose validator accepts
+  `sender.kind="system"`, or after Paseo gates system items on client capability. Without this, an older client can reject
+  both `agent.queue.sync.response` and `agent.queue.update` and hide the queue. ADE leaves registry-routed `--server` sends
+  unmarked automatically because those sends can target a different daemon.
+  `ADE_SYSTEM_ORIGIN=on|off` overrides the allowlist for tests. The daemon probe is still required, and
+  `ADE_SEND_ORIGIN_OFF=1` takes precedence.
 - **Feature detection without `--help`** (home rule 6): `paseo [--host H] daemon status --json` must report `features.systemMessageOrigin: true`.
   The verdict is memoised per process and cached on disk (`$ADE_STATE_DIR/send-origin/capability.json`, 0600, atomic; 60 s for either verdict, in memory too; keyed by the paseo binary, host and
   `PASEO_HOME`/`PASEO_HOST`), because the probe takes about 4 s. The host is read from `--host` / `--host=URL` anywhere in the send argv.
-- **Silent fallback:** on an older daemon, an unreadable status, a bad label or any error it returns the environment unchanged, so the send goes
+- **Silent fallback:** on an unapproved host, an older daemon, an unreadable status, a bad label or any error it returns the environment unchanged, so the send goes
   out exactly as before; the helper itself never raises. One residual risk is stated, not hidden: the Fork 15 CLI **errors** when a marked send
   reaches a daemon without the feature (for example a rollback to Fork 13 inside the 60 s cache window). The `paseo` shim catches that one error
   (the fork's full message "Update the Paseo host to send messages with a system origin"), clears the cache and sends again unmarked; the other senders rely on the short TTL, and a rollback procedure
   (`skills/rollout`) runs `bin/ade_send_origin.py clear`. `ADE_SEND_ORIGIN_OFF=1` turns the helper off (the test suite sets it).
 - **Environment, not a flag:** it sets `PASEO_SEND_ORIGIN=<label>`. The fork CLI uses it only when `PASEO_AGENT_ID` is unset, so a tool run by an
   agent keeps that agent as the sender and an old CLI ignores the variable; with `PASEO_AGENT_ID` set the helper returns at once without probing.
-  A preset `PASEO_SEND_ORIGIN` is kept.
+  An origin explicitly supplied by the caller is kept on the original route.
 - **Labels** are `ade:<tool>` (`^[a-z0-9][a-z0-9:._-]{0,47}$`).
 - **Shim fallback:** `libexec/agent-bin/paseo` (via `bin/ade-paseo-guard`) adds `ade:cli` to any send that has no agent id and no origin, so a
   sender this repo does not own (a Hermes-side script, a hand-written loop) is covered on any host with the shim on `PATH`. It skips the origin when
@@ -118,9 +126,10 @@ set, so they are peer messages already); `ade-cloud-relay` (GitHub comments, not
 
 ## V. Fork 13 baseline and expectations
 
-Run against `vps-hub` (fork 13, no `systemMessageOrigin`) before Fork 15: cases `a` and `b` pass; `c` and `d` fail (held), `e` and `f` are expected
-to fail or be skipped; the final scan shows the held items as `held-idle`. That failing baseline is the proof the test can fail; the same command
-must exit 0 on a Fork 15 host. The recorded baseline of the first run is in the PR that added this tool.
+Run against `vps-hub` (fork 13, no `systemMessageOrigin`) before Fork 15: cases `a` and `b` pass, `c` is skipped, `d` fails (held), and `e` and `f` are expected
+to fail or be skipped. The final scan shows the held item as `held-idle`. On Fork 15, case `c` is also skipped if the client
+compatibility gate is off. A skipped `c` exits 1 even if all other cases pass. The same command must exit 0 on a Fork 15 host
+with the client compatibility gate enabled. The recorded baseline of the first run is in the PR that added this tool.
 
 **What changes for a marked send on Fork 15 (read before rollout).** (1) *Default behaviour:* an origin send queues, where a human-style send
 defaults to `interrupt`; senders that passed no `--behavior` (`ade-operator-run`, `ade_cloud_intake`, any sourceless shim send) stop interrupting.

@@ -17,6 +17,12 @@ def fresh(monkeypatch, tmp_path):
     monkeypatch.delenv("PASEO_SEND_ORIGIN", raising=False)
     monkeypatch.delenv("PASEO_AGENT_ID", raising=False)  # a test run by an agent must not look like a peer send
     monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "state"))
+    config = tmp_path / "ade.toml"
+    config.write_text('[messaging]\nsystem_origin_hosts = ["local-test", "h:1"]\n')
+    monkeypatch.setattr(so, "CONFIG_PATH", config)
+    monkeypatch.setattr(so.socket, "gethostname", lambda: "local-test.example")
+    monkeypatch.delenv("ADE_SYSTEM_ORIGIN", raising=False)
+    monkeypatch.delenv("PASEO_HOST", raising=False)
     so._MEMO.clear()
     yield
     so._MEMO.clear()
@@ -155,7 +161,7 @@ def test_the_real_probe_reads_features_from_daemon_status_json(tmp_path):
 
 
 def test_cli_value_prints_the_label_only_when_supported(tmp_path):
-    env = {**os.environ, "ADE_STATE_DIR": str(tmp_path / "st"), "ADE_SEND_ORIGIN_OFF": ""}
+    env = {**os.environ, "ADE_STATE_DIR": str(tmp_path / "st"), "ADE_SEND_ORIGIN_OFF": "", "ADE_SYSTEM_ORIGIN": "on"}
     for feature, expect in ((True, "ade:t\n"), (False, "")):
         bindir = tmp_path / f"bin{int(feature)}"
         bindir.mkdir()
@@ -200,3 +206,48 @@ def test_clear_cache_forgets_memory_and_disk(tmp_path):
     so.origin_supported("paseo", (), env, probe=p, cache=True)
     assert len(p.calls) == 2
     assert so.main(["clear"]) == 0
+
+
+@pytest.mark.parametrize("config", [
+    "",
+    '[messaging]\nsystem_origin_hosts = []',
+    '[messaging]\nsystem_origin_hosts = "local-test"',
+    '[messaging]\nsystem_origin_hosts = ["local-test", true]',
+    '[messaging]\nsystem_origin_hosts = [',
+])
+def test_unapproved_or_invalid_config_does_not_add_an_origin(config):
+    so.CONFIG_PATH.write_text(config)
+    p = counting(True)
+    assert so.origin_env("ade:t", {}, probe=p) == {}
+    assert so.origin_args("ade:t", env={}, probe=p) == []
+    assert p.calls == []
+
+
+def test_allowlist_applies_to_the_target_daemon_and_is_checked_before_the_cache():
+    p = counting(True)
+    local = {"ADE_STATE_DIR": os.environ["ADE_STATE_DIR"]}
+    assert so.origin_args("ade:t", env=local, probe=p) == ["--origin", "ade:t"]
+    assert so.origin_env("ade:t", local, host_args=["--host", "unapproved"], probe=p) == local
+    remote = {**local, "PASEO_HOST": "unapproved"}
+    assert so.origin_env("ade:t", remote, probe=p) == remote
+    assert so.origin_env("ade:t", remote, host_args=["--host", "h:1"], probe=p)["PASEO_SEND_ORIGIN"] == "ade:t"
+    so.CONFIG_PATH.write_text("[messaging]\nsystem_origin_hosts = []")
+    assert so.origin_env("ade:t", local, probe=p) == local
+    assert p.calls == [("paseo", ()), ("paseo", ("--host", "h:1"))]
+
+
+def test_test_override_still_requires_daemon_support_and_respects_the_off_switch():
+    so.CONFIG_PATH.write_text("")
+    env = {"ADE_SYSTEM_ORIGIN": "on"}
+    assert so.origin_args("ade:t", env=env, probe=counting(False), cache=False) == []
+    assert so.origin_args("ade:t", env=env, probe=counting(True), cache=False) == ["--origin", "ade:t"]
+    assert so.origin_args("ade:t", env={**env, "ADE_SEND_ORIGIN_OFF": "1"}, probe=counting(True)) == []
+    so.CONFIG_PATH.write_text('[messaging]\nsystem_origin_hosts = ["local-test"]')
+    for override in ("off", "typo", ""):
+        assert so.origin_args("ade:t", env={"ADE_SYSTEM_ORIGIN": override}, probe=counting(True)) == []
+
+
+def test_registry_target_does_not_inherit_the_local_host_allow():
+    p = counting(True)
+    assert so.origin_env_for_argv("ade:t", ["paseo", "send", "--server", "srv_other", "x"], {}, probe=p) == {}
+    assert p.calls == []

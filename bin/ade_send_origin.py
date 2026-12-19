@@ -7,6 +7,8 @@ human composer input to the daemon, so after a Stop it is held until someone pre
 that queues, never Stop-holds and drains on idle. Precedence in the fork: explicit `--origin` > `PASEO_AGENT_ID` > `PASEO_SEND_ORIGIN` > human.
 So the environment variable is safe for any ADE tool: a tool run by an agent keeps sending as that agent.
 
+Client compatibility is a per-host opt-in in config/ade.toml, checked before the daemon capability cache.
+
 Feature detection (never `paseo send --help`, home rule 6): the daemon's own capability, `features.systemMessageOrigin` in
 `paseo daemon status --json`. The probe is slow (about 4 s), so the verdict is cached on disk per daemon
 (`~/.local/state/djbclark-ade/send-origin/capability.json`, 0600, atomic) with a TTL of 60 s for either verdict (short, so a rollback to a daemon
@@ -24,10 +26,12 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from typing import Any, Callable, Mapping, Sequence
 
 FEATURE = "systemMessageOrigin"
@@ -38,6 +42,9 @@ PROBE_TIMEOUT_S = 8.0  # `daemon status --json` takes about 4 s on the fleet
 # The fork rejects blank or control-character labels and caps the length; stay well inside a short, printable, lowercase form.
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,47}$")
 ADE_SEND_ORIGIN_OFF = "ADE_SEND_ORIGIN_OFF"  # operator or test switch: never add an origin
+
+ADE_SYSTEM_ORIGIN = "ADE_SYSTEM_ORIGIN"  # test override: exact "on" or "off"
+CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "ade.toml"
 
 _MEMO: dict[str, tuple[bool, float]] = {}  # key -> (verdict, when): one probe per process per daemon key per TTL
 
@@ -101,6 +108,26 @@ def _probe(paseo: str, host_args: Sequence[str], env: Mapping[str, str]) -> bool
     return isinstance(feats, dict) and feats.get(FEATURE) is True
 
 
+def _clients_compatible(host_args: Sequence[str], env: Mapping[str, str]) -> bool:
+    if ADE_SYSTEM_ORIGIN in env:
+        return env[ADE_SYSTEM_ORIGIN] == "on"
+    try:
+        # The host selector must match exactly. An allow for the local machine
+        # must never carry over to an explicit remote URL or alias.
+        if host_args and (len(host_args) != 2 or host_args[0] != "--host" or not host_args[1].strip()):
+            return False
+        host = host_args[1] if host_args else env.get("PASEO_HOST", "").strip()
+        if not host:
+            host = socket.gethostname().split(".", 1)[0].lower()
+        with CONFIG_PATH.open("rb") as f:
+            config = tomllib.load(f)
+    except (OSError, ValueError):
+        return False
+    messaging = config.get("messaging")
+    hosts = messaging.get("system_origin_hosts") if isinstance(messaging, dict) else None
+    return isinstance(hosts, list) and all(isinstance(item, str) and item.strip() for item in hosts) and host in hosts
+
+
 def origin_supported(
     paseo: str = "paseo",
     host_args: Sequence[str] = (),
@@ -110,9 +137,9 @@ def origin_supported(
     now: Callable[[], float] = time.time,
     cache: bool = True,
 ) -> bool:
-    """Whether this daemon takes a system send origin (Fork 15+). Probed once per process, cached on disk; False on any doubt."""
+    """Whether the target host allows system origins and its daemon reports support."""
     e = dict(os.environ if env is None else env)
-    if e.get(ADE_SEND_ORIGIN_OFF):
+    if e.get(ADE_SEND_ORIGIN_OFF) or not _clients_compatible(host_args, e):
         return False
     key = _daemon_key(paseo, host_args, e)
     stamp = now()
@@ -160,9 +187,9 @@ def origin_env(
     probe: Callable[[str, Sequence[str], Mapping[str, str]], bool] | None = None,
     cache: bool = True,
 ) -> dict[str, str]:
-    """A copy of `env` (default: os.environ) that carries PASEO_SEND_ORIGIN=label when the daemon supports it.
+    """A copy of `env` (default: os.environ) that carries PASEO_SEND_ORIGIN=label when both the host allowlist and daemon support it.
 
-    Unchanged when the label is invalid, `PASEO_AGENT_ID` is set (a peer send; no probe), the daemon is old or unreadable, `ADE_SEND_ORIGIN_OFF` is set, or the caller already
+    Unchanged when the label is invalid, `PASEO_AGENT_ID` is set (a peer send; no probe), the host is unapproved, the daemon is old or unreadable, `ADE_SEND_ORIGIN_OFF` is set, or the caller already
     chose an origin (a pre-set PASEO_SEND_ORIGIN wins). Never raises."""
     out = dict(os.environ if env is None else env)
     try:
@@ -176,9 +203,9 @@ def origin_env(
 
 
 def send_argv_parts(argv: Sequence[str]) -> tuple[str, list[str]] | None:
-    """For a `paseo [--host H] [--server S] send ... [--host H]` argv (the first 40 words, up to `--`), `(paseo, host_args)`; None when
+    """For a `paseo [--host H] [--server S] send ... [--host H]` argv (up to `--`), `(paseo, host_args)`; None when
     it is not a send. `--host` counts before or after the word `send`, as `--host H` or `--host=H`; the last one wins, as in the CLI."""
-    words = list(argv)[:40]
+    words = list(argv)
     if "--" in words:
         words = words[: words.index("--")]
     if "send" not in words[1:9]:
@@ -192,6 +219,16 @@ def send_argv_parts(argv: Sequence[str]) -> tuple[str, list[str]] | None:
     return words[0], (["--host", host] if host else [])
 
 
+def uses_server_selector(argv: Sequence[str]) -> bool:
+    """A registry selector can route to a different daemon than --host or the local default."""
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg == "--server" or arg.startswith("--server="):
+            return True
+    return False
+
+
 def origin_env_for_argv(
     label: str,
     argv: Sequence[str],
@@ -203,7 +240,7 @@ def origin_env_for_argv(
     Never raises."""
     try:
         parts = send_argv_parts(argv)
-        if parts is None:
+        if parts is None or uses_server_selector(argv[1:]):
             return None if env is None else dict(env)
         paseo, host_args = parts
         paseo = kw.pop("paseo", None) or paseo  # a guard shim is argv[0] for the send, but the probe wants the real paseo

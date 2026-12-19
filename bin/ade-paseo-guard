@@ -373,7 +373,7 @@ def run(argv: list[str], env=None) -> int:
         os.environ.pop("ADE_ALLOW_VENICE", None)
         os.environ.pop("ADE_ALLOW_PEER_PERMIT", None)
     # Fork 15+ system send origin (docs/uparrow-smoke.md, operator ruling 2026-12-18 "never press up-arrow"): a send with no sending
-    # agent, no explicit origin and no PASEO_SEND_ORIGIN gets the label `ade:cli` when the daemon says it takes one, so it queues,
+    # agent, no explicit origin and no PASEO_SEND_ORIGIN gets the label `ade:cli` when the host is approved and the daemon supports it, so it queues,
     # is never Stop-held and drains on idle. Any doubt (old daemon, probe failure) leaves the send exactly as it was. Never fatal.
     # A send that already carries PASEO_SEND_ORIGIN (every migrated ADE sender) takes the same guarded path, so a daemon rolled back
     # under a warm cache costs a retry, not a send. A resume of an archived agent never carries one: the preset is dropped.
@@ -386,6 +386,7 @@ def run(argv: list[str], env=None) -> int:
                 import ade_send_origin as sorigin  # noqa: PLC0415
 
                 preset = bool((env.get(sorigin.ENV_VAR) or "").strip())
+                drop_origin = preset and clear_host  # re-evaluate after a redirect to another daemon
                 if skip_origin:
                     drop_origin = preset
                     if preset:
@@ -393,10 +394,14 @@ def run(argv: list[str], env=None) -> int:
                               file=sys.stderr)
                 elif prompt_from_stream(args):
                     pass  # a pipe or process substitution is read once: a retry could not resend it, so the send is never marked here
-                elif preset:
+                elif preset and not clear_host:
                     origin_env = dict(env)
-                else:
-                    o_env = sorigin.origin_env("ade:cli", dict(env), paseo=real, host_args=["--host", o_host] if o_host else [])
+                elif not sorigin.uses_server_selector(args):
+                    o_env = dict(env)
+                    if clear_host:
+                        o_env.pop("PASEO_HOST", None)
+                        o_env.pop(sorigin.ENV_VAR, None)
+                    o_env = sorigin.origin_env("ade:cli", o_env, paseo=real, host_args=["--host", o_host] if o_host else [])
                     if o_env.get(sorigin.ENV_VAR):
                         origin_env = o_env
     except Exception:  # noqa: BLE001 - detection never breaks a send

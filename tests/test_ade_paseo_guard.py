@@ -80,7 +80,7 @@ def sw(world, tmp_path):  # noqa: F811
     world.env = {**world.env, "PATH": f"{AGENT_BIN}:{world.bindir}:{os.environ['PATH']}", "FAKE_LOG": str(world.log),
                  "ADE_SEND_GUARD_LOG": str(world.override_log), "ADE_PYTHON": sys.executable,
                  "ADE_NO_TEMP_STEER": "1", "ADE_SEND_ORIGIN_OFF": "", "ADE_STATE_DIR": str(tmp_path / "ade-state"),
-                 "FAKE_ORIGIN_FEATURE": "1"}
+                 "FAKE_ORIGIN_FEATURE": "1", "ADE_SYSTEM_ORIGIN": "on"}
     for k in (guard.ALLOW_ENV, guard.ALLOW_REPLACED_ENV, guard.SENDER_ENV, "FAKE_LABELS", "FAKE_LS_FAIL", "PASEO_SEND_ORIGIN",
               "ADE_REAL_PASEO", "BASH_ENV", "ENV"):  # a startup file may rewrite PATH
         world.env.pop(k, None)
@@ -1033,6 +1033,14 @@ def test_a_sourceless_send_gets_the_ade_cli_origin_when_the_daemon_takes_one(sw)
     p = sw.run("send", "--json", "--no-wait", "--", A, "hello")
     assert p.returncode == 0
     assert _send_origin_seen(sw) == ["ade:cli"]
+
+
+def test_a_daemon_with_the_feature_stays_unmarked_when_client_approval_is_off(sw):
+    sw.live(**{A: False})
+    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"ADE_SYSTEM_ORIGIN": "off"})
+    assert p.returncode == 0
+    assert _send_origin_seen(sw) == [None]
+    assert ["daemon", "status", "--json"] not in sw.calls()
 
 
 def test_an_old_daemon_leaves_a_sourceless_send_exactly_as_it_was(sw):

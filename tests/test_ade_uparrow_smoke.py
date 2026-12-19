@@ -184,6 +184,7 @@ class FakeDaemon:
 def env(monkeypatch, tmp_path):
     monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
     monkeypatch.delenv("ADE_SEND_ORIGIN_OFF", raising=False)
+    monkeypatch.setenv("ADE_SYSTEM_ORIGIN", "on")
     monkeypatch.delenv("PASEO_SEND_ORIGIN", raising=False)
     monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "state"))
     (tmp_path / "scratch").mkdir()
@@ -229,17 +230,27 @@ def test_the_sourceless_case_goes_through_the_origin_helper_and_the_human_case_n
     assert len(human) == 1 and human[0]["origin"] is None and human[0]["no_off"] == "1" and human[0]["agent"] is None
 
 
-def test_fork13_baseline_fails_c_and_d_and_the_queue_age_scan_sees_held_idle(tmp_path, monkeypatch):
+def test_fork13_baseline_skips_c_and_fails_d_and_the_queue_age_scan_sees_held_idle(tmp_path, monkeypatch):
     d, code, path = patched_run(tmp_path, monkeypatch, False, "--quick")
     rec = json.loads(path.read_text())
     assert code == 1 and rec["result"] == "fail"
     cases = by_id(rec)
     assert cases["a"]["delivered"] and cases["b"]["delivered"]  # peer items already work on fork 13
-    assert cases["c"]["delivered"] is False and cases["c"]["mechanism"] == "none" and "held=True" in cases["c"]["detail"]
+    assert cases["c"]["skipped"] and cases["c"]["delivered"] is None
     assert cases["d"]["delivered"] is False
     assert rec["failed"] == ["c", "d"]
-    assert rec["queue_age"]["ok"] is False and rec["queue_age"]["held_idle"] == 2
+    assert rec["queue_age"]["ok"] is False and rec["queue_age"]["held_idle"] == 1
     assert rec["daemon"]["systemMessageOrigin"] is False
+
+
+def test_fork15_without_client_approval_cannot_pass_the_smoke(tmp_path, monkeypatch):
+    monkeypatch.setenv("ADE_SYSTEM_ORIGIN", "off")
+    d, code, path = patched_run(tmp_path, monkeypatch, True, "--quick")
+    rec = json.loads(path.read_text())
+    assert code == 1 and rec["failed"] == ["c"]
+    assert by_id(rec)["c"]["skipped"]
+    assert by_id(rec)["d"]["delivered"] is True
+    assert all(send["origin"] is None for send in d.sends)
 
 
 def test_class3_runs_without_quick_and_the_wait_can_be_shortened(tmp_path, monkeypatch):

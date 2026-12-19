@@ -5,6 +5,17 @@ Created 2026-12-05 (operator request relayed by the Paseo fork-10 lead). The gen
 project. The lessons behind every rule are in
 [skills/rollout/references/lessons.md](../skills/rollout/references/lessons.md).
 
+## Fork 15 client compatibility
+
+Upgrade every desktop, mobile, and web client that connects to a host's Paseo
+daemon before or together with the Fork 15 daemon upgrade. Confirm their queue
+validators accept `sender.kind="system"` before adding the host to
+`[messaging].system_origin_hosts` in `config/ade.toml`. A Paseo release that gates
+system items on client capability also satisfies this condition. Keep the host
+off the allowlist while any incompatible client can receive system items. Run
+the per-host smoke after enabling the host. A skipped case `c` fails the rollout
+check. See [the smoke test and host selectors](uparrow-smoke.md).
+
 ## A. Where the file lives
 
 One canonical name: **`.ade/rollout.toml`** at the root of the project's own repository, on the revision being
