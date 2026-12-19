@@ -70,9 +70,20 @@ template into live `~/.codex/config.toml` still needs the operator's yes (order 
     `glob`'s text is checked as a pattern (B3) only when the walk could not see the whole tree: the root does not exist,
     or the walk was cut short by a bound (2026-11-04: after a complete walk the files themselves have answered, so
     `glob: ".env*"` passes in a project with no `.env`-named file and blocks beside one).
-  - **B1c.** `Bash` (and Codex shell tools): `command` and Codex `cmd` (string or list; 2026-12-18, issue #1347), split with `shlex` into words; also the part after `=` (`--config=.env`) and each
+  - **B1c.** `Bash` (and Codex shell tools): `command` and Codex `cmd` (string or list; 2026-12-18, issue #1347), with unquoted word-start `#` comments stripped before `shlex` tokenization (preserving mid-word `#` such as `a#b` or `${x#y}`); also the part after `=` (`--config=.env`) and each
     `:`-separated part (`-v ~/.aws/credentials:/c`; every part, all-wildcard ones too: git pathspec `:*`, an `IFS=:`
-    split and zsh `${=~v}` expand a part on its own, adversary 2026-11-28), with `~`, `~user`, `$HOME` and `${HOME}` expanded. Every literal
+    split and zsh `${=~v}` expand a part on its own, adversary 2026-11-28), with `~`, `~user`, `$HOME` and `${HOME}` expanded.
+    Four additional shell-read forms are expanded into candidate words (2026-12-18, issue #1039): parameter-expansion
+    default/assign/alternate/substitution words (`${x:-*}`, `${!x:-*}`, `${x-*}`, `${x:+foo}*`, `${x/a/*}`, `${HOME:-/tmp}/.netrc`,
+    and whitespace-bearing `${x:-a *}`), unquoted brace groups carrying `:` or quoted/escaped spaces (`{a:,}*`,
+    `{"a b",}*`, leaving quoted JSON/dict strings untouched), command substitutions inside `PS0`-`PS4` / `PROMPT` /
+    `RPROMPT` / `RPS1`-`RPS2` and full commands in `PROMPT_COMMAND` (even without a heredoc, e.g. `PS4='$(cat *)'; set -x; true`),
+    and git pathspecs (colon-magic `:*`, `:/*`, `:/`, `:(top)`, `:(top)*`, `:a/*`, `:*env`, `:(glob)**/*`, `:(literal)…`,
+    plus colon-less wildcard arguments in git pathspec position after `--` or in `git grep` / `git ls-files`, including
+    Codex argv-list `git` calls) promoted to recursive globs: a pattern-only and unpinned deny-overlap pre-check skips
+    the capped filesystem walk when the promoted pattern cannot overlap any deny rule (so extension globs like `:*.py`,
+    `:*.md`, and `:(glob)**/*.py` stay allowed even in repos with >500 matching files), while overlapping patterns walk
+    at every depth with git dotfile matching (skipping `.git/`) and benign exclusions (`:!…`, `:(exclude)…`) stay allowed. Every literal
     word is checked first; then the words with glob characters are expanded against the disk by the hook's own walk,
     one path segment at a time (corrected 2026-11-04: the earlier `glob.iglob` checked its time only per match, so `ls
     /*/*/*/*/*/*/*/zzqq*`, which matches nothing and loops through `/proc/*/root`, ran past 60 s). The walk follows the
