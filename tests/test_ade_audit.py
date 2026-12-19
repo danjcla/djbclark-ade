@@ -1340,6 +1340,74 @@ def test_expanded_redaction_probes_and_argv0_only_mode(tmp_path: Path) -> None:
     assert pw not in r_drop.stdout
 
 
+def test_openssl_passin_passout_and_redis_cli_auth_redaction() -> None:
+    """#1628 follow-up: OpenSSL -passin/-passout and redis-cli -a are redacted; unrelated -a flags stay intact."""
+    sys.path.insert(0, str(REPO_ROOT / "bin"))
+    import ade_audit  # noqa: E402
+
+    policy = ade_audit.load_secret_deny_policy(SECRET_DENY_TOML)
+    pw_in = "".join(["Synthetic", "PassIn", "4182"])
+    pw_out = "".join(["Synthetic", "PassOut", "6391"])
+    pw_redis = "".join(["Synthetic", "RedisAuth", "8504"])
+
+    # OpenSSL -passin / -passout (separate arg, = form, env: form, and nested in sh -c)
+    res_in = ade_audit.redact_argv(["openssl", "pkey", "-in", "pub.pem", "-passin", f"pass:{pw_in}"], policy)
+    assert res_in == ["openssl", "pkey", "-in", "pub.pem", "-passin", "[REDACTED]"]
+    assert pw_in not in " ".join(res_in)
+
+    res_out = ade_audit.redact_argv(["openssl", "pkcs12", "-export", "-passout", f"pass:{pw_out}"], policy)
+    assert res_out == ["openssl", "pkcs12", "-export", "-passout", "[REDACTED]"]
+    assert pw_out not in " ".join(res_out)
+
+    res_eq = ade_audit.redact_argv(
+        ["openssl", "enc", f"-passin=pass:{pw_in}", f"-passout=pass:{pw_out}"],
+        policy,
+    )
+    assert res_eq == ["openssl", "enc", "-passin=[REDACTED]", "-passout=[REDACTED]"]
+    assert pw_in not in " ".join(res_eq)
+    assert pw_out not in " ".join(res_eq)
+
+    res_env = ade_audit.redact_argv(["openssl", "rsa", "-passin", "env:CERT_PASS"], policy)
+    assert res_env == ["openssl", "rsa", "-passin", "[REDACTED]"]
+
+    res_sh_ssl = ade_audit.redact_argv(["sh", "-c", f"openssl rsa -passin pass:{pw_in} -passout pass:{pw_out}"], policy)
+    assert pw_in not in " ".join(res_sh_ssl)
+    assert pw_out not in " ".join(res_sh_ssl)
+
+    # redis-cli / valkey-cli -a (separate, attached, --pass, wrapped, and nested in sh -c)
+    res_r_sep = ade_audit.redact_argv(["redis-cli", "-h", "127.0.0.1", "-a", pw_redis, "PING"], policy)
+    assert res_r_sep == ["redis-cli", "-h", "127.0.0.1", "-a", "[REDACTED]", "PING"]
+    assert pw_redis not in " ".join(res_r_sep)
+
+    res_r_att = ade_audit.redact_argv(["redis-cli", f"-a{pw_redis}", "PING"], policy)
+    assert res_r_att == ["redis-cli", "-a[REDACTED]", "PING"]
+    assert pw_redis not in " ".join(res_r_att)
+
+    res_r_pass = ade_audit.redact_argv(["redis-cli", "--pass", pw_redis, "PING"], policy)
+    assert res_r_pass == ["redis-cli", "--pass", "[REDACTED]", "PING"]
+    assert pw_redis not in " ".join(res_r_pass)
+
+    res_r_wrap = ade_audit.redact_argv(["sudo", "redis-cli", "-a", pw_redis, "PING"], policy)
+    assert res_r_wrap == ["sudo", "redis-cli", "-a", "[REDACTED]", "PING"]
+    assert pw_redis not in " ".join(res_r_wrap)
+
+    res_valkey = ade_audit.redact_argv(["valkey-cli", "-a", pw_redis, "PING"], policy)
+    assert res_valkey == ["valkey-cli", "-a", "[REDACTED]", "PING"]
+
+    res_sh_redis = ade_audit.redact_argv(["sh", "-c", f"redis-cli -a {pw_redis} PING"], policy)
+    assert pw_redis not in " ".join(res_sh_redis)
+
+    # Negative tests: non-secret -a / -a* flags on unrelated tools stay completely intact
+    assert ade_audit.redact_argv(["ls", "-a", "/tmp"], policy) == ["ls", "-a", "/tmp"]
+    assert ade_audit.redact_argv(["git", "commit", "-a", "-m", "update docs"], policy) == [
+        "git", "commit", "-a", "-m", "update docs",
+    ]
+    assert ade_audit.redact_argv(["git", "commit", "-am", "update docs"], policy) == [
+        "git", "commit", "-am", "update docs",
+    ]
+    assert ade_audit.redact_argv(["cp", "-a", "src", "dst"], policy) == ["cp", "-a", "src", "dst"]
+
+
 def test_canonical_json_rejects_nan_infinity_and_floats(tmp_path: Path) -> None:
     """LOW 3: NaN, Infinity, and floats are rejected so poison lines never enter the spool."""
     spool_dir = tmp_path / "spool"

@@ -111,6 +111,10 @@ _SENSITIVE_CLI_FLAGS = frozenset({
     "--passwd",
     "--pass",
     "-pass",
+    "--passin",
+    "-passin",
+    "--passout",
+    "-passout",
     "--passphrase",
     "--secret",
     "--client-secret",
@@ -125,6 +129,22 @@ _SENSITIVE_CLI_FLAGS = frozenset({
 })
 _OPTIONAL_VALUE_SECRET_FLAGS = frozenset({
     "--with-token",
+})
+_AUTH_DASH_A_CMDS = frozenset({
+    "redis-cli",
+    "valkey-cli",
+    "redis-benchmark",
+    "valkey-benchmark",
+})
+_CMD_WRAPPER_BINARIES = frozenset({
+    "sudo",
+    "env",
+    "timeout",
+    "nohup",
+    "nice",
+    "exec",
+    "command",
+    "time",
 })
 _NON_PASSWORD_DASH_P_CMDS = frozenset({
     "mkdir",
@@ -713,6 +733,7 @@ def redact_argv(
     cmd0 = os.path.basename(str(argv[0])).lower() if argv else ""
     seen_lower: list[str] = []
     in_shell = False
+    in_auth_dash_a_cmd = cmd0 in _AUTH_DASH_A_CMDS
     expect_secret_value = False
     expect_optional_secret_value = False
     expect_dash_u_value = False
@@ -763,8 +784,11 @@ def redact_argv(
             seen_lower.append("[shell-cmd]")
             continue
 
-        if os.path.basename(arg).lower() in _SHELL_BINARIES:
+        arg_base = os.path.basename(arg).lower()
+        if arg_base in _SHELL_BINARIES:
             in_shell = True
+        if cmd0 in _CMD_WRAPPER_BINARIES and arg_base in _AUTH_DASH_A_CMDS:
+            in_auth_dash_a_cmd = True
 
         if in_shell and _SHELL_C_FLAG_RE.match(arg):
             out.append(arg)
@@ -789,6 +813,32 @@ def redact_argv(
             expect_header_value = True
             seen_lower.append(low)
             continue
+
+        # Scoped `-a` password flags (e.g. `redis-cli -a <pw>`, `redis-cli -a<pw>`, `valkey-cli -a <pw>`).
+        # Unrelated tools (`ls -a`, `git commit -a`, `cp -a`) are untouched.
+        if in_auth_dash_a_cmd:
+            if arg == "-a":
+                out.append(arg)
+                expect_secret_value = True
+                seen_lower.append(low)
+                continue
+            if arg.startswith("-a=") and len(arg) > 3:
+                out.append("-a=[REDACTED]")
+                seen_lower.append("-a=[redacted]")
+                continue
+            if arg.startswith("-a") and len(arg) > 2 and not arg.startswith("--"):
+                out.append("-a[REDACTED]")
+                seen_lower.append("-a[redacted]")
+                continue
+
+        # Named sensitive single-dash `flag=value` forms (e.g. `-passin=pass:X`, `-passout=pass:X`, `-pass=pass:X`)
+        # handled before attached `-p<password>` so the flag name stays intact while `mysql -pfoo=bar` still redacts.
+        if arg.startswith("-") and "=" in arg:
+            eq_flag, _ = arg.split("=", 1)
+            if eq_flag.lower() in _SENSITIVE_CLI_FLAGS:
+                out.append(f"{eq_flag}=[REDACTED]")
+                seen_lower.append(eq_flag.lower())
+                continue
 
         if arg == "-p":
             out.append(arg)
