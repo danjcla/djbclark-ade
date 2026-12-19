@@ -56,7 +56,7 @@ comment fails the check, and a dispatch judges every open PR at the same head, w
 no body paste of `adversary-verdict`, no herdr paste of an HTML comment, and no per-PR
 `gh workflow run adversary-marker.yml -f pr=N` after landing the marker code — a `push` of
 `bin/adversary_marker.py` / this workflow rejudges every open PR (one `marker` job per head). Outside tips still
-need an owner issue-comment APPROVE and a dispatch (or the next Tests completion) to re-read it.
+need an owner issue-comment APPROVE and a dispatch (or the next successful `pull_request` Tests completion) to re-read it.
 
 ## `bin/review-launch`: one `claude -p` inside a boundary
 
@@ -491,8 +491,13 @@ merges.
 ## The `adversary-marker` Action
 
 `.github/workflows/adversary-marker.yml` runs `bin/adversary_marker.py` on `workflow_run` (the `Tests` workflow completed
-**successfully for a pull request**: since 2026-12-18 a cancelled, failed or master-push Tests run starts no marker job,
-which cut a 62-run hosted-runner backlog; the missing-check self-heal below still covers a head with no status), on `workflow_dispatch` (input `pr`, still needed after an outside-PR comment edit), and on
+**successfully for a pull request**: since 2026-12-18 a cancelled, failed, master-push, scheduled, or manual
+`workflow_dispatch` Tests run starts no marker job, which cut a 62-run hosted-runner backlog; keeping `workflow_run`
+restricted to successful `pull_request` runs means a manual `workflow_dispatch` of `Tests` does not trigger an automatic
+`adversary-marker` re-judge by design to avoid redundant CI runs — run `gh workflow run adversary-marker.yml -f pr=N`
+directly when a manual re-judge is needed, which `bin/ade-merge-ready` (`merge-now` / `classify` missing-check self-heal
+above, and `retrigger-marker`) already invokes), on `workflow_dispatch` (input `pr`, needed after an outside-PR comment
+edit or for a manual re-judge), and on
 `push` of `bin/adversary_marker.py` or this workflow to the default branch (rejudges every open PR; 2026-11-10). Those
 runs use the workflow file and the module from **master**; nothing from the PR is checked out or executed. Job
 `resolve` (no secret) finds the PR(s) (the event's `pull_requests[]`, else `commits/{sha}/pulls`, else

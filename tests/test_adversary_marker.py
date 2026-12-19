@@ -1446,12 +1446,246 @@ def test_gate_without_a_collected_verdict_fails_closed():
 
 # ---- the workflow file: what a reviewer checks, pinned ------------------------------------------------
 
+TESTS_WORKFLOW = ROOT / ".github" / "workflows" / "test.yml"
+
+EXPECTED_RESOLVE_IF = (
+    "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) "
+    "&& (github.event_name != 'workflow_run' "
+    "|| (github.event.workflow_run.event == 'pull_request' "
+    "&& github.event.workflow_run.conclusion == 'success')) }}"
+)
+
+EXPECTED_TESTS_CONCURRENCY = {
+    "group": (
+        "tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) "
+        "|| (github.event_name == 'push' && format('push-{0}', github.sha) "
+        "|| format('{0}-{1}', github.event_name, github.run_id)) }}"
+    ),
+    "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+}
+
+_GH_TOKEN_RE = re.compile(
+    r"\s*(?:(==|!=|&&|\|\||[(),])|'((?:[^']|'')*)'|([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*))"
+)
+
+
+def _tokenize_gh_expr(expr: str) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(expr):
+        if expr[pos].isspace():
+            pos += 1
+            continue
+        m = _GH_TOKEN_RE.match(expr, pos)
+        if not m:
+            raise AssertionError(f"unexpected GitHub Actions expression token at {expr[pos:]!r}")
+        op, string_val, ident = m.groups()
+        if op is not None:
+            tokens.append((op, op))
+        elif string_val is not None:
+            tokens.append(("STR", string_val.replace("''", "'")))
+        else:
+            tokens.append(("IDENT", ident))
+        pos = m.end()
+    return tokens
+
+
+def _eval_gh_expr(expr: str, ctx: dict):
+    """Parse and evaluate the constrained GitHub Actions expression subset used in workflow gates."""
+    tokens = _tokenize_gh_expr(expr)
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def consume(expected_kind=None):
+        nonlocal pos
+        tok = peek()
+        if tok is None or (expected_kind is not None and tok[0] != expected_kind):
+            raise AssertionError(f"expected {expected_kind or 'token'}, got {tok!r} in {expr!r}")
+        pos += 1
+        return tok
+
+    def lookup(path: str):
+        cur = ctx
+        for part in path.split("."):
+            if not isinstance(cur, dict) or part not in cur:
+                raise AssertionError(f"missing context path {path!r} in {ctx!r}")
+            cur = cur[part]
+        return cur
+
+    def parse_or(evaluate: bool):
+        val = parse_and(evaluate)
+        while peek() and peek()[0] == "||":
+            consume("||")
+            rhs = parse_and(evaluate and not bool(val))
+            if evaluate and not bool(val):
+                val = rhs
+        return val
+
+    def parse_and(evaluate: bool):
+        val = parse_cmp(evaluate)
+        while peek() and peek()[0] == "&&":
+            consume("&&")
+            rhs = parse_cmp(evaluate and bool(val))
+            if evaluate and bool(val):
+                val = rhs
+        return val
+
+    def parse_cmp(evaluate: bool):
+        val = parse_primary(evaluate)
+        while peek() and peek()[0] in ("==", "!="):
+            op = consume()[0]
+            rhs = parse_primary(evaluate)
+            if evaluate:
+                val = (val == rhs) if op == "==" else (val != rhs)
+        return val
+
+    def parse_primary(evaluate: bool):
+        tok = peek()
+        if tok is None:
+            raise AssertionError(f"unexpected end of expression in {expr!r}")
+        kind, text = tok
+        if kind == "(":
+            consume("(")
+            val = parse_or(evaluate)
+            consume(")")
+            return val
+        if kind == "STR":
+            consume("STR")
+            return text
+        if kind == "IDENT":
+            consume("IDENT")
+            if peek() and peek()[0] == "(":
+                consume("(")
+                args = []
+                if peek() and peek()[0] != ")":
+                    args.append(parse_or(evaluate))
+                    while peek() and peek()[0] == ",":
+                        consume(",")
+                        args.append(parse_or(evaluate))
+                consume(")")
+                if text != "format":
+                    raise AssertionError(f"unsupported function {text!r} in {expr!r}")
+                if not evaluate:
+                    return ""
+                if not args or not isinstance(args[0], str):
+                    raise AssertionError(f"format() requires a string template in {expr!r}")
+                out = args[0]
+                for idx, arg in enumerate(args[1:]):
+                    out = out.replace(f"{{{idx}}}", str(arg))
+                return out
+            return lookup(text) if evaluate else ""
+        raise AssertionError(f"unexpected token {tok!r} in {expr!r}")
+
+    result = parse_or(True)
+    if pos != len(tokens):
+        raise AssertionError(f"trailing tokens {tokens[pos:]!r} in {expr!r}")
+    return result
+
+
+def _eval_gh_template(template: str, ctx: dict):
+    stripped = template.strip()
+    if stripped.startswith("${{") and stripped.endswith("}}") and "${{" not in stripped[3:] and "}}" not in stripped[:-2]:
+        return _eval_gh_expr(stripped[3:-2], ctx)
+    pieces = []
+    pos = 0
+    for m in re.finditer(r"\$\{\{(.*?)\}\}", template, flags=re.S):
+        literal = template[pos:m.start()]
+        assert "${{" not in literal and "}}" not in literal, f"malformed expression delimiters in {template!r}"
+        pieces.append(literal)
+        pieces.append(str(_eval_gh_expr(m.group(1), ctx)))
+        pos = m.end()
+    tail = template[pos:]
+    assert "${{" not in tail and "}}" not in tail, f"malformed expression delimiters in {template!r}"
+    pieces.append(tail)
+    return "".join(pieces)
+
+
 def workflow() -> dict:
     import yaml
     doc = yaml.safe_load(WORKFLOW.read_text())
     # PyYAML reads the bare key `on` as the boolean True.
     doc["on"] = doc.pop(True, doc.get("on"))
     return doc
+
+
+def _tests_workflow() -> dict:
+    import yaml
+    doc = yaml.safe_load(TESTS_WORKFLOW.read_text())
+    doc["on"] = doc.pop(True, doc.get("on"))
+    return doc
+
+
+def _assert_resolve_if(doc: dict) -> None:
+    assert isinstance(doc, dict), "workflow must parse as a YAML mapping"
+    jobs = doc.get("jobs")
+    assert isinstance(jobs, dict) and "resolve" in jobs, "jobs.resolve missing"
+    resolve_job = jobs["resolve"]
+    assert isinstance(resolve_job, dict) and isinstance(resolve_job.get("if"), str), "jobs.resolve.if missing"
+    cond = " ".join(resolve_job["if"].split())
+
+    def run_cond(ref: str, event_name: str, wr_event: str = "", wr_conclusion: str = "") -> bool:
+        github_ctx = {
+            "ref": ref,
+            "event_name": event_name,
+            "event": {"repository": {"default_branch": "master"}},
+        }
+        if event_name == "workflow_run":
+            github_ctx["event"]["workflow_run"] = {"event": wr_event, "conclusion": wr_conclusion}
+        return bool(_eval_gh_template(cond, {"github": github_ctx}))
+
+    assert run_cond("refs/heads/master", "workflow_run", "pull_request", "success") is True
+    assert run_cond("refs/heads/master", "workflow_run", "pull_request", "failure") is False
+    assert run_cond("refs/heads/master", "workflow_run", "pull_request", "cancelled") is False
+    assert run_cond("refs/heads/master", "workflow_run", "push", "success") is False
+    assert run_cond("refs/heads/master", "workflow_run", "workflow_dispatch", "success") is False
+    assert run_cond("refs/heads/master", "workflow_run", "schedule", "success") is False
+    assert run_cond("refs/heads/master", "workflow_dispatch") is True
+    assert run_cond("refs/heads/master", "push") is True
+    assert run_cond("refs/heads/feature", "workflow_run", "pull_request", "success") is False
+    assert run_cond("refs/heads/feature", "workflow_dispatch") is False
+    assert run_cond("refs/heads/feature", "push") is False
+    assert cond == EXPECTED_RESOLVE_IF, f"unexpected jobs.resolve.if: {cond!r}"
+
+
+def _assert_tests_concurrency(doc: dict) -> None:
+    assert isinstance(doc, dict), "workflow must parse as a YAML mapping"
+    assert "concurrency" in doc, "top-level concurrency block missing"
+    conc = doc["concurrency"]
+    assert isinstance(conc, dict), "concurrency must be a YAML mapping"
+    assert set(conc) == {"group", "cancel-in-progress"}, f"unexpected concurrency keys: {sorted(conc)!r}"
+    assert isinstance(conc["group"], str) and isinstance(conc["cancel-in-progress"], str)
+    normalized = {k: " ".join(v.split()) for k, v in conc.items()}
+
+    sha = "a" * 40
+    cases = [
+        (
+            {"event_name": "pull_request", "event": {"pull_request": {"number": 42}}, "sha": sha, "run_id": "99"},
+            "tests-pr-42",
+            True,
+        ),
+        (
+            {"event_name": "push", "event": {}, "sha": sha, "run_id": "99"},
+            f"tests-push-{sha}",
+            False,
+        ),
+        (
+            {"event_name": "workflow_dispatch", "event": {}, "sha": sha, "run_id": "99"},
+            "tests-workflow_dispatch-99",
+            False,
+        ),
+        (
+            {"event_name": "schedule", "event": {}, "sha": sha, "run_id": "99"},
+            "tests-schedule-99",
+            False,
+        ),
+    ]
+    for github_ctx, expected_group, expected_cancel in cases:
+        ctx = {"github": github_ctx}
+        assert _eval_gh_template(normalized["group"], ctx) == expected_group
+        assert _eval_gh_template(normalized["cancel-in-progress"], ctx) is expected_cancel
+    assert normalized == EXPECTED_TESTS_CONCURRENCY, f"unexpected concurrency block: {normalized!r}"
 
 
 def test_the_workflow_runs_only_on_workflow_run_of_tests_and_a_dispatch():
@@ -1468,8 +1702,7 @@ def test_the_workflow_runs_only_on_workflow_run_of_tests_and_a_dispatch():
 
 
 def test_the_tests_workflow_it_follows_exists_under_that_name():
-    import yaml
-    assert yaml.safe_load((ROOT / ".github" / "workflows" / "test.yml").read_text())["name"] == "Tests"
+    assert _tests_workflow()["name"] == "Tests"
 
 
 def test_the_job_has_read_permissions_only_and_the_merge_gate_environment():
@@ -1485,19 +1718,50 @@ def test_the_job_has_read_permissions_only_and_the_merge_gate_environment():
 
 
 def test_workflow_run_judges_only_after_a_successful_pull_request_tests_run():
-    # 2026-12-18: cancelled, failed and master-push Tests runs no longer start marker jobs.
-    cond = " ".join(workflow()["jobs"]["resolve"]["if"].split())
-    assert "github.event_name != 'workflow_run'" in cond, "dispatch and push still judge"
-    assert "github.event.workflow_run.event == 'pull_request'" in cond
-    assert "github.event.workflow_run.conclusion == 'success'" in cond
+    # 2026-12-18: cancelled, failed, master-push, scheduled and manual-dispatch Tests runs
+    # do not start marker jobs; parsed and checked structurally from YAML.
+    _assert_resolve_if(workflow())
 
 
 def test_tests_workflow_cancels_superseded_pull_request_runs_only():
-    import yaml
-    doc = yaml.safe_load((ROOT / ".github" / "workflows" / "test.yml").read_text())
-    conc = doc["concurrency"]
-    assert "github.event.pull_request.number" in conc["group"] and "github.run_id" in conc["group"]
-    assert conc["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    _assert_tests_concurrency(_tests_workflow())
+
+
+@pytest.mark.parametrize("mutator", [
+    lambda doc: doc["jobs"]["resolve"].__setitem__(
+        "if", doc["jobs"]["resolve"]["if"].replace("'pull_request'", "'workflow_dispatch'")
+    ),
+    lambda doc: doc["jobs"]["resolve"].__setitem__(
+        "if", doc["jobs"]["resolve"]["if"].replace("&& github.event.workflow_run.conclusion", "|| github.event.workflow_run.conclusion")
+    ),
+    lambda doc: doc["jobs"]["resolve"].__setitem__(
+        "if",
+        "${{ github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success') }}",
+    ),
+    lambda doc: doc["jobs"]["resolve"].pop("if"),
+], ids=["wrong-event", "or-instead-of-and", "missing-default-branch", "missing-if"])
+def test_resolve_if_structural_check_catches_mutations(mutator):
+    doc = workflow()
+    mutator(doc)
+    with pytest.raises(AssertionError):
+        _assert_resolve_if(doc)
+
+
+@pytest.mark.parametrize("mutator", [
+    lambda doc: doc.pop("concurrency"),
+    lambda doc: doc.__setitem__("concurrency", "tests-single"),
+    lambda doc: doc["concurrency"].pop("cancel-in-progress"),
+    lambda doc: doc["concurrency"].__setitem__("cancel-in-progress", True),
+    lambda doc: doc["concurrency"].__setitem__(
+        "group", doc["concurrency"]["group"].replace("format('push-{0}', github.sha)", "github.ref")
+    ),
+    lambda doc: doc["concurrency"].__setitem__("extra", "unexpected"),
+], ids=["missing-concurrency", "scalar-concurrency", "missing-cancel", "always-cancel", "wrong-push-group", "extra-key"])
+def test_tests_concurrency_structural_check_catches_mutations(mutator):
+    doc = _tests_workflow()
+    mutator(doc)
+    with pytest.raises(AssertionError):
+        _assert_tests_concurrency(doc)
 
 
 def test_every_action_is_pinned_by_full_sha_and_the_app_token_uses_client_id():
