@@ -535,12 +535,12 @@ def check_files_preflight(
 ) -> None:
     """Read-only `ade_claims.py check` before `git worktree add` (docs/parallel-dev.md IV.5.b)."""
     cmd = [sys.executable, claims_bin, "check", "--path", str(main)]
-    if files:
-        cmd.extend(["--files", *files])
-    if shared:
-        cmd.extend(["--shared", *shared])
+    for p in files:
+        cmd.append(f"--files={p}")
+    for p in shared:
+        cmd.append(f"--shared={p}")
     if slice_name:
-        cmd.extend(["--slice", slice_name])
+        cmd.append(f"--slice={slice_name}")
     try:
         r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60, env=clean_env())
     except subprocess.TimeoutExpired as e:
@@ -556,11 +556,13 @@ def check_files_preflight(
 def _cleanup_refused_worktree(main: Path, wt: Path, branch: str) -> bool:
     """Remove ONLY the empty worktree and newly created branch after a FilesClaimed race."""
     try:
-        rm_wt = git(main, "worktree", "remove", "--force", str(wt), timeout=60)
+        rm_wt = git(main, "worktree", "remove", str(wt), timeout=60)
+        if rm_wt.returncode != 0:
+            return False
         rm_br = git(main, "branch", "-D", branch, timeout=30)
     except subprocess.TimeoutExpired:
         return False
-    return rm_wt.returncode == 0 and rm_br.returncode == 0 and not wt.exists()
+    return rm_br.returncode == 0 and not wt.exists()
 
 
 def claim(
@@ -578,14 +580,14 @@ def claim(
 ) -> str:
     purpose = f"ade-new-worktree {branch}" + (f" (issue #{issue})" if issue is not None else "")
     cmd = [sys.executable, claims_bin, "new", "--path", str(path), "--purpose", purpose, *owner_flags]
-    if files:
-        cmd.extend(["--files", *files])
-    if shared:
-        cmd.extend(["--shared", *shared])
+    for p in files or ():
+        cmd.append(f"--files={p}")
+    for p in shared or ():
+        cmd.append(f"--shared={p}")
     if manifest:
-        cmd.extend(["--manifest", manifest])
+        cmd.append(f"--manifest={manifest}")
     if slice_name:
-        cmd.extend(["--slice", slice_name])
+        cmd.append(f"--slice={slice_name}")
     try:
         r = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60, env=clean_env())
     except subprocess.TimeoutExpired as e:

@@ -393,10 +393,10 @@ def test_legacy_record_without_files_and_legacy_string_owner_work(tmp_path: Path
     assert leg is not None
     assert leg["path"] == str(wt1)
     assert leg["owner"]["agent"] == "legacy-agent"
-    assert leg["files"] == []
-    assert leg["shared"] == []
-    assert leg["manifest"] == ""
-    assert leg["slice"] == ""
+    assert "files" not in leg
+    assert "shared" not in leg
+    assert "manifest" not in leg
+    assert "slice" not in leg
 
     # A new claim with files is NOT blocked by a legacy claim with no files
     r = _run_cli("new", "--id", "c-new", "--path", str(wt2), "--owner-agent", AGENT_A, "--files", "**")
@@ -427,20 +427,23 @@ def test_hostile_record_repaired_on_read(tmp_path: Path) -> None:
     c = ade_claims.read_claim("hostile-1")
     assert c is not None
     assert c["id"] == "hostile-1"
-    assert c["files"] == []
-    assert c["shared"] == []
+    assert c["owner"]["agent"] == ""
+    assert c["allow"] == []
     assert c["manifest"] == ""
     assert c["slice"] == ""
+    # Malformed `files`/`shared` stay preserved for fail-closed overlap checks (L1).
+    assert c["files"] == 3
+    assert c["shared"] == {"bad": True}
 
-    # Mixed list drops non-strings and keeps strings
+    # Mixed list preserves non-string entries so overlap checks fail closed rather than dropping them.
     (cdir / "hostile-2.json").write_text(
         json.dumps({"v": 1, "path": str(tmp_path), "files": [1, "bin/ok.py", None], "shared": ["changelog.d/*", 42]}),
         encoding="utf-8",
     )
     c2 = ade_claims.read_claim("hostile-2")
     assert c2 is not None
-    assert c2["files"] == ["bin/ok.py"]
-    assert c2["shared"] == ["changelog.d/*"]
+    assert c2["files"] == [1, "bin/ok.py", None]
+    assert c2["shared"] == ["changelog.d/*", 42]
 
 
 def test_corrupt_claim_file_fails_closed_exit_2(tmp_path: Path) -> None:
@@ -804,4 +807,112 @@ def test_create_claim_library_api_normalizes_and_rejects_invalid_patterns(tmp_pa
         with pytest.raises(ValueError):
             ade_claims.create_claim(bad_claim)
         assert ade_claims.read_claim(cid) is None
+
+
+# ---------------------------------------------------------------------------
+# 6. Round-2 regression tests (M1 leading-dash refusal, L1 malformed stored fields)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "dash_pattern",
+    [
+        "-",
+        "-f",
+        "--path=/tmp/other",
+        "--owner-agent=11111111-2222-3333-4444-555555555555",
+        "--ttl=0",
+        "./--path=/tmp/other",
+        "./-foo.py",
+    ],
+)
+def test_normalize_file_pattern_refuses_leading_dash(dash_pattern: str) -> None:
+    with pytest.raises(ValueError):
+        ade_claims.normalize_file_pattern(dash_pattern)
+
+
+def test_cli_refuses_leading_dash_patterns_and_accepts_repeated_equals_flags(tmp_path: Path) -> None:
+    origin = "https://github.com/frdminc/djbclark-ade.git"
+    wt = _make_repo(tmp_path / "wt", origin=origin, branch="b1")
+
+    for bad in ("--path=/tmp/other", "--owner-agent=X", "--ttl=0", "-f", "./--ttl=0"):
+        r_chk = _run_cli("check", "--path", str(wt), f"--files={bad}")
+        assert r_chk.returncode == 2, (bad, r_chk.stdout, r_chk.stderr)
+        r_new = _run_cli("new", "--id", "c-dash", "--path", str(wt), "--owner-agent", AGENT_A, f"--files={bad}")
+        assert r_new.returncode == 2, (bad, r_new.stdout, r_new.stderr)
+        assert ade_claims.read_claim("c-dash") is None
+
+    # Repeated --files=<p> and --shared=<p> work cleanly in both `check` and `new`.
+    r_ok = _run_cli(
+        "new",
+        "--id",
+        "c-eq",
+        "--path",
+        str(wt),
+        "--owner-agent",
+        AGENT_A,
+        "--files=bin/a.py",
+        "--files=docs/b.md",
+        "--shared=changelog.d/*",
+        "--shared=docs/queue.d/*",
+    )
+    assert r_ok.returncode == 0, r_ok.stderr
+    saved = ade_claims.read_claim("c-eq")
+    assert saved is not None
+    assert saved["files"] == ["bin/a.py", "docs/b.md"]
+    assert saved["shared"] == ["changelog.d/*", "docs/queue.d/*"]
+
+    r_hit = _run_cli("check", "--path", str(wt), "--files=bin/other.py", "--files=docs/b.md")
+    assert r_hit.returncode == ade_claims.EXIT_FILES_CLAIMED == 5
+
+
+@pytest.mark.parametrize(
+    "bad_fields",
+    [
+        {"files": "bin/a.py"},
+        {"files": [3]},
+        {"files": {"a": 1}},
+        {"shared": [None]},
+        {"files": 3},
+        {"files": [1, "bin/ok.py", None]},
+    ],
+)
+def test_stored_record_with_non_list_or_non_string_files_shared_fails_closed(
+    tmp_path: Path, bad_fields: dict
+) -> None:
+    origin = "https://github.com/frdminc/djbclark-ade.git"
+    wt1 = _make_repo(tmp_path / "wt1", origin=origin, branch="b1")
+    wt2 = _make_repo(tmp_path / "wt2", origin=origin, branch="b2")
+
+    cdir = ade_claims.claims_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "bad-field.json").write_text(
+        json.dumps(
+            {
+                "v": 1,
+                "id": "bad-field",
+                "path": str(wt1),
+                "repo_origin": origin,
+                "branch": "b1",
+                "owner": {"agent": AGENT_A, "record": AGENT_A, "session": None, "model": ""},
+                "state": "active",
+                **bad_fields,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    r_new = _run_cli("new", "--id", "c-blocked", "--path", str(wt2), "--owner-agent", AGENT_B, "--files", "bin/other.py")
+    assert r_new.returncode == ade_claims.EXIT_FILES_CLAIMED == 5, (bad_fields, r_new.stdout, r_new.stderr)
+    assert "bad-field" in r_new.stderr
+    assert "(invalid stored field)" in r_new.stderr
+    assert ade_claims.read_claim("c-blocked") is None
+
+    r_chk = _run_cli("check", "--path", str(wt2), "--files", "docs/unrelated.md", "--json")
+    assert r_chk.returncode == ade_claims.EXIT_FILES_CLAIMED == 5, (bad_fields, r_chk.stdout, r_chk.stderr)
+    payload = json.loads(r_chk.stdout)
+    assert payload["ok"] is False
+    assert payload["conflicts"][0]["claim_id"] == "bad-field"
+    assert "(invalid stored field)" in payload["conflicts"][0]["pair"][1]
+
 

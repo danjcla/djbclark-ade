@@ -469,9 +469,19 @@ def create_claim(claim: dict[str, Any], pointer_for: Optional[str | os.PathLike[
     return target
 
 
+def _has_stored_file_field(claim: dict[str, Any], key: str) -> bool:
+    """True when `key` ('files' or 'shared') is present and either non-empty or malformed (non-list)."""
+    if key not in claim:
+        return False
+    val = claim[key]
+    return not isinstance(val, list) or bool(val)
+
+
 def _sanitize(data: dict[str, Any], claim_id: str) -> dict[str, Any]:
     """Force every field the guard reads to its schema type: a hostile or corrupt record (`id=[]`,
-    `owner.agent=7`, `allow=3`, `files=3`) must neither crash the guard nor blind it. The file name IS the id."""
+    `owner.agent=7`, `allow=3`, `files=3`) must neither crash the guard nor blind it. The file name IS the id.
+    Optional slice fields (`files`, `shared`, `manifest`, `slice`) are kept only when present in `data`,
+    and malformed `files`/`shared` values are preserved so overlap checks fail closed."""
     def text(v: Any, default: str = "") -> str:
         return v if isinstance(v, str) else default
 
@@ -484,14 +494,19 @@ def _sanitize(data: dict[str, Any], claim_id: str) -> dict[str, Any]:
                   "session": owner.get("session") if isinstance(owner.get("session"), str) else None,
                   "agent": text(owner.get("agent")), "model": text(owner.get("model"))}
     c["allow"] = [a for a in data.get("allow", []) if isinstance(a, str)] if isinstance(data.get("allow"), list) else []
-    for k in ("path", "branch", "repo_origin", "created_at", "manifest", "slice"):
+    for k in ("path", "branch", "repo_origin", "created_at"):
         c[k] = text(data.get(k))
+    for k in ("manifest", "slice"):
+        if k in data:
+            c[k] = text(data.get(k))
     if not c["path"]:
         c["path"] = text(data.get("worktree"))   # legacy records keep the workspace path under `worktree` (#1641)
     c["state"] = text(data.get("state"), "active")   # an unreadable state keeps the protection on
     c["expires_at"] = data.get("expires_at") if isinstance(data.get("expires_at"), str) else None
-    c["files"] = [x for x in data.get("files", []) if isinstance(x, str)] if isinstance(data.get("files"), list) else []
-    c["shared"] = [x for x in data.get("shared", []) if isinstance(x, str)] if isinstance(data.get("shared"), list) else []
+    for k in ("files", "shared"):
+        if k in data:
+            val = data[k]
+            c[k] = list(val) if isinstance(val, list) else val
     return c
 
 
@@ -807,9 +822,9 @@ def set_state(claim_id: str, state: str) -> Optional[dict[str, Any]]:
         if c is None:
             return None
         if state == "active":
-            c_files = c.get("files") if isinstance(c.get("files"), list) else []
-            c_shared = c.get("shared") if isinstance(c.get("shared"), list) else []
-            has_files = bool(c_files or c_shared)
+            has_f = _has_stored_file_field(c, "files")
+            has_s = _has_stored_file_field(c, "shared")
+            has_files = has_f or has_s
             active = list_claims("active", strict=has_files)
             mine = _owner_keys(c)
             older: list[str] = []
@@ -820,9 +835,15 @@ def set_state(claim_id: str, state: str) -> Optional[dict[str, Any]]:
                     else:
                         raise PathClaimed(f"{c.get('path')} is already claimed by {o.get('id')!r} ({owner_label(o)})")
             if has_files:
+                raw_f = c.get("files") if has_f else []
+                raw_s = c.get("shared") if has_s else []
+                if not isinstance(raw_f, list) or not all(isinstance(x, str) for x in raw_f):
+                    raise ValueError(f"claim {claim_id!r} has invalid files field {raw_f!r}")
+                if not isinstance(raw_s, list) or not all(isinstance(x, str) for x in raw_s):
+                    raise ValueError(f"claim {claim_id!r} has invalid shared field {raw_s!r}")
                 conflicts = check_file_overlaps(
-                    c_files,
-                    c_shared,
+                    raw_f,
+                    raw_s,
                     path=c.get("path"),
                     repo_origin=str(c.get("repo_origin") or ""),
                     slice_name=str(c.get("slice") or ""),
@@ -1364,8 +1385,8 @@ def normalize_file_pattern(raw: Any) -> str:
     """Normalize a repo-relative POSIX path or glob (docs/parallel-dev.md IV.2.b):
     NFC-normalize Unicode, drop leading `./` and repeated `/`, preserve a trailing `/` (subtree),
     and refuse empty strings, control characters, leading/trailing whitespace, leading `!` negation,
-    brace globs (`{...}`), backslashes (`\\`), absolute paths, `..` segments, and `**` inside a
-    segment."""
+    leading `-`, brace globs (`{...}`), backslashes (`\\`), absolute paths, `..` segments, and `**`
+    inside a segment."""
     import unicodedata
 
     if not isinstance(raw, str):
@@ -1377,6 +1398,8 @@ def normalize_file_pattern(raw: Any) -> str:
     norm_raw = unicodedata.normalize("NFC", raw)
     if norm_raw.startswith("!"):
         raise ValueError(f"invalid file pattern {raw!r}: negation patterns ('!') are not supported")
+    if norm_raw.startswith("-"):
+        raise ValueError(f"invalid file pattern {raw!r}: patterns starting with '-' are not allowed")
     if "{" in norm_raw or "}" in norm_raw:
         raise ValueError(
             f"invalid file pattern {raw!r}: brace globs ('{{...}}') are not supported; pass separate patterns"
@@ -1398,6 +1421,8 @@ def normalize_file_pattern(raw: Any) -> str:
     if not cleaned:
         raise ValueError(f"invalid file pattern {raw!r}: pattern resolves to empty path")
     joined = "/".join(cleaned)
+    if joined.startswith("-"):
+        raise ValueError(f"invalid file pattern {raw!r}: patterns starting with '-' are not allowed")
     if trailing_slash and cleaned[-1] != "**":
         return joined + "/"
     return joined
@@ -1663,15 +1688,20 @@ def patterns_overlap(
 
 
 def _safe_expand_existing(
-    patterns: Sequence[str],
+    patterns: Any,
     *,
+    field: str = "",
     repo_root: Optional[Path],
     symlinks: Optional[dict[str, str]],
     tracked_cache: Optional[tuple[dict[str, tuple[str, bool]], set[str]]],
 ) -> list[tuple[str, list[list[str]]]]:
+    invalid_field_label = f"{field} (invalid stored field)" if field else "(invalid stored field)"
+    if not isinstance(patterns, (list, tuple)):
+        return [(invalid_field_label, [["**"]])]
     out: list[tuple[str, list[list[str]]]] = []
     for raw in patterns:
         if not isinstance(raw, str):
+            out.append((invalid_field_label, [["**"]]))
             continue
         try:
             disp, exp = expand_file_pattern(
@@ -1695,8 +1725,8 @@ def _safe_expand_existing(
 def find_file_overlap(
     files_a: Sequence[str],
     shared_a: Sequence[str],
-    files_b: Sequence[str],
-    shared_b: Sequence[str],
+    files_b: Any,
+    shared_b: Any,
     *,
     repo_root: Optional[Path] = None,
     symlinks: Optional[dict[str, str]] = None,
@@ -1722,8 +1752,8 @@ def find_file_overlap(
             for p in shared_a
         )
     ]
-    exp_fb = _safe_expand_existing(files_b, repo_root=repo_root, symlinks=symlinks, tracked_cache=cache)
-    exp_sb = _safe_expand_existing(shared_b, repo_root=repo_root, symlinks=symlinks, tracked_cache=cache)
+    exp_fb = _safe_expand_existing(files_b, field="files", repo_root=repo_root, symlinks=symlinks, tracked_cache=cache)
+    exp_sb = _safe_expand_existing(shared_b, field="shared", repo_root=repo_root, symlinks=symlinks, tracked_cache=cache)
 
     def _pair_hit(
         left: Sequence[tuple[str, list[list[str]]]],
@@ -1876,12 +1906,14 @@ def check_file_overlaps(
         cid = str(c.get("id") or "")
         if cid in ignore_set:
             continue
-        c_files = c.get("files") if isinstance(c.get("files"), list) else []
-        c_shared = c.get("shared") if isinstance(c.get("shared"), list) else []
-        if not c_files and not c_shared:
+        has_f = _has_stored_file_field(c, "files")
+        has_s = _has_stored_file_field(c, "shared")
+        if not has_f and not has_s:
             continue
         if not _claim_same_repo_for_files(c, ws_urls, ws_common, ws_remoteless=ws_remoteless):
             continue
+        c_files = c["files"] if has_f else []
+        c_shared = c["shared"] if has_s else []
         hit = find_file_overlap(
             files, shared, c_files, c_shared, repo_root=ws_root, _tracked_cache=tracked_cache
         )

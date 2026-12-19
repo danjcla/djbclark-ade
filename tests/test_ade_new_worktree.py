@@ -1437,6 +1437,7 @@ def test_files_claimed_race_after_precheck_cleans_up_worktree_and_branch_exit_2(
         encoding="utf-8",
     )
     env["root"].mkdir(exist_ok=True)
+    run_env = {**caller_env(), "ADE_STATE_DIR": str(tmp_path / "ade-state")}
     r = subprocess.run(
         [
             sys.executable,
@@ -1454,9 +1455,9 @@ def test_files_claimed_race_after_precheck_cleans_up_worktree_and_branch_exit_2(
         ],
         capture_output=True,
         text=True,
-        env=caller_env(),
+        env=run_env,
     )
-    assert r.returncode == 2
+    assert r.returncode == 2, (r.returncode, r.stdout, r.stderr)
     assert "removed newly created worktree" in r.stderr
     assert not (env["root"] / "proj-race-slice-wt").exists()
     assert git("branch", "--list", "race-slice", cwd=co) == ""
@@ -1534,5 +1535,140 @@ def test_new_worktree_without_files_succeeds_beside_corrupt_claim_file(tmp_path,
     assert j["claim_id"]
     assert Path(j["path"]).is_dir()
     assert (claims_dir / f"{j['claim_id']}.json").is_file()
+
+
+def test_files_and_shared_leading_dash_argument_injection_refused_exit_2(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["master"], "master"))
+    other_wt = tmp_path / "other-wt"
+    git("worktree", "add", "-b", "other-branch", str(other_wt), "HEAD", cwd=co)
+    other_gitdir = Path(git("rev-parse", "--path-format=absolute", "--git-dir", cwd=other_wt))
+    assert not (other_gitdir / "ade-claim").exists()
+
+    state_dir = tmp_path / "ade-state"
+    real_claims = ROOT / "bin" / "ade_claims.py"
+    run_env = {**caller_env(), "ADE_STATE_DIR": str(state_dir)}
+    env["root"].mkdir(exist_ok=True)
+
+    cases = [
+        ("inj-path", ["--files=docs/y.md", f"--files=--path={other_wt}"]),
+        ("inj-owner", ["--files=docs/y.md", "--files=--owner-agent=11111111-2222-3333-4444-555555555555"]),
+        ("inj-ttl", ["--files=docs/y.md", "--files=--ttl=0"]),
+        ("inj-shared", ["--shared=changelog.d/*", f"--shared=--path={other_wt}"]),
+    ]
+    for slug, extra in cases:
+        r = subprocess.run(
+            [
+                sys.executable,
+                str(TOOL),
+                "--repo",
+                str(co),
+                "--name",
+                slug,
+                "--root",
+                str(env["root"]),
+                "--claims-bin",
+                str(real_claims),
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            env=run_env,
+        )
+        assert r.returncode == 2, (slug, r.returncode, r.stdout, r.stderr)
+        assert not (env["root"] / f"proj-{slug}-wt").exists(), slug
+        assert git("branch", "--list", slug, cwd=co) == "", slug
+        assert not (other_gitdir / "ade-claim").exists(), slug
+        claims_dir = state_dir / "claims"
+        assert not claims_dir.exists() or list(claims_dir.glob("*.json")) == [], slug
+
+
+def test_files_claimed_race_cleanup_succeeds_under_ade_git_guard_shim(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["master"], "master"))
+    race_stub = tmp_path / "race_claims.py"
+    race_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "if sys.argv[1] == 'check':\n"
+        "    sys.exit(0)\n"
+        "print('ade_claims: files overlap active claim c1', file=sys.stderr)\n"
+        "sys.exit(5)\n",
+        encoding="utf-8",
+    )
+    state_dir = tmp_path / "ade-state"
+    shim_dir = ROOT / "libexec" / "agent-bin"
+    assert (shim_dir / "git").exists()
+    run_env = {
+        **caller_env(),
+        "ADE_STATE_DIR": str(state_dir),
+        "ACP_RUN_AGENT": "1",
+        "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+    }
+    env["root"].mkdir(exist_ok=True)
+    r = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "--repo",
+            str(co),
+            "--name",
+            "shim-race",
+            "--root",
+            str(env["root"]),
+            "--claims-bin",
+            str(race_stub),
+            "--files",
+            "bin/a.py",
+        ],
+        capture_output=True,
+        text=True,
+        env=run_env,
+    )
+    assert r.returncode == 2, (r.returncode, r.stdout, r.stderr)
+    assert "removed newly created worktree" in r.stderr
+    assert not (env["root"] / "proj-shim-race-wt").exists()
+    assert git("branch", "--list", "shim-race", cwd=co) == ""
+
+
+def test_files_claimed_race_cleanup_keeps_dirty_worktree_exit_5(tmp_path, env):
+    co = make_clone(tmp_path, make_remote(tmp_path, ["master"], "master"))
+    dirty_stub = tmp_path / "dirty_race_claims.py"
+    dirty_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        "if sys.argv[1] == 'check':\n"
+        "    sys.exit(0)\n"
+        "wt = pathlib.Path(sys.argv[sys.argv.index('--path') + 1])\n"
+        "(wt / 'untracked.txt').write_text('keep me\\n', encoding='utf-8')\n"
+        "print('ade_claims: files overlap active claim c1', file=sys.stderr)\n"
+        "sys.exit(5)\n",
+        encoding="utf-8",
+    )
+    state_dir = tmp_path / "ade-state"
+    run_env = {**caller_env(), "ADE_STATE_DIR": str(state_dir)}
+    env["root"].mkdir(exist_ok=True)
+    r = subprocess.run(
+        [
+            sys.executable,
+            str(TOOL),
+            "--repo",
+            str(co),
+            "--name",
+            "dirty-race",
+            "--root",
+            str(env["root"]),
+            "--claims-bin",
+            str(dirty_stub),
+            "--files",
+            "bin/a.py",
+        ],
+        capture_output=True,
+        text=True,
+        env=run_env,
+    )
+    assert r.returncode == 5, (r.returncode, r.stdout, r.stderr)
+    wt = env["root"] / "proj-dirty-race-wt"
+    assert (wt / "untracked.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert git("branch", "--list", "dirty-race", cwd=co) != ""
+
 
 
