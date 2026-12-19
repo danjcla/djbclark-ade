@@ -102,6 +102,36 @@ def _make_fake_tools(
     model_state_file = tmp_path / "model-state.json"
     model_state_file.write_text(json.dumps({NEW_LEAD_ID: {"model": "default-model", "permission_mode": "bypassPermissions"}}), encoding="utf-8")
 
+    paseo_state_file = tmp_path / "fake-paseo-state.json"
+    paseo_state_file.write_text(
+        json.dumps({
+            "local_server_id": src_server,
+            "agents": {
+                OLD_LEAD_ID: {
+                    "ServerId": src_server,
+                    "Id": OLD_LEAD_ID,
+                    "Provider": "claude",
+                    "Model": "claude-opus-4-6",
+                    "Mode": "bypassPermissions",
+                    "Status": "idle",
+                    "Archived": False,
+                    "Labels": {},
+                },
+                NEW_LEAD_ID: {
+                    "ServerId": dst_server,
+                    "Id": NEW_LEAD_ID,
+                    "Provider": "claude",
+                    "Model": "default-model",
+                    "Mode": "bypassPermissions",
+                    "Status": "idle",
+                    "Archived": False,
+                    "Labels": {},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+
     state_cfg_path.write_text(
         json.dumps({
             "parity_ok": True,
@@ -204,7 +234,13 @@ if sub == "quiet":
 if sub == "transfer-rebind":
     blockers = cfg.get("rebind_blockers", [])
     tfrom = "wrong:id" if cfg.get("bad_transferred_from") else f"{src_server}:{OLD_LEAD_ID}"
-    tto = "wrong:id" if cfg.get("bad_transferred_to") else f"{dst_server}:{NEW_LEAD_ID}"
+    if "--apply" in sys.argv and not blockers:
+        pfile = Path({str(paseo_state_file)!r})
+        pstate = json.loads(pfile.read_text(encoding="utf-8"))
+        pstate["agents"][{NEW_LEAD_ID!r}]["Labels"]["ade.transferred_from"] = tfrom
+        if cfg.get("bad_transferred_to"):
+            pstate["agents"][{OLD_LEAD_ID!r}]["Labels"]["ade.transferred_to"] = "wrong:id"
+        pfile.write_text(json.dumps(pstate), encoding="utf-8")
     res = {{
         "mode": "apply" if "--apply" in sys.argv else "dry-run",
         "dest_server_id": {dst_server!r},
@@ -218,12 +254,6 @@ if sub == "transfer-rebind":
                 "labels": {{"ade.transferred_from": tfrom}},
             }}
         ],
-        "source_labels": {{
-            {OLD_LEAD_ID!r}: {{
-                "ade.transferred_to": tto,
-                "ade.retired_to": {NEW_LEAD_ID!r},
-            }}
-        }},
         "coordination_actions": [
             {{
                 "role_id": "role-demo-lead",
@@ -287,7 +317,14 @@ sys.exit(2)
 import json, os, sys
 req = json.load(sys.stdin)
 with open({str(call_log)!r}, "a") as fh:
-    fh.write(json.dumps({{"tool": "ade-coord", "argv": sys.argv[1:], "req": req, "paseo_agent_id": os.environ.get("PASEO_AGENT_ID")}}) + "\\n")
+    fh.write(json.dumps({{
+        "tool": "ade-coord",
+        "argv": sys.argv[1:],
+        "req": req,
+        "paseo_agent_id": os.environ.get("PASEO_AGENT_ID"),
+        "paseo_agent_cwd": os.environ.get("PASEO_AGENT_CWD"),
+        "paseo_workspace_id": os.environ.get("PASEO_WORKSPACE_ID"),
+    }}) + "\\n")
 print(json.dumps({{"ok": True, "result": {{"role_id": req["role_id"], "status": "transferred"}}}}))
 """,
     )
@@ -335,6 +372,23 @@ import json, sys
 from pathlib import Path
 req = json.load(sys.stdin)
 Path({str(retire_marker)!r}).write_text(json.dumps(req), encoding="utf-8")
+pfile = Path({str(paseo_state_file)!r})
+if pfile.exists():
+    pstate = json.loads(pfile.read_text(encoding="utf-8"))
+    labels_map = req.get("retirement_labels") or {{}}
+    for old_id, new_id in (req.get("agent_map") or {{}}).items():
+        if old_id in pstate.get("agents", {{}}):
+            pstate["agents"][old_id]["Archived"] = True
+            pstate["agents"][old_id]["ArchivedAt"] = "2026-12-19T00:00:00Z"
+            pstate["agents"][old_id]["Status"] = "closed"
+            cur = dict(pstate["agents"][old_id].get("Labels") or {{}})
+            cur.update(labels_map.get(old_id) or {{
+                "ade.transferred_to": f"{{req.get('dest_server_id')}}:{{new_id}}",
+                "ade.retired_to": new_id,
+                "ade.retired": "1",
+            }})
+            pstate["agents"][old_id]["Labels"] = cur
+    pfile.write_text(json.dumps(pstate), encoding="utf-8")
 with open({str(call_log)!r}, "a") as fh:
     fh.write(json.dumps({{"tool": "retire-cmd", "req": req}}) + "\\n")
 print(json.dumps({{"ok": True, "retired": sorted(req.get("agent_map", {{}}).keys())}}))
@@ -342,6 +396,7 @@ print(json.dumps({{"ok": True, "retired": sorted(req.get("agent_map", {{}}).keys
     )
 
     dest_runner = _make_dest_runner(fdir / "fake-dest-runner", call_log)
+    fake_paseo = _make_stateful_paseo(fdir / "fake-paseo", call_log, paseo_state_file, local_server_id=src_server)
 
     return {
         "parity": parity,
@@ -354,6 +409,8 @@ print(json.dumps({{"ok": True, "retired": sorted(req.get("agent_map", {{}}).keys
         "retire_cmd": retire_cmd,
         "retire_marker": retire_marker,
         "dest_runner": dest_runner,
+        "paseo": fake_paseo,
+        "paseo_state": paseo_state_file,
     }
 
 
@@ -373,6 +430,7 @@ def _base_cli_args(
     tools: Dict[str, Path],
     transfer_id: str = "xfer-test-001",
     include_dest_cmd: bool = True,
+    include_paseo_bin: bool = True,
 ) -> List[str]:
     args = [
         "--state-dir", str(state_dir),
@@ -397,6 +455,8 @@ def _base_cli_args(
     ]
     if include_dest_cmd and "dest_runner" in tools:
         args.extend(["--dest-cmd", str(tools["dest_runner"])])
+    if include_paseo_bin and "paseo" in tools:
+        args.extend(["--paseo-bin", str(tools["paseo"])])
     return args
 
 
@@ -470,9 +530,14 @@ def test_end_to_end_plan_dry_run_apply_and_status(tmp_path: Path) -> None:
     dry_calls = _read_calls(call_log)
     assert all(c["tool"] not in ("ade-coord", "retire-cmd", "ade-lead-of", "ade-send-guard") for c in dry_calls)
 
-    # 3. `run --apply --resume` executes all 6 mutating stages (since dry-run stages are not `done`).
+    # 3. `run --apply --resume` executes all 6 mutating stages (running from outside controller session).
     call_log.unlink()
-    apply_env = {**os.environ, "PASEO_AGENT_ID": OLD_LEAD_ID}
+    apply_env = {
+        **os.environ,
+        "PASEO_AGENT_ID": OUTSIDE_CONTROLLER_ID,
+        "PASEO_AGENT_CWD": "/tmp/controller-cwd",
+        "PASEO_WORKSPACE_ID": "wks_controller",
+    }
     apply_proc = subprocess.run(
         [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--resume", "xfer-test-001", *base],
         capture_output=True,
@@ -520,10 +585,12 @@ def test_end_to_end_plan_dry_run_apply_and_status(tmp_path: Path) -> None:
     assert len(set_calls) == 1
     assert set_calls[0]["argv"] == ["set", NEW_LEAD_ID, "claude-opus-4-6", "--host", "host-dst"]
 
-    # Verify ade-coord ran with PASEO_AGENT_ID unset and resource_free=True.
+    # Verify ade-coord ran with PASEO_AGENT_ID, PASEO_AGENT_CWD, PASEO_WORKSPACE_ID unset and resource_free=True.
     coord_calls = [c for c in calls if c["tool"] == "ade-coord"]
     assert len(coord_calls) == 1
     assert coord_calls[0]["paseo_agent_id"] is None
+    assert coord_calls[0]["paseo_agent_cwd"] is None
+    assert coord_calls[0]["paseo_workspace_id"] is None
     assert coord_calls[0]["req"]["resource_free"] is True
     assert coord_calls[0]["req"]["next_owner"]["agent"] == NEW_LEAD_ID
 
@@ -581,7 +648,7 @@ def test_resumability_skips_completed_stages_after_stage4_failure(tmp_path: Path
     assert ledger["stages"]["verify_retire_source"]["status"] == ade_transfer.STAGE_STATUS_PENDING
     assert not tools["retire_marker"].exists()
 
-    # Clear the fault and resume via `--resume` — stages 1..3 must NOT be re-executed.
+    # Clear the fault and resume via `--resume` — stages 1..3 (and Stage 4 import-cmd!) must NOT be re-executed.
     cfg["model_set_fail"] = False
     cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
     call_log.unlink()
@@ -597,6 +664,7 @@ def test_resumability_skips_completed_stages_after_stage4_failure(tmp_path: Path
             "--src-claude-dir", str(src_claude),
             "--dest-claude-dir", str(dst_claude),
             "--dest-cmd", str(tools["dest_runner"]),
+            "--paseo-bin", str(tools["paseo"]),
             "--ade-host-parity", str(tools["parity"]),
             "--ade-tell-all-local", str(tools["tell_all"]),
             "--import-cmd", str(tools["import_cmd"]),
@@ -614,7 +682,12 @@ def test_resumability_skips_completed_stages_after_stage4_failure(tmp_path: Path
     assert resumed.returncode == 0, resumed.stderr
     resumed_calls = _read_calls(call_log)
     assert not any(c["tool"] == "ade-host-parity" for c in resumed_calls)
-    assert not any(c["tool"] == "ade-tell-all-local" and c.get("sub") in ("transfer-plan", "quiet") for c in resumed_calls)
+    assert not any(c["tool"] == "ade-tell-all-local" and c.get("sub") == "transfer-plan" for c in resumed_calls)
+    # Stage 2 quiet was NOT re-run; only Stage 6 pre-retire quiet re-check ran (H3).
+    quiet_calls = [c for c in resumed_calls if c["tool"] == "ade-tell-all-local" and c.get("sub") == "quiet"]
+    assert len(quiet_calls) == 1 and "pre-retire" in " ".join(quiet_calls[0]["argv"])
+    # M1: import-cmd was NOT re-invoked on resume.
+    assert not any(c["tool"] == "import-cmd" for c in resumed_calls)
     assert any(c["tool"] == "paseo-set-model" and c["argv"][0] == "set" for c in resumed_calls)
     assert any(c["tool"] == "ade-tell-all-local" and c.get("sub") == "transfer-rebind" for c in resumed_calls)
     assert tools["retire_marker"].is_file()
@@ -703,9 +776,10 @@ def test_sync_refuses_escaping_and_secret_symlinks_and_builds_rsync_args(tmp_pat
     with pytest.raises(ade_transfer.TransferError, match="secret-denied"):
         ade_transfer.copy_safe_tree(src_b, tmp_path / "dst-b", policy)
 
-    # Deterministic rsync argv includes -rltDz --executability --no-perms and --exclude rules.
+    # Deterministic rsync argv includes -rltDz --executability --no-perms, -s, -e BatchMode, and --exclude rules.
     rsync_argv = ade_transfer.build_rsync_args(src_a, "host-dst:/srv/dst/", policy, rsync_bin="/usr/bin/rsync", dry_run=True)
     assert rsync_argv[:5] == ["/usr/bin/rsync", "-rltDz", "--executability", "--no-perms", "--dry-run"]
+    assert "-s" in rsync_argv
     assert ".venv" in rsync_argv
     assert ".env" in rsync_argv
     assert "*credentials*" in rsync_argv
@@ -748,30 +822,31 @@ def test_transcript_rewrite_malformed_json_and_symlink_fail_closed(tmp_path: Pat
 
 
 @pytest.mark.parametrize(
-    ("cfg_override", "expected_err"),
+    ("cfg_override", "expected_err", "pre_retire"),
     [
-        ({"parity_ok": False}, "ade-host-parity failed"),
-        ({"transfer_plan_eligible": False}, "transfer-plan refused"),
-        ({"quiet_active": ["agent-busy"]}, "quiesce incomplete"),
-        ({"model_readback_stale": True}, "model restore readback mismatch"),
-        ({"permission_mode": "default"}, "permission mode mismatch"),
-        ({"rebind_blockers": [{"reason": "missing_dest"}]}, "transfer-rebind failed"),
-        ({"coord_claims": ["claim-1"]}, "non-resource-free role"),
-        ({"coord_resource_free": False}, "non-resource-free role"),
-        ({"bad_transferred_from": True}, "ade.transferred_from mismatch"),
-        ({"bad_transferred_to": True}, "ade.transferred_to mismatch"),
-        ({"lead_of_host": "host-src"}, "refusing source retirement"),
-        ({"lead_of_server": "srv-wrong"}, "refusing source retirement"),
-        ({"lead_of_verified": False}, "refusing source retirement"),
-        ({"send_guard_exit": 4, "send_guard_action": "refuse"}, "refusing source retirement"),
-        ({"send_guard_target": OLD_LEAD_ID}, "refusing source retirement"),
-        ({"send_guard_server": "srv-wrong"}, "refusing source retirement"),
+        ({"parity_ok": False}, "ade-host-parity failed", True),
+        ({"transfer_plan_eligible": False}, "transfer-plan refused", True),
+        ({"quiet_active": ["agent-busy"]}, "quiesce incomplete", True),
+        ({"model_readback_stale": True}, "model restore readback mismatch", True),
+        ({"permission_mode": "default"}, "permission mode mismatch", True),
+        ({"rebind_blockers": [{"reason": "missing_dest"}]}, "transfer-rebind failed", True),
+        ({"coord_claims": ["claim-1"]}, "non-resource-free role", True),
+        ({"coord_resource_free": False}, "non-resource-free role", True),
+        ({"bad_transferred_from": True}, "ade.transferred_from mismatch", True),
+        ({"bad_transferred_to": True}, "ade.transferred_to mismatch", True),
+        ({"lead_of_host": "host-src"}, "refusing source retirement", True),
+        ({"lead_of_server": "srv-wrong"}, "refusing source retirement", True),
+        ({"lead_of_verified": False}, "refusing source retirement", True),
+        ({"send_guard_exit": 4, "send_guard_action": "refuse"}, "ade-send-guard", False),
+        ({"send_guard_target": OLD_LEAD_ID}, "ade-send-guard target mismatch", False),
+        ({"send_guard_server": "srv-wrong"}, "ade-send-guard server mismatch", False),
     ],
 )
 def test_fail_closed_gates_prevent_source_retirement(
     tmp_path: Path,
     cfg_override: Dict[str, Any],
     expected_err: str,
+    pre_retire: bool,
 ) -> None:
     src_root = tmp_path / "src-root"
     dst_root = tmp_path / "dst-root"
@@ -801,7 +876,11 @@ def test_fail_closed_gates_prevent_source_retirement(
     proc = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *base], capture_output=True, text=True, check=False)
     assert proc.returncode == ade_transfer.EXIT_ERROR
     assert expected_err in proc.stderr
-    assert not tools["retire_marker"].exists()
+    if pre_retire:
+        assert not tools["retire_marker"].exists()
+    else:
+        ledger = ade_transfer.load_ledger(state_dir / "xfer-gate-test.json")
+        assert ledger["stages"]["verify_retire_source"]["status"] == ade_transfer.STAGE_STATUS_FAILED
 
 
 def test_resumability_via_explicit_ledger_after_stage3_failure_and_human_outputs(tmp_path: Path) -> None:
@@ -854,6 +933,7 @@ def test_resumability_via_explicit_ledger_after_stage3_failure_and_human_outputs
             "--src-claude-dir", str(src_claude),
             "--dest-claude-dir", str(dst_claude),
             "--dest-cmd", str(tools["dest_runner"]),
+            "--paseo-bin", str(tools["paseo"]),
             "--ade-host-parity", str(tools["parity"]),
             "--ade-tell-all-local", str(tools["tell_all"]),
             "--import-cmd", str(tools["import_cmd"]),
@@ -871,7 +951,9 @@ def test_resumability_via_explicit_ledger_after_stage3_failure_and_human_outputs
     assert "verify_retire_source: done" in resumed.stdout
     resumed_calls = _read_calls(call_log)
     assert not any(c["tool"] == "ade-host-parity" for c in resumed_calls)
-    assert not any(c["tool"] == "ade-tell-all-local" and c.get("sub") in ("transfer-plan", "quiet") for c in resumed_calls)
+    assert not any(c["tool"] == "ade-tell-all-local" and c.get("sub") == "transfer-plan" for c in resumed_calls)
+    quiet_calls = [c for c in resumed_calls if c["tool"] == "ade-tell-all-local" and c.get("sub") == "quiet"]
+    assert len(quiet_calls) == 1 and "pre-retire" in " ".join(quiet_calls[0]["argv"])
     assert tools["retire_marker"].is_file()
 
     # Human-readable `status` and `run --plan` output.
@@ -1242,6 +1324,11 @@ if sub == "quiet":
     print(json.dumps({{"status": "quiet", "active": [], "idle_count": 1}}))
     sys.exit(0)
 if sub == "transfer-rebind":
+    if "--apply" in sys.argv:
+        pfile = Path({str(tools['paseo_state'])!r})
+        pstate = json.loads(pfile.read_text(encoding="utf-8"))
+        pstate["agents"][{NEW_LEAD_ID!r}]["Labels"]["ade.transferred_from"] = f"srv-src:{OLD_LEAD_ID}"
+        pfile.write_text(json.dumps(pstate), encoding="utf-8")
     print(json.dumps({{
         "mode": "apply" if "--apply" in sys.argv else "dry-run",
         "dest_server_id": "srv-dst",
@@ -1277,6 +1364,7 @@ sys.exit(2)
                 dst_claude=dst_claude,
                 tools=tools,
                 transfer_id="xfer-p1-2-manifest-paths",
+                include_dest_cmd=False,
             ),
         ],
         capture_output=True,
@@ -1374,6 +1462,11 @@ if sub == "quiet":
     print(json.dumps({{"status": "quiet", "active": [], "idle_count": 1}}))
     sys.exit(0)
 if sub == "transfer-rebind":
+    if "--apply" in sys.argv:
+        pfile = Path({str(tools['paseo_state'])!r})
+        pstate = json.loads(pfile.read_text(encoding="utf-8"))
+        pstate["agents"][{NEW_LEAD_ID!r}]["Labels"]["ade.transferred_from"] = f"srv-src:{OLD_LEAD_ID}"
+        pfile.write_text(json.dumps(pstate), encoding="utf-8")
     print(json.dumps({{
         "mode": "apply" if "--apply" in sys.argv else "dry-run",
         "dest_server_id": "srv-dst",
@@ -1447,6 +1540,7 @@ sys.exit(0)
                 dst_claude=dst_claude,
                 tools=tools,
                 transfer_id="xfer-p1-3-rsync",
+                include_dest_cmd=False,
             ),
         ],
         capture_output=True,
@@ -1540,6 +1634,11 @@ if sub == "quiet":
     print(json.dumps({{"status": "quiet", "active": [], "idle_count": 1}}))
     sys.exit(0)
 if sub == "transfer-rebind":
+    if "--apply" in sys.argv:
+        sp = Path({str(paseo_state_file)!r})
+        st = json.loads(sp.read_text(encoding="utf-8"))
+        st["agents"][{NEW_LEAD_ID!r}].setdefault("Labels", {{}})["ade.transferred_from"] = f"srv-src:{OLD_LEAD_ID}"
+        sp.write_text(json.dumps(st), encoding="utf-8")
     print(json.dumps({{
         "mode": "apply" if "--apply" in sys.argv else "dry-run",
         "dest_server_id": "srv-dst",
@@ -1597,6 +1696,7 @@ sys.exit(2)
                     "Mode": "bypassPermissions",
                     "Status": "idle",
                     "Archived": False,
+                    "Labels": {},
                 },
                 NEW_LEAD_ID: {
                     "Id": NEW_LEAD_ID,
@@ -1605,13 +1705,14 @@ sys.exit(2)
                     "Mode": "bypassPermissions",
                     "Status": "idle",
                     "Archived": False,
+                    "Labels": {},
                 },
             }
         }),
         encoding="utf-8",
     )
-    fake_paseo = _make_fake_paseo(tmp_path / "fake-paseo", call_log, paseo_state_file)
-    # Fake retire marks source agent archived in paseo_state_file too.
+    fake_paseo = _make_stateful_paseo(tmp_path / "fake-paseo", call_log, paseo_state_file)
+    # Fake retire stamps retirement labels and marks source agent archived in paseo_state_file.
     tools["retire_cmd"] = _write_exec(
         tmp_path / "p14-retire",
         f"""
@@ -1620,10 +1721,17 @@ from pathlib import Path
 req = json.load(sys.stdin)
 sp = Path({str(paseo_state_file)!r})
 st = json.loads(sp.read_text(encoding="utf-8"))
-for old_id in req.get("agent_map", {{}}):
+for old_id, new_id in (req.get("agent_map") or {{}}).items():
     if old_id in st["agents"]:
         st["agents"][old_id]["Archived"] = True
         st["agents"][old_id]["Status"] = "closed"
+        cur = dict(st["agents"][old_id].get("Labels") or {{}})
+        cur.update({{
+            "ade.transferred_to": f"{{req.get('dest_server_id')}}:{{new_id}}",
+            "ade.retired_to": new_id,
+            "ade.retired": "1",
+        }})
+        st["agents"][old_id]["Labels"] = cur
 sp.write_text(json.dumps(st), encoding="utf-8")
 print(json.dumps({{"ok": True, "retired": sorted(req.get("agent_map", {{}}).keys())}}))
 """,
@@ -1646,6 +1754,8 @@ print(json.dumps({{"ok": True, "retired": sorted(req.get("agent_map", {{}}).keys
                 dst_claude=dst_claude,
                 tools=tools,
                 transfer_id="xfer-p1-4-ok",
+                include_dest_cmd=False,
+                include_paseo_bin=False,
             ),
         ],
         capture_output=True,
@@ -1665,6 +1775,7 @@ print(json.dumps({{"ok": True, "retired": sorted(req.get("agent_map", {{}}).keys
     # B) Destination permission mode mismatch must fail closed even though manifest lacked permission_mode!
     pstate = json.loads(paseo_state_file.read_text(encoding="utf-8"))
     pstate["agents"][OLD_LEAD_ID]["Archived"] = False
+    pstate["agents"][OLD_LEAD_ID]["Labels"] = {}
     pstate["agents"][NEW_LEAD_ID]["Mode"] = "default"
     paseo_state_file.write_text(json.dumps(pstate), encoding="utf-8")
     model_state_file.write_text(json.dumps({NEW_LEAD_ID: {"model": "default-model"}}), encoding="utf-8")
@@ -1684,6 +1795,8 @@ print(json.dumps({{"ok": True, "retired": sorted(req.get("agent_map", {{}}).keys
                 dst_claude=dst_claude,
                 tools=tools,
                 transfer_id="xfer-p1-4-mismatch",
+                include_dest_cmd=False,
+                include_paseo_bin=False,
             ),
         ],
         capture_output=True,
@@ -1712,6 +1825,7 @@ print(json.dumps({{"ok": True, "retired": sorted(req.get("agent_map", {{}}).keys
                 tools=tools,
                 transfer_id="xfer-p1-4-no-capture",
                 include_dest_cmd=False,
+                include_paseo_bin=False,
             ),
         ],
         capture_output=True,
@@ -1730,36 +1844,13 @@ def test_p1_5_omitted_retire_cmd_fails_closed_against_live_source_agents(tmp_pat
     dst_claude = tmp_path / "dst-claude"
     call_log = tmp_path / "calls.jsonl"
     cfg_file = tmp_path / "fake-cfg.json"
-    paseo_state_file = tmp_path / "paseo-state.json"
 
     repos = _make_git_repo_with_worktree(src_root)
     _seed_claude_transcript(src_claude, repos["main"])
     tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
-    paseo_state_file.write_text(
-        json.dumps({
-            "agents": {
-                OLD_LEAD_ID: {
-                    "Id": OLD_LEAD_ID,
-                    "Provider": "claude",
-                    "Model": "claude-opus-4-6",
-                    "Mode": "bypassPermissions",
-                    "Status": "idle",
-                    "Archived": False,
-                },
-                NEW_LEAD_ID: {
-                    "Id": NEW_LEAD_ID,
-                    "Provider": "claude",
-                    "Model": "claude-opus-4-6",
-                    "Mode": "bypassPermissions",
-                    "Status": "idle",
-                    "Archived": False,
-                },
-            }
-        }),
-        encoding="utf-8",
-    )
-    fake_paseo = _make_fake_paseo(tmp_path / "fake-paseo", call_log, paseo_state_file)
-    dest_runner = _make_dest_runner(tmp_path / "dest-runner", call_log)
+    paseo_state_file = tools["paseo_state"]
+    fake_paseo = tools["paseo"]
+    dest_runner = tools["dest_runner"]
 
     # Strip --retire-cmd from CLI args to test default omitted --retire-cmd!
     cli_no_retire = [
@@ -1798,10 +1889,15 @@ def test_p1_5_omitted_retire_cmd_fails_closed_against_live_source_agents(tmp_pat
     assert st6_live["status"] == ade_transfer.STAGE_STATUS_FAILED
     assert st6_live["artifacts"].get("source_retired") is not True
 
-    # B) Once source agent is actually archived, resuming succeeds and records source_retired=True.
+    # B) Once source agent is actually labeled & archived, resuming succeeds and records source_retired=True.
     pstate = json.loads(paseo_state_file.read_text(encoding="utf-8"))
     pstate["agents"][OLD_LEAD_ID]["Archived"] = True
     pstate["agents"][OLD_LEAD_ID]["Status"] = "closed"
+    pstate["agents"][OLD_LEAD_ID]["Labels"] = {
+        "ade.retired": "1",
+        "ade.retired_to": NEW_LEAD_ID,
+        "ade.transferred_to": f"srv-dst:{NEW_LEAD_ID}",
+    }
     paseo_state_file.write_text(json.dumps(pstate), encoding="utf-8")
 
     resumed_ok = subprocess.run(
@@ -1815,9 +1911,11 @@ def test_p1_5_omitted_retire_cmd_fails_closed_against_live_source_agents(tmp_pat
     assert ledger_done["stages"]["verify_retire_source"]["status"] == ade_transfer.STAGE_STATUS_DONE
     assert ledger_done["stages"]["verify_retire_source"]["artifacts"]["source_retired"] is True
 
-    # C) Built-in --retire-via-paseo-archive archives a live source agent and verifies archival before completing.
+    # C) Built-in --retire-via-paseo-archive stamps labels + archives a live source agent and verifies readback!
     pstate["agents"][OLD_LEAD_ID]["Archived"] = False
     pstate["agents"][OLD_LEAD_ID]["Status"] = "idle"
+    pstate["agents"][OLD_LEAD_ID]["Labels"] = {}
+    pstate["agents"][NEW_LEAD_ID]["Labels"] = {}
     paseo_state_file.write_text(json.dumps(pstate), encoding="utf-8")
     cli_archive = [
         x if x != "xfer-p1-5-live" else "xfer-p1-5-archive"
@@ -1833,7 +1931,11 @@ def test_p1_5_omitted_retire_cmd_fails_closed_against_live_source_agents(tmp_pat
     ledger_arch = json.loads(archive_proc.stdout)
     assert ledger_arch["stages"]["verify_retire_source"]["status"] == ade_transfer.STAGE_STATUS_DONE
     assert ledger_arch["stages"]["verify_retire_source"]["artifacts"]["source_retired"] is True
-    assert json.loads(paseo_state_file.read_text(encoding="utf-8"))["agents"][OLD_LEAD_ID]["Archived"] is True
+    final_old = json.loads(paseo_state_file.read_text(encoding="utf-8"))["agents"][OLD_LEAD_ID]
+    assert final_old["Archived"] is True
+    assert final_old["Labels"]["ade.retired"] == "1"
+    assert final_old["Labels"]["ade.retired_to"] == NEW_LEAD_ID
+    assert final_old["Labels"]["ade.transferred_to"] == f"srv-dst:{NEW_LEAD_ID}"
 
 
 def test_p1_ssh_transport_and_stage_manifest_routing(tmp_path: Path) -> None:
@@ -1930,6 +2032,1175 @@ def test_copy_safe_tree_rejects_symlinked_dest_dir_component(tmp_path: Path) -> 
     with pytest.raises(ade_transfer.TransferError, match="symlink"):
         ade_transfer.copy_safe_tree(src, dst, policy)
     assert not (outside / "sub" / "payload.txt").exists()
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for lead adversary BLOCK findings (H1-H4, M1-M8, L1-L4)
+# ---------------------------------------------------------------------------
+
+OUTSIDE_CONTROLLER_ID = "99999999-9999-4999-8999-999999999999"
+
+
+def _make_stateful_paseo(
+    path: Path,
+    call_log: Path,
+    paseo_state_path: Path,
+    *,
+    local_server_id: str = "srv-src",
+) -> Path:
+    """Create a stateful fake `paseo` CLI compatible with real `bin/ade_send_guard.py` and `bin/ade_transfer.py`."""
+    return _write_exec(
+        path,
+        f"""
+import json, sys
+from pathlib import Path
+
+state_path = Path({str(paseo_state_path)!r})
+state = json.loads(state_path.read_text(encoding="utf-8"))
+argv = sys.argv[1:]
+host = None
+server = None
+rest = []
+i = 0
+while i < len(argv):
+    if argv[i] == "--host" and i + 1 < len(argv):
+        host = argv[i + 1]
+        i += 2
+    elif argv[i] == "--server" and i + 1 < len(argv):
+        server = argv[i + 1]
+        i += 2
+    else:
+        rest.append(argv[i])
+        i += 1
+
+with open({str(call_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "paseo", "host": host, "server": server, "argv": rest}}) + "\\n")
+
+if rest[:2] == ["daemon", "status"]:
+    srv = server or state.get("local_server_id", {local_server_id!r})
+    print(json.dumps({{"connectedDaemon": "reachable", "serverId": srv}}))
+    sys.exit(0)
+
+if rest[:2] == ["host", "ls"]:
+    print(json.dumps(state.get("hosts", [])))
+    sys.exit(0)
+
+if rest[:2] == ["agent", "inspect"] and len(rest) >= 3:
+    agent_id = rest[2]
+    if state.get("inspect_fail"):
+        print("inspect error", file=sys.stderr)
+        sys.exit(1)
+    agents = state.get("agents", {{}})
+    if agent_id not in agents:
+        print(json.dumps({{"error": {{"code": "AGENT_NOT_FOUND"}}}}))
+        sys.exit(1)
+    rec = dict(agents[agent_id])
+    if server and rec.get("ServerId") and rec["ServerId"] != server:
+        print(json.dumps({{"error": {{"code": "AGENT_NOT_FOUND"}}}}))
+        sys.exit(1)
+    print(json.dumps(rec))
+    sys.exit(0)
+
+if rest[:2] == ["agent", "update"] and len(rest) >= 3:
+    agent_id = rest[2]
+    agents = state.get("agents", {{}})
+    if agent_id not in agents:
+        print(f"Agent not found: {{agent_id}}", file=sys.stderr)
+        sys.exit(1)
+    if state.get("update_fail"):
+        print("update failed", file=sys.stderr)
+        sys.exit(1)
+    labels = dict(agents[agent_id].get("Labels") or {{}})
+    j = 3
+    while j < len(rest):
+        if rest[j] == "--label" and j + 1 < len(rest):
+            k, _, v = rest[j + 1].partition("=")
+            labels[k] = v
+            j += 2
+        else:
+            j += 1
+    if not state.get("update_noop"):
+        agents[agent_id]["Labels"] = labels
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+    print(json.dumps({{"ok": True, "id": agent_id, "Labels": labels}}))
+    sys.exit(0)
+
+if rest[:2] == ["agent", "archive"] and len(rest) >= 3:
+    agent_id = rest[2]
+    agents = state.get("agents", {{}})
+    if agent_id not in agents:
+        print(f"Agent not found: {{agent_id}}", file=sys.stderr)
+        sys.exit(1)
+    if state.get("archive_fail"):
+        print("archive failed", file=sys.stderr)
+        sys.exit(1)
+    if not state.get("archive_noop"):
+        agents[agent_id]["Archived"] = True
+        agents[agent_id]["ArchivedAt"] = "2026-12-19T00:00:00Z"
+        agents[agent_id]["Status"] = "closed"
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+    print(json.dumps({{"ok": True, "id": agent_id}}))
+    sys.exit(0)
+
+if rest and rest[0] == "ls":
+    rows = []
+    for aid, rec in state.get("agents", {{}}).items():
+        rows.append({{
+            "id": aid,
+            "archivedAt": rec.get("ArchivedAt") if rec.get("Archived") else None,
+            "labels": rec.get("Labels") or {{}},
+            "status": rec.get("Status", "idle"),
+        }})
+    print(json.dumps(rows))
+    sys.exit(0)
+
+sys.exit(2)
+""",
+    )
+
+
+def test_h1_real_ade_send_guard_stage6_order_label_archive_then_redirect(tmp_path: Path) -> None:
+    """H1: Real bin/ade_send_guard.py does NOT redirect before Stage 6 stamps labels + archives source,
+    and DOES redirect cleanly (exit 3) after Stage 6 labels + archives source."""
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+    paseo_state_file = tmp_path / "paseo-state.json"
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    paseo_bin_dir = tmp_path / "paseo-bin"
+    paseo_bin_dir.mkdir()
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+
+    paseo_state_file.write_text(
+        json.dumps({
+            "local_server_id": "srv-src",
+            "agents": {
+                OLD_LEAD_ID: {
+                    "ServerId": "srv-src",
+                    "Id": OLD_LEAD_ID,
+                    "Provider": "claude",
+                    "Model": "claude-opus-4-6",
+                    "Mode": "bypassPermissions",
+                    "Status": "idle",
+                    "Archived": False,
+                    "Labels": {},
+                },
+                NEW_LEAD_ID: {
+                    "ServerId": "srv-dst",
+                    "Id": NEW_LEAD_ID,
+                    "Provider": "claude",
+                    "Model": "default-model",
+                    "Mode": "bypassPermissions",
+                    "Status": "idle",
+                    "Archived": False,
+                    "Labels": {},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    fake_paseo = _make_stateful_paseo(paseo_bin_dir / "paseo", call_log, paseo_state_file)
+
+    # Override tell_all so transfer-rebind --apply actually stamps destination ade.transferred_from in live Paseo state.
+    tools["tell_all"] = _write_exec(
+        tmp_path / "h1-tell-all",
+        f"""
+import json, os, sys
+from pathlib import Path
+sub = sys.argv[1]
+with open({str(call_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "ade-tell-all-local", "sub": sub, "argv": sys.argv[1:]}}) + "\\n")
+if sub == "transfer-plan":
+    out_path = Path(sys.argv[sys.argv.index("--output") + 1])
+    manifest = {{
+        "version": 1,
+        "source_server_id": "srv-src",
+        "dest_server_id": "srv-dst",
+        "dest_root": {str(dst_root)!r},
+        "leads": [{OLD_LEAD_ID!r}],
+        "eligible_for_native_set": True,
+        "workspaces": [
+            {{
+                "source_workspace_id": "wks_main",
+                "repo": "demo-repo",
+                "box": "LEAD",
+                "cwd": {str(repos['main'])!r},
+                "destination_cwd": {str(dst_root / 'demo-repo-wks_main')!r},
+                "agents": [{{
+                    "old_agent_id": {OLD_LEAD_ID!r},
+                    "session_id": {SESSION_ID!r},
+                    "provider": "claude",
+                    "model": "claude-opus-4-6",
+                    "permission_mode": "bypassPermissions",
+                }}],
+            }},
+        ],
+        "coordination_roles": [],
+    }}
+    out_path.write_text(json.dumps(manifest), encoding="utf-8")
+    os.chmod(out_path, 0o600)
+    print(json.dumps(manifest))
+    sys.exit(0)
+if sub == "quiet":
+    print(json.dumps({{"status": "quiet", "active": [], "idle_count": 1}}))
+    sys.exit(0)
+if sub == "transfer-rebind":
+    if "--apply" in sys.argv:
+        sp = Path({str(paseo_state_file)!r})
+        st = json.loads(sp.read_text(encoding="utf-8"))
+        st["agents"][{NEW_LEAD_ID!r}]["Labels"]["ade.transferred_from"] = f"srv-src:{OLD_LEAD_ID}"
+        sp.write_text(json.dumps(st), encoding="utf-8")
+    print(json.dumps({{
+        "mode": "apply" if "--apply" in sys.argv else "dry-run",
+        "dest_server_id": "srv-dst",
+        "blockers": [],
+        "workspace_ids": {{"wks_main": "wks_dst_main"}},
+        "lead_ids": {{{OLD_LEAD_ID!r}: {NEW_LEAD_ID!r}}},
+        "label_updates": [{{
+            "old_agent_id": {OLD_LEAD_ID!r},
+            "new_agent_id": {NEW_LEAD_ID!r},
+            "labels": {{"ade.transferred_from": f"srv-src:{OLD_LEAD_ID}"}},
+        }}],
+        "coordination_actions": [],
+    }}))
+    sys.exit(0)
+sys.exit(2)
+""",
+    )
+
+    guard_env = {
+        **os.environ,
+        "PATH": f"{paseo_bin_dir}:{os.environ.get('PATH', '')}",
+        "HOME": str(fake_home),
+        "ADE_PASEO_TRANSPORT": "cli",
+        "ADE_FLEET_DISABLE_LEADS": "1",
+        "ADE_COORD_ENROLLMENT_MARKER": str(fake_home / "no-enrollment.json"),
+        "PASEO_AGENT_ID": OUTSIDE_CONTROLLER_ID,
+    }
+
+    # BEFORE Stage 6 stamps labels + archives source: REAL bin/ade_send_guard.py must NOT redirect!
+    pre_guard = subprocess.run(
+        [sys.executable, str(BIN_DIR / "ade_send_guard.py"), OLD_LEAD_ID],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=guard_env,
+    )
+    assert pre_guard.returncode == 0, pre_guard.stderr
+    assert json.loads(pre_guard.stdout)["action"] == "pass"
+
+    # Run full apply using the REAL bin/ade_send_guard.py (NOT a fake send-guard!) and --retire-via-paseo-archive.
+    proc = subprocess.run(
+        [
+            str(BIN_DIR / "ade-transfer"),
+            "run",
+            "--apply",
+            "--retire-via-paseo-archive",
+            "--state-dir", str(state_dir),
+            "--transfer-id", "xfer-h1-real-guard",
+            "--repo", "demo-repo",
+            "--source-host", "host-src",
+            "--dest-host", "host-dst",
+            "--dest-server-id", "srv-dst",
+            "--source-root", str(src_root),
+            "--dest-root", str(dst_root),
+            "--src-claude-dir", str(src_claude),
+            "--dest-claude-dir", str(dst_claude),
+            "--dest-cmd", str(tools["dest_runner"]),
+            "--paseo-bin", str(fake_paseo),
+            "--ade-host-parity", str(tools["parity"]),
+            "--ade-tell-all-local", str(tools["tell_all"]),
+            "--import-cmd", str(tools["import_cmd"]),
+            "--paseo-set-model", str(tools["set_model"]),
+            "--ade-coord", str(tools["coord"]),
+            "--ade-lead-of", str(tools["lead_of"]),
+            "--ade-send-guard", str(BIN_DIR / "ade_send_guard.py"),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=guard_env,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    ledger = json.loads(proc.stdout)
+    st6 = ledger["stages"]["verify_retire_source"]
+    assert st6["status"] == ade_transfer.STAGE_STATUS_DONE
+    assert st6["artifacts"]["source_retired"] is True
+    assert st6["artifacts"]["send_guard"][0]["action"] == "redirect"
+    assert st6["artifacts"]["send_guard"][0]["target"] == NEW_LEAD_ID
+    assert st6["artifacts"]["send_guard"][0]["target_server_id"] == "srv-dst"
+
+    # Verify source agent was actually labeled AND archived in Paseo state.
+    final_src = json.loads(paseo_state_file.read_text(encoding="utf-8"))["agents"][OLD_LEAD_ID]
+    assert final_src["Archived"] is True
+    assert final_src["Labels"]["ade.retired"] == "1"
+    assert final_src["Labels"]["ade.retired_to"] == NEW_LEAD_ID
+    assert final_src["Labels"]["ade.transferred_to"] == f"srv-dst:{NEW_LEAD_ID}"
+
+    # Verify REAL bin/ade_send_guard.py now returns exit 3 redirect!
+    post_guard = subprocess.run(
+        [sys.executable, str(BIN_DIR / "ade_send_guard.py"), OLD_LEAD_ID],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=guard_env,
+    )
+    assert post_guard.returncode == 3, post_guard.stderr
+    post_dec = json.loads(post_guard.stdout)
+    assert post_dec["action"] == "redirect"
+    assert post_dec["target"] == NEW_LEAD_ID
+    assert post_dec["target_server_id"] == "srv-dst"
+
+
+def test_h2_preserves_git_tracked_build_and_dist_files_in_local_and_rsync_and_checks_tracked_parity(
+    tmp_path: Path,
+) -> None:
+    """H2: Git-tracked files under build/ or dist/ are preserved in local and rsync modes,
+    untracked caches are still excluded, and Stage 3 parity fails closed if a tracked file is missing."""
+    src_repo = tmp_path / "repo"
+    src_repo.mkdir()
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.invalid",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.invalid",
+    }
+    subprocess.run(["git", "-C", str(src_repo), "init", "-b", "main"], check=True, capture_output=True, env=git_env)
+    (src_repo / "keep.py").write_text("x = 1\n", encoding="utf-8")
+    (src_repo / "pkg" / "build").mkdir(parents=True)
+    (src_repo / "pkg" / "build" / "gen.py").write_text("GEN = True\n", encoding="utf-8")
+    (src_repo / "docs" / "dist").mkdir(parents=True)
+    (src_repo / "docs" / "dist" / "a.md").write_text("# Dist Doc\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(src_repo), "add", "keep.py", "pkg/build/gen.py", "docs/dist/a.md"],
+        check=True,
+        capture_output=True,
+        env=git_env,
+    )
+    subprocess.run(["git", "-C", str(src_repo), "commit", "-m", "tracked build/dist"], check=True, capture_output=True, env=git_env)
+
+    # Untracked caches that MUST still be excluded.
+    (src_repo / "build").mkdir()
+    (src_repo / "build" / "tmp.o").write_text("obj\n", encoding="utf-8")
+    (src_repo / "pkg" / "build" / "untracked.o").write_text("obj2\n", encoding="utf-8")
+    (src_repo / "node_modules").mkdir()
+    (src_repo / "node_modules" / "junk.js").write_text("1\n", encoding="utf-8")
+
+    policy = ade_transfer.load_sync_deny_policy()
+
+    # 1. Local copy mode preserves tracked pkg/build/gen.py and docs/dist/a.md while excluding untracked caches.
+    dst_local = tmp_path / "dst-local"
+    ade_transfer.copy_safe_tree(src_repo, dst_local, policy)
+    assert (dst_local / "keep.py").is_file()
+    assert (dst_local / "pkg" / "build" / "gen.py").is_file()
+    assert (dst_local / "docs" / "dist" / "a.md").is_file()
+    assert not (dst_local / "build" / "tmp.o").exists()
+    assert not (dst_local / "pkg" / "build" / "untracked.o").exists()
+    assert not (dst_local / "node_modules").exists()
+
+    # 2. Real rsync mode preserves tracked pkg/build/gen.py and docs/dist/a.md while excluding untracked caches.
+    dst_rsync = tmp_path / "dst-rsync"
+    dst_rsync.mkdir()
+    rsync_argv = ade_transfer.build_rsync_args(src_repo, str(dst_rsync) + "/", policy, dry_run=False)
+    rproc = subprocess.run(rsync_argv, capture_output=True, text=True, check=False)
+    assert rproc.returncode == 0, rproc.stderr
+    assert (dst_rsync / "keep.py").is_file()
+    assert (dst_rsync / "pkg" / "build" / "gen.py").is_file()
+    assert (dst_rsync / "docs" / "dist" / "a.md").is_file()
+    assert not (dst_rsync / "build" / "tmp.o").exists()
+    assert not (dst_rsync / "pkg" / "build" / "untracked.o").exists()
+    assert not (dst_rsync / "node_modules").exists()
+
+    # 3. Missing tracked file on destination MUST fail parity even though HEAD SHA matches!
+    (dst_local / "pkg" / "build" / "gen.py").unlink()
+    assert ade_transfer.read_git_head(src_repo) == ade_transfer.read_git_head(dst_local)
+    with pytest.raises(ade_transfer.TransferError, match="tracked|parity|porcelain|missing"):
+        ade_transfer.verify_head_parity({"main": src_repo}, {"main": dst_local})
+
+
+def test_h3_resume_refuses_source_retirement_when_repo_or_transcript_advanced_after_copy(tmp_path: Path) -> None:
+    """H3: Advancing source repo or transcript between Stage 3/4 and resumed Stage 6 MUST refuse retirement."""
+    for drift_kind in ("repo_commit", "transcript_append"):
+        sub = tmp_path / drift_kind
+        sub.mkdir()
+        src_root = sub / "src-root"
+        dst_root = sub / "dst-root"
+        state_dir = sub / "state"
+        src_claude = sub / "src-claude"
+        dst_claude = sub / "dst-claude"
+        call_log = sub / "calls.jsonl"
+        cfg_file = sub / "fake-cfg.json"
+
+        repos = _make_git_repo_with_worktree(src_root)
+        tfile = _seed_claude_transcript(src_claude, repos["main"])
+        tools = _make_fake_tools(sub, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+
+        # Force Stage 5 failure first so Stages 1..4 complete.
+        cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        cfg["rebind_blockers"] = [{"reason": "temporary_blocker"}]
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+
+        base = _base_cli_args(
+            state_dir=state_dir,
+            src_root=src_root,
+            dst_root=dst_root,
+            src_claude=src_claude,
+            dst_claude=dst_claude,
+            tools=tools,
+            transfer_id=f"xfer-h3-{drift_kind}",
+        )
+        run1 = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *base], capture_output=True, text=True, check=False)
+        assert run1.returncode == ade_transfer.EXIT_ERROR
+        assert not tools["retire_marker"].exists()
+
+        # Advance source AFTER Stage 3/4!
+        if drift_kind == "repo_commit":
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            }
+            (repos["main"] / "later_work.txt").write_text("new commit after copy\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repos["main"]), "add", "later_work.txt"], check=True, capture_output=True, env=git_env)
+            subprocess.run(["git", "-C", str(repos["main"]), "commit", "--no-verify", "-m", "post-copy work"], check=True, capture_output=True, env=git_env)
+        else:
+            with open(tfile, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "user", "cwd": str(repos["main"]), "text": "post-copy turn"}) + "\n")
+
+        # Clear Stage 5 blocker and resume: Stage 6 MUST refuse to retire drifted source!
+        cfg["rebind_blockers"] = []
+        cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+        run2 = subprocess.run(
+            [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--resume", f"xfer-h3-{drift_kind}", *base],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run2.returncode == ade_transfer.EXIT_ERROR, f"{drift_kind}: expected Stage 6 refusal, got rc=0"
+        assert "changed" in run2.stderr.lower() or "drift" in run2.stderr.lower() or "stale" in run2.stderr.lower()
+        assert not tools["retire_marker"].exists()
+
+
+def test_h4_plan_write_ledger_refuses_overwrite_without_force_and_backs_up_with_force(tmp_path: Path) -> None:
+    """H4: Second `plan --write-ledger` on an existing transfer_id refuses overwrite without --force,
+    and creates a 0600 timestamped backup when --force is passed."""
+    state_dir = tmp_path / "state"
+    lpath = ade_transfer.ledger_path_for(state_dir, "xfer-h4-01")
+    existing = ade_transfer.init_ledger(
+        transfer_id="xfer-h4-01",
+        repo="demo-repo",
+        source_host="host-a",
+        dest_host="host-b",
+        dest_server_id="srv-b",
+        source_root="/srv/src",
+        dest_root="/srv/dst",
+        mode="apply",
+    )
+    existing["stages"]["verify_retire_source"]["status"] = ade_transfer.STAGE_STATUS_DONE
+    existing["stages"]["verify_retire_source"]["artifacts"] = {"source_retired": True}
+    ade_transfer.save_ledger(lpath, existing)
+
+    common = [
+        str(BIN_DIR / "ade-transfer"),
+        "plan",
+        "--write-ledger",
+        "--state-dir", str(state_dir),
+        "--transfer-id", "xfer-h4-01",
+        "--repo", "demo-repo",
+        "--source-host", "host-a",
+        "--dest-host", "host-b",
+        "--dest-server-id", "srv-b",
+        "--source-root", "/srv/src",
+        "--dest-root", "/srv/dst",
+        "--json",
+    ]
+    denied = subprocess.run(common, capture_output=True, text=True, check=False)
+    assert denied.returncode == ade_transfer.EXIT_USAGE
+    assert "already exists" in denied.stderr.lower()
+    # Existing receipt MUST remain untouched!
+    still = ade_transfer.load_ledger(lpath)
+    assert still["stages"]["verify_retire_source"]["status"] == ade_transfer.STAGE_STATUS_DONE
+    assert still["stages"]["verify_retire_source"]["artifacts"]["source_retired"] is True
+
+    # With --force, a 0600 backup is created preserving the original receipt.
+    forced = subprocess.run([*common, "--force"], capture_output=True, text=True, check=False)
+    assert forced.returncode == 0, forced.stderr
+    baks = list(state_dir.glob("xfer-h4-01.json.bak.*"))
+    assert len(baks) == 1
+    assert stat.S_IMODE(baks[0].stat().st_mode) == 0o600
+    bak_data = json.loads(baks[0].read_text(encoding="utf-8"))
+    assert bak_data["stages"]["verify_retire_source"]["artifacts"]["source_retired"] is True
+
+
+def test_m1_stage4_import_resumable_without_duplicate_import_invocation(tmp_path: Path) -> None:
+    """M1: Stage 4 persists agent_map immediately after import and passes --transfer-id;
+    resume skips re-invoking --import-cmd."""
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+
+    cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    cfg["model_set_fail"] = True
+    cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+
+    base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id="xfer-m1-01",
+    )
+    first = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *base], capture_output=True, text=True, check=False)
+    assert first.returncode == ade_transfer.EXIT_ERROR
+
+    first_imports = [c for c in _read_calls(call_log) if c["tool"] == "import-cmd"]
+    assert len(first_imports) == 1
+    assert "--transfer-id" in first_imports[0]["argv"]
+    assert "xfer-m1-01" in first_imports[0]["argv"]
+
+    # agent_map must already be persisted in the failed Stage 4 ledger entry!
+    ledger_mid = ade_transfer.load_ledger(state_dir / "xfer-m1-01.json")
+    assert ledger_mid["stages"]["stage_transcripts_import"]["artifacts"].get("agent_map") == {OLD_LEAD_ID: NEW_LEAD_ID}
+
+    cfg["model_set_fail"] = False
+    cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+    call_log.unlink()
+    second = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", "--resume", "xfer-m1-01", *base], capture_output=True, text=True, check=False)
+    assert second.returncode == 0, second.stderr
+    second_imports = [c for c in _read_calls(call_log) if c["tool"] == "import-cmd"]
+    assert second_imports == [], f"expected --import-cmd NOT to be re-invoked on resume, got {second_imports}"
+
+
+def test_m2_m3_live_daemon_label_proof_before_coord_handoff_and_per_role_resume(tmp_path: Path) -> None:
+    """M2 & M3: Stale/fake label_updates fail when live destination inspect disagrees (without calling ade-coord),
+    and per-role coord handoffs persist incrementally so resume skips completed roles."""
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+    paseo_state_file = tmp_path / "paseo-state.json"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+
+    paseo_state_file.write_text(
+        json.dumps({
+            "local_server_id": "srv-src",
+            "agents": {
+                OLD_LEAD_ID: {
+                    "ServerId": "srv-src",
+                    "Id": OLD_LEAD_ID,
+                    "Model": "claude-opus-4-6",
+                    "Mode": "bypassPermissions",
+                    "Status": "idle",
+                    "Archived": False,
+                    "Labels": {},
+                },
+                NEW_LEAD_ID: {
+                    "ServerId": "srv-dst",
+                    "Id": NEW_LEAD_ID,
+                    "Model": "claude-opus-4-6",
+                    "Mode": "bypassPermissions",
+                    "Status": "idle",
+                    "Archived": False,
+                    # Intentionally MISSING ade.transferred_from even though transfer-rebind claims it!
+                    "Labels": {},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    fake_paseo = _make_stateful_paseo(tmp_path / "fake-paseo", call_log, paseo_state_file)
+    forged_proof = tmp_path / "forged-proof.json"
+    forged_proof.write_text(
+        json.dumps({
+            "source_labels": {OLD_LEAD_ID: {"ade.transferred_to": f"srv-dst:{NEW_LEAD_ID}"}},
+            "dest_labels": {NEW_LEAD_ID: {"ade.transferred_from": f"srv-src:{OLD_LEAD_ID}"}},
+        }),
+        encoding="utf-8",
+    )
+    forged_proof.chmod(0o600)
+
+    # A) Even with forged --source-proof AND valid transfer-rebind label_updates, live daemon inspect disagrees ->
+    # MUST fail closed AND NEVER call ade-coord!
+    base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id="xfer-m2-m3-01",
+        include_paseo_bin=False,
+    )
+    bad = subprocess.run(
+        [
+            str(BIN_DIR / "ade-transfer"),
+            "run",
+            "--apply",
+            "--paseo-bin", str(fake_paseo),
+            "--source-proof", str(forged_proof),
+            *base,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == ade_transfer.EXIT_ERROR
+    assert "ade.transferred_from" in bad.stderr
+    assert not any(c["tool"] == "ade-coord" for c in _read_calls(call_log))
+
+    # B) M3 per-role incremental persistence: 2 roles, role-b fails on run 1 -> role-a persisted;
+    # on resume, role-a is NOT re-sent to ade-coord while role-b completes!
+    sub_b = tmp_path / "part-b"
+    sub_b.mkdir()
+    src_b = sub_b / "src-root"
+    dst_b = sub_b / "dst-root"
+    state_b = sub_b / "state"
+    sc_b = sub_b / "src-claude"
+    dc_b = sub_b / "dst-claude"
+    log_b = sub_b / "calls.jsonl"
+    cfg_b = sub_b / "fake-cfg.json"
+    repos_b = _make_git_repo_with_worktree(src_b)
+    _seed_claude_transcript(sc_b, repos_b["main"])
+    tools_b = _make_fake_tools(sub_b, src_root=src_b, dst_root=dst_b, call_log=log_b, state_cfg_path=cfg_b)
+
+    coord_flag = sub_b / "fail-role-b.flag"
+    coord_flag.write_text("1", encoding="utf-8")
+    tools_b["tell_all"] = _write_exec(
+        sub_b / "two-role-tell-all",
+        f"""
+import json, os, sys
+from pathlib import Path
+sub = sys.argv[1]
+if sub == "transfer-plan":
+    out_path = Path(sys.argv[sys.argv.index("--output") + 1])
+    manifest = {{
+        "version": 1,
+        "source_server_id": "srv-src",
+        "dest_server_id": "srv-dst",
+        "dest_root": {str(dst_b)!r},
+        "leads": [{OLD_LEAD_ID!r}],
+        "eligible_for_native_set": True,
+        "workspaces": [{{
+            "source_workspace_id": "wks_main",
+            "repo": "demo-repo",
+            "box": "LEAD",
+            "cwd": {str(repos_b['main'])!r},
+            "destination_cwd": {str(dst_b / 'demo-repo-wks_main')!r},
+            "agents": [{{
+                "old_agent_id": {OLD_LEAD_ID!r},
+                "session_id": {SESSION_ID!r},
+                "provider": "claude",
+                "model": "claude-opus-4-6",
+                "permission_mode": "bypassPermissions",
+            }}],
+        }}],
+        "coordination_roles": [],
+    }}
+    out_path.write_text(json.dumps(manifest), encoding="utf-8")
+    os.chmod(out_path, 0o600)
+    print(json.dumps(manifest))
+    sys.exit(0)
+if sub == "quiet":
+    print(json.dumps({{"status": "quiet", "active": [], "idle_count": 1}}))
+    sys.exit(0)
+if sub == "transfer-rebind":
+    if "--apply" in sys.argv:
+        pf = Path({str(tools_b['paseo_state'])!r})
+        ps = json.loads(pf.read_text(encoding="utf-8"))
+        ps["agents"][{NEW_LEAD_ID!r}]["Labels"]["ade.transferred_from"] = f"srv-src:{OLD_LEAD_ID}"
+        pf.write_text(json.dumps(ps), encoding="utf-8")
+    print(json.dumps({{
+        "mode": "apply" if "--apply" in sys.argv else "dry-run",
+        "dest_server_id": "srv-dst",
+        "blockers": [],
+        "workspace_ids": {{"wks_main": "wks_dst"}},
+        "lead_ids": {{{OLD_LEAD_ID!r}: {NEW_LEAD_ID!r}}},
+        "label_updates": [{{
+            "old_agent_id": {OLD_LEAD_ID!r},
+            "new_agent_id": {NEW_LEAD_ID!r},
+            "labels": {{"ade.transferred_from": f"srv-src:{OLD_LEAD_ID}"}},
+        }}],
+        "coordination_actions": [
+            {{"role_id": "role-alpha", "resource_free": True, "source_claim_ids": [], "next_owner": {{"server": "srv-dst", "agent": {NEW_LEAD_ID!r}}}}},
+            {{"role_id": "role-beta", "resource_free": True, "source_claim_ids": [], "next_owner": {{"server": "srv-dst", "agent": {NEW_LEAD_ID!r}}}}},
+        ],
+    }}))
+    sys.exit(0)
+sys.exit(2)
+""",
+    )
+    tools_b["coord"] = _write_exec(
+        sub_b / "flaky-coord",
+        f"""
+import json, sys
+from pathlib import Path
+req = json.load(sys.stdin)
+with open({str(log_b)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "ade-coord", "role_id": req["role_id"]}}) + "\\n")
+if req["role_id"] == "role-beta" and Path({str(coord_flag)!r}).exists():
+    print("transient NATS timeout", file=sys.stderr)
+    sys.exit(1)
+print(json.dumps({{"ok": True, "result": {{"role_id": req["role_id"], "status": "transferred"}}}}))
+""",
+    )
+    base_b = _base_cli_args(
+        state_dir=state_b,
+        src_root=src_b,
+        dst_root=dst_b,
+        src_claude=sc_b,
+        dst_claude=dc_b,
+        tools=tools_b,
+        transfer_id="xfer-m3-roles",
+    )
+    r1 = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *base_b], capture_output=True, text=True, check=False)
+    assert r1.returncode == ade_transfer.EXIT_ERROR
+    mid_b = ade_transfer.load_ledger(state_b / "xfer-m3-roles.json")
+    assert [r["role_id"] for r in mid_b["stages"]["rebind_labels_coord"]["artifacts"]["coord_results"]] == ["role-alpha"]
+
+    coord_flag.unlink()
+    log_b.unlink()
+    r2 = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", "--resume", "xfer-m3-roles", *base_b], capture_output=True, text=True, check=False)
+    assert r2.returncode == 0, r2.stderr
+    coord_calls_r2 = [c["role_id"] for c in _read_calls(log_b) if c["tool"] == "ade-coord"]
+    assert coord_calls_r2 == ["role-beta"], f"expected resume to skip role-alpha, got {coord_calls_r2}"
+
+
+def test_m4_retire_cmd_requires_retired_list_and_always_reads_back_via_paseo_inspect(tmp_path: Path) -> None:
+    """M4: --retire-cmd without explicit retired list fails closed, and readback via source paseo inspect always runs."""
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+    paseo_state_file = tools["paseo_state"]
+
+    paseo_bin_dir = tmp_path / "bin"
+    paseo_bin_dir.mkdir()
+    _make_stateful_paseo(paseo_bin_dir / "paseo", call_log, paseo_state_file)
+    path_env = {**os.environ, "PATH": f"{paseo_bin_dir}:{os.environ.get('PATH', '')}"}
+
+    # Helper returns {"ok": true} WITHOUT "retired" list -> MUST fail closed!
+    tools["retire_cmd"] = _write_exec(
+        tmp_path / "bad-retire-no-list",
+        'import json; print(json.dumps({"ok": True}))',
+    )
+    base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id="xfer-m4-nolist",
+        include_paseo_bin=False,
+    )
+    p1 = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *base], capture_output=True, text=True, check=False, env=path_env)
+    assert p1.returncode == ade_transfer.EXIT_ERROR
+    assert "retired" in p1.stderr.lower()
+
+    # Helper returns {"ok": true, "retired": [OLD_LEAD_ID]} WITHOUT archiving source (and NO --paseo-bin passed) ->
+    # readback via PATH paseo MUST still run and fail closed!
+    tools["retire_cmd"] = _write_exec(
+        tmp_path / "lying-retire",
+        f'import json; print(json.dumps({{"ok": True, "retired": [{OLD_LEAD_ID!r}]}}))',
+    )
+    base2 = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id="xfer-m4-lying",
+        include_paseo_bin=False,
+    )
+    p2 = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *base2], capture_output=True, text=True, check=False, env=path_env)
+    assert p2.returncode == ade_transfer.EXIT_ERROR
+    assert "archived=false" in p2.stderr.lower() or "readback failed" in p2.stderr.lower()
+
+
+def test_m5_self_archive_guard_and_full_paseo_env_scrub(tmp_path: Path) -> None:
+    """M5: Controller refuses if caller's PASEO_AGENT_ID is inside source_agent_ids, and scrubs all 3 PASEO_* vars."""
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+    base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id="xfer-m5-self",
+    )
+
+    self_env = {**os.environ, "PASEO_AGENT_ID": OLD_LEAD_ID}
+    res = subprocess.run(
+        [str(BIN_DIR / "ade-transfer"), "run", "--apply", *base],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=self_env,
+    )
+    assert res.returncode == ade_transfer.EXIT_ERROR
+    assert "self" in res.stderr.lower()
+    assert not any(c["tool"] == "ade-tell-all-local" and c.get("sub") == "quiet" for c in _read_calls(call_log))
+    assert not tools["retire_marker"].exists()
+
+    # Verify _clean_controller_env scrubs all 3 PASEO_* variables.
+    cleaned = ade_transfer._clean_controller_env({
+        "PASEO_AGENT_ID": OUTSIDE_CONTROLLER_ID,
+        "PASEO_AGENT_CWD": "/tmp/cwd",
+        "PASEO_WORKSPACE_ID": "wks_1",
+        "KEEP_ME": "1",
+    })
+    assert "PASEO_AGENT_ID" not in cleaned
+    assert "PASEO_AGENT_CWD" not in cleaned
+    assert "PASEO_WORKSPACE_ID" not in cleaned
+    assert cleaned["KEEP_ME"] == "1"
+
+
+def test_m6_rejects_symlinked_dest_root_ancestor(tmp_path: Path) -> None:
+    """M6: copy_safe_tree and rewriters reject symlinked ancestors of dest_root (e.g. linkparent/sub/ws)."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "keep.py").write_text("ok = 1\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    linkparent = tmp_path / "linkparent"
+    os.symlink(str(outside), str(linkparent))
+    dst = linkparent / "sub" / "ws"
+
+    policy = ade_transfer.SyncPolicy((), (), ())
+    with pytest.raises(ade_transfer.TransferError, match="symlink"):
+        ade_transfer.copy_safe_tree(src, dst, policy)
+    assert not (outside / "sub" / "ws" / "keep.py").exists()
+
+    # Rewriters must also refuse symlinked ancestors.
+    (outside / "sub" / "ws").mkdir(parents=True)
+    with pytest.raises(ade_transfer.TransferError, match="symlink"):
+        ade_transfer.rewrite_git_pointers(dst, str(src), str(dst))
+
+
+def test_m7_claude_transcript_required_in_apply_and_remote_staged_via_transport(tmp_path: Path) -> None:
+    """M7: Omitting --src-claude-dir in --apply fails closed unless --importer-handles-transcripts + attestation,
+    and remote destinations ship transcripts through stage-transcript over dest_transport."""
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    state_dir = tmp_path / "state"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+    cli_no_claude = [
+        "--state-dir", str(state_dir),
+        "--transfer-id", "xfer-m7-01",
+        "--repo", "demo-repo",
+        "--source-host", "host-src",
+        "--dest-host", "host-dst",
+        "--dest-server-id", "srv-dst",
+        "--source-root", str(src_root),
+        "--dest-root", str(dst_root),
+        "--dest-cmd", str(tools["dest_runner"]),
+        "--paseo-bin", str(tools["paseo"]),
+        "--ade-host-parity", str(tools["parity"]),
+        "--ade-tell-all-local", str(tools["tell_all"]),
+        "--import-cmd", str(tools["import_cmd"]),
+        "--paseo-set-model", str(tools["set_model"]),
+        "--ade-coord", str(tools["coord"]),
+        "--ade-lead-of", str(tools["lead_of"]),
+        "--ade-send-guard", str(tools["send_guard"]),
+        "--retire-cmd", str(tools["retire_cmd"]),
+        "--json",
+    ]
+    proc = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *cli_no_claude], capture_output=True, text=True, check=False)
+    assert proc.returncode == ade_transfer.EXIT_ERROR
+    assert "transcript" in proc.stderr.lower() or "claude-dir" in proc.stderr.lower()
+
+    # With --importer-handles-transcripts, importer WITHOUT transcripts_handled=true still fails closed!
+    cli_opt_in = [x if x != "xfer-m7-01" else "xfer-m7-02" for x in cli_no_claude]
+    proc_no_att = subprocess.run(
+        [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--importer-handles-transcripts", *cli_opt_in],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_no_att.returncode == ade_transfer.EXIT_ERROR
+    assert "transcripts_handled" in proc_no_att.stderr
+
+    # With --src-claude-dir + --dest-claude-dir + --dest-cmd, transcript is routed via stage-transcript!
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    _seed_claude_transcript(src_claude, repos["main"])
+    call_log.unlink(missing_ok=True)
+    cli_staged = [x if x != "xfer-m7-01" else "xfer-m7-03" for x in cli_no_claude] + [
+        "--src-claude-dir", str(src_claude),
+        "--dest-claude-dir", str(dst_claude),
+    ]
+    proc_ok = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *cli_staged], capture_output=True, text=True, check=False)
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    assert any(c["tool"] == "dest-cmd" and "stage-transcript" in c["remote_argv"] for c in _read_calls(call_log))
+
+
+def test_m8_refuses_directory_symlink_escape_and_home_secret_targets(tmp_path: Path) -> None:
+    """M8: Directory symlinks escaping root, ~/ secret-deny targets, and /etc/passwd symlinks are all refused."""
+    policy = ade_transfer.load_sync_deny_policy()
+
+    # 1. Relative directory symlink escaping source root.
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    src_dir_esc = tmp_path / "src-dir-esc"
+    src_dir_esc.mkdir()
+    os.symlink("../outside-dir", str(src_dir_esc / "escape-dir"))
+    with pytest.raises(ade_transfer.TransferError, match="escapes source root|symlink"):
+        ade_transfer.copy_safe_tree(src_dir_esc, tmp_path / "dst-dir-esc", policy)
+
+    # 2. Symlink targeting ~/.aws (directory) or ~/.ssh/id_rsa using home-relative expansion.
+    fake_home = tmp_path / "fake-home"
+    (fake_home / ".aws").mkdir(parents=True)
+    (fake_home / ".aws" / "credentials").write_text("aws_secret=x\n", encoding="utf-8")
+    src_home_sec = tmp_path / "src-home-sec"
+    src_home_sec.mkdir()
+    os.symlink(str(fake_home / ".aws"), str(src_home_sec / "cloud-dir"))
+    res = ade_transfer.filter_sync_tree(src_home_sec, policy, home=fake_home)
+    assert res["refused"], f"expected symlink to ~/.aws to be refused, got {res}"
+
+    # 3. Absolute symlink to /etc/passwd refused!
+    src_etc = tmp_path / "src-etc"
+    src_etc.mkdir()
+    os.symlink("/etc/passwd", str(src_etc / "pw"))
+    with pytest.raises(ade_transfer.TransferError, match="escapes|refused"):
+        ade_transfer.copy_safe_tree(src_etc, tmp_path / "dst-etc", policy)
+
+
+def test_l1_l2_l4_rsync_hardening_ledger_validation_and_dry_run_no_remote_stage(tmp_path: Path) -> None:
+    """L1, L2, L4: rsync -e BatchMode & -s & metachar check, --dest-cmd rsync refusal,
+    ledger UUID/manifest hash checks, and dry-run skips remote stage-manifest."""
+    policy = ade_transfer.load_sync_deny_policy()
+    src = tmp_path / "src"
+    src.mkdir()
+
+    # L1: remote rsync argv uses -s and -e "<ssh> -o BatchMode=yes" and rejects shell metacharacters.
+    argv = ade_transfer.build_rsync_args(src, "ops@host-dst:/srv/dst/", policy, rsync_bin="/usr/bin/rsync", ssh_bin="/usr/bin/ssh")
+    assert "-s" in argv or "--protect-args" in argv
+    assert "-e" in argv
+    e_val = argv[argv.index("-e") + 1]
+    assert "/usr/bin/ssh" in e_val and "BatchMode=yes" in e_val
+    with pytest.raises(ade_transfer.TransferValidationError):
+        ade_transfer.build_rsync_args(src, "ops@host-dst:/srv/dst;id/", policy)
+
+    # L2a: load_ledger rejects flag-like agent IDs in artifacts.
+    state_dir = tmp_path / "state"
+    lpath = ade_transfer.ledger_path_for(state_dir, "xfer-l2-01")
+    bad_ledger = ade_transfer.init_ledger(
+        transfer_id="xfer-l2-01",
+        repo="demo-repo",
+        source_host="host-a",
+        dest_host="host-b",
+        dest_server_id="srv-b",
+        source_root="/srv/src",
+        dest_root="/srv/dst",
+        mode="apply",
+    )
+    bad_ledger["stages"]["rebind_labels_coord"]["artifacts"] = {"agent_map": {"--all": NEW_LEAD_ID}}
+    ade_transfer.atomic_write_json(lpath, bad_ledger, mode=0o600)
+    with pytest.raises(ade_transfer.TransferValidationError, match="invalid"):
+        ade_transfer.load_ledger(lpath)
+
+    # L1b & L4: --sync-mode rsync with --dest-cmd without explicit --rsync-bin fails closed;
+    # and --dry-run with --dest-ssh does NOT invoke stage-manifest on destination!
+    src_root = tmp_path / "src-root"
+    dst_root = tmp_path / "dst-root"
+    src_claude = tmp_path / "src-claude"
+    dst_claude = tmp_path / "dst-claude"
+    call_log = tmp_path / "calls.jsonl"
+    cfg_file = tmp_path / "fake-cfg.json"
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(tmp_path, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+
+    # L1b: --sync-mode rsync + --dest-cmd without explicit --rsync-bin
+    l1_bad = subprocess.run(
+        [
+            str(BIN_DIR / "ade-transfer"),
+            "run",
+            "--apply",
+            "--sync-mode", "rsync",
+            *_base_cli_args(
+                state_dir=state_dir,
+                src_root=src_root,
+                dst_root=dst_root,
+                src_claude=src_claude,
+                dst_claude=dst_claude,
+                tools=tools,
+                transfer_id="xfer-l1-destcmd",
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert l1_bad.returncode == ade_transfer.EXIT_ERROR
+    assert "dest-cmd" in l1_bad.stderr.lower() and "rsync" in l1_bad.stderr.lower()
+
+    # L2b: ledger manifest_path pointing outside state_dir is refused on resume!
+    outside_manifest = tmp_path / "outside.manifest.json"
+    outside_manifest.write_text("{}", encoding="utf-8")
+    outside_manifest.chmod(0o600)
+    l1_lpath = state_dir / "xfer-l1-destcmd.json"
+    orig_l1 = ade_transfer.load_ledger(l1_lpath)
+    orig_manifest_path = orig_l1["stages"]["preflight_parity"]["artifacts"]["manifest_path"]
+    orig_l1["stages"]["preflight_parity"]["artifacts"]["manifest_path"] = str(outside_manifest)
+    ade_transfer.save_ledger(l1_lpath, orig_l1)
+    esc_res = subprocess.run(
+        [
+            str(BIN_DIR / "ade-transfer"),
+            "run",
+            "--apply",
+            "--resume", "xfer-l1-destcmd",
+            *_base_cli_args(
+                state_dir=state_dir,
+                src_root=src_root,
+                dst_root=dst_root,
+                src_claude=src_claude,
+                dst_claude=dst_claude,
+                tools=tools,
+                transfer_id="xfer-l1-destcmd",
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert esc_res.returncode == ade_transfer.EXIT_USAGE
+    assert "state_dir" in esc_res.stderr or "outside" in esc_res.stderr.lower() or "direct child" in esc_res.stderr.lower()
+    # Restore manifest_path before testing L2c hash tamper.
+    orig_l1["stages"]["preflight_parity"]["artifacts"]["manifest_path"] = orig_manifest_path
+    ade_transfer.save_ledger(l1_lpath, orig_l1)
+
+    # L4: --dry-run with --dest-ssh does NOT call stage-manifest!
+    dest_ade_root = tmp_path / "remote-ade"
+    (dest_ade_root / "bin").mkdir(parents=True)
+    os.symlink(str(tools["parity"]), str(dest_ade_root / "bin" / "ade-host-parity"))
+    os.symlink(str(tools["tell_all"]), str(dest_ade_root / "bin" / "ade-tell-all-local"))
+    os.symlink(str(BIN_DIR / "ade-transfer"), str(dest_ade_root / "bin" / "ade-transfer"))
+    dest_state_dir = tmp_path / "dest-state-dry"
+    fake_ssh = _write_exec(
+        tmp_path / "fake-ssh-dry",
+        f"""
+import json, os, shlex, subprocess, sys
+argv = sys.argv[1:]
+sep = argv.index("--")
+parsed = shlex.split(argv[sep + 2])
+with open({str(call_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "ssh", "parsed": parsed}}) + "\\n")
+env = dict(os.environ)
+env["ADE_TRANSFER_STATE_DIR"] = {str(dest_state_dir)!r}
+proc = subprocess.run(parsed, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, env=env, check=False)
+sys.exit(proc.returncode)
+""",
+    )
+    call_log.unlink(missing_ok=True)
+    dry_ssh = subprocess.run(
+        [
+            str(BIN_DIR / "ade-transfer"),
+            "run",
+            "--dest-ssh", "ops@host-dst",
+            "--dest-ade-root", str(dest_ade_root),
+            "--ssh-bin", str(fake_ssh),
+            *_base_cli_args(
+                state_dir=state_dir,
+                src_root=src_root,
+                dst_root=dst_root,
+                src_claude=src_claude,
+                dst_claude=dst_claude,
+                tools=tools,
+                transfer_id="xfer-l4-dry-ssh",
+                include_dest_cmd=False,
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_ssh.returncode == 0, dry_ssh.stderr
+    ssh_calls = [c for c in _read_calls(call_log) if c["tool"] == "ssh"]
+    assert not any("stage-manifest" in c["parsed"] for c in ssh_calls)
+    assert not dest_state_dir.exists()
+
+    # L2c: tampering with manifest.json after Stage 1 fails SHA-256 verification on resume!
+    mpath = state_dir / "xfer-l1-destcmd.manifest.json"
+    assert mpath.is_file()
+    mdata = json.loads(mpath.read_text(encoding="utf-8"))
+    mdata["dest_root"] = "/tampered/root"
+    mpath.write_text(json.dumps(mdata), encoding="utf-8")
+    tamper_res = subprocess.run(
+        [
+            str(BIN_DIR / "ade-transfer"),
+            "run",
+            "--apply",
+            "--resume", "xfer-l1-destcmd",
+            *_base_cli_args(
+                state_dir=state_dir,
+                src_root=src_root,
+                dst_root=dst_root,
+                src_claude=src_claude,
+                dst_claude=dst_claude,
+                tools=tools,
+                transfer_id="xfer-l1-destcmd",
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert tamper_res.returncode == ade_transfer.EXIT_USAGE
+    assert "sha-256 mismatch" in tamper_res.stderr.lower()
+
+
 
 
 
