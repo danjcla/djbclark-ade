@@ -509,6 +509,56 @@ class CodexCliTest(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 2, (proc.stdout, proc.stderr))
 
+    def test_hermes_mcp_funnel_switch_keeps_non_transport_settings(self):
+        # A Mac whose live Codex config still has the old loopback route plus operator settings moves to the
+        # vps-hub Funnel route: transport keys are replaced, non-transport settings survive the merge.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(root))
+        desired = root / "desired.toml"
+        desired.write_text('model = "gpt-6.1-sol"\n', encoding="utf-8")
+        live = (
+            '[mcp_servers.hermes]\n'
+            'url = "http://127.0.0.1:18790/mcp"\n'
+            'bearer_token_env_var = "OLD_TOKEN"\n'
+            'http_headers = { "X-Old" = "1" }\n'
+            'default_tools_approval_mode = "approve"\n'
+            'enabled = true\n'
+            'tool_timeout_sec = 120\n'
+            'disabled_tools = ["dangerous"]\n'
+        )
+        url = "https://vps-hub.example.net:8443/hermes-mcp/mcp"
+        proc = subprocess.run(
+            [sys.executable, str(CODEX), "--desired", str(desired),
+             "--host", "bigmac", "--hermes-host", "vps-hub", "--hermes-mcp-url", url],
+            input=live,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        hermes = tomllib.loads(proc.stdout)["mcp_servers"]["hermes"]
+        self.assertEqual(hermes["url"], url)
+        self.assertIn("HERMES_MCP_TOKEN", hermes["http_headers_helper"])
+        self.assertEqual(hermes["default_tools_approval_mode"], "approve")
+        self.assertIs(hermes["enabled"], True)
+        self.assertEqual(hermes["tool_timeout_sec"], 120)
+        self.assertEqual(hermes["disabled_tools"], ["dangerous"])
+        self.assertNotIn("bearer_token_env_var", hermes)
+        self.assertNotIn("http_headers", hermes)
+
+        # A live entry with only transport keys is replaced whole (no empty table left behind).
+        proc = subprocess.run(
+            [sys.executable, str(CODEX), "--desired", str(desired),
+             "--host", "bigmac", "--hermes-host", "vps-hub", "--hermes-mcp-url", url],
+            input='[mcp_servers.hermes]\nurl = "http://127.0.0.1:18790/mcp"\n',
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        hermes = tomllib.loads(proc.stdout)["mcp_servers"]["hermes"]
+        self.assertEqual(set(hermes), {"url", "http_headers_helper"})
+
     def test_hermes_mcp_requires_explicit_hermes_host_and_warns_loudly_on_near_miss_and_loopback_variants(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(root))

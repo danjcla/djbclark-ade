@@ -34,6 +34,21 @@ HERMES_MCP_HEADERS_HELPER = (
     "sudo-secretspec run --reason 'hermes mcp auth header' -- "
     "/bin/sh -c 'printf \"{\\\"Authorization\\\":\\\"Bearer %s\\\"}\" \"$HERMES_MCP_TOKEN\"'"
 )
+# Keys of a Codex [mcp_servers.<name>] entry that choose how the client reaches the server. Switching the Hermes
+# entry to the remote Funnel route replaces all of these; every other key is the operator's and is preserved.
+_HERMES_TRANSPORT_KEYS = frozenset({
+    "url",
+    "http_headers_helper",
+    "http_headers",
+    "env_http_headers",
+    "bearer_token",
+    "bearer_token_env_var",
+    "command",
+    "args",
+    "env",
+    "env_vars",
+    "cwd",
+})
 _HOST_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -116,8 +131,18 @@ def _apply_hermes_mcp(
             "http_headers_helper": HERMES_MCP_HEADERS_HELPER,
         }
         desired["mcp_servers"] = desired_mcp
-        # Replace any prior live loopback entry cleanly rather than merging stale fields.
-        if "hermes" in live_mcp:
+        # Replace the prior live transport (loopback URL, stdio command, static or env headers) cleanly so no
+        # stale field is merged into the Funnel route, but keep the operator's non-transport settings such as
+        # default_tools_approval_mode, enabled/enabled_tools/disabled_tools and tool timeouts.
+        live_hermes = live_mcp.get("hermes")
+        if isinstance(live_hermes, dict):
+            kept = {k: v for k, v in live_hermes.items() if k not in _HERMES_TRANSPORT_KEYS}
+            if kept:
+                live_mcp["hermes"] = kept
+            else:
+                live_mcp.pop("hermes", None)
+            live["mcp_servers"] = live_mcp
+        elif "hermes" in live_mcp:
             live_mcp.pop("hermes", None)
             live["mcp_servers"] = live_mcp
         return desired, live

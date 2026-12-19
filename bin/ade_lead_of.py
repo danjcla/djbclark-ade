@@ -18,8 +18,9 @@ Default when the recorded lead is dead (operator ruling 2026-12-05: "You can alw
 gone (and no live candidate exists), opens a fresh top-level lead on Hermes (`[lead_launch]` in config/ade.toml, operator 2026-12-13: all repo leads are Hermes
 agents; no router plan, and a missing or malformed table fails closed) and records it. A Hermes shell has no PASEO_AGENT_ID, so
 the launch is followed by one queued message telling the lead its id.
-Hermes runs on bigmac ONLY (operator ruling 2026-12-13: a hermes/* Paseo agent on mac spawns an unmanaged Hermes gateway that
-breaks bigmac Telegram): `ensure` (fleet path and dry run included) refuses, before any `paseo run` or fleet CAS, a Hermes lead
+Hermes runs on exactly ONE host, the one listed in `[lead_launch].hosts` (operator ruling 2026-12-13: a hermes/* Paseo agent on
+another host spawns an unmanaged Hermes gateway that breaks Telegram; vps-hub since 2026-12-19, bigmac before): `ensure`
+(fleet path and dry run included) refuses, before any `paseo run` or fleet CAS, a Hermes lead
 whose target host (the remote daemon's host for a remote fleet launch, else this machine's short hostname, `ADE_LOCAL_HOST`
 first) is not in `[lead_launch].hosts`; an undeterminable host or a missing `hosts` list is refused too (`check_hermes_host`).
 It never messages, resumes or un-archives the dead lead. The refusal text of the send guard and `get` name the state and this
@@ -2058,7 +2059,7 @@ def _lead_launch_table(env: Mapping[str, str] | None, root: Path | None, home: P
     if not (isinstance(hosts, list) and hosts and all(isinstance(h, str) and LEAD_HOST_RE.fullmatch(h)
                                                       and h not in _UNRESOLVED_HOSTS for h in hosts)):
         raise EnsureError("[lead_launch].hosts is missing or malformed; it must be a non-empty list of short lowercase host "
-                          "names (operator 2026-12-13: Hermes leads run on bigmac only); no lead opened")
+                          "names (operator 2026-12-13: Hermes leads run on the one listed host only); no lead opened")
     return table
 
 
@@ -2072,7 +2073,7 @@ def load_lead_launch(env: Mapping[str, str] | None = None, *, root: Path | None 
 
 
 def load_lead_hosts(env: Mapping[str, str] | None = None, *, root: Path | None = None, home: Path | None = None) -> tuple[str, ...]:
-    """The hosts a Hermes lead may run on, `[lead_launch].hosts` (operator 2026-12-13: bigmac only); EnsureError when missing."""
+    """The hosts a Hermes lead may run on, `[lead_launch].hosts` (operator 2026-12-13: one host only; vps-hub since 2026-12-19); EnsureError when missing."""
     return tuple(_lead_launch_table(env, root, home)["hosts"])
 
 
@@ -2103,8 +2104,8 @@ def check_hermes_host(
     home: Path | None = None,
 ) -> None:
     """Refuse (EnsureError) a Hermes launch whose target host is not in `[lead_launch].hosts` (operator ruling 2026-12-13:
-    Hermes runs on bigmac only; a hermes/* Paseo agent on mac spawns an unmanaged Hermes gateway that breaks bigmac
-    Telegram). A target host that cannot be determined is refused too. Any other provider passes untouched."""
+    Hermes runs on the one host listed there, vps-hub since 2026-12-19; a hermes/* Paseo agent on any other host spawns an
+    unmanaged Hermes gateway that breaks Telegram). A target host that cannot be determined is refused too. Any other provider passes untouched."""
     if not is_hermes_provider(provider):
         return
     _check_hermes_target(target_host, load_lead_hosts(env, root=root, home=home))
@@ -2569,7 +2570,7 @@ def ensure_repo_lead(
     """Open and record a fresh top-level lead of `repo` when, and only when, its recorded lead is dead.
 
     Hermes host guard (operator ruling 2026-12-13): a lead whose planned provider is `hermes` opens only when its target
-    host is listed in `[lead_launch].hosts` (bigmac): the remote daemon's host for a remote fleet launch, else this
+    host is listed in `[lead_launch].hosts` (one host, vps-hub since 2026-12-19): the remote daemon's host for a remote fleet launch, else this
     machine (the OS hostname, or `host_resolver(env)` when injected). The check runs before any `paseo run` and, on the fleet path,
     before the standby/CAS steps; a dry run refuses the same way. Unknown host or missing `hosts`: refused.
 
