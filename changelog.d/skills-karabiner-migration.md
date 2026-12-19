@@ -1,3 +1,3 @@
 ### Added
 
-- Added `karabiner-migration` for backing up, reinstalling, and testing Karabiner-Elements around Apple Migration Assistant (#1681).
+- Added `mac-migration-assistant` to prepare and verify what a Mac move leaves to the operator, with `karabiner-migration` as a focused entry for keyboard remaps (#1681).
