@@ -715,6 +715,80 @@ def filter_sync_tree(src_root: Path, policy: SyncPolicy) -> Dict[str, Any]:
     }
 
 
+def _open_no_follow_dir_fd(path: str, *, dir_fd: Optional[int] = None, display: str = "") -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise TransferError(f"destination path component is a symlink or non-directory: {display or path!r}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise TransferError(f"destination path component is not a directory: {display or path!r}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _ensure_safe_subdir_fd(root_fd: int, rel_parts: Sequence[str], dest_root: Path) -> int:
+    cur_fd = os.dup(root_fd)
+    acc = dest_root
+    try:
+        for part in rel_parts:
+            if not part or part in (".", ".."):
+                raise TransferValidationError(f"unsafe relative directory component: {part!r}")
+            acc = acc / part
+            try:
+                os.mkdir(part, 0o755, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            next_fd = _open_no_follow_dir_fd(part, dir_fd=cur_fd, display=str(acc))
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _atomic_write_bytes_in_dir_fd(parent_fd: int, name: str, data: bytes, *, mode: int, display: str) -> None:
+    try:
+        st_existing = os.lstat(name, dir_fd=parent_fd)
+        if stat.S_ISDIR(st_existing.st_mode):
+            raise TransferError(f"cannot overwrite destination directory with file: {display!r}")
+    except FileNotFoundError:
+        pass
+    tmp_name = f".{name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_name, flags, mode & 0o777, dir_fd=parent_fd)
+    try:
+        os.fchmod(fd, mode & 0o777)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write while copying file")
+            written += n
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        raise
+    else:
+        os.close(fd)
+    try:
+        os.replace(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        raise
+
+
 def copy_safe_tree(src_root: Path, dest_root: Path, policy: SyncPolicy, *, dry_run: bool = False) -> Dict[str, Any]:
     """Deterministically copy safe non-cache, non-secret files/symlinks from src_root to dest_root."""
     classified = filter_sync_tree(src_root, policy)
@@ -726,29 +800,49 @@ def copy_safe_tree(src_root: Path, dest_root: Path, policy: SyncPolicy, *, dry_r
 
     src = Path(validate_abs_path(str(src_root), "src_root"))
     dst = Path(validate_abs_path(str(dest_root), "dest_root"))
+    if dst.is_symlink():
+        raise TransferError(f"destination root is a symlink: {dst!r}")
     dst.mkdir(parents=True, exist_ok=True)
-    for rel_dir in classified["included_dirs"]:
-        (dst / rel_dir).mkdir(parents=True, exist_ok=True)
-    copied = 0
-    for rel in classified["included"]:
-        src_item = src / rel
-        dst_item = dst / rel
-        dst_item.parent.mkdir(parents=True, exist_ok=True)
-        st = os.lstat(src_item)
-        if stat.S_ISLNK(st.st_mode):
-            target = os.readlink(src_item)
-            if dst_item.exists() or dst_item.is_symlink():
-                if dst_item.is_dir() and not dst_item.is_symlink():
-                    shutil.rmtree(dst_item)
-                else:
-                    dst_item.unlink()
-            os.symlink(target, dst_item)
-            copied += 1
-        elif stat.S_ISREG(st.st_mode):
-            data = src_item.read_bytes()
-            mode = stat.S_IMODE(st.st_mode)
-            atomic_write_bytes(dst_item, data, mode=mode)
-            copied += 1
+    root_fd = _open_no_follow_dir_fd(str(dst), display=str(dst))
+    try:
+        for rel_dir in classified["included_dirs"]:
+            parts = Path(rel_dir).parts
+            sub_fd = _ensure_safe_subdir_fd(root_fd, parts, dst)
+            os.close(sub_fd)
+        copied = 0
+        for rel in classified["included"]:
+            src_item = src / rel
+            rel_parts = Path(rel).parts
+            if not rel_parts or any(p in ("", ".", "..") for p in rel_parts):
+                raise TransferValidationError(f"unsafe relative path in sync tree: {rel!r}")
+            parent_parts, leaf = rel_parts[:-1], rel_parts[-1]
+            parent_fd = _ensure_safe_subdir_fd(root_fd, parent_parts, dst)
+            dst_display = str(dst / rel)
+            try:
+                st = os.lstat(src_item)
+                if stat.S_ISLNK(st.st_mode):
+                    target = os.readlink(src_item)
+                    try:
+                        dst_st = os.lstat(leaf, dir_fd=parent_fd)
+                    except FileNotFoundError:
+                        dst_st = None
+                    if dst_st is not None:
+                        if stat.S_ISDIR(dst_st.st_mode):
+                            raise TransferError(
+                                f"refusing to replace existing destination directory with symlink: {dst_display!r}"
+                            )
+                        os.unlink(leaf, dir_fd=parent_fd)
+                    os.symlink(target, leaf, dir_fd=parent_fd)
+                    copied += 1
+                elif stat.S_ISREG(st.st_mode):
+                    data = src_item.read_bytes()
+                    mode = stat.S_IMODE(st.st_mode)
+                    _atomic_write_bytes_in_dir_fd(parent_fd, leaf, data, mode=mode, display=dst_display)
+                    copied += 1
+            finally:
+                os.close(parent_fd)
+    finally:
+        os.close(root_fd)
     return {**classified, "copied": copied, "dry_run": False}
 
 

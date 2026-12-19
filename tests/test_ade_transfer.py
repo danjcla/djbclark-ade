@@ -1914,3 +1914,22 @@ sys.exit(proc.returncode)
     assert stat.S_IMODE(staged_manifest.stat().st_mode) == 0o600
 
 
+def test_copy_safe_tree_rejects_symlinked_dest_dir_component(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    outside = tmp_path / "outside"
+    (src / "pivot" / "sub").mkdir(parents=True)
+    (src / "pivot" / "sub" / "payload.txt").write_text("pwn\n", encoding="utf-8")
+    outside.mkdir()
+    (outside / "sub").mkdir()
+    dst.mkdir()
+    # Pre-existing intermediate symlink inside destination pointing outside dst.
+    os.symlink(str(outside), dst / "pivot")
+
+    policy = ade_transfer.SyncPolicy((), (), ())
+    with pytest.raises(ade_transfer.TransferError, match="symlink"):
+        ade_transfer.copy_safe_tree(src, dst, policy)
+    assert not (outside / "sub" / "payload.txt").exists()
+
+
+
