@@ -423,6 +423,265 @@ def test_operator_override_preserves_fail_closed_checks(cli, path, tmp_path, mon
     assert not (tmp_path / ".local/state/djbclark-ade/frontier-overrides.jsonl").exists()
 
 
+def test_override_audit_handles_deleted_cwd_and_rolls_back_pending_row(cli, path, tmp_path, monkeypatch):
+    """LOW-8: deleted cwd during override audit raises Refused (not FileNotFoundError) and rolls back pending row;
+    any non-Refused exception from audit_override also rolls back the pending row instead of leaking until TTL."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    monkeypatch.setattr(r, "frontier_gate", lambda: {**r.ade_gates.FRONTIER_DEFAULTS, "frontier2_min_left": 70})
+    cli.state["quota"] = dict(IDLE, codex={"remaining": 65.0})
+    monkeypatch.setattr(led.os, "getcwd", mock.Mock(side_effect=FileNotFoundError(2, "No such file or directory")))
+    rc, _, err = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--estimate", "20",
+                     "--operator-override", "Operator approved")
+    assert rc == 75 and "frontier override audit failed" in err
+    assert led.read_rows(path) == []
+
+    def boom(_row):
+        raise RuntimeError("unexpected audit callback failure")
+
+    with pytest.raises(RuntimeError, match="unexpected audit callback failure"):
+        take(path, audit_override=boom, override_gates=["frontier2_min_left"])
+    assert led.read_rows(path) == []
+
+
+def test_override_audit_tightens_preexisting_dir_to_0700_and_refuses_symlink_dir(tmp_path, monkeypatch):
+    """LOW-9: pre-existing audit directory is tightened to 0700 and symlink audit directories are refused."""
+    home1 = tmp_path / "home1"
+    audit_dir = home1 / ".local/state/djbclark-ade"
+    audit_dir.mkdir(parents=True)
+    audit_dir.chmod(0o755)
+    assert (audit_dir.stat().st_mode & 0o777) == 0o755
+    monkeypatch.setattr(Path, "home", lambda: home1)
+    led.audit_operator_override(
+        holder="ME", pool="codex", model="gpt-6.2-astra", gates=["frontier2_min_left"],
+        reason="Operator approved", reservation="fr-1", operation="reserve",
+    )
+    audit_file = audit_dir / "frontier-overrides.jsonl"
+    assert (audit_dir.stat().st_mode & 0o777) == 0o700
+    assert (audit_file.stat().st_mode & 0o777) == 0o600
+
+    home2 = tmp_path / "home2"
+    real_target = tmp_path / "real-target"
+    real_target.mkdir(mode=0o700)
+    (home2 / ".local/state").mkdir(parents=True)
+    (home2 / ".local/state/djbclark-ade").symlink_to(real_target)
+    monkeypatch.setattr(Path, "home", lambda: home2)
+    with pytest.raises(led.Refused, match="frontier override audit failed"):
+        led.audit_operator_override(
+            holder="ME", pool="codex", model="gpt-6.2-astra", gates=["frontier2_min_left"],
+            reason="Operator approved", reservation="fr-2", operation="reserve",
+        )
+    assert not (real_target / "frontier-overrides.jsonl").exists()
+
+
+def test_override_finalize_handles_renew_between_commit_and_finalize(path, tmp_path, monkeypatch):
+    """LOW-9: renewing a pending override row between commit and finalize succeeds cleanly without leaking pending,
+    and audit failure after a concurrent renew still deletes the pending row."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    def audit_with_renew(row):
+        renewed = led.renew(row["id"], 7200.0, path=path, now=T0 + 10)
+        assert renewed is not None and renewed["until"] == T0 + 7210.0
+        led.audit_operator_override(
+            holder=row["holder"], pool=row["pool"], model="gpt-6.2-astra",
+            gates=row["operator_override"], reason="Operator approved",
+            reservation=row["id"], operation="reserve",
+        )
+
+    finalized = take(path, ttl=100.0, audit_override=audit_with_renew, override_gates=["frontier2_min_left"])
+    assert "override_pending" not in finalized
+    assert finalized["until"] == T0 + 7210.0
+    assert led.read_rows(path) == [finalized]
+
+    # Also verify rollback cleans up cleanly if audit fails after a concurrent renew.
+    path2 = tmp_path / "ledger2" / "frontier-reservations.json"
+
+    def failing_audit_after_renew(row):
+        led.renew(row["id"], 7200.0, path=path2, now=T0 + 10)
+        raise led.Refused("simulated audit write failure")
+
+    with pytest.raises(led.Refused, match="simulated audit write failure"):
+        take(path2, ttl=100.0, audit_override=failing_audit_after_renew, override_gates=["frontier2_min_left"])
+    assert led.read_rows(path2) == []
+
+
+def test_multiprocess_race_through_real_route_agent_admit_path(tmp_path):
+    """Issue #1623 test gap: real multi-process race through bin/route_agent.py reserve admit() path."""
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    agents_file = tmp_path / "paseo-ls.json"
+    agents_file.write_text("[]\n")
+    aiuse_file = tmp_path / "aiuse.json"
+    aiuse_file.write_text(json.dumps({
+        "fresh": True,
+        "age_seconds": 10,
+        "available": [{
+            "provider": "codex",
+            "pool_family": "default",
+            "usable_now": True,
+            "age_seconds": 10,
+            "headroom_percent": 85.0,
+            "windows": [
+                {"label": "5-hour", "remaining_percent": 85.0},
+                {"label": "weekly", "remaining_percent": 85.0},
+            ],
+        }],
+    }))
+    ledger_file = tmp_path / "ledger" / "frontier-reservations.json"
+    racer = tmp_path / "real_admit_racer.py"
+    racer.write_text(textwrap.dedent(f"""
+        import sys
+        from pathlib import Path
+        go = Path(sys.argv[1])
+        while not go.exists():
+            pass
+        sys.path.insert(0, {str(ROOT / "bin")!r})
+        import route_agent as r
+        sys.exit(r.main(sys.argv[2:]))
+    """))
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(home),
+        "ADE_FRONTIER_RESERVATIONS": str(ledger_file),
+        "ROUTE_AGENT_AIUSE_JSON": str(aiuse_file),
+        "ROUTE_AGENT_PASEO": "off",
+        "ROUTE_AGENT_PASEO_LS_JSON": str(agents_file),
+        "ADE_DISPATCH_OUTCOMES": str(tmp_path / "empty-outcomes.jsonl"),
+    }
+    go = tmp_path / "go-normal"
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-I", str(racer), str(go),
+             "reserve", "--kinds", "frontier", "--pool", "codex", "--repo", "tendcf",
+             "--holder", f"h{i}", "--estimate", "20", "--json"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for i in range(6)
+    ]
+    time.sleep(0.8)
+    go.touch()
+    results = [(p.wait(timeout=60), p.stdout.read(), p.stderr.read()) for p in procs]
+    codes = sorted(rc for rc, _, _ in results)
+    # 85% left, frontier2_min_left=60%: 1st takes 85->65, 2nd takes 65->45, 3rd..6th see 45<60 and refuse (exit 75).
+    assert codes == [0, 0, 75, 75, 75, 75], results
+    rows = led.read_rows(ledger_file)
+    assert len(rows) == 2
+    assert len({row["id"] for row in rows}) == 2
+    assert len({row["holder"] for row in rows}) == 2
+    assert sum(row["estimate_pct"] for row in rows) == 40.0
+
+    # Second real multi-process race with --operator-override below floor (50% left, estimate 20% -> exactly 2 fit).
+    aiuse_override = tmp_path / "aiuse-override.json"
+    aiuse_override.write_text(json.dumps({
+        "fresh": True,
+        "age_seconds": 10,
+        "available": [{
+            "provider": "codex",
+            "pool_family": "default",
+            "usable_now": True,
+            "age_seconds": 10,
+            "headroom_percent": 50.0,
+            "windows": [
+                {"label": "5-hour", "remaining_percent": 50.0},
+                {"label": "weekly", "remaining_percent": 50.0},
+            ],
+        }],
+    }))
+    ledger_override = tmp_path / "ledger-override" / "frontier-reservations.json"
+    env_override = {**env, "ADE_FRONTIER_RESERVATIONS": str(ledger_override), "ROUTE_AGENT_AIUSE_JSON": str(aiuse_override)}
+    go2 = tmp_path / "go-override"
+    procs2 = [
+        subprocess.Popen(
+            [sys.executable, "-I", str(racer), str(go2),
+             "reserve", "--kinds", "frontier", "--pool", "codex", "--repo", "tendcf",
+             "--holder", f"ov{i}", "--estimate", "20", "--operator-override", "Operator approved", "--json"],
+            env=env_override, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for i in range(6)
+    ]
+    time.sleep(0.8)
+    go2.touch()
+    results2 = [(p.wait(timeout=60), p.stdout.read(), p.stderr.read()) for p in procs2]
+    codes2 = sorted(rc for rc, _, _ in results2)
+    assert codes2 == [0, 0, 75, 75, 75, 75], results2
+    rows2 = led.read_rows(ledger_override)
+    assert len(rows2) == 2
+    assert all("override_pending" not in row for row in rows2)
+    assert all(row.get("operator_override") == ["frontier2_min_left"] for row in rows2)
+    audit_file = home / ".local/state/djbclark-ade/frontier-overrides.jsonl"
+    audit_records = [json.loads(line) for line in audit_file.read_text().splitlines()]
+    assert len(audit_records) == 2
+    assert {rec["reservation"] for rec in audit_records} == {row["id"] for row in rows2}
+
+
+def test_named_claude_operator_override_reserve_and_fail_closed_checks(cli, tmp_path, monkeypatch):
+    """Issue #1623 test gap: named-Claude (claude-mit) operator override bypasses Claude floors, pins local server,
+    audits the override, and still fails closed on Fable sublimit estimate fit."""
+    from dataclasses import replace as dc_replace
+    import ade_claude_account
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(r, "kind_rows", lambda *a, **kw: [])
+    monkeypatch.setattr(r, "frontier_gate", lambda: dict(r.ade_gates.FRONTIER_DEFAULTS))
+
+    mit = "claude-mit"
+    acct = r._configured_claude_accounts()[mit]
+    providers = {mit: ade_claude_account.provider_entry(acct)}
+    svc = dc_replace(
+        r.BY_NAME[mit],
+        good_at={**r.BY_NAME[mit].good_at, "frontier": 1},
+        models={**r.BY_NAME[mit].models, "frontier": "claude-fable-5-2 --effort high"},
+    )
+    monkeypatch.setattr(r, "BY_NAME", {**r.BY_NAME, mit: svc})
+    monkeypatch.setattr(r, "SERVICES", tuple(svc if s.name == mit else s for s in r.SERVICES))
+    monkeypatch.setattr(r, "active_claude_account", lambda: "active-max@example.test")
+    monkeypatch.setattr(r, "_paseo_config_providers", lambda: providers)
+    monkeypatch.setattr(r, "paseo_providers", lambda: {mit})
+    monkeypatch.setattr(r, "_local_paseo_server_id", lambda: "srv-local-mit")
+    monkeypatch.setattr(ade_claude_account, "status_row", lambda _acct, **_kw: {"ready": True})
+
+    # Below BOTH frontier1_window_min_left (30%) and frontier1_min_left (15%), but enough for an 8% estimate.
+    cli.state["quota"] = {
+        mit: {
+            "account": acct.email,
+            "vendor": "anthropic",
+            "pool_id": "anthropic:subscription",
+            "remaining": 25.0,
+            "windows": {"5-hour": 25.0, "weekly": 60.0},
+            "sublimits": {"fable": 12.0},
+            "sublimit_ages": {"fable": 30.0},
+            "age_s": 30.0,
+            "age_own": True,
+        }
+    }
+
+    base_args = ("reserve", "--kinds", "frontier", "--pool", mit, "--estimate", "8", "--json")
+    rc, _, err = cli(*base_args)
+    assert rc == 75 and "frontier1_window_min_left" in err and "frontier1_min_left" in err
+
+    reason = "Operator approved named-Claude MIT Fable override"
+    rc, out, err = cli(*base_args, "--operator-override", reason)
+    assert rc == 0, err
+    row = json.loads(out)
+    assert row["pool"] == mit
+    assert row["operator_override"] == ["frontier1_window_min_left", "frontier1_min_left"]
+    assert row["origin_server_id"] == "srv-local-mit" and row["target_server_id"] == "srv-local-mit"
+
+    audit = tmp_path / ".local/state/djbclark-ade/frontier-overrides.jsonl"
+    records = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert len(records) == 1
+    assert records[0]["pool"] == mit and records[0]["model"] == "claude-fable-5-2"
+    assert records[0]["bypassed_gates"] == ["frontier1_window_min_left", "frontier1_min_left"]
+    assert records[0]["reservation"] == row["id"] and records[0]["operation"] == "reserve"
+
+    # Second reservation exceeding remaining Fable sublimit (12 - 8 = 4% left) still fails closed even with override.
+    rc2, _, err2 = cli("reserve", "--kinds", "frontier", "--pool", mit, "--estimate", "6",
+                       "--operator-override", reason)
+    assert rc2 == 75 and "Fable sublimit" in err2
+    assert len(audit.read_text().splitlines()) == 1
+
+
+
 def test_cli_reserve_release_ls_roundtrip(cli):
     rc, out, _ = cli("reserve", "--kinds", "frontier", "--pool", "codex", "--repo", "tendcf", "--slice", "rev1",
                      "--consumer", "agent-1", "--json")

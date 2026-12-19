@@ -1722,18 +1722,27 @@ class TestCodexEverydayKinds(unittest.TestCase):
             rows = r.plan(["code"] * 3, quota=quota)
         self.assertEqual([choice.service.name for _, choice in rows], ["codex"] * 3)
 
-    def test_default_codex_wave_admits_six_slices_from_eighty_percent(self):
+    def test_default_codex_wave_admits_seven_slices_from_eighty_percent(self):
         quota = self.drained(codex={"remaining": 80.0})
         with mock.patch.object(r, "kind_rows", return_value=[]):
-            rows = r.plan(["code"] * 7, quota=quota)
+            rows = r.plan(["code"] * 8, quota=quota)
         self.assertEqual([choice.service.name if choice else None for _, choice in rows],
-                         ["codex"] * 6 + [None])
+                         ["codex"] * 7 + [None])
 
-    def test_default_codex_wave_refuses_at_or_below_the_floor(self):
-        for remaining in (r.PLENTY_MIN, r.PLENTY_MIN - 1):
+    def test_codex_plenty_min_boundary_matches_between_route_and_plan(self):
+        # LOW-10: both route() and plan() admit at >= plenty_min ("at least") and refuse strictly below.
+        for remaining, expected in (
+            (r.PLENTY_MIN - 0.1, None),
+            (r.PLENTY_MIN, "codex"),
+            (r.PLENTY_MIN + 0.1, "codex"),
+        ):
             with self.subTest(remaining=remaining):
                 quota = self.drained(codex={"remaining": remaining})
-                self.assertEqual(r.plan(["code"], quota=quota), [("code", None)])
+                routed = r.route("code", quota=quota)
+                planned = r.plan(["code"], quota=quota)
+                self.assertEqual(routed.service.name if routed else None, expected)
+                self.assertEqual(planned[0][1].service.name if planned[0][1] else None, expected)
+
 
     def test_policy_json_and_md_carry_the_constant_and_the_gated_kinds(self):
         pub = r.policy_public()

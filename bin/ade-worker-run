@@ -2413,21 +2413,24 @@ def _launch(opts, rest: list[str], paseo_env_stack: contextlib.ExitStack) -> int
             if frontier_plan.override_gates is not None:
                 args += ["--label", "ade.frontier_override=1"]
             if override_reason is not None:
-                led, ra = _frontier_modules()
-                _, provider, model = _frontier_info_from_options(canonical_options)
-                provider_name, _, inline_model = provider.partition("/")
                 try:
+                    led, ra = _frontier_modules()
+                    _, provider, model = _frontier_info_from_options(canonical_options)
+                    provider_name, _, inline_model = provider.partition("/")
                     effective_model = model or inline_model or ra._resolve_provider_ancestry(provider_name)[3]
                     if not effective_model:
-                        raise led.Refused("--operator-override requires a model that can be recorded in the launch audit")
-                    led.audit_operator_override(
-                        holder=frontier_plan.holder, pool=frontier_plan.pool,
-                        model=effective_model, gates=frontier_plan.override_gates, reason=override_reason,
-                        reservation=frontier_plan.reservation_id, operation="launch",
-                    )
-                except led.Refused as exc:
+                        raise Refused("--operator-override requires a model that can be recorded in the launch audit")
+                    try:
+                        led.audit_operator_override(
+                            holder=frontier_plan.holder, pool=frontier_plan.pool,
+                            model=effective_model, gates=frontier_plan.override_gates, reason=override_reason,
+                            reservation=frontier_plan.reservation_id, operation="launch",
+                        )
+                    except led.Refused as exc:
+                        raise Refused(str(exc)) from exc
+                except BaseException:
                     release_frontier_claim(frontier_plan, frontier_claim_token)
-                    raise Refused(str(exc)) from exc
+                    raise
             final_argv = [*args, *rest]
         if report_info:  # as late as possible: a launch refused above leaves nothing behind
             try:

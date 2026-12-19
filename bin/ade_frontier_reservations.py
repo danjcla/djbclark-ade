@@ -926,30 +926,44 @@ def audit_operator_override(*, holder: str, pool: str, model: str, gates: list[s
     """Append one bounded private JSONL record before an audited override can launch."""
     if len(reason) > 500:
         reason = reason[:486] + " … [truncated]"
-    path = Path.home() / ".local/state/djbclark-ade/frontier-overrides.jsonl"
-    record = (json.dumps({
-        "utc": datetime.now(timezone.utc).isoformat(), "holder": holder, "pool": pool,
-        "model": model, "bypassed_gates": gates, "reason": reason,
-        "reservation": reservation, "operation": operation,
-        "paseo_agent_id": os.environ.get("PASEO_AGENT_ID"), "ppid": os.getppid(), "cwd": os.getcwd(),
-    }) + "\n").encode()
     try:
+        path = Path.home() / ".local/state/djbclark-ade/frontier-overrides.jsonl"
+        record = (json.dumps({
+            "utc": datetime.now(timezone.utc).isoformat(), "holder": holder, "pool": pool,
+            "model": model, "bypassed_gates": gates, "reason": reason,
+            "reservation": reservation, "operation": operation,
+            "paseo_agent_id": os.environ.get("PASEO_AGENT_ID"), "ppid": os.getppid(), "cwd": os.getcwd(),
+        }) + "\n").encode()
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        dir_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+        dir_fd = os.open(path.parent, dir_flags)
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
-                raise OSError("audit file is not a private regular file owned by the caller")
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            size = os.fstat(fd).st_size
-            if os.write(fd, record) != len(record):
-                os.ftruncate(fd, size)
-                raise OSError("short audit write")
-            os.fsync(fd)
+            dst = os.fstat(dir_fd)
+            if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != os.getuid():
+                raise OSError("audit directory is not a private directory owned by the caller")
+            os.fchmod(dir_fd, 0o700)
+            fd = os.open(
+                path.name,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o600,
+                dir_fd=dir_fd,
+            )
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                    raise OSError("audit file is not a private regular file owned by the caller")
+                os.fchmod(fd, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                size = os.fstat(fd).st_size
+                if os.write(fd, record) != len(record):
+                    os.ftruncate(fd, size)
+                    raise OSError("short audit write")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         finally:
-            os.close(fd)
-    except OSError as exc:
+            os.close(dir_fd)
+    except (OSError, RuntimeError) as exc:
         raise Refused(f"frontier override audit failed: {exc}") from exc
 
 
@@ -1034,18 +1048,29 @@ def reserve(*, pool: str, holder: str, peers: set[str] | frozenset[str], estimat
     if audit_override is None:
         return row
 
+    def _matches_pending(current: dict[str, Any]) -> bool:
+        return (
+            current.get("id") == row["id"]
+            and bool(current.get("override_pending"))
+            and set(current.keys()) == set(row.keys())
+            and current["until"] >= row["until"]
+            and all(current[k] == v for k, v in row.items() if k != "until")
+        )
+
     def finish_audit(rows: list[dict[str, Any]], wm: dict[str, float], *, success: bool):
-        index = next((i for i, current in enumerate(rows) if current == row), None)
+        index = next((i for i, current in enumerate(rows) if _matches_pending(current)), None)
         if index is None:
+            if not success and not any(current["id"] == row["id"] for current in rows):
+                return rows, wm, None, False
             raise Refused("pending override reservation changed before audit finalization")
-        updated = dict(row)
+        updated = dict(rows[index])
         updated.pop("override_pending")
         replacement = [updated] if success else []
         return rows[:index] + replacement + rows[index + 1:], wm, updated, True
 
     try:
         audit_override(row)
-    except Refused:
+    except BaseException:
         _run_atomic_tx(path, nats_backend, lambda rows, wm: finish_audit(rows, wm, success=False))
         raise
     return _run_atomic_tx(path, nats_backend, lambda rows, wm: finish_audit(rows, wm, success=True))

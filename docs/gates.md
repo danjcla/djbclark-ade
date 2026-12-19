@@ -112,7 +112,7 @@ ledger integrity, settlement and the census still apply. The test census overrid
 ledger. The reservation carries an override marker, and `ade-worker-run` automatically labels the agent
 `ade.frontier_override=1`. Its optional `--operator-override REASON` records explicit operator authorization at launch
 and requires an override reservation. Both commands refuse blank reasons. Each accepted flag writes one JSONL record
-at `~/.local/state/djbclark-ade/frontier-overrides.jsonl` (0600, atomic append), with UTC time,
+at `~/.local/state/djbclark-ade/frontier-overrides.jsonl` (0700 parent dir, 0600 file, atomic append), with UTC time,
 holder, pool, model, bypassed gates, reason, operation, reservation ID, caller `PASEO_AGENT_ID`, parent
 PID, and working directory. Reasons over 500 characters are truncated and marked. A reservation is charged
 before auditing and cannot launch until the audit is complete. The caller fields are audit provenance.
