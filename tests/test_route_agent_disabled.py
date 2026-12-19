@@ -41,6 +41,37 @@ class OperatorDisabledTests(unittest.TestCase):
             self.assertNotIn("cursor-grok", disabled)
             self.assertNotIn("opencode-go", disabled)
 
+    def test_disabling_pool_provider_disables_bound_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            cfg.write_text('[disabled_services]\n"omp" = "off"\n')
+            disabled = r.operator_disabled(cfg)
+            self.assertIn("anthropic", disabled)
+            quota = {k: {"remaining": 0.0} for k in r.BY_NAME}
+            quota["anthropic"] = {"remaining": 90.0}
+            c = r.route("api-only", quota=quota, exclude=disabled)
+            self.assertTrue(c is None or c.service.name != "anthropic")
+
+    def test_disabling_pool_provider_cascades_to_shares_pool_child(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            cfg.write_text('[disabled_services]\n"antigravity" = "off"\n')
+            self.assertEqual(
+                r.operator_disabled(cfg),
+                {"antigravity", "antigravity-neon", "antigravity-carbon"},
+            )
+
+    def test_disabling_pool_bound_child_keeps_parent_and_siblings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            cfg.write_text('[disabled_services]\n"anthropic" = "off"\n"cursor-auto" = "off"\n')
+            disabled = r.operator_disabled(cfg)
+            self.assertEqual(disabled, {"anthropic", "cursor-auto"})
+            self.assertNotIn("omp", disabled)
+            self.assertNotIn("cursor", disabled)
+            self.assertNotIn("cursor-cloud", disabled)
+            self.assertNotIn("cursor-grok", disabled)
+
     def test_missing_or_bad_config_disables_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(r.operator_disabled(Path(tmp) / "absent.toml"), set())

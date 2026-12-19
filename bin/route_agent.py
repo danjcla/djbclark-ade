@@ -1225,8 +1225,24 @@ def operator_disabled(path: Path | None = None) -> set[str]:
     except (OSError, tomllib.TOMLDecodeError):
         off = set()
     off |= pi_blocked_services()
-    # a service that draws on a disabled provider's pool is off with it (cursor-cloud on cursor)
-    return off | {s.name for s in SERVICES if s.shares_pool and s.shares_pool in off}
+    # a service that draws on a disabled provider's pool is off with it (shares_pool:
+    # cursor-cloud on cursor; pool[0]: anthropic on omp, cursor-auto on cursor).
+    # Iterate to a fixed point so pool -> shares_pool chains (antigravity ->
+    # antigravity-neon -> antigravity-carbon) are disabled together.
+    changed = True
+    while changed:
+        extra = {
+            s.name
+            for s in SERVICES
+            if s.name not in off
+            and (
+                (s.shares_pool and s.shares_pool in off)
+                or (s.pool and s.pool[0] in off)
+            )
+        }
+        off |= extra
+        changed = bool(extra)
+    return off
 
 
 def _read_snapshot_file() -> tuple[list[Any], float | None]:
