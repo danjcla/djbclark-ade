@@ -85,7 +85,8 @@ A rollout gate should require `exit == 0`, `daemon.systemMessageOrigin == true`,
 - **Client compatibility:** `[messaging].system_origin_hosts` in `config/ade.toml` is empty by default. Add the target's exact
   `--host` or `PASEO_HOST` selector, or the machine's short lowercase hostname for a local send. Enable a host only after
   every client that connects to its daemon (desktop, mobile, and web) runs a build whose validator accepts
-  `sender.kind="system"`, or after Paseo gates system items on client capability. Without this, an older client can reject
+  `sender.kind="system"`. Verify those clients before any Fork 15 rollout that can emit system items.
+  An older client can reject
   both `agent.queue.sync.response` and `agent.queue.update` and hide the queue. ADE leaves registry-routed `--server` sends
   unmarked automatically because those sends can target a different daemon.
   `ADE_SYSTEM_ORIGIN=on|off` overrides the allowlist for tests. The daemon probe is still required, and

@@ -7,12 +7,11 @@ project. The lessons behind every rule are in
 
 ## Fork 15 client compatibility
 
-Upgrade every desktop, mobile, and web client that connects to a host's Paseo
-daemon before or together with the Fork 15 daemon upgrade. Confirm their queue
-validators accept `sender.kind="system"` before adding the host to
-`[messaging].system_origin_hosts` in `config/ade.toml`. A Paseo release that gates
-system items on client capability also satisfies this condition. Keep the host
-off the allowlist while any incompatible client can receive system items. Run
+Upgrade or verify every desktop, mobile, and web client that connects to a
+host's Paseo daemon before any Fork 15 rollout that can emit
+`sender.kind="system"`. Confirm each client's queue validator accepts that
+sender kind. Keep the host off `[messaging].system_origin_hosts` in
+`config/ade.toml` until the check passes. Run
 the per-host smoke after enabling the host. A skipped case `c` fails the rollout
 check. See [the smoke test and host selectors](uparrow-smoke.md).
 

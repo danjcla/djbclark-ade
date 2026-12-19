@@ -128,7 +128,8 @@ cross-owner resurrection, and changing trust anchors or enrollment.
    through one helper, `bin/ade_send_origin.py` (label `ade:<tool>`, with `ade:cli` as the PATH-shim fallback). It requires both
    a per-host opt-in in `[messaging].system_origin_hosts` in `config/ade.toml` and daemon feature support (cached per daemon for
    60 seconds). The allowlist is empty by default. Enable a host only after every desktop, mobile, and web client that connects
-   to its daemon accepts `sender.kind="system"` in its queue validator, or after Paseo gates system items on client capability.
+   to its daemon accepts `sender.kind="system"` in its queue validator. Complete that check before any Fork 15 rollout that
+   can emit system items.
    Older validators can reject queue snapshots and updates containing system items and hide the queue. Without both checks,
    ADE sends silently without an origin. The operator's own typed text drains after a Stop once the fork drops the human-item Stop-hold
    (operator `/steps` 2026-12-18, "everything auto-drains"). Nothing here is live until Fork 15 is on a host: per host, `bin/ade-uparrow-smoke`
