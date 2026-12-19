@@ -680,12 +680,18 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    successful `--dry-run`, `4` means the repo is already covered (`live`, `candidate`, or `enrolled`), and `1` means
    `ensure` could not safely decide or open. Automation should read the `--json` `status` field. `list --check` adds
    each lead's live state.
-   Resolution checks the repo-keyed record first (following `ade_lead_succession` and confirming `Archived: false` via Paseo ->
-   `verified: true`, exit `0`). When no live verified record exists, it discovers live non-worker candidates via structured
-   metadata (`ade.repo` + lead labels, registered `LEAD` window in `ade_ws_names`), `ade.chain` + `cwd`, or `LEAD`/`MAIN`
-   window display names — always returning `verified: false` (exit `3` for a single unverified fallback unless `--allow-unverified`
-   is set, exit `1` for none or ambiguous multiple candidates, exit `2` for usage/validation error). Unverified guesses are
-   never used to auto-redirect sends.
+   Resolution checks the repo-keyed record first (following `ade_lead_succession`, or `registered_lead` across paired hosts, and
+   confirming `Archived: false` via Paseo -> `verified: true`, exit `0`). If Paseo or a registered remote host is unreachable
+   (or returns `AmbiguousAgentError`) while confirming that recorded lead, `ade-lead-of` does **not** fall through to a rival
+   heuristic candidate: it keeps returning the recorded lead with `verified: false`, `source: "record-unconfirmed"`,
+   `candidates: []`, `stale_record: null`, and `unavailable_servers` (sorted unreachable server IDs, shown as
+   `(unreachable hosts: ...)` in human output; exit `3` unless `--allow-unverified`, and `ensure` fails closed with exit `1`).
+   A `SuccessionError` or `CoordinationError` returns `source: "error"` (exit `1`) fail-closed rather than guessing. Only when
+   no live verified or unconfirmed record exists (absent, archived, or confirmed missing via `LookupError`) does resolution check
+   role/fleet records and then discover live non-worker candidates via structured metadata (`ade.repo` + lead labels, registered
+   `LEAD` window in `ade_ws_names`), `ade.chain` + `cwd`, or `LEAD`/`MAIN` window display names — always returning `verified: false`
+   (exit `3` for a single unverified fallback unless `--allow-unverified` is set, exit `1` for none or ambiguous multiple
+   candidates, exit `2` for usage/validation error). Unverified guesses are never used to auto-redirect sends.
 3. **Dead repo leads (2026-12-05).** The guard above kept `repo-leads/djbclark-ade.json` naming an archived lead with no recorded
    successor for two days while the real lead chain finished three handoffs (each `skipped-not-repo-lead`). The guard still protects
    a live lead; a **dead** one is now replaced by `finish` (never by `link`, which has its own forced `--repo` path).

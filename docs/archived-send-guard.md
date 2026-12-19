@@ -47,7 +47,10 @@ record's successor chain) or refused, and never resurrect it.
    `bin/ade_lead_of.py` (`candidates_hint_for_refusal`) to append any recorded live lead for the target's repo (together with the
    `ade-self-session link --predecessor ... --successor ... --operator-attested` command) or unverified live candidate leads
    for the repo (formatted as `<7-char> (<full-UUID>)` plus workspace/window/tab) to the refusal text — **purely as
-   informational guidance, never as an automatic redirect**. A lookup failure is swallowed so the refusal still stands cleanly.
+   informational guidance, never as an automatic redirect**. When Paseo or a registered remote host is unreachable while confirming
+   a recorded lead, `ade_lead_of.resolve_repo_lead` returns `source: "record-unconfirmed"` (`verified: false`, `candidates: []`,
+   and `unavailable_servers`) rather than falling through to a rival heuristic candidate, so `candidates_hint_for_refusal` emits
+   neither a rival candidate nor an `ensure` prompt. A lookup failure is swallowed so the refusal still stands cleanly.
    A plain archived target (nothing replaced it) is let through in two cases only: the sender's own worker (logged, below)
    and the operator's `ADE_ALLOW_ARCHIVED_SEND=<its full id>`.
 
@@ -79,9 +82,10 @@ the state nor a way out. Now every refusal that concerns a dead lead says what s
   `AGENTS.md`, the Tier 1 pointer and queue, and to name its window with `ade-worker-run rename-lead`.
 - **Idempotent and race-safe**: the whole check-launch-record sequence holds the lock (waiters give up after 300 s), so of two
   concurrent callers the second finds the first's fresh lead live and exits `4` (`live`) naming it. A live lead (exit `4`), a
-  live unrecorded candidate (exit `4`, prints `ade-lead-of set REPO <id>`), and pre-launch failures — Paseo unreachable, a
-  stale or ambiguous router answer, or an unreadable succession ledger (exit `1`) — open nothing and leave the record as it
-  was. A launch failure after `paseo run` starts (timeout, missing `agentId`, or a record-write error; also exit `1`) may have
+  live unrecorded candidate (exit `4`, prints `ade-lead-of set REPO <id>`), and pre-launch failures — Paseo or a registered remote
+  host unreachable (`source: "record-unconfirmed"` with `unavailable_servers`, never falling through to a rival heuristic
+  candidate), a stale or ambiguous router answer, or an unreadable succession ledger (exit `1`) — open nothing and leave the
+  record as it was. A launch failure after `paseo run` starts (timeout, missing `agentId`, or a record-write error; also exit `1`) may have
   created a lead: inspect `paseo ls -g --json` and record any created lead with `ade-lead-of set REPO <id>` before retrying.
 - **Same death test as `finish`** (round 4): before opening, `ensure` walks every handoff hop from the dead lead (any status,
   any age: `archive-unknown`, `started`, an old `acknowledged`; the shared `walk_handoff_successors`, which `assess_repo_lead`

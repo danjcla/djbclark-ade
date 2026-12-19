@@ -226,13 +226,19 @@ E5. State moves within a session: re-probe before each batch. After a 429 you sa
 
 F1. A dispatched slice has no automatic model chain: `paseo run` runs one provider/model, and the lead re-dispatches a
 failed slice (D2). `route_agent.py` scores which agent runs; it is not a failure chain.
-F2. The live chains are Hermes's and LiteLLM's. Re-read their sources before answering, never a snapshot alone:
+F2. The live chains are Hermes's and LiteLLM's. Hermes (`~/.hermes/...`) and its `launchd` agents run **on the Hermes host
+only** (`bigmac`, named in `config/ade.toml [lead_launch].hosts`; see `docs/mcp-servers.md`), not on every host. Re-read their
+live sources on the Hermes host (or from a non-Hermes host via `chains-check.py --hermes-host HOST` / `HERMES_HOST`, or a copied
+tree via `--hermes-home` / `HERMES_HOME` and `--litellm-config` / `LITELLM_CONFIG`) before answering, never a snapshot alone:
 `~/.hermes/config.yaml` (`model`, `fallback_providers`, `agent.reasoning_effort`, `auxiliary`, `cron`, `moa`),
 `~/.hermes/cron/jobs.json` (a pinned job does not walk `fallback_providers`), `~/.litellm/config.yaml`
-(`router_settings.fallbacks`), and whether `ai-model-switch` is loaded (`launchctl list | rg 'ai-model-switch|litellm'`).
+(`router_settings.fallbacks`), and on the Hermes host whether `ai-model-switch` is loaded (`launchctl list | rg 'ai-model-switch|litellm'`).
 Extract provider, model, effort and thinking only; never a key or a URL that embeds one.
-F3. `python3 ~/src/djbclark-ade/skills/model-routing/scripts/chains-check.py` prints the live layers and exits 1 on a
-cycle, a same-vendor pair, MoA on with a missing preset, or a second writer. The dated snapshot is
+F3. `python3 ~/src/djbclark-ade/skills/model-routing/scripts/chains-check.py [--hermes-host HOST | --hermes-home DIR --litellm-config FILE]`
+prints the live layers and exits 1 on a cycle, a same-vendor pair, MoA on with a missing preset, or a second writer. On
+non-Hermes hosts (where local `~/.hermes` is absent), pass `--hermes-host HOST` / `HERMES_HOST` (SSH, including remote
+`launchctl list`) or local path overrides `--hermes-home` / `HERMES_HOME` and `--litellm-config` / `LITELLM_CONFIG` (local
+overrides skip host-local `launchctl` and report launchd status as `unknown`). The dated snapshot is
 `references/fallback-chains-inventory.md`, the not-started single-system backlog `references/fallback-chains-integration.md`:
 update the snapshot in the same turn when a live source differs.
 
