@@ -252,3 +252,35 @@ def test_non_git_directory_exits_2(tmp_path: Path) -> None:
     r = _run("--repo", str(plain))
     assert r.returncode == 2
     assert "not a git repository" in r.stderr
+
+
+def test_section_file_counts_deleted_section_in_replacement_hunk(tmp_path: Path) -> None:
+    repo = tmp_path / "sec-replace"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "master")
+    doc_v1 = (
+        "## Intro\n"
+        "Line A.\n"
+        "## Removed Section\n"
+        "Body to remove.\n"
+        "## Footer\n"
+        "Keep footer.\n"
+    )
+    _commit_files(repo, {"DOC.md": doc_v1}, "init")
+    # Replace final line of Intro AND delete the entire Removed Section in one hunk.
+    doc_v2 = (
+        "## Intro\n"
+        "Line A updated.\n"
+        "## Footer\n"
+        "Keep footer.\n"
+    )
+    _commit_files(repo, {"DOC.md": doc_v2}, "replace intro and drop section")
+
+    r = _run("--repo", str(repo), "--section-file", "DOC.md", "--json")
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    by_sec = {row["section"]: row for row in data["sections"]}
+    assert by_sec["## Intro"]["commits"] == 2
+    assert by_sec["## Removed Section"]["commits"] == 2
+    assert by_sec["## Footer"]["commits"] == 1
+

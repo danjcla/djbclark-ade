@@ -351,7 +351,7 @@ def rank_file_sections(
                         touched.add(new_map[ln])
                 else:
                     touched.add("(preamble)")
-            elif o_count > 0:
+            if o_count > 0:
                 if old_map is None:
                     old_text = _blob_text(repo, f"{sha}^:{norm_path}")
                     old_map = _line_headings(old_text) if old_text is not None else []
