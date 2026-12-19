@@ -31,7 +31,7 @@ from typing import NamedTuple
 sys.dont_write_bytecode = True
 
 BIN = Path(__file__).resolve().parent.parent.parent / "bin"
-VALUE_FLAGS = {"--prompt", "--prompt-file", "--image", "--behavior", "-o", "--format"}  # the value options of `paseo send`; Paseo's
+VALUE_FLAGS = {"--origin", "--prompt", "--prompt-file", "--image", "--behavior", "-o", "--format"}  # the value options of `paseo send`; Paseo's
 # program options (-o/--format, --json, -q, --no-headers, --no-color, --host, --home) are accepted before AND after the verb, and `agent`
 # takes them before its own `send` too (adversary r1 on #696)
 OTHER_DAEMON = {"--home"}  # an isolated local daemon home: not judged

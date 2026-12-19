@@ -1058,6 +1058,30 @@ def test_a_send_from_an_agent_or_with_its_own_origin_is_not_relabelled(sw):
     assert _send_origin_seen(sw) == [None, None, "ade:chosen"]
 
 
+@pytest.mark.parametrize("allowed", ["on", "off"])
+@pytest.mark.parametrize("flags, preset", [
+    ([], "ade:caller"),
+    (["--origin", "ade:explicit"], None),
+    (["--origin=ade:explicit"], "ade:caller"),
+])
+def test_caller_supplied_origins_require_client_approval(sw, allowed, flags, preset):
+    env = {"ADE_SYSTEM_ORIGIN": allowed}
+    if preset:
+        env["PASEO_SEND_ORIGIN"] = preset
+    p = sw.run("send", *flags, "--json", "--no-wait", "--", A, "--origin=literal-prompt", env=env)
+    assert p.returncode == 0, p.stderr
+    approved = allowed == "on"
+    assert sw.sends() == [["send", *(flags if approved else []), "--json", "--no-wait", "--", A, "--origin=literal-prompt"]]
+    assert _send_origin_seen(sw) == [preset if approved else None]
+    assert p.stderr.count("target host is not approved for system origins") == (0 if approved else 1)
+
+
+def test_an_origin_shaped_prompt_operand_is_preserved(sw):
+    p = sw.run("send", "--prompt", "--origin=literal-prompt", "--", A, env={"ADE_SYSTEM_ORIGIN": "off"})
+    assert p.returncode == 0, p.stderr
+    assert sw.sends() == [["send", "--prompt", "--origin=literal-prompt", "--", A]]
+
+
 def test_a_non_send_never_probes_the_daemon_for_an_origin(sw):
     sw.live(**{A: False})
     sw.run("ls", "--json")

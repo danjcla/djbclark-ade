@@ -307,6 +307,7 @@ hosts = ["bigmac"]
 [messaging]
 # Empty means off on every host. Add an exact --host/PASEO_HOST selector
 # or the short lowercase hostname for local sends after verifying all clients.
+# Each entry must identify one host. Loopback, local aliases and wildcards are invalid.
 system_origin_hosts = []
 
 [substrate]

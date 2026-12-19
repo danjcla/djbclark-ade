@@ -15,6 +15,12 @@ sender kind. Keep the host off `[messaging].system_origin_hosts` in
 the per-host smoke after enabling the host. A skipped case `c` fails the rollout
 check. See [the smoke test and host selectors](uparrow-smoke.md).
 
+On 2026-12-19, synthetic queue frames confirmed that Fork 13 R5
+(`0e08c30960a671de3b342f531558a1850dc20d92`) rejects `sender.kind="system"` in
+the queue snapshot, catch-up delta, live update, and withdraw response. Fork main
+(`5f9ba116f7f973048fc841cbbd0cc38c892c2e3e`) accepts those frames. Legacy sender
+controls passed on both commits.
+
 ## A. Where the file lives
 
 One canonical name: **`.ade/rollout.toml`** at the root of the project's own repository, on the revision being

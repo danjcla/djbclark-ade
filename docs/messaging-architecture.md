@@ -131,7 +131,8 @@ cross-owner resurrection, and changing trust anchors or enrollment.
    to its daemon accepts `sender.kind="system"` in its queue validator. Complete that check before any Fork 15 rollout that
    can emit system items.
    Older validators can reject queue snapshots and updates containing system items and hide the queue. Without both checks,
-   ADE sends silently without an origin. The operator's own typed text drains after a Stop once the fork drops the human-item Stop-hold
+   ADE sends without an origin. Until the host is listed, a sourceless send queued before a Stop stays held for the GUI up-arrow,
+   and `ade-queue-age` reports it as `held-idle`. The operator's own typed text drains after a Stop once the fork drops the human-item Stop-hold
    (operator `/steps` 2026-12-18, "everything auto-drains"). Nothing here is live until Fork 15 is on a host: per host, `bin/ade-uparrow-smoke`
    ([uparrow-smoke.md](uparrow-smoke.md)) is the gate, and `ade-queue-age` alerts on any `held-idle` item ([queue-age.md](queue-age.md)).
 4. Track upstream changes and keep the fork picks until the released behavior

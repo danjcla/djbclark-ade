@@ -83,7 +83,8 @@ A rollout gate should require `exit == 0`, `daemon.systemMessageOrigin == true`,
 (`PASEO_SEND_ORIGIN`) queues the item, never Stop-holds it, drains it on idle and does not un-archive its target. The helper:
 
 - **Client compatibility:** `[messaging].system_origin_hosts` in `config/ade.toml` is empty by default. Add the target's exact
-  `--host` or `PASEO_HOST` selector, or the machine's short lowercase hostname for a local send. Enable a host only after
+  `--host` or `PASEO_HOST` selector, or the machine's short lowercase hostname for a local send. Each entry must identify exactly
+  one host. Loopback addresses, local aliases, empty entries, and wildcards disable the allowlist. Enable a host only after
   every client that connects to its daemon (desktop, mobile, and web) runs a build whose validator accepts
   `sender.kind="system"`. Verify those clients before any Fork 15 rollout that can emit system items.
   An older client can reject
@@ -101,10 +102,12 @@ A rollout gate should require `exit == 0`, `daemon.systemMessageOrigin == true`,
   (`skills/rollout`) runs `bin/ade_send_origin.py clear`. `ADE_SEND_ORIGIN_OFF=1` turns the helper off (the test suite sets it).
 - **Environment, not a flag:** it sets `PASEO_SEND_ORIGIN=<label>`. The fork CLI uses it only when `PASEO_AGENT_ID` is unset, so a tool run by an
   agent keeps that agent as the sender and an old CLI ignores the variable; with `PASEO_AGENT_ID` set the helper returns at once without probing.
-  An origin explicitly supplied by the caller is kept on the original route.
+  The shim preserves caller-supplied origins for approved hosts and drops them with a stderr notice for unapproved hosts.
 - **Labels** are `ade:<tool>` (`^[a-z0-9][a-z0-9:._-]{0,47}$`).
 - **Shim fallback:** `libexec/agent-bin/paseo` (via `bin/ade-paseo-guard`) adds `ade:cli` to any send that has no agent id and no origin, so a
-  sender this repo does not own (a Hermes-side script, a hand-written loop) is covered on any host with the shim on `PATH`. It skips the origin when
+  sender this repo does not own (a Hermes-side script, a hand-written loop) is covered on approved hosts with the shim on `PATH`
+  and daemon support. Until the host is listed, a sourceless send queued before a Stop stays held for the GUI up-arrow,
+  and `ade-queue-age` reports it as `held-idle`. The shim skips the origin when
   the guard decision is a resume of an archived agent (`ade.lead` launcher resume, or `ADE_ALLOW_ARCHIVED_SEND`): a system origin never
   un-archives, so such a send stays a human-style send.
   A marked send runs as a child process (so the one refusal can be retried): signals to the shim go on to the child, a child killed by a

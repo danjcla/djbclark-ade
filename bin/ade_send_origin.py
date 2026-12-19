@@ -22,6 +22,7 @@ CLI (for shell scripts): `ade_send_origin.py value LABEL [--host H]` prints LABE
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ import tempfile
 import time
 import tomllib
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlsplit
 
 FEATURE = "systemMessageOrigin"
 ENV_VAR = "PASEO_SEND_ORIGIN"
@@ -108,7 +110,36 @@ def _probe(paseo: str, host_args: Sequence[str], env: Mapping[str, str]) -> bool
     return isinstance(feats, dict) and feats.get(FEATURE) is True
 
 
-def _clients_compatible(host_args: Sequence[str], env: Mapping[str, str]) -> bool:
+_warned_invalid_hosts = False
+
+
+def _unique_host_selector(selector: object) -> bool:
+    if not isinstance(selector, str) or not selector or any(c.isspace() or c in "*?{}" for c in selector):
+        return False
+    try:
+        # Accept both bare host selectors and URLs. Bracketed IPv6 is valid.
+        candidate = f"//{selector}" if "://" not in selector else selector
+        name = urlsplit(candidate).hostname
+    except ValueError:
+        return False
+    if not name or name.rstrip(".") in {"local", "localhost", "localhost.localdomain", "localhost6", "localhost6.localdomain6", "ip6-localhost", "ip6-loopback", "loopback"} or name.rstrip(".").endswith(".localhost"):
+        return False
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        # Reject ambiguous numeric forms such as 127.1 and 0x7f000001.
+        try:
+            socket.inet_aton(name)
+        except OSError:
+            pass
+        else:
+            return False
+        return re.fullmatch(r"[a-z0-9][a-z0-9.-]*", name) is not None and not name.rstrip(".").split(".")[-1].isdigit()
+    mapped = getattr(address, "ipv4_mapped", None)
+    return not any(ip.is_loopback or ip.is_unspecified for ip in (address, mapped) if ip is not None)
+
+
+def clients_compatible(host_args: Sequence[str], env: Mapping[str, str]) -> bool:
     if ADE_SYSTEM_ORIGIN in env:
         return env[ADE_SYSTEM_ORIGIN] == "on"
     try:
@@ -124,8 +155,14 @@ def _clients_compatible(host_args: Sequence[str], env: Mapping[str, str]) -> boo
     except (OSError, ValueError):
         return False
     messaging = config.get("messaging")
-    hosts = messaging.get("system_origin_hosts") if isinstance(messaging, dict) else None
-    return isinstance(hosts, list) and all(isinstance(item, str) and item.strip() for item in hosts) and host in hosts
+    hosts = messaging.get("system_origin_hosts", []) if isinstance(messaging, dict) else []
+    if not isinstance(hosts, list) or not all(_unique_host_selector(item) for item in hosts):
+        global _warned_invalid_hosts
+        if not _warned_invalid_hosts:
+            _warned_invalid_hosts = True
+            print("ade-send-origin: invalid system_origin_hosts entry; system origins disabled.", file=sys.stderr)
+        return False
+    return host in hosts
 
 
 def origin_supported(
@@ -139,7 +176,7 @@ def origin_supported(
 ) -> bool:
     """Whether the target host allows system origins and its daemon reports support."""
     e = dict(os.environ if env is None else env)
-    if e.get(ADE_SEND_ORIGIN_OFF) or not _clients_compatible(host_args, e):
+    if e.get(ADE_SEND_ORIGIN_OFF) or not clients_compatible(host_args, e):
         return False
     key = _daemon_key(paseo, host_args, e)
     stamp = now()

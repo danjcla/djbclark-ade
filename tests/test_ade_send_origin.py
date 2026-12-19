@@ -1,4 +1,5 @@
 """bin/ade_send_origin.py: Fork 15+ system send origin helper (2026-12-18). Offline: an injected probe, a throwaway cache dir."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -251,3 +252,14 @@ def test_registry_target_does_not_inherit_the_local_host_allow():
     p = counting(True)
     assert so.origin_env_for_argv("ade:t", ["paseo", "send", "--server", "srv_other", "x"], {}, probe=p) == {}
     assert p.calls == []
+
+@pytest.mark.parametrize("selector", [
+    "", "local", "localhost", "https://LOCALHOST.:6767", "127.0.0.1:6767", "127.1",
+    "ws://[::1]:6767", "[::ffff:127.0.0.1]", "0.0.0.0", "0x7f000001", "*", "host-*", "ws://[::]:6767",
+])
+def test_non_unique_selector_invalidates_allowlist_and_warns_once(selector, monkeypatch, capsys):
+    monkeypatch.setattr(so, "_warned_invalid_hosts", False)
+    so.CONFIG_PATH.write_text(f"[messaging]\nsystem_origin_hosts = {json.dumps(['local-test', selector])}")
+    for _ in range(2):
+        assert not so.clients_compatible([], {})
+    assert capsys.readouterr().err.count("invalid system_origin_hosts entry") == 1
