@@ -276,6 +276,34 @@ FAKE_GH_SCRIPT = textwrap.dedent(
         print(json.dumps({"data": {"repository": {"pullRequest": node}}}))
         raise SystemExit(0)
 
+    # REST GET repos/<owner>/<repo>/compare/<base>...<head>
+    if argv[:1] == ["api"] and any("/compare/" in a for a in argv):
+        ep = next(a for a in argv if "/compare/" in a)
+        call_no = next_count("compare")
+        log({"op": "compare", "call": call_no, "endpoint": ep, "argv": argv})
+        seq = cfg.get("compare_seq")
+        if isinstance(seq, list) and seq:
+            resp = seq[min(call_no - 1, len(seq) - 1)]
+        else:
+            resp = cfg.get("compare_resp", {"status": "ahead", "files": []})
+        if isinstance(resp, dict) and resp.get("error"):
+            print(resp["error"], file=sys.stderr)
+            raise SystemExit(int(resp.get("rc", 1)))
+        print(json.dumps(resp))
+        raise SystemExit(0)
+
+    # REST GET repos/<owner>/<repo>/pulls/<n>/files...
+    if argv[:1] == ["api"] and any("/pulls/" in a and "/files" in a for a in argv):
+        ep = next(a for a in argv if "/pulls/" in a and "/files" in a)
+        call_no = next_count("pull_files")
+        log({"op": "pull_files", "call": call_no, "endpoint": ep, "argv": argv})
+        resp = cfg.get("pull_files_resp", [])
+        if isinstance(resp, dict) and resp.get("error"):
+            print(resp["error"], file=sys.stderr)
+            raise SystemExit(int(resp.get("rc", 1)))
+        print(json.dumps(resp))
+        raise SystemExit(0)
+
     if argv[:2] == ["pr", "view"]:
         json_arg = ""
         repo_arg = ""
@@ -288,6 +316,20 @@ FAKE_GH_SCRIPT = textwrap.dedent(
             target = argv[argv.index("--", 2) + 1]
         else:
             target = argv[2] if len(argv) > 2 else ""
+
+        if "files" in json_arg.split(","):
+            call_no = next_count("pr_base_files")
+            log({"op": "pr_base_files", "call": call_no, "target": target, "json": json_arg, "argv": argv})
+            views = cfg.get("pr_base_files_views", [])
+            if not views:
+                print("no scripted pr_base_files_views", file=sys.stderr)
+                raise SystemExit(1)
+            resp = views[min(call_no - 1, len(views) - 1)]
+            if resp.get("error"):
+                print(resp["error"], file=sys.stderr)
+                raise SystemExit(int(resp.get("rc", 1)))
+            print(json.dumps(resp))
+            raise SystemExit(0)
 
         if json_arg == "url":
             log({"op": "pr_view_url", "target": target, "argv": argv})
@@ -2359,6 +2401,530 @@ def test_1270_empty_rollup_returns_workflow_timeout_when_deadline_exhausted():
     assert dec.reason == "checks_workflow_runs_timeout"
     merged = mod._merge_last_dec(pr_data, prev_dec, eff_pr, dec, expired)
     assert merged is prev_dec
+
+
+def _base_files_resp(
+    base_sha: str,
+    files: list[dict],
+    *,
+    url: str = "https://github.com/djbclark/demo/pull/42",
+    base_ref: str = "master",
+) -> dict:
+    return {
+        "url": url,
+        "baseRefName": base_ref,
+        "baseRefOid": base_sha,
+        "files": files,
+    }
+
+
+def _stderr_json_events(stderr: str, kind: str | None = None) -> list[dict]:
+    events = []
+    for line in stderr.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and (kind is None or obj.get("kind") == kind):
+            events.append(obj)
+    return events
+
+
+def test_170_find_overlapping_paths_unit():
+    """Pure helper handles overlap, no-overlap, deduplication, sorting, and renames on both sides."""
+    mod = load_module()
+    assert mod.find_overlapping_paths([], []) == []
+    assert mod.find_overlapping_paths(
+        [{"path": "a.py"}, {"path": "b.py"}],
+        [{"filename": "c.py"}, {"filename": "d.py"}],
+    ) == []
+    assert mod.find_overlapping_paths(
+        [{"path": "z.py"}, {"path": "a.py"}, {"path": "z.py"}],
+        [{"filename": "m.py"}, {"filename": "z.py"}, {"filename": "a.py"}],
+    ) == ["a.py", "z.py"]
+    # Rename-aware: PR renames old.py -> new.py; base touches old.py and base renames x_old.py -> x_new.py.
+    assert mod.find_overlapping_paths(
+        [{"filename": "new.py", "previous_filename": "old.py"}, {"path": "x_old.py"}],
+        [
+            {"filename": "old.py", "status": "modified"},
+            {"filename": "x_new.py", "previous_filename": "x_old.py", "status": "renamed"},
+            {"filename": "unrelated.py"},
+        ],
+    ) == ["old.py", "x_old.py"]
+    # Also detects when base touches the PR's new renamed path and GraphQL previousPath.
+    assert mod.find_overlapping_paths(
+        [{"path": "new2.py", "previousPath": "old2.py"}],
+        [{"filename": "new2.py"}],
+    ) == ["new2.py"]
+
+
+def test_170_default_path_makes_no_extra_api_calls_or_lock_files(tmp_path):
+    """Without opt-in flags, default path makes zero files/compare/pulls-files calls and preserves JSON schema."""
+    sdir = tmp_path / "state"
+    cfg = {
+        "created_sub_id": "sub_170_def",
+        "create_http_status": 201,
+        "pr_views": [
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
+        ],
+    }
+    env, log_path = make_env(tmp_path, cfg, state_dir=sdir)
+    r = run_wait(["https://github.com/djbclark/demo/pull/42", "--for", "checks", "--no-deadline", "--json"], env)
+    assert r.returncode == 0, r.stderr
+    res = json.loads(r.stdout)
+    assert "base_drift_events" not in res
+    assert "replayed_from_baseline" not in res
+    assert "replayed_events" not in res
+    ops = [e["op"] for e in read_log(log_path)]
+    assert "pr_base_files" not in ops
+    assert "compare" not in ops
+    assert "pull_files" not in ops
+    assert not list(sdir.glob("pr-*.lock"))
+    assert not list(sdir.glob("pr-*.baseline.json"))
+
+
+def test_170_base_drift_overlap_no_overlap_and_once_per_sha(tmp_path):
+    """--base-drift emits one base-drift event per overlapping new base SHA and skips unchanged SHAs."""
+    sha0 = "1" * 40
+    sha1 = "2" * 40
+    sha2 = "3" * 40
+    cfg = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}]),
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}]),
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}]),
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}]),
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
+        ],
+        "pr_base_files_views": [
+            _base_files_resp(sha0, [{"path": "bin/gh-pr-wait"}, {"path": "docs/a.md"}]),
+            _base_files_resp(sha1, [{"path": "bin/gh-pr-wait"}, {"path": "docs/a.md"}]),
+            _base_files_resp(sha1, [{"path": "bin/gh-pr-wait"}, {"path": "docs/a.md"}]),  # duplicate sha1
+            _base_files_resp(sha0, [{"path": "bin/gh-pr-wait"}, {"path": "docs/a.md"}]),  # flap back (no overlap)
+            _base_files_resp(sha1, [{"path": "bin/gh-pr-wait"}, {"path": "docs/a.md"}]),  # already reported sha1
+            _base_files_resp(sha2, [{"path": "bin/gh-pr-wait"}, {"path": "docs/a.md"}]),
+        ],
+        "compare_seq": [
+            {"status": "ahead", "files": [{"filename": "bin/gh-pr-wait"}, {"filename": "other.py"}]},
+            {"status": "behind", "files": [{"filename": "unrelated.txt"}]},
+            {"status": "ahead", "files": [{"filename": "unrelated2.txt"}]},
+        ],
+    }
+    env, log_path = make_env(tmp_path / "overlap", cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.02"})
+    r = run_wait(
+        [
+            "https://github.com/djbclark/demo/pull/42",
+            "--for", "checks",
+            "--base-drift",
+            "--fallback-interval", "0.02",
+            "--timeout", "5s",
+            "--no-deadline",
+            "--no-cancel-superseded",
+            "--no-auto-rerun",
+            "--json",
+        ],
+        env,
+    )
+    assert r.returncode == 0, r.stderr
+    res = json.loads(r.stdout)
+    drift = res["base_drift_events"]
+    assert len(drift) == 1
+    assert drift[0] == {
+        "kind": "base-drift",
+        "pr_url": "https://github.com/djbclark/demo/pull/42",
+        "previous_base_sha": sha0,
+        "base_sha": sha1,
+        "overlap": ["bin/gh-pr-wait"],
+        "count": 1,
+        "truncated": False,
+    }
+    stderr_ev = _stderr_json_events(r.stderr, "base-drift")
+    assert stderr_ev == drift
+    ops = read_log(log_path)
+    cmp_eps = [e["endpoint"] for e in ops if e["op"] == "compare"]
+    assert f"repos/djbclark/demo/compare/{sha0}...{sha1}" in cmp_eps
+    # Duplicate sha1 tick did not trigger a second compare for sha0...sha1.
+    assert cmp_eps.count(f"repos/djbclark/demo/compare/{sha0}...{sha1}") == 1
+
+    # No-overlap run emits zero base-drift events.
+    cfg_no = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}]),
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
+        ],
+        "pr_base_files_views": [
+            _base_files_resp(sha0, [{"path": "bin/gh-pr-wait"}]),
+            _base_files_resp(sha1, [{"path": "bin/gh-pr-wait"}]),
+        ],
+        "compare_seq": [{"status": "ahead", "files": [{"filename": "README.md"}]}],
+    }
+    env_no, _ = make_env(tmp_path / "no_overlap", cfg_no, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.02"})
+    r_no = run_wait(
+        [
+            "https://github.com/djbclark/demo/pull/42",
+            "--for", "checks", "--base-drift", "--fallback-interval", "0.02",
+            "--timeout", "5s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json",
+        ],
+        env_no,
+    )
+    assert r_no.returncode == 0, r_no.stderr
+    assert json.loads(r_no.stdout)["base_drift_events"] == []
+    assert _stderr_json_events(r_no.stderr, "base-drift") == []
+
+
+def test_170_base_drift_rename_fallback_and_300_file_truncation(tmp_path):
+    """Rename lookup via pulls/files catches old path; 300-file compare response sets truncated=True."""
+    sha0 = "a" * 40
+    sha1 = "b" * 40
+
+    # (a) gh pr view reports RENAMED without previous_filename -> falls back to pulls/N/files.
+    cfg_ren = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}]),
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
+        ],
+        "pr_base_files_views": [
+            _base_files_resp(sha0, [{"path": "new_name.py", "changeType": "RENAMED"}]),
+            _base_files_resp(sha1, [{"path": "new_name.py", "changeType": "RENAMED"}]),
+        ],
+        "pull_files_resp": [
+            {"filename": "new_name.py", "previous_filename": "old_name.py", "status": "renamed"},
+        ],
+        "compare_seq": [{"status": "ahead", "files": [{"filename": "old_name.py", "status": "modified"}]}],
+    }
+    env_ren, log_ren = make_env(tmp_path / "ren", cfg_ren, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.02"})
+    r_ren = run_wait(
+        [
+            "https://github.com/djbclark/demo/pull/42",
+            "--for", "checks", "--base-drift", "--fallback-interval", "0.02",
+            "--timeout", "5s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json",
+        ],
+        env_ren,
+    )
+    assert r_ren.returncode == 0, r_ren.stderr
+    drift_ren = json.loads(r_ren.stdout)["base_drift_events"]
+    assert len(drift_ren) == 1 and drift_ren[0]["overlap"] == ["old_name.py"]
+    assert any(e["op"] == "pull_files" for e in read_log(log_ren))
+
+    # (b) 300-file cap with NO overlap in first 300 still emits base-drift with truncated=True.
+    cfg_trunc = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}]),
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
+        ],
+        "pr_base_files_views": [
+            _base_files_resp(sha0, [{"path": "pr_only.py"}]),
+            _base_files_resp(sha1, [{"path": "pr_only.py"}]),
+        ],
+        "compare_seq": [
+            {"status": "ahead", "files": [{"filename": f"f_{i}.py"} for i in range(300)]},
+        ],
+    }
+    env_t, _ = make_env(tmp_path / "trunc300", cfg_trunc, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.02"})
+    r_t = run_wait(
+        [
+            "https://github.com/djbclark/demo/pull/42",
+            "--for", "checks", "--base-drift", "--fallback-interval", "0.02",
+            "--timeout", "5s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json",
+        ],
+        env_t,
+    )
+    assert r_t.returncode == 0, r_t.stderr
+    drift_t = json.loads(r_t.stdout)["base_drift_events"]
+    assert len(drift_t) == 1
+    assert drift_t[0]["truncated"] is True
+    assert drift_t[0]["overlap"] == []
+    assert drift_t[0]["count"] == 0
+
+    # (c) 299 files with zero overlap -> truncated=False, no event emitted.
+    cfg_299 = {
+        **cfg_trunc,
+        "compare_seq": [
+            {"status": "ahead", "files": [{"filename": f"f_{i}.py"} for i in range(299)]},
+        ],
+    }
+    env_299, _ = make_env(tmp_path / "trunc299", cfg_299, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.02"})
+    r_299 = run_wait(
+        [
+            "https://github.com/djbclark/demo/pull/42",
+            "--for", "checks", "--base-drift", "--fallback-interval", "0.02",
+            "--timeout", "5s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json",
+        ],
+        env_299,
+    )
+    assert r_299.returncode == 0, r_299.stderr
+    assert json.loads(r_299.stdout)["base_drift_events"] == []
+
+
+def test_170_base_drift_event_stream_hint_and_compare_error_retry(tmp_path):
+    """merge_conflict.v1 event triggers drift check after cooldown; compare error retries next tick."""
+    sha0 = "c" * 40
+    sha1 = "d" * 40
+    cfg = {
+        "created_sub_id": "sub_170_ev",
+        "create_http_status": 201,
+        "pr_views": [
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}]),
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}]),
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}]),
+            pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
+        ],
+        "pr_base_files_views": [
+            _base_files_resp(sha0, [{"path": "core.py"}]),
+            _base_files_resp(sha1, [{"path": "core.py"}]),
+            _base_files_resp(sha1, [{"path": "core.py"}]),
+        ],
+        "compare_seq": [
+            {"error": "HTTP 502 Bad Gateway", "rc": 1},
+            {"status": "ahead", "files": [{"filename": "core.py"}]},
+        ],
+        "listen_actions": [
+            {
+                "after_pr_views": 1,
+                "delay_s": 0.05,
+                "kind": "event",
+                "event": {"id": "ev_mc_1", "type": "com.github.pull_request.merge_conflict.v1"},
+            },
+            {
+                "after_pr_views": 3,
+                "delay_s": 0.05,
+                "kind": "event",
+                "event": {"id": "ev_cs_1", "type": "com.github.pull_request.check_suite.status.changed.v1"},
+            },
+        ],
+    }
+    env, _ = make_env(tmp_path, cfg, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    r = run_wait(
+        [
+            "https://github.com/djbclark/demo/pull/42",
+            "--for", "checks", "--base-drift", "--safety-interval", "0.08",
+            "--timeout", "5s", "--no-deadline", "--no-cancel-superseded", "--no-auto-rerun", "--json",
+        ],
+        env,
+    )
+    assert r.returncode == 0, r.stderr
+    res = json.loads(r.stdout)
+    assert len(res["base_drift_events"]) == 1
+    assert res["base_drift_events"][0]["overlap"] == ["core.py"]
+    assert res["base_drift_events"][0]["base_sha"] == sha1
+
+
+def test_170_pr_lock_contention_stale_lock_and_symlink_refusal(tmp_path, monkeypatch):
+    """Per-PR lock rejects live contention, replaces dead/wrong-start-time stale locks, and refuses symlinks."""
+    mod = load_module()
+    sdir = tmp_path / "state"
+    monkeypatch.setenv("GH_PR_WAIT_STATE_DIR", str(sdir))
+    pr_ref = mod.PRRef(
+        url="https://github.com/djbclark/demo/pull/42",
+        host="github.com", owner="djbclark", repo="demo", number=42,
+    )
+    lock = mod.PRLock(pr_ref, "checks")
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(sdir, 0o700)
+
+    # 1. Live contention (same PID + live start_time).
+    live_token = mod.proc_start_token(os.getpid())
+    assert live_token is not None
+    lock.lock_path.write_text(
+        json.dumps({"pid": os.getpid(), "start_time": live_token}), encoding="utf-8"
+    )
+    cfg_ok = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}])],
+    }
+    env, _ = make_env(tmp_path / "contend", cfg_ok, state_dir=sdir)
+    rc = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--persist-baseline", "--no-deadline", "--json"],
+        env,
+    )
+    assert rc.returncode == 1
+    res_c = json.loads(rc.stdout)
+    assert res_c["reason"] == "lock_held" and res_c["lock_owner_pid"] == os.getpid()
+
+    # 2. Stale lock with live PID but mismatched start_time (PID reuse) is replaced cleanly.
+    lock.lock_path.write_text(
+        json.dumps({"pid": os.getpid(), "start_time": "stale-wrong-boot:1"}), encoding="utf-8"
+    )
+    rs = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--persist-baseline", "--no-deadline", "--json"],
+        env,
+    )
+    assert rs.returncode == 0, rs.stderr
+    assert "replacing stale lock" in rs.stderr
+    assert not lock.lock_path.exists()
+    assert lock.baseline_path.exists()
+    assert (sdir.stat().st_mode & 0o777) == 0o700
+    assert (lock.baseline_path.stat().st_mode & 0o777) == 0o600
+
+    # 3. Stale lock with dead PID is replaced cleanly.
+    lock.lock_path.write_text(
+        json.dumps({"pid": 999999, "start_time": "dead-boot:1"}), encoding="utf-8"
+    )
+    rd = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--persist-baseline", "--no-deadline", "--json"],
+        env,
+    )
+    assert rd.returncode == 0, rd.stderr
+    assert "replacing stale lock" in rd.stderr
+
+    # 4. Symlink at lock_path fails closed and leaves target untouched.
+    victim = tmp_path / "victim.txt"
+    victim.write_text("KEEP", encoding="utf-8")
+    lock.lock_path.unlink(missing_ok=True)
+    lock.lock_path.symlink_to(victim)
+    r_lsym = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--persist-baseline", "--no-deadline", "--json"],
+        env,
+    )
+    assert r_lsym.returncode == 1
+    assert json.loads(r_lsym.stdout)["reason"] == "unsafe_state_file"
+    assert victim.read_text(encoding="utf-8") == "KEEP"
+    lock.lock_path.unlink()
+
+    # 5. Symlink at baseline_path fails closed and leaves target untouched.
+    lock.baseline_path.unlink(missing_ok=True)
+    lock.baseline_path.symlink_to(victim)
+    r_bsym = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--persist-baseline", "--no-deadline", "--json"],
+        env,
+    )
+    assert r_bsym.returncode == 1
+    assert json.loads(r_bsym.stdout)["reason"] == "unsafe_state_file"
+    assert victim.read_text(encoding="utf-8") == "KEEP"
+    assert not lock.lock_path.exists()
+
+
+def test_170_atomic_write_0600_uses_temp_and_replace(tmp_path, monkeypatch):
+    """_atomic_write_0600_nofollow writes mode 0600 temp file and atomically replaces target."""
+    mod = load_module()
+    sdir = tmp_path / "state"
+    target = sdir / "test.baseline.json"
+    replaced: list[tuple[str, str]] = []
+    real_replace = os.replace
+
+    def spy_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        assert (os.stat(src).st_mode & 0o777) == 0o600
+        replaced.append((str(src), str(dst)))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", spy_replace)
+    ok, err = mod._atomic_write_0600_nofollow(target, b'{"ok": true}\n', sdir)
+    assert ok is True and err is None
+    assert len(replaced) == 1
+    assert replaced[0][0] != str(target) and replaced[0][1] == str(target)
+    assert (sdir.stat().st_mode & 0o777) == 0o700
+    assert (target.stat().st_mode & 0o777) == 0o600
+    assert [p.name for p in sdir.iterdir()] == ["test.baseline.json"]
+
+
+def test_170_baseline_replay_after_restart_and_offline_base_drift(tmp_path):
+    """Restarted --persist-baseline waiter replays missed review, any-mode change, and offline base drift."""
+    sdir = tmp_path / "state"
+    rev1 = {"id": "R1", "databaseId": 101, "state": "APPROVED", "submittedAt": "2026-12-19T12:00:00Z"}
+
+    # --for review: Run 1 times out with 0 reviews -> persists baseline.
+    cfg_r1 = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [pr_state(reviews=[])],
+    }
+    env_r1, _ = make_env(tmp_path / "r1", cfg_r1, state_dir=sdir, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    res_r1 = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "review", "--persist-baseline", "--fallback-interval", "0.05", "--timeout", "0.25s", "--no-deadline", "--json"],
+        env_r1,
+    )
+    assert res_r1.returncode == 8, res_r1.stderr
+    assert json.loads(res_r1.stdout)["replayed_from_baseline"] is False
+
+    # Run 2 restarts after R1 landed offline -> immediately replays review_submitted (exit 0).
+    cfg_r2 = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [pr_state(reviews=[rev1])],
+    }
+    env_r2, _ = make_env(tmp_path / "r2", cfg_r2, state_dir=sdir, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    res_r2 = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "review", "--persist-baseline", "--fallback-interval", "0.05", "--timeout", "2s", "--no-deadline", "--json"],
+        env_r2,
+    )
+    assert res_r2.returncode == 0, res_r2.stderr
+    out_r2 = json.loads(res_r2.stdout)
+    assert out_r2["reason"] == "review_submitted"
+    assert out_r2["replayed_from_baseline"] is True
+    assert "review_submitted" in out_r2["replayed_events"]
+    assert _stderr_json_events(res_r2.stderr, "baseline-replay")[0]["changes"] == ["review_submitted"]
+
+    # Run 3 restarts with same R1 -> no duplicate replay (waits until timeout).
+    res_r3 = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "review", "--persist-baseline", "--fallback-interval", "0.05", "--timeout", "0.25s", "--no-deadline", "--json"],
+        env_r2,
+    )
+    assert res_r3.returncode == 8, res_r3.stderr
+    assert json.loads(res_r3.stdout)["replayed_from_baseline"] is False
+
+    # --for any + --base-drift combined: Run 1 records head=H0 & base=B0; Run 2 sees head=H1 & base=B1 overlapping.
+    h0 = "1" * 40
+    h1 = "2" * 40
+    b0 = "a" * 40
+    b1 = "b" * 40
+    sdir2 = tmp_path / "state2"
+    cfg_a1 = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [pr_state(head=h0, checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}])],
+        "pr_base_files_views": [_base_files_resp(b0, [{"path": "bin/gh-pr-wait"}])],
+    }
+    env_a1, _ = make_env(tmp_path / "a1", cfg_a1, state_dir=sdir2, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    res_a1 = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "any", "--base-drift", "--persist-baseline", "--fallback-interval", "0.05", "--timeout", "0.25s", "--no-deadline", "--json"],
+        env_a1,
+    )
+    assert res_a1.returncode == 8, res_a1.stderr
+
+    cfg_a2 = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [pr_state(head=h1, checks=[{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS"}])],
+        "pr_base_files_views": [_base_files_resp(b1, [{"path": "bin/gh-pr-wait"}])],
+        "compare_seq": [{"status": "ahead", "files": [{"filename": "bin/gh-pr-wait"}]}],
+    }
+    env_a2, _ = make_env(tmp_path / "a2", cfg_a2, state_dir=sdir2, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
+    res_a2 = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--for", "any", "--base-drift", "--persist-baseline", "--fallback-interval", "0.05", "--timeout", "2s", "--no-deadline", "--json"],
+        env_a2,
+    )
+    assert res_a2.returncode == 0, res_a2.stderr
+    out_a2 = json.loads(res_a2.stdout)
+    assert out_a2["reason"] == "state_changed"
+    assert out_a2["replayed_from_baseline"] is True
+    assert "head_changed" in out_a2["replayed_events"]
+    assert len(out_a2["base_drift_events"]) == 1
+    assert out_a2["base_drift_events"][0]["overlap"] == ["bin/gh-pr-wait"]
+    assert out_a2["base_drift_events"][0]["previous_base_sha"] == b0
+    assert out_a2["base_drift_events"][0]["base_sha"] == b1
+
+
+def test_170_supervised_argv_forwards_opt_in_flags():
+    """_build_supervised_argv forwards --base-drift and --persist-baseline when set."""
+    mod = load_module()
+    parser = mod._build_wait_parser()
+    pr_ref = mod.PRRef(
+        url="https://github.com/djbclark/demo/pull/42",
+        host="github.com", owner="djbclark", repo="demo", number=42,
+    )
+    args_off = parser.parse_args(["djbclark/demo#42"])
+    argv_off = mod._build_supervised_argv(args_off, pr_ref, 60.0)
+    assert "--base-drift" not in argv_off
+    assert "--persist-baseline" not in argv_off
+
+    args_on = parser.parse_args(["djbclark/demo#42", "--base-drift", "--persist-baseline"])
+    argv_on = mod._build_supervised_argv(args_on, pr_ref, 60.0)
+    assert "--base-drift" in argv_on
+    assert "--persist-baseline" in argv_on
+
 
 
 
