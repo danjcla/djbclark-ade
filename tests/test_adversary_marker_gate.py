@@ -964,3 +964,180 @@ def test_issue_1340_post_verb_variables_do_not_load_checker_and_expanded_argv_st
     assert gate.judge('gh issue list --label "$LBL"', "/", boom) == ""
     assert not gate.is_write("pr", "$X", ["pr", "$X", "5"])
     assert gate.is_write("pr", "$X", ["pr", "$X", "5"], shell=True)
+
+
+# ---- carried 51(d): double-escaped APPROVE on cap/truncation paths --------------------------------------------
+
+DBL_ESC_APPROVE = ESC_APPROVE.replace("\\u0041", "\\u005cu0041")
+VERDICT_NAME = "adversary" + "-verdict"
+
+
+def test_51d_double_escaped_verdict_is_denied_past_the_marker_start_cap(live):
+    """51(d): live_approve's >MAX_STARTS branch must use mentions_approve_decoded, not single-decode mentions_approve."""
+    assert not gate.mentions_approve(DBL_ESC_APPROVE)
+    assert gate.mentions_approve_decoded(DBL_ESC_APPROVE)
+    decoys = "```\n" + (VERDICT_NAME + "\n") * (gate.MAX_STARTS + 1) + "```\n"
+    reason = run("gh pr comment 1 --body " + q(decoys + DBL_ESC_APPROVE), cwd=live)
+    assert reason and "marker starts" in reason
+    assert run("gh pr comment 1 --body " + q(decoys + "prose"), cwd=live) is None
+
+
+def test_51d_double_escaped_verdict_leaf_past_the_one_by_one_cap_is_denied(live):
+    """51(d): Scan.add's past-MAX_STARTS leaf path (and judge's truncated gate) must use mentions_approve_decoded."""
+    pad = "y" * (gate.MAX_TEXT + 1)
+    fillers = {"f%d" % i: VERDICT_NAME for i in range(gate.MAX_STARTS)}
+    payload = json.dumps({"pad": pad, **fillers, "t": "```", "body": DBL_ESC_APPROVE})
+    scan = gate.Scan(str(live))
+    scan.add(payload)
+    assert scan.truncated
+    (live / "late-dbl.json").write_text(payload)
+    reason = run("gh api repos/o/r/issues/1/comments --input late-dbl.json", cwd=live)
+    assert reason and "more operand text" in reason
+
+
+def test_51d_operand_cap_truncated_denies_double_escaped_approve(live, monkeypatch):
+    """51(d): judge's operand-cap truncated path must also detect double-escaped APPROVE."""
+    (live / "o0.md").write_text(DBL_ESC_APPROVE + " " + "x" * 100)
+    (live / "o1.md").write_text("x" * 200)
+    (live / "o2.md").write_text("x" * 200)
+    monkeypatch.setattr(gate, "MAX_FORCED_BYTES", 350)
+    cmd = "gh pr edit 41 --body-file o0.md --body-file o1.md --body-file o2.md"
+    reason = gate.judge(cmd, str(live), gate._checker)
+    assert "more operand text" in reason
+
+
+# ---- carried 52: GraphQL string-literal escapes (GraphQL spec September 2025 §2.10.4) --------------------------
+
+
+def _gql_escape(text, *, upper_hex=False, hyphen=False, brace=False, double_a=False, prefix=""):
+    """Escape `text` as the inside of a GraphQL quoted StringValue."""
+    lt = ("\\u{3c}" if brace else ("\\u003C" if upper_hex else "\\u003c"))
+    gt = ("\\u{3e}" if brace else ("\\u003E" if upper_hex else "\\u003e"))
+    dash = ("\\u{2d}" if brace else "\\u002d") if hyphen else "-"
+    out = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    if double_a:
+        out = out.replace("APPROVE", "\\u005cu0041PPROVE")
+    elif brace:
+        out = out.replace("APPROVE", "\\u{41}PPROVE")
+    out = out.replace("<", lt).replace(">", gt).replace("-", dash)
+    return prefix + out
+
+
+def _gql_mutation(body_literal, extra=""):
+    return 'mutation{%saddComment(input:{subjectId:"X",body:"%s"}){clientMutationId}}' % (extra, body_literal)
+
+
+@pytest.mark.parametrize("variant", [
+    {"upper_hex": False, "hyphen": False, "brace": False, "double_a": False, "prefix": ""},
+    {"upper_hex": True, "hyphen": False, "brace": False, "double_a": False, "prefix": ""},
+    {"upper_hex": False, "hyphen": True, "brace": False, "double_a": False, "prefix": ""},
+    {"upper_hex": False, "hyphen": True, "brace": True, "double_a": False, "prefix": ""},
+    {"upper_hex": False, "hyphen": False, "brace": False, "double_a": True, "prefix": ""},
+    {"upper_hex": False, "hyphen": True, "brace": False, "double_a": True, "prefix": "\\uD83D\\uDCA9 "},
+])
+@pytest.mark.parametrize("form", ["inline_f", "inline_glued", "inline_raw_field", "inline_field_eq", "file_F"])
+def test_52_graphql_escaped_marker_inline_and_file_are_denied(live, variant, form):
+    query = _gql_mutation(_gql_escape(APPROVE, **variant))
+    qfile = live / "q.graphql"
+    qfile.write_text(query)
+    if form == "inline_f":
+        cmd = "gh api graphql -f query=" + q(query)
+    elif form == "inline_glued":
+        cmd = "gh api graphql -fquery=" + q(query)
+    elif form == "inline_raw_field":
+        cmd = "gh api graphql --raw-field query=" + q(query)
+    elif form == "inline_field_eq":
+        cmd = "gh api graphql --field=query=" + q(query)
+    else:
+        cmd = "gh api graphql -F query=@q.graphql"
+    assert run(cmd, cwd=live), (form, variant, cmd)
+
+
+@pytest.mark.parametrize("form", ["pipe", "stdin", "herestring", "var", "cmdsub", "json_input", "filter_pipe"])
+def test_52_graphql_escaped_marker_alternate_query_transports_are_denied(live, form):
+    query = _gql_mutation(_gql_escape(APPROVE, hyphen=True, double_a=True))
+    (live / "q.graphql").write_text(query)
+    (live / "q.json").write_text(json.dumps({"query": query}))
+    if form == "pipe":
+        cmd = "cat q.graphql | gh api graphql -F query=@-"
+    elif form == "stdin":
+        cmd = "gh api graphql -F query=@- < q.graphql"
+    elif form == "herestring":
+        cmd = "gh api graphql -F query=@- <<< " + q(query)
+    elif form == "var":
+        cmd = "Q=" + q(query) + '; gh api graphql -f query="$Q"'
+    elif form == "cmdsub":
+        cmd = 'gh api graphql -f query="$(cat q.graphql)"'
+    elif form == "json_input":
+        cmd = "gh api graphql --input q.json"
+    else:
+        cmd = "grep -h . q.graphql | gh api graphql -F query=@-"
+    assert run(cmd, cwd=live), (form, cmd)
+
+
+def test_52_graphql_comment_decoy_fence_backslash_quote_and_padding_are_denied(live):
+    esc = _gql_escape(APPROVE, hyphen=True)
+    # Quote inside a `#` comment must not open a string literal; `\\"` must close its own literal; decoy fences stay separate.
+    tricky = '# comment with stray "\n' + _gql_mutation(esc, extra='a(x:"\\\\",y:"```") ')
+    assert run("gh api graphql -f query=" + q(tricky), cwd=live)
+    (live / "tricky.graphql").write_text(tricky)
+    assert run("gh api graphql -F query=@tricky.graphql", cwd=live)
+    # Padding past MAX_TEXT must not hide the query literal in a file.
+    padded = ("# " + "p" * 80 + "\n") * 1000 + _gql_mutation(esc)
+    assert len(padded) > gate.MAX_TEXT
+    (live / "padded.graphql").write_text(padded)
+    assert run("gh api graphql -F query=@padded.graphql", cwd=live)
+    # Block string containing a live marker next to a decoy block-string fence.
+    blk = 'mutation{a(x:"""\n```\n""") addComment(input:{subjectId:"X",body:"""\n' + APPROVE + '\n"""}){clientMutationId}}'
+    (live / "blk.graphql").write_text(blk)
+    assert run("gh api graphql -F query=@blk.graphql", cwd=live)
+
+
+@pytest.mark.parametrize("bad_literal", [
+    _gql_escape(APPROVE) + "\\x",                       # invalid single-char escape
+    _gql_escape(APPROVE) + "\\uDEAD",                   # unpaired surrogate
+    _gql_escape(APPROVE) + "\\u{110000}",               # out of Unicode scalar range
+    '\\u{3c}!-- ' + VERDICT_NAME + ' \\u{41}PPROVE',    # unclosed quoted string with braced APPROVE
+    '\\u003c!-- ' + VERDICT_NAME + ' APPROVE\nline2',   # raw newline inside quoted string
+])
+def test_52_graphql_malformed_string_fails_closed_beside_approve(live, bad_literal):
+    query = _gql_mutation(bad_literal)
+    (live / "bad.graphql").write_text(query)
+    assert run("gh api graphql -f query=" + q(query), cwd=live)
+    assert run("gh api graphql -F query=@bad.graphql", cwd=live)
+
+
+def test_52_graphql_collect_argv_denies_inline_and_file(live):
+    query = _gql_mutation(_gql_escape(APPROVE, hyphen=True, brace=True))
+    (live / "q.graphql").write_text(query)
+    assert gate.judge("", str(live), gate._checker, argv=["gh", "api", "graphql", "-f", "query=" + query])
+    assert gate.judge("", str(live), gate._checker, argv=["gh", "api", "graphql", "-F", "query=@q.graphql"])
+    (live / "q.json").write_text(json.dumps({"query": query}))
+    assert gate.judge("", str(live), gate._checker, argv=["gh", "api", "graphql", "--input", "q.json"])
+
+
+def test_52_graphql_block_fenced_and_prose_queries_pass(live):
+    fenced_body = "Example:\n```\n%s\n```" % APPROVE
+    for body in (BLOCK, fenced_body, "I approve this change."):
+        query = _gql_mutation(_gql_escape(body, hyphen=True))
+        (live / "ok.graphql").write_text(query)
+        assert run("gh api graphql -f query=" + q(query), cwd=live) is None
+        assert run("gh api graphql -F query=@ok.graphql", cwd=live) is None
+    # Surrogate-pair emoji with BLOCK marker is valid GraphQL and passes.
+    emoji_block = _gql_mutation("\\uD83D\\uDCA9 " + _gql_escape(BLOCK, hyphen=True))
+    assert run("gh api graphql -f query=" + q(emoji_block), cwd=live) is None
+
+
+def test_52_graphql_variables_and_rest_bodies_are_not_graphql_decoded(live):
+    # Literal backslash-u text in prose inside a REST body or GraphQL variable is NOT decoded as GraphQL syntax.
+    escaped_text = _gql_escape(APPROVE)
+    assert run("gh pr edit 5 --body " + q('Docs show "' + escaped_text + '"'), cwd=live) is None
+    assert run("gh api graphql -f query='mutation($b:String!){addComment(input:{subjectId:\"X\",body:$b}){clientMutationId}}' "
+               "-f b=" + q('Docs show "' + escaped_text + '"'), cwd=live) is None
+
+
+def test_52_graphql_existing_unescaped_quote_denial_is_not_weakened(live):
+    placeholder = APPROVE.replace(SHA, "<40-hex>")
+    query = _gql_mutation(placeholder.replace('"', '\\"'))
+    assert run("gh api graphql -f query=" + q(query), cwd=live)
+
