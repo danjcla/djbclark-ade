@@ -15,7 +15,7 @@ This file is generated from `docs/queue.d/` (one fragment per item, since 2026-1
 
 ## Carried
 
-173. **Memory-intensive fleet placement follow-ups** (2026-12-19): S3 vps-hub-origin transport and S4 operator instruction sync remain open. Wire the site-owned bgrun offloader to the shared command classifier and memory host ordering in the site repository.
+173. **Memory-intensive fleet placement follow-ups** (2026-12-19): S3 vps-hub-origin transport and S4 operator instruction sync remain open. VM and container launches count as memory-heavy, subject to runtime OS constraints. Wire the site-owned bgrun offloader to the shared command classifier and memory host ordering in the site repository.
 
 172. **Depot Review Agents bounded trial** (2026-12-19; operator `/steps` option 1): a manual-only run of Depot's hosted, sandboxed PR reviewer against five past djbclark-ade heads with known findings, with no Depot Checks app connected, so nothing posts to PRs. US$10 model budget. Waits on operator setup (Depot account, read-only Code Access for frdminc/djbclark-ade, `DEPOT_TOKEN` in sudo-secretspec). Plan and results: [docs/depot-review-agents.md](depot-review-agents.md).
 

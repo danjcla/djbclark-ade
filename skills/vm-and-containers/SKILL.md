@@ -19,6 +19,8 @@ description: >-
 
 Canonical source: `skills/vm-and-containers/SKILL.md` (linked globally by `bin/skill-everywhere`).
 
+**Placement.** Running a VM or container is memory-heavy. Use `route_agent.py plan --mem heavy` to prefer bigmac when available. Pass `--os macos` when the runtime requires macOS and follow the runtime's launch rules.
+
 ## A. Decision order (pick the lightest isolation that solves the task)
 
 1. **CI first for heavy builds and full test matrices:** see [`../ci-resources/SKILL.md`](../ci-resources/SKILL.md) and [`../../docs/ci-runners.md`](../../docs/ci-runners.md). Local focused test runs and local container/VM builds must still be gated through `load-watch ci decide <dir> local "<why>"` and `~/.local/bin/bgrun`.
