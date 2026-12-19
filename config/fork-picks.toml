@@ -1142,3 +1142,17 @@ upstream = "https://github.com/getpaseo/paseo/issues/12576"
 trial_required = false
 order = 153
 notes = "2026-12-18 Fork 15, operator /steps ruling 'Everything auto-drains'. Fork PR https://github.com/frdminc/paseo/pull/43 @ 5112705d14cccab76b93389577bec4ccb23e4e51, merged to frdminc/paseo:main as b22ce200366b0d662a518bb668a84d0c0701499c (27/27 code and test checks, all 8 Playwright shards including composer-queue and agent-message-submission; adversary Round 2 PASS; fae60843 report on mac). Fork-only by design: it supersedes the Fork 13 human-only Stop-hold scope of paseo-stop-hold-inbox-auto-drain (order 112), which upstream getpaseo/paseo#12576 keeps, so there is no upstream PR. The held field stays on the wire, always false for active queues. ADE consumer: frdminc/djbclark-ade#1634 (bin/ade-uparrow-smoke cases c and d, ade-queue-age held-idle alert)."
+
+[[pick]]
+id = "paseo-queue-retain-on-provider-failure"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 47
+expected_head = "6c449231ae53d948a28996e70ae887a26fc39308"
+intent = "queue recovery: keep queued messages while the recipient's provider is failed and drain them when it recovers, instead of losing or stranding them"
+target = "desktop-build-15"
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/issues/14115"
+trial_required = false
+order = 154
+notes = "2026-12-19 Fork 15, reported by Paseo LEAD 01e043c2 (msg 3a2d9dac). Fork PR https://github.com/frdminc/paseo/pull/47 @ 6c449231ae53d948a28996e70ae887a26fc39308 (exact head passed fork CI), merged to frdminc/paseo:main as 077fb24676a967d1d7dfe4f7e5c9541648824460. ADE consumer: Carried 174 hidden queued message (frdminc/djbclark-ade#1684, #1685). Fork 15 rollout and the per-host system-origin hold (#1686) still in effect."
