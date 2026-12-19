@@ -618,7 +618,8 @@ deliberately lifts the fence (`ade-quota-recover unfence --episode ID`, logged).
    - **Terminal states remove the file.** `closed`, `self-recovered`, `fence-failed`, a stand-down as `preempted`,
      and a finished reservation (`spawned`, `failed` before spawn, or `no-agent`) rename the lock file, under the state lock, to
      `episodes/history/<lock key>-<generation>-<UTC>.json`. The episode file keeps the outcome. The next episode or
-     launch on the same worktree can therefore always `link()` a fresh lock.
+     launch on the same worktree can therefore always `link()` a fresh lock. Each pass run deletes history entries
+     older than `history_keep_days = 30`; the competitor checks read only the last 24 h (IV.L.2).
    - **The pass publishes whether it is on.** Every run writes `<state>/mode.json` (`mode`, `act_rungs`, `host`,
      `pass_id`, `at`; 0600, atomic replace) with its effective mode. `ade-worker-run` reads that file and
      `<state>/STOP`, never the `config/ade.toml` of its own checkout, which may be a branch worktree whose config
@@ -626,9 +627,11 @@ deliberately lifts the fence (`ade-quota-recover unfence --episode ID`, logged).
      `at` within `mode_fresh_minutes = 15`, three sweep intervals) and names a mode other than `act`. A missing,
      stale or unreadable `mode.json` counts as `act`, so the locks are honoured (fail closed); expired locks are
      still resolved as above, so nothing stays locked.
-   - **The kill switch never locks a lead out.** While the pass is off, `ade-worker-run` ignores the pass's `open`
-     and `preempted` locks and every expired lock, launches without a reservation, and says so on stderr and in
-     `audit.jsonl` (`ignored lock <key>: STOP` or `mode=<mode>`). The one lock it still honours is an unexpired
+   - **The kill switch never locks a lead out.** While the pass is off, `ade-worker-run` still tries to take its
+     reservation by `link()`. "Ignore" means only that it does not refuse because of the pass's own `open`,
+     `preempted` or expired lock: if that lock is what makes the link fail, it launches without a reservation and
+     says so on stderr and in `audit.jsonl` (`ignored lock <key>: STOP` or `mode=<mode>`). It still writes the
+     worktree history entry (IV.L.3). The one lock it still honours is an unexpired
      `acting:<step>`, because an act already under way cannot be interrupted: it **refuses**, naming the step and the
      lease end, at most `lease_minutes` away (a stopped pass does not renew). The lead runs it again after that
      time, when the expired lock is resolved as above. It never waits inside the call.
@@ -680,7 +683,9 @@ stay the same. Under rung 0 even the agent id stays. A rung 1 successor's title 
 ### G. Notify and escalate
 
 1. The owning lead gets one queued message per episode and an ack request (AGENTS.md order 10). Several episodes for
-   one lead in one pass go in one message.
+   one lead in one pass go in one message. An episode the pass stands down on for the same reason
+   `stand_down_escalate_after = 3` runs in a row (an unreadable timeline, an unresolved reservation) is reported
+   once more, to the lead and the host's watcher.
 2. The operator gets a `hermes-ping` only when: no healthy pool exists, the class is `auth`, the breaker opens, the
    lead, the watcher and the failsafe have all failed, a fence fails, a tombstoned agent is seen live (IV.J), an
    adopted lead successor shows no first real turn within 30 minutes, or a lock record is malformed (IV.A.4).
@@ -704,6 +709,8 @@ preempt_lease_minutes = 30
 manual_hold_max_seconds = 360  # ade-worker-run's 300 s paseo run timeout plus 60 s (IV.L.3)
 launch_settle_minutes = 10     # how long an uncertain create may still produce its agent (IV.A.4)
 mode_fresh_minutes = 15        # mode.json older than this counts as act (IV.A.4)
+stand_down_escalate_after = 3  # same-reason stand-downs in a row before the lead and watcher hear (IV.G)
+history_keep_days = 30         # episodes/history/ retention (IV.A.4)
 max_actions_per_run = 3
 max_actions_per_hour = 6
 ```
@@ -718,8 +725,8 @@ only for the rungs in `act_rungs`.
    host: a fleet stop is one `STOP` file on each host. A `config/ade.toml` change needs a PR (master is PR-only), so it
    is for planned changes, not emergencies.
 3. **Off never strands a lock.** With `STOP`, or a fresh `<state>/mode.json` that names a mode other than `act`,
-   `ade-worker-run` ignores the pass's locks except an unexpired `acting:<step>` (which it refuses, with the time
-   it ends), and logs that it did (IV.A.4). It never reads `mode` from its own checkout's config.
+   `ade-worker-run` still takes its reservation but does not refuse on the pass's own locks, except an unexpired
+   `acting:<step>` (which it refuses, with the time it ends), and logs that it did (IV.A.4). It never reads `mode` from its own checkout's config.
 
 ### I. The lead is the one out of quota
 
@@ -840,7 +847,8 @@ the agent that does not own the claim, never its file edits.
        linked-worktree launch whose worker starts elsewhere and whose brief does not name the worktree, so every
        ADE launch into the tree is found by its cwd or its brief. A timeline that cannot be read (a daemon error, a
        timeout, more pages than the bound) is a failed check: the pass stands down for this run and tries again
-       on the next.
+       on the next. After `stand_down_escalate_after = 3` consecutive stand-downs of one episode for the same
+       reason, the pass tells the lead and the host's watcher once, naming the reason and the agent (IV.G).
    - no receipt newer than the dead agent's names the same `worktree`, except the pass's own;
    - no `handoff-<dead>.json` record and no tombstone from another episode exists for the dead agent;
    - the dead agent is still in `error` or `closed` (else `self-recovered`, III.A.13);
@@ -854,7 +862,10 @@ the agent that does not own the claim, never its file edits.
      (`bin/ade-worker-run:2444-2518`): a daemon thread renews the 45 s lease every 15 s, so a long blocking call
      does not let it lapse, and the hold is capped at `manual_hold_max_seconds = 360` (the 300 s `paseo run`
      timeout, `:2463-2465`, plus 60 s), so a hung process cannot hold the worktree for ever. The launch carries the
-     label `ade.launch_id=<launch_id>`, which ties the agent to its reservation.
+     label `ade.launch_id=<launch_id>`, which ties the agent to its reservation. Two traits of today's wrap are
+     **not** carried over: the reservation fails closed (a reservation that cannot be written for any reason other
+     than an existing lock refuses the launch, unless the pass is off), where `ActiveLaunchLease` is best-effort
+     (`:2448-2455`); and `--on-behalf-of-lead` launches take it too, where the lease is skipped for them (`:2446`).
    - **Outcome.** A definite pre-spawn failure (`PreExecRefused`, the `release_pre_spawn()` case) moves the
      reservation to history as `failed`. An agent id moves it to history as `spawned`, with that id, once the claim
      handover is done. A nonzero exit, a timeout, or output with no agent id keeps it as `uncertain` (the
@@ -862,7 +873,7 @@ the agent that does not own the claim, never its file edits.
      (IV.A.4).
    - **A worktree history entry for every launch.** The history entry (`launch_id`, `agent_id` when known,
      `worktree`, `lead`, `slice`, outcome, `at`) is written for **every** linked-worktree launch, whatever the
-     report state. That covers the three cases in which `ade-worker-run` writes no receipt today: a report that
+     report state, also a launch made while the pass is off with no reservation. That covers the three cases in which `ade-worker-run` writes no receipt today: a report that
      already holds more than the stub (`:2606-2612`, the usual manual re-dispatch, which reuses the dead worker's
      report), no report at all (`--no-footer`), and a worker the claim handover stopped (`:2571`). The pass sees a
      launch as its reservation while it runs, as its history entry afterwards, and also through the cwd and brief
@@ -891,7 +902,10 @@ the agent that does not own the claim, never its file edits.
      `ade-self-session` handoff into the worktree, or an agent the operator starts from the UI. The label, cwd,
      brief and claim-owner checks see them at the pass's next re-check. Only one created between the pass's last
      snapshot and its `acting:<step>` mark can slip through, and so can an `ade-worker-run` create that the
-     daemon settles after its settle time (IV.A.4), which is reported at once. Leads launch through
+     daemon settles after its settle time (IV.A.4), which is reported at once. So can a launch that started
+     while the pass was off and the pass's own lock blocked its reservation, if the pass is turned back on while
+     that `paseo run` is still in flight and acts before the agent or its history entry appears; this needs a mode
+     flip inside one launch and an episode past its grace. Leads launch through
      `ade-worker-run` (`~/CLAUDE.md` item 26, `Choice.dispatch`), so the first case breaks a rule; it is not
      normal operation.
 4. **Who wins and how the loser stands down.** The first `link()` wins.
@@ -974,7 +988,7 @@ Every slice ships behind `mode` (IV.H), uses fake Paseo and fake provider errors
 |---|---|---|---|---|---|
 | 1 Classifier | one provider-agnostic table (II.B), reset-date parsing, confidence, rule ids; covers the #1678 gaps (400 credit balance, workspace variant); `ade_subagent_stalls` keeps class `api-error-quota` and adds a `subclass` field (`quota`, `auth`, `unknown`) | new `bin/ade_quota_classify.py`; `bin/pi_defaults.py` (calls it); `bin/ade_subagent_stalls.py`; `docs/subagent-stalls.md` (`:122`); the AGENTS.md subagent-stalls row | fixture per signature in II.B, including the issue #1677 string, the 400 credit-balance and workspace-variant envelopes, a bare 429, an auth 401, a Codex "try again later", a Gemini per-minute vs per-day `QuotaFailure`; `tests/test_subagent_stalls.py:924-927` unchanged | all fixtures green; #1678's tests unchanged | #1678 (merged 2026-12-19, `90777d82`) |
 | 2 Latch v2 | `until`, `rule`, `episode`; all services; expiry; `known_caps`; #1678's latch under `mode`; no whole-service latch from a bare model (#1679) | `bin/pi_defaults.py`, `bin/route_agent.py`, `bin/ade-progress`, `config/ade.toml`, `docs/pi-defaults.md` | v1 file still reads; malformed blocks all; expiry by fake clock; non-Pi service skipped by `plan`; `mode = off` writes no latch | `route_agent.py plan` JSON names the latched pool under `skipped` | slice 1; #1679 fixed here or before |
-| 3 Observe pass | own sweep step and Linux job; run lock and state lock (local reads only; snapshot then re-validate); episodes and the episode lock CLI (`claim`, `renew`, `precheck`, `takeover`, `preempt`, `resolve`, `release`) with `link()` creation, `sha256(realpath)` keys, a lease on every state and terminal states moved to `history/`; `mode.json` published each run; local-daemon-only detection; detection notice to the lead; resumer coverage read (II.D); audit; kill switch; deduped notices | new `bin/ade-quota-recover`, `bin/ade_quota_recover.py`; `bin/ade-agent-sweep`; `config/ade.toml` (job row) | two passes, one notice; state-lock contention never waits on a running pass; lease expiry and takeover by fake clock; stale generation refused; malformed lock fails closed and pings; an expired `acting:set` resolved by the model it finds, never repeated; an expired `acting:launch` adopts the labelled successor; an expired `preempted` lock with no launch re-notifies the lead and the watcher, is released, and the episode re-opens after the grace; an expired `manual` reservation is released; every terminal state leaves no lock file and the next `link()` succeeds; claim from another host refused; `STOP` file; uncovered pool re-routes; `error` then `closed` keeps one episode; audit has no raw text | one week of `observe` logs on vps-hub and mac | slices 1, 2 |
+| 3 Observe pass | own sweep step and Linux job; run lock and state lock (local reads only; snapshot then re-validate); episodes and the episode lock CLI (`claim`, `renew`, `precheck`, `takeover`, `preempt`, `resolve`, `release`) with `link()` creation, `sha256(realpath)` keys, a lease on every state and terminal states moved to `history/`; `mode.json` published each run; local-daemon-only detection; detection notice to the lead; resumer coverage read (II.D); audit; kill switch; deduped notices | new `bin/ade-quota-recover`, `bin/ade_quota_recover.py`; `bin/ade-agent-sweep`; `config/ade.toml` (job row) | two passes, one notice; state-lock contention never waits on a running pass; lease expiry and takeover by fake clock; stale generation refused; malformed lock fails closed and pings; an expired `acting:set` resolved by the model it finds, never repeated; an expired `acting:launch` adopts the labelled successor; an expired `preempted` lock with no launch re-notifies the lead and the watcher, is released, and the episode re-opens after the grace; an expired `manual` or `uncertain` reservation is resolved by its `ade.launch_id` and blocks until `acquired_at + manual_hold_max_seconds + launch_settle_minutes`; consecutive stand-downs for one reason escalate after `stand_down_escalate_after`; `history/` pruned after `history_keep_days`; every terminal state leaves no lock file and the next `link()` succeeds; claim from another host refused; `STOP` file; uncovered pool re-routes; `error` then `closed` keeps one episode; audit has no raw text | one week of `observe` logs on vps-hub and mac | slices 1, 2 |
 | T Tombstone and fence | `recovery-<agent>.json`; readers in the send guard (tombstone first, by full UUID), `ade-revive`, the shim and hook (`send` and `agent reload`), the succession ledger, `ade-net-resume`; session-guard pending-pause read; the process fence (IV.K) with the required agent-pid tree walk; `unfence` | new `bin/ade_recovery_fence.py` (its own module); `bin/ade-quota-recover` (slice 3's CLI, for the `unfence` verb only, wired after slice 3 lands); `bin/ade_send_guard.py`, `bin/ade-paseo-guard`, `bin/ade-revive`, `bin/ade_lead_succession.py`, `bin/ade-net-resume`, `claude/hooks/archived_send_gate.py`, `docs/archived-send-guard.md` | owner send to a `fenced` agent refused, to a `superseded` one redirected, also when Paseo cannot inspect the target; `ade-revive --allow-any` and `paseo agent reload` refused; IV.K.5 fence fixtures | fixtures green; a manual tombstone on a scratch agent refuses its lead's send | none of 1 to 3 for the readers and the fence (in parallel with 3); slice 3 for the `unfence` verb |
 | 4 Worker recovery | receipt inputs including `worktree` and `claim_id` (III.A.7); worktree arbitration, the `manual` reservation in `ade-worker-run` before `paseo run` (the `ActiveLaunchLease` pattern, `uncertain` kept until resolved, the `ade.launch_id` label), a worktree history entry for every linked-worktree launch, the history, cwd and mandatory timeline-brief competitor checks, `--preempt-recovery`, and the `STOP` / `mode.json` bypass (IV.L, IV.A.4); rung 0 through `paseo-set-model` (verify `set` and a turn-starting continue on an `error` agent); rung 1 with `ade-worker-run --recover-from` and the `ade.recovery_episode` / `ade.recovery_fenced` label split; worktree patch; `recover-transfer`; net-resume `superseded`; local workspace kinds only; chain bound | `bin/ade-worker-run`, `bin/ade_no_report.py`, `bin/ade_claims.py`, `bin/ade-net-resume`, `bin/ade_quota_recover.py` | fake daemon: rung 0 switch then continue; `set` refused falls to rung 1; missing receipt input or a primary-checkout `worktree` notifies only; IV.L.5 arbitration cases, including the in-flight `ade-worker-run` and the agent that appears 6 minutes after a `paseo run` timeout; `ade-worker-run` with `STOP` ignores a lock and writes the stderr and audit line; rung 1 launches although the old agent carries `ade.recovery_fenced`; a timed-out create is never retried; fence failure stops; second death escalates; recovery mode reuses report and `.done` and always writes a receipt; `worktree` workspace refused | rung 0: one operator-approved canary (a throwaway Pi slice with an injected 402), then `act_rungs = ["0"]`; rung 1: a second canary after 4b | slice 3, slice T |
 | 4b Daemon-side guard check | close the gap `plugins/ade-retired-guard` may leave (IV.J.3): install status on every host, `agent.open.before` coverage of reopen-archived and `paseo agent reload`, optional `ade.recovery_fenced` read, a Linux job for `bin/ade-archive-retired` | `plugins/ade-retired-guard`, `docs/archived-send-guard.md`, `config/ade.toml` (job row); a Paseo fork change only if the hook cannot cover a path (operator yes, order 11; upstream, order 8) | on a scratch agent with `ade.retired=1`: an MCP send, the UI reopen action and `paseo agent reload` are refused or rolled back | live check on each host | slice T |
