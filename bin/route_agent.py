@@ -5028,12 +5028,6 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
                 and (info := (quota or {}).get(svc.name))
                 and not frontier_estimate_fits(svc, info, slice_estimate(svc, kind, info, repo))
             }
-        else:
-            skip = skip | {
-                svc.name for svc in known_services if kind in svc.plenty_kinds
-                and (remaining := plenty_remaining((quota or {}).get(svc.name))) is not None
-                and remaining <= PLENTY_MIN
-            }
         held = (kind_exclude or {}).get(kind) or set()
         choice = route(kind, quota=quota, min_headroom=min_headroom, exclude=skip,
                        repo=repo, avoid=held, scope_repo=scope_repo, role=role, account_pool=account_pool)

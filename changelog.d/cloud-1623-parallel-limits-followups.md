@@ -1,0 +1,3 @@
+### Fixed
+
+- Frontier override auditing and parallel-limits wave planning (`bin/ade_frontier_reservations.py`, `bin/ade-worker-run`, `bin/route_agent.py`): catch deleted working directory (`os.getcwd()`) and home-resolution errors inside `audit_operator_override()`, roll back pending override rows and release launch claims on any audit exception, tighten pre-existing audit directories to `0700` while refusing symlink directories, tolerate concurrent TTL renewal between override commit and audit finalization, and align `plan()` with `route()` on admitting `plenty_kinds` at `>= [routing].plenty_min` ("at least"), plus add multi-process real-admit race and named-Claude override tests (#1652)

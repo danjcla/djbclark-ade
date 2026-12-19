@@ -4630,6 +4630,90 @@ def test_operator_override_launch_is_audited_and_labelled(tmp_path, monkeypatch)
     assert record["model"] == "gpt-6.2-astra" and record["reservation"] == row["id"]
 
 
+def test_operator_override_launch_releases_claim_on_deleted_cwd_and_unexpected_audit_error(tmp_path, monkeypatch, capsys):
+    """LOW-8: deleted cwd or any unexpected exception during launch override audit releases the pending launch_claim."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ledger_path, _, calls = _frontier_launch_env(tmp_path, monkeypatch)
+    row = _write_ledger_row(ledger_path, rid="fr-ov-cwd")
+    row["operator_override"] = ["frontier2_min_left"]
+    ledger_path.write_text(json.dumps({"schema": 1, "r": [row]}))
+    mod = load_script(monkeypatch)
+    led, _ = mod._frontier_modules()
+
+    # 1. Deleted cwd during audit_operator_override -> clean Refused (rc=1) and launch_claim released.
+    orig_audit = led.audit_operator_override
+
+    def audit_with_deleted_cwd(**kw):
+        with monkeypatch.context() as mp:
+            def missing_cwd():
+                raise FileNotFoundError(2, "No such file or directory")
+
+            mp.setattr(led.os, "getcwd", missing_cwd)
+            return orig_audit(**kw)
+
+    monkeypatch.setattr(led, "audit_operator_override", audit_with_deleted_cwd)
+    rc = mod.main([
+        "--lead", LEAD, "--slice", "rev1", "--cwd", "/repo",
+        "--reservation", row["id"], "--operator-override", "Operator approved",
+        "--", "--provider", "codex/gpt-6.2-astra", "--no-wait", "Review PR",
+    ])
+    err = capsys.readouterr().err
+    assert rc == 1 and "frontier override audit failed" in err
+    assert not any(c["argv"][0] == "run" for c in calls())
+    saved, = json.loads(ledger_path.read_text())["r"]
+    assert "launch_claim" not in saved
+
+    # 2. Any unexpected non-Refused exception during launch audit also releases launch_claim.
+    def unexpected_audit_error(**_kw):
+        raise RuntimeError("unexpected audit error")
+
+    monkeypatch.setattr(led, "audit_operator_override", unexpected_audit_error)
+    with pytest.raises(RuntimeError, match="unexpected audit error"):
+        mod.main([
+            "--lead", LEAD, "--slice", "rev1", "--cwd", "/repo",
+            "--reservation", row["id"], "--operator-override", "Operator approved",
+            "--", "--provider", "codex/gpt-6.2-astra", "--no-wait", "Review PR",
+        ])
+    saved2, = json.loads(ledger_path.read_text())["r"]
+    assert "launch_claim" not in saved2
+    assert not any(c["argv"][0] == "run" for c in calls())
+
+
+def test_named_claude_operator_override_launch_is_audited_and_labelled(tmp_path, monkeypatch, capsys):
+    """Issue #1623 test gap: launching a named-Claude (claude-mit) override reservation stamps ade.frontier_override=1
+    and writes the launch audit line."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ledger_path, _, calls = _frontier_launch_env(tmp_path, monkeypatch, server_ids=[LOCAL_FRONTIER_SERVER] * 2)
+    row = _write_ledger_row(
+        ledger_path, rid="fr-mit-ov", pool="claude-mit", state="held", holder=LEAD,
+        origin_server_id=LOCAL_FRONTIER_SERVER, target_server_id=LOCAL_FRONTIER_SERVER,
+    )
+    row["operator_override"] = ["frontier1_window_min_left", "frontier1_min_left"]
+    ledger_path.write_text(json.dumps({"schema": 1, "r": [row]}))
+    mod = load_script(monkeypatch)
+    _, router = mod._frontier_modules()
+    monkeypatch.setattr(router, "classify_frontier_consumer", lambda *a, **kw: ("frontier", "claude-mit", None))
+    reason = "Operator approved named-Claude launch override"
+    rc = mod.main([
+        "--lead", LEAD, "--slice", "rev1", "--cwd", "/repo",
+        "--reservation", row["id"], "--operator-override", reason,
+        "--", "--provider", "claude-mit/fable", "--label", "ade.kind=frontier", "--no-wait", "Review PR",
+    ])
+    streams = capsys.readouterr()
+    assert rc == 0, streams.err
+    launched, = [call["argv"] for call in calls() if call["argv"][0] == "run"]
+    assert "ade.frontier_override=1" in launched
+    audit = tmp_path / ".local/state/djbclark-ade/frontier-overrides.jsonl"
+    record, = [json.loads(line) for line in audit.read_text().splitlines()]
+    assert record["pool"] == "claude-mit" and record["model"] == "fable"
+    assert record["operation"] == "launch" and record["reason"] == reason
+    assert record["bypassed_gates"] == ["frontier1_window_min_left", "frontier1_min_left"]
+    assert record["reservation"] == row["id"]
+    saved, = json.loads(ledger_path.read_text())["r"]
+    assert saved["consumers"] == [f"{LOCAL_FRONTIER_SERVER}:{AGENT}"]
+
+
+
 def test_frontier_launch_stamps_launch_claim_label_and_refuses_spoofed_claim_label(tmp_path, monkeypatch):
     """Round-3 MEDIUM-2: frontier launches stamp --label ade.launch_claim=<token> and refuse user-supplied ade.launch_claim."""
     ledger_path, run, calls = _frontier_launch_env(tmp_path, monkeypatch)
