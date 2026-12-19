@@ -90,8 +90,10 @@ A rollout gate should require `exit == 0`, `daemon.systemMessageOrigin == true`,
   An older client can reject
   both `agent.queue.sync.response` and `agent.queue.update` and hide the queue. ADE leaves registry-routed `--server` sends
   unmarked automatically because those sends can target a different daemon.
-  `ADE_SYSTEM_ORIGIN=on|off` overrides the allowlist for tests. The daemon probe is still required, and
-  `ADE_SEND_ORIGIN_OFF=1` takes precedence.
+  The allowlist gates ADE's injection of an origin. The shared helper preserves an origin already supplied
+  by its caller. The ADE shim separately strips caller-supplied origins on unapproved sends that pass through it.
+  Explicit producers that send directly to Paseo must remain disabled until client compatibility is verified.
+  `ADE_SEND_ORIGIN_OFF=1` disables ADE's injection.
 - **Feature detection without `--help`** (home rule 6): `paseo [--host H] daemon status --json` must report `features.systemMessageOrigin: true`.
   The verdict is memoised per process and cached on disk (`$ADE_STATE_DIR/send-origin/capability.json`, 0600, atomic; 60 s for either verdict, in memory too; keyed by the paseo binary, host and
   `PASEO_HOME`/`PASEO_HOST`), because the probe takes about 4 s. The host is read from `--host` / `--host=URL` anywhere in the send argv.

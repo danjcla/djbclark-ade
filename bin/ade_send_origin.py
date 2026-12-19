@@ -45,7 +45,6 @@ PROBE_TIMEOUT_S = 8.0  # `daemon status --json` takes about 4 s on the fleet
 LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]{0,47}$")
 ADE_SEND_ORIGIN_OFF = "ADE_SEND_ORIGIN_OFF"  # operator or test switch: never add an origin
 
-ADE_SYSTEM_ORIGIN = "ADE_SYSTEM_ORIGIN"  # test override: exact "on" or "off"
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "ade.toml"
 
 _MEMO: dict[str, tuple[bool, float]] = {}  # key -> (verdict, when): one probe per process per daemon key per TTL
@@ -140,8 +139,6 @@ def _unique_host_selector(selector: object) -> bool:
 
 
 def clients_compatible(host_args: Sequence[str], env: Mapping[str, str]) -> bool:
-    if ADE_SYSTEM_ORIGIN in env:
-        return env[ADE_SYSTEM_ORIGIN] == "on"
     try:
         # The host selector must match exactly. An allow for the local machine
         # must never carry over to an explicit remote URL or alias.
@@ -290,9 +287,12 @@ def origin_env_for_argv(
         return None if env is None else dict(env)
 
 
-def origin_args(label: str, **kw: Any) -> list[str]:
-    """`["--origin", label]` when supported, else []. Prefer `origin_env`: the variable is ignored by an old CLI."""
-    e = origin_env(label, **kw)
+def origin_args(label: str, *, env: Mapping[str, str] | None = None, **kw: Any) -> list[str]:
+    """Return origin flags only for a newly injected origin."""
+    base = os.environ if env is None else env
+    if base.get(ENV_VAR):
+        return []
+    e = origin_env(label, env=base, **kw)
     return ["--origin", label] if e.get(ENV_VAR) == label else []
 
 

@@ -184,7 +184,11 @@ class FakeDaemon:
 def env(monkeypatch, tmp_path):
     monkeypatch.setenv("PASEO_AGENT_ID", LEAD)
     monkeypatch.delenv("ADE_SEND_ORIGIN_OFF", raising=False)
-    monkeypatch.setenv("ADE_SYSTEM_ORIGIN", "on")
+    config = tmp_path / "ade.toml"
+    config.write_text('[messaging]\nsystem_origin_hosts = ["smoke-test"]')
+    monkeypatch.setattr(smoke.ade_send_origin, "CONFIG_PATH", config)
+    monkeypatch.setattr(smoke.socket, "gethostname", lambda: "smoke-test")
+    monkeypatch.delenv("PASEO_HOST", raising=False)
     monkeypatch.delenv("PASEO_SEND_ORIGIN", raising=False)
     monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "state"))
     (tmp_path / "scratch").mkdir()
@@ -244,7 +248,7 @@ def test_fork13_baseline_skips_c_and_fails_d_and_the_queue_age_scan_sees_held_id
 
 
 def test_fork15_without_client_approval_cannot_pass_the_smoke(tmp_path, monkeypatch):
-    monkeypatch.setenv("ADE_SYSTEM_ORIGIN", "off")
+    smoke.ade_send_origin.CONFIG_PATH.write_text("[messaging]\nsystem_origin_hosts = []")
     d, code, path = patched_run(tmp_path, monkeypatch, True, "--quick")
     rec = json.loads(path.read_text())
     assert code == 1 and rec["failed"] == ["c"]

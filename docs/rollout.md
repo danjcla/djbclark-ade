@@ -11,7 +11,10 @@ Upgrade or verify every desktop, mobile, and web client that connects to a
 host's Paseo daemon before any Fork 15 rollout that can emit
 `sender.kind="system"`. Confirm each client's queue validator accepts that
 sender kind. Keep the host off `[messaging].system_origin_hosts` in
-`config/ade.toml` until the check passes. Run
+`config/ade.toml` until the check passes. This allowlist gates ADE's
+injection of an origin. The ADE shim separately filters caller-supplied origins
+on unapproved sends routed through it. Keep producers that send explicit
+origins directly to Paseo disabled until client compatibility is verified. Run
 the per-host smoke after enabling the host. A skipped case `c` fails the rollout
 check. See [the smoke test and host selectors](uparrow-smoke.md).
 

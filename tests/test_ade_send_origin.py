@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -22,7 +23,6 @@ def fresh(monkeypatch, tmp_path):
     config.write_text('[messaging]\nsystem_origin_hosts = ["local-test", "h:1"]\n')
     monkeypatch.setattr(so, "CONFIG_PATH", config)
     monkeypatch.setattr(so.socket, "gethostname", lambda: "local-test.example")
-    monkeypatch.delenv("ADE_SYSTEM_ORIGIN", raising=False)
     monkeypatch.delenv("PASEO_HOST", raising=False)
     so._MEMO.clear()
     yield
@@ -162,7 +162,15 @@ def test_the_real_probe_reads_features_from_daemon_status_json(tmp_path):
 
 
 def test_cli_value_prints_the_label_only_when_supported(tmp_path):
-    env = {**os.environ, "ADE_STATE_DIR": str(tmp_path / "st"), "ADE_SEND_ORIGIN_OFF": "", "ADE_SYSTEM_ORIGIN": "on"}
+    checkout = tmp_path / "checkout"
+    cli = checkout / "bin" / "ade_send_origin.py"
+    cli.parent.mkdir(parents=True)
+    shutil.copy(ROOT / "bin" / cli.name, cli)
+    config = checkout / "config" / "ade.toml"
+    config.parent.mkdir()
+    host = subprocess.check_output([sys.executable, "-c", "import socket; print(socket.gethostname())"], text=True).strip().split(".", 1)[0].lower()
+    config.write_text(f"[messaging]\nsystem_origin_hosts = {json.dumps([host])}")
+    env = {**os.environ, "ADE_STATE_DIR": str(tmp_path / "st"), "ADE_SEND_ORIGIN_OFF": ""}
     for feature, expect in ((True, "ade:t\n"), (False, "")):
         bindir = tmp_path / f"bin{int(feature)}"
         bindir.mkdir()
@@ -170,10 +178,10 @@ def test_cli_value_prints_the_label_only_when_supported(tmp_path):
         (bindir / "paseo").write_text(fake.read_text())
         (bindir / "paseo").chmod(0o755)
         e = {**env, "PATH": f"{bindir}:{os.environ['PATH']}", "ADE_STATE_DIR": str(tmp_path / f"st{int(feature)}")}
-        r = subprocess.run([sys.executable, str(ROOT / "bin" / "ade_send_origin.py"), "value", "ade:t"], env=e,
+        r = subprocess.run([sys.executable, str(cli), "value", "ade:t"], env=e,
                            capture_output=True, text=True, check=False)
         assert (r.returncode, r.stdout) == (0, expect)
-    bad = subprocess.run([sys.executable, str(ROOT / "bin" / "ade_send_origin.py"), "value", "Bad Label"], capture_output=True, text=True,
+    bad = subprocess.run([sys.executable, str(cli), "value", "Bad Label"], capture_output=True, text=True,
                          env=env, check=False)
     assert bad.returncode == 2
 
@@ -237,15 +245,17 @@ def test_allowlist_applies_to_the_target_daemon_and_is_checked_before_the_cache(
     assert p.calls == [("paseo", ()), ("paseo", ("--host", "h:1"))]
 
 
-def test_test_override_still_requires_daemon_support_and_respects_the_off_switch():
-    so.CONFIG_PATH.write_text("")
+def test_inherited_legacy_override_cannot_enable_an_unlisted_daemon():
+    so.CONFIG_PATH.write_text("[messaging]\nsystem_origin_hosts = []")
     env = {"ADE_SYSTEM_ORIGIN": "on"}
-    assert so.origin_args("ade:t", env=env, probe=counting(False), cache=False) == []
-    assert so.origin_args("ade:t", env=env, probe=counting(True), cache=False) == ["--origin", "ade:t"]
-    assert so.origin_args("ade:t", env={**env, "ADE_SEND_ORIGIN_OFF": "1"}, probe=counting(True)) == []
-    so.CONFIG_PATH.write_text('[messaging]\nsystem_origin_hosts = ["local-test"]')
-    for override in ("off", "typo", ""):
-        assert so.origin_args("ade:t", env={"ADE_SYSTEM_ORIGIN": override}, probe=counting(True)) == []
+    probe = counting(True)
+    assert so.origin_env("ade:t", env, probe=probe) == env
+    assert so.origin_args("ade:t", env=env, probe=probe) == []
+    assert probe.calls == []
+
+
+def test_origin_args_does_not_promote_a_preexisting_label_to_a_flag():
+    assert so.origin_args("ade:t", env={"PASEO_SEND_ORIGIN": "ade:t"}, probe=counting(True)) == []
 
 
 def test_registry_target_does_not_inherit_the_local_host_allow():

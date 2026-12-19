@@ -130,8 +130,11 @@ cross-owner resurrection, and changing trust anchors or enrollment.
    60 seconds). The allowlist is empty by default. Enable a host only after every desktop, mobile, and web client that connects
    to its daemon accepts `sender.kind="system"` in its queue validator. Complete that check before any Fork 15 rollout that
    can emit system items.
-   Older validators can reject queue snapshots and updates containing system items and hide the queue. Without both checks,
-   ADE sends without an origin. Until the host is listed, a sourceless send queued before a Stop stays held for the GUI up-arrow,
+   Older validators can reject queue snapshots and updates containing system items and hide the queue.
+   The allowlist gates ADE's injection of an origin. The shared helper preserves caller-supplied origins,
+   and the ADE shim separately strips them from unapproved sends that pass through it. Keep direct
+   producers of explicit origins disabled until client compatibility is verified. Without both checks,
+   ADE injects no origin. Until the host is listed, a sourceless send queued before a Stop stays held for the GUI up-arrow,
    and `ade-queue-age` reports it as `held-idle`. The operator's own typed text drains after a Stop once the fork drops the human-item Stop-hold
    (operator `/steps` 2026-12-18, "everything auto-drains"). Nothing here is live until Fork 15 is on a host: per host, `bin/ade-uparrow-smoke`
    ([uparrow-smoke.md](uparrow-smoke.md)) is the gate, and `ade-queue-age` alerts on any `held-idle` item ([queue-age.md](queue-age.md)).
