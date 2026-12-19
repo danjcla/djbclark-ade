@@ -7582,3 +7582,100 @@ def test_hermes_successor_options_wraps_transport_errors(setup, monkeypatch, err
     monkeypatch.setattr(client, 'PaseoClient', unavailable)
     with pytest.raises(ss.SessionError, match='^Hermes successor provider options unavailable$'):
         service.hermes_successor_options(SUCC, PILOT_PROVIDER)
+
+
+@pytest.mark.parametrize('change', ['thinking-only', 'same-pool-model'])
+def test_reroute_same_pool_pi_leaves_excluded_pools_unchanged(setup, change):
+    service, native, checkpoint = setup
+    initial_model = 'clinepass/cline-pass/deepseek-v4.1-flash'
+    native.route_choice = {'service': 'clinepass', 'agent': 'pi',
+                           'model': f'{initial_model} --effort high'}
+    record = service.handoff(checkpoint, quiesced=True, route_kind='judgment')
+    path = Path(record['record'])
+    record['excluded_pools'] = ['other-pool']
+    record['thinking'] = 'low'
+    service.save(path, record)
+
+    service.env['PASEO_AGENT_ID'] = SUCC
+    new_model = initial_model if change == 'thinking-only' else 'clinepass/cline-pass/other-model'
+    native.rows[SUCC].update(Model=new_model, Thinking='high')
+    updated = service.reroute(path, model=f'pi/{new_model}', thinking='high', operator_attested='Approved')
+    assert updated['pool'] == 'clinepass'
+    assert updated['excluded_pools'] == ['other-pool']
+
+
+def test_reroute_same_pool_lifecycle_handoff_allows_replacement_in_same_pool(scope_handoff):
+    service, native, checkpoint, kinds = scope_handoff
+    seen_excludes = []
+    original_route = native.route_plan_fn
+
+    def recording_route(argv, kwargs):
+        seen_excludes.append([argv[i + 1] for i, arg in enumerate(argv) if arg == '--exclude'])
+        return original_route(argv, kwargs)
+
+    native.route_plan_fn = recording_route
+    first = service.handoff(checkpoint, quiesced=True, work_profile='complex_code')
+    path = Path(first['record'])
+    native.rows[SUCC].update(Model='gpt-6-luna', Thinking='high')
+    updated = service.reroute(path, model='codex/gpt-6-luna', operator_attested='Approved')
+    assert updated['pool'] == 'codex'
+    assert 'excluded_pools' not in updated
+
+    native.rows[SUCC].update(Archived=True, Status='closed')
+    assert service.reconcile(path)['status'] == 'successor-archived'
+    replacement = service.handoff(checkpoint, quiesced=True)
+    assert kinds == ['judgment', 'judgment']
+    assert seen_excludes == [[], []]
+    assert replacement['lifecycle_routing']['selected']['service'] == 'codex'
+    assert 'excluded_pools' not in replacement
+
+
+def test_reroute_stores_bounded_redacted_operator_attestation(setup):
+    service, native, _, path = _codex_handoff_setup(setup)
+    native.rows[SUCC]['Model'] = 'gpt-6-sol'
+    raw = '  Approved with password=not-a-real-secret  '
+    updated = service.reroute(path, model='codex/gpt-6-sol', operator_attested=raw)
+    stored = updated['route_changes'][0]['operator_attested']
+    assert stored == 'Approved with password=[redacted]'
+    assert stored == ss.bounded(raw, 1024)
+    assert 'not-a-real-secret' not in path.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize('replacement_state', ['creation-refused', 'successor-archived'])
+def test_automatic_replacement_excludes_prior_pools_and_persists_them(scope_handoff, replacement_state):
+    service, native, checkpoint, kinds = scope_handoff
+    seen_excludes = []
+    original_route = native.route_plan_fn
+
+    def recording_route(argv, kwargs):
+        excludes = [argv[i + 1] for i, arg in enumerate(argv) if arg == '--exclude']
+        seen_excludes.append(excludes)
+        res = original_route(argv, kwargs)
+        if 'codex' in excludes:
+            output = {'stale': False, 'slices': [
+                {'service': 'codex-alt', 'agent': 'codex', 'model': 'gpt-6-sol --effort high', 'remaining': 80},
+            ]}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(output), '')
+        return res
+
+    native.route_plan_fn = recording_route
+    if replacement_state == 'creation-refused':
+        native.run_result = (1, '', envelope('INVALID_MODEL', 'catalog changed'))
+    first = service.handoff(checkpoint, quiesced=True, work_profile='complex_code')
+    path = Path(first['record'])
+    if replacement_state == 'successor-archived':
+        native.rows[SUCC].update(Archived=True, Status='closed')
+        assert service.reconcile(path)['status'] == 'successor-archived'
+    else:
+        assert first['status'] == 'creation-refused'
+    first = service.status(path)
+    first['excluded_pools'] = ['codex']
+    service.save(path, first)
+
+    native.run_result = None
+    replacement = service.handoff(checkpoint, quiesced=True)
+    assert kinds == ['judgment', 'judgment']
+    assert seen_excludes == [[], ['codex']]
+    assert replacement['lifecycle_routing']['selected']['service'] == 'codex-alt'
+    assert replacement['excluded_pools'] == ['codex']
+    assert service.status(path)['excluded_pools'] == ['codex']

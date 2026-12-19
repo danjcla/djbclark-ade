@@ -3614,9 +3614,10 @@ class Service:
             if previous_pool or record.get('route_kind') or 'pool' in record:
                 from route_agent import dispatch_service_name
 
-                if previous_pool:
+                new_pool = dispatch_service_name(provider, new_model) or None
+                if previous_pool and previous_pool != new_pool:
                     record['excluded_pools'] = sorted(set(record.get('excluded_pools', []) + [previous_pool]))
-                record['pool'] = dispatch_service_name(provider, new_model) or None
+                record['pool'] = new_pool
 
             changes.append({
                 'from': f"{provider}/{record['model']}",
