@@ -1,6 +1,7 @@
 # Failsafe quota recovery and in-time handoff (design, 2026-12-19)
 
-Status: design only. No code, schedule or config changes ship with this doc.
+Status: design only. No code, schedule or config changes ship with this doc. Revised 2026-12-19 after the adversary
+review of PR #1683 at head `057d2ddf` (findings H1, H2, M1 to M8, L1 to L7) and the operator rulings in section VII.
 
 Operator directive, 2026-12-19: "We need to have a robust, failsafe system to recover whenever an agent runs out of
 quota, and also to try to do handoffs in time". Standing directive, Carried 70 (2026-11-17): re-handoff a stuck,
@@ -14,38 +15,49 @@ review) automates the latch for that one case. This doc builds the rest around i
 
 Umbrella item: Carried 173 (`docs/queue.d/carried/173-failsafe-quota-recovery.md`). It folds in Carried 59, 65, 68, 69, 70, 73, 82, 156 and 159.
 
+**Invariant: never two writers in one worktree.** A recovery either continues the same agent (rung 0, III.A) or
+starts a successor only after a durable tombstone (IV.J) and a process fence (IV.K) prove the old agent cannot
+resume and nothing of it still writes. Until the tombstone slice (slice T) and the daemon-side guard (slice 4b)
+land, the pass may not start a second agent: it observes, latches and notifies (VI).
+
 ## I. What exists today (verified 2026-12-19 against `origin/master` 4aca41bc)
 
 ### A. Detection
 
 1. **Launch receipts and the NO-REPORT watcher.** `bin/ade-worker-run` writes one receipt per launch
    (`bin/ade-worker-run:2613` calls `write_receipt`, `bin/ade_no_report.py:131-154`) under
-   `~/.local/state/djbclark-ade/no-report/` (`bin/ade_no_report.py:69-73`). The receipt holds agent, lead, cwd, slice,
-   workspace, report and done paths. It does not hold the brief. The watcher reads `Status` from
-   `paseo agent inspect` (`bin/ade_no_report.py:208-224`), writes a `NO-REPORT:` done marker and sends one notice. It
-   never retries (`bin/ade_no_report.py:1-17`). Its job is `chosen = false` and macOS only (`config/ade.toml:1835-1846`):
-   it runs nowhere by default.
+   `~/.local/state/djbclark-ade/no-report/` (`bin/ade_no_report.py:69-73`). The receipt holds `launch_id`, agent, lead,
+   cwd, slice, workspace, report and done paths (`:148-150`). It does not hold the brief, the kind, the role, the effort
+   or the model. It is written only when the report still holds just the stub (`bin/ade-worker-run:2606-2612`). The
+   watcher reads `Status` from `paseo agent inspect` (`bin/ade_no_report.py:208-224`), writes a `NO-REPORT:` done marker
+   and sends one notice. It never retries (`bin/ade_no_report.py:1-17`). Its job is `chosen = false` and macOS only
+   (`config/ade.toml:1835-1846`): it runs nowhere by default.
 2. **Sub-agent stalls.** `bin/ade_subagent_stalls.py:138-142` defines four classes. `CLASS_API = "api-error-quota"`
    is set when the last transcript record is Claude Code's synthetic API-error ending (`isApiErrorMessage` or
-   `model: "<synthetic>"`, `:805-817`, `classify` at `:1036-1044`). It is never resumed (`:1018-1021`).
-   **Correction to the brief:** this class lumps credits, quota **and authentication** together (`:140`, `:806`). It
-   cannot tell a spend wall from a logged-out account.
+   `model: "<synthetic>"`, `:805-817`, `classify` at `:1036-1044`). It is never resumed (`:1018-1021`). Verified
+   2026-12-19: this class lumps credits, quota **and authentication** together (`:140`, `:806`). It cannot tell a spend
+   wall from a logged-out account.
 3. **Agent sweep.** `bin/ade-agent-sweep:15-20` runs `ade-supervisor-scan`, `ade-progress scan --yes`,
-   `ade-subagent-stalls --notify` and `ade-lead-of check --notify` every 300 s. It is **macOS only**
-   (`config/ade.toml:1807-1818`). On Linux only `ade-progress scan --yes` is scheduled (`config/ade.toml:1794-1804`).
-   The standalone `ade-supervisor-scan` job is retired (`config/ade.toml:1955-1960`).
+   `ade-subagent-stalls --notify` and `ade-lead-of check --notify` every 300 s, each step under one shared
+   `STEP_TIMEOUT = 180` (`:22`). It is **macOS only** (`config/ade.toml:1807-1818`). On Linux only
+   `ade-progress scan --yes` is scheduled (`config/ade.toml:1794-1804`).
 4. **Supervisor scan and re-handoff.** `bin/ade-pi-stuck:1-22` flags live Pi agents on an exhausted account and any
-   agent in `error`, on every provider. Non-Pi agents get no alternative (quality downgrade and cross-vendor data move).
-   `bin/ade-supervisor-scan:1-18` turns that into a once-per-finding lead message. `bin/ade-supervisor-rehandoff:1-16`
-   drives `ade-self-session handoff --predecessor UUID --route-kind code` for Pi entries only, and needs
-   `PASEO_AGENT_ID`: a launchd run fails closed. Nothing schedules it.
+   agent in `error`, **on every provider**. Non-Pi agents get no alternative (quality downgrade and cross-vendor data
+   move). `bin/ade-supervisor-scan:1-18` turns that into a once-per-finding lead message. It **runs on macOS as step 1
+   of `ade-agent-sweep`** (`bin/ade-agent-sweep:16`); only its standalone job is retired (`config/ade.toml:1955-1960`).
+   Only `bin/ade-supervisor-rehandoff:1-16` is Pi-only: it drives `ade-self-session handoff --predecessor UUID
+   --route-kind code` for Pi entries, needs `PASEO_AGENT_ID` (a launchd run fails closed), and nothing schedules it.
+   So error detection runs on macOS for every provider; automatic re-handoff runs nowhere; on Linux neither runs.
 5. **Queue age.** `bin/ade-queue-age` (docs/queue-age.md) reads stranded queued messages. It sees a message held by a
    dead agent, not the death.
-6. **Burn alert.** **Correction to the brief:** `agent_stats.py` is not in this repo. It is
+6. **Burn alert.** Verified 2026-12-19: `agent_stats.py` is not in this repo. It is
    `~/ops/site-public-djbclark/bin/agent_stats.py`. `burn()` (`:450`) projects hours-to-empty linearly from the worst
    window over 72 h, but only for `HERMES_POOLS = ("opencode-zen", "clinepass")` (`:447`). It is called from a report
-   at `:400` and the `burn` subcommand at `:646`. I found no 6 h scheduler in either repo. It does not forecast the
-   pools workers and leads use.
+   at `:400` and the `burn` subcommand at `:646`. No 6 h scheduler exists in djbclark-ade, site-public or site-private
+   (the adversary review of PR #1683 searched all three). So **AGENTS.md standing order 7 is stale** where it says the
+   "`agent_stats.py burn` alert (every 6h, 48h ahead) governs pool exhaustion": nothing runs it. Order 7 is
+   operator-issued text, so this doc does not edit it; Carried 173 carries the correction as a follow-up, and slice 6
+   is the replacement.
 7. **Quota signals.** `bin/quota_signals.py` (read-only) already projects each window's remaining percent at its reset:
    `projected = left - ratio * 100 / duration * minutes` (`:172`), `conserve` when the deficit passes
    `conserve_deficit_percent` (`:174`, `config/quota-signals.toml`, 5). Unknown never grants quota (`:66-95`). It is
@@ -56,17 +68,22 @@ Umbrella item: Carried 173 (`docs/queue.d/carried/173-failsafe-quota-recovery.md
 
 1. **Routing.** `bin/route_agent.py plan` has `--exclude` and `--exclude-pool` (`:6538-6548`), so a re-route can skip
    the failed pool and its shared-quota siblings. `adjust` moves kinds off a pool under its floor with hysteresis
-   (`:6568`, `config/ade.toml:179-187`: `restore_margin = 10`, `min_dwell_seconds = 900`).
+   (`:6568`, `config/ade.toml:179-187`: `restore_margin = 10`, `min_dwell_seconds = 900`). `[routing].never_route`
+   (`config/ade.toml:120`) holds `hermes`, so `plan` and `--auto-route` never pick a Hermes successor.
 2. **Pi latch.** `pi_blocked_services()` (`bin/route_agent.py:914-929`) reads
    `~/.local/state/ade/pi-defaults/blocks.json`. A malformed file blocks every Pi service (fail closed). The latch joins
    the disabled set at `:1227`. It covers **Pi services only**, has **no expiry**, and records only reason and time
-   (`bin/pi_defaults.py:75`). Clearing is an operator act (docs/pi-defaults.md C4).
+   (`bin/pi_defaults.py:75`, fields written at `:93-94`). Clearing is an operator act (docs/pi-defaults.md C4).
 3. **PR #1678** adds `classify_cap()` (`bin/pi_defaults.py:133` on the branch): an HTTP status plus JSON envelope from
-   the daemon's `lastError`, matched to three rules: the Anthropic 400 spend limit, a 402/429 `billing_error` with cap
-   wording, and a 402/429 `insufficient_quota`. `latch_from_snapshot()` (`:164`) maps the model to a Pi service and
-   calls `update_block`. `_latch_worker_cap()` (`bin/ade_no_report.py:563` on the branch) joins receipts to errored Pi
-   snapshots. `ade-progress scan --yes` runs it every five minutes, so on Linux the latch fires once #1678 merges.
-   It latches. It does not re-dispatch and does not parse the reset date.
+   the daemon's `lastError`, matched to three rules: a 400 `invalid_request_error` whose message starts with "You have
+   reached your specified API usage limits.", a 402/429 `billing_error` with cap wording, and a 402/429
+   `insufficient_quota`. `latch_from_snapshot()` (`:164`) maps the model to a Pi service and calls `update_block`.
+   `_latch_worker_cap()` (`bin/ade_no_report.py:563` on the branch) joins receipts to errored Pi snapshots.
+   `ade-progress scan --yes` calls it unconditionally (`latch_only=True`) every five minutes, so on Linux the latch fires
+   once #1678 merges. It latches. It does not re-dispatch and does not parse the reset date. **Gaps in #1678** (a
+   follow-up, covered by slice 1, II.B.1 and II.B.3): it does not match Anthropic's 400 "credit balance is too low"
+   envelope, nor the "workspace API usage limits" wording, which its `startswith` misses. Issue #1679 (a bare
+   `opencode-go/` model can latch the whole go service) is its other open follow-up; slice 2 fixes it or depends on it.
 
 ### C. Recovery and handoff
 
@@ -76,36 +93,66 @@ Umbrella item: Carried 173 (`docs/queue.d/carried/173-failsafe-quota-recovery.md
    `error` (`bin/ade_self_session.py:2367`, docs/self-session.md:112-125). What is left:
    - `--route-kind` supports a Pi destination only (docs/self-session.md:935-936).
    - Non-Pi to Pi handoffs are refused outside `--route-kind` / `appoint` (`:25`).
-   - Hermes is a same-provider successor only (`bin/ade_self_session.py:1628`). Leads are moving to Hermes
-     (`config/ade.toml:293-298`).
+   - Hermes is a same-provider successor only (`bin/ade_self_session.py:1628`), and `--auto-route` cannot pick Hermes
+     (I.B.1). Leads are moving to Hermes (`config/ade.toml:293-298`).
    - Frontier models are never inherited automatically (`bin/ade_self_session.py:2590`).
    - A dead incumbent is out of scope: "This is coordinated takeover, not autonomous recovery of an unavailable or
      dead incumbent; such a case remains blocked without a separate verified observer"
      (docs/self-session.md:1003-1005).
    - A checkpoint must be written by someone who knows the work (section A). A lead that is already dead cannot
      write one.
-2. **`bin/ade-revive`** un-archives a non-replaced agent and proves it live. It never revives a handed-off agent
-   (`bin/ade-revive:1-25`).
+2. **Send guard and `bin/ade-revive`.** `ade_send_guard.decide()` (`bin/ade_send_guard.py:336`) redirects a send only
+   for a completed or acknowledged self-handoff record (`handoff-<predecessor>.json`, read by
+   `bin/ade_lead_succession.py:129-158`). It lets a send to an archived agent through when the **sender owns it**
+   (`owner_proof`, `:266`; operator ruling 2026-11-21) or `allow_archived` is set. It does not read the `ade.retired_to`
+   label. `bin/ade-revive` calls the same `decide()` (`:14-19`): it refuses replaced or handed-off agents and revives an
+   owned archived worker. So **today an archived, fenced worker can be revived by its own lead** with one message.
+   This is the hole H1 found; IV.J closes it.
 3. **`bin/ade-net-resume --quota`** resumes a Pi agent stopped by a provider window once aiuse shows the reset. It
-   covers the z.ai 5-hour code-1308 line only. Windows over 360 minutes never qualify, and auth, billing, credit and
-   balance lines are excluded (docs/net-resume.md:148-237). `--transition-below` sends a preventive transition request
-   below a remaining percent (`:105-147`). The template is not loaded and no margin is approved. A lead that replaces a
-   quota-stopped agent must archive it, or the agent may be resumed later (`:234`). This is a duplicate-writer risk.
-4. **Session-guard and usage-auto-resume** (Paseo plugins) own pause-and-resume for Claude and Codex
-   (docs/model-routing.md:235, D4). Live read on vps-hub, 2026-12-19 20:15Z: `enabled: true`, no pauses, and
-   `usedPct: null` for every provider. On this host it has no usage to act on.
-5. **Context.** `claude/hooks/context_size_nudge.py` prompts compaction or handoff by context size. `bin/context-watch`
+   covers the z.ai 5-hour code-1308 line only (`bin/ade-net-resume:60-65`). Windows over 360 minutes never qualify,
+   and auth, billing, credit and balance lines are excluded (docs/net-resume.md:148-237). `--transition-below` sends a
+   preventive transition request below a remaining percent (`:105-147`). The template is not loaded and no margin is
+   approved. A lead that replaces a quota-stopped agent must archive it, or the agent may be resumed later (`:234`).
+4. **Daemon plugins** (Paseo; they run inside the daemon, so no PATH shim or Claude hook sees them). Source read on
+   vps-hub, 2026-12-19:
+   - **usage-auto-resume** (v1.4.5): its `agent.archive.after` hook forgets the agent (`index.server.ts:70-73`), and
+     the due-time gate cancels a pending resume when the agent is archived (`server/decisions.ts:105`) or its provider
+     or model changed (`:106-107`). It never resumes an archived agent.
+   - **paseo-session-guard** (0.5.1): pause restore and resume skip an agent with `archivedAt` and cancel the pause
+     when the agent is archived, closed, or changed provider or `lastUserMessageAt` (`server/engine.ts:233`,
+     `:412-416`). It checks at its own evaluation time, so a pending pause is not cleared at the moment of archive: if
+     another path un-archives the agent first, the pause can still fire. Live read, 20:15Z: `enabled: true`, no pauses,
+     `usedPct: null` for every provider, so on vps-hub it has no usage to act on.
+   - **session-recovery** continues unfinished sessions after a daemon restart; `archived` is a terminal reason
+     (`shared/contracts.ts:28`, `:42`; `index.server.ts:23`).
+   - **reopen-archived** is an operator UI action (⌘K) that un-archives an agent (`index.server.ts:13`). It reads no
+     ADE state.
+   None of them reads ADE's ledgers. All of them honour `archivedAt`, so they are safe only while the agent stays
+   archived.
+5. **`bin/paseo-set-model set <agent> <model>`** switches a live agent's model in place through the daemon's
+   `set_agent_model_request`: same agent id, same session, also mid-turn (`bin/paseo-set-model:1-12`). It refuses a
+   provider other than the agent's, so it changes pools only where one provider spans several pools: Pi namespaces
+   (`anthropic/`, `go/`, `zai/`, ...) and per-model sublimits. Venice targets are refused by `ade_venice_guard`. It
+   re-fetches the agent and exits 4 when the model did not change. Whether it works on an agent in `error` is not
+   verified (slice 4).
+6. **Context.** `claude/hooks/context_size_nudge.py` prompts compaction or handoff by context size. `bin/context-watch`
    reports it (docs/context-hygiene.md). Neither reads quota.
-6. **Claims.** `bin/ade_claims.py` has `delegate` (lead to worker, `:3777-3781`), `successor-of` (self-handoff,
+7. **Claims.** `bin/ade_claims.py` has `delegate` (lead to worker, `:3777-3781`), `successor-of` (self-handoff,
    `:3782-3786`) and `rebind-owner`, which is for the plugin only (`:3770-3776`). No sanctioned command moves a dead
-   worker's claim to its replacement.
-7. **Watcher lifecycle.** `skills/watch/SKILL.md:156-164` (section 3b) defines single-instance watchers and the
+   worker's claim to its replacement. `ade-git-guard` refuses git writes into a workspace another owner has claimed
+   (docs/git-guard.md).
+8. **Watcher lifecycle.** `skills/watch/SKILL.md:156-164` (section 3b) defines single-instance watchers and the
    `RETIRING` / `RETIRED` sequence. AGENTS.md order 14 makes the djbclark-ade LEAD keep a watcher live.
+   `bin/load-watch watcher show` names the registered watcher per host.
+9. **`bin/ade-worker-run` report paths.** For a generated (unlabelled) report it never reuses an existing report: it
+   takes `<slice>-N-report.md` (`:51-52`, `:1090-1097`). A labelled report is reused only when its `.done` does not
+   exist (`:1059-1063`). Launches use `--new-workspace local` (`:25`, `:2370`).
 
 ### D. The gap in one line
 
 We detect most deaths. We latch one Pi case (after #1678). We forecast without acting. We never re-dispatch a worker,
-never recover a dead lead without a person, and on Linux most detectors do not run.
+never recover a dead lead without a person, nothing stops an archived agent from being revived beside its
+replacement, and on Linux most detectors do not run.
 
 ### E. Queue items this design folds in
 
@@ -124,7 +171,7 @@ never recover a dead lead without a person, and on Linux most detectors do not r
 7. **Carried 82** (quota walls strand agents): dead lead recovery (III.B.2); the classifier names the provider and
    the class (slice 1).
 8. **Carried 156** (fallbacks other than claude): decides which pools a judgment or frontier slice may move to
-   (decision 4).
+   (ruling 4).
 9. **Carried 159** (pre-reserve handoff): the forecast tiers (V).
 
 ## II. Failure taxonomy
@@ -137,7 +184,7 @@ never stored. Evidence is the rule id, the HTTP status, the error type and a SHA
 | Class | Meaning | Action | Latch |
 |---|---|---|---|
 | `spend-cap` | a hard cap until a date (Console spend limit, tier monthly cap) | re-route now | until the parsed date, else until the operator clears it |
-| `window` | a rolling 5 h, daily or weekly window with a reset time | wait if the reset is soon (II.D), else re-route | until the reset plus grace; expires by itself |
+| `window` | a rolling 5 h, daily or weekly window with a reset time | wait if the reset is soon and a resumer covers it (II.D), else re-route | until the reset plus grace; expires by itself |
 | `balance` | a prepaid balance or credit pool at zero | re-route now | until the operator clears it (a top-up is not proof, pi-defaults C4) |
 | `rate-limit` | a transient 429, 529 or overload | retry in place with backoff; never re-route on one | none; only a breaker after repeats (II.D) |
 | `auth` | 401, 403, failed login, missing managed credential | **never latch, never re-route silently**; notify lead and operator | none |
@@ -150,13 +197,19 @@ text matched and aiuse or `paseo usage` shows the same pool exhausted. **suspect
 or corroborated quota classes may latch or re-route. Suspected ones notify.
 
 1. **Anthropic API spend limit (via Pi `anthropic`, or any API-key client).** HTTP 400 `invalid_request_error`,
-   message starts "You have reached your specified API usage limits" (or the "workspace API usage limits" variant).
-   Class `spend-cap`. Parse "regain access on YYYY-MM-DD at HH:MM UTC" as `until`. Anthropic documents that the Claude
-   Code workspace may return 429 for the same limit. Source: `lastError` on the Paseo snapshot. Confirmed. #1678
-   already matches it.
+   message starts "You have reached your specified API usage limits". The "workspace API usage limits" variant is the
+   same class. Class `spend-cap`. Parse "regain access on YYYY-MM-DD at HH:MM UTC" as `until`. Anthropic documents
+   that the Claude Code workspace may return 429 for the same limit. Source: `lastError` on the Paseo snapshot.
+   Confirmed. #1678 matches the first wording only (its `startswith` misses the workspace variant); slice 1 matches
+   both on the fixed phrase "API usage limits" inside a 400 `invalid_request_error` or 429 envelope.
 2. **Anthropic tier cap.** HTTP 429 `rate_limit_error` naming `enforced_spend_limit_reached`. Class `spend-cap`,
    `until` 00:00 UTC on the first of next month. Without that name a 429 `rate_limit_error` is `rate-limit`.
-3. **Anthropic credits.** "credit balance is too low" with `billing_error`. Class `balance`. #1678 matches it.
+3. **Anthropic credits.** HTTP **400 `invalid_request_error`**, "Your credit balance is too low to access the
+   Anthropic API" (this repo's own record: docs/slim/tui-retire-plan.md:21; Claude Code issue reports show the same
+   envelope; an SDK issue debates whether it should be 402). Class `balance`. **#1678 does not match it**: its 400 rule
+   needs the spend-limit wording, and its `billing_error` rule needs 402 or 429. Slice 1 must cover it, as the 400 form
+   and, defensively, a 402 `billing_error` with the same wording. Until slice 1 lands, this death falls through to
+   `unknown-error` and is notify-only.
 4. **OpenAI API.** HTTP 429 `insufficient_quota` (prepaid at zero or billing hard limit). Class `balance`. A plain 429
    `rate_limit_exceeded` is `rate-limit`.
 5. **Codex with ChatGPT login.** "You've hit your usage limit" with either "try again at TIME" (class `window`,
@@ -182,24 +235,33 @@ or corroborated quota classes may latch or re-route. Suspected ones notify.
     upstream (Carried 73 d).
 11. **Auth everywhere.** 401, 403, "API key auth failed", "Failed to authenticate", OAuth refresh failures. Class
     `auth`. It never latches a pool and never moves work to another pool: a re-route would hide a credential problem
-    and move data across accounts. It notifies the lead and pings the operator once.
+    and move data across accounts. It notifies the lead and pings the operator, deduplicated (IV.G).
 
 ### C. Where each signal is read
 
 1. Paseo snapshot (`paseo agent inspect --json`, or the daemon list used by #1678): `status`, `lastError`, `provider`,
-   `model`, `UpdatedAt`, `PendingPermissions`. Primary for Pi and Paseo-run agents.
-2. Paseo timeline (`iter_agent_timeline_pages`, `bin/ade_no_report.py:227-251`): the last `error` item. A fallback when
+   `model`, `UpdatedAt`, `PendingPermissions`, `Archived`, labels. Primary for Pi and Paseo-run agents.
+2. Paseo timeline: the last `error` item, read with `iter_agent_timeline_pages` (a method of the Paseo client,
+   `bin/ade_paseo_client.py:1503`, used by `_turn_ended` in `bin/ade_no_report.py:227-251`). A fallback when
    `lastError` is empty.
 3. Claude Code transcript JSONL: the synthetic record. Sub-agents and Claude sessions.
-4. Launch receipts: who launched the agent, the slice, the report and the done paths.
+4. Launch receipts: who launched the agent, the slice, the report and done paths, and (after slice 4) the routing
+   inputs (III.A.7).
 5. aiuse and `paseo usage ls --json`: **corroboration only, never the trigger.** The incident shows aiuse can read
    usable while the Console cap blocks every call.
 
-### D. Wait or re-route
+### D. Wait or re-route (operator ruling 3)
 
 1. `spend-cap` and `balance`: re-route now.
-2. `window` with a known reset: wait when the reset is within `wait_max_minutes` (default 30 for a worker, 20 for a
-   lead), and leave the wait to `ade-net-resume --quota` (Pi) or session-guard (Claude, Codex). Otherwise re-route.
+2. `window` with a known reset: wait only when **both** hold:
+   - the reset is within `wait_max_minutes` (30 for a worker, 20 for a lead; ruling 3);
+   - a **verified resumer covers that pool on that host**: `ade-net-resume --quota` for the z.ai 1308 window, only
+     where its job is loaded; usage-auto-resume or session-guard for Claude and Codex, only where the plugin is enabled
+     and its live status shows non-null usage for that provider. The pass reads coverage live each run, never from
+     config.
+
+   Otherwise re-route. A waiting episode has a deadline, the reset plus 15 minutes. If the agent has not resumed by
+   then, the pass re-routes. Slice 3 tests an uncovered pool (no resumer: re-route at once) and a missed deadline.
 3. `window` with an unknown reset: re-route.
 4. `rate-limit`: the provider client and Paseo retry. The recovery pass acts only when the same agent has had three or
    more `rate-limit` errors in 30 minutes and is now `error`. It then treats the agent as `unknown-error`. It never
@@ -208,8 +270,9 @@ or corroborated quota classes may latch or re-route. Suspected ones notify.
 ## III. Recovery per role
 
 One scripted pass, `bin/ade-quota-recover` (module `bin/ade_quota_recover.py`), does detection, classification,
-latching and worker re-dispatch. It never calls a model. It runs inside `ade-agent-sweep` on macOS and inside the
-`ade-progress` timer on Linux (the same place #1678 hooks), so both hosts are covered with no new job.
+latching and worker recovery. It never calls a model. It runs as **its own step** with its own timeout: a new step in
+`ade-agent-sweep` on macOS, and its own `ade-sched` job on Linux (not inside `ade-progress`, whose 180 s step budget a
+fence plus launches can overrun; L4).
 
 ### A. Worker (dispatched by `bin/ade-worker-run`)
 
@@ -218,49 +281,123 @@ latching and worker re-dispatch. It never calls a model. It runs inside `ade-age
 2. **Classify** (II). Stop at `auth` or `unknown-error`: notify only.
 3. **Latch** the failed service with its `until` (IV.B). Pi services use #1678's writer; the same file gains non-Pi
    services in slice 2.
-4. **Wait or re-route** (II.D). On wait, hand the agent to the wait path and record that it did.
-5. **Fence the old worker** before anything else writes:
-   - re-read its snapshot (still `error` or `closed`, still no pending card, `UpdatedAt` unchanged);
-   - check that no process from it still runs in the worktree (Paseo terminal list for the agent; `bgrun` jobs for the
-     cwd);
-   - set labels `ade.retired=1`, `ade.retired_to=<successor>` (written after step 7), `ade.recovery=<episode id>`;
-   - archive it with `paseo agent archive` (no `--force`). Archiving is reversible with `bin/ade-revive`;
-   - write a `superseded` row to the `ade-net-resume` ledger, so a later reset never resumes it (docs/net-resume.md:234).
-6. **Preserve work.** Record HEAD, `git status --porcelain`, `git diff --stat` and the commits since the slice base.
-   Save `git diff` and the untracked file list to `<state>/episodes/<id>/worktree.patch` (mode 0600). Never stash,
-   reset, commit or clean the tree. The successor works in the same tree.
-7. **Re-dispatch once.**
-   - Plan with `route_agent.py plan --kinds <kind> --exclude-pool <failed service> --lead <lead> --slice <slice> --cwd
-     <cwd>`. The plan's gates hold (freshness, floors, acceptance, `dispatch_warnings`). No healthy pool means no
-     launch: notify the lead and escalate (IV.G).
-   - Launch through `bin/ade-worker-run`, same cwd, same workspace, same report path and done marker. The lead's
-     `wait-file` keeps working. The report stub still reads `STATUS: working`, so `ade-worker-run` accepts it.
-   - The brief is the original brief (slice 4 stores its path and SHA-256 in the receipt) plus a recovery preamble:
-     predecessor id, class and time, HEAD, diff stat, commits since base, the report stub's current text, and a
-     bounded transcript tail (the last assistant messages, at most 8 KB, through the existing secret scrub). The
-     preamble says: verify the tree first, do not redo committed work, do not repeat outward acts (pushes, PRs,
-     messages) without checking that they already happened.
-8. **Transfer the claim** to the successor. A new `ade_claims.py recover-transfer --id ID --from-agent DEAD
-   --owner-agent NEW --episode ID` records the dead owner's proof (archived, error class) in `history`. It refuses
-   when the old owner is live, not archived, or not the claim's owner.
-9. **Notify the lead** once: `paseo send --json --no-wait --behavior queue`, with the old and new ids, class, pool
-   left and pool chosen, and `Please reply: ack <id> <msg-id>`.
-10. **Bound.** One automatic re-dispatch per slice per episode. If the successor also dies on a quota class, the pass
-    latches that pool too, does not re-dispatch, and escalates. Never a third launch.
+4. **Wait or re-route** (II.D). On wait, record the resumer and the deadline in the episode, and stop.
+5. **Claim the episode lock** (IV.A.4). Without it, do nothing further.
+6. **Re-route, rung 0: switch the model in place.** Same agent, no second writer, so no fence, no claim transfer and
+   no report change. It applies when all hold:
+   - the agent's provider has another pool for the slice's kind: today Pi (another namespace) or a per-model sublimit
+     (a `window` on one model, not the account);
+   - `route_agent plan --kinds <kind> --role <role> --exclude-pool <failed service>` restricted to the same provider
+     returns a model at the kind's quality floor that passes acceptance (Pi pool acceptance), `ade_venice_guard` and
+     fresh headroom (Carried 68);
+   - the receipt carries the routing inputs (step 7).
 
-**Never a duplicate writer.** Step 5 runs before step 7. If any part of step 5 fails, the pass stops, logs
-`fence-failed` and notifies. Paseo has no atomic inspect-and-archive, so the pass re-reads the snapshot right before
-the archive and again before the launch. A live successor of a prior episode for the same slice blocks a new one.
+   The pass runs `paseo-set-model set <agent> <model>`, requires exit 0 and the re-fetched model, then sends one queued
+   continue message to the same agent (`paseo send --json --no-wait --behavior queue`): the class, the old and new
+   model, "verify the tree, then continue the slice from where you stopped". usage-auto-resume cancels its own pending
+   resume on a model change (I.C.4), and session-guard cancels on the new `lastUserMessageAt`, so nothing resumes it a
+   second time. If `set` refuses (for example on an agent in `error`, to be verified in slice 4), exits 4, or no
+   same-provider pool passes, the pass goes to rung 1. Rung 0 honours `~/CLAUDE.md` item 9 (resume before relaunch).
+7. **Receipt inputs (needed by both rungs).** Slice 4 extends the receipt with: `kind`, `role`, `work_profile`,
+   `thinking`, the original `provider`, `model` and `service`, and the brief: its path and SHA-256, or, for an inline
+   brief, its text in the receipt (mode 0600). **When any of these is missing, the pass re-routes nothing and only
+   notifies.** Every receipt written before slice 4 is therefore notify-only. This keeps a judgment, frontier or
+   security slice from being re-routed as `code` below its floor (M2, ruling 4).
+8. **Rung 1: fence, then relaunch.** Only when rung 0 does not apply, and only after slices T and 4b (VI).
+   1. Re-read the snapshot: still `error` or `closed`, no pending card, archived false, no agent labelled
+      `ade.recovery_episode=<id>`.
+   2. Refuse (`fence-failed`) unless the workspace kind is local (`local_checkout` or `directory`). Archiving the last
+      agent of a managed `worktree` workspace can remove its directory (AGENTS.md order 15).
+   3. Write the tombstone `fenced` (IV.J). From here every ADE resume path refuses this agent.
+   4. Set labels `ade.retired=1`, `ade.recovery_episode=<id>` on the old agent, then archive it with
+      `paseo agent archive` (no `--force`). The daemon plugins now cancel any pending resume (I.C.4).
+   5. Check session-guard for a pending pause on the old agent. If one is listed, wait for the plugin to cancel it at
+      its next evaluation; if it is still listed after 10 minutes, or the pass cannot read session-guard status for a
+      Claude or Codex agent, `fence-failed`.
+   6. Run the process fence (IV.K): nothing of the old agent may still run or write in the worktree.
+   7. Write a `superseded` row to the `ade-net-resume` ledger.
+   8. Preserve work: record HEAD, `git status --porcelain`, `git diff --stat` and the commits since the slice base.
+      Save `git diff` and the untracked file list to `<state>/episodes/<id>/worktree.patch` (mode 0600). Never stash,
+      reset, commit or clean the tree. The successor works in the same tree.
+   9. Re-read the snapshot and the label search again, then launch through `bin/ade-worker-run --recover-from <old
+      agent> --episode <id>` (a new recovery mode, slice 4), with `--label ade.recovery_episode=<id>`. Plan with
+      `route_agent.py plan --kinds <kind> --role <role> --exclude-pool <failed service> --lead <lead> --slice <slice>
+      --cwd <cwd>` (thinking and work profile from the receipt); its gates hold (freshness, floors, acceptance,
+      `dispatch_warnings`, ruling 4). No healthy pool means no launch: notify the lead and escalate (IV.G).
+   10. Record the successor in the tombstone (`superseded`, `successor=<id>`) and set `ade.retired_to=<id>` on the old
+       agent. The send guard now redirects to the successor.
+9. **The recovery mode of `ade-worker-run`** (slice 4; today's code does not do this, I.C.9):
+   - it reuses the original report and `.done` paths, generated or labelled, and refuses when that `.done` exists;
+   - it accepts a report that holds progress, not just the stub;
+   - it always writes a receipt, with `recovered_from: {agent, launch_id, episode}` and the root `launch_id` of the
+     chain, so the pass sees the successor's own death;
+   - the lead's `wait-file` on the original `.done` keeps working.
+10. **The brief** is the original brief (from the receipt) plus a recovery preamble: predecessor id, class and time,
+    HEAD, diff stat, commits since base, the report's current text, and a bounded transcript tail (the last assistant
+    messages, at most 8 KB, through the existing secret scrub). The preamble says: verify the tree first, do not redo
+    committed work, do not repeat outward acts (pushes, PRs, messages) without checking that they already happened.
+11. **Transfer the claim** to the successor. A new `ade_claims.py recover-transfer --id ID --from-agent DEAD
+    --owner-agent NEW --episode ID` records the dead owner's proof (tombstone `fenced`, archived, error class) in
+    `history`. It refuses when the old owner is live, not archived, not tombstoned for that episode, or not the
+    claim's owner.
+12. **Notify the lead** once: `paseo send --json --no-wait --behavior queue`, with the old and new ids (or the model
+    switch), class, pool left and pool chosen, and `Please reply: ack <id> <msg-id>`.
+13. **Bound.** One automatic recovery per launch chain (the root `launch_id`), counting rung 0 and rung 1 together.
+    If the continued or new agent also dies on a quota class, the pass latches that pool too, does not recover again,
+    and escalates. Never a third agent.
 
-### B. Lead
+**Never a duplicate writer.** Rung 0 keeps one agent. Rung 1 launches only after the tombstone, the archive, the
+plugin check and the process fence have all passed, re-reading the snapshot before the archive and again before the
+launch. Any failure stops the pass at `fence-failed` and notifies; the old agent stays archived and tombstoned
+`fenced`, so nothing resumes it until the lead deliberately lifts the fence (`ade-quota-recover unfence --episode ID`,
+logged).
 
-1. **Before the wall** (the normal case, V). The lead runs `ade-self-session handoff --auto-route` (or
-   `--work-profile`) itself. That path already re-routes across providers and refuses a scarce pool.
-2. **Dead lead.** A lead in `error` on a quota class cannot run a turn (Carried 82). The scripted pass detects it,
-   latches the pool and notifies. It does not run the handoff itself (open decision 2). The **standing watcher**, a
-   Paseo agent on a different pool, runs the cross-agent path: `ade-self-session handoff --predecessor <lead>
-   --auto-route --checkpoint <rolling checkpoint> --quiesced`. The watcher is the "separate verified observer" that
-   docs/self-session.md:1003-1005 asks for.
+### B. Lead (operator ruling 2)
+
+1. **Before the wall** (the normal case, V). The lead hands off itself. A Claude or Codex lead runs
+   `ade-self-session handoff --auto-route` (or `--work-profile`); that path re-routes across providers and refuses a
+   scarce pool. A **Hermes lead** cannot use `--auto-route` (`[routing].never_route` holds `hermes`, I.B.1): it runs
+   `handoff --provider hermes/<model>`, with the model chosen as in B.3.
+2. **Dead lead: watcher first, scheduled pass as failsafe.** A lead in `error` on a quota class cannot run a turn
+   (Carried 82). The episode is host-local: the lead's host runs the pass, and the watcher registered on that host
+   (`load-watch watcher show`) is the primary actor. A cross-host successor is out of scope for this design.
+   1. **Detect.** The pass classifies the death, latches the pool, opens the episode (`detected_at`) and sends the
+      host's watcher one queued message naming the episode id. It does not take the lock.
+   2. **Watcher claims.** The watcher runs `ade-quota-recover episode claim --episode ID --owner <watcher id>`. The
+      claim is an atomic create of the episode lock (IV.A.4), with a 10-minute lease. If the lock exists, the watcher
+      stops: someone else holds the episode. While it works it renews the lease at least every 5 minutes.
+   3. **Pre-launch check** (`ade-quota-recover episode precheck --episode ID --generation N`), run by whichever actor
+      holds the lock, right before the launch: the lease is held with at least 2 minutes left (renew first if not);
+      the generation matches; no agent, archived or not, carries `ade.recovery_episode=<id>`
+      (`paseo ls -a -g --json --label ade.recovery_episode=<id>`); no handoff record names a successor for the dead
+      lead. If a labelled agent exists, adopt it as the successor and do not launch.
+   4. **Fence the dead lead** as in A.8 steps 1 to 6: tombstone `fenced`, labels, archive, plugin check, process fence.
+      The archive matters for a lead too: after a window reset usage-auto-resume or session-guard would otherwise
+      resume the old lead beside its successor.
+   5. **Launch.** Record `launch_started` (with the generation) in the lock record under the host lock, then run the
+      cross-agent handoff: `ade-self-session handoff --predecessor <lead> --checkpoint <rolling checkpoint>
+      --quiesced --label ade.recovery_episode=<id> --episode ID --episode-generation N`, with `--auto-route` for a
+      Claude or Codex lead and `--provider hermes/<model>` for a Hermes lead. The command re-verifies the lease and
+      generation immediately before `paseo run`. Record `successor=<id>` after it returns.
+   6. **Close.** The successor's first real turn (slice 5 adapters) is the proof. Then the tombstone becomes
+      `superseded` with the successor, the handoff record completes (the send guard already redirects on it), and the
+      episode closes.
+   7. **Failsafe takeover by the pass** (on every run, for each open lead episode):
+      - **no lock** and `detected_at` is 10 minutes old or more: the pass claims the lock itself (the same atomic
+        create; if the watcher wins the race, the pass stops);
+      - **lock held, lease expired, no successor proven**, and either no `launch_started` or a `launch_started`
+        older than 10 minutes: under the host lock the pass re-reads the lock, confirms the same owner and the
+        expired lease, and replaces it with `owner=pass`, `generation=N+1`, `takeover_from=<old owner>`. It then runs
+        the pre-launch check: a labelled successor from the old holder is adopted, never duplicated.
+      - The pass then continues from the episode's last recorded step (fence, launch, close) as the watcher would,
+        with the service mode of `ade-self-session` (slice 5: runs without `PASEO_AGENT_ID`, records the actor
+        `quota-recover@<host>` in the handoff record).
+   8. **Why this is race-free.** Only the lock holder acts. The lock is created atomically and replaced only after
+      expiry, under one host lock and with a generation number that every renew and launch re-checks, so a holder that
+      lost its lease cannot launch. `launch_started` is written before the launch and blocks a takeover for 10 minutes,
+      longer than the bounded launch (90 s timeout). The successor's label makes the launch idempotent: any later
+      holder finds and adopts it. The tombstone is written before the archive and read by every ADE resume path
+      (IV.J), so neither the watcher's nor the pass's successor can meet a revived predecessor.
 3. **Changes `ade-self-session` needs** (slice 5):
    - **Rolling checkpoint.** A lead refreshes a checkpoint file at each batch boundary and at each forecast tier
      (V.B) through a new `ade-self-session checkpoint --rolling` (the same checkpoint rules, section A). A
@@ -270,13 +407,17 @@ the archive and again before the launch. A live successor of a prior episode for
    - **First-turn evidence for non-Pi successors.** `--route-kind` and the `verify-turn` adapter support Pi only. Add
      Claude, Codex and Hermes adapters, so a routed successor on any provider proves its first real turn
      (Carried 73 b, e).
-   - **Hermes leads.** A Hermes lead hands off to a Hermes successor with a different model (a same-provider
-     handoff, allowed today). Hermes' own provider chain (`route_agent.py hermes-chain`, `:6594`) is the first
-     line; ADE acts when the Hermes agent itself is in `error`.
+   - **Hermes leads.** The successor model comes from `route_agent.py hermes-chain` (`:6594`): the first entry whose
+     pool is not the failed pool or a shared-quota sibling, at the lead quality floor, with fresh headroom. The handoff
+     passes it as `--provider hermes/<model>` (a same-provider handoff, allowed today). No entry qualifies: no launch,
+     escalate.
+   - **Episode flags.** `--label`, `--episode` and `--episode-generation` pass-through; accept a predecessor that this
+     episode archived and tombstoned, and skip the finish step's archive for it.
+   - **Service mode** for the failsafe (B.2.7).
    - **Worker custody.** `finish` already rebinds claims (`successor-of`). It must also repoint every live worker's
      `ade.lead` label and `<report>.done` waiter to the successor. The send guard already redirects messages.
-4. **When the watcher is dead too**, or no pool passes routing: `hermes-ping` the operator once, naming the lead, the
-   class, and `until`.
+4. **When no pool passes routing**, or the fence fails: `hermes-ping` the operator once, naming the lead, the class,
+   and `until`.
 
 ### C. Standing watcher
 
@@ -284,8 +425,10 @@ the archive and again before the launch. A live successor of a prior episode for
    pool (decided default).
 2. A watcher in quota `error` is detected by the pass and reported to the djbclark-ade LEAD (order 14). The LEAD
    starts a fresh watcher on another pool, registers it with `bin/load-watch watcher set --paseo <id>`, and runs the
-   section 3b retirement sequence on the old one.
-3. If the LEAD is the dead one, the watcher handles it (B.2). If both are dead, `hermes-ping`.
+   section 3b retirement sequence on the old one. An episode the dead watcher held expires and the pass takes it over
+   (B.2.7).
+3. If the LEAD is the dead one, the watcher handles it (B.2). If the watcher is dead too, the pass's failsafe still
+   runs; the operator is pinged only if that also fails.
 
 ### D. Agent-tool sub-agent
 
@@ -300,17 +443,25 @@ the archive and again before the launch. A live successor of a prior episode for
 
 ### A. Pass mechanics
 
-1. **Scripted.** No recurring model prompt. One pass per run under an advisory lock
-   (`<state>/lock`, the `fcntl` pattern of `bin/ade_no_report.py`). A held lock skips the run.
-2. **State** in `~/.local/state/djbclark-ade/quota-recovery/` (0700): `episodes/<episode>.json` (0600, atomic replace),
-   `audit.jsonl`, `lock`.
-3. **Episode key:** `sha256(agent_id, class, sha256(lastError), UpdatedAt)`. One episode, one recovery. A second pass
+1. **Scripted.** No recurring model prompt. One pass per run under an advisory host lock
+   (`<state>/lock`, the `fcntl` pattern of `bin/ade_no_report.py`). A held lock skips the run. Every
+   `ade-quota-recover episode ...` command the watcher runs takes the same host lock for its few milliseconds.
+2. **State** in `~/.local/state/djbclark-ade/quota-recovery/` (0700): `episodes/<episode>.json` (0600, atomic
+   replace), `episodes/<episode>.lock.json`, `audit.jsonl`, `lock`, `STOP`.
+3. **Episode key:** `sha256(agent_id, model, class, sha256(lastError))`. `UpdatedAt` is not in the key: it can change
+   on the same death (daemon idle collection turns `error` into `closed`, docs/net-resume.md:150-152). A second pass
    reads the episode and continues from its last recorded step. A step that started and was not confirmed is never
-   repeated (the `sending` pattern of `bin/ade_no_report.py:52`).
-4. **Slice key:** `(lead, slice, report path)`. At most one automatic re-dispatch per slice per 24 h, whatever the
-   episodes.
-5. **Rate bounds:** at most `max_actions_per_run = 3` and `max_actions_per_hour = 6` launches fleet-wide. A breaker
-   opens after two failed recoveries in an hour and holds until the operator or the LEAD clears it.
+   repeated blindly: the pass first looks for its effect (the episode label, the model, the tombstone), the `sending`
+   pattern of `bin/ade_no_report.py:52`.
+4. **Episode lock** (ruling 2; workers and leads alike): `episodes/<episode>.lock.json`, created with
+   `O_CREAT|O_EXCL`, holding `owner` (`watcher:<agent id>` or `pass:<host>:<pass_id>`), `generation`,
+   `acquired_at`, `lease_expires` (10 minutes), `launch_started`, `successor`. Renew, takeover and release go through
+   `ade-quota-recover episode` under the host lock, by temp file and rename, and each checks owner and generation
+   first. For a worker the pass is the only actor and holds the lock itself.
+5. **Real bound:** one automatic recovery per launch chain (the receipt's root `launch_id`), whatever the episodes,
+   and at most one per `(lead, slice)` in 24 h.
+6. **Rate bounds:** at most `max_actions_per_run = 3` and `max_actions_per_hour = 6` recoveries fleet-wide per host.
+   A breaker opens after two failed recoveries in an hour and holds until the operator or the LEAD clears it.
 
 ### B. Latch with expiry
 
@@ -319,39 +470,46 @@ the archive and again before the launch. A live successor of a prior episode for
 3. A `window` latch expires at `until` plus 5 minutes. A `spend-cap` latch with a parsed date expires at that date.
    `balance` and `spend-cap` without a date need `pi-default --clear-block` (renamed `ade-pool-latch clear` with an
    alias).
-4. **Known invisible caps.** Meters cannot see a Console spend limit. `config/ade.toml [quota_recovery.known_caps]`
+4. A latch names a service only when the model maps to it unambiguously; a bare model id never latches a whole
+   service (issue #1679).
+5. **Known invisible caps.** Meters cannot see a Console spend limit. `config/ade.toml [quota_recovery.known_caps]`
    lets the operator record one (service, monthly USD, date entered). The forecast treats the pool as capped at
    that spend. Until it is recorded, the first failure is the only signal and costs one launch.
    The forecast (V) reads the same table.
 
-### C. Routing
+### C. Routing (operator ruling 4)
 
 Fail closed. A re-route uses `route_agent plan` with all its gates. Stale, unknown or approval-required pools never
-qualify (Carried 68). A pin never relabels stale headroom as fresh (Carried 73 a). Cross-family moves for judgment,
-frontier or security kinds follow open decision 4 and Carried 156.
+qualify (Carried 68). A pin never relabels stale headroom as fresh (Carried 73 a). A judgment, frontier or
+security-review slice moves across families only to a pool at the kind's quality floor (docs/model-routing.md), in
+the order Carried 156 sets; otherwise it is queued and the lead is notified. Never below the floor.
 
 ### D. Never discard paid work
 
-The pass never deletes a worktree, a branch, a report or a transcript. It never kills a running agent. It archives
-only an agent in `error` or `closed`. The archive is reversible. The worktree patch is a copy, not a move.
+The pass never deletes a worktree, a branch, a report or a transcript. It never kills a running agent or process: a
+background job of a dead agent is waited out, never killed (IV.K). It archives only an agent in `error` or `closed`.
+The archive is reversible, but only through `unfence` (IV.J). The worktree patch is a copy, not a move.
 
 ### E. Preserve identity
 
 Worktree, claims (transferred, not released), `ade.lead` and chain labels, report and done paths, and the workspace
-stay the same. The successor's title is the old title with a `(recovered)` suffix
-(docs/workspace-layout.md applies).
+stay the same. Under rung 0 even the agent id stays. A rung 1 successor's title is the old title with a
+`(recovered)` suffix (docs/workspace-layout.md applies).
 
 ### F. Audit log
 
-`audit.jsonl`, one line per decision, 0600, rotated at 1 MiB: `ts`, `host`, `pass_id`, `episode`, `agent`, `role`,
-`provider`, `model`, `service`, `class`, `confidence`, `rule`, `error_sha256`, `action`, `outcome`, `successor`,
-`attempt`, `latch_until`. No raw error text, no brief text, no prompt text.
+`audit.jsonl`, one line per decision, 0600, rotated at 1 MiB: `ts`, `host`, `pass_id`, `episode`, `generation`,
+`agent`, `role`, `provider`, `model`, `service`, `class`, `confidence`, `rule`, `error_sha256`, `rung`, `action`,
+`outcome`, `successor`, `attempt`, `latch_until`. No raw error text, no brief text, no prompt text.
 
 ### G. Notify and escalate
 
-1. The owning lead gets one queued message per episode and an ack request (AGENTS.md order 10).
-2. The operator gets one `hermes-ping` per episode only when: no healthy pool exists, the class is `auth`, the breaker
-   opens, the lead and the watcher are both dead, or a fence fails.
+1. The owning lead gets one queued message per episode and an ack request (AGENTS.md order 10). Several episodes for
+   one lead in one pass go in one message.
+2. The operator gets a `hermes-ping` only when: no healthy pool exists, the class is `auth`, the breaker opens, the
+   lead, the watcher and the failsafe have all failed, a fence fails, or a tombstoned agent is seen live (IV.J).
+   Pings are **deduplicated by (service, class) per 6 h**, not per episode: a fleet-wide auth failure (a
+   sudo-secretspec outage, the go-accounts catch-all) pings once, listing the count of agents.
 
 ### H. Kill switch
 
@@ -359,22 +517,88 @@ stay the same. The successor's title is the old title with a `(recovered)` suffi
 
 ```toml
 [quota_recovery]
-mode = "observe"          # off | observe | latch | act
+mode = "latch"            # off | observe | latch | act
+act_rungs = []            # rungs allowed in act mode: "0", "1"; empty until the canaries (VI)
 roles = ["worker"]        # roles allowed to act; "lead" needs slice 5
 wait_max_minutes_worker = 30
 wait_max_minutes_lead = 20
+lease_minutes = 10
 max_actions_per_run = 3
 max_actions_per_hour = 6
 ```
 
-`off` stops everything. `observe` classifies and logs. `latch` also writes latches. `act` also fences and
-re-dispatches. A file `<state>/STOP` overrides the config to `off` for an emergency without a commit.
+`off` stops everything. `observe` classifies, logs and notifies. `latch` also writes latches. `act` also recovers,
+only for the rungs in `act_rungs`.
+
+1. **#1678's latch ignores `mode` today:** `ade-progress scan --yes` calls it unconditionally. Slice 2 routes it
+   through `mode`; the shipped default is `latch` so #1678's behaviour does not regress, and `off` or `observe` then
+   stop it too.
+2. **The real emergency switch is the `STOP` file**, `<state>/STOP`, which forces `off` without a commit. It is per
+   host: a fleet stop is one `STOP` file on each host. A `config/ade.toml` change needs a PR (master is PR-only), so it
+   is for planned changes, not emergencies.
 
 ### I. The lead is the one out of quota
 
 The pass does not need the lead: it runs from the host scheduler. It latches and notifies the watcher (III.B.2). A
 worker that finishes while its lead is dead keeps its `.done` and report. The successor lead reads them on takeover.
 Workers of a dead lead are not re-dispatched by the pass unless they died themselves.
+
+### J. Tombstone (H1)
+
+1. **Record.** Before the archive, the episode holder writes `recovery-<dead agent>.json` (kind `quota-recovery`,
+   0600, atomic) in the self-session state directory, beside the `handoff-*.json` ledger: `agent`, `episode`,
+   `generation`, `status` (`fenced`, then `superseded`), `successor`, `at`, `actor`.
+2. **Readers** (slice T):
+   - `ade_send_guard.decide()`: `superseded` redirects to the successor, like a completed handoff; `fenced` refuses,
+     **including a send from the owner** (`owner_proof` is not enough) and `allow_archived`. Only an operator-set
+     `ADE_ALLOW_TOMBSTONED=<full id>` passes, like `ADE_ALLOW_REPLACED_SEND` today.
+   - `bin/ade-revive` refuses either state through the same `decide()` call; `--allow-any` does not override it.
+   - the PATH shim `libexec/agent-bin/paseo` and `claude/hooks/archived_send_gate.py` through `decide()` (a Claude
+     MCP `send_agent_prompt` included);
+   - `bin/ade_lead_succession.py` follows `superseded` like a completed handoff, so chain lookups and `ade-tidy` see
+     the successor;
+   - `bin/ade-net-resume` refuses a tombstoned agent (in addition to its own `superseded` row).
+3. **Paths that cannot read it today, and what covers them:**
+   - usage-auto-resume and session-guard honour `archivedAt`, not the tombstone. Covered by the archive plus the
+     pending-pause check (III.A.8 step 5), as long as nothing un-archives the agent.
+   - The operator's reopen-archived action, a human prompt typed into the archived agent's tab, and a
+     `send_agent_prompt` MCP call from a non-Claude client (no hook) bypass ADE. **Slice 4b** closes them in the
+     daemon: an ADE Paseo plugin that refuses (or immediately re-archives and cancels) an un-archive or prompt of an
+     agent carrying `ade.recovery_episode` while its tombstone is `fenced` or `superseded`, if the plugin API can veto
+     it; otherwise a Paseo fork change (outside this repo: operator yes under order 11, filed upstream under order 8).
+   - Until 4b lands, rung 1 stays off (`act_rungs` without `"1"`). Rung 0 needs neither T nor 4b: it starts no second
+     agent.
+4. **Detection backstop.** Every pass checks each tombstoned agent: if it reads `Archived: false` or `running`, the
+   pass notifies the lead and pings the operator at once. It does not kill it (IV.D). The claim already belongs to the
+   successor, so `ade-git-guard` refuses the revived agent's git writes.
+5. **Lifting.** `ade-quota-recover unfence --episode ID` (the lead or the operator, logged) removes a `fenced`
+   tombstone that has no successor, so the old agent can be revived by hand. A `superseded` tombstone is permanent.
+
+### K. Process fence (H2)
+
+Paseo `error` means the last turn failed, not that the agent's processes exited. A Codex or Pi worker runs long jobs
+with `nohup sh -c '...' &` (dispatch footer rule 10), and Claude Code `run_in_background` shells are children of a
+session that may still be alive. Neither shows in Paseo terminals or `bgrun`.
+
+1. **Find.** After the archive, the fence collects every process of the operator's uid that belongs to the old agent
+   or touches the worktree:
+   - the agent's process tree or session, walked from its pid where the daemon exposes it (verify in slice T);
+   - on Linux, every `/proc/<pid>` whose `cwd` or an open `fd` resolves under the worktree's real path;
+   - on macOS, the same through `proc_pidinfo` (cwd) and `lsof -a -u <uid> +D <worktree>`, each under `timeout`;
+   - Paseo terminals of the agent and `bgrun` jobs for the cwd.
+
+   Excluded, by exact pid only: the Paseo daemon, the pass itself, and indexers named in config
+   (`[quota_recovery].fence_ignore`, for example a file watcher). Anything else counts.
+2. **Quiet period.** No file under the worktree (tracked, untracked, and `.git/HEAD`, refs and index) changes mtime
+   for `fence_quiet_seconds = 120`, and `.git/index.lock` is absent.
+3. **Wait it out.** A found process or a changing tree puts the episode in `fencing`. Later passes re-check. The pass
+   never kills a process.
+4. **Fail closed.** If processes remain or the tree keeps changing after `fence_wait_max_minutes = 30`, or a scan
+   errors, times out, cannot read a `/proc` entry of the operator's uid, or the platform is unsupported, the fence
+   fails: `fence-failed`, the old agent stays archived and tombstoned `fenced`, the lead and the operator are told
+   (pids and `argv[0]` only), and nothing is re-dispatched.
+5. **Tests** (slice T): a fake `nohup` child with its cwd in the worktree blocks; a fake process with an open file
+   there blocks; a writer that stops after 60 s passes after the quiet period; an unreadable scan fails closed.
 
 ## V. In time: before the wall
 
@@ -386,16 +610,16 @@ Workers of a dead lead are not re-dispatched by the pass unless they died themse
 2. Per pool it outputs `remaining`, `burn_per_hour`, `hours_to_empty`, `hours_to_reset` and the binding window.
 3. A pool **hits the wall** when `hours_to_empty < hours_to_reset`. Unknown or stale readings produce no preemptive
    act: only the reactive path (III) runs.
-4. Known invisible caps (IV.B.4) count as a window that resets on the first of the month.
+4. Known invisible caps (IV.B.5) count as a window that resets on the first of the month.
 
 ### B. Thresholds per role
 
 1. **Lead.** Measure the handoff cost: median wall time from `handoff` to `finish` in the self-session records
    (`H`, seeded at 15 minutes until measured). Tier 1 at `hours_to_empty <= 4 H` or `remaining <= conserve`
    (docs/quota-advisory.md: floor x 3): write a rolling checkpoint and stop starting new long work on this pool.
-   Tier 2 at `hours_to_empty <= 2 H` or `remaining <= critical` (floor x 1): self-hand off with `--auto-route`.
-   The lead's own context tier (`context_size_nudge`) and the quota tier feed one decision,
-   `ade-self-session lifecycle`, so a lead never hands off twice for two reasons.
+   Tier 2 at `hours_to_empty <= 2 H` or `remaining <= critical` (floor x 1): self-hand off (III.B.1: `--auto-route`,
+   or `--provider hermes/<model>` for a Hermes lead). The lead's own context tier (`context_size_nudge`) and the quota
+   tier feed one decision, `ade-self-session lifecycle`, so a lead never hands off twice for two reasons.
 2. **Worker.** Tier 1: the lead tells it once to commit work in progress to its own branch and update its report.
    A running worker is not moved preemptively. New dispatches already avoid the pool through the router floors.
 3. **Delivery.** The forecast runs inside the same pass. A tier crossing is one queued message to the lead with the
@@ -420,38 +644,68 @@ Workers of a dead lead are not re-dispatched by the pass unless they died themse
 ## VI. Build plan
 
 Every slice ships behind `mode` (IV.H), uses fake Paseo and fake provider errors only, and never touches a live pool.
+`act` stays off until the gates in the last column pass.
 
 | Slice | What | Files | Tests | Acceptance evidence | Needs |
 |---|---|---|---|---|---|
-| 1 Classifier | one provider-agnostic table (II.B), reset-date parsing, confidence, rule ids; `ade_subagent_stalls` splits `api-error-quota` into `api-quota`, `api-auth`, `api-unknown` | new `bin/ade_quota_classify.py`; `bin/pi_defaults.py` (calls it); `bin/ade_subagent_stalls.py` | fixture per signature in II.B, including the issue #1677 string, a bare 429, an auth 401, a Codex "try again later", a Gemini per-minute vs per-day `QuotaFailure` | all fixtures green; #1678's tests unchanged | **#1678 merged** |
-| 2 Latch v2 | `until`, `rule`, `episode`; all services; expiry; `known_caps` | `bin/pi_defaults.py`, `bin/route_agent.py`, `config/ade.toml`, `docs/pi-defaults.md` | v1 file still reads; malformed blocks all; expiry by fake clock; non-Pi service skipped by `plan` | `route_agent.py plan` JSON names the latched pool under `skipped` | **#1678**, slice 1 |
-| 3 Observe pass | lock, episodes, audit, kill switch, lead notice; hooked into `ade-agent-sweep` and the Linux `ade-progress` timer | new `bin/ade-quota-recover`, `bin/ade_quota_recover.py`; `bin/ade-agent-sweep`; `bin/ade-progress` | two passes, one notice; lock contention; `STOP` file; audit has no raw text | one week of `observe` logs on vps-hub and mac | slices 1, 2 |
-| 4 Worker re-dispatch | brief in receipt; fence; worktree patch; `recover-transfer`; net-resume `superseded`; `ade-worker-run` with preamble; bounds | `bin/ade-worker-run`, `bin/ade_no_report.py`, `bin/ade_claims.py`, `bin/ade-net-resume`, `bin/ade_quota_recover.py` | fake daemon: error then fence then launch; fence failure stops; second death escalates; live process blocks; no healthy pool escalates | one operator-approved canary on a throwaway slice with an injected 402 | slice 3 |
-| 5 Lead and watcher | rolling checkpoint; non-Pi first-turn adapters; dead-predecessor handoff by the watcher; worker repoint; watcher pool diversity | `bin/ade_self_session.py`, `docs/self-session.md`, `skills/watch/SKILL.md`, `bin/load-watch` | fake runner: dead Claude lead to Codex successor with first-turn proof; Hermes to Hermes; both dead pings | canary on a scratch lead chain | slice 3, decision 2 |
-| 6 In-time forecast | burn rate, tiers, lifecycle trigger, worker checkpoint notice, no-thrash rules | new `bin/ade_quota_forecast.py`; `bin/quota_signals.py`; `bin/ade_quota_recover.py`; `bin/ade_self_session.py` | V.D fixtures | forecast lines in the pass log match aiuse within one sample for a week | slice 3 |
+| 1 Classifier | one provider-agnostic table (II.B), reset-date parsing, confidence, rule ids; covers the #1678 gaps (400 credit balance, workspace variant); `ade_subagent_stalls` keeps class `api-error-quota` and adds a `subclass` field (`quota`, `auth`, `unknown`) | new `bin/ade_quota_classify.py`; `bin/pi_defaults.py` (calls it); `bin/ade_subagent_stalls.py`; `docs/subagent-stalls.md` (`:122`); the AGENTS.md subagent-stalls row | fixture per signature in II.B, including the issue #1677 string, the 400 credit-balance and workspace-variant envelopes, a bare 429, an auth 401, a Codex "try again later", a Gemini per-minute vs per-day `QuotaFailure`; `tests/test_subagent_stalls.py:924-927` unchanged | all fixtures green; #1678's tests unchanged | **#1678 merged** |
+| 2 Latch v2 | `until`, `rule`, `episode`; all services; expiry; `known_caps`; #1678's latch under `mode`; no whole-service latch from a bare model (#1679) | `bin/pi_defaults.py`, `bin/route_agent.py`, `bin/ade-progress`, `config/ade.toml`, `docs/pi-defaults.md` | v1 file still reads; malformed blocks all; expiry by fake clock; non-Pi service skipped by `plan`; `mode = off` writes no latch | `route_agent.py plan` JSON names the latched pool under `skipped` | slice 1; #1679 fixed here or before |
+| 3 Observe pass | own sweep step and Linux job; host lock; episodes and episode lock CLI (`claim`, `renew`, `precheck`, `takeover`, `release`); resumer coverage read (II.D); audit; kill switch; deduped notices | new `bin/ade-quota-recover`, `bin/ade_quota_recover.py`; `bin/ade-agent-sweep`; `config/ade.toml` (job row) | two passes, one notice; host-lock and episode-lock contention; lease expiry and takeover by fake clock; stale generation refused; `STOP` file; uncovered pool re-routes; audit has no raw text | one week of `observe` logs on vps-hub and mac | slices 1, 2 |
+| T Tombstone and fence | `recovery-<agent>.json`; readers in the send guard, `ade-revive`, the shim and hook, the succession ledger, `ade-net-resume`; session-guard pending-pause read; the process fence (IV.K); `unfence` | `bin/ade_send_guard.py`, `bin/ade-revive`, `bin/ade_lead_succession.py`, `bin/ade-net-resume`, `claude/hooks/archived_send_gate.py`, `bin/ade_quota_recover.py`, `docs/archived-send-guard.md` | owner send to a `fenced` agent refused, to a `superseded` one redirected; `ade-revive --allow-any` refused; fake `nohup` and open-file processes block; quiet period; unreadable scan fails closed | fixtures green; a manual tombstone on a scratch agent refuses its lead's send | slice 3 (may build in parallel; touches no file of 1, 2) |
+| 4 Worker recovery | receipt inputs (III.A.7); rung 0 through `paseo-set-model` (verify it on an `error` agent); rung 1 with `ade-worker-run --recover-from`; worktree patch; `recover-transfer`; net-resume `superseded`; local workspace kinds only; chain bound | `bin/ade-worker-run`, `bin/ade_no_report.py`, `bin/ade_claims.py`, `bin/ade-net-resume`, `bin/ade_quota_recover.py` | fake daemon: rung 0 switch then continue; `set` refused falls to rung 1; missing receipt input notifies only; fence failure stops; second death escalates; recovery mode reuses report and `.done` and always writes a receipt; `worktree` workspace refused | rung 0: one operator-approved canary (a throwaway Pi slice with an injected 402), then `act_rungs = ["0"]`; rung 1: a second canary after 4b | slice 3, slice T |
+| 4b Daemon-side guard | refuse or reverse an un-archive or prompt of a tombstoned agent inside the daemon (IV.J.3) | an ADE Paseo plugin under `plugins/`, else a Paseo fork change (operator yes, order 11; upstream, order 8) | un-archive through the UI action and an MCP send are refused or re-archived on a scratch agent | live check on one host | slice T |
+| 5 Lead and watcher | rolling checkpoint; non-Pi first-turn adapters; Hermes explicit provider; episode flags; service mode; watcher claim flow; worker repoint; watcher pool diversity | `bin/ade_self_session.py`, `docs/self-session.md`, `skills/watch/SKILL.md`, `bin/load-watch` | fake runner: dead Claude lead to Codex successor with first-turn proof; Hermes to Hermes by `hermes-chain`; watcher claims and launches; watcher stalls, pass takes over and adopts the labelled successor; both dead pings | canary on a scratch lead chain, then `roles` gains `"lead"` | slices 3, T, 4b |
+| 6 In-time forecast | burn rate, tiers, worker checkpoint notice, no-thrash rules; then the lead tiers through `lifecycle` | new `bin/ade_quota_forecast.py`; `bin/quota_signals.py`; `bin/ade_quota_recover.py`; then `bin/ade_self_session.py` | V.D fixtures | forecast lines in the pass log match aiuse within one sample for a week | slice 3 for the forecast and worker notices; **slice 5** for the lead tiers (rolling checkpoint) |
 
-Slices 1 and 2 depend on #1678. Slices 5 and 6 can run in parallel after slice 3.
+Order: 1, 2, 3 in sequence after #1678; T beside 3; 4 after 3 and T; 4b after T; 5 after 4b. Slice 6 ships its
+forecast and worker parts after 3, and its lead part only after 5: both edit `bin/ade_self_session.py`, a merge
+hot spot (docs/parallel-dev.md), so they never run in parallel.
 
-## VII. Open decisions for the operator
+## VII. Operator rulings (2026-12-19)
 
-1. **May the pass fence and re-dispatch a dead worker with no lead ack?** Recommended: yes, for workers, once slice 4
-   has its canary. The lead is told and can stop it with `mode`. This is what Carried 70 asked for.
-2. **Who recovers a dead lead?** Recommended: the standing watcher agent runs the cross-agent handoff. The scheduled
-   pass only detects. The alternative, a service identity for the script, adds an actor with no session to audit.
-3. **Wait or re-route for a short window?** Recommended: wait when the reset is within 30 minutes for a worker and
-   20 for a lead; re-route otherwise. `spend-cap` and `balance` always re-route.
-4. **Cross-family re-route for judgment, frontier and security slices?** Recommended: allowed only to a pool at the
-   kind's quality floor (docs/model-routing.md), in the order Carried 156 sets. Otherwise queue and notify. Never a
-   pool below the floor.
+1. **Worker recovery without a lead ack: yes, after a canary.** Automatic for workers once slice 4 has passed one
+   operator-approved canary (a throwaway slice with an injected 402). Until then the pass observes and notifies only.
+   The lead is told and can stop it with `mode`. In this design the canary gates each rung separately (VI, slice 4),
+   and rung 1 also waits for slices T and 4b.
+2. **Dead lead recovery: both, one as the other's failsafe.** Primary: the standing watcher runs the cross-agent
+   `ade-self-session handoff`. Failsafe: the scheduled pass launches the successor itself only if no watcher has
+   claimed the episode within 10 minutes of detection, or the watcher's claim lease (10 minutes, renewed while it
+   works) has expired with no successor proven. Race avoidance: one per-episode lock record (atomic create, owner,
+   lease expiry); only the holder acts; the successor launch is idempotent on the episode id (label
+   `ade.recovery_episode=<id>`, checked before launch); a takeover only after lease expiry, re-checking that no
+   successor with that label exists; first-real-turn proof closes the episode. Designed in III.B.2 and IV.A.4, and
+   bound to the tombstone in IV.J.
+3. **Short rolling window:** wait if the reset is within 30 minutes for a worker or 20 minutes for a lead, otherwise
+   re-route. `spend-cap` and `balance` always re-route. II.D adds: wait only where a verified resumer covers the pool.
+4. **Cross-family re-route for judgment, frontier and security-review:** only to a pool at the kind's quality floor
+   (docs/model-routing.md), in Carried 156 order; otherwise queue and notify; never below the floor (IV.C).
+
+**Standing rules this design departs from, by name.** The rulings authorize recovery without a person; these are the
+specific rules the scripted pass then does not follow, and why.
+
+1. **AGENTS.md order 15** allows lifecycle archiving "only from a top-level lead session", after the skills/tidy §G
+   preconditions (a `DONE` report, `.done`, handling proof), and never of a LEAD. Rung 1 archives a dead worker, and
+   the lead path archives a dead lead, from the scheduled pass, with no `DONE` report. Why: an agent dead on a capped
+   pool can neither finish nor be resumed, and `archivedAt` is the only state the daemon resumers honour (I.C.4), so
+   without the archive a reset would resume it beside its successor. Kept from order 15: no running process (IV.K), no
+   pending card, local workspace kinds only, the worktree and all work preserved. The lead archive is a consequence of
+   ruling 2 that the slice 5 canary puts in front of the operator explicitly.
+2. **`~/CLAUDE.md` item 9** says resume before relaunch. Rung 1 relaunches. Why: resuming on the capped pool fails by
+   construction. Rung 0 is the resume path and runs first wherever the provider allows a same-agent model switch; rung 1
+   runs only when it does not, and the successor gets the predecessor's worktree, report and transcript tail, so no
+   paid work is discarded.
 
 ## VIII. Sources
 
 Prior art / docs checked: WebSearch (built-in Google not available in this runtime; Firecrawl down per memory,
 2026-12-19) for the Anthropic spend-limit error (platform.claude.com/docs/en/api/errors: 400 `invalid_request_error`
 "You have reached your specified API usage limits", Claude Code workspace may return 429; tier cap 429
-`enforced_spend_limit_reached`), Codex "You've hit your usage limit" (community.openai.com reports, with "try again
-later" and timestamped variants, and false positives against `/status`), Gemini 429 `RESOURCE_EXHAUSTED` and
-`RetryInfo` (ai.google.dev troubleshooting, discuss.ai.google.dev reports of misleading `retryDelay`), and LiteLLM
-router cooldowns and fallbacks (docs.litellm.ai reliability: per-deployment cooldown, `allowed_fails_policy` per
-error type). Local: the files cited above, PR #1678 diff, issue #1677 (author `djbclark`), and a live
-`session_guard_status` read on vps-hub.
+`enforced_spend_limit_reached`), the Anthropic "credit balance is too low" error (reported as HTTP 400
+`invalid_request_error` in Claude Code issue reports; an Anthropic SDK issue debates 400 vs 402), Codex "You've hit
+your usage limit" (community.openai.com reports, with "try again later" and timestamped variants, and false positives
+against `/status`), Gemini 429 `RESOURCE_EXHAUSTED` and `RetryInfo` (ai.google.dev troubleshooting,
+discuss.ai.google.dev reports of misleading `retryDelay`), and LiteLLM router cooldowns and fallbacks
+(docs.litellm.ai reliability: per-deployment cooldown, `allowed_fails_policy` per error type). Local: the files cited
+above, the PR #1678 diff, issues #1677 and #1679 (author `djbclark`), the adversary review of PR #1683 at `057d2ddf`,
+the Paseo plugin sources of usage-auto-resume, paseo-session-guard, session-recovery and reopen-archived on vps-hub,
+and a live `session_guard_status` read on vps-hub.
