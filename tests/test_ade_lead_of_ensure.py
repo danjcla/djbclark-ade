@@ -5,6 +5,7 @@ Paseo is stubbed everywhere: no real `paseo run`, no real `paseo send`, no route
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -435,6 +436,8 @@ def test_the_shipped_lead_launch_table_allows_vps_hub_only(tmp_path):
     '["big mac"]',        # not a plain token
     '["local"]',          # a placeholder, no host
     '["vps-hub", 1]',      # not a string
+    '["bigmac", "vps-hub"]',  # two hosts: Hermes runs on exactly one (hard flip, never dual-run)
+    '["vps-hub", "vps-hub"]',  # a duplicate is still more than one item
 ])
 def test_missing_or_malformed_hosts_fails_closed(tmp_path, hosts):
     root, home = _config_root(tmp_path, LAUNCH_BODY + (f"hosts = {hosts}\n" if hosts is not None else ""))
@@ -451,6 +454,35 @@ def test_schema_rejects_empty_lead_hosts_before_launch_validation(tmp_path):
     root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = []\n')
     with pytest.raises(ade_config.ConfigError, match=r'lead_launch.hosts: array has too few items'):
         ade_config.load_effective(root=root, home=home, domains={'routing'}, environ={})
+
+
+def test_schema_rejects_two_lead_hosts_before_launch_validation(tmp_path):
+    import ade_config
+
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["bigmac", "vps-hub"]\n')
+    with pytest.raises(ade_config.ConfigError, match=r'lead_launch.hosts: array has too many items'):
+        ade_config.load_effective(root=root, home=home, domains={'routing'}, environ={})
+
+
+def test_runtime_rejects_two_lead_hosts_even_if_schema_is_bypassed(tmp_path, monkeypatch):
+    # Defense in depth: even if a schema change dropped maxItems, the loader itself refuses a two-host list, so
+    # check_hermes_host never allows both the old and the new Hermes host.
+    import ade_config
+
+    root, home = _config_root(tmp_path, LAUNCH_BODY + 'hosts = ["vps-hub"]\n')
+    real = ade_config.load_effective
+
+    def two_hosts(*args, **kwargs):
+        eff = real(*args, **kwargs)
+        eff.data["lead_launch"]["hosts"] = ["bigmac", "vps-hub"]
+        return eff
+    monkeypatch.setattr(ade_config, "load_effective", two_hosts)
+    for fn in (lead_of.load_lead_hosts, lead_of.load_lead_launch):
+        with pytest.raises(lead_of.EnsureError, match="exactly one short lowercase host"):
+            fn({"HOME": str(home)}, root=root, home=home)
+    for target in ("bigmac", "vps-hub"):
+        with pytest.raises(lead_of.EnsureError, match="no lead opened"):
+            lead_of.check_hermes_host("hermes", target, env={"HOME": str(home)}, root=root, home=home)
 
 
 def test_lead_launch_ignores_routing_policy_and_local_config(tmp_path):
@@ -1193,3 +1225,23 @@ def test_shipped_pilot_inherits_lead_model(tmp_path):
     flags = lead_of.plan_lead_launch("djbclark-ade", cwd="/c", lead_hint=A, env={"HOME": str(tmp_path)})
     assert flags[:2] == ["--provider", "hermes-djbclark-ade/anthropic:claude-opus-5-5"]
     assert "--mode" not in flags
+
+
+# Current-tense docs must name the Hermes host through `[lead_launch].hosts`, never hardcode the pre-migration
+# host (2026-12-19 bigmac -> vps-hub migration, #1655). Dated research snapshots and history are exempt.
+_CURRENT_HERMES_DOCS = (
+    "AGENTS.md",
+    "agents/README.md",
+    "docs/archived-send-guard.md",
+    "docs/hermes-lead-profiles.md",
+    "docs/mcp-servers.md",
+    "docs/model-routing.md",
+    "skills/self-handoff/SKILL.md",
+)
+_STALE_HERMES_HOST_CLAIM = re.compile(r"Hermes runs on `?bigmac|runs on the Hermes host \(`bigmac`\)", re.IGNORECASE)
+
+
+@pytest.mark.parametrize("rel", _CURRENT_HERMES_DOCS)
+def test_current_docs_do_not_hardcode_the_old_hermes_host(rel):
+    text = (ROOT / rel).read_text(encoding="utf-8")
+    assert not _STALE_HERMES_HOST_CLAIM.search(text), f"{rel} still says Hermes runs on bigmac"

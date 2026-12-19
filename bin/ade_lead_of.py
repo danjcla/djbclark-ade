@@ -2056,10 +2056,11 @@ def _lead_launch_table(env: Mapping[str, str] | None, root: Path | None, home: P
         raise EnsureError(f"[lead_launch] is malformed (bad or missing {bad}, unknown {unknown}); "
                           f"each of {list(LEAD_LAUNCH_KEYS)} must be a non-empty plain string; no lead opened")
     hosts = table.get("hosts")
-    if not (isinstance(hosts, list) and hosts and all(isinstance(h, str) and LEAD_HOST_RE.fullmatch(h)
-                                                      and h not in _UNRESOLVED_HOSTS for h in hosts)):
-        raise EnsureError("[lead_launch].hosts is missing or malformed; it must be a non-empty list of short lowercase host "
-                          "names (operator 2026-12-13: Hermes leads run on the one listed host only); no lead opened")
+    if not (isinstance(hosts, list) and len(hosts) == 1 and all(isinstance(h, str) and LEAD_HOST_RE.fullmatch(h)
+                                                                 and h not in _UNRESOLVED_HOSTS for h in hosts)):
+        raise EnsureError("[lead_launch].hosts is missing or malformed; it must list exactly one short lowercase host "
+                          "name (operator 2026-12-13: Hermes runs on one host only, a hard flip, never dual-run); "
+                          "no lead opened")
     return table
 
 
