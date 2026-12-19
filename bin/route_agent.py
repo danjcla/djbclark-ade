@@ -1101,7 +1101,7 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
             return f"{svc.name}: only for {names} (repo scope, operator 2026-11-02) and the cwd's repository is unknown: refused"
         if scope_repo.lower() not in scope.repos:
             return f"{svc.name}: only for {names} (repo scope, operator 2026-11-02), not {scope_repo}"
-        if scope.min_headroom > 0:
+        if scope.min_headroom > 0 and not (quota or {}).get(svc.name, {}).get("pi_account_block"):
             left = (quota or {}).get(svc.name, {}).get("remaining")
             if isinstance(left, bool) or not isinstance(left, (int, float)):
                 return f"{svc.name}: repo-scope floor {scope.min_headroom:g}% with no reading: refused"
@@ -1123,6 +1123,8 @@ def candidate_block(svc: Service, quota: dict[str, Any] | None, scope_repo: str 
         off = pi_unaccepted_services(role=role) if pi_unaccepted is None else pi_unaccepted
         if svc.name in off:
             return f"{svc.name}: Pi pool not accepted for automatic routing (config/pi-pool-acceptance.toml)"
+        if reason := (quota or {}).get(svc.name, {}).get("pi_account_block"):
+            return f"{svc.name}: {reason}"
     return None
 
 
@@ -1433,7 +1435,9 @@ def _folds_as_accounts(seen: list[tuple[str | None, Any]], who: tuple[str | None
 
 
 # per-account metadata an aiuse row attaches to its pool entry (`_providers_from_available`); `_merge_pool` keeps it across a fold
-ACCOUNT_FIELDS = ("account", "floor_percent", "headroom_above_floor_percent", "monthly_price", "other_accounts")
+PI_ACCOUNT_POOLS = {"clinepass": "clinepass", "go": "opencode-go"}
+
+ACCOUNT_FIELDS = ("pi_account_readings", "account", "floor_percent", "headroom_above_floor_percent", "monthly_price", "other_accounts")
 
 
 def _entry_own_age(entry: dict[str, Any]) -> float | None:
@@ -1532,6 +1536,24 @@ def _tighter(a: float | None, b: float | None) -> float | None:
     return min(vals) if vals else None
 
 
+def _tighten_pi_accounts(info: dict[str, Any], cap: dict[str, Any]) -> None:
+    """Apply a reading shared by the pool without conflating individual account quotas."""
+    readings = info.get("pi_account_readings")
+    if not readings:
+        return
+    windows = cap.get("windows") or {}
+    tightened = {}
+    for account, reading in readings.items():
+        adjusted = dict(reading)
+        if reading.get("remaining") is not None:
+            adjusted["remaining"] = _tighter(reading["remaining"], cap.get("remaining"))
+        # Preserve unknown windows from either source. A shared reading cannot
+        # fill in account-specific data that the collector could not measure.
+        adjusted["windows"] = _merge_windows(reading.get("windows"), windows)
+        tightened[account] = adjusted
+    info["pi_account_readings"] = tightened
+
+
 def _providers_from_available(rows: list[Any], age: float | None, *, claude_account: str | None = None) -> dict[str, Any]:
     """Fold `aiuse --available --json` rows into per-service pools.
 
@@ -1543,6 +1565,7 @@ def _providers_from_available(rows: list[Any], age: float | None, *, claude_acco
     row's `remaining`, never loosen it. Malformed rows raise (the caller falls back)."""
     pools: dict[str, Any] = {}
     rows, other_claude = _active_claude_rows(rows, claude_account or active_claude_account())
+    pi_readings: dict[str, dict[str, Any]] = {}
     foreign: list[tuple[str, float]] = []
     errored: set[str] = set()                       # providers with an error row: an account whose quota is unknown
     key_provider: dict[str, str] = {}               # pool key -> the provider whose rows built it
@@ -1665,16 +1688,26 @@ def _providers_from_available(rows: list[Any], age: float | None, *, claude_acco
             who = _aiuse_identity(row, family)
             _merge_pool(pools, key, entry, accounts=_folds_as_accounts(seen.setdefault(key, []), who))
             seen[key].append(who)
+            account = entry["account"]
+            if (key in PI_ACCOUNT_POOLS.values() and account and not stale
+                    and row.get("requires_operator_approval") is not True):
+                readings = pi_readings.setdefault(key, {})
+                _merge_pool(readings, account, entry)
+    for key, readings in pi_readings.items():
+        pools[key] = dict(pools[key], pi_account_readings=readings)
     for fkey, rem in foreign:
         cur = pools.get(fkey)
-        if cur is not None and cur.get("remaining") is not None and rem < cur["remaining"]:
-            cur["remaining"] = rem
+        if cur is not None:
+            _tighten_pi_accounts(cur, {"remaining": rem})
+            if cur.get("remaining") is not None and rem < cur["remaining"]:
+                cur["remaining"] = rem
     if other_claude and "claude" in pools:
         pools["claude"]["other_accounts"] = other_claude      # information only: a default launch cannot use them
     for key, entry in pools.items():
         if key_provider.get(key) in errored:
             # the error row's pool family is unknown, so every pool its provider built stays unknown for the plenty gate
             entry["windows"] = {**entry["windows"], UNMEASURED_WINDOW: None}
+            _tighten_pi_accounts(entry, {"windows": {UNMEASURED_WINDOW: None}})
     return pools
 
 
@@ -2462,12 +2495,14 @@ def _fold_paseo(providers: dict[str, Any], paseo: dict[str, Any]) -> None:
                 if UNMEASURED_WINDOW in (entry.get("windows") or {}):
                     # Paseo read several accounts and one could not be measured: that holds for the aiuse reading too
                     prior["windows"] = {**(prior.get("windows") or {}), UNMEASURED_WINDOW: None}
+                    _tighten_pi_accounts(prior, {"windows": {UNMEASURED_WINDOW: None}})
             continue
         if prior is None or prior.get("unknown"):
             providers[key] = {k: v for k, v in entry.items() if k != "unknown"}
             QuotaSource.pools[key] = "paseo"
             continue
         _merge_pool(providers, key, entry)
+        _tighten_pi_accounts(providers[key], entry)
         QuotaSource.pools[key] = f"{QuotaSource.pools.get(key) or QuotaSource.kind}+paseo"
 
 
@@ -3313,18 +3348,27 @@ def subtract_reservations(quota: dict[str, Any], rows: list[dict[str, Any]]) -> 
             info = out.get(name)
             if not isinstance(info, dict):
                 continue
-            if info.get("remaining") is not None:
-                info["remaining"] = max(0.0, float(info["remaining"]) - est)
-            wins = info.get("windows")
-            if isinstance(wins, dict):
-                info["windows"] = {k: (None if v is None else max(0.0, float(v) - est)) for k, v in wins.items()}
-            subs = info.get("sublimits")
-            if isinstance(subs, dict):
-                info["sublimits"] = {
-                    k: (max(0.0, float(v) - est) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
-                    for k, v in subs.items()
-                }
+            _debit_reading(info, est)
+            if readings := info.get("pi_account_readings"):
+                # The Go alias and its parent can share the original readings.
+                info["pi_account_readings"] = {account: dict(reading) for account, reading in readings.items()}
+                for reading in info["pi_account_readings"].values():
+                    _debit_reading(reading, est)
     return out
+
+
+def _debit_reading(info: dict[str, Any], est: float) -> None:
+    if info.get("remaining") is not None:
+        info["remaining"] = max(0.0, float(info["remaining"]) - est)
+    wins = info.get("windows")
+    if isinstance(wins, dict):
+        info["windows"] = {k: (None if v is None else max(0.0, float(v) - est)) for k, v in wins.items()}
+    subs = info.get("sublimits")
+    if isinstance(subs, dict):
+        info["sublimits"] = {
+            k: (max(0.0, float(v) - est) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+            for k, v in subs.items()
+        }
 
 
 _CLAUDE_ACCOUNT_PROFILES_CACHE: set[str] | None = None
@@ -4007,6 +4051,61 @@ class Choice:
 # DISPATCH_EXTRA comes from [dispatch].extra in config/routing.toml.
 
 
+def _bound_pi_account(svc: Service, kind: str, info: dict[str, Any], *,
+                     min_headroom: float, repo: str | None,
+                     available_models: set[str] | None = None) -> dict[str, Any]:
+    """Select a measured account that can fund this exact Pi model."""
+    mappings = (POLICY.get("routing") or {}).get("account_providers") or {}
+    providers = mappings.get(svc.name) if isinstance(mappings, dict) else None
+    spec = svc.models.get(kind, "")
+    reason = "no bindable Pi account with measured headroom above its floor"
+    if not isinstance(providers, dict) or not spec.partition("/")[2] or info.get("excluded"):
+        return dict(info, pi_account_block=reason)
+    scope = REPO_SCOPED.get(svc.name)
+    floor = max(min_headroom, scope.min_headroom if scope else 0)
+    candidates = []
+    shortfalls = []
+    for account, reading in (info.get("pi_account_readings") or {}).items():
+        provider = providers.get(account)
+        if not isinstance(provider, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", provider):
+            continue
+        if provider == PI_ACCOUNT_POOLS[svc.name] and account != "primary":
+            continue
+        left = _pct(plenty_remaining(reading))
+        if left is None:
+            continue
+        bound = dict(reading, pi_account_provider=provider)
+        model = suggest_model(svc, kind, bound).split()[0]
+        if pi_excluded(model) or (available_models is not None and model not in available_models):
+            continue
+        required = max(floor, svc.reserve_floor, reading.get("floor_percent") or 0)
+        if left < required:
+            shortfalls.append((left, provider, required))
+            continue
+        if left > 0 and pool_fits(svc, kind, bound, min_headroom=floor, repo=repo):
+            candidates.append((left, provider, bound))
+    if candidates:
+        return max(candidates, key=lambda row: row[:2])[2]
+    if shortfalls:
+        left, provider, required = max(shortfalls)
+        reason += f" ({provider} has {left:g}% left, below its {required:g}% floor)"
+    return dict(info, pi_account_block=reason)
+
+
+def _pi_routing_quota(services: list[Service], kind: str, quota: dict[str, Any], *,
+                      min_headroom: float, repo: str | None,
+                      available_models: set[str] | None = None) -> dict[str, Any]:
+    """Give scoring, floor checks and model selection the same account reading."""
+    out = dict(quota)
+    for svc in services:
+        if svc.acp_agent != "pi" or svc.name not in PI_ACCOUNT_POOLS or not svc.models.get(kind):
+            continue
+        info = quota.get(svc.name) or quota.get(PI_ACCOUNT_POOLS[svc.name]) or {}
+        out[svc.name] = _bound_pi_account(svc, kind, info, min_headroom=min_headroom, repo=repo,
+                                          available_models=available_models)
+    return out
+
+
 def suggest_model(svc: Service, kind: str, info: dict[str, Any]) -> str:
     """The model/effort to pass for `kind` on `svc`, from its profile.
 
@@ -4014,6 +4113,9 @@ def suggest_model(svc: Service, kind: str, info: dict[str, Any]) -> str:
     should wait, not automatically degrade"): while claude's Fable sublimit is short `route` does not offer claude for
     `frontier` at all (`fable_short`), so this never substitutes Opus for Fable."""
     model = svc.models.get(kind, "")
+    if svc.acp_agent == "pi" and svc.name in PI_ACCOUNT_POOLS:
+        provider = info.get("pi_account_provider")
+        model = provider + "/" + model.partition("/")[2] if provider and model else ""
     if svc.name == "opencode-go" and model:
         from go_model_policy import classification
         if classification(model.split()[0]) != "routine":
@@ -4597,7 +4699,7 @@ def pool_usable(svc: Service, kind: str, quota: dict[str, Any], *, min_headroom:
     not ready, below a frontier floor, or the pool's tightest window not fitting the slice
     (`pool_fits`). A pool with no reading is usable unless it is a reserve or a fallback (fail closed)."""
     info = (quota or {}).get(svc.name) or {}
-    if not svc.eligible(kind, quota) or not service_ready(svc):
+    if info.get("pi_account_block") or not svc.eligible(kind, quota) or not service_ready(svc):
         return False
     if _is_named_claude_profile(svc.acp_agent) and (
         _named_claude_block(svc, info) or (kind == "frontier" and _named_claude_frontier_block(svc, info, check_floor=False))
@@ -4690,7 +4792,7 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
           repo: str | None = None,
           avoid: frozenset[str] | set[str] = frozenset(), need_profile: bool = True,
           scope_repo: str | None = None, role: str | None = None,
-          account_pool: str | None = None) -> Choice | None:
+          account_pool: str | None = None, pi_models: set[str] | None = None) -> Choice | None:
     """Choose a service for `kind`, preferring idle paid capacity for bulk.
 
     A pool with no model profile for `kind` (`models[kind]`) is passed over (rt-bulk: its dispatch line would carry a
@@ -4716,6 +4818,9 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         raise ValueError(f"kind must be one of {KINDS}")
     quota = {} if quota is None else quota
     services = [s for s in discover(quota) if account_pool is None or s.name == account_pool]
+    original_quota = quota
+    quota = _pi_routing_quota(services, kind, quota, min_headroom=min_headroom, repo=repo,
+                              available_models=pi_models)
     role_allowed = role_allowed_pools(role)
     barred = _barred(services, quota, scope_repo, role=role)
     excluded = set(exclude) | shared_pool_peers(exclude_pools, _known_services(quota))
@@ -4731,10 +4836,12 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
     missing_profile = False
     profiled = False                       # some pool that can take `kind` has a model profile (headroom aside)
     for svc in services:
-        if not svc.eligible(kind, quota, role_allowed=role_allowed):
-            continue
         if svc.name in barred:
-            barred_list.append(barred[svc.name])   # never_route, repo scope or Pi acceptance: no candidate, does not make the kind "profiled"
+            if svc.eligible(kind, quota, role_allowed=role_allowed,
+                            any_headroom=bool(quota.get(svc.name, {}).get("pi_account_block"))):
+                barred_list.append(barred[svc.name])
+            continue
+        if not svc.eligible(kind, quota, role_allowed=role_allowed):
             continue
         if svc.name in keeper_blocked:
             continue
@@ -4822,9 +4929,10 @@ def route(kind: str, *, quota: dict[str, Any] | None = None,
         if need_profile and missing_profile and not profiled:
             # NO pool that can take the kind has a profile: an unprofiled one stays reachable, placeholder and warning intact.
             # A profiled pool that is merely full queues the slice instead (a placeholder line would only be blocked)
-            return route(kind, quota=quota, min_headroom=min_headroom, exclude=exclude,
+            return route(kind, quota=original_quota, min_headroom=min_headroom, exclude=exclude,
                          exclude_pools=exclude_pools, repo=repo, avoid=avoid,
-                         need_profile=False, scope_repo=scope_repo, role=role, account_pool=account_pool)
+                         need_profile=False, scope_repo=scope_repo, role=role, account_pool=account_pool,
+                         pi_models=pi_models)
         return None
     # A `fallback_after` pool sorts behind every candidate it sits behind, whatever the scores say: ordering is structural, not
     # a tie of rank + pressure + penalties (Codex review of PR 224, round 6). The pool must be in `scored`, i.e. take the kind now.
@@ -4871,12 +4979,18 @@ def _barred(services: list[Service], quota: dict[str, Any], scope_repo: str | No
             if (why := candidate_block(s, quota, scope_repo, pi_unaccepted=pi_off, role=role, role_allowed=r_allowed)) is not None}
 
 
-def barred_notes(kind: str, quota: dict[str, Any] | None, scope_repo: str | None, *, role: str | None = None) -> list[str]:
-    """The refusals `route` would name in `Choice.barred` for `kind`: pools that can take it but are barred. For a slice that
-    found no pool at all, where there is no Choice to carry them."""
-    quota = quota or {}
-    barred = _barred(list(discover(quota)), quota, scope_repo, role=role)
-    return [barred[s.name] for s in discover(quota) if s.name in barred and s.eligible(kind, quota)]
+def barred_notes(kind: str, quota: dict[str, Any] | None, scope_repo: str | None, *,
+                 role: str | None = None, min_headroom: float = 15.0,
+                 repo: str | None = None, pi_models: set[str] | None = None) -> list[str]:
+    """The refusals that a choice would carry when no service can be selected."""
+    services = list(discover(quota or {}))
+    quota = _pi_routing_quota(services, kind, quota or {}, min_headroom=min_headroom, repo=repo,
+                              available_models=pi_models)
+    barred = _barred(services, quota, scope_repo, role=role)
+    allowed = role_allowed_pools(role)
+    return [barred[s.name] for s in services if s.name in barred
+            and s.eligible(kind, quota, role_allowed=allowed,
+                           any_headroom=bool(quota.get(s.name, {}).get("pi_account_block")))]
 
 
 @dataclass
@@ -4893,9 +5007,10 @@ class WaveQuota:
             if position >= index:
                 break
             quota = subtract_reservations(quota, [row])
-        info = quota.get(svc.name) or {}
+        routing_quota = _pi_routing_quota([svc], kind, quota, min_headroom=min_headroom, repo=repo)
+        info = routing_quota.get(svc.name) or {}
         estimate = wave_estimate(svc, kind, info, repo)
-        if not pool_usable(svc, kind, quota, min_headroom=min_headroom, repo=repo):
+        if not pool_usable(svc, kind, routing_quota, min_headroom=min_headroom, repo=repo):
             return None
         if kind == "frontier" and (plenty_remaining(info) is None or not frontier_estimate_fits(svc, info, estimate)):
             return None
@@ -4907,13 +5022,14 @@ class WaveQuota:
                 continue
             if row["pool"] in peers:
                 later = row["service"]
-                if not pool_usable(later, row["kind"], quota, min_headroom=min_headroom, repo=repo):
+                later_quota = _pi_routing_quota([later], row["kind"], quota, min_headroom=min_headroom, repo=repo)
+                if not pool_usable(later, row["kind"], later_quota, min_headroom=min_headroom, repo=repo):
                     return None
                 if row["kind"] == "frontier" and not frontier_estimate_fits(
                         later, quota.get(later.name) or {}, row["estimate_pct"]):
                     return None
             quota = subtract_reservations(quota, [row])
-        return debit
+        return dict(debit, info=info)
 
 
 def frontier_estimate_fits(svc: Service, info: dict[str, Any], estimate: float | None) -> bool:
@@ -5057,6 +5173,8 @@ def plan(kinds: list[str], *, quota: dict[str, Any] | None = None,
         if choice is not None:
             svc = choice.service
             info = (quota or {}).get(svc.name) or {}
+            if svc.acp_agent == "pi" and svc.name in PI_ACCOUNT_POOLS:
+                info = {**info, "remaining": choice.remaining}
             estimate = wave_estimate(svc, kind, info, repo)
             if estimate is not None or wave_quota is not None:
                 debit = {"pool": svc.name, "estimate_pct": estimate or 0.0, "kind": kind, "service": svc}
@@ -5849,6 +5967,7 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
                         "dispatch_warnings": c.dispatch_warnings if c else [],
                         "remaining": c.remaining if c else None,
                         "refused": refusal,
+                        "barred": c.barred if c else barred_notes(k, quota, scope_repo, min_headroom=args.min_headroom, repo=repo),
                         "why": refusal or (c.why if c else unrouted_why(k, quota, skip))}
                        for k, c, refusal in result["rows"]]}, indent=1))
     else:
@@ -6618,7 +6737,7 @@ def main(argv: list[str] | None = None) -> int:
                     cands.append({
                         "service": alt_svc.name,
                         "provider": alt_svc.acp_agent,
-                        "model": suggest_model(alt_svc, k, quota.get(alt_svc.name) or {}),
+                        "model": suggest_model(alt_svc, k, debit["info"]),
                         "rank": alt_svc.rank_for(k),
                     })
                 _cwd_raw = getattr(args, "cwd", None)
@@ -6660,7 +6779,7 @@ def main(argv: list[str] | None = None) -> int:
                     alt_svc = debit["service"]
                     prev_svc = c.service.name
                     c.service = alt_svc
-                    q_alt = quota.get(alt_svc.name) if isinstance(quota, dict) else None
+                    q_alt = debit["info"]
                     c.model = suggest_model(alt_svc, k, q_alt or {})
                     c.model_note = ""
                     if isinstance(q_alt, dict) and isinstance(q_alt.get("remaining"), (int, float)):
@@ -6696,7 +6815,8 @@ def main(argv: list[str] | None = None) -> int:
                             "deferred": bool(fleet_placements[i] and fleet_placements[i].deferred),
                             "host_candidates_rejected": fleet_placements[i].host_candidates_rejected if fleet_placements[i] else {},
                             "skipped": c.skipped if c else keeper_skip_notes(k, quota, args.role, args.account_pool),
-                            "barred": c.barred if c else barred_notes(k, quota, scope_repo_of(args), role=args.role),
+                            "barred": c.barred if c else barred_notes(k, quota, scope_repo_of(args), role=args.role,
+                                                 min_headroom=args.min_headroom, repo=override_repo_of(args)),
                             "model_note": c.model_note if c else "",
                             "remaining": c.remaining if c else None,
                             "why": c.why if c else (refusals[i] if i < len(refusals) and refusals[i] else unrouted_why(k, quota, skip))}
@@ -6903,7 +7023,8 @@ def main(argv: list[str] | None = None) -> int:
                           "reason": named_reason or unrouted_why(args.kind, quota, operator_disabled()),
                           "skipped": (profile_skips(args.kind, quota, operator_disabled())
                                       + keeper_skip_notes(args.kind, quota, args.role, args.account_pool)),
-                          "barred": barred_notes(args.kind, quota, scope_repo_of(args), role=args.role)}))
+                          "barred": barred_notes(args.kind, quota, scope_repo_of(args), role=args.role,
+                                                 min_headroom=args.min_headroom, repo=override_repo_of(args))}))
         return 1
     if args.json:
         print(json.dumps({

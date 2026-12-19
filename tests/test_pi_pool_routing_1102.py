@@ -39,6 +39,135 @@ def _reading(left: float) -> dict:
     return {"remaining": left, "age_s": 0, "windows": {"weekly": left}}
 
 
+def _account_quota(provider, *rows):
+    return r._providers_from_available([
+        {"provider": provider, "account": account, "headroom_percent": left,
+         "floor_percent": floor[0] if floor else 20, "usable_now": True,
+         "binding_window": "weekly", "age_seconds": 0}
+        for account, left, *floor in rows
+    ], 0)
+
+
+@pytest.fixture
+def bound_routing(shipped_policy, monkeypatch, tmp_path):
+    monkeypatch.delenv("PI_POOL_ACCEPTANCE", raising=False)
+    monkeypatch.setattr(r, "AIUSE_CONFIG", tmp_path / "no-config.toml")
+    monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(tmp_path / "blocks.json"))
+    monkeypatch.setattr(r, "paseo_providers", lambda: {"pi"})
+    monkeypatch.setattr(r, "kind_rows", lambda *_: [])
+    return {"scope_repo": "techno-euphora", "role": "techno-euphora-lead"}
+
+
+@pytest.mark.parametrize(("rows", "provider", "left"), [
+    ((("dclark-us", 80), ("t-e", 84)), "clinepass-t-e", 84),
+    ((("dclark-us", 39), ("t-e", 84)), "clinepass-t-e", 84),
+    ((("dclark-us", 90, 95), ("t-e", 84)), "clinepass-t-e", 84),
+    ((("unmapped", 99), ("dclark-us", 80)), "clinepass-dclark-us", 80),
+    ((("primary", 90), ("t-e", 84)), "clinepass", 90),
+])
+def test_clinepass_plan_binds_the_best_account_above_its_floors(bound_routing, rows, provider, left):
+    quota = _account_quota("clinepass", *rows)
+    [(_, choice)] = r.plan(["judgment"], quota=quota, account_pool="clinepass", **bound_routing)
+    assert choice is not None
+    assert choice.model == f"{provider}/cline-pass/kimi-k3.1-pro"
+    assert choice.remaining == left
+
+
+@pytest.mark.parametrize("quota", [
+    {"clinepass": _reading(99)},
+    _account_quota("clinepass", ("unmapped", 99)),
+    _account_quota("clinepass", ("t-e", 39)),
+])
+def test_clinepass_plan_reports_missing_account_binding(bound_routing, quota):
+    assert r.plan(["judgment"], quota=quota, account_pool="clinepass", **bound_routing) == [("judgment", None)]
+    assert any(note.startswith("clinepass: no bindable Pi account")
+               for note in r.barred_notes("judgment", quota, **bound_routing))
+
+
+def test_configured_clinepass_model_has_no_unbound_fallback(bound_routing):
+    assert r.suggest_model(r.BY_NAME["clinepass"], "judgment", _reading(95)) == ""
+
+
+def test_non_primary_label_cannot_bind_the_generic_provider(bound_routing, monkeypatch):
+    providers = r.POLICY["routing"]["account_providers"]["clinepass"]
+    monkeypatch.setitem(providers, "t-e", "clinepass")
+    quota = _account_quota("clinepass", ("t-e", 95))
+    assert r.route("judgment", quota=quota, account_pool="clinepass", **bound_routing) is None
+
+
+def test_account_requiring_operator_approval_cannot_bind(bound_routing):
+    quota = r._providers_from_available([
+        {"provider": "clinepass", "account": "t-e", "headroom_percent": 99,
+         "usable_now": True, "requires_operator_approval": True, "age_seconds": 0}
+    ], 0)
+    assert r.route("judgment", quota=quota, account_pool="clinepass", **bound_routing) is None
+
+
+def test_account_labeled_exclusion_closes_the_entire_go_pool(bound_routing):
+    quota = {}
+    r._apply_excluded(quota, [
+        {"provider": "opencode-go", "account": account, "reason": "operator: hold"}
+        for account in ("dclark", "djbclark")
+    ])
+    assert quota["opencode-go"]["excluded"] is True
+    assert quota["opencode-go"]["remaining"] == 0
+    chain = r.substrate_chain(quota, accounts=[{
+        "provider": "opencode-go", "windows": [{"remaining_percent": 85, "window_minutes": 43200}],
+    }], file_age=0, disabled=set())
+    go = next(entry for entry in chain if entry["pool"] == "opencode-go")
+    assert (go["role"], go["usable"], go["remaining"]) == ("exhausted", False, 0)
+
+
+@pytest.mark.parametrize(("cap", "expected"), [(5, None), (60, 60)])
+def test_paseo_cap_tightens_go_even_when_another_aiuse_account_is_lower(bound_routing, cap, expected):
+    quota = _account_quota("opencode-go", ("dclark", 85), ("djbclark", 41))
+    r._fold_paseo(quota, {"opencode-go": _reading(cap)})
+    choice = r.route("code", quota=quota, account_pool="go", **bound_routing)
+    assert (choice.remaining if choice else None) == expected
+    if choice is not None:
+        assert choice.model == "opencode-go-dclark/glm-5.3-flash"
+
+
+def test_unattributed_usage_cap_and_unknown_window_are_applied_to_pi_accounts(bound_routing, monkeypatch):
+    monkeypatch.setattr(r, "_providers_from_accounts", lambda *_: {"opencode-go": _reading(5)})
+    rows = [
+        {"provider": "opencode-go", "account": "dclark", "headroom_percent": 85, "age_seconds": 0},
+        {"provider": "other", "headroom_percent": 85, "windows": [{}], "age_seconds": 0},
+    ]
+    assert r.route("code", quota=r._providers_from_available(rows, 0), account_pool="go", **bound_routing) is None
+    rows[1] = {"provider": "opencode-go", "error": "collector unavailable"}
+    assert r.route("code", quota=r._providers_from_available(rows, 0), account_pool="go", **bound_routing) is None
+
+
+def test_reservations_debit_go_and_its_alias_once(bound_routing):
+    quota = _account_quota("opencode-go", ("dclark", 65), ("djbclark", 45))
+    quota["go"] = dict(quota["opencode-go"])
+    debited = r.subtract_reservations(quota, [{"pool": "opencode-go", "estimate_pct": 20}])
+    for key in ("go", "opencode-go"):
+        reading = debited[key]["pi_account_readings"]["dclark"]
+        assert reading["remaining"] == reading["windows"]["weekly"] == 45
+        assert quota[key]["pi_account_readings"]["dclark"]["remaining"] == 65
+    choice = r.route("code", quota=debited, account_pool="go", **bound_routing)
+    assert choice is not None and choice.remaining == 45
+
+
+def test_clinepass_wave_debit_blocks_the_next_slice_below_the_floor(bound_routing, monkeypatch):
+    monkeypatch.setattr(r, "configured_everyday_estimate", lambda *_: 30)
+    quota = _account_quota("clinepass", ("t-e", 45))
+    args = {"quota": quota, "account_pool": "clinepass", **bound_routing}
+    (_, first), (_, second) = r.plan(["judgment", "judgment"], **args)
+    assert first is not None and first.remaining == 45
+    assert second is None
+
+
+def test_pi_auto_checks_the_bound_account_in_the_catalog(bound_routing):
+    quota = _account_quota("clinepass", ("dclark-us", 80), ("t-e", 84))
+    primary = "clinepass/cline-pass/kimi-k3.1-pro"
+    named = "clinepass-dclark-us/cline-pass/kimi-k3.1-pro"
+    assert defaults.choose("judgment", [primary], quota=quota, **bound_routing)["service"] is None
+    assert defaults.choose("judgment", [primary, named], quota=quota, **bound_routing)["model_id"] == named
+
+
 # --- Bug 1: Pi provider prefix resolution & unmeasured Pi models never hit generic `pi` (0.0%) ---
 
 @pytest.mark.parametrize(
@@ -194,9 +323,8 @@ def test_bug3_per_role_acceptance_and_open_weights_constraint(shipped_policy, mo
         "codex": _reading(95),
         "cursor": _reading(95),
         "zai": _reading(95),
-        "opencode-go": _reading(85),
-        "go": _reading(85),
-        "clinepass": _reading(75),
+        **_account_quota("opencode-go", ("dclark", 85)),
+        **_account_quota("clinepass", ("dclark-us", 75)),
     }
 
     # Default (non-Dann) caller: go and clinepass are BOTH unaccepted, even inside techno-euphora!
@@ -214,17 +342,17 @@ def test_bug3_per_role_acceptance_and_open_weights_constraint(shipped_policy, mo
     c_role = r.route("code", quota=quota, scope_repo="techno-euphora", role="techno-euphora-lead")
     assert c_role is not None and c_role.service.name == "go"
     assert c_role.service.acp_agent == "pi"
-    assert c_role.model == "opencode-go/glm-5.3-flash"
+    assert c_role.model == "opencode-go-dclark/glm-5.3-flash"
     assert any("claude: outside role techno-euphora-lead" in b for b in c_role.barred)
 
     # Operator ruling 2026-11-30 (/steps 2/4), refreshed 2026-12-06: judgment routes to go (r38) -> clinepass (r40)
     # for techno-euphora-lead, while non-role judgment callers remain barred and outside quality_max_rank_gap.
     c_judg = r.route("judgment", quota=quota, scope_repo="techno-euphora", role="techno-euphora-lead")
     assert c_judg is not None and c_judg.service.name == "go"
-    assert c_judg.model == "opencode-go/kimi-k3.1-pro"
+    assert c_judg.model == "opencode-go-dclark/kimi-k3.1-pro"
     c_judg_fb = r.route("judgment", quota=quota, exclude={"go"}, scope_repo="techno-euphora", role="techno-euphora-lead")
     assert c_judg_fb is not None and c_judg_fb.service.name == "clinepass"
-    assert c_judg_fb.model == "clinepass/cline-pass/kimi-k3.1-pro"
+    assert c_judg_fb.model == "clinepass-dclark-us/cline-pass/kimi-k3.1-pro"
     only_open_quota = {**quota, "claude": _reading(0), "codex": _reading(0), "antigravity-neon": _reading(0), "antigravity-carbon": _reading(0)}
     assert r.route("judgment", quota=only_open_quota, scope_repo="techno-euphora") is None
     # Non-vacuous check (PR #1107 LOW-1, kills M1): even if go/clinepass are globally accepted AND every
@@ -244,15 +372,16 @@ def test_bug3_per_role_acceptance_and_open_weights_constraint(shipped_policy, mo
     assert c_fallback is not None and c_fallback.service.name == "clinepass"
 
     # When both open-weights pools are below their 40% floor, techno-euphora-lead gets None (NEVER closed weights!).
-    low_open = {**quota, "opencode-go": _reading(20), "go": _reading(20), "clinepass": _reading(20)}
+    low_open = {**quota, **_account_quota("opencode-go", ("dclark", 20)),
+                **_account_quota("clinepass", ("dclark-us", 20))}
     assert r.route("code", quota=low_open, scope_repo="techno-euphora", role="techno-euphora-lead") is None
 
     # pi_defaults.choose honours --role too!
-    models = ["opencode-go/hy4-flash", "clinepass/cline-pass/mimo-v2.6-flash", "cursor/composer-2.5", "zai/glm-5.3-flash"]
+    models = ["opencode-go-dclark/hy4-flash", "clinepass-dclark-us/cline-pass/mimo-v2.6-flash", "cursor/composer-2.5", "zai/glm-5.3-flash"]
     pick_default = defaults.choose("bulk", models, quota=quota, scope_repo="techno-euphora")
     assert pick_default["service"] not in ("go", "clinepass")
     pick_dann = defaults.choose("bulk", models, quota=quota, scope_repo="techno-euphora", role="techno-euphora-lead")
-    assert pick_dann["service"] == "go" and pick_dann["model_id"] == "opencode-go/hy4-flash"
+    assert pick_dann["service"] == "go" and pick_dann["model_id"] == "opencode-go-dclark/hy4-flash"
 
 
 def test_bug3_auto_route_scarce_never_moves_techno_euphora_lead_to_closed_weights(self_session_setup, monkeypatch):
