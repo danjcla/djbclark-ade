@@ -93,12 +93,12 @@ def rewrite_host_flag(args: list[str], endpoint: str | None) -> list[str]:
     return out
 
 
-def without_origin_flags(args: list[str], verb_index: int) -> list[str]:
+def without_origin_flags(args: list[str]) -> list[str]:
     """Strip send origin options while preserving prompt operands and the positional tail."""
     import archived_send_gate as gate  # noqa: PLC0415
 
-    out = args[:verb_index + 1]
-    i = verb_index + 1
+    out: list[str] = []
+    i = 0
     while i < len(args):
         arg = args[i]
         if arg == "--":
@@ -398,15 +398,15 @@ def run(argv: list[str], env=None) -> int:
     # Evaluate the final route, including any rewrite made by the send guard.
     origin_env = None
     drop_origin = False
+    preset = bool(env.get("PASEO_SEND_ORIGIN"))
+    unmarked_args = without_origin_flags(args)
+    explicit = unmarked_args != args
     try:
-        import ade_send_origin as sorigin  # noqa: PLC0415
         import archived_send_gate as gate  # noqa: PLC0415
 
         route = gate.parse_paseo_command(args, shell=False)
         if route.kind == "send" and route.verb_index is not None:
-            unmarked_args = without_origin_flags(args, route.verb_index)
-            explicit = unmarked_args != args
-            preset = bool(env.get(sorigin.ENV_VAR))
+            import ade_send_origin as sorigin  # noqa: PLC0415
             o_env = dict(env)
             if clear_host:
                 o_env.pop("PASEO_HOST", None)
@@ -419,12 +419,17 @@ def run(argv: list[str], env=None) -> int:
                 drop_origin = preset
                 why = "resuming an archived agent" if skip_origin else "target host is not approved for system origins"
                 print(f"ade-paseo-guard: {why}; dropping PASEO_SEND_ORIGIN/--origin.", file=sys.stderr)
-            elif known_route and not skip_origin and not explicit and not o_env.get("PASEO_AGENT_ID") and not prompt_from_stream(args):
+            elif (known_route and not skip_origin and not explicit and (preset or route.target_index is not None)
+                  and not o_env.get("PASEO_AGENT_ID") and not prompt_from_stream(args)):
                 origin_env = o_env if preset else sorigin.origin_env("ade:cli", o_env, paseo=real, host_args=hargs)
                 if not origin_env.get(sorigin.ENV_VAR):
                     origin_env = None
-    except Exception:  # noqa: BLE001 - origin detection must not break an ordinary send
+    except Exception:  # noqa: BLE001 - continue without an origin if its approval cannot be checked
         origin_env = None
+        if explicit or preset:
+            args = unmarked_args
+            drop_origin = preset
+            print("ade-paseo-guard: system origin check failed; dropping PASEO_SEND_ORIGIN/--origin.", file=sys.stderr)
     sys.stdout.flush()
     sys.stderr.flush()
     try:

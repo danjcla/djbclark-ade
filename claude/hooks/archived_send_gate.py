@@ -592,7 +592,7 @@ def parse_paseo_command(args: list[str], shell: bool = True) -> PaseoCommand:
             agent = True
             i += 1
         elif word.startswith("-"):
-            i += 2 if (_takes_value(word) or word == "--format") else 1
+            i += 2 if (_takes_value(word) or word in {"--format", "--origin"}) else 1
         else:
             break
     return PaseoCommand("none", alternate_home=alternate)

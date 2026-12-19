@@ -1076,6 +1076,33 @@ def test_caller_supplied_origins_require_client_approval(sw, allowed, flags, pre
     assert p.stderr.count("target host is not approved for system origins") == (0 if approved else 1)
 
 
+@pytest.mark.parametrize("flags", [["--origin", "ade:early"], ["--origin=ade:early"]])
+def test_origin_before_send_is_stripped_if_the_host_is_unapproved(sw, flags):
+    p = sw.run(*flags, "send", "--", A, "hello", env={"ADE_SYSTEM_ORIGIN": "off"})
+    assert p.returncode == 0, p.stderr
+    assert sw.sends() == [["send", "--", A, "hello"]]
+    assert p.stderr.count("target host is not approved for system origins") == 1
+
+
+def test_system_origin_check_exception_strips_explicit_and_environment_origins(sw, monkeypatch, capsys):
+    import ade_send_origin
+
+    def broken_check(*args):
+        raise RuntimeError("config check failed")
+
+    seen = []
+    mod = load_helper()
+    monkeypatch.setattr(guard, "guard", lambda target, **kw: guard.Decision(guard.PASS, target, "live"))
+    monkeypatch.setattr(ade_send_origin, "clients_compatible", broken_check)
+    monkeypatch.setattr(os, "execve", lambda real, argv, env: seen.append((argv, env)))
+    mod.run(["--origin", "ade:explicit", "send", "--", A, "hello"],
+            env={**sw.env, "PASEO_SEND_ORIGIN": "ade:caller"})
+    [(argv, env)] = seen
+    assert argv[1:] == ["send", "--", A, "hello"]
+    assert "PASEO_SEND_ORIGIN" not in env
+    assert capsys.readouterr().err.count("system origin check failed") == 1
+
+
 def test_an_origin_shaped_prompt_operand_is_preserved(sw):
     p = sw.run("send", "--prompt", "--origin=literal-prompt", "--", A, env={"ADE_SYSTEM_ORIGIN": "off"})
     assert p.returncode == 0, p.stderr
