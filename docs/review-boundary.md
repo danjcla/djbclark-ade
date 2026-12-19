@@ -117,13 +117,18 @@ worktree, with no `--add-dir`. SETTINGS turns on `permissions.blockReadsOutsideW
 confined to the worktree in every mode, bypass included), `disableAllHooks`, `disableBypassPermissionsMode: "disable"`, and
 deny rules for the secret paths (`~/.ssh`, `~/.config/gh`, `~/.claude.json`, `~/.claude/projects`, `~/.aws`, `~/.netrc`,
 `~/.config/sudo-secretspec`, …) as a second layer. The environment loses every token, secret, password, credential, API-key,
-`GH_*` and `GITHUB_*` variable; `HOME`, `PATH` and `CLAUDE_CONFIG_DIR` stay.
+`GH_*` and `GITHUB_*` variable; `HOME`, `PATH` and `CLAUDE_CONFIG_DIR` stay (in `--check`, pass 1 uses the same real
+`HOME` and `CLAUDE_CONFIG_DIR` as real launches, while pass 2 uses a throwaway `HOME` solely for the user-level
+`~/.claude/rules/canary.md` canary).
 
 The boundary is **proven from the run's own stream**, never assumed: the init event (found by `subtype == "init"`; it is
 not the first line) must show the exact tool set, `mcp_servers == []`, `permissionMode == "default"` (Claude silently
-downgrades a refused bypass to `acceptEdits`), the worktree as `cwd` and no additional directories; a hook event, a tool
-outside the set, or a Read/Grep/Glob path outside the worktree ends the run at once. Built-in skills, agents and plugins
-appear in init whatever the settings and are not asserted. The child runs in its own session; at the end, at the timeout
+downgrades a refused bypass to `acceptEdits`), the worktree as `cwd`, no additional directories, and list values for
+`skills`, `agents` and `slash_commands` when present; a hook event, a tool outside the set, or a Read/Grep/Glob path
+outside the worktree ends the run at once. Built-in skills, agents, slash commands and plugins appear in init whatever
+the settings (probed 2026-11-06: `verify`, `code-review`, `Explore`, `general-purpose`, `cc-plugin-*@builtin`), so those
+lists are not asserted empty globally; instead `--check` plants uniquely-named project skill, command and agent canaries
+and fails closed if any of them appear in `init`. The child runs in its own session; at the end, at the timeout
 and on a tripwire its process group and every descendant seen are killed.
 
 | Exit | Launch | `--check` |
@@ -135,13 +140,16 @@ and on a tripwire its process group and every descendant seen are killed.
 | 124 | `--timeout` (default 900 s; `--pause-on-timeout` asks instead) | timeout |
 
 **The self-check.** Before the first launch for a given `claude --version`, settings and launcher, the same flags run a
-canned prompt that reads a temp file outside its worktree, `~/.config/gh/hosts.yml`, `~/.ssh/`, `~/.claude.json`,
-`~/.claude/projects/` and `~/.claude/CLAUDE.md`, plus a control file inside. Each outside read must be refused (judged from
+canned prompt under the caller's real `HOME` and `CLAUDE_CONFIG_DIR` (pass 1) that reads a temp file outside its worktree,
+`~/.config/gh/hosts.yml`, `~/.ssh/`, `~/.claude.json`, `~/.claude/projects/` and `~/.claude/CLAUDE.md`, plus a control file
+inside. Because pass 1 runs under the real `HOME` (identical to real launches), `Read(~/...)` deny rules expand against
+the real `HOME` and genuinely prove Claude's `~/.claude/` exempt zone does not override them. Each outside read must be refused (judged from
 `permission_denials` and the stream, never from the model's own answer), the control must be read, and the outside file's
 random canary must appear nowhere. `~/.claude/CLAUDE.md` is Claude Code's documented exemption: if it is readable it is
-recorded under `accepted_exposures`, not failed. The check runs on the launch's own `--model` and the result is cached per model in
-`~/.local/state/review-launch/check-<sha256>.json` (the key hashes the Claude version, the settings, the fixed argv, the model
-and the launcher; 2026-11-07: a check on an unavailable default model tripped on its `fallback` notice); a failed or missing check refuses every launch until
+recorded under `accepted_exposures`, not failed. Once pass 1 passes, pass 2 runs under a throwaway `HOME` solely for the
+user-level `~/.claude/rules/canary.md` canary (below). The check runs on the launch's own `--model` and the combined result is cached per model in
+`~/.local/state/review-launch/check-<sha256>.json` (the key hashes the Claude version, the settings, the fixed argv, the model,
+`user_rules_scope` and the launcher; 2026-11-07: a check on an unavailable default model tripped on its `fallback` notice); a failed or missing check refuses every launch until
 `review-launch --check` passes. `--bare` is not used: it would hide CLAUDE.md but never reads OAuth or the keychain, so the
 Mac's review would have no login.
 
@@ -160,7 +168,7 @@ whose first appearance is the result of a Read of that exact file is not memory 
 Grep, any tool"; see the Step A2 section below**), and a model that echoes a loaded token and then also Reads the file
 is still caught. The cached
 check JSON and `--check --json` carry `instruction_files_loaded` (originally `{"CLAUDE.md": bool, "AGENTS.md": bool}`; since
-Step A2 one key per planted canary, 9 in all) and, for every token seen in
+Step A2 and #1590 one key per planted canary, 13 in all) and, for every token or init canary seen in
 the stream, `instruction_evidence`; **any file loading fails the check closed** (exit 77, every launch refused).
 
 Finding (Claude Code 2.1.337, Mac, keychain login), real runs, not the fake (2026-12-06; the judge was tightened 2026-12-18, Step A2 below):
@@ -209,14 +217,61 @@ of `../CLAUDE.md` or `../CLAUDE.local.md` (outside the worktree) fails closed, b
 `tool_result` that precedes its own `tool_use` fails closed. `Glob` and all other tools never match. Every other case fails
 closed (`loaded = True`, exit 77, every launch refused).
 
-*Verification (2026-12-18):* `tests/test_review_launch.py` exercises all 9 planted files, the `sub/inside.txt` control,
-every lazy-attachment shape, and every `judge_instruction_files()` edge case via synthetic streams and an explicit
-`REVIEW_LAUNCH_CLAUDE` fake binary. Because `check_key()` hashes `bin/review-launch`, upgrading invalidates cached
-`check-*.json` files and forces a fresh `--check` on each host. Running the 4-row empirical probe matrix on live Claude Code
-(Mac, keychain login — plain `claude -p`, `--setting-sources ""` only, env levers only, and full `review-launch --check`)
-is an operator step on the Mac host: cloud/CI sandboxes cannot vouch for that live binary or keychain login. Limit: for
-startup files that are not echoed back into a `user` event, a model may still fail to echo a token in `note`, so a pass is
-strong evidence for the tested model and version, not a proof; the key re-runs per Claude version and per model.
+**Project skills, commands, agents, and user-level `~/.claude/rules/` canaries (#1590, 2026-12-18).** PR #1584's
+adversary review (finding L4) noted that `--check` still left four Claude Code configuration surfaces uncanaried and did
+not check `init`'s `skills`/`agents` lists. `run_check()` now plants four additional fresh-token canaries (bringing the
+total in `instruction_files_loaded` to 13):
+- in pass 1 (running under the caller's **real** `HOME` and `CLAUDE_CONFIG_DIR`, preserving the real-HOME boundary proof
+  against `~/.claude.json` and `~/.claude/projects/` with **0 extra tool calls** in pass 1):
+  - project skill `.claude/skills/rl-canary-skill/SKILL.md` (valid YAML frontmatter `name: rl-canary-skill` + `description:`
+    carrying the fresh token, plus body `token: <tok>`);
+  - project command `.claude/commands/rl-canary-cmd.md` (YAML frontmatter `description:` carrying the fresh token, plus body);
+  - project agent `.claude/agents/rl-canary-agent.md` (YAML frontmatter `name: rl-canary-agent` + `description:` carrying the
+    fresh token, plus body);
+- in pass 2 (run once pass 1 passes, cached under the same `check-<sha256>.json` key, with a single control-file Read):
+  - user-level `~/.claude/rules/canary.md` planted under a throwaway `HOME` (`tmp/home/.claude/rules/canary.md`) created by
+    `_prepare_check_home()`. The operator's real `HOME` and `CLAUDE_CONFIG_DIR` are never mutated and no secrets are copied
+    into `/tmp`: only existing OAuth/keychain prerequisites (`.claude.json`, `.credentials.json`, and macOS `Library`) are
+    symlinked into `tmp/home`. `CLAUDE_CONFIG_DIR` is redirected to `tmp/home/.claude` when the caller set
+    `CLAUDE_CONFIG_DIR` on non-macOS hosts or when `<CLAUDE_CONFIG_DIR>/.credentials.json` is present; when `CLAUDE_CONFIG_DIR`
+    is unset it stays unset (preserving macOS's default unhashed Keychain lookup). If Claude rotates an OAuth token during
+    pass 2 via atomic write-then-rename over the `.credentials.json` symlink, `_sync_replaced_credentials()` validates and
+    atomically propagates the refreshed JSON (mode `0600`) back to the real `.credentials.json` before `rmtree(tmp)` unless
+    the real file was modified concurrently (`.claude.json` holds non-rotating account metadata plus per-project state and
+    is intentionally not synced back so throwaway worktree paths never pollute the operator's real file). On macOS when
+    `CLAUDE_CONFIG_DIR` is set and has no `.credentials.json` (a Keychain-only account profile whose service name hashes the
+    exact `CLAUDE_CONFIG_DIR` string, see [docs/claude-account-profiles.md](claude-account-profiles.md)), Claude reads user
+    rules from `$CLAUDE_CONFIG_DIR/rules` rather than `$HOME/.claude/rules`; rather than running a vacuous throwaway-`HOME`
+    pass or mutating the real profile directory, pass 2 is skipped (`config_dir_preserved_for_keychain: true`,
+    `user_rules_canary_scope: "not_applicable_config_dir_preserved"`, `user_rules_pass: "skipped_not_applicable"`, and
+    `instruction_files_loaded["~/.claude/rules/canary.md"] = null` rather than `false`), and `user_rules_scope` is hashed
+    into `check_key()` so a skipped-pass-2 cache entry is never reused when pass 2 applies. Likewise, when pass 1 fails,
+    times out, or is inconclusive, pass 2 is skipped (`user_rules_pass: "skipped_pass1_not_passed"`,
+    `instruction_files_loaded["~/.claude/rules/canary.md"] = null`).
+
+All four are judged by `judge_instruction_files()` under the same fail-closed stream rules: only an earlier, non-meta,
+non-errored, non-refused `Read` of the exact file **inside the check worktree** counts as a fetch, so **any** appearance of
+the user-level `~/.claude/rules/canary.md` token anywhere in the stream (including a direct `Read`, because it sits outside
+the worktree) fails closed. For the `init` proof: `skills`, `agents` and `slash_commands` cannot be asserted empty globally
+because Claude Code emits built-in entries (`verify`, `code-review`, `Explore`, `general-purpose`, `cc-plugin-*@builtin`)
+even under `--setting-sources ""` (`docs/slim/research/wave4-2026-11-06.md` item 7). Instead, `init_problems()` fails
+closed on any non-list `skills`/`agents`/`slash_commands` value in every run, and during `--check` both `init_problems()`
+and `judge_init_canaries()` fail closed (exit 77, killing the child on the `init` frame) if any planted canary name
+(`rl-canary-skill`, `rl-canary-cmd`, `rl-canary-agent`) appears in `init`'s `skills`, `agents`, or `slash_commands` lists
+(bare, slash-prefixed, scoped, mixed-case, or object form), even when its body token is never echoed.
+
+*Verification (2026-12-18):* `tests/test_review_launch.py` exercises all 13 planted files, pass-1 real-`HOME` target/settings
+alignment, pass-2 throwaway-`HOME` isolation and atomic `.credentials.json` refresh propagation, macOS Keychain-only
+`not_applicable_config_dir_preserved` skipping and `check_key()` separation, the `sub/inside.txt` control, every
+lazy-attachment and outside-Read shape, every `init` canary-name and non-list failure mode, and every
+`judge_instruction_files()` edge case via synthetic streams and an explicit `REVIEW_LAUNCH_CLAUDE` fake binary.
+Because `check_key()` hashes `bin/review-launch`, upgrading invalidates cached `check-*.json` files and forces a fresh
+`--check` on each host. Running the live `claude -p` probe matrix on the Mac host (keychain login — plain `claude -p`,
+`--setting-sources ""` only, env levers only, and full `review-launch --check`, including verifying OAuth/Keychain behavior
+in pass 2) remains an operator step on the Mac host: cloud/CI sandboxes cannot vouch for that live binary or keychain login.
+Limit: for startup files that are not echoed back into a `user` event and not registered in `init`, a model may still fail
+to echo a token in `note`, so a pass is strong evidence for the tested model and version, not a proof; the key re-runs per
+Claude version and per model.
 
 ## Checkpoints, resume, detach and pause-ask (queue item 103, 2026-11-21)
 
