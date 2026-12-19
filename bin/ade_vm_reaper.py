@@ -15,9 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import tomllib
 
-CONFIG = Path(__file__).resolve().parents[1] / "config" / "ade.toml"
 OVERDUE = {"idle-overdue", "unleased-overdue"}
 
 
@@ -386,11 +384,7 @@ def inspect(root, grace, *, apply=False):
 
 
 def grace_seconds(override=None):
-    if override is not None:
-        value = override
-    else:
-        with CONFIG.open("rb") as stream:
-            value = tomllib.load(stream).get("vm_reaper", {}).get("grace_seconds", 900)
+    value = 900 if override is None else override
     if type(value) is not int or not 600 <= value <= 900:
         raise ValueError("grace must be an integer from 600 to 900 seconds")
     return value
