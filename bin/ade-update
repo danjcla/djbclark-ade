@@ -134,6 +134,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+sys.dont_write_bytecode = True
+
+
 def _load_ade_paths():
     """The shared root resolver (`ade_ops_paths.py`) beside the real path of this script, else None (prep P1).
     Compiles from source without writing __pycache__/*.pyc into the tree (R6 / read-only tolerance)."""
@@ -152,7 +155,26 @@ def _load_ade_paths():
         return None
 
 
+def _load_ff_checkout():
+    """The shared collision-check and fast-forward module (`ade_ff_checkout.py`) beside this script, else None.
+    Compiles from source without writing __pycache__/*.pyc into the tree."""
+    cand = Path(__file__).resolve().parent / "ade_ff_checkout.py"
+    try:
+        import types
+        if not cand.is_file():
+            return None
+        mod = types.ModuleType("ade_ff_checkout")
+        mod.__file__ = str(cand)
+        sys.modules["ade_ff_checkout"] = mod
+        exec(compile(cand.read_text(encoding="utf-8"), str(cand), "exec"), mod.__dict__)
+        return mod
+    except (OSError, ImportError, SyntaxError, ValueError):
+        sys.modules.pop("ade_ff_checkout", None)
+        return None
+
+
 _ade_paths = _load_ade_paths()
+_ff_checkout = _load_ff_checkout()
 
 EXIT_OK, EXIT_DIRTY, EXIT_NON_FF, EXIT_ERROR, EXIT_BEHIND = 0, 2, 3, 4, 10
 DEFAULT_REPO = "~/src/djbclark-ade"
@@ -1118,10 +1140,29 @@ NON_FF_MARKERS = ("not possible to fast-forward", "diverging branches", "cannot 
 def pull_failure_code(text):
     """Dirty (2) when git refuses to overwrite a local file (a race with the pre-check), not fast-forward (3) only
     on git's explicit refusal, else 4: the fast-forward can still fail on a hook, a timeout or a damaged object."""
+    if _ff_checkout is not None:
+        return _ff_checkout.pull_failure_code(text)
     low = "\n".join(ln for ln in text.lower().splitlines() if not ln.startswith("remote:"))  # R4-4: server text
     if "would be overwritten" in low:
         return EXIT_DIRTY
     return EXIT_NON_FF if any(m in low for m in NON_FF_MARKERS) else EXIT_ERROR
+
+
+def parse_porcelain_z(fields):
+    """Parse NUL-separated `git status --porcelain -z` fields into dirty/untracked/ignored paths."""
+    if _ff_checkout is not None:
+        return _ff_checkout.parse_porcelain_z(fields)
+    dirty = set()
+    i = 0
+    while i < len(fields):
+        code, path = fields[i][:2], fields[i][3:]
+        dirty.add(path)
+        if ("R" in code or "C" in code) and i + 1 < len(fields):
+            dirty.add(fields[i + 1])
+            i += 2
+            continue
+        i += 1
+    return dirty
 
 
 def collides(changed, dirty, ignorecase=False):
@@ -1130,6 +1171,9 @@ def collides(changed, dirty, ignorecase=False):
     `build/` and upstream's build/x), or a local path below it (upstream adds file foo, local foo/x exists).
     When ignorecase (git `core.ignorecase`), paths compare case-insensitively so `--check` matches apply (PR 20 LOW a:
     a case-only collision that git would refuse on a case-insensitive volume)."""
+    if _ff_checkout is not None:
+        return _ff_checkout.collides(changed, dirty, ignorecase=ignorecase)
+
     def key(p):
         p = p.rstrip("/")
         return p.casefold() if ignorecase else p
@@ -1153,6 +1197,8 @@ def collides(changed, dirty, ignorecase=False):
 
 def git_ignorecase(repo):
     """True when this checkout's `core.ignorecase` is true (git's casefolding for collisions)."""
+    if _ff_checkout is not None:
+        return _ff_checkout.git_ignorecase(repo)
     rc, out, _ = git(repo, "config", "--bool", "--get", "core.ignorecase")
     return rc == 0 and out.strip() == "true"
 
@@ -1171,9 +1217,52 @@ def wrap_entry(text):
     return textwrap.fill(text, width=100, initial_indent="    - ", subsequent_indent="      ")
 
 
+def _validate_target_sha_local(repo, to_sha, head, up, rem_head_ref):
+    """Validate --to <sha>: strict 40-hex commit, descendant of HEAD, ancestor of fetched upstream & remote HEAD."""
+    if _ff_checkout is not None:
+        val = _ff_checkout.validate_ff_target(
+            repo, to_sha, head=head, upstream_tip=up, remote_head_ref=rem_head_ref,
+        )
+        if not val["ok"]:
+            raise Stop(val["code"], val["detail"])
+        return val["target"]
+    rc, _, _ = git(repo, "cat-file", "-e", f"{to_sha}^{{commit}}")
+    if rc != 0:
+        raise Stop(EXIT_NON_FF, f"target commit {short(to_sha)} not found in repository")
+    if head != to_sha:
+        rc_a, _, err_a = git(repo, "merge-base", "--is-ancestor", head, to_sha)
+        if rc_a == 1:
+            raise Stop(EXIT_NON_FF, f"target {short(to_sha)} is not a fast-forward descendant of HEAD {short(head)}")
+        if rc_a != 0:
+            raise Stop(EXIT_ERROR, f"git merge-base failed: {err_a.strip()}")
+    rc_u, _, err_u = git(repo, "merge-base", "--is-ancestor", to_sha, up)
+    if rc_u == 1:
+        raise Stop(EXIT_NON_FF, f"target {short(to_sha)} is not an ancestor of fetched upstream {short(up)}")
+    if rc_u != 0:
+        raise Stop(EXIT_ERROR, f"git merge-base failed: {err_u.strip()}")
+    if rem_head_ref:
+        rc_r, _, err_r = git(repo, "merge-base", "--is-ancestor", to_sha, rem_head_ref)
+        if rc_r == 1:
+            raise Stop(EXIT_NON_FF, f"target {short(to_sha)} is not an ancestor of remote default branch {rem_head_ref}")
+        if rc_r != 0:
+            raise Stop(EXIT_ERROR, f"git merge-base failed: {err_r.strip()}")
+    return to_sha
+
+
+def _is_ancestor_of_origin_master(repo, sha):
+    """True when `sha` is an ancestor of refs/remotes/origin/master (or refs/remotes/origin/HEAD)."""
+    for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/master"):
+        rc_ref, _, _ = git(repo, "rev-parse", "--verify", "--quiet", ref)
+        if rc_ref == 0:
+            return git(repo, "merge-base", "--is-ancestor", sha, ref)[0] == 0
+    return False
+
+
 def update(rep, args, repo):
     d, check = rep.d, args.check
     state_path = os.path.expanduser(args.state)
+    to_sha = args.to_sha.lower() if getattr(args, "to_sha", None) else None
+    allow_detached = bool(getattr(args, "allow_detached", False))
 
     # 1. the repo
     if git(repo, "rev-parse", "--git-dir")[0] != 0:
@@ -1185,81 +1274,154 @@ def update(rep, args, repo):
     # After the repository is validated and before the pull: the code that runs is the code that was here when the
     # run started, never one just fetched.
     fold, fold_why = load_fold(repo)
-    head = git_out(repo, "rev-parse", "HEAD")
+    head = git_out(repo, "rev-parse", "HEAD").lower()
     branch = git_out(repo, "rev-parse", "--abbrev-ref", "HEAD")
-    rc, upstream, _ = git(repo, "rev-parse", "--abbrev-ref", "@{u}")
-    if rc != 0:
-        raise Stop(EXIT_ERROR, f"branch {branch} in {repo} has no upstream to pull from")
-    upstream = upstream.strip()
-    rc, _, err = git(repo, "fetch", "--quiet", timeout=NET_TIMEOUT)
-    if rc != 0:
-        raise Stop(EXIT_ERROR, f"git fetch failed: {err.strip()}")
-    up = git_out(repo, "rev-parse", "@{u}")  # the one commit this run checks, reports on and fast-forwards to
-    behind = int(git_out(repo, "rev-list", "--count", f"HEAD..{up}"))
-    ahead = int(git_out(repo, "rev-list", "--count", f"{up}..HEAD"))
-    d.update(branch=branch, upstream=upstream, head_before=head, upstream_head=up, behind=behind, ahead=ahead,
-             pulled=False, blocked_by=[])
-    rep.say(f"ade-update{' --check' if check else ''}: {repo} ({branch}, upstream {upstream})")
 
     problems = []
-    if behind and ahead:
-        d["repo_state"] = "diverged"
-        raise Stop(EXIT_NON_FF, f"{branch} has diverged from {upstream} (ahead {ahead}, behind {behind}); "
-                   "ade-update never merges or resets: resolve by hand, then rerun")
-    if behind:
-        d["repo_state"] = "behind"
-        changed = set(git_z(repo, "diff", "--name-only", "-z", "--no-renames", "HEAD", up))
-        # tracked modifications, untracked files and ignored paths (`!!`; a pull overwrites those silently).
-        # `--ignored=matching` (PR 20 LOW b): an ignored directory is one `!! dir/` row, not every file under it
-        # (`--ignored` alone is traditional and listed 5k+ entries under a large node_modules).
-        parts = git_z(repo, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all",
-                      "--ignored=matching")
-        dirty = set()
-        i = 0
-        while i < len(parts):
-            code, path = parts[i][:2], parts[i][3:]
-            dirty.add(path)
-            i += 2 if "R" in code or "C" in code else 1  # a rename carries its old path as the next field
-        ignorecase = git_ignorecase(repo)
-        hits = collides(changed, dirty, ignorecase=ignorecase)
-        blocked = sorted(hits)
-        d["blocked_by"] = blocked
-        d["ignorecase"] = ignorecase
-        rep.say(f"repo: behind {upstream} by {behind} commit{'s' if behind != 1 else ''} ({short(head)} -> {short(up)})")
-        shown_hits = [show_path(p) if hits[p] == p else f"{show_path(p)} (local {show_path(hits[p])})" for p in blocked]
-        if blocked and not check:
-            shown = "\n".join(f"  {p}" for p in shown_hits)
-            raise Stop(EXIT_DIRTY, "the update would change or create paths with local modifications or untracked/"
-                       "ignored files; nothing merged. "
-                       f"Commit or set them aside (never stash another agent's edits), then rerun:\n{shown}")
-        if blocked:
-            rep.say("  the apply would refuse (exit 2): local modifications or untracked/ignored files in "
-                    + ", ".join(shown_hits))
-        if check:
-            if not blocked:
-                rep.say("  would run: " + shlex.join(["git", "-C", str(repo), "merge", "--ff-only", up]))
-            problems.append("behind")
+    upstream = None
+    up = None
+    behind = 0
+    ahead = 0
+    detached_mode = branch == "HEAD"
+
+    if to_sha is not None and check:
+        # F4 target-aware verification (docs/fleet-auto-update.md C.3 stage 9 & C.6):
+        # no fetch, no upstream comparison, and accepts a detached HEAD equal to `to_sha`.
+        d.update(
+            branch=branch,
+            upstream=None,
+            head_before=head,
+            upstream_head=None,
+            target_commit=to_sha,
+            detached=detached_mode,
+            no_fetch=True,
+            behind=0,
+            ahead=0,
+            pulled=False,
+            blocked_by=[],
+        )
+        rep.say(f"ade-update --check --to {short(to_sha)}: {repo} ({branch})")
+        if head != to_sha:
+            d["repo_state"] = "target_mismatch"
+            rep.say(f"repo: HEAD {short(head)} does not match target {short(to_sha)}")
+            problems.append("target mismatch")
         else:
-            # `up` is the commit the collision check covered; no second fetch, so a newer upstream commit with
-            # unchecked paths is never brought in (the next run fetches and checks it)
-            rc, out, err = git(repo, "merge", "--ff-only", up, timeout=MERGE_TIMEOUT)
-            if rc != 0 and git_out(repo, "rev-parse", "HEAD") == up:
-                # the fast-forward itself landed; a post-merge hook timed out or failed afterwards (Codex pass 10)
-                rep.say(f"  fast-forward applied, then git exited {rc} (a post-merge hook?): {(err or out).strip()[:300]}")
-                d["merge_warning"] = (err or out).strip()[:300]
-                problems.append("merge warning")  # the hook may still be running or hold .git/index.lock (adv round 14)
-            elif rc != 0:
-                raise Stop(pull_failure_code(err or out),
-                           f"git merge --ff-only {short(up)} failed; nothing merged or reset:\n{(err or out).strip()}")
-            d["pulled"] = True
-            rep.say(f"  fast-forwarded to {short(git_out(repo, 'rev-parse', 'HEAD'))}")
+            d["repo_state"] = "current"
+            rep.say(f"repo: at target {short(to_sha)}" + (" (detached HEAD)" if detached_mode else ""))
+        new_head = head
+        d["head_after"] = new_head
+        target = new_head
+    elif to_sha is not None and allow_detached and detached_mode:
+        # F4 rollback relink (C.6): HEAD is already detached at `to_sha`; re-run stage 4 links/helpers
+        # without fetching or touching git refs.
+        if head != to_sha:
+            raise Stop(EXIT_NON_FF, f"detached HEAD {short(head)} does not equal --to target {short(to_sha)}; refusing relink")
+        d.update(
+            branch=branch,
+            upstream=None,
+            head_before=head,
+            upstream_head=None,
+            target_commit=to_sha,
+            detached=True,
+            no_fetch=True,
+            behind=0,
+            ahead=0,
+            pulled=False,
+            blocked_by=[],
+            repo_state="current",
+        )
+        rep.say(f"ade-update --to {short(to_sha)} --allow-detached: {repo} (detached HEAD at {short(head)})")
+        new_head = head
+        d["head_after"] = new_head
+        target = to_sha
     else:
-        d["repo_state"] = "current"
-        extra = f" (ahead of {upstream} by {ahead}, unpushed)" if ahead else ""
-        rep.say(f"repo: current at {short(head)}{extra}")
-    new_head = git_out(repo, "rev-parse", "HEAD")
-    d["head_after"] = new_head
-    target = up if (check and behind) else new_head  # the revision whose tree this run reports on
+        if to_sha is not None and _ff_checkout is not None:
+            in_prog = _ff_checkout.check_in_progress(repo)
+            if in_prog is not None:
+                raise Stop(EXIT_DIRTY, f"{in_prog} in progress in {repo}; refusing --to apply")
+        rc, upstream, _ = git(repo, "rev-parse", "--abbrev-ref", "@{u}")
+        if rc != 0:
+            raise Stop(EXIT_ERROR, f"branch {branch} in {repo} has no upstream to pull from")
+        upstream = upstream.strip()
+        rc, _, err = git(repo, "fetch", "--quiet", timeout=NET_TIMEOUT)
+        if rc != 0:
+            raise Stop(EXIT_ERROR, f"git fetch failed: {err.strip()}")
+        up = git_out(repo, "rev-parse", "@{u}").lower()  # the one commit this run checks, reports on and fast-forwards to
+        rem_head_ref = None
+        if to_sha is not None:
+            remote_name = upstream.split("/", 1)[0] if "/" in upstream else "origin"
+            if _ff_checkout is not None:
+                _, rem_head_ref = _ff_checkout.remote_default_branch(repo, remote=remote_name)
+            else:
+                rc_rh, rh_out, _ = git(repo, "symbolic-ref", "--quiet", f"refs/remotes/{remote_name}/HEAD")
+                prefix = f"refs/remotes/{remote_name}/"
+                if rc_rh == 0 and rh_out.strip().startswith(prefix):
+                    rem_head_ref = f"{remote_name}/{rh_out.strip()[len(prefix):]}"
+            _validate_target_sha_local(repo, to_sha, head, up, rem_head_ref)
+        ff_dest = to_sha if to_sha is not None else up
+        behind = int(git_out(repo, "rev-list", "--count", f"HEAD..{ff_dest}"))
+        ahead = int(git_out(repo, "rev-list", "--count", f"{ff_dest}..HEAD"))
+        d.update(branch=branch, upstream=upstream, head_before=head, upstream_head=up, behind=behind, ahead=ahead,
+                 pulled=False, blocked_by=[])
+        if to_sha is not None:
+            d["target_commit"] = to_sha
+        to_note = f" --to {short(to_sha)}" if to_sha is not None else ""
+        rep.say(f"ade-update{' --check' if check else ''}{to_note}: {repo} ({branch}, upstream {upstream})")
+
+        if behind and ahead:
+            d["repo_state"] = "diverged"
+            raise Stop(EXIT_NON_FF, f"{branch} has diverged from {upstream} (ahead {ahead}, behind {behind}); "
+                       "ade-update never merges or resets: resolve by hand, then rerun")
+        if behind:
+            d["repo_state"] = "behind"
+            changed = set(git_z(repo, "diff", "--name-only", "-z", "--no-renames", "HEAD", ff_dest))
+            # tracked modifications, untracked files and ignored paths (`!!`; a pull overwrites those silently).
+            # `--ignored=matching` (PR 20 LOW b): an ignored directory is one `!! dir/` row, not every file under it
+            # (`--ignored` alone is traditional and listed 5k+ entries under a large node_modules).
+            parts = git_z(repo, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all",
+                          "--ignored=matching")
+            dirty = parse_porcelain_z(parts)
+            ignorecase = git_ignorecase(repo)
+            hits = collides(changed, dirty, ignorecase=ignorecase)
+            blocked = sorted(hits)
+            d["blocked_by"] = blocked
+            d["ignorecase"] = ignorecase
+            dest_label = short(to_sha) if to_sha is not None else upstream
+            rep.say(f"repo: behind {dest_label} by {behind} commit{'s' if behind != 1 else ''} ({short(head)} -> {short(ff_dest)})")
+            shown_hits = [show_path(p) if hits[p] == p else f"{show_path(p)} (local {show_path(hits[p])})" for p in blocked]
+            if blocked and not check:
+                shown = "\n".join(f"  {p}" for p in shown_hits)
+                raise Stop(EXIT_DIRTY, "the update would change or create paths with local modifications or untracked/"
+                           "ignored files; nothing merged. "
+                           f"Commit or set them aside (never stash another agent's edits), then rerun:\n{shown}")
+            if blocked:
+                rep.say("  the apply would refuse (exit 2): local modifications or untracked/ignored files in "
+                        + ", ".join(shown_hits))
+            if check:
+                if not blocked:
+                    rep.say("  would run: " + shlex.join(["git", "-C", str(repo), "merge", "--ff-only", "--no-autostash", ff_dest]))
+                problems.append("behind")
+            else:
+                # `ff_dest` is the commit the collision check covered; no second fetch, so a newer upstream commit with
+                # unchecked paths is never brought in (the next run fetches and checks it)
+                rc, out, err = git(repo, "merge", "--ff-only", "--no-autostash", ff_dest, timeout=MERGE_TIMEOUT)
+                if rc != 0 and git_out(repo, "rev-parse", "HEAD").lower() == ff_dest:
+                    # the fast-forward itself landed; a post-merge hook timed out or failed afterwards (Codex pass 10)
+                    rep.say(f"  fast-forward applied, then git exited {rc} (a post-merge hook?): {(err or out).strip()[:300]}")
+                    d["merge_warning"] = (err or out).strip()[:300]
+                    problems.append("merge warning")  # the hook may still be running or hold .git/index.lock (adv round 14)
+                elif rc != 0:
+                    raise Stop(pull_failure_code(err or out),
+                               f"git merge --ff-only --no-autostash {short(ff_dest)} failed; nothing merged or reset:\n{(err or out).strip()}")
+                d["pulled"] = True
+                rep.say(f"  fast-forwarded to {short(git_out(repo, 'rev-parse', 'HEAD'))}")
+        else:
+            d["repo_state"] = "current"
+            extra = f" (ahead of {upstream} by {ahead}, unpushed)" if ahead else ""
+            rep.say(f"repo: current at {short(head)}{extra}")
+        new_head = git_out(repo, "rev-parse", "HEAD").lower()
+        d["head_after"] = new_head
+        target = ff_dest if (check and behind) else new_head  # the revision whose tree this run reports on
 
     # 2. skills
     names, skipped = skill_names(repo)
@@ -1387,7 +1549,17 @@ def update(rep, args, repo):
         rep.say("~/.local/bin tool links: report-only: not the canonical checkout; the links point at its bin/, never here")
 
     # 3a. installed graft hook copy, separate from the report-only symlink inventory.
-    authorized_copy = branch == "master" and upstream == "origin/master" and target == up
+    if to_sha is None:
+        authorized_copy = branch == "master" and upstream == "origin/master" and target == up
+    elif check or (allow_detached and detached_mode):
+        authorized_copy = (
+            target == to_sha
+            and head == to_sha
+            and (branch == "master" or detached_mode)
+            and _is_ancestor_of_origin_master(repo, to_sha)
+        )
+    else:
+        authorized_copy = branch == "master" and upstream == "origin/master" and target == to_sha
     helper = install_graft_helper(repo, check, can_link, target, authorized_copy)
     d["graft_helper"] = helper
     if helper["state"] not in ("ok", "skipped"):
@@ -1551,6 +1723,13 @@ def main(argv=None):
                                         "skill-everywhere (not found, failed or incomplete), graft helper or state-file error.")
     ap.add_argument("--repo", default=DEFAULT_REPO, help=f"the checkout (default {DEFAULT_REPO})")
     ap.add_argument("--check", action="store_true", help="report only; change nothing, exit 10 when behind, links missing or graft helper differs")
+    ap.add_argument("--to", dest="to_sha", default=None,
+                    help="40-hex commit SHA on the remote default branch: fast-forward to this commit instead of "
+                         "upstream tip, or with --check verify HEAD and links/hooks match this commit without fetching "
+                         "(detached HEAD allowed when HEAD equals SHA)")
+    ap.add_argument("--allow-detached", action="store_true",
+                    help="with --to SHA (non-check): allow stage 4 relink on a detached HEAD already equal to SHA "
+                         "without fetching or modifying git refs (used by rollback relink)")
     ap.add_argument("--fix-links", action="store_true",
                     help="repair only canonical ~/.claude commands, agents and hooks; back up displaced entries")
     ap.add_argument("--auto", action="store_true",
@@ -1570,11 +1749,23 @@ def main(argv=None):
     ap.add_argument("--state", default=None, help=f"applied-revision record (default {DEFAULT_STATE}; a non-canonical "
                     "--repo defaults to its own record beside it)")
     args = ap.parse_args(argv)
-    if args.fix_links and (args.check or args.auto or args.apply or args.apply_checkout):
-        ap.error("--fix-links cannot be combined with --check, --auto, --apply or --apply-checkout")
+    if args.fix_links and (args.check or args.auto or args.apply or args.apply_checkout or args.to_sha or args.allow_detached):
+        ap.error("--fix-links cannot be combined with --check, --auto, --apply, --apply-checkout, --to or --allow-detached")
     if args.auto and args.check:
         print("ade-update: --auto and --check are mutually exclusive", file=sys.stderr)
         return 2
+    if args.auto and (args.to_sha or args.allow_detached):
+        print("ade-update: --to / --allow-detached cannot be combined with --auto", file=sys.stderr)
+        return 2
+    if args.allow_detached and not args.to_sha:
+        print("ade-update: --allow-detached requires --to SHA", file=sys.stderr)
+        return 2
+    if args.to_sha is not None:
+        raw_to = args.to_sha.strip().lower()
+        if not SHA_RE.fullmatch(raw_to):
+            print(f"ade-update: --to requires a 40-character hex commit SHA, got {args.to_sha!r}", file=sys.stderr)
+            return 2
+        args.to_sha = raw_to
     if args.apply_checkout and not args.auto:
         print("ade-update: --apply-checkout requires --auto", file=sys.stderr)
         return 2

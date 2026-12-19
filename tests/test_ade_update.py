@@ -713,7 +713,7 @@ def test_a_pull_hint_with_a_space_in_the_path_is_quoted(env):
     r = env.run("--check", repo=spaced)
     line = next(l for l in r.stdout.splitlines() if "would run: git" in l)
     assert shlex.split(line.split("would run: ")[1]) == ["git", "-C", str(spaced), "merge", "--ff-only",
-                                                         env.head(env.seed)]
+                                                         "--no-autostash", env.head(env.seed)]
 
 
 def test_repo_inside_a_subdirectory_is_refused_with_exit_4(env):
@@ -2390,3 +2390,129 @@ def test_self_managed_skill_states_are_classified_not_stuck():
     assert mod.classify("other link -> /x/graft (graft rewrites through it; left alone)") == "stuck"
     rows = mod.parse_skill_check("== graft\n  gemini        self-managed by graft; not linked\n")
     assert rows == [("graft", "gemini", "self-managed by graft; not linked")]
+
+
+# --- F4: --to <sha>, --check --to <sha>, and --allow-detached (docs/fleet-auto-update.md C.3, C.6) ---
+
+
+def test_to_sha_fast_forwards_to_exact_intermediate_commit(env):
+    shutil.copy(SCRIPT.parent / "ade_ff_checkout.py", env.bin / "ade_ff_checkout.py")
+    c1 = env.publish({"notes.txt": "v1\n", "only_c1.txt": "c1\n"}, message="c1")
+    c2 = env.publish({"notes.txt": "v2\n", "only_c2.txt": "c2\n"}, message="c2")
+
+    # Local untracked file colliding ONLY with c2 must NOT block --to c1.
+    (env.machine / "only_c2.txt").write_text("local edit for c2\n")
+
+    r = env.run("--to", c1, "--json")
+    assert r.returncode == 0, r.stdout + r.stderr
+    data = json.loads(r.stdout)
+    assert data["pulled"] is True
+    assert data["head_after"] == c1
+    assert data["target_commit"] == c1
+    assert data["upstream_head"] == c2
+    assert env.head(env.machine) == c1
+    assert (env.machine / "only_c1.txt").read_text() == "c1\n"
+    assert (env.machine / "only_c2.txt").read_text() == "local edit for c2\n"
+
+
+def test_to_sha_rejects_invalid_and_non_ff_and_colliding_targets(env):
+    shutil.copy(SCRIPT.parent / "ade_ff_checkout.py", env.bin / "ade_ff_checkout.py")
+    c1 = env.publish({"notes.txt": "v1\n"}, message="c1")
+
+    # Invalid SHA format -> exit 2.
+    r_bad = env.run("--to", c1[:12], "--json")
+    assert r_bad.returncode == 2
+    r_ref = env.run("--to", "origin/master", "--json")
+    assert r_ref.returncode == 2
+
+    # Off-branch commit -> exit 3 (non-ff).
+    sh("git", "checkout", "-q", "-b", "side", env.first, cwd=env.seed)
+    commit(env.seed, "side", {"side.txt": "side\n"})
+    side_sha = env.head(env.seed)
+    sh("git", "push", "-q", "origin", "side", cwd=env.seed)
+    sh("git", "fetch", "-q", "origin", cwd=env.machine)
+    r_side = env.run("--to", side_sha, "--json")
+    assert r_side.returncode == 3, r_side.stdout + r_side.stderr
+    assert env.head(env.machine) == env.first
+
+    # Collision on c1 -> exit 2.
+    (env.machine / "notes.txt").write_text("local conflict\n")
+    r_col = env.run("--to", c1, "--json")
+    assert r_col.returncode == 2, r_col.stdout + r_col.stderr
+    assert env.head(env.machine) == env.first
+
+
+def test_check_to_sha_offline_no_fetch_and_accepts_detached_head(env):
+    shutil.copy(SCRIPT.parent / "ade_ff_checkout.py", env.bin / "ade_ff_checkout.py")
+    c1 = env.publish({"notes.txt": "v1\n"}, message="c1")
+    r_apply = env.run("--to", c1, "--json")
+    assert r_apply.returncode == 0, r_apply.stdout + r_apply.stderr
+
+    # Publish newer unsoaked c2 AND break origin URL to prove --check --to never fetches or compares to upstream tip.
+    c2 = env.publish({"notes.txt": "v2\n"}, message="c2")
+    sh("git", "remote", "set-url", "origin", str(env.tmp / "nonexistent-origin.git"), cwd=env.machine)
+
+    # At c1 while origin has c2 (and origin URL is unreachable): --check --to c1 exits 0!
+    r_chk = env.run("--check", "--to", c1, "--json")
+    assert r_chk.returncode == 0, r_chk.stdout + r_chk.stderr
+    data = json.loads(r_chk.stdout)
+    assert data["repo_state"] == "current"
+    assert data["no_fetch"] is True
+    assert data["target_commit"] == c1
+
+    # Target mismatch (asking for c2 while at c1): exits 10!
+    r_mis = env.run("--check", "--to", c2, "--json")
+    assert r_mis.returncode == 10, r_mis.stdout + r_mis.stderr
+    assert json.loads(r_mis.stdout)["repo_state"] == "target_mismatch"
+
+    # Detached HEAD equal to c1: --check --to c1 exits 0 (C.6 rollback verification)!
+    sh("git", "switch", "--detach", c1, cwd=env.machine)
+    r_det = env.run("--check", "--to", c1, "--json")
+    assert r_det.returncode == 0, r_det.stdout + r_det.stderr
+    det_data = json.loads(r_det.stdout)
+    assert det_data["detached"] is True
+    assert det_data["repo_state"] == "current"
+
+    # Missing skill link under detached --check --to c1 -> exits 10.
+    env.skills({"alpha": [["claude", "missing"]]})
+    r_bad_link = env.run("--check", "--to", c1, "--json")
+    assert r_bad_link.returncode == 10
+
+    # --to c1 --allow-detached relinks on detached HEAD equal to c1 without fetching!
+    r_relink = env.run("--to", c1, "--allow-detached", "--json")
+    assert r_relink.returncode == 0, r_relink.stdout + r_relink.stderr
+    assert json.loads(r_relink.stdout)["detached"] is True
+    assert env.run("--check", "--to", c1, "--json").returncode == 0
+
+    # --to <other> --allow-detached refuses when detached HEAD != target.
+    r_wrong = env.run("--to", env.first, "--allow-detached", "--json")
+    assert r_wrong.returncode == 3
+
+
+def test_merge_ff_only_uses_no_autostash_with_merge_autostash_true(env):
+    """LOW #7: ade-update passes --no-autostash so merge.autostash=true never stashes local edits."""
+    c1 = env.publish({"notes.txt": "v1\n"}, message="c1")
+    sh("git", "config", "merge.autostash", "true", cwd=env.machine)
+
+    # Dry-run hint shows --no-autostash.
+    r_chk = env.run("--check")
+    line = next(l for l in r_chk.stdout.splitlines() if "would run: git" in l)
+    assert "--no-autostash" in shlex.split(line.split("would run: ")[1])
+
+    # Colliding edit refuses cleanly with empty stash list.
+    (env.machine / "notes.txt").write_text("local edit\n")
+    r_col = env.run("--json")
+    assert r_col.returncode == 2
+    assert env.head(env.machine) == env.first
+    assert sh("git", "stash", "list", cwd=env.machine).strip() == ""
+
+    # Non-colliding edit advances cleanly without creating any stash.
+    sh("git", "checkout", "--", "notes.txt", cwd=env.machine)
+    (env.machine / "unrelated.txt").write_text("keep me\n")
+    r_ok = env.run("--json")
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+    assert env.head(env.machine) == c1
+    assert (env.machine / "unrelated.txt").read_text() == "keep me\n"
+    assert sh("git", "stash", "list", cwd=env.machine).strip() == ""
+
+
