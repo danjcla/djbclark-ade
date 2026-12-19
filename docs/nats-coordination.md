@@ -217,7 +217,7 @@ New `bin/ade-coord` commands for dynamic enrollment and lead inbox handling:
 
 - `role bind-resources` / `claim bind` and `claim get`: atomically binds/revokes claim resources on active roles (`ade_claims new --bind-role` creates the claim before binding and rolls back on failure; `ade_claims reconcile-binding` performs the network bind outside `_claims_lock()`).
 - `alias get` / `alias bind`: queries or binds an agent-to-role alias on an active role.
-- `inbox pull` and `inbox ack`: validates per-message worker assignment before issuing `ADE-inbox-recorded`, skips/quarantines unassigned messages (which remain disposable with `inbox ack` `disposition: "rejected"`), and records `processed` receipts on ack.
+- `inbox pull` and `inbox ack`: validates per-message worker assignment before issuing `ADE-inbox-recorded`, skips/quarantines unassigned messages and poison reports with unsafe or non-string `payload.sender` values (redacting unsafe senders to `null` in `quarantined[].sender`; quarantined reports remain disposable with `inbox ack` `disposition: "rejected"`), and records `processed` receipts on ack.
 
 ## Read-only configured agent relationships
 
