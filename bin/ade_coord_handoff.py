@@ -27,15 +27,70 @@ SUPPORTED_RETIREMENT_PROVIDERS = ("antigravity", "claude", "codex", "pi")
 MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
 
 
+DAEMON_STATUS_ATTEMPTS = 3
+DAEMON_STATUS_BACKOFF_S = 1.0
+
+
+def _status_complete(status):
+    """A daemon-status readback names both the running version and the server."""
+    return (
+        isinstance(status, dict)
+        and isinstance(status.get("daemonVersion"), str) and bool(status["daemonVersion"])
+        and isinstance(status.get("serverId"), str) and bool(status["serverId"])
+    )
+
+
 def native(*args):
+    if args == ("daemon-status",):
+        return _native_daemon_status_once()
     started = time.monotonic()
     try:
-        argv = ["paseo", "daemon", "status", "--json"] if args == ("daemon-status",) else ["paseo", "agent", *args, "--json"]
+        argv = ["paseo", "agent", *args, "--json"]
         result = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True)
         metric("native " + args[0], time.monotonic() - started, len(json.dumps(args)), len(result.stdout))
         return json.loads(result.stdout)
     except Exception:  # noqa: BLE001 - fails closed: any native failure is the opaque NATIVE_RETIREMENT_UNKNOWN
         raise CoordinationError("NATIVE_RETIREMENT_UNKNOWN") from None
+
+
+def _native_daemon_status_once(*, run=subprocess.run):
+    """One `paseo daemon status --json` read; a failed or unparsable read is None (unknown).
+
+    Re-reading is `_live_daemon_status`'s job, so every native_call (this one, the
+    self-session bridge, test doubles) gets the same bounded retry.
+    """
+    started = time.monotonic()
+    try:
+        result = run(["paseo", "daemon", "status", "--json"], capture_output=True, text=True, timeout=30, check=True)
+        status = json.loads(result.stdout)
+    except Exception:  # noqa: BLE001 - fails closed: an unreadable status is unknown, never a mismatch
+        return None
+    metric("native daemon-status", time.monotonic() - started, 0, len(result.stdout))
+    return status
+
+
+def _live_daemon_status(native_call, *, attempts=DAEMON_STATUS_ATTEMPTS, backoff=DAEMON_STATUS_BACKOFF_S, sleep=None):
+    """Live status from an injected or real native_call, re-read while the daemon is too busy to answer.
+
+    A loaded daemon answers with local fields only plus a `note` (DAEMON_REQUEST_TIMEOUT,
+    "Cannot connect ... Connection timed out") and no `daemonVersion`. That is an unknown
+    readback, not a different version: it is re-read (sleeping backoff, then 2*backoff)
+    and then reported as DAEMON_STATUS_UNAVAILABLE, never compared against a contract.
+    A native_call that raises CoordinationError counts as one incomplete read.
+    `sleep` defaults to time.sleep looked up at call time, so a patched time.sleep applies.
+    """
+    if sleep is None:
+        sleep = time.sleep
+    for attempt in range(attempts):
+        try:
+            live = native_call("daemon-status")
+        except CoordinationError:
+            live = None
+        if _status_complete(live):
+            return live
+        if attempt + 1 < attempts:
+            sleep(backoff * (2 ** attempt))
+    raise CoordinationError("DAEMON_STATUS_UNAVAILABLE")
 
 
 def census(path, *, timeout=30):
@@ -99,9 +154,12 @@ def _manifest_contracts(manifest):
     return contracts
 
 
-def _verify_close_contract(contract, *, cfg, prior, native_call, source=None, legacy_codex=False):
+def _verify_close_contract(contract, *, cfg, prior, native_call, source=None, legacy_codex=False, live=None):
+    # `live` is a complete status the caller already read; passing it keeps one
+    # bounded status check per decision (no second read, no read-A/verify-B gap).
     manifest = json.loads(Path(cfg["generation_manifest"]).read_text())
-    live = native_call("daemon-status")
+    if live is None:
+        live = _live_daemon_status(native_call)
     if live.get("daemonVersion") != contract.get("daemon_version") or live.get("serverId") != contract.get("server"):
         raise CoordinationError("RUNNING_DAEMON_CONTRACT_MISMATCH")
     if contract.get("server") != prior["owner"]["server"] or contract.get("verified") is not True:
@@ -120,7 +178,7 @@ def _verify_close_contract(contract, *, cfg, prior, native_call, source=None, le
 
 
 def _replacement_close_contract(saved, *, cfg, prior, native_call):
-    live = native_call("daemon-status")
+    live = _live_daemon_status(native_call)
     server, version = live.get("serverId"), live.get("daemonVersion")
     provider = saved.get("provider")
     if (
@@ -139,7 +197,7 @@ def _replacement_close_contract(saved, *, cfg, prior, native_call):
         source = native_call("inspect", prior["owner"]["agent"])
         if source.get("Archived") is not False:
             return None
-        _verify_close_contract(replacement, cfg=cfg, prior=prior, native_call=native_call, source=source)
+        _verify_close_contract(replacement, cfg=cfg, prior=prior, native_call=native_call, source=source, live=live)
     return replacement
 
 
@@ -673,12 +731,12 @@ def recover(request, *, cfg=None, native_call=native, inspect=process_identity, 
         matching_contracts = [c for c in _manifest_contracts(manifest) if c.get("provider") == prov and c.get("server") == prior["owner"]["server"] and c.get("verified") is True]
         has_verified_close_contract = False
         if matching_contracts:
-            live_status = native_call("daemon-status")
+            live_status = _live_daemon_status(native_call)
             selected = next(
                 (c for c in matching_contracts if c.get("daemon_version") == live_status.get("daemonVersion")),
                 matching_contracts[0],
             )
-            _verify_close_contract(selected, cfg=cfg, prior=prior, native_call=native_call, source=post_inspect)
+            _verify_close_contract(selected, cfg=cfg, prior=prior, native_call=native_call, source=post_inspect, live=live_status)
             if post_inspect.get("Status") != "closed":
                 raise CoordinationError("PROVIDER_RUNTIME_NOT_CLOSED")
             has_verified_close_contract = True
