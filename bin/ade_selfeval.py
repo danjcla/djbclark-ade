@@ -32,6 +32,7 @@ KEEP_EVIDENCE = 50                 # newest evidence entries kept per cause
 GROW_AFTER_S = 24 * 3600.0         # a cause is reported again only after this long since it was last reported
 PRUNE_AFTER_S = 30 * 86400.0       # causes quiet for this long (with no unreported growth) are pruned from state
 MAX_PRUNED = 500                   # bounded tombstones kept for pruned causes so wide --since runs do not re-report retired evidence
+MAX_FOLDED = 500                   # bounded overflow-fold alias map so folded causes stay routed to their overflow bucket across slot reopens
 MAX_CAUSES_PER_PREFIX = 50         # cap distinct dynamic cause keys per prefix; excess folds into `<prefix>:_overflow`
 MAX_CAUSES = 256                   # global cap on distinct cause keys in state["causes"]; excess folds into `:_overflow`
 BOUNDED_CAUSE_PREFIXES = frozenset({
@@ -41,6 +42,8 @@ BOUNDED_CAUSE_PREFIXES = frozenset({
     "guard-stopped-for-good",
     "permit-error",
     "permit-kept",
+    "sign-verify-failed",
+    "silent-success",
     "stall",
 })
 TAIL_BYTES = 8 * 1024 * 1024       # a JSONL source is read from its last 8 MiB only (bounded memory)
@@ -1062,6 +1065,20 @@ def _valid_pruned_entry(rec: Any) -> bool:
     )
 
 
+def _is_overflow_key(key: Any) -> bool:
+    return isinstance(key, str) and (
+        key == "_overflow" or (key.endswith(":_overflow") and len(key) > len(":_overflow"))
+    )
+
+
+def _valid_folded_entry(rec: Any) -> bool:
+    return (
+        isinstance(rec, dict)
+        and _is_overflow_key(rec.get("target"))
+        and time_key(rec.get("last_seen")) is not None
+    )
+
+
 def load_state(path: Path) -> dict:
     """The cause state, or an empty one when the file does not exist. A file that exists and is not a valid state raises CorruptState."""
     try:
@@ -1086,6 +1103,13 @@ def load_state(path: Path) -> dict:
         for key, rec in pruned.items():
             if not isinstance(key, str) or not _valid_pruned_entry(rec):
                 raise CorruptState("a pruned tombstone is malformed")
+    folded = data.get("folded")
+    if folded is not None:
+        if not isinstance(folded, dict):
+            raise CorruptState("folded aliases malformed")
+        for key, rec in folded.items():
+            if not isinstance(key, str) or not key or _is_overflow_key(key) or not _valid_folded_entry(rec):
+                raise CorruptState("a folded alias is malformed")
     return data
 
 
@@ -1137,6 +1161,51 @@ def _pruned_cutoff(state: dict, name: str) -> tuple[tuple[int, int], str] | None
     if tk is None or not isinstance(cid, str):
         return None
     return (tk, cid)
+
+
+def _overflow_targets(name: str) -> tuple[str, ...]:
+    prefix = name.split(":", 1)[0] if ":" in name else ""
+    if prefix in BOUNDED_CAUSE_PREFIXES:
+        return (f"{prefix}:_overflow", "_overflow")
+    return ("_overflow",)
+
+
+def _find_live_overflow_for_evidence(state: dict, name: str, evs: list[Evidence]) -> str | None:
+    """Return a live overflow bucket in `state["causes"]` that already holds any `<hash8>:<id>` for `name`."""
+    if _is_overflow_key(name):
+        return None
+    causes = state.get("causes")
+    if not isinstance(causes, dict):
+        return None
+    tag_prefix = f"{short_hash(name, 8)}:"
+    tagged_ids = {f"{tag_prefix}{ev.id}" for ev in evs}
+    for cand in _overflow_targets(name):
+        cause = causes.get(cand)
+        if not isinstance(cause, dict):
+            continue
+        if any(e.get("id") in tagged_ids for e in cause.get("evidence", ())):
+            return cand
+    return None
+
+
+def _trim_folded(state: dict) -> None:
+    folded = state.get("folded")
+    if not isinstance(folded, dict):
+        return
+    if len(folded) > MAX_FOLDED:
+        causes = state.get("causes") if isinstance(state.get("causes"), dict) else {}
+        ranked = sorted(
+            folded.items(),
+            key=lambda kv: (
+                1 if kv[1].get("target") in causes else 0,
+                time_key(kv[1].get("last_seen")) or (0, 0),
+                kv[0],
+            ),
+        )
+        for old_name, _ in ranked[:len(folded) - MAX_FOLDED]:
+            del folded[old_name]
+    if not folded:
+        state.pop("folded", None)
 
 
 def _bounded_cause_key(known: set[str], name: str) -> str:
@@ -1210,6 +1279,7 @@ def prune_stale_causes(
     prune_after_s: float = PRUNE_AFTER_S,
     *,
     active: set[str] | frozenset[str] = frozenset(),
+    active_raw: set[str] | frozenset[str] = frozenset(),
 ) -> list[str]:
     """Remove causes that did not fire in this run, have no unreported growth, and have been quiet for at least `prune_after_s`.
     Retains a compact bounded tombstone watermark per pruned cause under `state["pruned"]` so a later wide `--since` run does
@@ -1256,6 +1326,24 @@ def prune_stale_causes(
         )
         for old_name, _ in ranked[:len(tombstones) - MAX_PRUNED]:
             del tombstones[old_name]
+    folded = state.get("folded")
+    if isinstance(folded, dict):
+        tombstone_map = state.get("pruned") if isinstance(state.get("pruned"), dict) else {}
+        for alias_name in sorted(list(folded)):
+            rec = folded[alias_name]
+            target = rec.get("target")
+            if alias_name in causes or (target not in causes and target not in tombstone_map):
+                del folded[alias_name]
+                continue
+            if alias_name in active_raw:
+                continue
+            last_seen = parse_time(rec.get("last_seen"))
+            if last_seen is not None and now - last_seen >= prune_after_s and target in causes:
+                tag_prefix = f"{short_hash(alias_name, 8)}:"
+                ev_list = causes[target].get("evidence") or []
+                if not any(isinstance(e.get("id"), str) and e["id"].startswith(tag_prefix) for e in ev_list):
+                    del folded[alias_name]
+        _trim_folded(state)
     return pruned
 
 
@@ -1275,12 +1363,33 @@ def apply_evidence(
         raw_by_cause.setdefault(ev.cause, []).append(ev)
     by_cause: dict[str, list[Evidence]] = {}
     known_causes = set(state["causes"])
+    folded_map = state.get("folded") if isinstance(state.get("folded"), dict) else {}
     for name in sorted(raw_by_cause):
         cutoff = _pruned_cutoff(state, name)
         evs = [ev for ev in raw_by_cause[name] if cutoff is None or _ev_key(ev) > cutoff]
         if not evs:
             continue
-        target = _bounded_cause_key(known_causes, name)
+        if name in known_causes:
+            target = name
+        else:
+            alias = folded_map.get(name)
+            alias_target = alias.get("target") if isinstance(alias, dict) else None
+            if alias_target and alias_target in state["causes"]:
+                target = alias_target
+            else:
+                if alias_target:
+                    alias_cutoff = _pruned_cutoff(state, alias_target)
+                    if alias_cutoff is not None:
+                        tag = short_hash(name, 8)
+                        evs = [
+                            ev
+                            for ev in evs
+                            if (time_key(iso_us(ev.time)) or (0, 0), f"{tag}:{ev.id}") > alias_cutoff
+                        ]
+                        if not evs:
+                            continue
+                matched_ov = _find_live_overflow_for_evidence(state, name, evs)
+                target = matched_ov if matched_ov is not None else _bounded_cause_key(known_causes, name)
         if target != name:
             tag = short_hash(name, 8)
             evs = [Evidence(target, f"{tag}:{ev.id}", ev.time, ev.line) for ev in evs]
@@ -1289,8 +1398,19 @@ def apply_evidence(
                 evs = [ev for ev in evs if _ev_key(ev) > ov_cutoff]
                 if not evs:
                     continue
+            folded_state = state.get("folded")
+            if not isinstance(folded_state, dict):
+                folded_state = {}
+                state["folded"] = folded_state
+            folded_state[name] = {"target": target, "last_seen": iso(now)}
+            folded_map = folded_state
+        elif name in folded_map:
+            folded_state = state.get("folded")
+            if isinstance(folded_state, dict):
+                folded_state.pop(name, None)
         known_causes.add(target)
         by_cause.setdefault(target, []).extend(evs)
+    _trim_folded(state)
     reports: list[Reported] = []
     for name in sorted(by_cause):
         cause = state["causes"].get(name)
@@ -1309,7 +1429,7 @@ def apply_evidence(
         if name not in by_cause and _is_grown(state["causes"][name], now):
             reports.append(_report(name, state["causes"][name], "grown", now))
     if prune_after_s is not None:
-        prune_stale_causes(state, now, prune_after_s, active=frozenset(by_cause))
+        prune_stale_causes(state, now, prune_after_s, active=frozenset(by_cause), active_raw=frozenset(raw_by_cause))
     return sorted(reports, key=lambda r: r.cause)
 
 

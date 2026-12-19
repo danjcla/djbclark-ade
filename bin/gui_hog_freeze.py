@@ -142,7 +142,7 @@ class Ops:
         if os.path.isdir("/proc/self"):
             for p in pids:
                 try:
-                    raw = Path(f"/proc/{p}/stat").read_text()
+                    raw = Path(f"/proc/{p}/stat").read_bytes().decode("utf-8", "replace")
                     uid = os.stat(f"/proc/{p}").st_uid
                 except (FileNotFoundError, ProcessLookupError):
                     continue

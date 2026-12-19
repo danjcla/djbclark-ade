@@ -1546,3 +1546,103 @@ def test_dynamic_cause_keys_are_bounded_and_overflow_cleanly(w, capsys, monkeypa
     assert gstate["causes"]["_overflow"]["distinct_count"] == 2
 
 
+def test_overflow_folded_cause_does_not_rereport_as_new_when_slot_reopens(w, capsys, monkeypatch):
+    # Exact 1-key cap repro: A + B -> B folds into stall:_overflow; 40d later A is pruned while B's same evidence
+    # is scanned; scanning B's identical evidence again must report 0 new causes (no spurious stall:B new).
+    monkeypatch.setattr(se, "MAX_CAUSES_PER_PREFIX", 1)
+    ev_a = [ev("stall:A", 1, NOW - H), ev("stall:A", 2, NOW - H + 1), ev("stall:A", 3, NOW - H + 2)]
+    ev_b = [ev("stall:B", 10, NOW - H), ev("stall:B", 11, NOW - H + 1), ev("stall:B", 12, NOW - H + 2)]
+
+    state = fresh_state()
+    r1 = se.apply_evidence(state, ev_a + ev_b, NOW)
+    assert [(r.cause, r.status) for r in r1] == [("stall:A", "new"), ("stall:_overflow", "new")]
+    assert state["causes"]["stall:_overflow"]["distinct_count"] == 3
+    assert state.get("folded", {}).get("stall:B", {}).get("target") == "stall:_overflow"
+
+    # Scan 2 (40d later): stall:A is pruned while stall:B's same evidence is scanned.
+    day40 = NOW + 40 * se.DAY
+    r2 = se.apply_evidence(state, ev_b, day40)
+    assert r2 == []
+    assert "stall:A" not in state["causes"]
+    assert "stall:_overflow" in state["causes"]
+
+    # Scan 3 (slot reopened): stall:B's identical evidence must NOT be re-admitted or reported as new.
+    r3 = se.apply_evidence(state, ev_b, day40 + H)
+    assert r3 == []
+    assert set(state["causes"]) == {"stall:_overflow"}
+    assert state["causes"]["stall:_overflow"]["distinct_count"] == 3
+
+    # New evidence for stall:B grows stall:_overflow without double-counting the old evidence.
+    ev_b_more = ev_b + [ev("stall:B", 13, day40 + 25 * H)]
+    r4 = se.apply_evidence(state, ev_b_more, day40 + 25 * H)
+    assert [(r.cause, r.status, r.distinct_count, r.previously_reported) for r in r4] == [
+        ("stall:_overflow", "grown", 4, 3),
+    ]
+
+    # Defense-in-depth: even if folded alias was evicted/absent (e.g. legacy state), existing overflow evidence IDs
+    # still prevent double-counting or spurious new admission when a slot is open.
+    state.pop("folded", None)
+    r5 = se.apply_evidence(state, ev_b_more, day40 + 26 * H)
+    assert r5 == []
+    assert set(state["causes"]) == {"stall:_overflow"}
+    assert state["causes"]["stall:_overflow"]["distinct_count"] == 4
+
+    # Same protection holds under global MAX_CAUSES when an unrelated cause is pruned.
+    monkeypatch.setattr(se, "MAX_CAUSES", 1)
+    gstate = fresh_state()
+    ev_alpha = [ev("alpha", 1, NOW - H)]
+    ev_beta = [ev("beta", 2, NOW - H)]
+    assert [(r.cause, r.status) for r in se.apply_evidence(gstate, ev_alpha + ev_beta, NOW)] == [
+        ("_overflow", "new"),
+        ("alpha", "new"),
+    ]
+    assert se.apply_evidence(gstate, ev_beta, day40) == []
+    assert "alpha" not in gstate["causes"]
+    assert se.apply_evidence(gstate, ev_beta, day40 + H) == []
+    assert set(gstate["causes"]) == {"_overflow"}
+
+    # When the overflow bucket itself is later pruned, wide --since must not re-report retired folded evidence,
+    # while genuinely newer evidence can cleanly re-enter.
+    day80 = day40 + 40 * se.DAY
+    assert se.apply_evidence(gstate, [], day80) == []
+    assert gstate["causes"] == {}
+    assert "_overflow" in gstate.get("pruned", {})
+    assert se.apply_evidence(gstate, ev_beta, day80 + H) == []
+    assert gstate["causes"] == {}
+    fresh_beta = [ev("beta", 99, day80 + 2 * H)]
+    r_fresh = se.apply_evidence(gstate, ev_beta + fresh_beta, day80 + 2 * H)
+    assert [(r.cause, r.status, r.distinct_count) for r in r_fresh] == [("beta", "new", 1)]
+    assert "beta" not in gstate.get("folded", {})
+
+    # Folded alias map is bounded by MAX_FOLDED, validated strictly on load, and zero-write under --dry-run.
+    monkeypatch.setattr(se, "MAX_CAUSES_PER_PREFIX", 1)
+    monkeypatch.setattr(se, "MAX_CAUSES", 256)
+    monkeypatch.setattr(se, "MAX_FOLDED", 3)
+    bstate = fresh_state()
+    se.apply_evidence(bstate, [ev("stall:keep", 1, NOW)], NOW, prune_after_s=None)
+    for i in range(5):
+        se.apply_evidence(bstate, [ev(f"stall:f{i}", i + 10, NOW + i * H)], NOW + i * H, prune_after_s=None)
+    assert len(bstate.get("folded", {})) == 3
+    assert set(bstate["folded"]) == {"stall:f2", "stall:f3", "stall:f4"}
+
+    bad_folded = {"version": 1, "causes": {}, "folded": {"stall:B": {"target": "stall:not-overflow", "last_seen": z(NOW)}}}
+    w.causes.parent.mkdir(parents=True, exist_ok=True)
+    w.causes.write_text(json.dumps(bad_folded))
+    bad_bytes = w.causes.read_bytes()
+    assert w.run("--dry-run") == 3
+    assert w.causes.read_bytes() == bad_bytes
+
+    valid_folded = {"version": 1, "causes": {}, "folded": {"stall:B": {"target": "stall:_overflow", "last_seen": z(NOW)}}}
+    w.causes.write_text(json.dumps(valid_folded))
+    valid_bytes = w.causes.read_bytes()
+    assert w.run("--dry-run") == 0
+    capsys.readouterr()
+    assert w.causes.read_bytes() == valid_bytes
+
+
+def test_silent_success_and_sign_verify_failed_are_bounded_prefixes():
+    assert "silent-success" in se.BOUNDED_CAUSE_PREFIXES
+    assert "sign-verify-failed" in se.BOUNDED_CAUSE_PREFIXES
+
+
+
