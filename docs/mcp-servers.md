@@ -18,7 +18,7 @@ why, and how to re-enable. This table is otherwise the 2026-08-23 snapshot.
 
 | Server | Transport / command | Scope | What it is |
 |---|---|---|---|
-| `hermes` | stdio: `hermes mcp serve` (historical 2026-08-23 snapshot; now HTTP bridge on the Hermes host only — see below) | user (Hermes host) | The **Hermes Agent** as an MCP server — runs on the Hermes host (`bigmac`) only; remote hosts omit it or use Funnel HTTPS + `HERMES_MCP_TOKEN` |
+| `hermes` | stdio: `hermes mcp serve` (historical 2026-08-23 snapshot; now HTTP bridge on the Hermes host only — see below) | user (Hermes host) | The **Hermes Agent** as an MCP server — runs on the Hermes host only (`[lead_launch].hosts` in `config/ade.toml`: `vps-hub` since 2026-12-19, `bigmac` before); remote hosts omit it or use Funnel HTTPS + `HERMES_MCP_TOKEN` |
 | `beeper` | HTTP: `http://127.0.0.1:23373/v0/mcp` | user | Beeper Desktop's local API — cross-network chat search/read/send. OAuth-gated: only the operator approves it (`/mcp` → beeper → Authenticate in an interactive tab, or `claude mcp login beeper` from a shell); may need re-registering; see below. Re-enabled in Claude Code 2026-10-16 (was blocked 2026-10-10) |
 | `graft` | stdio: `graft mcp` | **removed 2026-10-18** from every TUI (this repo's `.mcp.json` still lists it, neutralised by `disabledMcpjsonServers`) | Repo context graph. Deregistered from every agent TUI on 2026-10-18 (95 MCP calls vs ~24,000 CLI uses in 14 days; a stdio process per session); use the `graft` CLI. Claude Code also lists `graft` and `token-savior` under `disabledMcpjsonServers` in `~/.claude/settings.local.json`, so a stray project `.mcp.json` cannot bring it back. graft 0.23.0's SessionStart reconcile re-added the user-scope entry after the 2026-10-16 upgrade; removed again 2026-10-20 (`claude mcp remove graft -s user`), and the Hermes watchdog `check-graft-wiring-invariants.sh` now fails when any TUI registers it (94e8d95) |
 | `ghost-os` | stdio: `/opt/homebrew/bin/ghost mcp` | user | macOS UI automation via accessibility tree + vision. **Blocked in Claude Code since 2026-10-10** (`deniedMcpServers`) |
@@ -288,7 +288,7 @@ Hermes host only** (`vps-hub` since 2026-12-19, hard flip from `bigmac`; named b
 `site_hermes_host` in the site repo inventory and `[lead_launch].hosts` in `config/ade.toml`).
 Local `~/.hermes/...` paths and loopback `127.0.0.1:18790/mcp` in the notes below apply **on the
 Hermes host**. On any other Mac or Linux host, Codex either omits `[mcp_servers.hermes]` or points
-at the site's Tailscale Funnel HTTPS route (`https://vps-hub.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp`) with a bearer token resolved at runtime from
+at the site's Tailscale Funnel HTTPS route (`https://<vps-hub-funnel-host>:8443/hermes-mcp/mcp`) with a bearer token resolved at runtime from
 `sudo-secretspec` (`HERMES_MCP_TOKEN`, never a literal token in config; see
 `agents/codex/modify_merge.py` and `config/mcp-registry.toml`). Host-scoped wiring checks
 (`bin/ade_client_wiring.py`) resolve the current host from `ADE_LOCAL_HOST` first, then the short

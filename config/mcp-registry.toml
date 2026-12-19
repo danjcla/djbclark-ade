@@ -224,7 +224,7 @@ capabilities = ["messaging", "telegram", "discord", "approvals"]
 expected = { codex = "user" }
 footprint_label = "shared"
 doc = "docs/mcp-servers.md#hermes-added-2026-08-23"
-notes = "Shared loopback bridge to Hermes messaging gateway and approval queue on the Hermes host (vps-hub since 2026-12-19, a NixOS system service running as the operator's user; bigmac before); non-Hermes hosts omit it or connect over the site's Tailscale Funnel HTTPS route (https://vps-hub.greyhound-sidemirror.ts.net:8443/hermes-mcp/mcp) with HERMES_MCP_TOKEN from sudo-secretspec."
+notes = "Shared loopback bridge to Hermes messaging gateway and approval queue on the Hermes host (vps-hub since 2026-12-19, a NixOS system service running as the operator's user; bigmac before); non-Hermes hosts omit it or connect over the site's Tailscale Funnel HTTPS route (https://<vps-hub-funnel-host>:8443/hermes-mcp/mcp) with HERMES_MCP_TOKEN from sudo-secretspec."
 
 [server.measured]
 measured_at = "2026-11-21"
