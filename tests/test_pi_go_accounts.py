@@ -35,6 +35,15 @@ for(const p of providers){
  assert.deepEqual(p.getModels()[0].compat,native.getModels()[0].compat);
  await p.auth.apiKey.check({});
 }
+let catalog;
+const mirrors = accountProviders(native, async () => { throw Error('enumeration used auth'); }, () => catalog);
+assert(mirrors.every(p => p.getModels().length === 1));
+const flash = { ...native.getModels()[0], id: 'flash-fast', name: 'Flash Fast' };
+catalog = { getModels: () => [flash], getAllModels: () => [flash, native.getModels()[0]] };
+for (const provider of mirrors) {
+ assert.deepEqual(provider.getModels().map(m => [m.provider, m.id, m.name]), [[provider.id, 'flash-fast', 'Flash Fast']]);
+ assert.deepEqual(provider.getAllModels().map(m => m.id), ['flash-fast', 'deepseek']);
+}
 assert.equal(calls.length,0);
 const results=await Promise.all(providers.map(p=>p.auth.apiKey.resolve({signal:new AbortController().signal,credential:{key:'ignored-global-key'}})));
 assert.equal(new Set(results.map(r=>r.auth.apiKey)).size,3);
@@ -116,6 +125,133 @@ assert.equal((await p3).auth.apiKey,'shared-key');
     subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True)
 
 
+def test_refreshed_catalog_pins_native_endpoint_and_headers():
+    script = r"""
+import assert from 'node:assert/strict';
+import { accountProviders } from './pi-extensions/go-accounts/providers.mjs';
+
+const nativeModel = {
+  id: 'flash', provider: 'opencode-go', api: 'openai-completions',
+  baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+  headers: { 'X-Static': 'native' },
+};
+const refreshedModel = {
+  ...nativeModel, id: 'flash-fast',
+  baseUrl: 'https://other.example/endpoint',
+  headers: { 'X-Override': 'from-catalog' },
+};
+const stream = model => ({ url: model.baseUrl, headers: model.headers });
+const native = { getModels: () => [nativeModel], streamSimple: stream };
+const source = { getModels: () => [refreshedModel], getAllModels: () => [refreshedModel] };
+const providers = accountProviders(native, undefined, () => source);
+assert.deepEqual(providers.map(p => p.id), ['opencode-go-djbclark', 'opencode-go-dclark', 'opencode-go-t-e']);
+for (const provider of providers) {
+  for (const getModels of [provider.getModels, provider.getAllModels]) {
+    const [model] = getModels();
+    assert.equal(model.id, refreshedModel.id);
+    assert.equal(model.provider, provider.id);
+    assert.deepEqual(provider.streamSimple(model), stream(nativeModel), 'refreshed transport must use the native endpoint and headers');
+  }
+}
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True)
+
+
+def test_throwing_catalog_falls_back_to_native_models():
+    script = r"""
+import assert from 'node:assert/strict';
+import { accountProviders } from './pi-extensions/go-accounts/providers.mjs';
+
+const chat = { id: 'flash', provider: 'opencode-go', api: 'openai-completions' };
+const classifier = { id: 'classify', provider: 'opencode-go', api: 'systemone-classifier' };
+const native = { getModels: () => [chat], getAllModels: () => [chat, classifier] };
+const unavailable = () => { throw new Error('registry unavailable'); };
+for (const catalog of [unavailable, () => ({ getModels: unavailable, getAllModels: unavailable })]) {
+  for (const provider of accountProviders(native, undefined, catalog)) {
+    assert.deepEqual(provider.getModels().map(m => [m.id, m.provider]), [[chat.id, provider.id]]);
+    assert.deepEqual(provider.getAllModels().map(m => [m.id, m.provider]),
+      [[chat.id, provider.id], [classifier.id, provider.id]]);
+  }
+}
+"""
+    subprocess.run(["node", "--input-type=module", "-e", script], cwd=ROOT, check=True)
+
+
+@pytest.mark.parametrize("store", ["missing", "garbled", "wrong-shape", "refreshed"])
+def test_real_pi_lists_go_catalog_without_resolving_keys(tmp_path, store):
+    pi = shutil.which("pi")
+    if not pi:
+        pytest.skip("Pi installed by provider CI")
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    models_store = agent / "models-store.json"
+    if store == "garbled":
+        models_store.write_text("invalid JSON")
+    elif store == "wrong-shape":
+        models_store.write_text(json.dumps({"opencode-go": {"models": {}, "lastModified": 4_102_444_800_000}}))
+    elif store == "refreshed":
+        models = [{
+            "id": model_id,
+            "name": name,
+            "type": "chat",
+            "provider": "opencode-go",
+            "api": "openai-completions",
+            "baseUrl": "https://opencode.ai/inference/go/openai/v1",
+            "input": ["text"],
+            "reasoning": True,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 8192,
+            "maxTokens": 4096,
+        } for model_id, name in [
+            ("deepseek-v4.1-flash", "Flash Refreshed"),
+            ("deepseek-v4.1-flash-catalog-fixture", "Flash Extra Fixture"),
+        ]]
+        models_store.write_text(json.dumps({"opencode-go": {
+            "models": models, "lastModified": 4_102_444_800_000,
+        }}))
+    broker = tmp_path / "sudo-secretspec"
+    record = tmp_path / "broker-called"
+    broker.write_text(f'#!/bin/sh\ntouch "{record}"\nexit 1\n')
+    broker.chmod(0o700)
+    env = {
+        **os.environ,
+        "PI_CODING_AGENT_DIR": str(agent),
+        "PI_OFFLINE": "1",
+        "OPENCODE_API_KEY": "fixture",
+        "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+    }
+    if store == "refreshed":
+        listing = subprocess.run(
+            [pi, "--no-extensions", "-e", str(EXTENSION), "--no-skills", "--no-context-files",
+             "--no-mcp", "--no-session", "--list-models", "deepseek-v4.1-flash-catalog-fixture"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30, check=True,
+        )
+        assert {line.split()[0] for line in listing.stdout.splitlines()
+                if "deepseek-v4.1-flash-catalog-fixture" in line} == {
+                    "opencode-go", *("opencode-go-" + label for label in ACCOUNTS),
+                }
+    result = subprocess.run(
+        [pi, "--no-extensions", "-e", str(EXTENSION), "--no-skills", "--no-context-files",
+         "--no-mcp", "--no-session", "--mode", "rpc"],
+        input='{"type":"get_available_models"}\n',
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30, check=True,
+    )
+    response = next(json.loads(line) for line in result.stdout.splitlines()
+                    if '"command":"get_available_models"' in line)
+    assert response["success"]
+    assert not record.exists()
+    catalogs = {}
+    for model in response["data"]["models"]:
+        catalogs.setdefault(model["provider"], {})[model["id"]] = model["name"]
+    native = catalogs["opencode-go"]
+    assert ("deepseek-v4.1-flash-catalog-fixture" in native) is (store == "refreshed")
+    if store == "refreshed":
+        assert native["deepseek-v4.1-flash"] == "Flash Refreshed"
+        assert native["deepseek-v4.1-flash-catalog-fixture"] == "Flash Extra Fixture"
+    for label in ACCOUNTS:
+        assert catalogs["opencode-go-" + label] == native
+
+
 @pytest.mark.parametrize("label", ACCOUNTS)
 @pytest.mark.parametrize("failure", ["missing", "empty", "denied", 401, 402])
 def test_real_pi_uses_only_selected_account_and_surfaces_failure(tmp_path, label, failure):
@@ -150,7 +286,7 @@ def test_real_pi_uses_only_selected_account_and_surfaces_failure(tmp_path, label
     broker.chmod(0o700)
     wrapper = tmp_path / "provider.mjs"
     wrapper.write_text(f"import register from {json.dumps(EXTENSION.as_uri())};\n"
-                       "export default pi => register({registerProvider:p=>pi.registerProvider({...p,"
+                       "export default pi => register({on: pi.on.bind(pi),registerProvider:p=>pi.registerProvider({...p,"
                        f"getModels:()=>p.getModels().map(m=>({{...m,baseUrl:'http://127.0.0.1:{server.server_port}/v1'}})),"
                        f"getAllModels:()=>p.getModels().map(m=>({{...m,baseUrl:'http://127.0.0.1:{server.server_port}/v1'}}))"
                        "})});\n")

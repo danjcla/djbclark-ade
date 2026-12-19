@@ -11,16 +11,34 @@ export const ACCOUNTS = Object.freeze([
 ]);
 
 // Each provider identity owns exactly one credential; no global switch/failover.
-export function accountProviders(native, run = exec) {
+export function accountProviders(native, run = exec, catalog = () => undefined) {
+  const accountModels = (id, all) => {
+    const staticModels = all ? native.getAllModels?.() ?? native.getModels() : native.getModels();
+    let refreshed;
+    try {
+      const source = catalog();
+      refreshed = all ? source?.getAllModels?.() ?? source?.getModels() : source?.getModels();
+    } catch {
+      // Model enumeration still works when Pi's refreshed catalog is unavailable.
+    }
+    return (refreshed?.length ? refreshed : staticModels).flatMap(model => {
+      // Retain the native transport even if models.json customized the source.
+      const transport = staticModels.find(entry => entry.id === model.id && entry.api === model.api)
+        ?? staticModels.find(entry => entry.api === model.api);
+      if (!transport) return [];
+      const { baseUrl, headers } = transport;
+      return [{ ...model, provider: id, baseUrl, headers }];
+    });
+  };
   return ACCOUNTS.map(([label, secret]) => {
     const id = `opencode-go-${label}`;
-    const models = native.getModels().map(model => ({ ...model, provider: id }));
     return {
       ...native,
       id,
       name: `OpenCode Go (${label}, manual)`,
-      getModels: () => models,
-      getAllModels: () => models,
+      getModels: () => accountModels(id, false),
+      getAllModels: () => accountModels(id, true),
+      refreshModels: undefined,
       auth: {
         apiKey: createSecretspecApiKeyAuth({
           name: `Managed Go key (${label})`,
