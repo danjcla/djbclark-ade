@@ -188,7 +188,10 @@ whole process is finished (or the operator explicitly says `stop`).
     indeterminate exit code (such as exit 2, "could not verify"), which holds the host for the lead/operator
     without rolling back:
     - `on_fail = "rollback"`: run the hook's `rollback` checks (restore the stopped snapshot or the prior
-      deploy ref), verify the restored state the same way, report, and stop the rollout.
+      deploy ref), verify the restored state the same way, report, and stop the rollout. After a Paseo daemon rollback, once the
+      restored daemon is verified, run `bin/ade_send_origin.py clear` on that host (it forgets the cached "daemon takes a send
+      origin" verdict; docs/uparrow-smoke.md section IV). It clears only that host's cache: a sender on another host that reaches this
+      daemon with `--host` keeps its own verdict for up to 60 s, and the shim and the migrated senders fall back unmarked.
     - `on_fail = "hold"`: hold the host without rolling back, report, and wait for the lead/operator.
     - `on_fail = "stop"`: stop the rollout immediately with no further changes, and report.
     Keep every failed run, snapshot and copy; the hook authorizes no cleanup.
