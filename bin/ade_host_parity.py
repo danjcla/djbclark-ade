@@ -26,6 +26,7 @@ import subprocess
 import sys
 import time
 from typing import Any
+import unicodedata
 import urllib.parse
 
 import ade_parity_install as installer
@@ -272,8 +273,11 @@ def _is_float(value: Any) -> bool:
     return type(value) is float
 
 
+_CTRL_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
 def _has_ctrl_chars(text: str) -> bool:
-    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+    return any(unicodedata.category(ch) in _CTRL_UNICODE_CATEGORIES for ch in text)
 
 
 def _valid_port(value: Any) -> bool:
@@ -782,6 +786,77 @@ def _scrub_query_fragment(qf_part: str) -> str:
     return "#" + _scrub_fragment_section(rest)
 
 
+def _is_valid_port_str(port: str) -> bool:
+    return 1 <= len(port) <= 5 and port[0] != "0" and port.isascii() and port.isdigit() and int(port) <= 65535
+
+
+def _is_host_port_label(part: str) -> bool:
+    if not part:
+        return False
+    if part.startswith("["):
+        close = part.find("]")
+        if close <= 1:
+            return False
+        inside = part[1:close]
+        if ":" not in inside:
+            return False
+        ip_part, pct, zone = inside.partition("%")
+        if not ip_part or not all(ch in "0123456789abcdefABCDEF:." for ch in ip_part):
+            return False
+        if pct and (not zone or not all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in zone)):
+            return False
+        if close == len(part) - 1:
+            return True
+        return part[close + 1] == ":" and _is_valid_port_str(part[close + 2 :])
+    if ":" in part:
+        host, sep, port = part.partition(":")
+        if not host or not sep or ":" in port or len(host) > 253 or not _is_valid_port_str(port):
+            return False
+        return host[0] != "." and ".." not in host and _SAFE_HOST_RE.fullmatch(host) is not None
+    return False
+
+
+def _is_slash_host_segment(seg: str, *, allow_bare: bool) -> bool:
+    if not seg or seg == _REDACTED:
+        return False
+    if _is_host_port_label(seg):
+        return True
+    if ":" in seg or "[" in seg or "{" in seg:
+        return False
+    if "." in seg:
+        return seg != ".."
+    return allow_bare
+
+
+def _scrub_slash_at_prefix(seg: str, *, has_known_scheme: bool, after_at: bool) -> str:
+    core = seg.rstrip("/")
+    trail_len = len(seg) - len(core)
+    if not core:
+        return seg
+    if core.startswith("/") and trail_len == 1 and ":" not in core:
+        return seg
+    if "/" not in core:
+        if trail_len == 1 and _is_slash_host_segment(core, allow_bare=(has_known_scheme or after_at)):
+            return _scrub_matrix_params(core) + "/"
+        return _REDACTED
+    first_slash = core.find("/")
+    first_seg = core[:first_slash]
+    if not _is_slash_host_segment(first_seg, allow_bare=after_at):
+        return _REDACTED
+    if trail_len != 1:
+        if _is_host_port_label(first_seg) or "." in first_seg or first_seg.endswith("]"):
+            return _scrub_matrix_params(first_seg) + "/" + _REDACTED
+        return _REDACTED
+    last_slash = core.rfind("/")
+    host_part = core[:last_slash]
+    if ":" in core[first_slash:]:
+        keep = host_part if ":" not in host_part[first_slash:] else first_seg
+        if _is_host_port_label(keep) or "." in keep or keep.endswith("]"):
+            return _scrub_matrix_params(keep) + "/" + _REDACTED
+        return _REDACTED
+    return _scrub_matrix_params(core) + "/"
+
+
 def _scrub_before_qf(body: str, *, has_known_scheme: bool, has_scheme: bool) -> str:
     if "@" not in body:
         return _scrub_matrix_params(body)
@@ -801,16 +876,14 @@ def _scrub_before_qf(body: str, *, has_known_scheme: bool, has_scheme: bool) -> 
             search_pos = seg_start
             continue
         if body[at - 1] == "/":
-            if at > seg_start + 3 and body[at - 3 : at] == "://" and body[at - 4 : at - 3] != "/":
-                cred = body[seg_start : at - 3]
-                out.append(cred if cred == _REDACTED else _REDACTED)
-                out.append("://@")
-            elif at > seg_start + 2 and body[at - 2 : at] == ":/" and body[at - 3 : at - 2] != "/":
-                cred = body[seg_start : at - 2]
-                out.append(cred if cred == _REDACTED else _REDACTED)
-                out.append(":/@")
-            else:
-                out.append(body[seg_start : at + 1])
+            out.append(
+                _scrub_slash_at_prefix(
+                    body[seg_start:at],
+                    has_known_scheme=has_known_scheme,
+                    after_at=(seg_start > 0),
+                )
+            )
+            out.append("@")
             seg_start = at + 1
             search_pos = seg_start
             continue
@@ -826,7 +899,7 @@ def _scrub_before_qf(body: str, *, has_known_scheme: bool, has_scheme: bool) -> 
         elif "/" in cred and (seg_start > 0 or has_scheme):
             last_slash = cred.rfind("/")
             host_part = cred[:last_slash]
-            if "." in host_part or host_part.endswith("]") or (
+            if _is_host_port_label(host_part) or "." in host_part or host_part.endswith("]") or (
                 host_part.startswith(":") and host_part[1:].isascii() and host_part[1:].isdigit()
             ):
                 out.append(_scrub_matrix_params(host_part))
@@ -854,11 +927,18 @@ def _scrub_url_chunk(chunk: str) -> str:
         if _SCHEME_RE.fullmatch(chunk[: scheme_sep + 3]):
             has_scheme = True
             has_known_scheme = cand.lower() in _KNOWN_URL_SCHEMES
-            if chunk[scheme_sep + 3 : scheme_sep + 4] == "@" and not has_known_scheme:
-                prefix = _REDACTED + "://"
+            rest = chunk[scheme_sep + 3 :]
+            if not has_known_scheme and rest[:1] in ("@", "/"):
+                stripped = rest.lstrip("/")
+                if stripped.startswith("@"):
+                    prefix = _REDACTED
+                    body = stripped
+                else:
+                    prefix = chunk[: scheme_sep + 3]
+                    body = rest
             else:
                 prefix = chunk[: scheme_sep + 3]
-            body = chunk[scheme_sep + 3 :]
+                body = rest
     q_idx = body.find("?")
     h_idx = body.find("#")
     if q_idx == -1 and h_idx == -1:
@@ -883,6 +963,10 @@ def _scrub_run_plain(run: str) -> str:
     prev = 0
     for match in _SCHEME_RE.finditer(run):
         s = match.start()
+        if s > 0 and run[s - 1] in (":", "/"):
+            cand = run[s : match.end() - 3].lower()
+            if cand not in _KNOWN_URL_SCHEMES:
+                continue
         if s > prev:
             parts.append(_scrub_url_chunk(run[prev:s]))
         prev = s
@@ -2984,4 +3068,3 @@ def main(argv=None) -> int:
     else:
         print(json.dumps(report))
     return 0 if report["ok"] else 2
-

@@ -1029,14 +1029,35 @@ def test_safe_home_and_env_dir_guards(tmp_path, monkeypatch):
     monkeypatch.setattr(parity.pwd, "getpwuid", lambda uid: types.SimpleNamespace(pw_dir=fallback))
     assert parity._safe_home({}) == Path(fallback)
     assert parity._safe_home({"HOME": str(tmp_path)}) == tmp_path
-    for bad_home in (_StrSub(str(tmp_path)), "", "   ", "relative/home", "/a/../b", "/tmp/a\nb", "/tmp/a\x00b"):
+    for bad_home in (
+        _StrSub(str(tmp_path)),
+        "",
+        "   ",
+        "relative/home",
+        "/a/../b",
+        "/tmp/a\nb",
+        "/tmp/a\x00b",
+        "/tmp/a\x07b",
+        "/tmp/a\x1bb",
+        "/tmp/a\x7fb",
+        "/tmp/a\x80b",
+        "/tmp/a\x85b",
+        "/tmp/a\x9fb",
+        "/tmp/a\u200bb",
+        "/tmp/a\u200fb",
+        "/tmp/a\u2028b",
+        "/tmp/a\u2029b",
+        "/tmp/a\ufeffb",
+        "/tmp/a\ud800b",
+    ):
         with pytest.raises(ValueError):
             parity._safe_home({"HOME": bad_home})
+    assert parity._safe_home({"HOME": str(tmp_path / "café")}) == tmp_path / "café"
 
     default_pi = tmp_path / ".pi" / "agent"
     assert parity._resolve_pi_home(tmp_path, {}) == default_pi
     assert parity._resolve_pi_home(tmp_path, {"PI_CODING_AGENT_DIR": "~/custom"}) == tmp_path / "custom"
-    for bad_dir in (_StrSub("/tmp/ok"), "", "rel", "/a/../b", "~/../b", "/tmp/bad\x7f"):
+    for bad_dir in (_StrSub("/tmp/ok"), "", "rel", "/a/../b", "~/../b", "/tmp/bad\x7f", "/tmp/bad\x85", "/tmp/bad\u2028", "/tmp/bad\u200b"):
         with pytest.raises(ValueError):
             parity._resolve_pi_home(tmp_path, {"PI_CODING_AGENT_DIR": bad_dir})
 
@@ -1107,11 +1128,25 @@ def test_sanitizer_46_secret_22_ansi_and_7_preservation_probes():
         (_join("u1", ":", "pw11", "@", "s.test", "/w11", "@", "evil.test", "/p"), ("pw11", "w11")),
         (_join("alice/", exid, "@", "evil.test"), (exid, "alice")),
         (_join(sch_https, "alice/", exid, "@", "evil.test"), (exid, "alice")),
-        (_join("usr12", ":/", "@", "example.test"), ("usr12",)),
-        (_join("usr13", "://", "@", "example.test"), ("usr13",)),
-        (_join(sch_https, "usr14", ":/", "@", "example.test"), ("usr14",)),
-        (_join(sch_https, "usr15", "://", "@", "example.test"), ("usr15",)),
+        (_join("alice/", exid, "/", "@", "evil.test"), (exid, "alice")),
+        (_join(sch_https, "alice/", exid, "/", "@", "evil.test"), (exid, "alice")),
+        (_join("u:", exid, "/", "@", "evil.test"), ("u:", exid)),
+        (_join(sch_https, "u:", exid, "/", "@", "evil.test"), ("u:", exid)),
+        (_join(":", exid, "/", "@", "evil.test"), (":" + exid, exid)),
+        (_join(sch_https, ":", exid, "/", "@", "evil.test"), (":" + exid, exid)),
+        (_join("u:", exid, "://", "@", "example.test"), ("u:", exid, "://")),
+        (_join(sch_https, "u:", exid, "://", "@", "example.test"), ("u:", exid, "://@")),
+        (_join(":/", "@", "example.test"), (":/",)),
+        (_join("://", "@", "example.test"), ("://",)),
+        (_join("usr12", ":/", "@", "example.test"), ("usr12", ":/")),
+        (_join("usr13", "://", "@", "example.test"), ("usr13", "://")),
+        (_join("usr13b", ":///", "@", "example.test"), ("usr13b", "///")),
+        (_join(sch_https, "usr14", ":/", "@", "example.test"), ("usr14", ":/@")),
+        (_join(sch_https, "usr15", "://", "@", "example.test"), ("usr15", "://@")),
+        (_join(sch_https, "example.test", "/usr15b", ":/", "@", "evil.test"), ("usr15b", ":/@")),
+        (_join(sch_https, "u:p@h", "/usr15c", "://", "@", "evil.test"), ("usr15c", "://@")),
         (_join(sch_https, "alice[bob]", "@", "example.test", "/p"), ("alice", "bob")),
+        (_join(sch_https, "alice[bob]/", "@", "example.test", "/p"), ("alice", "bob")),
         # Matrix params
         (_join(sch_https, "example.test/app;jsessionid=SESS1"), ("SESS1",)),
         (_join(sch_https, "example.test/app;PHPSESSID=SESS2"), ("SESS2",)),
@@ -1198,6 +1233,17 @@ def test_sanitizer_46_secret_22_ansi_and_7_preservation_probes():
     assert len(preservation_probes) == 7
     for raw in preservation_probes:
         assert parity._sanitize_diagnostic(raw) == raw
+    assert parity._sanitize_diagnostic(_join(sch_https, "u:p", "@", "example.com/@alice/repo")) == _join(
+        sch_https, "[REDACTED]@example.com/@alice/repo"
+    )
+    assert parity._sanitize_diagnostic(_join(sch_http, "[::1]:8080/@alice/repo")) == _join(
+        sch_http, "[::1]:8080/@alice/repo"
+    )
+    assert parity._sanitize_diagnostic(_join(sch_https, "intranet:8080/@alice/repo")) == _join(
+        sch_https, "intranet:8080/@alice/repo"
+    )
+    assert parity._sanitize_diagnostic("file:///@alice/repo") == "file:///@alice/repo"
+    assert parity._sanitize_diagnostic("/var/log/@scope/pkg") == "/var/log/@scope/pkg"
 
     # format_human also sanitizes crafted report fields.
     crafted = {
