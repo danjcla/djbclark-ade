@@ -124,8 +124,12 @@ for a classified result or no cap, 2 for invalid usage, and 3 when the agent,
 its error, or its routing service cannot be read or identified. Dry runs report
 a confirmed cap without touching the latch. The state is locked and replaced atomically with mode 0600
 at `~/.local/state/ade/pi-defaults/blocks.json`. Records contain the pool key,
-failure class, timestamp and an optional UTC expiry parsed from an Anthropic
-Console spend cap. Both ordinary routing and ADE Auto honor active latches.
+failure class, timestamp and an expiry for daemon-error evidence. The reset
+time stated by the provider wins. Without a stated reset, the expiry is the
+snapshot's `updatedAt` plus `[routing.pi_last_error].latch_ttl_seconds`
+(default one hour). An expired observation cannot renew its own latch. Manual
+blocks and legacy records without an expiry remain active until cleared.
+Both ordinary routing and ADE Auto honor active latches.
 Malformed state holds Pi routes and is preserved for inspection. Reblocking an
 active latch keeps its original record. A new cap replaces an expired record.
 

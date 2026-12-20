@@ -1713,8 +1713,6 @@ def _providers_from_available(rows: list[Any], age: float | None, *, claude_acco
             _merge_pool(pools, key, entry, accounts=_folds_as_accounts(seen.setdefault(key, []), who))
             seen[key].append(who)
             account = entry["account"]
-            if key == "clinepass" and account == "djbclark":
-                account = "primary"
             if (key in PI_ACCOUNT_POOLS.values() and account and not stale
                     and row.get("requires_operator_approval") is not True):
                 readings = pi_readings.setdefault(key, {})
@@ -2548,14 +2546,12 @@ def _apply_unavailable_quota(providers: dict[str, Any], unavailable: Any, age: f
                 and provider in ("codex", "pi", "openai") and row.get("vendor") in (None, "openai")):
             providers["pi"] = dict(providers.get("pi") or {}, remaining=0.0, age_s=row_age)
         elif provider in PI_ACCOUNT_POOLS.values() and isinstance(account, str) and account:
-            if provider == "clinepass" and account == "djbclark":
-                account = "primary"
             pool = providers.setdefault(provider, {})
             readings = pool.setdefault("pi_account_readings", {})
             readings[account] = dict(readings.get(account) or {}, remaining=0.0, age_s=row_age)
 
 
-def _apply_excluded(providers: dict[str, Any], excluded: Any, *, age: float | None = None) -> None:
+def _apply_excluded(providers: dict[str, Any], excluded: Any) -> None:
     """Pools the operator ruled out (`excluded[]`) read 0% left, even with no snapshot row.
 
     Same conditions as the absent-pool rule (the caller applies it only for a valid, fresh
@@ -2574,22 +2570,6 @@ def _apply_excluded(providers: dict[str, Any], excluded: Any, *, age: float | No
         if key is None:
             continue
         prior = providers.get(key) or {"windows": {}, "sublimits": {}, "remaining": None}
-        account_map = (POLICY.get("routing") or {}).get("account_providers") or {}
-        account_service = next((service for service, pool in PI_ACCOUNT_POOLS.items() if pool == key), None)
-        account = row.get("account")
-        if (account_service and isinstance(account, str) and account
-                and account_map.get(account_service)):
-            if account in account_map[account_service]:
-                row_age = _clean_age(row.get("age_seconds"))
-                if row_age is None:
-                    row_age = age
-                if (row_age is not None and row_age <= STALE_SOFT
-                        and row.get("reading_expired") is not True
-                        and not _reset_passed(row.get("available_at"))):
-                    readings = dict(prior.get("pi_account_readings") or {})
-                    readings[account] = dict(readings.get(account) or {}, remaining=0.0, age_s=row_age)
-                    providers[key] = dict(prior, pi_account_readings=readings)
-            continue  # An account-specific exclusion never drains neighboring accounts.
         entry = dict(prior, excluded=True, reason=row.get("reason"))
         if family in SUBLIMIT_FAMILIES and key == name:
             entry["sublimits"] = _merge_caps(prior.get("sublimits"), {family: 0.0})
@@ -3132,7 +3112,7 @@ def load_snapshot(bypass_memo: bool = False) -> tuple[dict[str, Any], float | No
                 excluded = payload.get("excluded")
                 if isinstance(excluded, list):
                     ordinary, named = _partition_claude_accounts(excluded, active, profiles)
-                    _apply_excluded(providers, ordinary, age=p_age)
+                    _apply_excluded(providers, ordinary)
                     for service, rows in named.items():
                         alias = {"claude": providers[service]} if service in providers else {}
                         _apply_excluded(alias, rows)

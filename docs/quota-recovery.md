@@ -80,8 +80,9 @@ latches and notifies (VI).
 2. **Pi latch.** `pi_blocked_services()` reads the host-local
    `~/.local/state/ade/pi-defaults/blocks.json`. A malformed file blocks Pi routes.
    Latches key on the Pi service or its exact configured account namespace.
-   An Anthropic Console cap with a stated UTC reset expires then. Other latches
-   remain until cleared. See [Pi defaults](pi-defaults.md#c-failure-and-recovery).
+   A daemon-error latch expires at the stated UTC reset or, when no reset
+   is stated, one configured TTL after the snapshot's `updatedAt`. Manual
+   and legacy latches without an expiry remain until cleared. See [Pi defaults](pi-defaults.md#c-failure-and-recovery).
 3. **PR #1678** (merged 2026-12-19 as `90777d82`) adds `classify_cap()` (`bin/pi_defaults.py:133`): an HTTP status plus JSON envelope from
    the daemon's `lastError`, matched to three rules: a 400 `invalid_request_error` whose message starts with "You have
    reached your specified API usage limits.", a 402/429 `billing_error` with cap wording, and a 402/429

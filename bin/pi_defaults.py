@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import json
 import os
@@ -177,6 +177,29 @@ def cap_reset(raw: str, model: str) -> datetime | None:
     return None
 
 
+def agent_cap(raw: object, model: str, updated_at: object) -> tuple[str | None, datetime | None]:
+    """A cap and its fixed expiry, or an expired/unusable observation."""
+    reason = classify_cap(raw, model)
+    if reason is None:
+        return None, None
+    until = cap_reset(raw, model)
+    if until is None:
+        config = (router.POLICY.get("routing") or {}).get("pi_last_error") or {}
+        seconds = config.get("latch_ttl_seconds", 3600)
+        if type(seconds) is not int or not 1 <= seconds <= 86400 or not isinstance(updated_at, str):
+            return None, None
+        try:
+            observed = datetime.fromisoformat(updated_at)
+            if observed.tzinfo is None:
+                return None, None
+            until = observed + timedelta(seconds=seconds)
+        except (ValueError, OverflowError):
+            return None, None
+    if until <= datetime.now(timezone.utc):
+        return None, None
+    return reason, until
+
+
 def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool, allow_idle: bool = False) -> dict:
     """Evaluate an authoritative agent snapshot without examining its conversation."""
     result = {"schema_version": 1, "outcome": "unknown"}
@@ -203,11 +226,11 @@ def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool, allow_i
     raw = snapshot.get("lastError")
     if not isinstance(raw, str) or not raw:
         return result
-    reason = classify_cap(raw, model)
+    reason, until = agent_cap(raw, model, snapshot.get("updatedAt"))
     if reason is None:
         return dict(result, outcome="no_cap")
     if not dry_run:
-        update_block(service, reason, until=cap_reset(raw, model))
+        update_block(service, reason, until=until)
     return dict(result, outcome="would_latch" if dry_run else "latched", service=service, reason=reason)
 
 def main(argv: list[str] | None = None) -> int:

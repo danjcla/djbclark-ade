@@ -1834,7 +1834,7 @@ def quota_pool(provider, model):
         service, account = router.pi_account_providers()[namespace]
         return service, account, namespace
     service = router.dispatch_service_name(provider, model)
-    if service in router.PI_ACCOUNT_POOLS or (provider == "opencode" and service == "opencode-go"):
+    if service in router.PI_ACCOUNT_POOLS or (provider in {"pi", "opencode"} and service == "opencode-go"):
         return "", None, ""
     return service, None, service
 
@@ -1846,27 +1846,38 @@ def sweep_model(info):
     return model if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/+@-]*", model) else ""
 
 
-def quota_reason(provider, model, quota, latches, *, repo=None, error=None):
+def sweep_account_reading(info, service, account):
+    aliases = (router.POLICY.get("routing") or {}).get("sweep_account_labels") or {}
+    label = aliases.get(service, {}).get(account, account)
+    readings = info.get("pi_account_readings") or {}
+    return readings.get(account) or readings.get(label) or {}
+
+
+def quota_reason(provider, model, quota, latches, *, repo=None, error=None, updated_at=None, elapsed=0.0):
     service, account, key = quota_pool(provider, model)
     if not key:
         return "quota-unknown"
     if service in latches or key in latches:
         return "latched"
-    if reason := pi_defaults.classify_cap(error, model):
-        return reason
+    if error is not None:
+        reason, _ = pi_defaults.agent_cap(error, model, updated_at)
+        if reason is not None:
+            return reason
     info = quota.get(service) or quota.get(router.PI_ACCOUNT_POOLS.get(service)) or {}
     if account is not None:
-        info = (info.get("pi_account_readings") or {}).get(account, {})
+        if info.get("excluded"):
+            return "exhausted"
+        info = sweep_account_reading(info, service, account)
     age = router._clean_age(info.get("age_s"))
     left = router._pct(info.get("remaining"))
-    if age is None or age > router.STALE_SOFT or left is None:
+    if age is None or age + elapsed > router.STALE_SOFT or left is None:
         return "quota-unknown"
     if left == 0:
         return "exhausted"
     if service.startswith("claude") and "fable" in model.lower():
         cap = router._pct((info.get("sublimits") or {}).get("fable"))
         cap_age = router._clean_age((info.get("sublimit_ages") or {}).get("fable"))
-        if cap is None or cap_age is None or cap_age > router.STALE_SOFT:
+        if cap is None or cap_age is None or cap_age + elapsed > router.STALE_SOFT:
             return "quota-unknown"
         left = min(left, cap)
         if left == 0:
@@ -1882,7 +1893,7 @@ def quota_reason(provider, model, quota, latches, *, repo=None, error=None):
     return "healthy"
 
 
-def choose_sweep_model(model, catalog, quota, latches, repo, role):
+def choose_sweep_model(model, catalog, quota, latches, repo, role, *, elapsed=0.0):
     _, _, current = quota_pool("pi", model)
     blocked = latches | {current}
     available = {candidate for candidate in catalog
@@ -1890,7 +1901,7 @@ def choose_sweep_model(model, catalog, quota, latches, repo, role):
                  and "/" in candidate
                  and not candidate.lower().startswith(("openai/", "antigravity/"))
                  and check_venice_launch("pi", candidate)[0]
-                 and quota_reason("pi", candidate, quota, blocked, repo=repo) == "healthy"}
+                 and quota_reason("pi", candidate, quota, blocked, repo=repo, elapsed=elapsed) == "healthy"}
     unaccepted = router.pi_unaccepted_services(role=role)
     disabled = router.operator_disabled()
     service, account, _ = quota_pool("pi", model)
@@ -1902,7 +1913,7 @@ def choose_sweep_model(model, catalog, quota, latches, repo, role):
                     or candidate.partition("/")[2] != model.partition("/")[2]):
                 continue
             info = quota.get(service) or quota.get(router.PI_ACCOUNT_POOLS[service]) or {}
-            reading = info["pi_account_readings"][other_account]
+            reading = sweep_account_reading(info, service, other_account)
             if (not reading.get("requires_operator_approval")
                     and not router.candidate_block(router.BY_NAME[service], {service: reading}, repo,
                                                  pi_unaccepted=unaccepted, role=role)):
@@ -1960,6 +1971,7 @@ class Monitor:
         self.closed_depleted = {}
         self.switched_deliveries = {}
         self._host_quota = None
+        self._quota_read_at = None
 
     def quota_enabled(self):
         return (getattr(self.args, "idle_only", False)
@@ -1972,8 +1984,12 @@ class Monitor:
         if self.remote:
             return {}
         if self._host_quota is None:
+            self._quota_read_at = self.clock()
             self._host_quota = router.load_snapshot(bypass_memo=True)[0]
         return self._host_quota
+
+    def quota_elapsed(self):
+        return max(0.0, self.clock() - self._quota_read_at) if self._quota_read_at is not None else 0.0
 
     def model_command(self, *args):
         argv = [str(Path(__file__).with_name("paseo-set-model")), *args]
@@ -1994,7 +2010,8 @@ class Monitor:
         quota = self.host_quota()
         latches = set() if self.remote else router.pi_blocked_services()
         reason = ("host-quota-latch-unverified" if self.remote else
-                  quota_reason(provider, model, quota, latches, repo=repo, error=info.get("lastError")))
+                  quota_reason(provider, model, quota, latches, repo=repo, error=info.get("lastError"),
+                               updated_at=info.get("updatedAt"), elapsed=self.quota_elapsed()))
         check = {"id": target, "pool": quota_pool(provider, model)[2], "reason": reason}
         self.quota_checks[target] = check
         if reason == "healthy" and failed is None:
@@ -2022,7 +2039,8 @@ class Monitor:
                 blocked.add(outcome["service"])
         try:
             catalog = [row.get("id") for row in self.client.list_models("pi") if isinstance(row, dict)]
-            replacement = choose_sweep_model(model, catalog, quota, blocked, repo, role)
+            replacement = choose_sweep_model(model, catalog, quota, blocked, repo, role,
+                                             elapsed=self.quota_elapsed())
         except (DaemonError, OSError, ValueError):
             replacement = None
         if not replacement:
@@ -2033,10 +2051,21 @@ class Monitor:
             return False, None
         fresh, _, _ = self._final_eligibility_check(
             target, self.args.non_worker, allow_error=failed is not None)
-        if (fresh is None or fresh.get("provider") != provider or sweep_model(fresh) != model
-                or quota_reason("pi", replacement, quota, router.pi_blocked_services(), repo=repo) != "healthy"):
+        if fresh is None or fresh.get("provider") != provider or sweep_model(fresh) != model:
             check["outcome"] = "eligibility changed before switch"
             return False, None
+        current_latches = router.pi_blocked_services()
+        elapsed = self.quota_elapsed()
+        current_reason = quota_reason(provider, model, quota, current_latches, repo=repo,
+                                      error=fresh.get("lastError"), updated_at=fresh.get("updatedAt"),
+                                      elapsed=elapsed)
+        if failed is None and current_reason in {"healthy", "quota-unknown"}:
+            check["reason"] = current_reason
+            check["outcome"] = "quota not checked" if current_reason == "quota-unknown" else "pool recovered"
+            return True, None
+        if quota_reason("pi", replacement, quota, current_latches, repo=repo, elapsed=elapsed) != "healthy":
+            check["outcome"] = "eligibility changed before switch"
+            return failed is None and current_reason == "below-floor", None
         event = {"id": target, "host": local_host_name(), "from": model,
                  "to": replacement, "reason": reason, "readback_ok": False}
         self.quota_switches.append(event)
@@ -2098,7 +2127,7 @@ class Monitor:
             return
         model = sweep_model(row)
         reason = quota_reason(row.get("provider", ""), model, quota, router.pi_blocked_services(),
-                              error=row.get("lastError"))
+                              error=row.get("lastError"), updated_at=row.get("updatedAt"), elapsed=self.quota_elapsed())
         if reason not in {"healthy", "quota-unknown", "below-floor"}:
             self.closed_depleted[target] = {
                 "agent": self.snapshot.describe(target),
