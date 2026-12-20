@@ -1,6 +1,7 @@
 """Offline tests for retirement contract collection, symlink refusal, mismatch details, and contract doctor checks."""
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -356,15 +357,23 @@ class ContractCollectCliTests(unittest.TestCase):
             ("archive_fail", {"daemon_status": {"daemonVersion": "0.21.1", "serverId": "srv_1"}, "archive_fail": True}, "NATIVE_RETIREMENT_UNKNOWN"),
             ("not_closed", {
                 "daemon_status": {"daemonVersion": "0.21.1", "serverId": "srv_1"},
-                "post_inspect": {"Provider": "codex", "Archived": True, "Status": "idle"},
+                "post_inspect": {"Id": "canary-123", "Provider": "codex", "Archived": True, "Status": "idle"},
             }, "CANARY_RETIREMENT_NOT_VERIFIED"),
             ("not_archived", {
                 "daemon_status": {"daemonVersion": "0.21.1", "serverId": "srv_1"},
-                "post_inspect": {"Provider": "codex", "Archived": False, "Status": "closed"},
+                "post_inspect": {"Id": "canary-123", "Provider": "codex", "Archived": False, "Status": "closed"},
             }, "CANARY_RETIREMENT_NOT_VERIFIED"),
             ("wrong_provider", {
                 "daemon_status": {"daemonVersion": "0.21.1", "serverId": "srv_1"},
-                "post_inspect": {"Provider": "claude", "Archived": True, "Status": "closed"},
+                "post_inspect": {"Id": "canary-123", "Provider": "claude", "Archived": True, "Status": "closed"},
+            }, "CANARY_RETIREMENT_NOT_VERIFIED"),
+            ("wrong_id", {
+                "daemon_status": {"daemonVersion": "0.21.1", "serverId": "srv_1"},
+                "post_inspect": {"Id": "canary-other", "Provider": "codex", "Archived": True, "Status": "closed"},
+            }, "CANARY_RETIREMENT_NOT_VERIFIED"),
+            ("missing_id", {
+                "daemon_status": {"daemonVersion": "0.21.1", "serverId": "srv_1"},
+                "post_inspect": {"Provider": "codex", "Archived": True, "Status": "closed"},
             }, "CANARY_RETIREMENT_NOT_VERIFIED"),
             ("daemon_changed", {
                 "daemon_statuses": [
@@ -400,13 +409,20 @@ class ContractCollectCliTests(unittest.TestCase):
                     )
                     self.assertEqual(rc, 1, payload)
                     self.assertFalse(payload["ok"])
-                    self.assertIn(expected_code, payload["error"]["code"])
+                    self.assertEqual(payload["error"]["code"], expected_code)
+                    if label == "server_mismatch":
+                        self.assertIn("srv_1", payload["error"]["message"])
+                        self.assertIn("srv_other", payload["error"]["message"])
                 self.assertEqual(manifest.read_bytes(), orig_bytes)
                 self.assertFalse((root / "generation.json.bak").exists())
                 self.assertEqual(list(root.glob("retirement-contract-*.json")), [])
 
     def test_symlink_refusal_on_manifest_backup_proof_and_dirs(self):
-        cases = ("manifest", "backup_live", "backup_dangling", "proof_live", "proof_dangling", "proof_dir", "manifest_dir", "missing_proof_dir_parent")
+        cases = (
+            "manifest", "backup_live", "backup_dangling", "lockfile_symlink",
+            "proof_live", "proof_dangling", "proof_dir", "manifest_dir",
+            "missing_proof_dir_parent", "missing_proof_dir_grandparent",
+        )
         for case in cases:
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
@@ -417,6 +433,7 @@ class ContractCollectCliTests(unittest.TestCase):
                 manifest = real_dir / "generation.json"
                 orig_bytes = json.dumps({"generation": "g1", "reconciled": True, "retirement_contracts": []}).encode("utf-8")
                 proof_dir = None
+                real_grandparent = None
 
                 if case == "manifest":
                     real_manifest = root / "real-manifest.json"
@@ -428,6 +445,8 @@ class ContractCollectCliTests(unittest.TestCase):
                     (real_dir / "generation.json.bak").symlink_to(decoy)
                 elif case == "backup_dangling":
                     (real_dir / "generation.json.bak").symlink_to(root / "nonexistent")
+                elif case == "lockfile_symlink":
+                    (real_dir / ".generation.json.lock").symlink_to(decoy)
                 elif case == "proof_live":
                     (real_dir / "retirement-contract-codex-srv_1-0.21.1.json").symlink_to(decoy)
                 elif case == "proof_dangling":
@@ -447,6 +466,12 @@ class ContractCollectCliTests(unittest.TestCase):
                     link_parent = root / "parent-link"
                     link_parent.symlink_to(real_parent, target_is_directory=True)
                     proof_dir = link_parent / "child"
+                elif case == "missing_proof_dir_grandparent":
+                    real_grandparent = root / "real-grandparent"
+                    real_grandparent.mkdir()
+                    link_grandparent = root / "grandparent-link"
+                    link_grandparent.symlink_to(real_grandparent, target_is_directory=True)
+                    proof_dir = link_grandparent / "missing-child" / "proofs"
 
                 env, state_path = _write_fake_paseo(root, {
                     "daemon_status": {"daemonVersion": "0.21.1", "serverId": "srv_1"},
@@ -459,6 +484,8 @@ class ContractCollectCliTests(unittest.TestCase):
                 self.assertEqual(rc, 1, payload)
                 self.assertEqual(payload["error"]["code"], "SYMLINK_REFUSED")
                 self.assertEqual(decoy.read_text(), '{"decoy": true}')
+                if real_grandparent is not None:
+                    self.assertEqual(list(real_grandparent.iterdir()), [])
                 calls = json.loads(state_path.read_text()).get("calls", [])
                 self.assertFalse(any(c[:2] == ["agent", "run"] for c in calls))
 
@@ -685,6 +712,374 @@ class ContractCollectCliTests(unittest.TestCase):
             )
             for token in ("codex", "0.21.1", "srv_1"):
                 self.assertIn(token, payload["error"]["message"])
+
+    def test_post_launch_failure_archives_canary_before_cwd_removed(self):
+        cases = (
+            ("not_idle", "CANARY_NOT_IDLE", False, 1),
+            ("wrong_pre_id", "CANARY_INSPECT_INVALID", False, 1),
+            ("cleanup_error_preserves_orig", "CANARY_NOT_IDLE", True, 1),
+            ("post_not_archived_retries", "CANARY_RETIREMENT_NOT_VERIFIED", False, 2),
+            ("daemon_changed_already_archived", "DAEMON_CHANGED_DURING_CANARY", False, 1),
+        )
+        for label, expected_code, fail_cleanup, expected_archives in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                manifest = root / "generation.json"
+                manifest.write_text(json.dumps({"generation": "g1", "reconciled": True, "retirement_contracts": []}))
+                state = {"cwd": None, "archive_calls": [], "daemon_reads": 0}
+
+                def fake_native(*args, _label=label, _fail_cleanup=fail_cleanup, _state=state):
+                    cmd = args[0]
+                    if cmd == "daemon-status":
+                        _state["daemon_reads"] += 1
+                        if _label == "daemon_changed_already_archived" and _state["daemon_reads"] >= 2:
+                            return {"daemonVersion": "0.22.0", "serverId": "srv_1"}
+                        return {"daemonVersion": "0.21.1", "serverId": "srv_1"}
+                    if cmd == "run":
+                        cwd_idx = args.index("--cwd") + 1
+                        _state["cwd"] = Path(args[cwd_idx])
+                        self.assertTrue(_state["cwd"].is_dir())
+                        return {"agentId": "canary-cleanup-1"}
+                    if cmd == "inspect":
+                        if _label == "wrong_pre_id":
+                            return {
+                                "Id": "canary-other",
+                                "Provider": "codex",
+                                "Archived": False,
+                                "Status": "idle",
+                                "PendingPermissions": [],
+                            }
+                        if _label in ("not_idle", "cleanup_error_preserves_orig"):
+                            return {
+                                "Id": args[1],
+                                "Provider": "codex",
+                                "Archived": False,
+                                "Status": "error",
+                                "PendingPermissions": [],
+                            }
+                        if _label == "post_not_archived_retries":
+                            if not _state["archive_calls"]:
+                                return {
+                                    "Id": args[1],
+                                    "Provider": "codex",
+                                    "Archived": False,
+                                    "Status": "idle",
+                                    "PendingPermissions": [],
+                                }
+                            return {
+                                "Id": args[1],
+                                "Provider": "codex",
+                                "Archived": False,
+                                "Status": "closed",
+                                "PendingPermissions": [],
+                            }
+                        if _state["archive_calls"]:
+                            return {
+                                "Id": args[1],
+                                "Provider": "codex",
+                                "Archived": True,
+                                "Status": "closed",
+                                "PendingPermissions": [],
+                            }
+                        return {
+                            "Id": args[1],
+                            "Provider": "codex",
+                            "Archived": False,
+                            "Status": "idle",
+                            "PendingPermissions": [],
+                        }
+                    if cmd == "archive":
+                        _state["archive_calls"].append((args[1], _state["cwd"].is_dir()))
+                        if _fail_cleanup:
+                            raise coord.CoordinationError("NATIVE_RETIREMENT_UNKNOWN")
+                        return {"agentId": args[1], "status": "archived"}
+                    raise AssertionError(f"unexpected call: {args}")
+
+                with self.assertRaises(coord.CoordinationError) as ctx:
+                    handoff_mod.collect_contract(
+                        "codex",
+                        server="srv_1",
+                        manifest_path=str(manifest),
+                        native_call=fake_native,
+                        sleep=lambda _s: None,
+                    )
+                self.assertEqual(str(ctx.exception), expected_code)
+                self.assertEqual(state["archive_calls"], [("canary-cleanup-1", True)] * expected_archives)
+                self.assertFalse(state["cwd"].exists())
+                if fail_cleanup:
+                    self.assertEqual(getattr(ctx.exception, "canary_agent", None), "canary-cleanup-1")
+                else:
+                    self.assertFalse(hasattr(ctx.exception, "canary_agent"))
+
+    def test_remediation_validates_provider_and_quotes_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            manifest = root / "generation.json"
+            manifest.write_text(json.dumps({"generation": "g1", "reconciled": True, "retirement_contracts": []}))
+            cfg = {
+                "generation": "g1",
+                "generation_manifest": str(manifest),
+                "identity": {"host": "h1", "server": "srv 1; id"},
+                "roles": {
+                    "role_malicious_provider": {
+                        "runtime": {
+                            "owner": {"host": "h1", "server": "srv 1; id", "agent": "a_bad"},
+                        },
+                    },
+                    "role_quoted_server": {
+                        "runtime": {
+                            "owner": {"host": "h1", "server": "srv 1; id", "agent": "a_ok"},
+                            "close_contract": {"provider": "codex", "daemon_version": "0.14.0", "server": "srv 1; id"},
+                        },
+                    },
+                },
+            }
+            report = handoff_mod.check_retirement_contracts(
+                cfg=cfg,
+                live={"daemonVersion": "0.21.1", "serverId": "srv 1; id"},
+                native_call=lambda *a: {"Id": "a_bad", "Provider": "codex; touch /tmp/pwn"},
+            )
+            self.assertFalse(report["ok"])
+            by_role = {row["role_id"]: row for row in report["rows"]}
+            bad_row = by_role["role_malicious_provider"]
+            self.assertEqual(bad_row["status"], "unknown")
+            self.assertEqual(bad_row["reason"], "unsupported_provider")
+            self.assertNotIn("remediation", bad_row)
+            quoted_row = by_role["role_quoted_server"]
+            self.assertEqual(quoted_row["status"], "missing")
+            self.assertEqual(quoted_row["remediation"], "ade-coord contract collect --provider codex --server 'srv 1; id'")
+
+            # Non-string role_server omits --server instead of emitting '--server None' / unquoted repr.
+            cfg_non_str = {
+                "generation": "g1",
+                "generation_manifest": str(manifest),
+                "roles": {
+                    "role_non_str_server": {
+                        "runtime": {
+                            "owner": {"host": "h1", "server": 123, "agent": "a_num"},
+                            "close_contract": {"provider": "codex", "daemon_version": "0.14.0", "server": 123},
+                        },
+                    },
+                },
+            }
+            report_non_str = handoff_mod.check_retirement_contracts(
+                cfg=cfg_non_str,
+                server=123,
+                live={"daemonVersion": "0.21.1", "serverId": "srv_1"},
+            )
+            self.assertEqual(report_non_str["missing"][0]["remediation"], "ade-coord contract collect --provider codex")
+
+    def test_missing_grandparent_symlink_refused_in_dry_run_and_multilevel_real_dir_created(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            manifest = root / "generation.json"
+            manifest.write_text(json.dumps({"generation": "g1", "reconciled": True, "retirement_contracts": []}))
+            real_grandparent = root / "real-grandparent"
+            real_grandparent.mkdir()
+            link_grandparent = root / "grandparent-link"
+            link_grandparent.symlink_to(real_grandparent, target_is_directory=True)
+            bad_proof_dir = link_grandparent / "missing-child" / "proofs"
+
+            with self.assertRaises(coord.CoordinationError) as ctx:
+                handoff_mod.collect_contract(
+                    "codex",
+                    server="srv_1",
+                    manifest_path=str(manifest),
+                    proof_dir=str(bad_proof_dir),
+                    dry_run=True,
+                    native_call=lambda *a: {"daemonVersion": "0.21.1", "serverId": "srv_1"},
+                )
+            self.assertEqual(str(ctx.exception), "SYMLINK_REFUSED")
+            self.assertEqual(list(real_grandparent.iterdir()), [])
+
+            real_multi_dir = root / "multi" / "nested" / "proofs"
+            fd = handoff_mod._open_real_dir(real_multi_dir, create=True)
+            os.close(fd)
+            self.assertTrue(real_multi_dir.is_dir())
+            self.assertEqual(_mode(root / "multi"), 0o700)
+            self.assertEqual(_mode(root / "multi" / "nested"), 0o700)
+            self.assertEqual(_mode(real_multi_dir), 0o700)
+
+    def test_unenrolled_contract_check_with_manifest_returns_no_roles_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            manifest = root / "generation.json"
+            manifest.write_text(json.dumps({"generation": "g1", "reconciled": True, "retirement_contracts": []}))
+            env, _ = _write_fake_paseo(root, {
+                "daemon_status": {"daemonVersion": "0.21.1", "serverId": "srv_1"},
+            })
+            env.update({
+                "ADE_COORD_CONFIG": str(root / "absent-coord.json"),
+                "ADE_COORD_ENROLLMENT_MARKER": str(root / "absent-marker.json"),
+            })
+            rc, payload, stderr = self._run_cli(["contract", "check", "--manifest", str(manifest)], env)
+            self.assertEqual(rc, 0, f"{payload} {stderr}")
+            self.assertTrue(payload["ok"])
+            self.assertFalse(payload["result"]["ok"])
+            self.assertEqual(payload["result"]["status"], "no-roles-checked")
+            self.assertEqual(payload["result"]["rows"], [])
+
+    def test_doctor_check_isolates_contract_check_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            real_manifest = root / "real-generation.json"
+            real_manifest.write_text(json.dumps({"generation": "g1", "reconciled": True, "retirement_contracts": []}))
+            manifest_link = root / "generation-link.json"
+            manifest_link.symlink_to(real_manifest)
+            cfg_path = root / "coord.json"
+            cfg_path.write_text(json.dumps({
+                "generation": "g1",
+                "generation_manifest": str(manifest_link),
+                "state_dir": str(state_dir),
+                "identity": {"host": "h1", "server": "srv_1"},
+                "roles": {},
+                "claims": {},
+                "aliases": {},
+                "assignments": {},
+            }))
+            marker = root / "enrollment.json"
+            marker.write_text(json.dumps({"config": str(cfg_path)}))
+            env, _ = _write_fake_paseo(root, {
+                "daemon_status": {"daemonVersion": "0.21.1", "serverId": "srv_1"},
+            })
+            env.update({
+                "ADE_COORD_CONFIG": str(cfg_path),
+                "ADE_COORD_ENROLLMENT_MARKER": str(marker),
+            })
+            with _FakeCoordSocket(state_dir):
+                rc, payload, stderr = self._run_cli(["doctor", "check"], env, stdin="{}")
+            self.assertEqual(rc, 0, f"{payload} {stderr}")
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["result"]["stream"], "ADE_COORD_V1")
+            self.assertEqual(payload["result"]["capacity"], {"warning": False})
+            doc_contracts = payload["result"]["retirement_contracts"]
+            self.assertFalse(doc_contracts["ok"])
+            self.assertEqual(doc_contracts["error"], "SYMLINK_REFUSED")
+            self.assertEqual(doc_contracts["message"], "SYMLINK_REFUSED")
+
+    def test_manifest_changed_under_flock_prevents_proof_and_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            manifest = root / "generation.json"
+            orig_bytes = json.dumps({"generation": "g1", "reconciled": True, "retirement_contracts": []}).encode("utf-8")
+            manifest.write_bytes(orig_bytes)
+            lock_path = root / ".generation.json.lock"
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            holding = threading.Event()
+            release = threading.Event()
+            outcome = {}
+            concurrent_bytes = json.dumps({
+                "generation": "g1",
+                "reconciled": True,
+                "retirement_contracts": [
+                    {"provider": "pi", "daemon_version": "0.21.1", "server": "srv_1", "verified": True},
+                ],
+            }).encode("utf-8")
+
+            def lock_holder():
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                holding.set()
+                try:
+                    release.wait(timeout=5)
+                    manifest.write_bytes(concurrent_bytes)
+                finally:
+                    os.close(lock_fd)
+
+            holder_thread = threading.Thread(target=lock_holder, daemon=True)
+            holder_thread.start()
+            self.assertTrue(holding.wait(timeout=2))
+
+            daemon_reads = 0
+            ready_to_wait = threading.Event()
+
+            def fake_native(*args):
+                nonlocal daemon_reads
+                cmd = args[0]
+                if cmd == "daemon-status":
+                    daemon_reads += 1
+                    if daemon_reads == 2:
+                        ready_to_wait.set()
+                    return {"daemonVersion": "0.21.1", "serverId": "srv_1"}
+                if cmd == "run":
+                    return {"agentId": "canary-lock-1"}
+                if cmd == "inspect":
+                    if outcome.get("archived"):
+                        return {"Id": args[1], "Provider": "codex", "Archived": True, "Status": "closed"}
+                    return {
+                        "Id": args[1],
+                        "Provider": "codex",
+                        "Archived": False,
+                        "Status": "idle",
+                        "PendingPermissions": [],
+                    }
+                if cmd == "archive":
+                    outcome["archived"] = True
+                    return {"agentId": args[1], "status": "archived"}
+                raise AssertionError(f"unexpected call: {args}")
+
+            def runner():
+                try:
+                    handoff_mod.collect_contract(
+                        "codex",
+                        server="srv_1",
+                        manifest_path=str(manifest),
+                        native_call=fake_native,
+                        sleep=lambda _s: None,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - capture exception from worker thread
+                    outcome["exc"] = exc
+
+            worker = threading.Thread(target=runner, daemon=True)
+            worker.start()
+            self.assertTrue(ready_to_wait.wait(timeout=2))
+            worker.join(timeout=0.15)
+            # Worker must block on flock rather than writing proof/manifest before lock release.
+            self.assertTrue(worker.is_alive())
+            release.set()
+            holder_thread.join(timeout=2)
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+
+            exc = outcome.get("exc")
+            self.assertIsInstance(exc, coord.CoordinationError)
+            self.assertEqual(str(exc), "MANIFEST_CHANGED_DURING_COLLECT")
+            self.assertEqual(manifest.read_bytes(), concurrent_bytes)
+            self.assertFalse((root / "generation.json.bak").exists())
+            self.assertEqual(list(root.glob("retirement-contract-*.json")), [])
+
+    def test_oversized_manifest_refused_and_long_filename_temp_safe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            manifest = root / "generation.json"
+            payload_bytes = json.dumps({
+                "generation": "g1",
+                "padding": "x" * 128,
+                "retirement_contracts": [],
+            }).encode("utf-8")
+            manifest.write_bytes(payload_bytes)
+            calls = []
+            with patch.object(handoff_mod, "MAX_MANIFEST_BYTES", 64):
+                with self.assertRaises(coord.CoordinationError) as ctx:
+                    handoff_mod.collect_contract(
+                        "codex",
+                        server="srv_1",
+                        manifest_path=str(manifest),
+                        native_call=lambda *a: calls.append(a),
+                    )
+            self.assertEqual(str(ctx.exception), "MANIFEST_TOO_LARGE")
+            self.assertEqual(calls, [])
+
+            long_name = "m" * 220 + ".json"
+            dir_fd = handoff_mod._open_real_dir(root, create=False)
+            try:
+                handoff_mod._atomic_write_private_dirfd(dir_fd, long_name, b"{}\n")
+                self.assertEqual(handoff_mod._read_regular_bytes(dir_fd, long_name), b"{}\n")
+            finally:
+                os.close(dir_fd)
+            self.assertEqual(_mode(root / long_name), 0o600)
+            self.assertLess(len(handoff_mod._manifest_lock_name(long_name).encode("utf-8")), 255)
 
 
 if __name__ == "__main__":

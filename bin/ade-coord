@@ -143,7 +143,14 @@ try:
         result = call(command, request)
         if isinstance(result, dict):
             check = _coord()._sibling("ade_coord_handoff").check_retirement_contracts
-            result["retirement_contracts"] = check(cfg=_coord().config())
+            try:
+                result["retirement_contracts"] = check(cfg=_coord().config())
+            except CoordinationError as exc:
+                result["retirement_contracts"] = {
+                    "ok": False,
+                    "error": getattr(exc, "code", None) or str(exc),
+                    "message": str(exc),
+                }
     elif command in ("wake status", "wake reconcile"):
         module = _coord()._sibling("ade_coord_wake")
         result = module.status(_coord().config(), request["role_id"]) if command == "wake status" else module.reconcile(_coord().config(), request)

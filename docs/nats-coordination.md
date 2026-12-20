@@ -330,6 +330,10 @@ to launch a disposable canary, archive it, verify archived/`closed` and
 `daemon-status` readback, write a `0600` proof file (`O_NOFOLLOW`, rejecting
 symlinks), and atomically back up and update `retirement_contracts` (never
 mutating the manifest on launch, archive, or readback failure).
+Manifest updates hold an exclusive sibling lockfile (`.<manifest>.lock`),
+reject stale manifests before writing proof, backup, or manifest files, write
+the updated manifest and backup with mode `0600`, and normalize dict-shaped
+`retirement_contracts` to a list.
 `bin/ade-coord contract check [--manifest PATH] [--server S]` and the
 `retirement_contracts` field of `bin/ade-coord doctor check` flag enrolled
 roles whose `(provider, daemon_version, server)` triple is absent from verified
