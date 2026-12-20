@@ -66,8 +66,17 @@ def within_cpu(limit, work, attempts=3):
 UNBUDGETED = 300      # seconds: only ends a hung scan; the budget tests below cover the hook's real wall-clock budget
 
 
+def _validate_positive_finite(name, value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    num = float(value)
+    if not math.isfinite(num) or num <= 0:
+        raise ValueError(f"{name} must be a positive finite number, got {value!r}")
+    return num
+
+
 def _default_wall_timeout(limit):
-    return min(float(UNBUDGETED + 30), max(30.0, float(limit) * 6.0))
+    return min(float(UNBUDGETED + 30), max(30.0, _validate_positive_finite("limit", limit) * 6.0))
 
 
 def run_linear(limit, command, *, wall_timeout=None):
@@ -77,11 +86,8 @@ def run_linear(limit, command, *, wall_timeout=None):
     if wall_timeout is None:
         timeout = _default_wall_timeout(limit)
     else:
-        if isinstance(wall_timeout, bool) or not isinstance(wall_timeout, (int, float)):
-            raise ValueError(f"wall_timeout must be a positive finite number, got {wall_timeout!r}")
-        timeout = float(wall_timeout)
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError(f"wall_timeout must be a positive finite number, got {wall_timeout!r}")
+        _validate_positive_finite("limit", limit)
+        timeout = _validate_positive_finite("wall_timeout", wall_timeout)
     driver = ("import importlib.util\n"
               f"spec = importlib.util.spec_from_file_location('bhg_linear', {str(HOOK)!r})\n"
               "mod = importlib.util.module_from_spec(spec)\n"
@@ -92,7 +98,7 @@ def run_linear(limit, command, *, wall_timeout=None):
     env = dict(os.environ, BASH_HABITS_GATE_BUDGET=str(UNBUDGETED))
 
     def once():
-        with subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, "-c", driver],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -100,22 +106,50 @@ def run_linear(limit, command, *, wall_timeout=None):
             text=True,
             env=env,
             start_new_session=(os.name == "posix"),
-        ) as proc:
+        )
+        timed_out = False
+        try:
+            stdout, stderr = proc.communicate(input=payload, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            cleanup_notes = []
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError as kill_exc:
+                    if proc.poll() is None:
+                        cleanup_notes.append(f"killpg raised {kill_exc!r} while pid {proc.pid} was still running")
+            else:
+                proc.kill()
             try:
-                stdout, stderr = proc.communicate(input=payload, timeout=timeout)
-            except subprocess.TimeoutExpired as exc:
-                if os.name == "posix":
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    cleanup_notes.append(f"process {proc.pid} did not exit within 5s after closing pipes")
+            detail = f" ({'; '.join(cleanup_notes)})" if cleanup_notes else ""
+            raise AssertionError(
+                f"exceeded {timeout:g}s wall-clock backstop (CPU limit {limit:g}s){detail}"
+            ) from exc
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
                     try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
+                        stream.close()
+                    except OSError:
                         pass
-                else:
-                    proc.kill()
-                proc.communicate()
-                raise AssertionError(
-                    f"exceeded {timeout:g}s wall-clock backstop (CPU limit {limit:g}s)"
-                ) from exc
-            assert proc.returncode == 0, stderr
+            if not timed_out and proc.returncode is None:
+                proc.wait()
+        assert proc.returncode == 0, stderr
         out = json.loads(stdout)["hookSpecificOutput"] if stdout.strip() else None
         assert not out or "time budget" not in out.get("permissionDecisionReason", ""), out
         return out
@@ -134,10 +168,116 @@ def test_run_linear_fails_promptly_on_wall_timeout(tmp_path, monkeypatch):
     assert time.monotonic() - started < 5
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups required")
+def test_run_linear_kills_forked_child_on_wall_timeout(tmp_path, monkeypatch):
+    """Carried 141: wall-clock kill must terminate forked checker children holding inherited stdout/stderr open."""
+    pid_file = tmp_path / "child.pid"
+    forking_hook = tmp_path / "forking_hook.py"
+    forking_hook.write_text(
+        "import os, pathlib, time\n"
+        "BUDGET_MAX = 45.0\n"
+        f"PID_FILE = pathlib.Path({str(pid_file)!r})\n"
+        "def main():\n"
+        "    r_fd, w_fd = os.pipe()\n"
+        "    pid = os.fork()\n"
+        "    if pid == 0:\n"
+        "        os.close(r_fd)\n"
+        "        tmp = PID_FILE.with_suffix('.tmp')\n"
+        "        tmp.write_text(str(os.getpid()))\n"
+        "        os.replace(tmp, PID_FILE)\n"
+        "        os.write(w_fd, b'1')\n"
+        "        os.close(w_fd)\n"
+        "        time.sleep(60)\n"
+        "        os._exit(0)\n"
+        "    os.close(w_fd)\n"
+        "    os.read(r_fd, 1)\n"
+        "    os.close(r_fd)\n"
+        "    time.sleep(60)\n"
+    )
+    monkeypatch.setattr(sys.modules[__name__], "HOOK", forking_hook)
+    started = time.monotonic()
+    with pytest.raises(AssertionError, match=r"1s wall-clock backstop \(CPU limit 5s\)"):
+        run_linear(5, "echo hi", wall_timeout=1.0)
+    elapsed = time.monotonic() - started
+    assert pid_file.exists(), "forked child did not write PID file before wall_timeout"
+    child_pid = int(pid_file.read_text())
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            break
+        if time.monotonic() >= deadline:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            pytest.fail(f"forked child {child_pid} survived wall-clock backstop")
+        time.sleep(0.05)
+    assert elapsed < 5
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX killpg cleanup path")
+def test_run_linear_bounds_secondary_timeout_and_handles_killpg_eperm(monkeypatch):
+    """Carried 141: secondary communicate/wait timeouts and killpg EPERM must not hang or mask the AssertionError."""
+    closed = []
+    timeouts = []
+
+    class FakeStream:
+        def __init__(self, name):
+            self.name = name
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            closed.append(self.name)
+
+    class FakeProc:
+        pid = 424242
+        returncode = None
+
+        def __init__(self, *args, **kwargs):
+            self.stdin = FakeStream("stdin")
+            self.stdout = FakeStream("stdout")
+            self.stderr = FakeStream("stderr")
+
+        def communicate(self, input=None, timeout=None):
+            timeouts.append(("communicate", timeout))
+            raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            timeouts.append(("wait", timeout))
+            raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+
+    def fake_killpg(pid, sig):
+        assert (pid, sig) == (424242, signal.SIGKILL)
+        raise PermissionError("eperm")
+
+    monkeypatch.setattr(subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(os, "killpg", fake_killpg)
+    with pytest.raises(AssertionError) as excinfo:
+        run_linear(5, "echo hi", wall_timeout=0.1)
+    msg = str(excinfo.value)
+    assert "0.1s wall-clock backstop (CPU limit 5s)" in msg
+    assert "killpg raised PermissionError" in msg
+    assert "did not exit within 5s after closing pipes" in msg
+    assert closed == ["stdin", "stdout", "stderr"]
+    assert timeouts == [("communicate", 0.1), ("communicate", 5), ("wait", 5)]
+
+
 @pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), float("-inf"), True, False, "1"])
 def test_run_linear_rejects_invalid_wall_timeout(value):
     with pytest.raises(ValueError, match="wall_timeout"):
         run_linear(5, "echo hi", wall_timeout=value)
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), float("-inf"), True, False, "1"])
+def test_default_wall_timeout_rejects_invalid_limit(value):
+    with pytest.raises(ValueError, match="limit"):
+        _default_wall_timeout(value)
 
 
 def test_run_linear_default_wall_timeout_bounds():
@@ -1110,7 +1250,7 @@ def test_gw02_prose_and_one_shots_pass(command):
     "a\\\n" * 100000,
 ])
 def test_long_newline_runs_stay_fast(command):
-    run_linear(12, command)                   # exit 0, either verdict; the heaviest case costs about 5 CPU seconds at load 45
+    run_linear(12, command)                   # exit 0, either verdict; heaviest cases sit at ~12 CPU s on 4 vCPU Linux (keep limit=12)
 
 
 # gw-03: lead review Lows on #672 (rtk proxy, env/nice options)
