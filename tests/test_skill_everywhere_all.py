@@ -279,10 +279,17 @@ def secretspec_updater(catalog, tmp_path):
     return env
 
 
-def run_secretspec_updater(env, tmp_path, *args):
+def run_secretspec_updater(env, tmp_path, *args, full=False):
+    """full=True: a run with no --only/--skip over a dir holding just the secretspec unit."""
+    unit_dir, only = UPDATE_UNIT.parent, ["--only", UPDATE_UNIT.name]
+    if full:
+        unit_dir, only = tmp_path / "only-unit.d", []
+        unit_dir.mkdir(exist_ok=True)
+        if not (unit_dir / UPDATE_UNIT.name).exists():
+            (unit_dir / UPDATE_UNIT.name).symlink_to(UPDATE_UNIT)
     return subprocess.run(
-        [str(REPO / "bin/ade-tool-updates"), "--dir", str(UPDATE_UNIT.parent),
-         "--only", UPDATE_UNIT.name, "--forks-toml", str(REPO / "config/forks.toml"),
+        [str(REPO / "bin/ade-tool-updates"), "--dir", str(unit_dir),
+         *only, "--forks-toml", str(REPO / "config/forks.toml"),
          "--state-dir", str(tmp_path / "updater-state"), "--host-lock", str(tmp_path / "host.lock"),
          "--json", *args],
         env=env, capture_output=True, text=True, timeout=30,
@@ -461,6 +468,86 @@ def test_secretspec_updater_scopes_links_and_notifies_once_per_conflict(
         assert "real" in json.loads(result.stdout)["units"][0]["failed_once"][0]
         assert len(ping_log.read_text().splitlines()) == count
     assert collision.is_dir() and not collision.is_symlink()
+
+
+def test_secretspec_refresh_relinks_dangling_default_checkout_link(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    home = catalog[0]
+    binary, root = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    links = home / ".agents/skills"
+    old_checkout = home / "src/sudo-secretspec/skills"
+    assert not old_checkout.exists()
+    (links / "secretspec").symlink_to(old_checkout / "secretspec")
+    result = run_secretspec_updater(secretspec_updater, tmp_path)
+    assert result.returncode == 0, result.stderr + result.stdout
+    unit = json.loads(result.stdout)["units"][0]
+    assert unit["status"] == "ok" and not unit["failed_once"]
+    for name in ("secretspec", "sudo-secretspec"):
+        assert (links / name).readlink() == root / name
+
+
+def test_secretspec_notice_receipts_pruned_when_cause_clears(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    home = catalog[0]
+    binary, _ = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    ping = tmp_path / "hermes-ping"
+    ping_log = tmp_path / "notices"
+    ping.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$PING_LOG"\n')
+    ping.chmod(0o755)
+    secretspec_updater.update(ADE_TOOL_UPDATES_PING=str(ping), PING_LOG=str(ping_log))
+    collision = home / ".agents/skills/secretspec"
+    for _ in range(2):  # first run notifies; fix; recurrence must notify again
+        collision.unlink(missing_ok=True)
+        collision.symlink_to(tmp_path / "missing-user-skill")
+        for _ in range(2):
+            assert run_secretspec_updater(secretspec_updater, tmp_path, "--notify", full=True).returncode == 1
+        collision.unlink()
+        ok = run_secretspec_updater(secretspec_updater, tmp_path, "--notify", full=True)
+        assert ok.returncode == 0, ok.stderr + ok.stdout
+    assert len(ping_log.read_text().splitlines()) == 2
+
+
+def test_secretspec_prune_never_follows_symlinked_receipt_dir(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    binary, _ = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    state = tmp_path / "updater-state"
+    state.mkdir()
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "precious.txt").write_text("keep")
+    (target / ("a" * 64)).write_text("keep")
+    (state / "notified-failures").symlink_to(target, target_is_directory=True)
+    result = run_secretspec_updater(secretspec_updater, tmp_path, "--notify", full=True)
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert (target / "precious.txt").read_text() == "keep"
+    assert (target / ("a" * 64)).exists()
+
+
+def test_secretspec_prune_only_removes_receipt_files_on_full_runs(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    binary, _ = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    rdir = tmp_path / "updater-state" / "notified-failures"
+    rdir.mkdir(parents=True)
+    stale, other = rdir / ("b" * 64), rdir / "notes.txt"
+    stale.write_text("")
+    other.write_text("keep")
+    link = rdir / ("c" * 64)
+    link.symlink_to(other)
+    filtered = run_secretspec_updater(secretspec_updater, tmp_path, "--notify")
+    assert filtered.returncode == 0, filtered.stderr + filtered.stdout
+    assert stale.exists()  # a filtered run keeps every receipt
+    full = run_secretspec_updater(secretspec_updater, tmp_path, "--notify", full=True)
+    assert full.returncode == 0, full.stderr + full.stdout
+    assert other.read_text() == "keep" and link.is_symlink()
+    assert not stale.exists()
 
 
 def test_mask_preserves_intentional_secretspec_removal(

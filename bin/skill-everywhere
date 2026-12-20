@@ -734,6 +734,9 @@ for name in "$@"; do
       state="chained via $(greadlink "$link")"
     elif [[ -L $link && ! -e $link && $refresh_secretspec == 0 ]]; then
       state="dangling -> $(greadlink "$link")"
+    elif ((refresh_secretspec)) && [[ -L $link && ! -e $link && "$(greadlink "$link")" == "$secretspec_checkout/$name" ]]; then
+      # Pre-ledger default checkout link whose target is gone: ours, relink it (any other foreign target still fails closed).
+      state="dangling -> $(greadlink "$link")"
     elif [[ -L $link ]] && _ledger_has_link "$link" "$(greadlink "$link")"; then
       state="migrating from $(greadlink "$link")"
     elif [[ -L $link ]] && _is_canonical_legacy_link "$(greadlink "$link")" "$name"; then

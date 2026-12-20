@@ -31,6 +31,11 @@ Follows strict Unix `run-parts` + systemd `*.d` drop-in conventions:
   For a unit that exits 3 with only `FAILED_ONCE` errors, `--notify` records each cause
   after a successful ping and skips repeat notices in the same updater state directory.
   The unit still appears as failed in subsequent runs.
+  A full run (no `--only`/`--skip`, no timed-out or hard-failed unit) prunes the receipts of
+  causes absent from that run, so a cause that is fixed and later recurs is notified again
+  (no TTL); any other run keeps every receipt. Pruning removes only 64-hex regular files
+  and never follows a symlinked `notified-failures` directory or entry. An unreadable receipt directory is treated as
+  "not yet notified" and never aborts the run.
 
 ## Built-in drop-in units
 
