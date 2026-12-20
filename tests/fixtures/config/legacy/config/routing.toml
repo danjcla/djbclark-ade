@@ -140,6 +140,16 @@ djbclark = "opencode-go-djbclark"
 dclark = "opencode-go-dclark"
 t-e = "opencode-go-t-e"
 
+# Bound a cap inferred from a daemon error when no provider reset is stated.
+# The sweep measures this from the snapshot's updatedAt, not from latch creation.
+[routing.pi_last_error]
+latch_ttl_seconds = 3600
+
+# Match aiuse account labels for idle sweep checks only. Dispatch bindings
+# still come exclusively from [routing.account_providers].
+[routing.sweep_account_labels.clinepass]
+primary = "djbclark"
+
 # Repo scope: a pool named here is a candidate ONLY for a slice whose --cwd resolves (git origin remote name, else the
 # git common dir's parent; `repo_of`) to one of its `repos`, lower case. It overrides `never_route` for that pool and nothing
 # else: the Pi pool acceptance (config/pi-pool-acceptance.toml) and the quota gates still apply. Fail closed: a cwd whose
