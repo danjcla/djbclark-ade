@@ -745,6 +745,8 @@ non-blocking `flock` on `<lock dir>/LABEL.lock` and keeps it for the whole run (
 inherited by the exec'd command, so it lives as long as the command; a child started with `close_fds=True` does not inherit it). If it cannot, because
 reconcile holds the lock exclusively, it logs one line to the job's stderr and exits 0 without running the command (launchd
 tries again on its own schedule). If the lock cannot be used for any other reason the command is not run (exit 75).
+A failure to import `ade_sched` is also exit 75, one line on stderr and no traceback, never Python's exit 1: a findings
+job treats exit 1 as success, so a broken wrapper must stay an infra failure.
 
 **Exception (2026-12-17): `com.djbclark.aiuse-sample`.** The Linux-only sampler job (`config/launchd/com.djbclark.aiuse-sample.plist`, added by #1506) is not wrapper-routed: its `ProgramArguments` run `__HOME__/.local/bin/aiuse sample` directly, with no `ade-job-run`, no `--lock-dir` and so no admission lock (unlike `config/launchd/com.djbclark.pr-policy.plist`, which starts with the wrapper). `config/ade.toml [install.jobs]` states no reason for skipping it. What the files show is that the job mirrors aiuse's own Mac launchd job (`frdminc/aiuse` `packaging/launchd/com.djbclark.aiuse.plist`, the same direct `aiuse sample` every 180 s), so it is a plain third-party sampler rather than an ADE command; the admission rules below (shared run lock, loaded-job proof, `migrate-wrapper`) do not cover it.
 
