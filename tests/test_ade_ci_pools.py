@@ -1,4 +1,5 @@
 import json
+import os
 import plistlib
 from pathlib import Path
 import subprocess
@@ -89,6 +90,7 @@ def test_append_rows_recovers_incomplete_tail(tmp_path):
     assert pools.read_rows(path) == [{"id": 1}]
     pools.append_rows(path, [{"id": 2}])
     assert pools.read_rows(path) == [{"id": 1}, {"id": 2}]
+    assert path.stat().st_mode & 0o777 == 0o600
 
 
 def test_report_thresholds_and_shared_hosted_peak():
@@ -127,17 +129,23 @@ def binaries(tmp_path, monkeypatch):
         import json, os, sys
         from pathlib import Path
         args = sys.argv[1:]
+        scenario = os.environ.get("TEST_CI_SCENARIO")
         with open({str(log)!r}, "a") as out:
             print(json.dumps(args), file=out)
         if args[0] == "init":
             Path(args[-1]).mkdir()
         elif "ls-remote" in args:
             if "--exit-code" in args:
-                raise SystemExit(2)
-            print("ref: refs/heads/master\tHEAD")
+                raise SystemExit(0 if scenario == "recreated" else 2)
+            if scenario == "all-fail":
+                raise SystemExit(1)
+            if scenario != "empty" or "frdminc" in args[-2]:
+                print("ref: refs/heads/master\tHEAD")
         elif "for-each-ref" in args:
             upstream = args[-1] == "refs/upstream/"
             ref = args[-1]
+            if not upstream and scenario == "empty":
+                raise SystemExit(0)
             print(({CHB!r} if upstream else {CHA!r}) + " " + ref + "master")
             print(({CHB!r} if upstream else {CHC!r}) + " " + ref + "split")
             if upstream:
@@ -146,18 +154,29 @@ def binaries(tmp_path, monkeypatch):
                 print({CHA!r} + " " + ref + "deleted")
                 print({CHC!r} + " " + ref + "fork-only")
         elif "merge-base" in args:
-            raise SystemExit(0 if args[-2:] == [{CHA!r}, {CHB!r}] else 1)
+            ahead = scenario == "ahead" and args[-2:] == [{CHB!r}, {CHC!r}]
+            raise SystemExit(0 if ahead or args[-2:] == [{CHA!r}, {CHB!r}] else 1)
         elif "push" in args:
             assert os.environ["ADE_CI_PUSH_TOKEN"] == {FAKE_TOKEN!r}
             assert os.environ["ADE_CI_PUSH_USER"] == "danjcla"
+            assert os.environ["GIT_CONFIG_GLOBAL"] == os.devnull
+            assert os.environ["GIT_CONFIG_NOSYSTEM"] == "1"
+            assert os.environ["GIT_CONFIG_KEY_0"] == "core.hooksPath"
+            assert os.environ["GIT_CONFIG_VALUE_0"] == os.devnull
+            assert "GIT_CONFIG_PARAMETERS" not in os.environ
+            assert args[2:6] == ["-c", "credential.helper=", "-c", "http.followRedirects=false"]
+            if scenario == "race" and args[-1] == ":refs/heads/deleted":
+                assert "--force-with-lease=refs/heads/deleted:" + {CHA!r} in args
+                raise SystemExit(1)
     """)
     monkeypatch.setenv("ADE_CI_POOLS_GH", str(gh))
     monkeypatch.setenv("ADE_CI_POOLS_GIT", str(git))
     return log
 
 
-@pytest.mark.parametrize("apply", [False, True])
-def test_sync_pushes_only_safe_refs(binaries, tmp_path, apply):
+@pytest.fixture
+def sync_command(tmp_path):
+    """Prepare a disposable cache and the previous upstream branch receipt."""
     config = tmp_path / "pools.toml"
     original = (ROOT / "config/ci-pools.toml").read_text()
     config.write_text(original.split("repos = ")[0] + 'repos = ["demo"]\n')
@@ -167,6 +186,12 @@ def test_sync_pushes_only_safe_refs(binaries, tmp_path, apply):
     (state / "sync.json").write_text(json.dumps(histories))
     command = [str(ROOT / "bin/ade-ci-pools"), "--config", str(config), "--state-dir", str(state),
                "--cache-dir", str(tmp_path / "mirrors"), "sync-forks"]
+    return command, state, histories
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_sync_pushes_only_safe_refs(binaries, sync_command, apply):
+    command, state, histories = sync_command
     result = subprocess.run(command + (["--apply"] if apply else []), capture_output=True, text=True, check=False)
     assert result.returncode == 1  # Diverged branch is skipped.
     assert "skip diverged refs/heads/split" in result.stdout
@@ -188,6 +213,181 @@ def test_sync_pushes_only_safe_refs(binaries, tmp_path, apply):
         assert not pushes
         assert not any(args[:2] == ["auth", "token"] for args in argv)
         assert json.loads((state / "sync.json").read_text()) == histories
+
+
+@pytest.mark.parametrize(("scenario", "message", "code"), [
+    ("all-fail", "failed: git exited 1", 1),
+    ("ahead", "skip ahead refs/heads/split", 1),
+    ("recreated", "skip recreated upstream ref refs/heads/deleted", 1),
+    ("race", "failed delete refs/heads/deleted", 1),
+    ("empty", "create=3", 0),
+])
+def test_sync_edge_cases(binaries, sync_command, monkeypatch, scenario, message, code):
+    command, state, _ = sync_command
+    monkeypatch.setenv("TEST_CI_SCENARIO", scenario)
+    result = subprocess.run([*command, "--apply"], capture_output=True, text=True, check=False)
+    assert result.returncode == code
+    assert message in result.stdout
+    assert "KeyError" not in result.stderr
+    if scenario == "all-fail":
+        assert "first" not in json.loads((state / "sync.json").read_text())
+    if scenario == "recreated":
+        assert ":refs/heads/deleted" not in binaries.read_text()
+    if scenario in {"ahead", "race", "recreated"}:
+        # A repeat only succeeds if no per-branch operation still fails.
+        repeat = subprocess.run([*command, "--apply"], capture_output=True, text=True, check=False)
+        assert "skip ahead refs/heads/split" not in repeat.stdout
+        assert "skip diverged refs/heads/split" not in repeat.stdout
+        assert repeat.returncode == (0 if scenario == "ahead" else 1)
+
+
+def test_password_helper():
+    env = {**os.environ, "ADE_CI_PUSH_TOKEN": FAKE_TOKEN, "ADE_CI_PUSH_USER": "danjcla"}
+    for kind, expected in (("Username", "danjcla"), ("Password", FAKE_TOKEN), ("Other", None)):
+        result = subprocess.run([str(ROOT / "bin/ade-ci-pools"), f"{kind} for 'https://github.com':"],
+                                env=env, capture_output=True, text=True, check=False)
+        assert result.returncode == int(expected is None)
+        assert result.stdout.strip() == (expected or "")
+        assert not result.stderr
+
+
+def test_budget_reserves_probes_and_rotation_converges(tmp_path, monkeypatch, capsys):
+    repos = [f"frdminc/repo-{i}" for i in range(6)]
+    monkeypatch.setattr(pools, "discover", lambda *args: {"frdminc": repos})
+    calls = []
+
+    def respond(argv):
+        endpoint = argv[-1].split("?")[0]
+        calls.append(endpoint)
+        if endpoint == "rate_limit":
+            data = {"resources": {"core": {"remaining": 5000}}}
+        elif endpoint.endswith("/jobs"):
+            data = {"total_count": 0, "jobs": []}
+        else:
+            runs = [workflow()] if endpoint.split("/")[2] == "repo-0" else []
+            data = {"total_count": len(runs), "workflow_runs": runs}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data))
+
+    monkeypatch.setattr(pools, "run", respond)
+    now = pools.stamp(NOW)
+    monkeypatch.setattr(pools, "utcnow", lambda: now)
+    config = {**CONFIG, "sample": {**CONFIG["sample"], "max_api_calls": 3, "repos_per_sample": 2}}
+    assert pools.sample(config, tmp_path) == 0
+    assert "3 runs at normal quota" in capsys.readouterr().out
+    samples = pools.read_rows(tmp_path / "samples.jsonl")
+    assert samples[0]["budget_limited"]
+    data = pools.build_report(config, [], samples, pools.stamp(CREATED), now)
+    assert "1/6 repositories" in data["verdict"]
+    assert "1 budget-limited samples" in data["verdict"]
+    config["sample"]["max_api_calls"] = 4
+    for _ in range(2):
+        now += pools.timedelta(minutes=5)
+        assert pools.sample(config, tmp_path) == 0
+    assert len({call for call in calls if call.endswith("/runs")}) == 6
+    samples = pools.read_rows(tmp_path / "samples.jsonl")
+    assert [sample["api_calls"] for sample in samples] == [3, 4, 3]
+    # Preserve both records even when older writers used the same second.
+    samples[1]["at"] = samples[0]["at"]
+    data = pools.build_report(config, [], samples, pools.stamp(CREATED), now)
+    coverage = data["pools"]["frdminc"]["coverage"]
+    assert coverage["observed_repos"] == 6
+    assert coverage["complete_repos"] == 6
+
+
+def test_job_page_resumes_after_partial_sample(tmp_path, monkeypatch):
+    repo = "frdminc/demo"
+    monkeypatch.setattr(pools, "discover", lambda *args: {"frdminc": [repo]})
+    now = pools.stamp(NOW)
+    monkeypatch.setattr(pools, "utcnow", lambda: now)
+    pages = []
+
+    def respond(argv):
+        endpoint = argv[-1]
+        if endpoint == "rate_limit":
+            data = {"resources": {"core": {"remaining": 5000}}}
+        elif "/jobs?" in endpoint:
+            page = int(endpoint.rsplit("=", 1)[-1])
+            pages.append(page)
+            rows = range(1, 101) if page == 1 else [101]
+            data = {"total_count": 101, "jobs": [{**raw_job(), "id": row} for row in rows]}
+        else:
+            data = {"total_count": 1, "workflow_runs": [{**workflow(), "status": "completed"}]}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data))
+
+    monkeypatch.setattr(pools, "run", respond)
+    config = {**CONFIG, "sample": {**CONFIG["sample"], "max_api_calls": 3}}
+    assert pools.sample(config, tmp_path) == 0
+    now += pools.timedelta(minutes=5)
+    assert pools.sample(config, tmp_path) == 0
+    assert pages == [1, 2]
+    assert len(pools.read_rows(tmp_path / "jobs.jsonl")) == 101
+    first, second = pools.read_rows(tmp_path / "samples.jsonl")
+    assert first["budget_limited"]
+    assert second["repos"][0]["complete"]
+
+
+def test_sustained_busy_repos_catch_up_under_api_budget(tmp_path, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    origin = pools.stamp(NOW)
+    now = origin
+    end = origin + pools.timedelta(hours=10)
+    inventory = {pool: [f"{pool}/repo-{index:03}" for index in range(size)]
+                 for pool, size in (("frdminc", 150), ("danjcla", 7))}
+    rates = dict(zip(inventory["frdminc"][::20], (84, 36, 29, 18), strict=False))
+    rates[inventory["danjcla"][0]] = 27
+    runs = {}
+    by_id = {}
+    for repo, rate in rates.items():
+        repo_runs = []
+        for index in range(-2 * rate, 10 * rate):
+            created = origin + pools.timedelta(seconds=index * 3600 // rate)
+            run_id = len(by_id) + 1
+            by_id[run_id] = created
+            repo_runs.append({**workflow(), "id": run_id, "status": "completed",
+                              "created_at": pools.iso(created), "updated_at": pools.iso(created)})
+        runs[repo] = list(reversed(repo_runs))
+
+    def respond(argv):
+        endpoint = urlsplit(argv[-1])
+        args = parse_qs(endpoint.query)
+        if endpoint.path == "rate_limit":
+            data = {"resources": {"core": {"remaining": 5000}}}
+        elif endpoint.path.endswith("/jobs"):
+            run_id = int(endpoint.path.split("/")[-4])
+            created = by_id[run_id]
+            data = {"total_count": 1, "jobs": [{**raw_job(), "id": run_id,
+                    "created_at": pools.iso(created), "started_at": pools.iso(created),
+                    "completed_at": pools.iso(created)}]}
+        else:
+            repo = "/".join(endpoint.path.split("/")[1:3])
+            lower, upper = map(pools.stamp, args["created"][0].split(".."))
+            rows = [row for row in runs.get(repo, [])
+                    if lower <= pools.stamp(row["created_at"]) <= min(now, upper)]
+            offset = (int(args["page"][0]) - 1) * 100
+            data = {"total_count": len(rows), "workflow_runs": rows[offset:offset + 100]}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data))
+
+    monkeypatch.setattr(pools, "discover", lambda *args: inventory)
+    monkeypatch.setattr(pools, "run", respond)
+    monkeypatch.setattr(pools, "utcnow", lambda: now)
+    for _ in range(120):
+        assert pools.sample(CONFIG, tmp_path) == 0
+        now += pools.timedelta(minutes=5)
+    cursor = pools.load_json(tmp_path / "sample-cursor.json", {})
+    busy = inventory["frdminc"][0]
+    assert pools.stamp(cursor["repos"][busy]["complete_at"]) >= end - pools.timedelta(minutes=50)
+    # Allow one sweep of normal observation lag, then demand all mature jobs.
+    jobs = {row["id"] for row in pools.read_rows(tmp_path / "jobs.jsonl")}
+    mature = {row["id"] for rows in runs.values() for row in rows
+              if origin <= pools.stamp(row["created_at"]) < end - pools.timedelta(minutes=50)}
+    assert mature <= jobs
+    for _ in range(10):
+        assert pools.sample(CONFIG, tmp_path) == 0
+        now += pools.timedelta(minutes=5)
+    jobs = {row["id"] for row in pools.read_rows(tmp_path / "jobs.jsonl")}
+    assert {run_id for run_id, created in by_id.items() if origin <= created < end} <= jobs
+    assert max(row["api_calls"] for row in pools.read_rows(tmp_path / "samples.jsonl")) <= 60
 
 
 def test_opt_in_schedule_matches_config():

@@ -10,7 +10,12 @@ from ade_ci_pools import main  # noqa: E402
 if __name__ == "__main__":
     # Git invokes this only as a credential prompt helper for the local push.
     if len(sys.argv) == 2 and "ADE_CI_PUSH_TOKEN" in os.environ:
-        print(os.environ["ADE_CI_PUSH_TOKEN"] if sys.argv[1].startswith("Password") else
-              os.environ["ADE_CI_PUSH_USER"])
+        prompt = sys.argv[1]
+        if prompt.startswith("Password for 'https://"):
+            print(os.environ["ADE_CI_PUSH_TOKEN"])
+        elif prompt.startswith("Username for 'https://"):
+            print(os.environ["ADE_CI_PUSH_USER"])
+        else:
+            sys.exit(1)
     else:
         sys.exit(main())

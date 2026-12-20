@@ -21,6 +21,7 @@ LIMITS_URL = "https://docs.github.com/en/actions/reference/limits"
 PLAN_LIMITS = {"Free": 20, "Pro": 40, "Team": 60, "Enterprise": 500}
 ACTIVE = {"queued", "in_progress", "waiting", "pending", "requested"}
 PAGE_SIZE = 100
+RUN_FIELDS = ("id", "status", "path", "event", "updated_at", "run_attempt", "head_branch", "created_at")
 SHA = re.compile(r"[0-9a-f]{40}")
 NAME = re.compile(r"[a-zA-Z0-9_.-]+")
 
@@ -49,9 +50,10 @@ class GitHub:
         self.budget = budget
         self.reserve = reserve
         self.calls = 0
+        self.floor = 0
 
     def request(self, endpoint):
-        if self.budget <= 0:
+        if self.budget <= self.floor:
             raise BudgetExhausted("GitHub API call budget reached")
         self.budget -= 1
         self.calls += 1
@@ -106,6 +108,11 @@ def atomic_lines(path, rows):
             out.flush()
             os.fsync(out.fileno())
             os.replace(temporary, path)
+            descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -114,7 +121,8 @@ def append_rows(path, rows):
     # Caller holds the telemetry lock. Discard an interrupted final record.
     if not rows:
         return
-    with path.open("a+b") as out:
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600), "a+b") as out:
+        os.fchmod(out.fileno(), 0o600)
         end = out.seek(0, os.SEEK_END)
         while end:
             start = max(0, end - 8192)
@@ -192,49 +200,96 @@ def discover(gh, config, cursor, now):
     return inventory
 
 
-def sample_repo(gh, pool, repo, entry, now, initial, jobs):
-    snapshot = {"repo": repo, "pool": pool, "at": iso(now), "runs": [], "jobs": []}
-    cutoff = stamp(entry.get("complete_at")) or now - initial
-    known = entry.setdefault("completed", {})
-    active = entry.setdefault("active", {})
-    listed = gh.pages(f"repos/{repo}/actions/runs", "workflow_runs", created=f">={iso(cutoff - initial)}")
-    seen_runs = set()
-    for workflow in listed:
-        collect_run(gh, pool, repo, workflow, cutoff, known, active, snapshot, jobs)
-        seen_runs.add(str(workflow["id"]))
-    # Runs can outlive the creation lookback. Keep polling active attempts.
-    for run_id in sorted(active.keys() - seen_runs):
-        workflow = gh.request(f"repos/{repo}/actions/runs/{run_id}")
-        collect_run(gh, pool, repo, workflow, cutoff, known, active, snapshot, jobs)
-    expiry = iso(cutoff - initial)
-    entry["completed"] = {key: when for key, when in known.items() if when >= expiry}
-    entry["complete_at"] = iso(now)
-    return snapshot
-
-
-def collect_run(gh, pool, repo, workflow, cutoff, known, active, snapshot, jobs):
+def record_run(workflow, active, snapshot):
     run_id = str(workflow["id"])
-    current = workflow.get("run_attempt") or 1
-    for attempt in range(1, current + 1):
-        key = f"{run_id}/{attempt}"
-        if key in known:
-            continue
-        endpoint = f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs"
-        rows = list(gh.pages(endpoint, "jobs"))
-        for raw in rows:
-            row = job_row(pool, repo, workflow, raw)
-            if raw["status"] in ACTIVE:
-                snapshot["jobs"].append(row)
-            elif raw["status"] == "completed" and stamp(row["completed_at"]) and stamp(row["completed_at"]) >= cutoff:
-                jobs.setdefault((repo, row["id"]), row)
-        if attempt != current or workflow["status"] == "completed":
-            known[key] = workflow["updated_at"]
     if workflow["status"] in ACTIVE:
         active[run_id] = True
         snapshot["runs"].append({key: workflow.get(key) for key in
                                  ("id", "status", "path", "head_branch", "event", "created_at", "run_attempt")})
-    else:
+
+
+def queue_run(entry, run_id, now, workflow=None):
+    if workflow is not None:
+        attempt = workflow.get("run_attempt") or 1
+        if workflow["status"] == "completed" and f"{run_id}/{attempt}" in entry.get("completed", {}):
+            entry.setdefault("active", {}).pop(run_id, None)
+            return
+        workflow = {key: workflow.get(key) for key in RUN_FIELDS}
+    pending = entry.setdefault("pending_runs", {})
+    pending.setdefault(run_id, {"queued_at": iso(now), "workflow": workflow})
+
+
+def list_runs(gh, repo, entry, now, initial, snapshot):
+    active = entry.setdefault("active", {})
+    start = stamp(entry.get("discovered_at"))
+    if start is None:
+        start = (stamp(entry.get("complete_at")) or stamp(entry["first_poll_at"]) - initial) - initial
+    scan = entry.setdefault("scan", {"start": iso(start), "end": iso(min(now, start + 2 * initial)), "page": 1})
+    while True:
+        params = urlencode({"created": f"{scan['start']}..{scan['end']}", "per_page": PAGE_SIZE,
+                            "page": scan["page"]})
+        result = gh.request(f"repos/{repo}/actions/runs?{params}")
+        snapshot["probed"] = True
+        if result["total_count"] > 1000:
+            # GitHub caps filtered search at 1,000. Split the fixed window before paging.
+            begin, end = stamp(scan["start"]), stamp(scan["end"])
+            midpoint = iso(begin + (end - begin) / 2)
+            if midpoint == scan["start"]:
+                raise CommandError("GitHub run listing exceeds the limit within one second")
+            scan.update(end=midpoint, page=1)
+            continue
+        rows = result["workflow_runs"]
+        for workflow in rows:
+            queue_run(entry, str(workflow["id"]), now, workflow)
+            record_run(workflow, active, snapshot)
+        if len(rows) < PAGE_SIZE or result["total_count"] <= scan["page"] * PAGE_SIZE:
+            entry["discovered_at"] = scan["end"]
+            del entry["scan"]
+            break
+        scan["page"] += 1
+    # Active runs can age out of the creation window before they finish.
+    for run_id in active:
+        queue_run(entry, run_id, now)
+
+
+def collect_run(gh, pool, repo, run_id, entry, cutoff, snapshot, jobs):
+    task = entry["pending_runs"][run_id]
+    workflow = task["workflow"]
+    active = entry.setdefault("active", {})
+    if workflow is None:
+        workflow = gh.request(f"repos/{repo}/actions/runs/{run_id}")
+        task["workflow"] = {key: workflow.get(key) for key in RUN_FIELDS}
+        record_run(workflow, active, snapshot)
+    known = entry.setdefault("completed", {})
+    current = workflow.get("run_attempt") or 1
+    for attempt in range(task.get("attempt", 1), current + 1):
+        key = f"{run_id}/{attempt}"
+        if key in known:
+            continue
+        page = task.get("page", 1)
+        while True:
+            endpoint = f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs"
+            result = gh.request(f"{endpoint}?per_page={PAGE_SIZE}&page={page}")
+            for raw in result["jobs"]:
+                row = job_row(pool, repo, workflow, raw)
+                if raw["status"] in ACTIVE:
+                    snapshot["jobs"].append(row)
+                elif raw["status"] == "completed" and stamp(row["completed_at"]) and stamp(row["completed_at"]) >= cutoff:
+                    jobs.setdefault((repo, row["id"]), row)
+            if len(result["jobs"]) < PAGE_SIZE or result["total_count"] <= page * PAGE_SIZE:
+                break
+            page += 1
+            task.update(attempt=attempt, page=page)
+        if attempt != current or workflow["status"] == "completed":
+            known[key] = workflow["updated_at"]
+        task.update(attempt=attempt + 1, page=1)
+    if workflow["status"] not in ACTIVE:
         active.pop(run_id, None)
+    del entry["pending_runs"][run_id]
+
+
+def new_snapshot(pool, repo):
+    return {"repo": repo, "pool": pool, "runs": [], "jobs": [], "probed": False, "complete": False}
 
 
 def sample(config, directory):
@@ -248,37 +303,86 @@ def sample(config, directory):
             print("Sample skipped inside minimum poll interval")
             return 0
         gh = GitHub(settings["max_api_calls"], settings["min_api_remaining"])
-        gh.check_quota()
-        inventory = discover(gh, config, cursor, now)
+        batch_size = settings["repos_per_sample"]
+        if batch_size < 1:
+            raise ValueError("repos_per_sample must be positive")
+        budget_limited = False
+        try:
+            gh.check_quota()
+            inventory = discover(gh, config, cursor, now)
+        except BudgetExhausted:
+            inventory = cursor.get("inventory", {})
+            gh.budget = 0
+            budget_limited = True
         entries = cursor["repos"]
         candidates = sorted((entries.get(repo, {}).get("polled_at", ""), pool, repo)
                             for pool, repos in inventory.items() for repo in repos)
+        eligible = [item for item in candidates if not item[0] or now - stamp(item[0]) >= interval]
+        planned = eligible[:batch_size]
+        batch = planned[:max(0, gh.budget)]
+        budget_limited |= len(batch) < len(planned)
+        sweep_runs = math.ceil(len(candidates) / batch_size)
         jobs_path = directory / "jobs.jsonl"
         jobs = {(row["repo"], row["id"]): row for row in read_rows(jobs_path)}
         recorded_ids = set(jobs)
-        snapshots = []
+        snapshots_by_repo = {}
         errors = []
         initial = timedelta(minutes=settings["initial_lookback_minutes"])
-        # Persist an admission before network calls, including a failed or interrupted poll.
+        if initial <= timedelta(0):
+            raise ValueError("initial_lookback_minutes must be positive")
         cursor["at"] = now.isoformat()
         atomic_lines(cursor_path, [cursor])
-        for _, pool, repo in candidates:
+        for index, (_, pool, repo) in enumerate(batch):
             entry = entries.setdefault(repo, {})
-            polled = utcnow()
-            if entry.get("polled_at") and polled - stamp(entry["polled_at"]) < interval:
-                continue
-            entry["polled_at"] = polled.isoformat()
+            entry["polled_at"] = utcnow().isoformat()
+            entry["probe_target"] = iso(now)
+            entry.setdefault("first_poll_at", iso(now))
+            snapshot = snapshots_by_repo.setdefault(repo, new_snapshot(pool, repo))
+            # Reserve exactly one run-list call per remaining repository.
+            gh.floor = len(batch) - index - 1
             try:
-                snapshot = sample_repo(gh, pool, repo, entry, now, initial, jobs)
-                snapshot["at"] = iso(utcnow())
-                snapshots.append(snapshot)
+                list_runs(gh, repo, entry, now, initial, snapshot)
             except BudgetExhausted:
+                budget_limited = True
+            except CommandError as exc:
+                errors.append({"repo": repo, "reason": str(exc)})
+        gh.floor = 0
+        # The remaining budget is shared by the oldest pending detail work,
+        # including repos outside today's rotation batch.
+        pending = sorted((task["queued_at"], int(run_id), pool, repo)
+                         for _, pool, repo in candidates
+                         for run_id, task in entries.get(repo, {}).get("pending_runs", {}).items())
+        for _, run_id, pool, repo in pending:
+            entry = entries[repo]
+            snapshot = snapshots_by_repo.setdefault(repo, new_snapshot(pool, repo))
+            cutoff = stamp(entry["first_poll_at"]) - initial
+            try:
+                collect_run(gh, pool, repo, str(run_id), entry, cutoff, snapshot, jobs)
+            except BudgetExhausted:
+                budget_limited = True
                 break
             except CommandError as exc:
                 errors.append({"repo": repo, "reason": str(exc)})
-        record = {"at": iso(now), "api_calls": gh.calls,
+        snapshots = []
+        for repo, snapshot in snapshots_by_repo.items():
+            entry = entries[repo]
+            through = stamp(entry.get("discovered_at"))
+            if through and not entry.get("scan") and not entry.get("pending_runs") and (
+                snapshot["probed"] or entry.get("complete_at") != entry["discovered_at"]
+            ):
+                entry["complete_at"] = entry["discovered_at"]
+                snapshot["complete"] = entry["discovered_at"] >= entry.get("probe_target", entry["discovered_at"])
+                expiry = iso(through - 2 * initial)
+                entry["completed"] = {key: when for key, when in entry.get("completed", {}).items()
+                                      if when >= expiry}
+            if snapshot["probed"] or snapshot["complete"] or snapshot["jobs"] or snapshot["runs"]:
+                snapshot["at"] = utcnow().isoformat()
+                snapshot["runs"] = list({run["id"]: run for run in snapshot["runs"]}.values())
+                snapshots.append(snapshot)
+        record = {"at": now.isoformat(), "api_calls": gh.calls,
                   "expected_repos": {pool: len(repos) for pool, repos in inventory.items()},
-                  "repos": snapshots, "errors": errors}
+                  "rotation": len(planned) < len(candidates), "budget_limited": budget_limited,
+                  "sweep_runs": sweep_runs, "repos": snapshots, "errors": errors}
         samples_path = directory / "samples.jsonl"
         new_jobs = [row for key, row in jobs.items() if key not in recorded_ids]
         append_rows(jobs_path, new_jobs)
@@ -286,6 +390,8 @@ def sample(config, directory):
         atomic_lines(cursor_path, [cursor])
     print(f"Recorded {len(new_jobs)} new jobs, {len(snapshots)}/{len(candidates)} repositories, "
           f"{len(errors)} API errors")
+    print(f"Repository sweep: up to {batch_size} per run, {sweep_runs} runs at normal quota; "
+          f"{gh.calls} API calls" + ("; API budget limited coverage" if budget_limited else ""))
     for pool, repos in inventory.items():
         covered = [row for row in snapshots if row["pool"] == pool]
         print(f"{pool}: {len(covered)}/{len(repos)} repositories, "
@@ -330,7 +436,7 @@ def metrics(jobs, snapshots, limit, since, now, thresholds):
     ongoing = {}
     snapshot_peak = 0
     periods = []
-    for at, observations in snapshots.items():
+    for at, observations in snapshots:
         active = [job for repo in observations for job in repo["jobs"]]
         for repo in observations:
             observed = stamp(repo["at"])
@@ -378,24 +484,34 @@ def build_report(config, jobs, samples, since, now):
     thresholds = config["thresholds"]
     for pool, settings in config["pools"].items():
         pool_jobs = [job for job in jobs if job["pool"] == pool]
-        snapshots = {row["at"]: [repo for repo in row["repos"] if repo["pool"] == pool] for row in samples}
+        snapshots = [(row["at"], [repo for repo in row["repos"] if repo["pool"] == pool])
+                     for row in samples]
         repo_jobs = defaultdict(list)
         for job in pool_jobs:
             repo_jobs[job["repo"]].append(job)
-        repo_samples = defaultdict(dict)
-        for at, repos in snapshots.items():
+        repo_samples = defaultdict(list)
+        for at, repos in snapshots:
             for repo in repos:
-                repo_samples[repo["repo"]][at] = [repo]
+                repo_samples[repo["repo"]].append((at, [repo]))
         limit = settings.get("plan_limit", PLAN_LIMITS["Free"])
         pools[pool] = metrics(pool_jobs, snapshots, limit, since, now, thresholds)
         pools[pool]["coverage"] = {
             "samples": len(samples),
             "latest_at": samples[-1]["at"] if samples else None,
-            "latest_repos": len(next(reversed(snapshots.values()), [])),
+            "latest_repos": len(snapshots[-1][1]) if snapshots else 0,
+            "complete_repos": len({repo["repo"] for _, repos in snapshots for repo in repos
+                                   if repo.get("complete", True)}),
+            "budget_limited_samples": sum(bool(row.get("budget_limited")) for row in samples),
+            "api_error_samples": sum(any(error["repo"].startswith(f"{pool}/") for error in row["errors"])
+                                     for row in samples if "errors" in row),
+            "sweep_runs": samples[-1].get("sweep_runs") if samples else None,
+            "rotated": any(row.get("rotation") for row in samples),
             "latest_expected_repos": samples[-1]["expected_repos"].get(pool, 0) if samples else 0,
             "observed_repos": len(repo_samples),
-            "partial_samples": sum(len(snapshots[row["at"]]) < row["expected_repos"].get(pool, 0)
-                                   for row in samples),
+            "partial_samples": sum(
+                sum(repo.get("complete", True) for repo in repos) < row["expected_repos"].get(pool, 0)
+                for row, (_, repos) in zip(samples, snapshots, strict=True)
+            ),
         }
         pools[pool]["repos"] = {repo: metrics(repo_jobs[repo], repo_samples[repo], limit, since, now, thresholds)
                                 for repo in sorted(repo_jobs.keys() | repo_samples.keys())}
@@ -409,6 +525,22 @@ def build_report(config, jobs, samples, since, now):
         verdict = (f"{result} by the wait threshold ({frdminc['significant_hours']}/{frdminc['active_hours']} "
                    f"active UTC hours). Peak observed hosted jobs: {frdminc['peak_hosted']}/{frdminc['plan_limit']}. "
                    "Waits alone do not identify their cause.")
+    coverage = frdminc["coverage"]
+    expected = coverage["latest_expected_repos"]
+    complete = coverage["complete_repos"]
+    reasons = []
+    if coverage["rotated"] and coverage["sweep_runs"]:
+        reasons.append(f"rotation of {coverage['sweep_runs']} runs")
+    if coverage["budget_limited_samples"]:
+        reasons.append(f"{coverage['budget_limited_samples']} budget-limited samples")
+    if coverage["api_error_samples"]:
+        reasons.append(f"{coverage['api_error_samples']} samples with API errors")
+    if not samples:
+        reasons.append("no samples")
+    elif not reasons and complete < expected:
+        reasons.append("historical samples with incomplete coverage")
+    suffix = f" ({', '.join(reasons)})" if reasons else ""
+    verdict += f" frdminc coverage: {complete}/{expected} repositories fully sampled in the window{suffix}."
     return {"since": iso(since), "through": iso(now), "pools": pools, "thresholds": thresholds,
             "plan_limits": PLAN_LIMITS, "plan_limits_source": LIMITS_URL, "verdict": verdict}
 
@@ -471,8 +603,7 @@ class GitMirror:
         result = self.git("ls-remote", "--symref", url, "HEAD")
         default = next((line.split()[1] for line in result.stdout.splitlines()
                         if line.startswith("ref: refs/heads/")), None)
-        if not default:
-            raise CommandError("remote default branch unavailable")
+
         options = ["--filter=tree:0"] if self.filtered else []
         self.git("fetch", "--prune", "--no-tags", "--no-write-fetch-head", *options,
                  url, f"+refs/heads/*:refs/{namespace}/*", timeout=240)
@@ -484,6 +615,8 @@ class GitMirror:
             if not SHA.fullmatch(sha) or not ref.startswith(prefix):
                 raise CommandError("unexpected mirror ref")
             branches["refs/heads/" + ref.removeprefix(prefix)] = sha
+        if namespace == "fork" and not branches and default is None:
+            return None, {}
         if default not in branches:
             raise CommandError("remote default absent from fetched refs")
         return default, branches
@@ -499,8 +632,12 @@ class GitMirror:
         # A deletion requires compare-and-swap against the inspected tip.
         # Ordinary updates have no lease or force and obey Git's fast-forward check.
         lease = [f"--force-with-lease={ref}:{observed}"] if observed else []
+        push_env = {**env, "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath",
+                    "GIT_CONFIG_VALUE_0": os.devnull}
+        push_env.pop("GIT_CONFIG_PARAMETERS", None)
         self.git("-c", "credential.helper=", "-c", "http.followRedirects=false",
-                 "push", "--porcelain", *lease, url, f"{sha}:{ref}", env=env, timeout=180)
+                 "push", "--porcelain", *lease, url, f"{sha}:{ref}", env=push_env, timeout=180)
 
 
 def sync_repo(mirror, upstream_url, fork_url, state, env=None):
@@ -508,6 +645,8 @@ def sync_repo(mirror, upstream_url, fork_url, state, env=None):
     fork_default, fork = mirror.fetch(fork_url, "fork")
     previously_seen = set(state.get("upstream_refs", []))
     last_synced = state.setdefault("last_synced", {})
+    known_skips = state.get("non_fast_forward", {})
+    skips = {}
     updates = {}
     failed = False
     counts = Counter()
@@ -519,9 +658,13 @@ def sync_repo(mirror, upstream_url, fork_url, state, env=None):
             continue
         if old and not mirror.ancestor(old, new):
             action = "ahead" if mirror.ancestor(new, old) else "diverged"
-            print(f"  skip {action} {ref}")
-            counts[action] += 1
-            failed = True
+            skips[ref] = [old, new]
+            if known_skips.get(ref) == skips[ref]:
+                counts[f"known {action}"] += 1
+            else:
+                print(f"  skip {action} {ref}")
+                counts[action] += 1
+                failed = True
             continue
         action = "fast-forward" if old else "create"
         try:
@@ -557,6 +700,7 @@ def sync_repo(mirror, upstream_url, fork_url, state, env=None):
             print(f"  failed delete {ref}: {exc}")
             failed = True
     # Keep evidence for retrying a failed or currently unsafe deletion.
+    state["non_fast_forward"] = skips
     state["upstream_refs"] = sorted(upstream.keys() | (previously_seen & fork.keys()))
     print("  " + ", ".join(f"{action}={count}" for action, count in sorted(counts.items())))
     return failed, updates
@@ -565,6 +709,8 @@ def sync_repo(mirror, upstream_url, fork_url, state, env=None):
 def first_sync_runs(gh, owner, first):
     total = 0
     for name, updates in first["updates"].items():
+        if not updates:
+            continue
         for workflow in gh.pages(f"repos/{owner}/{name}/actions/runs", "workflow_runs",
                                  event="push", created=f"{first['started_at']}..{first['window_end']}"):
             if updates.get(workflow["head_branch"]) == workflow["head_sha"]:
@@ -617,7 +763,7 @@ def sync_forks(config, directory, cache, apply):
             except CommandError as exc:
                 print(f"  failed: {exc}")
                 failed = True
-        if apply and first and not first.get("final"):
+        if apply and state.get("first") and not first.get("final"):
             try:
                 gh = GitHub(40, config["sample"]["min_api_remaining"])
                 gh.check_quota()
