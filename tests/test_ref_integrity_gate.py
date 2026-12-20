@@ -1033,6 +1033,60 @@ def test_paseo_footer_fails_closed_on_corrupt_or_symlinked_local_receipt(tmp_pat
     assert e.decisions()[-1]["outcome"] == "blocked-no-ref"
 
 
+@pytest.mark.parametrize("kind", ["file", "loop", "unreadable"])
+def test_paseo_footer_fails_closed_on_non_enoent_state_base(tmp_path, kind):
+    e = Env(tmp_path)
+    state_base = tmp_path / "xdg-state"
+    e.env["XDG_STATE_HOME"] = str(state_base)
+    e.enable_paseo_footer()
+    if kind == "file":
+        state_base.write_text("not a dir", encoding="utf-8")
+    elif kind == "loop":
+        state_base.symlink_to(state_base)
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root bypasses chmod 000")
+        state_base.mkdir()
+        state_base.chmod(0o000)
+    try:
+        assert blocked(e.run(LONG))
+        assert e.decisions()[-1]["outcome"] == "blocked-no-ref"
+    finally:
+        if kind == "unreadable" and state_base.exists():
+            state_base.chmod(0o700)
+
+
+@pytest.mark.parametrize("kind", ["corrupt", "symlink", "oversize", "invalid_schema"])
+def test_paseo_footer_fails_closed_on_bad_custom_host_receipt(tmp_path, kind):
+    e = Env(tmp_path)
+    e.env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    e.enable_paseo_footer()
+    # Even if an older valid receipt exists for the same home, a bad --host receipt must fail closed.
+    _write_plugin_receipt(
+        e.env, host="older-ok", mode="verify",
+        status="ok", state="ok", generated_at="2026-12-19T08:00:00+00:00",
+    )
+    state_dir = Path(e.env["XDG_STATE_HOME"]) / "djbclark-ade" / "paseo-plugins"
+    bad_receipt = state_dir / "receipt-vps-hub-alias.reconcile.json"
+    if kind == "corrupt":
+        bad_receipt.write_text("{broken", encoding="utf-8")
+    elif kind == "symlink":
+        real = tmp_path / "real.json"
+        real.write_text(json.dumps({
+            "schema": "ade.paseo-plugins.receipt/v1", "mode": "reconcile", "host": "vps-hub-alias",
+            "paseo_home": str(e.paseo_home), "generated_at": "2026-12-19T12:00:00+00:00",
+            "plugins": [{"id": "better-paseo", "in_scope": True, "state": "ok",
+                         "actual": {"installed": True, "enabled": True, "status": "ok"}}],
+        }), encoding="utf-8")
+        bad_receipt.symlink_to(real)
+    elif kind == "oversize":
+        bad_receipt.write_bytes(b" " * (2 * 1024 * 1024 + 1))
+    else:
+        bad_receipt.write_text(json.dumps({"schema": "wrong/v0", "mode": "reconcile"}), encoding="utf-8")
+    assert blocked(e.run(LONG))
+    assert e.decisions()[-1]["outcome"] == "blocked-no-ref"
+
+
 def preminted_ref(out):
     context = out["hookSpecificOutput"]["additionalContext"]
     return context.split("Pre-minted Ref for this turn (use verbatim if reply is 200+ chars): ")[1]

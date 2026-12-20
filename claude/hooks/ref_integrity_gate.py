@@ -80,7 +80,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import stat
 import subprocess
 import sys
@@ -842,8 +841,8 @@ def _paseo_receipt_allows_turn_ref(home: str) -> bool:
     try:
         try:
             base_fd = os.open(base, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        except OSError:
-            return True
+        except OSError as exc:
+            return exc.errno == errno.ENOENT
         if not stat.S_ISDIR(os.fstat(base_fd).st_mode):
             return False
         try:
@@ -858,17 +857,11 @@ def _paseo_receipt_allows_turn_ref(home: str) -> bool:
             return exc.errno == errno.ENOENT
         if plugins_fd < 0:
             return False
-        local_host = socket.gethostname().split(".", 1)[0].lower()
-        local_names = {
-            f"receipt-{local_host}.reconcile.json",
-            f"receipt-{local_host}.verify.json",
-        }
         want_home = os.path.realpath(home)
         newest: tuple[tuple[float, int], dict] | None = None
         for name in sorted(os.listdir(plugins_fd)):
             if not (name.startswith("receipt-") and (name.endswith(".reconcile.json") or name.endswith(".verify.json"))):
                 continue
-            is_local = name in local_names
             fd = -1
             try:
                 fd = os.open(
@@ -878,21 +871,15 @@ def _paseo_receipt_allows_turn_ref(home: str) -> bool:
                 )
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_size > 2 * 1024 * 1024:
-                    if is_local:
-                        return False
-                    continue
+                    return False
                 with os.fdopen(fd, "rb") as fh:
                     fd = -1
                     raw_bytes = fh.read(2 * 1024 * 1024 + 1)
                 if len(raw_bytes) > 2 * 1024 * 1024:
-                    if is_local:
-                        return False
-                    continue
+                    return False
                 receipt = json.loads(raw_bytes.decode("utf-8"))
             except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-                if is_local:
-                    return False
-                continue
+                return False
             finally:
                 if fd >= 0:
                     os.close(fd)
@@ -901,14 +888,10 @@ def _paseo_receipt_allows_turn_ref(home: str) -> bool:
                 or receipt.get("schema") != "ade.paseo-plugins.receipt/v1"
                 or receipt.get("mode") not in ("reconcile", "verify")
             ):
-                if is_local:
-                    return False
-                continue
+                return False
             rec_home = receipt.get("paseo_home")
             if not isinstance(rec_home, str) or not rec_home:
-                if is_local:
-                    return False
-                continue
+                return False
             if os.path.realpath(rec_home) != want_home:
                 continue
             stamp = 0.0

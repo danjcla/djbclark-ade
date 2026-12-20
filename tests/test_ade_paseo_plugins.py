@@ -1169,6 +1169,9 @@ def test_manifest_rejects_non_finite_setting_floats(fleet, literal):
     ('{"version": 1, "values": {"x": NaN}}', float("nan")),
     ('{"version": 1, "values": {"x": Infinity}}', float("inf")),
     ('{"version": 1, "values": {"x": -Infinity}}', float("-inf")),
+    ('{"version": 1, "values": {"x": 1e309}}', float("inf")),
+    ('{"version": 1, "values": {"x": -1e309}}', float("-inf")),
+    ('{"version": 1, "values": {"nested": [1e309]}}', float("inf")),
 ])
 def test_settings_json_io_rejects_non_finite_floats(fleet, tmp_path, raw, bad_float):
     _, paseo_home, _, _ = fleet
@@ -1186,3 +1189,107 @@ def test_settings_json_io_rejects_non_finite_floats(fleet, tmp_path, raw, bad_fl
     assert code == 4 and example_row(receipt)["action"] == "failed"
     assert bad_path.read_text() == raw
     assert not (paseo_home / "plugin-settings/example/presentation.json").exists()
+
+
+@pytest.mark.parametrize("bad_token", ["NaN", "Infinity", "-Infinity", "1e309", "-1e309"])
+def test_read_map_and_prior_mutation_summary_reject_non_finite_json(fleet, tmp_path, bad_token):
+    home, paseo_home, manifest, env = fleet
+    bad_map = tmp_path / "bad.json"
+    bad_map.write_text(f'{{"nested": [{{"x": {bad_token}}}]}}')
+    with pytest.raises(ValueError, match="non-finite JSON"):
+        ade_paseo_plugins.read_map(bad_map)
+
+    state_dir = home / ".local/state/djbclark-ade/paseo-plugins"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    prior_file = state_dir / "receipt-vps-hub.reconcile.json"
+    raw_prior = json.dumps({
+        "schema": "ade.paseo-plugins.receipt/v1",
+        "mode": "reconcile",
+        "host": "vps-hub",
+        "paseo_home": str(paseo_home),
+        "generated_at": "2026-12-19T12:00:00+00:00",
+        "restart_required": True,
+        "restart_required_since": "2026-12-19T12:00:00+00:00",
+        "mutation_summary": [{"id": "example", "action": "migrated", "detail": 0}],
+        "plugins": [],
+    }).replace('"detail": 0', f'"detail": {bad_token}')
+    prior_file.write_text(raw_prior)
+    args = [
+        str(ROOT / "bin/ade-paseo-plugins"), "reconcile", "--manifest", str(manifest),
+        "--paseo-home", str(paseo_home), "--host", "vps-hub", "--json",
+    ]
+    result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 3
+    receipt = json.loads(result.stdout)
+    assert receipt["ok"] is False and "non-finite JSON" in receipt["error"]
+    assert prior_file.read_text() == raw_prior
+
+
+def test_run_host_rejects_non_finite_prior_mutation_summary_in_memory(fleet, monkeypatch):
+    import argparse
+
+    _, paseo_home, manifest, _ = fleet
+    prior = {
+        "schema": "ade.paseo-plugins.receipt/v1",
+        "mode": "reconcile",
+        "host": "vps-hub",
+        "paseo_home": str(paseo_home),
+        "generated_at": "2026-12-19T12:00:00+00:00",
+        "restart_required": True,
+        "restart_required_since": "2026-12-19T12:00:00+00:00",
+        "mutation_summary": [{"id": "example", "action": "migrated", "detail": float("inf")}],
+        "plugins": [],
+    }
+    monkeypatch.setattr(ade_paseo_plugins, "prior_reconcile", lambda _p, _h: prior)
+    receipt = {
+        "schema": "ade.paseo-plugins.receipt/v1", "mode": "reconcile", "host": "vps-hub",
+        "paseo_home": str(paseo_home), "manifest_path": str(manifest), "manifest_sha256": "0" * 64,
+        "generated_at": "2026-12-19T13:00:00+00:00", "ok": False, "pin_capable": False,
+        "plugins": [], "pin_migrations_unconfirmed": {}, "settings_backups": {},
+        "restart_required": False, "restart_required_since": None, "mutation_summary": [],
+    }
+    args = argparse.Namespace(mode="reconcile")
+    code = ade_paseo_plugins.run_host(args, [], receipt, paseo_home, None, True, False)
+    assert code == 3 and "non-finite JSON" in receipt["error"]
+
+
+def test_settings_backup_root_tightens_existing_dirs_and_refuses_symlinked_top(tmp_path, monkeypatch):
+    xdg = tmp_path / "xdg-state"
+    d1 = xdg / "djbclark-ade"
+    d2 = d1 / "paseo-plugins"
+    d3 = d2 / "settings-backup"
+    d3.mkdir(parents=True)
+    for d in (d1, d2, d3):
+        d.chmod(0o755)
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg))
+    assert ade_paseo_plugins.settings_backup_root() == d3
+    for d in (d1, d2, d3):
+        assert mode_of(d) == 0o700
+
+    # Symlinked djbclark-ade must be refused without touching target permissions.
+    other_xdg = tmp_path / "xdg-sym-top"
+    other_xdg.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o755)
+    (other_xdg / "djbclark-ade").symlink_to(outside)
+    monkeypatch.setenv("XDG_STATE_HOME", str(other_xdg))
+    with pytest.raises(ValueError, match="symlinked backup directory"):
+        ade_paseo_plugins.settings_backup_root()
+    assert mode_of(outside) == 0o755
+    assert list(outside.iterdir()) == []
+
+
+def test_read_envelope_refuses_symlink_and_fifo(tmp_path):
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"version": 1, "values": {}}')
+    link = tmp_path / "presentation.json"
+    link.symlink_to(outside)
+    with pytest.raises(ValueError, match="symlinked settings file"):
+        ade_paseo_plugins.read_envelope(link)
+
+    fifo = tmp_path / "fifo.json"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="non-regular settings file"):
+        ade_paseo_plugins.read_envelope(fifo)
+
