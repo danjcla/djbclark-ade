@@ -5,6 +5,7 @@ reaches a real Paseo daemon, a real lead or ~/.local/state.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import fcntl
 import json
 import os
@@ -683,9 +684,14 @@ def test_worker_cap_is_independent_of_report_and_consumed_once(w, monkeypatch, t
     assert nr.scan(w.cfg(dry_run=True), list_agents=lambda: [snapshot]) == {WORKER: nr.REPORTED}
     assert not blocks.exists()
     assert "pi_cap_handled" not in w.rec()
+    before = datetime.now(timezone.utc)
     assert nr.scan(w.cfg(), list_agents=lambda: [snapshot], latch_only=True) == {}
-    assert w.rec()["pi_cap_handled"] is True
-    assert list(json.loads(blocks.read_text())["blocked"]) == ["anthropic"]
+    after = datetime.now(timezone.utc)
+    assert w.rec().get("pi_cap_handled") is True
+    records = json.loads(blocks.read_text())["blocked"]
+    assert list(records) == ["anthropic"]
+    ttl = timedelta(seconds=3600)
+    assert before + ttl <= datetime.fromisoformat(records["anthropic"]["until"]) <= after + ttl
     assert not w.sender.sent
     assert not w.done.exists()
 
@@ -693,6 +699,24 @@ def test_worker_cap_is_independent_of_report_and_consumed_once(w, monkeypatch, t
     assert nr.scan(w.cfg(), list_agents=lambda: [snapshot]) == {WORKER: nr.REPORTED}
     assert json.loads(blocks.read_text())["blocked"] == {}
 
+
+
+@pytest.mark.parametrize("classification", [{"outcome": "no_cap"}, {"outcome": "expired_cap"}, {}])
+def test_unlatched_worker_cap_leaves_receipt_unchanged(w, monkeypatch, tmp_path, classification):
+    import pi_defaults
+
+    blocks = tmp_path / "blocks.json"
+    monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(blocks))
+    monkeypatch.setattr(pi_defaults, "latch_from_snapshot", lambda *a, **k: classification)
+    os.utime(w.receipt, (w.clock, w.clock))
+    snapshot = {"id": WORKER, "status": "error", "provider": "pi"}
+    cfg = w.cfg()
+
+    assert nr.scan(cfg, list_agents=lambda: [snapshot], latch_only=True) == {}
+    assert w.rec().get("pi_cap_handled") is None
+    assert not blocks.exists()
+    assert not cfg.events
+    assert not cfg.warnings
 
 
 def test_latch_failure_still_judges_receipt(w, monkeypatch):

@@ -570,7 +570,7 @@ def _latch_worker_cap(cfg: Config, path: Path, rec: dict, snapshot: dict) -> Non
     from pi_defaults import latch_from_snapshot
 
     result = latch_from_snapshot(snapshot, rec["agent_id"], dry_run=cfg.dry_run)
-    if result["outcome"] in ("latched", "would_latch"):
+    if result.get("outcome") in ("latched", "would_latch"):
         rec["pi_cap_handled"] = True
         _save(cfg, path, rec)
         cfg.events.append(f"{result['outcome']} {result['service']} ({result['reason']})")

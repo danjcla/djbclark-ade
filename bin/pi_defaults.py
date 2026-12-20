@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -74,9 +75,9 @@ def block_lock(path: Path):
         os.close(fd)
 
 
-def update_block(service: str, reason: str | None) -> dict:
-    """Latch confirmed runtime failures until an explicit clear; never guess a reset."""
-    if service not in {s.name for s in router.SERVICES if s.acp_agent == "pi"}:
+def update_block(service: str, reason: str | None, *, until: datetime | None = None) -> dict:
+    """Latch confirmed failures until a stated reset or an explicit clear."""
+    if service not in router.pi_latch_keys():
         raise ValueError("not a configured Pi service")
     path = router.pi_block_state_path()
     with block_lock(path):
@@ -95,9 +96,12 @@ def update_block(service: str, reason: str | None) -> dict:
             if service in data["blocked"]:
                 if not isinstance(data["blocked"][service], dict) or data["blocked"][service].get("reason") not in ("quota", "billing"):
                     raise ValueError("invalid block state; preserve it for inspection")
-                return {"schema_version": 1, "service": service, "blocked": True}
+                if router.pi_latch_active(data["blocked"][service]):
+                    return {"schema_version": 1, "service": service, "blocked": True}
             data["blocked"][service] = {
                 "reason": reason, "at": datetime.now(timezone.utc).isoformat()}
+            if until is not None:
+                data["blocked"][service]["until"] = until.isoformat()
         fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
         try:
             with os.fdopen(fd, "w") as out:
@@ -161,7 +165,52 @@ def classify_cap(raw: object, model: str) -> str | None:
     return None
 
 
-def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool) -> dict:
+def cap_reset(raw: str, model: str) -> datetime | None:
+    """Extract the stated UTC expiry of the Anthropic Console spend cap."""
+    if not model.startswith("anthropic/") or classify_cap(raw, model) != "billing":
+        return None
+    match = re.search(r"regain access on (\d{4}-\d{2}-\d{2}) at (\d{2}:\d{2}) UTC\b", raw)
+    if match:
+        try:
+            return datetime.fromisoformat(f"{match[1]}T{match[2]}+00:00")
+        except ValueError:
+            pass
+    return None
+
+
+def agent_cap(
+    raw: object, model: str, updated_at: object, *, use_observation_time: bool = False,
+) -> tuple[str | None, datetime | None]:
+    """Return the active cap and expiry, or just the expiry for an expired cap."""
+    reason = classify_cap(raw, model)
+    if reason is None:
+        return None, None
+    now = datetime.now(timezone.utc)
+    until = cap_reset(raw, model)
+    if until is None:
+        config = (router.POLICY.get("routing") or {}).get("pi_last_error") or {}
+        seconds = config.get("latch_ttl_seconds", 3600)
+        if type(seconds) is not int or not 1 <= seconds <= 86400:
+            logging.getLogger(__name__).warning("routing.pi_last_error.latch_ttl_seconds must be an integer from 1 to 86400")
+            return None, None
+        try:
+            if updated_at is None and use_observation_time:
+                observed = now
+            elif isinstance(updated_at, str):
+                observed = datetime.fromisoformat(updated_at)
+            else:
+                return None, None
+            if observed.tzinfo is None:
+                return None, None
+            until = observed + timedelta(seconds=seconds)
+        except (ValueError, OverflowError):
+            return None, None
+    if until <= now:
+        return None, until
+    return reason, until
+
+
+def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool, allow_idle: bool = False) -> dict:
     """Evaluate an authoritative agent snapshot without examining its conversation."""
     result = {"schema_version": 1, "outcome": "unknown"}
     if not isinstance(snapshot, dict) or snapshot.get("id") != agent_id:
@@ -171,30 +220,28 @@ def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool) -> dict
         return result
     if provider != "pi":
         return dict(result, outcome="not_pi")
-    if status != "error":
+    if status != "error" and not (allow_idle and status == "idle"):
         return dict(result, outcome="no_cap")
     model = snapshot.get("model")
     if not isinstance(model, str) or not re.fullmatch(r"[^/\s]+/\S+", model):
         return result
     namespace = model.partition("/")[0].lower()
-    for account_service, primary in router.PI_ACCOUNT_POOLS.items():
-        if namespace.startswith(primary + "-"):
-            return result
-        if namespace == primary:
-            service = account_service
-            break
-    else:
-        service = router.dispatch_service_name(provider, model)
-    if service not in {s.name for s in router.SERVICES if s.acp_agent == "pi"}:
+    service = namespace if namespace in router.pi_account_providers() else router.dispatch_service_name(provider, model)
+    if namespace in router.PI_ACCOUNT_POOLS.values() and namespace not in router.pi_account_providers():
+        return result  # unqualified account
+    if service in router.PI_ACCOUNT_POOLS and namespace not in router.pi_account_providers():
+        return result  # unknown account namespace
+    if service not in router.pi_latch_keys():
         return result
     raw = snapshot.get("lastError")
     if not isinstance(raw, str) or not raw:
         return result
-    reason = classify_cap(raw, model)
+    reason, until = agent_cap(raw, model, snapshot.get("updatedAt"),
+                              use_observation_time=status == "error" and not allow_idle)
     if reason is None:
-        return dict(result, outcome="no_cap")
+        return dict(result, outcome="expired_cap" if until is not None else "no_cap")
     if not dry_run:
-        update_block(service, reason)
+        update_block(service, reason, until=until)
     return dict(result, outcome="would_latch" if dry_run else "latched", service=service, reason=reason)
 
 def main(argv: list[str] | None = None) -> int:
@@ -233,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
         return 3 if result["outcome"] == "unknown" else 0
     try:
         if a.check_service:
-            if a.reason or a.check_service not in {s.name for s in router.SERVICES if s.acp_agent == "pi"}:
+            if a.reason or a.check_service not in router.pi_latch_keys():
                 raise ValueError("invalid latch query")
             result = {"schema_version": 1, "service": a.check_service,
                       "blocked": a.check_service in router.pi_blocked_services()}

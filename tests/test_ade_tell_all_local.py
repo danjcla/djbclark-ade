@@ -1,10 +1,11 @@
 """Offline coverage of the tell-all-local CLI and its Paseo boundaries."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import stat
 import sys
+import tomllib
 from types import SimpleNamespace
 import uuid
 
@@ -1524,7 +1525,7 @@ def test_codex_plan_flag_only_routes_an_owned_slash_invocation(monkeypatch, tmp_
         return "queued"
 
     monkeypatch.setattr(tell, "queue_message", fake_send)
-    session = monitor(client, command=("idle", "--codex-plan-mode", "/loose\nFollow the skill.", "--delay", "0"))
+    session = monitor(client, command=("idle", "--no-quota-switch", "--codex-plan-mode", "/loose\nFollow the skill.", "--delay", "0"))
     assert perform(session, tmp_path) == 0
     assert prompts[LEAD].startswith("/loose\n")
     assert prompts[codex_profile].startswith("/loose\n")
@@ -1609,7 +1610,7 @@ def test_fleet_idle_sweep_keeps_host_boundaries_and_staggers_each_box(monkeypatc
         return "queued"
 
     monkeypatch.setattr(tell, "queue_message", fake_send)
-    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "/loose")))
+    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "--no-quota-switch", "/loose")))
     sleeps = {server: [] for server in sweep.monitors}
     for server, (_, m) in sweep.monitors.items():
         m.sleep = sleeps[server].append
@@ -1643,7 +1644,7 @@ def test_fleet_unavailable_box_is_visible_without_preventing_local_preview(monke
         raise tell.DaemonError("unreachable")
     monkeypatch.setattr(tell, "paseo_json", cli)
     monkeypatch.setattr(tell, "local_host_name", lambda: "bigmac")
-    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "/loose")))
+    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "--no-quota-switch", "/loose")))
     sweep.refresh()
     d = sweep.report("plan", 0, 0)
     assert d["plan"][0]["target"]["id"] == LEAD
@@ -2227,3 +2228,320 @@ def test_resume_enforces_freshness_bound_and_max_age(monkeypatch, tmp_path, caps
 
 
 
+
+
+ANTHROPIC = "anthropic/claude-haiku-5-5"
+CURSOR = "cursor/composer-2.5"
+OPENAI = "openai/gpt-6-luna"
+SPEND_RESET = (datetime.now(timezone.utc) + timedelta(days=1)).replace(second=0, microsecond=0)
+SPEND_CAP = ('HTTP 400 {"error":{"type":"invalid_request_error","message":'
+             '"You have reached your specified API usage limits. '
+             f'You will regain access on {SPEND_RESET:%Y-%m-%d at %H:%M} UTC."}}}}')
+
+
+@pytest.fixture
+def quota_sweep(monkeypatch, tmp_path):
+    r = tell.router
+    monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(tmp_path / "blocks.json"))
+    monkeypatch.setattr(tell, "local_host_name", lambda: "test-host")
+    monkeypatch.setattr(r, "operator_disabled", r.pi_blocked_services)
+    monkeypatch.setattr(r, "discover", lambda quota: [r.BY_NAME[name] for name in
+                                                    ("anthropic", "cursor", "go", "clinepass")])
+    monkeypatch.setattr(r, "provider_models", lambda provider: None)
+    monkeypatch.setattr(r, "service_ready", lambda svc: True)
+    monkeypatch.setattr(r, "kind_rows", lambda *_: [])
+    monkeypatch.setattr(r, "repo_of", lambda cwd: None)
+    quota = {"pi": {"remaining": 0, "age_s": 1},
+             "anthropic": {"remaining": 74.73, "age_s": 1},
+             "cursor": {"remaining": 80, "age_s": 1},
+             "codex": {"remaining": 0, "age_s": 1}}
+    monkeypatch.setattr(r, "load_snapshot", lambda *, bypass_memo: (quota, 1))
+    client = Daemon(row(LEAD, "idle", provider="pi", model=OPENAI))
+    client.list_models = lambda provider: [{"id": name} for name in (ANTHROPIC, CURSOR, OPENAI)]
+    session = monitor(client, command=("idle", "--delay", "0", "$loose"))
+    events = []
+
+    def model_command(action, target, *args):
+        agent = client.agents[target]
+        events.append((action, target, *args))
+        if action == "set":
+            agent["model"] = args[0]
+            return SimpleNamespace(returncode=0)
+        return SimpleNamespace(returncode=0, stdout=json.dumps({
+            "id": target, "provider": agent["provider"], "model": agent["model"], "archived": False,
+        }))
+
+    def send(_client, target, prompt, _env):
+        assert "/loose" in prompt.lower() or "$loose" in prompt.lower()
+        events.append(("send", target))
+        return "queued"
+
+    monkeypatch.setattr(session, "model_command", model_command)
+    monkeypatch.setattr(tell, "queue_message", send)
+    return session, client, quota, events
+
+
+def test_quota_switch_plan_and_verified_send(quota_sweep):
+    session, client, _, events = quota_sweep
+    session.refresh()
+    check = session.report("plan", 0, 0)["quota_checks"][0]
+    assert check["planned_model"] in {ANTHROPIC, CURSOR}
+    assert not events
+    session.deliver()
+    assert [event[0] for event in events] == ["set", "get", "send"]
+    assert session.quota_switches[0]["readback_ok"]
+    assert client.agents[LEAD]["model"] == check["planned_model"]
+
+
+def test_healthy_reading_cannot_override_anthropic_latch(quota_sweep):
+    session, client, _, events = quota_sweep
+    tell.pi_defaults.update_block("anthropic", "billing")
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == CURSOR
+    assert [event[0] for event in events] == ["set", "get", "send"]
+
+
+def test_native_and_closed_depleted_and_stale_fail_closed(quota_sweep):
+    session, client, quota, events = quota_sweep
+    client.agents[LEAD].update(provider="codex", model="gpt-6-luna")
+    client.agents[SECOND] = row(SECOND, "closed", provider="pi", model=OPENAI)
+    client.agents[OLD] = row(OLD, "idle", provider="pi", model=CURSOR)
+    quota["cursor"]["age_s"] = tell.router.STALE_SOFT + 1
+    session.refresh()
+    session.deliver()
+    assert events == [("send", OLD)]
+    assert session.quota_checks[LEAD]["outcome"].startswith("native-provider")
+    assert session.closed_depleted[SECOND]["reason"] == "exhausted"
+    assert session.quota_checks[OLD]["reason"] == "quota-unknown"
+    assert session.quota_checks[OLD]["outcome"] == "quota not checked"
+
+
+def test_techno_euphora_stays_open_weights(quota_sweep):
+    _, _, quota, _ = quota_sweep
+    quota["go"] = {"pi_account_readings": {"t-e": {"remaining": 0, "age_s": 1},
+                                           "dclark": {"remaining": 85, "age_s": 1}}}
+    model = "opencode-go-t-e/hy4-flash"
+    catalog = [ANTHROPIC, CURSOR, "opencode-go-dclark/hy4-flash"]
+    assert tell.choose_sweep_model(model, catalog, quota, set(), "techno-euphora",
+                                   "techno-euphora-lead") == catalog[-1]
+    assert tell.choose_sweep_model(model, catalog[:2], quota, set(), "techno-euphora",
+                                   "techno-euphora-lead") is None
+
+
+def test_cap_after_switch_latches_and_tries_one_fallback(quota_sweep):
+    session, client, _, events = quota_sweep
+    catalog = [ANTHROPIC]
+    client.list_models = lambda provider: [{"id": name} for name in catalog]
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == ANTHROPIC
+    catalog.append(CURSOR)
+    fail_quota_turn(session, client, SPEND_CAP)
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == CURSOR
+    blocks = json.loads(tell.router.pi_block_state_path().read_text())["blocked"]
+    assert blocks["anthropic"]["until"] == SPEND_RESET.isoformat()
+    fail_quota_turn(session, client, ACCOUNT_CAP)
+    session.refresh()
+    session.deliver()
+    session.deliver()
+    assert [event[0] for event in events] == ["set", "get", "send", "set", "get", "send"]
+    assert session.quota_checks[LEAD]["outcome"] == "fallback also capped and latched"
+
+
+def test_remote_latch_unverified_and_readback_mismatch_hold_send(quota_sweep, monkeypatch):
+    session, client, _, events = quota_sweep
+    session.remote = True
+    assert session.quota_prepare(LEAD, client.agents[LEAD]) == (True, None)
+    assert session.quota_checks[LEAD]["reason"] == "host-quota-latch-unverified"
+    session.remote = False
+
+    original = session.model_command
+
+    def stale_readback(action, target, *args):
+        if action == "get":
+            return SimpleNamespace(returncode=0, stdout=json.dumps({
+                "id": target, "provider": "pi", "model": OPENAI, "archived": False,
+            }))
+        return original(action, target, *args)
+
+    monkeypatch.setattr(session, "model_command", stale_readback)
+    session.refresh()
+    session.deliver()
+    assert [event[0] for event in events] == ["set"]
+    assert session.quota_switches[0]["readback_ok"] is False
+
+
+def test_exhausted_account_does_not_poison_neighbor():
+    pools = {"opencode-go": {"remaining": 85, "pi_account_readings": {
+        "dclark": {"remaining": 85, "age_s": 1},
+    }}}
+    tell.router._apply_unavailable_quota(
+        pools, [{"provider": "opencode-go", "account": "t-e", "headroom_percent": 0}], age=1)
+    assert tell.quota_reason("pi", "opencode-go-t-e/hy4-flash", pools, set()) == "exhausted"
+    assert tell.quota_reason("pi", "opencode-go-dclark/hy4-flash", pools, set()) == "healthy"
+
+
+ACCOUNT_CAP = '402 {"error":{"type":"billing_error","message":"Out of credits"}}'
+
+
+def fail_quota_turn(session, client, error):
+    delivery = session.deliveries[-1]
+    after = session.switched_deliveries[delivery.message_id].sent_after
+    updated = datetime.fromtimestamp(after, timezone.utc) + timedelta(seconds=1)
+    client.agents[delivery.target].update(status="error", lastError=error, updatedAt=updated.isoformat())
+
+
+def test_idle_spend_cap_is_latched_and_original_pool_is_excluded(quota_sweep):
+    session, client, _, events = quota_sweep
+    client.agents[LEAD].update(model=ANTHROPIC, lastError=SPEND_CAP)
+    session.refresh()
+    assert session.report("plan", 0, 0)["quota_checks"][0]["planned_model"] == CURSOR
+    assert not tell.router.pi_blocked_services()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == CURSOR
+    assert "anthropic" in json.loads(tell.router.pi_block_state_path().read_text())["blocked"]
+    fail_quota_turn(session, client, ACCOUNT_CAP)
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == CURSOR
+    assert [event[0] for event in events] == ["set", "get", "send"]
+
+
+def test_identical_errors_on_sibling_accounts_latch_new_turns(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    monkeypatch.setattr(tell, "local_host_name", lambda: "dann")
+    monkeypatch.setattr(tell.router, "repo_of", lambda cwd: "techno-euphora")
+    models = [f"opencode-go-{account}/hy4-flash" for account in ("t-e", "dclark", "djbclark")]
+    quota["go"] = {"pi_account_readings": {account: {"remaining": left, "age_s": 1}
+                                           for account, left in (("t-e", 80), ("dclark", 85), ("djbclark", 75))}}
+    client.agents[LEAD].update(model=models[0], cwd="/repo", lastError=ACCOUNT_CAP,
+                               updatedAt=datetime.now(timezone.utc).isoformat())
+    client.list_models = lambda provider: [{"id": name} for name in models]
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == models[1]
+    fail_quota_turn(session, client, ACCOUNT_CAP)
+    session.refresh()
+    session.deliver()
+    assert client.agents[LEAD]["model"] == models[2]
+    # The old error survives the switch. Until the timestamp advances there is no new cap.
+    session.refresh()
+    session.deliver()
+    assert "opencode-go-djbclark" not in tell.router.pi_blocked_services()
+    fail_quota_turn(session, client, ACCOUNT_CAP)
+    session.refresh()
+    session.deliver()
+    assert "opencode-go-djbclark" in tell.router.pi_blocked_services()
+    assert [event[0] for event in events] == ["set", "get", "send", "set", "get", "send"]
+
+
+def test_below_floor_native_and_unknown_get_loose_with_one_quota_read(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    client.agents[LEAD].update(provider="codex", model="gpt-6-luna")
+    quota["codex"]["remaining"] = 11
+    client.agents[SECOND] = row(SECOND, "idle", provider="pi", model="clinepass/unknown")
+    reads = []
+
+    def load(*, bypass_memo):
+        reads.append(bypass_memo)
+        return quota, 1
+
+    monkeypatch.setattr(tell.router, "load_snapshot", load)
+    session.refresh()
+    session.report("plan", 0, 0)
+    session.deliver()
+    assert reads == [True]
+    assert events == [("send", LEAD), ("send", SECOND)]
+    assert session.quota_checks[LEAD]["reason"] == "below-floor"
+    assert session.quota_checks[SECOND]["outcome"] == "quota not checked"
+
+
+@pytest.fixture
+def shipped_sweep_account_labels(monkeypatch):
+    config = Path(__file__).resolve().parents[1] / "config" / "ade.toml"
+    shipped = tomllib.loads(config.read_text())["routing"]["sweep_account_labels"]
+    monkeypatch.setitem(tell.router.POLICY["routing"], "sweep_account_labels", shipped)
+
+
+def test_aiuse_capture_checks_exact_pools(monkeypatch, tmp_path, shipped_sweep_account_labels):
+    fixtures = Path(__file__).with_name("fixtures")
+    r = tell.router
+    captured = fixtures / "loose-all-aiuse-available.json"
+    monkeypatch.setenv("ROUTE_AGENT_AIUSE_JSON", str(captured))
+    monkeypatch.setenv("AIUSE_SNAPSHOT", str(fixtures / "loose-all-aiuse-snapshot.json"))
+    monkeypatch.setattr(r, "_configured_claude_accounts", lambda: {})
+    monkeypatch.setattr(r, "active_claude_account", lambda: None)
+    monkeypatch.setattr(r, "paseo_usage", lambda *_: ([], "fixture"))
+    reset_passed = r._reset_passed
+    capture_time = datetime.fromisoformat(json.loads(captured.read_text())["generated_at"])
+    monkeypatch.setattr(r, "_reset_passed", lambda value, **kw: reset_passed(value, now=capture_time))
+    quota, _ = r.load_snapshot(bypass_memo=True)
+    assert tell.quota_reason("pi", OPENAI, quota, set()) == "exhausted"
+    assert tell.quota_reason("pi", "opencode-go-t-e/hy4-flash", quota, set()) == "exhausted"
+    assert tell.quota_reason("pi", "opencode-go-dclark/hy4-flash", quota, set()) == "healthy"
+    assert tell.quota_reason("pi", "clinepass/cline-pass/mimo-v2.6-flash", quota, set()) == "quota-unknown"
+
+    payload = json.loads(captured.read_text())
+    primary = next(row for row in payload["unavailable"] if row["provider"] == "clinepass")
+    primary.update(reason="exhausted", headroom_percent=0.0)
+    fixture = tmp_path / "depleted-primary.json"
+    fixture.write_text(json.dumps(payload))
+    monkeypatch.setenv("ROUTE_AGENT_AIUSE_JSON", str(fixture))
+    quota, _ = r.load_snapshot(bypass_memo=True)
+    assert tell.quota_reason("pi", "clinepass/cline-pass/mimo-v2.6-flash", quota, set()) == "exhausted"
+
+
+def test_switch_rechecks_elapsed_age_after_selecting_model(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    for pool in ("anthropic", "cursor"):
+        quota[pool]["age_s"] = tell.router.STALE_SOFT - 1
+    original = session._final_eligibility_check
+
+    def late_check(*args, **kwargs):
+        session.clock.now += 2
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(session, "_final_eligibility_check", late_check)
+    assert session.quota_prepare(LEAD, client.agents[LEAD]) == (False, None)
+    assert session.quota_checks[LEAD]["outcome"] == "eligibility changed before switch"
+    assert not events
+
+
+def test_switch_rechecks_elapsed_age_of_original_pool(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    quota["pi"]["age_s"] = tell.router.STALE_SOFT - 1
+    original = session._final_eligibility_check
+
+    def late_check(*args, **kwargs):
+        session.clock.now += 2
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(session, "_final_eligibility_check", late_check)
+    assert session.quota_prepare(LEAD, client.agents[LEAD]) == (True, None)
+    assert session.quota_checks[LEAD]["outcome"] == "quota not checked"
+    assert not events
+
+
+def test_unqualified_go_keeps_plain_loose_despite_positive_native_reading(quota_sweep):
+    session, client, quota, events = quota_sweep
+    quota["opencode-go"] = {"remaining": 95, "age_s": 1}
+    client.agents[LEAD].update(model="opencode-go/hy4-flash")
+    session.refresh()
+    session.deliver()
+    assert events == [("send", LEAD)]
+    assert session.quota_checks[LEAD]["outcome"] == "quota not checked"
+
+
+def test_clinepass_primary_label_applies_to_sweep_only(shipped_sweep_account_labels):
+    r = tell.router
+    pools = r._providers_from_available([{
+        "provider": "clinepass", "account": "djbclark", "headroom_percent": 80,
+        "age_seconds": 1, "usable_now": True,
+    }], 1)
+    assert tell.quota_reason("pi", "clinepass/cline-pass/mimo-v2.6-flash", pools, set()) == "healthy"
+    info = r._bound_pi_account(r.BY_NAME["clinepass"], "bulk", pools["clinepass"],
+                               min_headroom=15, repo="techno-euphora")
+    assert "pi_account_block" in info

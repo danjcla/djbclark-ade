@@ -1,4 +1,5 @@
 """Pi defaults use existing quality/quota policy, not a second ranking engine."""
+from datetime import datetime, timedelta, timezone
 import io
 import json
 from pathlib import Path
@@ -281,17 +282,23 @@ def test_classify_worker_cap(raw, reason):
     ({"model": "unmapped/example"}, 3, "unknown"),
     ({"model": "ade/auto"}, 3, "unknown"),
     ({"model": "clinepass-t-e/example",
-      "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 3, "unknown"),
+      "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 0, "latched"),
     ({"model": "opencode-go-dclark/example",
-      "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 3, "unknown"),
+      "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 0, "latched"),
+    ({"updatedAt": None, "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'},
+     0, "latched"),
+    ({"lastError": SPEND_CAP.replace("2027-01-01", "2000-01-01")}, 0, "expired_cap"),
     ({"lastError": None, "tool_output": SPEND_CAP}, 3, "unknown"),
     ({"lastError": "429", "prompt": SPEND_CAP}, 0, "no_cap"),
     ({"id": "different"}, 3, "unknown"),
     ({"status": "idle"}, 0, "no_cap"),
 ])
 def test_latch_cli(monkeypatch, capsys, tmp_path, overrides, rc, outcome):
+    reset = datetime.now(timezone.utc) + timedelta(days=1)
+    spend_cap = SPEND_CAP.replace("2027-01-01 at 00:00", f"{reset:%Y-%m-%d at %H:%M}")
     snapshot = {"id": "worker", "provider": "pi", "status": "error",
-                "model": ANTHROPIC_MODEL, "lastError": SPEND_CAP, **overrides}
+                "model": ANTHROPIC_MODEL, "lastError": spend_cap,
+                "updatedAt": datetime.now(timezone.utc).isoformat(), **overrides}
 
     class Client:
         def __init__(self, *, timeout):
@@ -309,7 +316,10 @@ def test_latch_cli(monkeypatch, capsys, tmp_path, overrides, rc, outcome):
     assert result["outcome"] == outcome
     if outcome == "would_latch":
         assert (result["service"], result["reason"]) == ("anthropic", "billing")
-    assert not list(tmp_path.iterdir())
+    if outcome == "latched":
+        assert defaults.router.pi_blocked_services() == {snapshot["model"].partition("/")[0]}
+    else:
+        assert not list(tmp_path.iterdir())
 
 
 def test_latch_preserves_first_record_and_timestamp():
@@ -321,11 +331,60 @@ def test_latch_preserves_first_record_and_timestamp():
     assert router.pi_blocked_services() == {"anthropic"}
 
 
-@pytest.mark.parametrize(("namespace", "service"), [("clinepass", "clinepass"), ("opencode-go", "go")])
+@pytest.mark.parametrize(("namespace", "service"), [("clinepass", "clinepass"), ("opencode-go-dclark", "opencode-go-dclark")])
 def test_primary_pi_account_maps_to_its_service(namespace, service):
     model = f"{namespace}/example"
     snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": model,
+                "updatedAt": datetime.now(timezone.utc).isoformat(),
                 "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'
                              f' (stopReason=error, model={model})'}
     result = defaults.latch_from_snapshot(snapshot, "worker", dry_run=True)
     assert (result["outcome"], result["service"]) == ("would_latch", service)
+
+
+def test_snapshot_cap_expires_without_relatched_timestamp(monkeypatch, tmp_path):
+    start = datetime.now(timezone.utc)
+    policy = dict(router.POLICY["routing"], pi_last_error={"latch_ttl_seconds": 37})
+    monkeypatch.setitem(router.POLICY, "routing", policy)
+
+    class Clock(datetime):
+        current = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    monkeypatch.setattr(defaults, "datetime", Clock)
+    path = tmp_path / "blocks.json"
+    monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(path))
+    snapshot = {"id": "worker", "provider": "pi", "status": "idle", "model": "cursor/example",
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}',
+                "updatedAt": start.isoformat()}
+    call = defaults.latch_from_snapshot
+    assert call(snapshot, "worker", dry_run=False, allow_idle=True)["outcome"] == "latched"
+    saved = path.read_text()
+    assert json.loads(saved)["blocked"]["cursor"]["until"] == (start + timedelta(seconds=37)).isoformat()
+
+    Clock.current = start + timedelta(seconds=37)
+    assert call(snapshot, "worker", dry_run=False, allow_idle=True)["outcome"] == "expired_cap"
+    assert path.read_text() == saved
+    path.unlink()
+    assert call(snapshot, "worker", dry_run=False, allow_idle=True)["outcome"] == "expired_cap"
+    assert not path.exists()
+    snapshot["updatedAt"] = Clock.current.isoformat()
+    assert call(snapshot, "worker", dry_run=False, allow_idle=True)["outcome"] == "latched"
+
+
+
+def test_idle_cap_without_timestamp_has_no_inspection_time_fallback():
+    snapshot = {"id": "worker", "provider": "pi", "status": "idle", "model": "cursor/example",
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=True, allow_idle=True)["outcome"] == "no_cap"
+
+
+def test_invalid_cap_ttl_warns_without_activating_latch(monkeypatch, caplog):
+    policy = dict(router.POLICY["routing"], pi_last_error={"latch_ttl_seconds": -1})
+    monkeypatch.setitem(router.POLICY, "routing", policy)
+    assert defaults.agent_cap('402 {"error":{"type":"billing_error","message":"Out of credits"}}',
+                              "cursor/example", None, use_observation_time=True) == (None, None)
+    assert "routing.pi_last_error.latch_ttl_seconds must be an integer" in caplog.text

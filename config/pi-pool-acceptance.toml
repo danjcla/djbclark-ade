@@ -23,6 +23,7 @@ accepted = true
 note = "Z.ai Coding Plan GLM 5.3 Flash"
 
 [pools.anthropic]
+# An Anthropic Console spend cap latches this pool until the stated reset.
 accepted = true
 # 2026-12-19 (operator ruling relayed by tendcf lead dd024d68): live acceptance passed on Pi Anthropic API
 # (ANTHROPIC_API_KEY via sudo-secretspec): 2-turn Paseo continuation on pi/anthropic/claude-sonnet-5-5,
