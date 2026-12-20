@@ -8,14 +8,29 @@ is tracked separately and depends on [PR #1710](https://github.com/frdminc/djbcl
 
 `bin/ade-ci-pools sample` uses the active GitHub CLI account to read Actions metadata.
 It refreshes the inventory of visible frdminc repositories hourly and samples the seven
-configured danjcla forks. Repositories are polled oldest first, at most once per minute,
-with a cap of 185 REST calls per invocation and a 500-call core quota reserve. API pages
-contain at most 100 records. Each repository starts with a one-hour completion lookback,
-then advances its own watermark. The run query overlaps that watermark and continues to
-poll previously observed active runs even after they age out of the creation window.
-An old run first rerun outside that window can be missed. Repository coverage can also lag
-on a busy sample or after an API error. In-flight metadata is a collection of observations
-made throughout the sample.
+configured danjcla forks. It polls up to 20 least-recently-probed repositories per
+invocation, at most once per minute per repository, with a cap of 60 REST calls
+and a 500-call core quota reserve. At five-minute intervals, this caps sample
+traffic at 720 calls per hour. A repository with no recent workflows or pending
+active runs costs one run-list request. Each batch reserves one run-list request
+per selected repository before spending any of its allowance on job details.
+A stable inventory of 150 repositories takes eight normal-quota invocations to
+probe once. The sample prints the current sweep length.
+
+API pages contain at most 100 records. Each repository starts with a one-hour
+completion lookback, then advances its watermark after a complete read. The run
+query overlaps the watermark. For a busy repository the sampler resumes job
+details after its last processed run, and continues to poll previously observed
+active runs after they age out. An older rerun first started outside the creation
+window can be missed. Repository discovery problems, API errors, and low quota
+can delay coverage. A repository probe can succeed before all job details are
+collected. In-flight data is a series of observations made throughout a batch.
+
+A planned rotation exits 0 when its batch completes. Budget-truncated samples
+exit 4 and persist the `budget_limited` flag. API failures exit 1 unless the
+budget also truncated the sample. The report verdict gives the count of fully
+sampled frdminc repositories across the report window and names coverage limits.
+The JSON coverage also gives the count of distinct repos with any observation.
 
 The sampler captures queued and in-progress runs and jobs, including other active states
 such as approval waits. Completed job records contain repository, workflow path, event,
@@ -40,8 +55,10 @@ heads into separate namespaces in a bare cache under
 `~/.cache/djbclark-ade/ci-forks/`. Dry-run uses its own tree-filtered cache; the apply
 cache retains full objects for pushes. The upstream default branch is processed first.
 With `--apply`, the tool pushes exact upstream commit SHAs using ordinary
-fast-forward refspecs. Ahead and diverged branches are reported and skipped. A
-failed branch does not stop work on the rest.
+fast-forward refspecs. Ahead and diverged branches are skipped. Apply reports
+each new upstream/fork tip pair once and counts unchanged skips separately.
+A failed branch does not stop work on the rest. An empty fork receives the
+upstream default ref first; the sync does not change repository settings.
 
 Deletion requires evidence from a prior apply that the upstream branch existed.
 Its fork tip must be an ancestor of the current upstream default or its last
@@ -53,19 +70,27 @@ deleting the unseen tip. Branches already absent upstream when the job first
 runs lack deletion evidence and are retained.
 
 Apply obtains the danjcla credential via `gh auth token --user danjcla`.
-The Git password helper receives it through the push environment. The active
+The Git password helper receives it through the push environment. Pushes
+disable system and global Git configuration, hooks, inherited credential helpers,
+and HTTP redirects. The active
 GitHub CLI account stays as it was. Verify the danjcla credential has Workflows
 write before enabling apply, since updating refs containing workflow changes
 may require it.
 
-Pushes can trigger the workflows currently enabled in the forks. Apply saves
+Mirrored branches can run workflows as danjcla in the fork. Keep the forks
+secret-free. Treat fork results as advisory unless the upstream `ADE_FORK_CI`
+verifier pins the fork run to the upstream head through the
+[offload workflow](https://github.com/frdminc/djbclark-ade/pull/1710) and
+[authenticated verification](https://github.com/frdminc/djbclark-ade/pull/1725).
+
+Apply saves
 the successful first-sync branch and SHA pairs and recounts matching push runs
 on later syncs to allow delayed registration. The first count is provisional.
 The count covers matching runs in the first sync window plus five minutes
 and is finalized after another 15 minutes. A dry-run triggers zero runs.
 
-Exit codes for sync are 0 for success, 1 for skipped ahead/diverged branches or
-per-branch failures, 2 for usage, and 3 for environment or credentials.
+Exit codes for sync are 0 for success, 1 for new ahead/diverged skips or
+push and repository failures, 2 for usage, and 3 for environment or credentials.
 
 ## Scheduling and the December 27 decision
 

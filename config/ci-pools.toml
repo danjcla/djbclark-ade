@@ -8,7 +8,8 @@ plan_limit = 20
 
 [sample]
 min_repo_interval_seconds = 60
-max_api_calls = 185
+max_api_calls = 60
+repos_per_sample = 20
 min_api_remaining = 500
 initial_lookback_minutes = 60
 
