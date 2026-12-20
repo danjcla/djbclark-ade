@@ -91,22 +91,24 @@ def latch_time(value: object) -> datetime | None:
 
 
 def parse_latches(blocked: object) -> tuple[dict, set[str], int]:
-    """Return valid records, known keys to hold conservatively, and skipped count."""
+    """Return normalized records, uncertain known keys, and an unknown-key count."""
     if not isinstance(blocked, dict):
         raise ValueError("invalid Pi latch records")
     keys = router.pi_latch_keys()
     records = {}
     uncertain = set()
+    unknown = 0
     for key, record in blocked.items():
         if key not in keys:
+            unknown += 1
             continue
-        if (not isinstance(record, dict) or record.get("reason") not in {"quota", "billing"}
+        if (not isinstance(record, dict) or record.get("reason") not in ("quota", "billing")
                 or latch_time(record.get("at")) is None
                 or ("until" in record and latch_time(record["until"]) is None)):
             uncertain.add(key)
             continue
-        records[key] = record
-    return records, uncertain, len(blocked) - len(records)
+        records[key] = {field: record[field] for field in ("reason", "at", "until") if field in record}
+    return records, uncertain, unknown
 
 
 def read_block_state(path: Path) -> dict:
@@ -142,8 +144,8 @@ def fleet_latch_records() -> tuple[int, dict]:
 def publish_latch_records(records: dict) -> bool:
     """Merge active observations without shortening an existing block."""
     try:
-        valid, _, skipped = parse_latches(records)
-        if skipped:
+        valid, uncertain, unknown = parse_latches(records)
+        if uncertain or unknown:
             raise ValueError("invalid outgoing Pi latch records")
         records = {key: value for key, value in valid.items() if router.pi_latch_active(value)}
         if not records:
@@ -151,7 +153,7 @@ def publish_latch_records(records: dict) -> bool:
         for _ in range(3):
             seq, prior = fleet_latch_records()
             known, _, _ = parse_latches(prior)
-            merged = dict(prior)  # Keep rows used by hosts on other config revisions.
+            merged = prior | known  # Keep opaque rows from other config revisions.
             for key, value in records.items():
                 current = known.get(key)
                 if (current is None or not router.pi_latch_active(current)

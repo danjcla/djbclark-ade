@@ -435,11 +435,12 @@ def test_confirmed_cap_publishes_exact_account_and_expiry_with_cas_retry(monkeyp
 
 def test_mixed_latches_preserve_good_rows_and_isolate_invalid_keys(monkeypatch):
     valid = {"reason": "quota", "at": datetime.now(timezone.utc).isoformat()}
-    initial = {"anthropic": valid, "cursor": {"reason": "invalid"}, "another-host-pool": valid}
-    records, uncertain, skipped = defaults.parse_latches(initial)
+    initial = {"anthropic": valid | {"extra": "drop"}, "cursor": {"reason": ["invalid"]},
+               "another-host-pool": valid}
+    records, uncertain, unknown = defaults.parse_latches(initial)
     assert records == {"anthropic": valid}
     assert uncertain == {"cursor"}
-    assert skipped == 2
+    assert unknown == 1
 
     def fake_coord(command, request):
         if command == "fleet state get":
@@ -447,9 +448,24 @@ def test_mixed_latches_preserve_good_rows_and_isolate_invalid_keys(monkeypatch):
                     "record": {"schema_version": 1, "blocked": initial}}
         assert command == "fleet state cas"
         assert request["expected_seq"] == 5
-        assert request["record"]["blocked"] == initial | {"zai": valid}
+        assert request["record"]["blocked"] == initial | {"anthropic": valid, "zai": valid}
         return {"key": defaults.FLEET_LATCH_KEY, "seq": 6}
 
     monkeypatch.setattr(defaults.ade_coord, "call", fake_coord)
-    assert defaults.publish_latch_records({"zai": valid})
+    assert defaults.publish_latch_records({"zai": valid | {"extra": "drop"}})
     assert not defaults.publish_latch_records({"another-host-pool": valid})
+
+
+def test_missing_timestamp_is_for_current_error_only_and_cannot_cross_clear():
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
+    start = datetime.now(timezone.utc)
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False,
+                                        allow_observation_time=False)["outcome"] == "no_cap"
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
+    record = defaults.local_latch_records()["cursor"]
+    assert start <= defaults.latch_time(record["at"]) <= datetime.now(timezone.utc)
+    assert defaults.latch_time(record["until"]) > defaults.latch_time(record["at"])
+    defaults.update_block("cursor", None)
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "no_cap"
+    assert defaults.local_latch_records() == {}

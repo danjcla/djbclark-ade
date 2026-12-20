@@ -117,8 +117,10 @@ the existing routing service. The no-report watcher and the scheduled Progress
 scan share this check. A receipt records successful handling once per launch
 so a processed failure stays consumed after an operator clears its latch.
 
-C3. `bin/pi-default --block-service zai --reason quota` records the same latch
-without inference. `bin/pi-default --latch-from-agent <agent-id> [--dry-run]`
+C3. `bin/pi-default --block-service zai --reason quota` records a manual latch
+without inference and attempts to publish it to the fleet. Its JSON
+`fleet_published` field reports the outcome. `--list-local-blocks` returns the
+host's latch map as JSON without probing quota or contacting the fleet. `bin/pi-default --latch-from-agent <agent-id> [--dry-run]`
 uses the daemon's raw inspect snapshot and prints one JSON result. It exits 0
 for a classified result or no cap, 2 for invalid usage, and 3 when the agent,
 its error, or its routing service cannot be read or identified. Dry runs report
@@ -129,12 +131,13 @@ time stated by the provider wins. Without a stated reset, the expiry is the
 snapshot's `updatedAt` plus `[routing.pi_last_error].latch_ttl_seconds`
 (default one hour). A current error inspected by the dispatch detector or
 `--latch-from-agent` uses inspection time if the daemon omitted `updatedAt`.
-An idle snapshot needs a timestamp when the provider gives no reset time.
-Expired observations return `expired_cap` without renewing the latch. Manual
+Idle snapshots and sweep replays need a timestamp. An expired observation
+returns `expired_cap` without renewing the latch. Manual
 blocks and legacy records without an expiry remain active until cleared.
 Both ordinary routing and ADE Auto honor active latches.
-Malformed state holds Pi routes and is preserved for inspection. Reblocking an
-active latch keeps its original record. A new cap replaces an expired record.
+An unreadable state file holds Pi routes. Within a readable map, a malformed
+row for a recognized key holds only that key. Unknown keys are counted
+separately. Reblocking an active latch keeps its original record. A new cap replaces an expired record.
 
 An account-bound session latches its exact namespace, such as
 `opencode-go-t-e` or `clinepass-dclark-us`. The unqualified
@@ -142,9 +145,11 @@ An account-bound session latches its exact namespace, such as
 result. `clinepass/*` is the configured primary namespace.
 
 C4. `bin/pi-default --clear-block zai` removes only that latch after the operator
-has established recovery. A fresh positive balance does not by itself clear a
-known enforced-spend block. No reset is invented from a retry backoff. Other
-pools and unrelated state are retained.
+has established recovery. It also writes a per-key `cleared` cutoff, so older
+error snapshots cannot relatch that pool. A timestamp-less inspection cannot
+cross this cutoff. A fleet clear also needs the
+[coordination state CAS](quota-recovery.md). Other pools and unrelated state
+are retained.
 
 ## D. Rollout and rollback
 

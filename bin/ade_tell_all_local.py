@@ -11,6 +11,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
+from functools import cached_property
 from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime
 import hashlib
@@ -2022,6 +2023,7 @@ class Monitor:
         self.quota_switches = []
         self.closed_depleted = {}
         self.skipped_latch_rows = 0
+        self.unknown_latch_rows = 0
         self.switched_deliveries = {}
         self._host_quota = None
         self._quota_read_at = None
@@ -2045,27 +2047,43 @@ class Monitor:
     def quota_elapsed(self):
         return max(0.0, self.clock() - self._quota_read_at) if self._quota_read_at is not None else 0.0
 
-    def host_latches(self):
-        local = router.pi_blocked_services()
+    @cached_property
+    def target_latch_records(self):
+        return self.client.local_latch_records() if self.remote else {}
+
+    @cached_property
+    def external_latch_view(self):
         try:
             _, fleet = pi_defaults.fleet_latch_records()
         except (ade_coord.CoordinationError, OSError, ValueError):
             fleet = None
-        target = self.client.local_latch_records() if self.remote else {}
+        target = self.target_latch_records
         if self.remote and fleet is None and target is None:
             return None
-        active = set(local)
-        self.skipped_latch_rows = 0
-        try:
-            local_records = pi_defaults.local_latch_records()
-        except (OSError, ValueError):
-            local_records = {}
-        for source in (local_records, fleet, target):
-            records, uncertain, skipped = pi_defaults.parse_latches(source or {})
+        active, skipped, unknown = set(), 0, 0
+        for source in (fleet, target):
+            records, uncertain, unknown_keys = pi_defaults.parse_latches(source or {})
             active.update(uncertain)
             active.update(key for key, record in records.items() if router.pi_latch_active(record))
-            self.skipped_latch_rows += skipped
-        return active
+            skipped += len(uncertain)
+            unknown += unknown_keys
+        return active, skipped, unknown
+
+    def host_latches(self):
+        view = self.external_latch_view
+        if view is None:
+            return None
+        # A concurrent monitor can discover a cap during this pass. Its local
+        # latch must apply to the next send without repeating the remote reads.
+        active, skipped, unknown = view
+        local = router.pi_blocked_services()
+        try:
+            records, uncertain, unknown_keys = pi_defaults.parse_latches(pi_defaults.local_latch_records())
+        except (OSError, ValueError):
+            records, uncertain, unknown_keys = {}, set(), 0
+        self.skipped_latch_rows = skipped + len(uncertain)
+        self.unknown_latch_rows = unknown + unknown_keys
+        return active | local | uncertain | {key for key, record in records.items() if router.pi_latch_active(record)}
 
     def model_command(self, *args):
         argv = [str(Path(__file__).with_name("paseo-set-model")), *args]
@@ -2210,6 +2228,8 @@ class Monitor:
             del self.switched_deliveries[delivery.message_id]
             return
         if outcome["outcome"] != "latched":
+            if outcome["outcome"] == "expired_cap":
+                del self.switched_deliveries[delivery.message_id]
             return
         del self.switched_deliveries[delivery.message_id]
         delivery.status = "quota-cap"
@@ -2305,6 +2325,9 @@ class Monitor:
                 self.record_skip(ident, f"vanished ({status})", status_override=status)
 
     def refresh(self):
+        self.__dict__.pop("target_latch_records", None)
+        self.__dict__.pop("external_latch_view", None)
+        self.skipped_latch_rows = self.unknown_latch_rows = 0
         if self.remote:
             self.client.verify_server()
         self.snapshot = Snapshot.read(self.client, self.server, self.caller)
@@ -2359,7 +2382,9 @@ class Monitor:
                                 self.required.add(ident)
                 closed = {ident for ident in scope if ident != caller and self.snapshot.status(ident) == "closed"}
                 if closed and self.quota_enabled():
-                    quota, latches = self.host_quota(), self.host_latches()
+                    quota = self.host_quota()
+                    latches = (self.host_latches() if any(
+                        self.snapshot.agents[ident].get("provider") == "pi" for ident in closed) else set())
                     for ident in sorted(closed):
                         self.inspect_closed_quota(ident, self.snapshot.agents[ident], quota, latches or set())
                 for ident in sorted(scope):
@@ -2514,11 +2539,20 @@ class Monitor:
         except (DaemonError, ade_coord.CoordinationError, succession.SuccessionError, OSError):
             return None, "Paseo or ownership data unavailable during final send check", None
 
+    def has_pi_latch_targets(self):
+        return self.quota_enabled() and hasattr(self, "groups") and any(
+            row.get("provider") == "pi" and ident != self.caller
+            and (ident in self.groups or row.get("status") in {"error", "closed"})
+            and (not self.args.lead or ident in (self.initial_scope or ()))
+            and not broadcast_exclusion_reason(ident, row, self.assignments, self.args.non_worker)
+            for ident, row in self.snapshot.agents.items()
+        )
+
     def publish_visible_caps(self):
-        if not self.quota_enabled():
+        if not self.has_pi_latch_targets():
             return
         if self.remote:
-            records = self.client.local_latch_records()
+            records = self.target_latch_records
             if records:
                 valid, _, _ = pi_defaults.parse_latches(records)
                 pi_defaults.publish_latch_records(valid)
@@ -2534,7 +2568,8 @@ class Monitor:
                 continue
             try:
                 fresh = self.client.inspect_agent(ident, cli_shape=False)
-                outcome = pi_defaults.latch_from_snapshot(dict(fresh, model=sweep_model(fresh)), ident, dry_run=False)
+                outcome = pi_defaults.latch_from_snapshot(
+                    dict(fresh, model=sweep_model(fresh)), ident, dry_run=False, allow_observation_time=False)
             except (DaemonError, OSError, ValueError):
                 continue
             if outcome["outcome"] == "latched":
@@ -2699,6 +2734,7 @@ class Monitor:
             payload["quota_checks"] = list(self.quota_checks.values())
             payload["quota_switches"] = self.quota_switches
             payload["skipped_latch_rows"] = self.skipped_latch_rows
+            payload["unknown_latch_rows"] = self.unknown_latch_rows
             payload["closed_depleted"] = list(self.closed_depleted.values())
         if self.skipped or getattr(self.args, "idle_only", False) or getattr(self.args, "non_worker", False):
             payload["skipped"] = [self.skipped[ident] for ident in sorted(self.skipped)]
@@ -2877,7 +2913,7 @@ class FleetIdleSweep:
         self._each("refresh")
 
     def deliver(self):
-        if any(m.quota_enabled() for _, m in self.monitors.values()):
+        if any(m.has_pi_latch_targets() for _, m in self.monitors.values()):
             try:
                 valid, _, _ = pi_defaults.parse_latches(pi_defaults.local_latch_records())
                 pi_defaults.publish_latch_records(valid)
@@ -2918,6 +2954,7 @@ class FleetIdleSweep:
             host_report = scope | {"pending": box["pending"], "acknowledged": box["acknowledged"]}
             if "skipped_latch_rows" in box:
                 host_report["skipped_latch_rows"] = box["skipped_latch_rows"]
+                host_report["unknown_latch_rows"] = box["unknown_latch_rows"]
             combined["hosts"].append(host_report)
             for key in keys:
                 for row in box.get(key, ()):

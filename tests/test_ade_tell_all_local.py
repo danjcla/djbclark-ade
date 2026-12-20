@@ -2732,3 +2732,50 @@ def test_idle_and_error_sweep_cannot_replay_a_cleared_cap(quota_sweep):
     session.deliver()
     assert events == [("send", LEAD)]
     assert "anthropic" not in tell.router.pi_blocked_services()
+
+def test_remote_latch_sources_are_read_once_per_pass(quota_sweep, monkeypatch):
+    session, client, _, events = quota_sweep
+    session.remote = True
+    client.verify_server = lambda: None
+    reads = []
+
+    def fleet():
+        reads.append("fleet")
+        return 2, {"anthropic": {"reason": "invalid"}, "another-host-pool": {}}
+
+    def target():
+        reads.append("target")
+        return {}
+
+    monkeypatch.setattr(tell.pi_defaults, "fleet_latch_records", fleet)
+    client.local_latch_records = target
+    session.refresh()
+    session.publish_visible_caps()
+    session.deliver()
+    assert reads == ["target", "fleet"]
+    assert events == [("set", LEAD, CURSOR, "--require-idle"), ("get", LEAD, "--json"), ("send", LEAD)]
+    report = session.report("progress", 0, 0)
+    assert report["skipped_latch_rows"] == 1
+    assert report["unknown_latch_rows"] == 1
+    session.refresh()
+    assert session.host_latches() == {"anthropic"}
+    assert reads == ["target", "fleet", "fleet", "target"]
+
+
+def test_native_only_pass_skips_latch_io_even_with_a_closed_session(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    session.remote = True
+    client.verify_server = lambda: None
+    client.agents[LEAD] = row(LEAD, "idle", provider="codex", model="gpt-6-luna")
+    client.agents[SECOND] = row(SECOND, "closed", provider="claude", model="claude-haiku-5-5")
+    quota["codex"]["remaining"] = 80
+
+    def unexpected():
+        pytest.fail("native-only pass read Pi latches")
+
+    monkeypatch.setattr(tell.pi_defaults, "fleet_latch_records", unexpected)
+    client.local_latch_records = unexpected
+    session.refresh()
+    session.publish_visible_caps()
+    session.deliver()
+    assert events == [("send", LEAD)]
