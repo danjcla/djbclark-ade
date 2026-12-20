@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import sys
 from pathlib import Path
 
@@ -50,6 +49,19 @@ UV_VALUE_FLAGS = frozenset({
     "--python-platform", "--script",
 })
 MAX_ENV_S_EXPANSIONS = 8
+_ENV_S_WHITESPACE = frozenset(" \t\n\r\f\v")
+_ENV_S_ESCAPES = {
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    '"': '"',
+    "#": "#",
+    "$": "$",
+    "'": "'",
+    "\\": "\\",
+}
 ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SHELL_KW = frozenset({"if", "elif", "while", "until", "then", "do", "else", "!", "{"})
 PRE_WRAPPERS = frozenset({"env", "time", "nice", "nohup", "command", "exec", "timeout", "gtimeout", "caffeinate", "rtk"})
@@ -137,7 +149,11 @@ def _split_segments(text: str) -> list[list[str]]:
                 continue
             started = True
             if i + 1 < n:
-                word.append(text[i + 1])
+                nxt = text[i + 1]
+                # POSIX double quotes only escape $, `, ", \, and newline.
+                if quote == '"' and nxt not in ("$", "`", '"', "\\"):
+                    word.append("\\")
+                word.append(nxt)
                 i += 2
             else:
                 i += 1
@@ -174,6 +190,95 @@ def _split_segments(text: str) -> list[list[str]]:
 
     finish_segment()
     return segments
+
+
+def _split_env_s(payload: str) -> list[str]:
+    """Split an `env -S` payload using GNU coreutils `parse_split_string` rules.
+
+    Key differences from POSIX sh / `shlex.split`:
+    - Unquoted `#` at the start of a token comments out the rest of the string.
+    - Unquoted `\\c` stops parsing immediately (emitting any active token).
+    - Unquoted `\\_` separates words; double-quoted `\\_` emits a literal space.
+    - Single quotes honor `\\'` and `\\\\` only (all other `\\x` stay literal).
+    - Raises `ValueError` on unclosed quotes, trailing `\\`, invalid escapes, or
+      double-quoted `\\c`.
+    """
+    tokens: list[str] = []
+    word: list[str] = []
+    quote = ""
+    started = False
+    i = 0
+    n = len(payload)
+
+    def finish_word() -> None:
+        nonlocal started
+        if started:
+            tokens.append("".join(word))
+            word.clear()
+            started = False
+
+    while i < n:
+        c = payload[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+                i += 1
+                continue
+            if c == "\\" and i + 1 < n and payload[i + 1] in ("'", "\\"):
+                word.append(payload[i + 1])
+                i += 2
+                continue
+            word.append(c)
+            i += 1
+            continue
+        if c == "\\":
+            if i + 1 >= n:
+                raise ValueError("invalid backslash at end of string in -S")
+            nxt = payload[i + 1]
+            if nxt == "c":
+                if quote == '"':
+                    raise ValueError("'\\c' must not appear in double-quoted -S string")
+                finish_word()
+                return tokens
+            if nxt == "_":
+                if quote == '"':
+                    word.append(" ")
+                else:
+                    finish_word()
+                i += 2
+                continue
+            if nxt in _ENV_S_ESCAPES:
+                started = True
+                word.append(_ENV_S_ESCAPES[nxt])
+                i += 2
+                continue
+            raise ValueError(f"invalid sequence '\\{nxt}' in -S")
+        if quote == '"':
+            if c == '"':
+                quote = ""
+            else:
+                word.append(c)
+            i += 1
+            continue
+        if c in ("'", '"'):
+            quote = c
+            started = True
+            i += 1
+            continue
+        if c == "#" and not started:
+            return tokens
+        if c in _ENV_S_WHITESPACE:
+            finish_word()
+            i += 1
+            continue
+        word.append(c)
+        started = True
+        i += 1
+
+    if quote:
+        raise ValueError("no terminating quote in -S string")
+    finish_word()
+    return tokens
 
 
 def _strip_wrappers(tokens: list[str]) -> tuple[bool, list[str], bool]:
@@ -251,7 +356,7 @@ def _strip_wrappers(tokens: list[str]) -> tuple[bool, list[str], bool]:
                         payload = attached if attached is not None else (args.pop(0) if args else "")
                         env_s_expansions += 1
                         try:
-                            expanded = shlex.split(payload)
+                            expanded = _split_env_s(payload)
                         except ValueError:
                             expanded = payload.split()
                         args[:0] = expanded
