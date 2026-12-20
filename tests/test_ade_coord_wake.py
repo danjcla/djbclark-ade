@@ -155,6 +155,8 @@ class WakeHardeningTests(unittest.TestCase):
             "x" * (wake_mod._MAX_NATIVE_STDOUT_BYTES + 1),
             '{"a": 1, "a": 2}',
             '{"a": NaN}',
+            '{"a": 1e999}',
+            '{"a": -1e999}',
             '["not", "a", "dict"]',
             "123",
             "null",
@@ -167,6 +169,11 @@ class WakeHardeningTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(CoordinationError, "WAKE_NATIVE_OUTCOME_UNKNOWN"):
                     wake_mod.native(["daemon", "status"])
+
+        for raw in ('{"a": 1e999}', '{"a": -1e999}', '{"a": Infinity}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                wake_mod._loads_strict(raw)
+        self.assertEqual(wake_mod._loads_strict('{"a": 1.5, "b": 1e-999}'), {"a": 1.5, "b": 0.0})
 
         for bad_rc in (1, False):
             with self.subTest(bad_rc=bad_rc), mock.patch.object(
@@ -269,6 +276,10 @@ class WakeHardeningTests(unittest.TestCase):
                 with self.assertRaisesRegex(CoordinationError, "INVALID_WAKE_STATE_DIR"):
                     wake_mod.database({"state_dir": "~/ade-wake-state"})
 
+            with mock.patch.object(wake_mod.Path, "mkdir", side_effect=OSError("permission denied")):
+                with self.assertRaisesRegex(CoordinationError, "INVALID_WAKE_STATE_DIR"):
+                    wake_mod.database({"state_dir": str(root / "unwritable")})
+
     def test_wake_rejects_bad_target_non_dict_native_malformed_existing_and_nan_intent(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -333,13 +344,13 @@ class WakeHardeningTests(unittest.TestCase):
                     with self.assertRaisesRegex(CoordinationError, "INVALID_WAKE_OPERATION_RECORD"):
                         wake(cfg, "r", protocol=bad_proto, native_call=native)
 
-            # NaN in intent is rejected by _dumps_strict before persisting
+            # Non-string message_id (including NaN) is rejected before sorting/persisting; _dumps_strict rejects NaN directly
             nan_dir = root / "nan_intent"
             nan_dir.mkdir()
             cfg, state, protocol, native = self._fixture(nan_dir)
             state["mode"] = "idle"
             state["pending"] = [{"revision": 10, "record": {"report": {"message_id": float("nan")}}}]
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(CoordinationError, "INVALID_WAKE_INBOX"):
                 wake(cfg, "r", protocol=protocol, native_call=native)
             self.assertEqual(status(cfg, "r"), [])
             with self.assertRaises(ValueError):
@@ -440,6 +451,134 @@ class WakeHardeningTests(unittest.TestCase):
                     return protocol(command, request, **kwargs)
 
                 wake_mod.reconcile_epoch_for_recovery(cfg, "r", 1, {"reason": "recover"}, protocol=bad_op_proto)
+
+    def test_wake_validates_authority_fields_inbox_message_ids_and_cfg_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Missing or malformed ownership_epoch / generation / revision fail before authority() or inbox list
+            cases = [
+                ("missing_epoch", lambda r: r["record"].pop("ownership_epoch")),
+                ("bool_epoch", lambda r: r["record"].__setitem__("ownership_epoch", True)),
+                ("missing_gen", lambda r: r["record"].pop("generation")),
+                ("nan_gen", lambda r: r["record"].__setitem__("generation", float("nan"))),
+                ("bool_gen", lambda r: r["record"].__setitem__("generation", False)),
+                ("missing_rev", lambda r: r.pop("revision")),
+                ("bool_rev", lambda r: r.__setitem__("revision", True)),
+            ]
+            for name, mutate in cases:
+                with self.subTest(case=name):
+                    sub = root / name
+                    sub.mkdir()
+                    cfg, state, protocol, native = self._fixture(sub)
+                    mutate(state["role"])
+                    seen_cmds = []
+
+                    def spy_proto(command, request, protocol=protocol, seen_cmds=seen_cmds, **kwargs):
+                        seen_cmds.append(command)
+                        return protocol(command, request, **kwargs)
+
+                    with self.assertRaisesRegex(CoordinationError, "INVALID_WAKE_ROLE_RECORD"):
+                        wake(cfg, "r", protocol=spy_proto, native_call=native)
+                    self.assertEqual(seen_cmds, ["role get"])
+
+            # Mixed int/str and non-str message_id values fail cleanly before sorted(reports)
+            for name, pending in (
+                (
+                    "mixed_int_str",
+                    [
+                        {"revision": 10, "record": {"report": {"message_id": 1}}},
+                        {"revision": 11, "record": {"report": {"message_id": "two"}}},
+                    ],
+                ),
+                ("none_id", [{"revision": 10, "record": {"report": {"message_id": None}}}]),
+            ):
+                with self.subTest(case=name):
+                    sub = root / name
+                    sub.mkdir()
+                    cfg, state, protocol, native = self._fixture(sub)
+                    state["mode"] = "idle"
+                    state["pending"] = pending
+                    with self.assertRaisesRegex(CoordinationError, "INVALID_WAKE_INBOX"):
+                        wake(cfg, "r", protocol=protocol, native_call=native)
+                    self.assertEqual(status(cfg, "r"), [])
+
+            # Invalid cfg generation (bool / non-finite float) fails cleanly
+            for idx, bad_gen in enumerate((True, False, float("nan"), float("inf"))):
+                with self.subTest(bad_gen=bad_gen):
+                    sub = root / f"cfg_gen_{idx}"
+                    sub.mkdir()
+                    cfg, state, protocol, native = self._fixture(sub)
+                    cfg["generation"] = bad_gen
+                    with self.assertRaisesRegex(CoordinationError, "INVALID_WAKE_CONFIG"):
+                        wake(cfg, "r", protocol=protocol, native_call=native)
+                    self.assertEqual(status(cfg, "r"), [])
+
+    def test_reconcile_and_recovery_validate_json_before_mutating_remote_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, state, protocol, native = self._fixture(root)
+            state["mode"] = "unknown"
+            first = wake(cfg, "r", protocol=protocol, native_call=native)
+            wake_id = first["wake_id"]
+            reconcile_calls = []
+
+            def spy_proto(command, request, **kwargs):
+                if command == "shared-operation reconcile":
+                    reconcile_calls.append(request)
+                return protocol(command, request, **kwargs)
+
+            bad_requests = [
+                ({"wake_id": wake_id, "state": "SUCCEEDED", "evidence": {"x": float("nan")}}, ValueError),
+                ({"wake_id": wake_id, "state": "SUCCEEDED", "result": {"x": float("inf")}, "evidence": {"ok": True}}, ValueError),
+                ({"wake_id": wake_id, "state": "SUCCEEDED", "result": object(), "evidence": {"ok": True}}, TypeError),
+            ]
+            for req, exc_type in bad_requests:
+                with self.subTest(exc_type=exc_type.__name__, req_keys=sorted(req)), self.assertRaises(exc_type):
+                    reconcile(cfg, req, protocol=spy_proto)
+            self.assertEqual(reconcile_calls, [])
+            self.assertEqual(blockers(cfg, "r", 1), [wake_id])
+
+            # Remote already-resolved resolution containing NaN is rejected before local DB update
+            def bad_resolution_proto(command, request, **kwargs):
+                if command == "shared-operation inspect":
+                    return {"record": {"state": "SUCCEEDED", "resolution": {"result": float("nan"), "evidence": {"ok": True}}}}
+                return spy_proto(command, request, **kwargs)
+
+            with self.assertRaises(ValueError):
+                reconcile(
+                    cfg,
+                    {"wake_id": wake_id, "state": "SUCCEEDED", "evidence": {"ok": True}},
+                    protocol=bad_resolution_proto,
+                )
+            self.assertEqual(reconcile_calls, [])
+            self.assertEqual(blockers(cfg, "r", 1), [wake_id])
+
+            # reconcile_epoch_for_recovery() rejects NaN/inf/unserializable evidence before shared-operation reconcile
+            for bad_evidence, exc_type in (
+                ({"reason": float("nan")}, ValueError),
+                ({"reason": float("inf")}, ValueError),
+                ({"reason": object()}, TypeError),
+            ):
+                with self.subTest(exc_type=exc_type.__name__), self.assertRaises(exc_type):
+                    wake_mod.reconcile_epoch_for_recovery(cfg, "r", 1, bad_evidence, protocol=spy_proto)
+            self.assertEqual(reconcile_calls, [])
+            self.assertEqual(blockers(cfg, "r", 1), [wake_id])
+
+            # Corrupt 1e999 stored result degrades to None via _loads_strict() instead of propagating inf
+            owner_json = wake_mod._dumps_strict(state["role"]["record"]["owner"], sort_keys=True, separators=(",", ":"))
+            con = wake_mod.database(cfg)
+            try:
+                with con:
+                    con.execute(
+                        "INSERT INTO wakes VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        ("wake-inf-res", "r", "g", 1, owner_json, 99, 0, "ACCEPTED_UNCONFIRMED", "{}", '{"x": 1e999}'),
+                    )
+            finally:
+                con.close()
+            state["ops"]["wake-inf-res"] = {"record": {"id": "wake-inf-res", "state": "UNKNOWN"}}
+            wake_mod.reconcile_epoch_for_recovery(cfg, "r", 1, {"reason": "recover"}, protocol=spy_proto)
+            by_id = {req["id"]: req["result"] for req in reconcile_calls}
+            self.assertIsNone(by_id["wake-inf-res"])
 
 
 if __name__=="__main__":unittest.main()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -39,8 +40,20 @@ def _reject_nonfinite(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant: {token!r}")
 
 
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token!r}")
+    return value
+
+
 def _loads_strict(raw: str) -> Any:
-    return json.loads(raw, object_pairs_hook=_unique_json_pairs, parse_constant=_reject_nonfinite)
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_json_pairs,
+        parse_float=_parse_finite_float,
+        parse_constant=_reject_nonfinite,
+    )
 
 
 def _dumps_strict(obj: Any, **kwargs: Any) -> str:
@@ -126,7 +139,10 @@ def native(argv):
 
 def database(cfg):
     root = _coerce_state_dir(cfg)
-    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    try:
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise CoordinationError("INVALID_WAKE_STATE_DIR") from exc
     path = root / "wakes.sqlite"
     for candidate in (path, root / "wakes.sqlite-wal", root / "wakes.sqlite-shm"):
         if candidate.is_symlink():
@@ -207,28 +223,35 @@ def wake(cfg, role, *, protocol=call, native_call=native):
             return {"status": "deferred-role", "processed": False}
         if record_owner.get("host") != identity.get("host") or record_owner.get("server") != identity.get("server"):
             return {"status": "refused-remote", "processed": False}
+        epoch = record.get("ownership_epoch")
+        if isinstance(epoch, bool) or not isinstance(epoch, int):
+            raise CoordinationError("INVALID_WAKE_ROLE_RECORD")
+        rec_generation = record.get("generation")
+        if isinstance(rec_generation, bool) or not isinstance(rec_generation, (str, int)):
+            raise CoordinationError("INVALID_WAKE_ROLE_RECORD")
+        if type(current.get("revision")) is not int:
+            raise CoordinationError("INVALID_WAKE_ROLE_RECORD")
         pending = protocol("inbox list", {"snapshot": current, "authority": authority(current)}, cfg=cfg)
         if not isinstance(pending, list):
             raise CoordinationError("INVALID_WAKE_INBOX")
         if not pending:
             return {"status": "empty", "processed": False}
         revisions: list[int] = []
-        reports: list[Any] = []
+        reports: list[str] = []
         for item in pending:
             if not isinstance(item, dict) or type(item.get("revision")) is not int:
                 raise CoordinationError("INVALID_WAKE_INBOX")
             item_record = item.get("record")
             item_report = item_record.get("report") if isinstance(item_record, dict) else None
-            if not isinstance(item_report, dict) or "message_id" not in item_report:
+            if not isinstance(item_report, dict) or not isinstance(item_report.get("message_id"), str):
                 raise CoordinationError("INVALID_WAKE_INBOX")
             revisions.append(item["revision"])
             reports.append(item_report["message_id"])
         highwater = max(revisions)
         owner = _dumps_strict(record_owner, sort_keys=True, separators=(",", ":"))
-        epoch = record.get("ownership_epoch")
-        if isinstance(epoch, bool) or not isinstance(epoch, int):
-            raise CoordinationError("INVALID_WAKE_ROLE_RECORD")
         generation = cfg.get("generation")
+        if isinstance(generation, bool) or not isinstance(generation, (str, int)):
+            raise CoordinationError("INVALID_WAKE_CONFIG")
         db = database(cfg)
         try:
             rows = [
@@ -349,6 +372,7 @@ def reconcile(cfg, request, *, protocol=call):
     identity = cfg.get("identity")
     if not isinstance(identity, dict):
         raise CoordinationError("INVALID_WAKE_CONFIG")
+    payload = _dumps_strict({"result": request.get("result"), "evidence": request["evidence"]})
     with _sibling("ade_coord_resources").admission(state_dir):
         db = database(cfg)
         try:
@@ -382,6 +406,7 @@ def reconcile(cfg, request, *, protocol=call):
                     if not isinstance(resolution, dict) or "result" not in resolution or "evidence" not in resolution:
                         raise CoordinationError("INVALID_WAKE_OPERATION_RECORD")
                     request = {**request, "result": resolution["result"], "evidence": resolution["evidence"]}
+                    payload = _dumps_strict({"result": request.get("result"), "evidence": request["evidence"]})
                 else:
                     protocol(
                         "shared-operation reconcile",
@@ -391,7 +416,6 @@ def reconcile(cfg, request, *, protocol=call):
             elif row["status"] != "RESERVED" or request["state"] != "NOT_APPLIED":
                 raise CoordinationError("WAKE_AUTHORITATIVE_INTENT_MISSING")
             state = "ACCEPTED" if request["state"] == "SUCCEEDED" else ("REARMED_NOT_APPLIED" if request.get("rearm") is True else "NOT_APPLIED")
-            payload = _dumps_strict({"result": request.get("result"), "evidence": request["evidence"]})
             with db:
                 db.execute("UPDATE wakes SET status=?,result=? WHERE id=?", (state, payload, row["id"]))
             return {"wake_id": row["id"], "status": state, "processed": False}
@@ -407,6 +431,7 @@ def reconcile_epoch_for_recovery(cfg, role, prior_epoch, evidence, *, protocol=c
         raise CoordinationError("INVALID_WAKE_EPOCH")
     if _valid_token(role) is None:
         raise CoordinationError("INVALID_WAKE_ROLE")
+    _dumps_strict({"evidence": evidence})
     state_dir = _coerce_state_dir(cfg)
     lock_ctx = contextlib.nullcontext() if _under_admission else _sibling("ade_coord_resources").admission(state_dir)
     with lock_ctx:
@@ -444,21 +469,24 @@ def reconcile_epoch_for_recovery(cfg, role, prior_epoch, evidence, *, protocol=c
                     if not isinstance(op_state, str):
                         raise CoordinationError("INVALID_WAKE_OPERATION_RECORD")
                     if op_state == "UNKNOWN":
+                        final_local = "ACCEPTED" if target_state == "SUCCEEDED" else "NOT_APPLIED"
+                        final_payload = {"result": stored_result, "evidence": evidence}
+                        final_payload_json = _dumps_strict(final_payload)
                         protocol(
                             "shared-operation reconcile",
                             {"snapshot": current, "id": row["id"], "state": target_state, "result": stored_result, "evidence": evidence},
                             cfg=cfg,
                         )
-                        final_local = "ACCEPTED" if target_state == "SUCCEEDED" else "NOT_APPLIED"
-                        final_payload = {"result": stored_result, "evidence": evidence}
                     else:
                         final_local = "ACCEPTED" if op_state == "SUCCEEDED" else "NOT_APPLIED"
                         final_payload = op_record.get("resolution")
+                        final_payload_json = _dumps_strict(final_payload)
                 else:
                     final_local = "NOT_APPLIED"
                     final_payload = {"result": None, "evidence": evidence}
+                    final_payload_json = _dumps_strict(final_payload)
                 with db:
-                    db.execute("UPDATE wakes SET status=?,result=? WHERE id=?", (final_local, _dumps_strict(final_payload), row["id"]))
+                    db.execute("UPDATE wakes SET status=?,result=? WHERE id=?", (final_local, final_payload_json, row["id"]))
                 reconciled.append(row["id"])
             return {"reconciled": reconciled}
         finally:
