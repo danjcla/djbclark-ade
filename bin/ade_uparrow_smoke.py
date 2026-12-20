@@ -525,9 +525,13 @@ class Smoke:
                 raise SmokeError("scratch agent never became idle after its first turn")
             self.case_a(aid)
             self.long_case("b", aid, extra=["--delivery-class", "1"], window=self.class1_wait + 90, ticks=int((self.class1_wait + 100) // TICK_S) + 1)
-            self.stop_case("c", aid, env=ade_send_origin.origin_env(
+            system_env = ade_send_origin.origin_env(
                 ORIGIN_LABEL, self.env(), paseo=self.paseo, host_args=self.hargs,
-                probe=lambda *_: self.daemon.get("systemMessageOrigin") is True, cache=False))
+                probe=lambda *_: self.daemon.get("systemMessageOrigin") is True, cache=False)
+            if system_env.get(ade_send_origin.ENV_VAR):
+                self.stop_case("c", aid, env=system_env)
+            else:
+                self.skip("c", "system origin unavailable: requires client compatibility opt-in and daemon support")
             self.stop_case("d", aid, env=self.env(origin_off=True))
             if self.quick:
                 self.skip("e", "--quick skips the 600 s class 3 case")
@@ -551,7 +555,8 @@ class Smoke:
         finally:
             self.cleaning = True  # a second signal must not abort the cleanup (main()'s handler ignores it from here on)
             self.archive_all()
-        failed = [c["id"] for c in self.cases if c.get("delivered") is False or c.get("promoted") is False]
+        failed = [c["id"] for c in self.cases if c.get("delivered") is False or c.get("promoted") is False
+                  or (c["id"] == "c" and c.get("skipped"))]
         scratch_started = any(a.get("id") for a in self.agents if a["role"] == "target")
         if self.interrupted:
             code = EXIT_UNDELIVERED  # an interrupted run is a failed run, never "daemon unreadable"
@@ -626,7 +631,7 @@ def main(argv: Sequence[str] | None = None, *, runner: Runner = default_runner, 
     mode = args.mode if args.mode is not None else ("bypassPermissions" if args.provider.startswith("claude") else None)
     smoke = Smoke(paseo=args.paseo, host=args.host, peer_host=args.peer_host, quick=args.quick, provider=args.provider, mode=mode,
                   class1_wait=args.class1_wait, class3_wait=args.class3_wait, idle_wait=args.idle_wait, poll=args.poll,
-                  sender_id=args.sender, self_url=args.self_url, runner=runner, sleep=sleep, queue_age_cmd=queue_age_cmd,
+                  sender_id=args.sender, self_url=args.self_url, runner=runner, sleep=sleep, clock=time.monotonic, queue_age_cmd=queue_age_cmd,
                   scratch_root=scratch_root, out_dir=out_dir)
     # a `timeout`, a tool kill or a launchd stop must still archive the scratch agents: turn the signals into KeyboardInterrupt
     def _interrupt(signum, _frame):  # noqa: ANN001

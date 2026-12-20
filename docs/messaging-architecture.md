@@ -125,9 +125,17 @@ cross-owner resurrection, and changing trust anchors or enrollment.
    **Never press up-arrow (operator ruling 2026-12-18, ADE side).** On Fork 15+ (`frdminc/paseo` `#35`, capability `features.systemMessageOrigin` in
    `paseo daemon status --json`) a send marked `--origin <label>` / `PASEO_SEND_ORIGIN` is a non-human `system` item: it queues, is never
    Stop-held and drains on idle. ADE senders that can run without `PASEO_AGENT_ID` (scripts, launchd, Hermes-side tools) now mark their sends
-   through one helper, `bin/ade_send_origin.py` (label `ade:<tool>`; the `paseo` PATH shim adds `ade:cli` as a fallback), which checks the
-   capability once per daemon (disk-cached, 10 min) and silently sends unmarked on an older daemon, so on fork 13 nothing changes and a
-   sourceless send still waits for the click. The operator's own typed text drains after a Stop too once the fork drops the human-item Stop-hold
+   through one helper, `bin/ade_send_origin.py` (label `ade:<tool>`, with `ade:cli` as the PATH-shim fallback). It requires both
+   a per-host opt-in in `[messaging].system_origin_hosts` in `config/ade.toml` and daemon feature support (cached per daemon for
+   60 seconds). The allowlist is empty by default. Enable a host only after every desktop, mobile, and web client that connects
+   to its daemon accepts `sender.kind="system"` in its queue validator. Complete that check before any Fork 15 rollout that
+   can emit system items.
+   Older validators can reject queue snapshots and updates containing system items and hide the queue.
+   The allowlist gates ADE's injection of an origin. The shared helper preserves caller-supplied origins,
+   and the ADE shim separately strips them from unapproved sends that pass through it. Keep direct
+   producers of explicit origins disabled until client compatibility is verified. Without both checks,
+   ADE injects no origin. Until the host is listed, a sourceless send queued before a Stop stays held for the GUI up-arrow,
+   and `ade-queue-age` reports it as `held-idle`. The operator's own typed text drains after a Stop once the fork drops the human-item Stop-hold
    (operator `/steps` 2026-12-18, "everything auto-drains"). Nothing here is live until Fork 15 is on a host: per host, `bin/ade-uparrow-smoke`
    ([uparrow-smoke.md](uparrow-smoke.md)) is the gate, and `ade-queue-age` alerts on any `held-idle` item ([queue-age.md](queue-age.md)).
 4. Track upstream changes and keep the fork picks until the released behavior
