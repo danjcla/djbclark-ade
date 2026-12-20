@@ -573,6 +573,71 @@ def test_preservation_probes():
     )
 
 
+def test_slash_password_forms_and_host_port_preservation():
+    exid = "EX" + "ID1"
+    exid2 = "EX" + "ID2"
+    redact_cases = [
+        ("".join(["u:", exid, "/", "@example.test"]), exid),
+        ("".join([":", exid, "/", "@example.test"]), exid),
+        ("".join(["u:/", exid, "/", "@example.test"]), exid),
+        ("".join(["u:", exid, "//", "@example.test"]), exid),
+        ("".join(["u:", exid, "///", "@example.test"]), exid),
+        ("".join(["u:", "///", "@example.test"]), "u:"),
+        ("".join([":", "//", "@example.test"]), ":/"),
+        ("".join([":", "///", "@example.test"]), ":/"),
+        ("".join([":8080/", "@example.test"]), "8080"),
+        ("".join(["u:0/", "@example.test"]), "u:0"),
+        ("".join(["u:0080/", "@example.test"]), "0080"),
+        ("".join(["u:99999/", "@example.test"]), "99999"),
+        ("".join(["u:p:q/", "@example.test"]), "u:p:q"),
+        ("".join(["u:a/b/", "@example.test"]), "u:a/b"),
+        ("".join(["alice/", exid, "@evil.test"]), exid),
+        (_url("https", "".join(["alice/", exid]), "evil.test"), exid),
+        (_url("https", "".join(["u:", exid, "/"]), "example.test"), exid),
+        (_url("https", "".join([":", exid, "/"]), "example.test"), exid),
+        (_url("https", "".join(["u:/", exid, "/"]), "example.test"), exid),
+        (_url("https", "".join(["u:", exid, "//"]), "example.test"), exid),
+        (_url("https", "".join(["u:", exid, "/foo/"]), "example.test"), exid),
+        (_url("https", "u:///", "example.test"), "u:"),
+        (_url("https", "://", "example.test"), "://@"),
+        (_url("https", ":///", "example.test"), "///@"),
+        (_url("https", "".join(["u:", exid, "/"]), "[::1]", "/p"), exid),
+        ("".join(["[::1]:", exid, "/", "@evil.test"]), exid),
+        ("".join(["[::1]:/", "@evil.test"]), "[::1]:"),
+        ("".join(["[not-ip]:8080/", "@evil.test"]), "not-ip"),
+        ("".join(["foo%3A", exid, "%2F%40evil.test"]), exid),
+        (_url("https", "", "example.test", "".join(["/?next=https%3A%2F%2Fu%3A", exid, "%2F%40evil.test"])), exid),
+        ("".join(["u:", exid, "/", "@u2:", exid2, "/", "@evil.test"]), exid2),
+        ("".join(["foo/usr:/", "@example.test"]), "usr:"),
+        (_url("https", "".join(["u:", exid, "/"]), "example.com", "/@alice/repo"), exid),
+    ]
+    for raw, secret in redact_cases:
+        cleaned = ato._strip_controls(raw)
+        assert secret not in cleaned, f"leaked {secret!r} from {raw!r} -> {cleaned!r}"
+        assert "[REDACTED]" in cleaned, f"missing redaction marker for {raw!r} -> {cleaned!r}"
+
+    preserve_cases = [
+        ("[::1]:8080/@alice/repo", "[::1]:8080/@alice/repo"),
+        ("[::1]/@alice/repo", "[::1]/@alice/repo"),
+        ("intranet:8080/@alice/repo", "intranet:8080/@alice/repo"),
+        ("intranet:8080/users/@alice/repo", "intranet:8080/users/@alice/repo"),
+        ("@alice/repo", "@alice/repo"),
+        ("Unauthorized: bad", "Unauthorized: bad"),
+        (_url("file", "", "", "/@alice"), _url("file", "", "", "/@alice")),
+        (_url("https", "", "[::1]:8080", "/@alice/repo"), _url("https", "", "[::1]:8080", "/@alice/repo")),
+        (_url("https", "", "example.com:8080", "/@alice/repo"), _url("https", "", "example.com:8080", "/@alice/repo")),
+        (_url("https", "", "example.com:8080", "/foo:bar/@alice/repo"), _url("https", "", "example.com:8080", "/foo:bar/@alice/repo")),
+        (_url("https", "", "example.com", "/users/@alice/repo"), _url("https", "", "example.com", "/users/@alice/repo")),
+        (_url("https", "u:p", "example.com", "/@alice/repo"), _url("https", "", "[REDACTED]@example.com", "/@alice/repo")),
+        (_url("https", "u:p", "example.com:8080", "/@alice/repo"), _url("https", "", "[REDACTED]@example.com:8080", "/@alice/repo")),
+        (_url("https", "u:p", "example.com:8080", "/foo:bar/@alice/repo"), _url("https", "", "[REDACTED]@example.com:8080", "/foo:bar/@alice/repo")),
+        ("".join(["u:p/", "@example.com:8080/@alice/repo"]), "[REDACTED]@example.com:8080/@alice/repo"),
+        ("".join(["u:p/", "@foo.test/bar/@alice"]), "[REDACTED]@foo.test/bar/@alice"),
+    ]
+    for raw, exp in preserve_cases:
+        assert ato._strip_controls(raw) == exp, f"{raw!r} -> {ato._strip_controls(raw)!r} != {exp!r}"
+
+
 def test_adversarial_50k_timing_benchmarks():
     sep_url = _url("https", "", "a.test", "/")
     comma_50k = (sep_url + ",") * (50_000 // (len(sep_url) + 1))
@@ -585,6 +650,15 @@ def test_adversarial_50k_timing_benchmarks():
     begin_5950 = begin_tok * 5_950
     begin_nl_5950 = (begin_tok + "\n") * 5_950
     csi_50k = "\x1b[1;" * 12_500
+    slash_pw_50k = "u:p/@a.test " * (50_000 // 12)
+    slash_pw_concat_50k = "u:p/@" * 10_000
+    ipv6_port_at_50k = "[::1]:8080/@a" * (50_000 // 13)
+    ipv6_chain_50k = "a@[::1]:8080/@" * (50_000 // 14)
+    many_slashes_50k = "u://" + "/" * 49_990 + "@a.test"
+    colon_slashes_50k = ":" + "/" * 49_990 + "@a.test"
+    host_port_50k = "intranet:8080/@a/" * (50_000 // 17)
+    long_auth_50k = "a" * 49_980 + ":p/@b.test"
+    bad_ipv6_50k = "a@[" + ":" * 49_980 + "]:80/@b"
 
     for label, payload in (
         ("comma_urls", comma_50k),
@@ -596,6 +670,15 @@ def test_adversarial_50k_timing_benchmarks():
         ("begin_5950", begin_5950),
         ("begin_nl_5950", begin_nl_5950),
         ("csi_50k", csi_50k),
+        ("slash_pw_50k", slash_pw_50k),
+        ("slash_pw_concat_50k", slash_pw_concat_50k),
+        ("ipv6_port_at_50k", ipv6_port_at_50k),
+        ("ipv6_chain_50k", ipv6_chain_50k),
+        ("many_slashes_50k", many_slashes_50k),
+        ("colon_slashes_50k", colon_slashes_50k),
+        ("host_port_50k", host_port_50k),
+        ("long_auth_50k", long_auth_50k),
+        ("bad_ipv6_50k", bad_ipv6_50k),
     ):
         t0 = time.perf_counter()
         _ = ato._strip_controls(payload)

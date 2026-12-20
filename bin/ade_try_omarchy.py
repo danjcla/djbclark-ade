@@ -38,6 +38,8 @@ MAX_PID = 2_147_483_647
 
 _SAFE_TARGET_RE = re.compile(r"\A[A-Za-z0-9._@:\[\]-]+\Z")
 _SAFE_HOST_RE = re.compile(r"\A[A-Za-z0-9.:\[\]-]+\Z")
+_HOST_PORT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*:([1-9][0-9]{0,4})")
+_PORT_RE = re.compile(r"[1-9][0-9]{0,4}")
 _REDACTED = "[REDACTED]"
 _HARD_STOPS = frozenset(" \t\n\"'<>`")
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
@@ -785,21 +787,68 @@ def _is_secret_key(key: str, rounds_left: int) -> bool:
     return norm.endswith(_SECRET_SUFFIXES)
 
 
+def _is_valid_host_port_slice(seg: str, start: int, end: int) -> bool:
+    """True when seg[start:end] is empty, has no ':', or is a valid host:port / [IPv6][:port]."""
+    if start >= end or seg.find(":", start, end) == -1:
+        return True
+    if seg[start] == "[":
+        close = seg.find("]", start + 1, end)
+        if close <= start + 1 or close - (start + 1) > 45:
+            return False
+        inner = seg[start + 1 : close]
+        if ":" not in inner:
+            return False
+        try:
+            socket.inet_pton(socket.AF_INET6, inner)
+        except (OSError, ValueError):
+            return False
+        if close + 1 == end:
+            return True
+        if seg[close + 1] != ":":
+            return False
+        if _PORT_RE.fullmatch(seg, close + 2, end) is None:
+            return False
+        return int(seg[close + 2 : end]) <= 65535
+    match = _HOST_PORT_RE.fullmatch(seg, start, end)
+    if match is None:
+        return False
+    return int(match.group(1)) <= 65535
+
+
 def _find_last_credential_at(seg: str, start: int, end: int) -> int:
     """Scan [start, end) (stopping before ?/#) for the last credential-bearing '@'."""
     last = -1
+    region_start = start
+    cached_region = -1
+    cached_is_cred = False
     j = start
+    find = seg.find
     while True:
-        at = seg.find("@", j, end)
+        at = find("@", j, end)
         if at == -1:
             break
         if at > start and at + 1 < end and _is_host_start(seg[at + 1]):
             prev = seg[at - 1]
             if prev != "/":
                 last = at
+                region_start = at + 1
+                cached_region = -1
             elif at - 2 >= start and seg[at - 2] == ":" and not (at - 3 >= start and seg[at - 3] == "/"):
                 # Handles "usr:/@example.test" while preserving "[::1]:8080/@alice/repo" and "file:///@alice".
                 last = at
+                region_start = at + 1
+                cached_region = -1
+            else:
+                if cached_region != region_start:
+                    auth_end = find("/", region_start, at - 1)
+                    if auth_end == -1:
+                        auth_end = at - 1
+                    cached_is_cred = not _is_valid_host_port_slice(seg, region_start, auth_end)
+                    cached_region = region_start
+                if cached_is_cred:
+                    last = at
+                    region_start = at + 1
+                    cached_region = -1
         j = at + 1
     return last
 
@@ -910,12 +959,20 @@ def _scrub_url_segment(seg: str, rel_sep: int, rounds_left: int) -> tuple[str, b
     scheme = seg[:rel_sep].lower()
     after_sep = rel_sep + 3
     changed = False
-    if after_sep < len(seg) and seg[after_sep] == "@" and scheme not in _KNOWN_SCHEMES:
-        # Handles fake-scheme credential forms such as "usr://@example.test".
-        prefix = _REDACTED
-        auth_start = after_sep + 1
+    slash_end = after_sep
+    if scheme not in _KNOWN_SCHEMES:
+        while slash_end < len(seg) and seg[slash_end] == "/":
+            slash_end += 1
+    if (
+        scheme not in _KNOWN_SCHEMES
+        and slash_end < len(seg)
+        and seg[slash_end] == "@"
+        and (slash_end == after_sep or (slash_end + 1 < len(seg) and _is_host_start(seg[slash_end + 1])))
+    ):
+        # Handles fake-scheme credential forms such as "usr://@example.test" and "usr:///@example.test".
+        auth_start = slash_end + 1
         changed = True
-        lead = prefix + "@"
+        lead = _REDACTED + "@"
     else:
         lead = seg[:after_sep]
         auth_start = after_sep
