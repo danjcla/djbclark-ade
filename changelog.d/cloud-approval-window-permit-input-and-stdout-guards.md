@@ -1,0 +1,2 @@
+### Fixed
+- Hardened `claude/hooks/approval_window_permit.py`: deduplicated the `BIN` `sys.path` insert, rejected invalid or non-finite `now` values, sanitized `session_id`/`tool_use_id`/`PASEO_AGENT_ID` (non-strings dropped, control chars/C1/line breaks/lone surrogates stripped, bounded lengths preserving `:sha256-` digests), rejected `cwd` values containing `\x00` or ASCII control chars, failed closed on unserializable `tool_input` digests, and caught `OSError` (including `BrokenPipeError`) when writing stdout (#PR).
