@@ -309,3 +309,91 @@ def test_control_chars_in_state_dir_cannot_inject_newlines(tmp_path: Path) -> No
     assert len(lines) == 2
     assert "[handed-off-predecessor-guard]" in lines[0]
     assert not re.search(r"[\x00-\x1f\x7f\u0085\u2028\u2029]", lines[0])
+
+
+def test_lone_surrogates_and_c1_controls_sanitized() -> None:
+    mod = _load_hook()
+    assert mod._sanitize_token("tok\ud800end") == "tok end"
+    assert mod._sanitize_token("tok\udfffend") == "tok end"
+    assert mod._sanitize_token("tok\x80\x9bend") == "tok end"
+    assert mod._sanitize_token("\ud800\udfff\x80\x9b") == "?"
+    assert mod._sanitize_token("tok-abc123") == "tok-abc123"
+
+    cleaned_path = mod._sanitize_display_path(Path("state/dir\ud800a\udfffb\x80c\x9bd/handoff.json"))
+    assert not re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]", cleaned_path)
+    assert cleaned_path == "state/dir a b c d/handoff.json"
+
+
+def test_lone_surrogate_token_subprocess_still_warns(tmp_path: Path) -> None:
+    home = tmp_path / "paseo"
+    home.mkdir()
+    state = tmp_path / "self-session"
+    state.mkdir()
+    raw_json = (
+        f'{{"kind": "handoff", "home": {json.dumps(str(home.resolve()))}, '
+        f'"predecessor": "{PRED}", "successor": "{SUCC}", '
+        f'"status": "acknowledged", "token": "tok\\ud800end"}}'
+    )
+    assert '"token": "tok\\ud800end"' in raw_json
+    (state / f"handoff-{PRED}.json").write_text(raw_json, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("PASEO_AGENT_ID", "ADE_SELF_SESSION_STATE", "PASEO_HOME")}
+    env.update({
+        "PASEO_AGENT_ID": PRED,
+        "ADE_SELF_SESSION_STATE": str(state),
+        "PASEO_HOME": str(home),
+        "PYTHONIOENCODING": "utf-8",
+    })
+    r = subprocess.run([sys.executable, str(HOOK)], input=b"{}", capture_output=True, env=env, timeout=10)
+    assert r.returncode == 0
+    out = r.stdout.decode("utf-8")
+    assert "[handed-off-predecessor-guard]" in out
+    assert "token=tok end," in out
+    assert not re.search(r"[\x80-\x9f\ud800-\udfff]", out)
+
+
+def test_write_warning_replaces_unencodable_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mod = _load_hook()
+    monkeypatch.setattr(mod, "build_warning", lambda _env: "[handed-off-predecessor-guard] tok\ud800end")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+    assert mod.main() == 0
+    out = capsys.readouterr().out
+    assert "[handed-off-predecessor-guard]" in out
+    assert "tok?end" in out
+    assert "\ud800" not in out
+
+    class _BufferlessAscii:
+        encoding = "ascii"
+
+        def __init__(self) -> None:
+            self.parts: list[str] = []
+
+        def write(self, s: str) -> int:
+            s.encode("ascii")
+            self.parts.append(s)
+            return len(s)
+
+        def flush(self) -> None:
+            pass
+
+    sink = _BufferlessAscii()
+    monkeypatch.setattr(sys, "stdout", sink)
+    monkeypatch.setattr(mod, "build_warning", lambda _env: "[handed-off-predecessor-guard] STOP \u2014 tok\ud800end")
+    assert mod.main() == 0
+    assert "".join(sink.parts) == "[handed-off-predecessor-guard] STOP ? tok?end\n"
+
+    home = tmp_path / "paseo"
+    home.mkdir()
+    state = tmp_path / "self-session"
+    _write_record(state, home, status="acknowledged")
+    env = {k: v for k, v in os.environ.items() if k not in ("PASEO_AGENT_ID", "ADE_SELF_SESSION_STATE", "PASEO_HOME")}
+    env.update({
+        "PASEO_AGENT_ID": PRED,
+        "ADE_SELF_SESSION_STATE": str(state),
+        "PASEO_HOME": str(home),
+        "PYTHONIOENCODING": "ascii",
+    })
+    r = subprocess.run([sys.executable, str(HOOK)], input=b"{}", capture_output=True, env=env, timeout=10)
+    assert r.returncode == 0
+    assert b"[handed-off-predecessor-guard]" in r.stdout

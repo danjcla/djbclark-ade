@@ -34,7 +34,7 @@ ACTIVE_HANDOFF_STATUSES = frozenset({
     "archived",
 })
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-_CTRL_OR_LINEBREAK_RE = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029]+")
+_CTRL_OR_LINEBREAK_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]+")
 
 
 def _sanitize_token(raw: Any) -> str:
@@ -168,6 +168,28 @@ def build_warning(env: dict[str, str]) -> str | None:
     )
 
 
+def _write_warning(msg: str) -> None:
+    if sys.stdout is None:
+        return
+    safe_bytes = f"{msg}\n".encode("utf-8", "replace")
+    safe_line = safe_bytes.decode("utf-8")
+    try:
+        try:
+            sys.stdout.write(safe_line)
+            sys.stdout.flush()
+        except UnicodeEncodeError:
+            buf = getattr(sys.stdout, "buffer", None)
+            if buf is not None:
+                buf.write(safe_bytes)
+                buf.flush()
+            else:
+                encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+                sys.stdout.write(safe_line.encode(encoding, "replace").decode(encoding, "replace"))
+                sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+
+
 def main() -> int:
     try:
         # Drain hook stdin in its own guard so bad UTF-8 or a closed stream cannot suppress the warning.
@@ -178,7 +200,7 @@ def main() -> int:
             pass
         msg = build_warning(dict(os.environ))
         if msg:
-            print(msg)
+            _write_warning(msg)
     except Exception:
         pass
     return 0
