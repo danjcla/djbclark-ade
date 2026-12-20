@@ -15,6 +15,8 @@ This file is generated from `docs/queue.d/` (one fragment per item, since 2026-1
 
 ## Carried
 
+179. **Decide the graft-to-Trail migration of the committed graft wiring** (2026-12-20): graft now ships as Trail (`@trailhq/trail-code` 0.31.0; `@nanonets/graft` is the old name at the same version). Running `trail init` in a worktree replaces all committed graft wiring with a single `.trail/` SessionStart hook in `.claude/settings.json`. The replaced wiring: the `.claude/helpers` graft scripts, `.claude/skills/graft/`, the Cursor hooks/rules/MCP files, `.mcp.json`, `GEMINI.md`, the graft block in `AGENTS.md` and the `opencode.json` entries. The trail-repo-files PR commits only the portable `.trail/` files (README, .gitignore, the hook script; not wired) and ignores Trail's duplicate Cursor rule and hook. Operator decision: migrate every repo to Trail wiring (and update the AGENTS.md "Graft files in git" ruling), or stay on graft names. Any migration must first port the #827 `ADE_GRAFT_ALLOW_PROJECT_HOOKS` gate into the Trail hook script: as shipped, it imports Trail from the project's own `node_modules` or `dist/`.
+
 178. **Route CI per run to the less loaded pool.** After [#1710](https://github.com/frdminc/djbclark-ade/pull/1710), use the observed hosted-job and queue data from [CI pools](ci-pools.md) to choose between frdminc and danjcla. Keep upstream required checks authoritative.
 
 177. **Fork CI rollout.** Provision and canary the public danjcla/djbclark-ade fork and upstream mirror setting; verify both required checks and the lead retry on real pushes before enabling broadly. Apply the pattern to tendcf, site-djbclark, sudo-secretspec, aiuse, paseo, and fiefd only with operator approval (order 11). See [fork CI offload](fork-ci-offload.md).
