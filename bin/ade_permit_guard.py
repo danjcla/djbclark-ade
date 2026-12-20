@@ -69,9 +69,11 @@ _WHITESPACE_HOMOGLYPHS = frozenset({
 })
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\Z)|\x9d[^\x07\x9c]*(?:\x07|\x9c|\Z)")
+_ANSI_DCS_RE = re.compile(r"\x1b[P^_X][^\x07\x1b]*(?:\x07|\x1b\\|\Z)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]")
 _ANSI_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
-_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>)]+")
+_HOST_LIKE_RE = re.compile(r"^(?:\[[0-9A-Fa-f:.]+\]|localhost|[^/?#@\s]+\.[^/?#@\s]+)(?::\d+)?$", re.IGNORECASE)
 _SPACE_RUN_RE = re.compile(r" {2,}")
 
 _ELICITATION_RE = re.compile(
@@ -94,10 +96,31 @@ def _has_unsafe_ident_char(text: str) -> bool:
     return False
 
 
+def _strip_non_rfc_userinfo(scheme: str, sep: str, rest: str) -> str:
+    """Strip non-RFC userinfo whose password contains `/`, preserving `host:port/@user` paths."""
+    clean_rest = rest.split("#", 1)[0].split("?", 1)[0]
+    auth_or_host, slash, path = clean_rest.partition("/")
+    if not slash or "@" in auth_or_host or ":" not in auth_or_host or "@" not in path:
+        return f"{scheme}{sep}{clean_rest}"
+    port_invalid = False
+    try:
+        _ = urlsplit(f"{scheme}{sep}{auth_or_host}").port
+    except ValueError:
+        port_invalid = True
+    pre_at, _, post_at = path.partition("@")
+    cand_host = post_at.split("/", 1)[0]
+    auth_is_host_like = (not port_invalid) and bool(_HOST_LIKE_RE.match(auth_or_host))
+    if port_invalid or (not auth_is_host_like and (pre_at or _HOST_LIKE_RE.match(cand_host))):
+        return f"{scheme}{sep}{post_at}"
+    return f"{scheme}{sep}{clean_rest}"
+
+
 def _redact_url_match(match: re.Match[str]) -> str:
     raw_url = match.group(0)
+    scheme, sep, rest = raw_url.partition("://")
+    candidate = _strip_non_rfc_userinfo(scheme, sep, rest)
     try:
-        parts = urlsplit(raw_url)
+        parts = urlsplit(candidate)
         host = parts.hostname or ""
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
@@ -105,21 +128,21 @@ def _redact_url_match(match: re.Match[str]) -> str:
         netloc = f"{host}{port}" if host else ""
         return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
     except ValueError:
-        scheme, sep, rest = raw_url.partition("://")
-        rest = rest.split("#", 1)[0].split("?", 1)[0]
-        auth_or_host, slash, path = rest.partition("/")
+        clean_rest = candidate.partition("://")[2]
+        auth_or_host, slash, path = clean_rest.partition("/")
         if "@" in auth_or_host:
             auth_or_host = auth_or_host.rsplit("@", 1)[1]
         return f"{scheme}{sep}{auth_or_host}{slash}{path}"
 
 
 def _sanitize_for_reason(value: Any, *, max_len: int = _MAX_REASON_FIELD_LEN) -> str:
-    """Strip ANSI OSC/CSI, Cc/Cf/Cs/Zl/Zp chars, and URL userinfo/query/fragment for safe audit logs."""
+    """Strip ANSI OSC/DCS/CSI, Cc/Cf/Cs/Zl/Zp chars, and URL userinfo/query/fragment for safe audit logs."""
     try:
         s = str(value)
     except Exception:  # noqa: BLE001 - never let adversarial __str__ crash error formatting
         return "<unprintable>"
     s = _ANSI_OSC_RE.sub("", s)
+    s = _ANSI_DCS_RE.sub("", s)
     s = _ANSI_CSI_RE.sub("", s)
     s = _ANSI_ESC_RE.sub("", s)
     out: list[str] = []
@@ -245,6 +268,12 @@ def _loads_strict_json(
     max_nodes: int = MAX_WALK_NODES,
 ) -> Any:
     """Decode strict RFC 8259 JSON with byte cap, depth cap, duplicate-key rejection, and surrogate rejection."""
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive int")
+    if type(max_depth) is not int or max_depth <= 0:
+        raise ValueError("max_depth must be a positive int")
+    if type(max_nodes) is not int or max_nodes <= 0:
+        raise ValueError("max_nodes must be a positive int")
     if not isinstance(raw, str):
         raise ValueError("input JSON must be a string")
     if len(raw) > max_bytes:
@@ -514,7 +543,7 @@ def _dict_has_question_payload(obj: Any) -> str:
         return ""
     if not isinstance(obj, dict):
         return "response payload is not an object (failing closed)"
-    stack: list[tuple[dict[Any, Any], int, bool]] = [(obj, 1, False)]
+    stack: list[tuple[Any, int, bool]] = [(obj, 1, False)]
     active: set[int] = set()
     discovered = 1
     while stack:
@@ -529,6 +558,16 @@ def _dict_has_question_payload(obj: Any) -> str:
             return "response contains cyclic object (failing closed)"
         active.add(cur_id)
         stack.append((cur, depth, True))
+        if isinstance(cur, (list, tuple)):
+            for elem in cur:
+                if isinstance(elem, (dict, list, tuple)):
+                    discovered += 1
+                    if discovered > MAX_WALK_NODES:
+                        return f"response node count exceeds {MAX_WALK_NODES} (failing closed)"
+                    if depth + 1 > MAX_JSON_DEPTH:
+                        return f"response nesting depth exceeds {MAX_JSON_DEPTH} (failing closed)"
+                    stack.append((elem, depth + 1, False))
+            continue
         for k in cur:
             if not isinstance(k, str) or _has_unsafe_ident_char(k):
                 return "response contains disallowed key characters (failing closed)"
@@ -541,7 +580,7 @@ def _dict_has_question_payload(obj: Any) -> str:
                 return f"response contains {key}"
         for nested_key in ("updatedInput", "updated_input", "input"):
             nested = cur.get(nested_key)
-            if isinstance(nested, dict):
+            if isinstance(nested, (dict, list, tuple)):
                 discovered += 1
                 if discovered > MAX_WALK_NODES:
                     return f"response node count exceeds {MAX_WALK_NODES} (failing closed)"
@@ -996,6 +1035,8 @@ def _merge_raw_pending_permissions(
         req_id = next((req[k] for k in ("id", "Id", "requestId") if isinstance(req.get(k), str) and req[k]), "")
         if not req_id or not req_id.strip() or _has_unsafe_ident_char(req_id):
             raise ValueError("malformed list_pending_permissions request (missing or invalid id)")
+        if req_id in by_id:
+            raise ValueError("duplicate pending permission id in list_pending_permissions")
         by_id[req_id] = req
     merged: list[dict[str, Any]] = []
     seen: set[str] = set()

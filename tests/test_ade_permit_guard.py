@@ -949,3 +949,126 @@ def test_merge_raw_pending_permissions_and_default_inspect_validation(monkeypatc
         inspect_fn(B)
     dec = pguard.check_permit_call(B, "tool-req-1", sender=A, inspect=inspect_fn, ls_label=ls_fn)
     assert dec.allowed is False
+
+
+def test_duplicate_pending_permission_id_fails_closed():
+    parent = {"Id": A, "Archived": False, "ParentAgentId": None}
+    child = {"Id": B, "Archived": False, "ParentAgentId": A, "PendingPermissions": []}
+    dup_items = [
+        {"agentId": B, "request": {"id": "req-1", "kind": "question", "tool": "AskUserQuestion"}},
+        {"agentId": B, "request": {"id": "req-1", "kind": "tool", "tool": "Bash"}},
+    ]
+    with pytest.raises(ValueError, match="duplicate pending permission id in list_pending_permissions"):
+        pguard._merge_raw_pending_permissions(child, dup_items)
+
+    # Reverse order and id/requestId alias collision also fail closed.
+    with pytest.raises(ValueError, match="duplicate pending permission id in list_pending_permissions"):
+        pguard._merge_raw_pending_permissions(child, list(reversed(dup_items)))
+    with pytest.raises(ValueError, match="duplicate pending permission id in list_pending_permissions"):
+        pguard._merge_raw_pending_permissions(
+            child,
+            [
+                {"agentId": B, "request": {"id": "req-1", "kind": "question", "tool": "AskUserQuestion"}},
+                {"agentId": B, "request": {"requestId": "req-1", "kind": "tool", "tool": "Bash"}},
+            ],
+        )
+
+    # check_permit_call fails closed when inspect uses _merge_raw_pending_permissions on duplicate req_id.
+    def dup_inspect(ident: str) -> dict:
+        if ident == A:
+            return parent
+        return pguard._merge_raw_pending_permissions(child, dup_items)
+
+    dec = pguard.check_permit_call(B, "req-1", sender=A, inspect=dup_inspect, ls_label=lambda _: [])
+    assert dec.allowed is False
+    assert "duplicate pending permission id" in dec.reason.lower()
+
+    # Same request id on a different agentId is ignored and does not collide.
+    merged = pguard._merge_raw_pending_permissions(
+        child,
+        [
+            {"agentId": A, "request": {"id": "req-1", "kind": "question", "tool": "AskUserQuestion"}},
+            {"agentId": B, "request": {"id": "req-1", "kind": "tool", "tool": "Bash"}},
+        ],
+    )
+    assert merged["PendingPermissions"] == [{"id": "req-1", "kind": "tool", "tool": "Bash"}]
+
+
+def test_loads_strict_json_rejects_bool_and_invalid_limit_params():
+    for param in ("max_bytes", "max_depth", "max_nodes"):
+        for bad_val in (True, False, 0, -1, 1.5, "10", None):
+            with pytest.raises(ValueError, match=f"{param} must be a positive int"):
+                pguard._loads_strict_json("{}", **{param: bad_val})
+
+
+def test_sanitize_for_reason_strips_dcs_trailing_paren_and_non_rfc_slash_passwords():
+    assert pguard._sanitize_for_reason("a\x1bP1;2qdata\x1b\\b") == "ab"
+    assert pguard._sanitize_for_reason("a\x1b^priv\x1b\\b") == "ab"
+    assert pguard._sanitize_for_reason("a\x1b_apc\x07b") == "ab"
+    assert pguard._sanitize_for_reason("a\x1bXsos") == "a"
+    assert pguard._sanitize_for_reason("(https://u:pw@ex.com/p?t=1#f)") == "(https://ex.com/p)"
+    assert pguard._sanitize_for_reason("https://u:p/w@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert pguard._sanitize_for_reason("https://u:123/a/b@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert pguard._sanitize_for_reason("https://u:123/@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert pguard._sanitize_for_reason("https://u:123/@localhost/p?t=1#f") == "https://localhost/p"
+    assert pguard._sanitize_for_reason("https://u:123/@127.0.0.1:8080/p?t=1#f") == "https://127.0.0.1:8080/p"
+    assert pguard._sanitize_for_reason("https://u:123/@[::1]:8080/p?t=1#f") == "https://[::1]:8080/p"
+    assert pguard._sanitize_for_reason("https://u:123/a/b@intranet/p?t=1#f") == "https://intranet/p"
+    assert pguard._sanitize_for_reason("https://u:123/w@alice:pw@bad[::1/p?t=1#f") == "https://bad[::1/p"
+    assert pguard._sanitize_for_reason("https://u:p/w@ex.com/@alice/r?t=1#f") == "https://ex.com/@alice/r"
+    assert pguard._sanitize_for_reason("https://host:8080/@alice/r") == "https://host:8080/@alice/r"
+    assert pguard._sanitize_for_reason("https://host:8080/@alice/r?t=1#f") == "https://host:8080/@alice/r"
+    assert (
+        pguard._sanitize_for_reason("https://example.com:8080/@example.org/x?t=1#f")
+        == "https://example.com:8080/@example.org/x"
+    )
+    assert (
+        pguard._sanitize_for_reason("https://api.example.com:8080/users/alice@example.org")
+        == "https://api.example.com:8080/users/alice@example.org"
+    )
+
+
+def test_dict_has_question_payload_descends_into_lists_and_tuples():
+    assert "answers" in pguard._dict_has_question_payload({"updatedInput": [{"answers": {"q": "yes"}}]}).lower()
+    assert "answers" in pguard._dict_has_question_payload({"updatedInput": ({"answers": {"q": "yes"}},)}).lower()
+    assert "selectedactionid" in pguard._dict_has_question_payload({"updatedInput": [[{"selectedActionId": "ok"}]]}).lower()
+    assert (
+        "answers"
+        in pguard._dict_has_question_payload({"updatedInput": [{"updatedInput": [{"answers": {"q": "yes"}}]}]}).lower()
+    )
+    assert pguard._dict_has_question_payload({"updatedInput": [None, "ok", {"command": "ls"}]}) == ""
+
+    shared_list = [{"command": "ls"}]
+    assert pguard._dict_has_question_payload({"input": shared_list, "updatedInput": shared_list}) == ""
+
+    cyc_list: list = []
+    cyc_list.append(cyc_list)
+    assert "cyclic" in pguard._dict_has_question_payload({"updatedInput": cyc_list}).lower()
+
+    deep_list: list = [{"command": "ls"}]
+    for _ in range(pguard.MAX_JSON_DEPTH + 5):
+        deep_list = [deep_list]
+    assert "depth" in pguard._dict_has_question_payload({"updatedInput": deep_list}).lower()
+
+    wide_list = [{}] * (pguard.MAX_WALK_NODES + 1)
+    assert "node count" in pguard._dict_has_question_payload({"updatedInput": wide_list}).lower()
+
+    records = {
+        A: {"Id": A, "Archived": False, "ParentAgentId": None},
+        B: {
+            "Id": B,
+            "Archived": False,
+            "ParentAgentId": A,
+            "PendingPermissions": [{"id": "tool-req-99", "kind": "tool", "tool": "Bash"}],
+        },
+    }
+    dec = pguard.check_permit_call(
+        B,
+        "tool-req-99",
+        response={"updatedInput": [{"answers": {"q": "yes"}}]},
+        sender=A,
+        inspect=_make_inspector(records),
+        ls_label=lambda _: [],
+    )
+    assert dec.allowed is False
+    assert "answers" in dec.reason.lower()
