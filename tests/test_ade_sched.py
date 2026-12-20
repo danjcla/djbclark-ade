@@ -408,7 +408,7 @@ def test_success_exit_status_absent_leaves_every_backend_unchanged():
 
 
 def test_success_exit_status_systemd_cron_and_launchd():
-    j = job(SuccessExitStatus=[0, 1, 2])
+    j = job(SuccessExitStatus=[1, 2])
     svc = S.render_systemd(j)[0]["t.job.service"]
     assert "SuccessExitStatus=1 2\n" in svc
     assert "SuccessExitStatus=0" not in svc
@@ -441,7 +441,37 @@ def test_cron_wrapper_exits_zero_only_for_declared_codes():
     assert subprocess.run(plain, shell=True, executable="/bin/sh").returncode == 1
 
 
-@pytest.mark.parametrize("bad", [True, [], [True], [-1], [256], ["1"], [1, 1], 1.5, None])
+def test_success_exit_status_accepts_125():
+    svc = S.render_systemd(job(SuccessExitStatus=125))[0]["t.job.service"]
+    assert "SuccessExitStatus=125\n" in svc
+
+
+def test_sched_help_mentions_success_exit_status():
+    got = subprocess.run([sys.executable, str(CLI), "--help"], capture_output=True, text=True, check=False)
+    assert got.returncode == 0
+    text = got.stdout
+    assert "SuccessExitStatus" in text and "1..125" in text
+    assert "Restart=on-success" in text and "SuccessfulExit" in text
+
+
+@pytest.mark.parametrize("script,module", [
+    ("ade-queue-age", "ade_queue_age"),
+    ("ade-vm-reaper", "ade_vm_reaper"),
+    ("ade-fleet", "ade_claims"),
+])
+def test_findings_entry_import_failure_exits_2(tmp_path, script, module):
+    copy = tmp_path / script
+    copy.write_bytes((REPO / "bin" / script).read_bytes())
+    copy.chmod(0o755)
+    (tmp_path / f"{module}.py").write_text("raise ImportError('broken checkout')\n")
+    got = subprocess.run([sys.executable, "-I", str(copy)], capture_output=True, text=True, check=False)
+    assert got.returncode == 2
+    assert "runtime error" in got.stderr and "ImportError" in got.stderr
+    assert "Traceback" not in got.stderr
+
+
+@pytest.mark.parametrize("bad", [True, [], [True], [-1], [256], ["1"], [1, 1], 1.5, None,
+                                  0, [0], 126, 127, 128, 143, 255, [1, 126]])
 def test_success_exit_status_rejects_bad_values(bad):
     # from_dict, not job(): job() drops a None value before parsing.
     d = {"Label": "t.job", "ProgramArguments": ["/bin/true"], "StartInterval": 300, "SuccessExitStatus": bad}

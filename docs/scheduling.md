@@ -492,18 +492,23 @@ would have `--` inside a comment, which XML forbids and Python's parser rejects 
 **ade-sched's own plist keys.** `KillMode` (`control-group`, `mixed`, `process`, `none`) sets systemd's KillMode; launchd
 has no such key, and ade-sched leaves it out of the launchd copy. The API takes `kill_mode=` too.
 
-`SuccessExitStatus` (one integer, or a non-empty array of integers, each 0..255, no repeats) lists exit codes that
-mean success in addition to 0. Checked-in jobs set it where the tool's own docs define that code as findings or another
+`SuccessExitStatus` (one integer, or a non-empty array of integers, each 1..125, no repeats) lists exit codes that
+mean success in addition to 0. 0 is always success and is not listed. 126 and 127 are the shell's "cannot run" codes,
+and 128+N is death by signal N; those are rejected so cron's wrapper cannot treat a signal death as success.
+Checked-in jobs set the key where the tool's own docs define that code as findings or another
 normal non-failure: `com.djbclark.ade-fleet-doctor` and `com.djbclark.ade-queue-age` use 1 for findings;
-`com.djbclark.ade-vm-reaper` uses 1 for a successful stop. systemd renders `SuccessExitStatus=` on the service (0 is
-omitted; it is already success), so the unit result is success while `ExecMainStatus` stays the real code. cron wraps
+`com.djbclark.ade-vm-reaper` uses 1 for a successful stop. systemd renders `SuccessExitStatus=` on the service,
+so the unit result is success while `ExecMainStatus` stays the real code. cron wraps
 the program in `/bin/sh -c` so those codes exit 0. The wrapper is the command `flock -n` runs, so a busy lock still
 exits 1. launchd: Apple's `launchd.plist(5)` has no such key. `KeepAlive`'s `SuccessfulExit` only decides whether a
-kept-alive job restarts. A `StartInterval` or calendar job stays loaded and runs again on its schedule; `launchctl`
+kept-alive job restarts, and it counts only exit 0 as success. systemd counts every `SuccessExitStatus` code as a
+clean exit for `Restart=on-success` and `Restart=on-failure`. No checked-in job sets both `KeepAlive` and
+`SuccessExitStatus`. A `StartInterval` or calendar job stays loaded and runs again on its schedule; `launchctl`
 records `last exit code` and does not put the job in a failed state the way systemd does. ade-sched therefore drops
 the key from the launchd copy and does not rewrite the program, so that last exit code stays the program's. A code
 that is not listed (the doctor's exit 2, queue-age's 2 and 3, the reaper's 2 and 3) still fails the systemd unit and
-stays non-zero on cron.
+stays non-zero on cron. An unexpected exception in those three tools is exit 2, one line on stderr, never Python's
+own exit 1. Their entry scripts do the same when the module fails to import.
 
 ## Detection (`--backend auto`)
 
@@ -556,7 +561,7 @@ prints the state.
 | `StandardOutPath` / `StandardErrorPath` | `StandardOutput=append:P` / `StandardError=append:P` (systemd 240+; 236-239 `file:`, which truncates; older: the journal, with a note); the parent dir is created | `>>P 2>&1`, or separate redirects; a missing one goes to `/dev/null` |
 | `Nice`, `LowPriorityIO`, `ProcessType=Background` | `Nice=` (Background without Nice: 10), `IOSchedulingClass=idle` | ignored, with a note |
 | (oneshot defaults) | `KillMode=process` (launchd leaves setsid-detached workers alive: bin/deadline's sweep starts them), `TimeoutStartSec=max(3 x StartInterval, 300 s)`; a calendar job: max(its shortest gap, capped at a day, 300 s) | — |
-| `SuccessExitStatus` (ade-sched key; dropped from the launchd copy) | `SuccessExitStatus=` for every code other than 0 | `/bin/sh -c` exits 0 for those codes; a busy `flock -n` stays 1 |
+| `SuccessExitStatus` (ade-sched key; integers 1..125; dropped from the launchd copy) | `SuccessExitStatus=` for every listed code | `/bin/sh -c` exits 0 for those codes; a busy `flock -n` stays 1 |
 | any other key | kept in the launchd copy; a note on systemd and cron | |
 
 Refused with exit 2 on every backend: a newline, CR or NUL in any argument, environment value, working directory or log

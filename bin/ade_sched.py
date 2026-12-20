@@ -201,15 +201,19 @@ def _bool(d: Mapping[str, Any], key: str) -> bool:
 
 
 def _success_exit_status(value: Any, source: str) -> tuple[int, ...]:
-    """`SuccessExitStatus`: one integer, or a non-empty list of them, each 0..255, no repeats. 0 is already success."""
+    """`SuccessExitStatus`: one integer, or a non-empty list of them, each 1..125, no repeats.
+
+    0 is already success and is not listed. 126 and 127 are the shell's "cannot run" codes, and
+    128+N is death by signal N. Cron's wrapper would treat a declared 128+N as success.
+    """
     if isinstance(value, bool) or (isinstance(value, list) and not value) or not isinstance(value, (int, list)):
-        raise SchedError(EX_USAGE, f"{source}: SuccessExitStatus must be an integer 0..255 or a non-empty list of them, "
+        raise SchedError(EX_USAGE, f"{source}: SuccessExitStatus must be an integer 1..125 or a non-empty list of them, "
                                    f"not {value!r}")
     items = value if isinstance(value, list) else (value,)
     out: list[int] = []
     for item in items:
-        if isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 255:
-            raise SchedError(EX_USAGE, f"{source}: SuccessExitStatus entries must be integers in 0..255, not {item!r}")
+        if isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= 125:
+            raise SchedError(EX_USAGE, f"{source}: SuccessExitStatus entries must be integers in 1..125, not {item!r}")
         if item in out:
             raise SchedError(EX_USAGE, f"{source}: SuccessExitStatus repeats {item}")
         out.append(item)
@@ -241,7 +245,7 @@ class Job:
     low_io: bool = False
     process_type: str | None = None
     kill_mode: str | None = None          # systemd KillMode; None: `process` for a oneshot, systemd's default when supervised
-    success_exit_status: tuple[int, ...] = ()  # extra codes systemd and cron treat as success (0 is always success)
+    success_exit_status: tuple[int, ...] = ()  # extra codes 1..125 that systemd and cron treat as success (0 is always success)
     raw: dict[str, Any] = field(default_factory=dict, compare=False)
     source: str = "<dict>"
     worktree: str | None = None           # set when __ADE__ defaulted into a linked worktree: install refuses (exit 2)

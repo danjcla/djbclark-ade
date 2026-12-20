@@ -93,7 +93,8 @@ Stop attempts and lease drops each append a line with the backend, name, timesta
 `${XDG_STATE_HOME:-$HOME/.local/state}/djbclark-ade/vm-reaper/actions.jsonl`.
 
 Exit codes are 0 for no overdue rows (or no stops on apply), 1 for overdue rows
-on scan/dry-run or successful stops on apply, 2 for usage or state/config errors,
+on scan/dry-run or successful stops on apply, 2 for usage or state/config errors
+or an unexpected exception (one line on stderr, never Python's own exit 1),
 and 3 for backend query or stop errors. A failure on one backend leaves other
 backends eligible. The scheduled `--apply` job lists 1 in `SuccessExitStatus`, so
 a successful stop does not fail the systemd unit and cron exits 0. Exit 2 and 3
