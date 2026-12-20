@@ -126,19 +126,56 @@ class FleetExecError(Exception):
         self.exit_code = exit_code
 
 
+_UNSAFE_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s\"'<>]+)")
+
+
+def _scrub_url_match(match: re.Match[str]) -> str:
+    scheme = match.group(1)
+    rest = match.group(2)
+    for sep in ("#", "?"):
+        if sep in rest:
+            rest = rest.split(sep, 1)[0]
+    slash_idx = rest.find("/")
+    if slash_idx == -1:
+        authority, path = rest, ""
+    else:
+        authority, path = rest[:slash_idx], rest[slash_idx:]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    elif "@" in path and ":" in authority:
+        host_part, port_part = authority.rsplit(":", 1)
+        if not port_part.isdigit() or ("." not in host_part and host_part.lower() != "localhost" and not host_part.startswith("[")):
+            joined = rest.rsplit("@", 1)[1]
+            s2 = joined.find("/")
+            if s2 == -1:
+                authority, path = joined, ""
+            else:
+                authority, path = joined[:s2], joined[s2:]
+    return f"{scheme}{authority}{path}"
+
+
 def _has_unsafe_path_chars(value: str) -> bool:
     return any(
         ch == "\x00"
         or 0xD800 <= ord(ch) <= 0xDFFF
-        or unicodedata.category(ch) in ("Cc", "Cf", "Cs")
+        or unicodedata.category(ch) in _UNSAFE_TEXT_CATEGORIES
         for ch in value
     )
 
 
 def _sanitize_error_text(value: Any, *, max_len: int = 200) -> str:
     raw = str(value)
-    cleaned = "".join(" " if unicodedata.category(ch) in ("Cc", "Cf", "Cs") else ch for ch in raw)
-    return " ".join(cleaned.split())[:max_len]
+    raw = _ANSI_OSC_RE.sub("", raw)
+    raw = _ANSI_CSI_RE.sub("", raw)
+    cleaned = "".join(
+        " " if (0xD800 <= ord(ch) <= 0xDFFF or unicodedata.category(ch) in _UNSAFE_TEXT_CATEGORIES) else ch
+        for ch in raw
+    )
+    scrubbed = _URL_RE.sub(_scrub_url_match, cleaned)
+    return " ".join(scrubbed.split())[:max_len]
 
 
 def _safe_home() -> Path:
@@ -159,7 +196,7 @@ def _expand_user_path(raw: str, *, label: str = "path") -> Path:
         return _safe_home()
     if raw.startswith("~/"):
         rest = raw[2:]
-        if not rest or os.path.isabs(rest):
+        if not rest or os.path.isabs(rest) or rest.startswith("\\"):
             raise FleetExecError("INVALID_PATH", f"{label} contains invalid home-relative path", EX_SECURITY)
         return _safe_home() / rest
     if raw.startswith("~"):
@@ -201,7 +238,24 @@ def _parse_finite_json_float(token: str) -> float:
     return val
 
 
+def _reject_lone_surrogates(value: Any) -> None:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if not item.isascii() and any(0xD800 <= ord(ch) <= 0xDFFF for ch in item):
+                raise ValueError("JSON payload contains lone surrogate")
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                stack.append(k)
+                stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
 def _loads_strict_json(raw: str | bytes, *, max_bytes: int = MAX_REQUEST_JSON_BYTES) -> Any:
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative int")
     if isinstance(raw, bytes):
         if len(raw) > max_bytes:
             raise ValueError(f"JSON payload exceeds {max_bytes} bytes")
@@ -215,7 +269,7 @@ def _loads_strict_json(raw: str | bytes, *, max_bytes: int = MAX_REQUEST_JSON_BY
     else:
         raise ValueError("JSON payload must be str or bytes")
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             object_pairs_hook=_no_duplicate_json_keys,
             parse_constant=_reject_nonfinite_json_constant,
@@ -223,6 +277,8 @@ def _loads_strict_json(raw: str | bytes, *, max_bytes: int = MAX_REQUEST_JSON_BY
         )
     except RecursionError as exc:
         raise ValueError("JSON nesting too deep") from exc
+    _reject_lone_surrogates(parsed)
+    return parsed
 
 
 def _read_regular_file_with_stat(
@@ -232,6 +288,8 @@ def _read_regular_file_with_stat(
     error_code: str = "UNSAFE_FILE",
     too_large_code: str = "FILE_TOO_LARGE",
 ) -> tuple[bytes, os.stat_result]:
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative int")
     flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     try:
         fd = os.open(path, flags)
@@ -1068,6 +1126,72 @@ def _screen_shadow_symlinks(shadow_dir: Path) -> None:
         _validate_shadow_symlink_target(root, rel, raw_target, resolve_disk=True)
 
 
+def _unlink_shadow_manifest_entry(shadow_fd: int, rel: Any) -> None:
+    """Safely unlink a single regular file listed in ade-synced-untracked.json via dir_fd traversal."""
+    if not isinstance(rel, str) or not rel or _has_unsafe_path_chars(rel):
+        return
+    if rel.startswith(("/", "\\")) or rel.endswith(("/", "\\")) or os.path.isabs(rel):
+        return
+    raw_parts = Path(rel).parts
+    if not raw_parts or any(p in ("", ".", "..") or p.lower() == ".git" for p in raw_parts):
+        return
+    if any(p == ".." or p.lower() == ".git" for p in rel.replace("\\", "/").split("/")):
+        return
+    dir_flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    cur_fd = shadow_fd
+    owns_cur_fd = False
+    try:
+        for comp in raw_parts[:-1]:
+            try:
+                cst = os.lstat(comp, dir_fd=cur_fd)
+            except OSError:
+                return
+            if not stat.S_ISDIR(cst.st_mode):
+                return
+            try:
+                nxt_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            except OSError:
+                return
+            try:
+                nst = os.fstat(nxt_fd)
+            except OSError:
+                try:
+                    os.close(nxt_fd)
+                except OSError:
+                    pass
+                return
+            if not stat.S_ISDIR(nst.st_mode) or (nst.st_dev, nst.st_ino) != (cst.st_dev, cst.st_ino):
+                try:
+                    os.close(nxt_fd)
+                except OSError:
+                    pass
+                return
+            if owns_cur_fd:
+                try:
+                    os.close(cur_fd)
+                except OSError:
+                    pass
+            cur_fd = nxt_fd
+            owns_cur_fd = True
+        leaf = raw_parts[-1]
+        try:
+            lst = os.lstat(leaf, dir_fd=cur_fd)
+        except OSError:
+            return
+        if not stat.S_ISREG(lst.st_mode):
+            return
+        try:
+            os.unlink(leaf, dir_fd=cur_fd)
+        except OSError:
+            return
+    finally:
+        if owns_cur_fd:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
 def sync_shadow_worktree(
     shadow_dir: Path,
     *,
@@ -1125,13 +1249,50 @@ def sync_shadow_worktree(
     if not have_head and bundle_bytes:
         bundle_file = shadow_dir / ".git" / "ade-incoming.bundle"
         try:
-            bundle_file.write_bytes(bundle_bytes)
+            git_dir_fd = os.open(bundle_file.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+        except OSError as exc:
+            raise FleetExecError(
+                "UNSAFE_BUNDLE",
+                f"cannot open .git directory for bundle: {_sanitize_error_text(exc)}",
+                EX_SECURITY,
+            ) from exc
+        wrote_bundle = False
+        try:
+            try:
+                bst = os.lstat(bundle_file.name, dir_fd=git_dir_fd)
+            except FileNotFoundError:
+                bst = None
+            except OSError as exc:
+                raise FleetExecError(
+                    "UNSAFE_BUNDLE",
+                    f"cannot stat incoming bundle path: {_sanitize_error_text(exc)}",
+                    EX_SECURITY,
+                ) from exc
+            if bst is not None and not stat.S_ISREG(bst.st_mode):
+                raise FleetExecError(
+                    "UNSAFE_BUNDLE",
+                    "refusing non-regular incoming bundle target",
+                    EX_SECURITY,
+                )
+            _atomic_write_bytes_dirfd(bundle_file, bundle_bytes, mode=0o600, error_code="UNSAFE_BUNDLE")
+            wrote_bundle = True
             unb = _git(shadow_dir, ["fetch", "--quiet", str(bundle_file), "HEAD"], check=False, timeout=60)
             if unb.returncode != 0:
-                raise FleetExecError("BUNDLE_FAILED", f"git bundle fetch failed: {unb.stderr.strip()[:200]}", 1)
+                raise FleetExecError(
+                    "BUNDLE_FAILED",
+                    f"git bundle fetch failed: {_sanitize_error_text(unb.stderr)}",
+                    1,
+                )
         finally:
+            if wrote_bundle:
+                try:
+                    bst_rm = os.lstat(bundle_file.name, dir_fd=git_dir_fd)
+                    if stat.S_ISREG(bst_rm.st_mode):
+                        os.unlink(bundle_file.name, dir_fd=git_dir_fd)
+                except OSError:
+                    pass
             try:
-                bundle_file.unlink()
+                os.close(git_dir_fd)
             except OSError:
                 pass
         have_head = _git(shadow_dir, ["cat-file", "-e", f"{head_sha}^{{commit}}"], check=False).returncode == 0
@@ -1159,11 +1320,22 @@ def sync_shadow_worktree(
             prev_files = None
         if isinstance(prev_files, list):
             shadow_root = shadow_dir.resolve()
-            for rel in prev_files:
-                if isinstance(rel, str) and "\x00" not in rel and not rel.startswith("/") and ".." not in Path(rel).parts:
-                    p = (shadow_dir / rel).resolve()
-                    if _is_within_root(shadow_root, p) and p.is_file():
-                        p.unlink(missing_ok=True)
+            try:
+                shadow_fd = os.open(shadow_root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+            except OSError as exc:
+                raise FleetExecError(
+                    "UNSAFE_MANIFEST",
+                    f"cannot open shadow root for manifest cleanup: {_sanitize_error_text(exc)}",
+                    EX_SECURITY,
+                ) from exc
+            try:
+                for rel in prev_files:
+                    _unlink_shadow_manifest_entry(shadow_fd, rel)
+            finally:
+                try:
+                    os.close(shadow_fd)
+                except OSError:
+                    pass
 
     _git(shadow_dir, ["reset", "--hard", "--quiet", head_sha])
     clean_args = ["clean", "-fd", "-q"]
@@ -1176,12 +1348,20 @@ def sync_shadow_worktree(
         _screen_patch_paths(shadow_dir, staged_patch, label="staged")
         ap1 = _git(shadow_dir, ["apply", "--index", "--binary", "--whitespace=nowarn"], check=False, text=False, input_data=staged_patch)
         if ap1.returncode != 0:
-            raise FleetExecError("APPLY_STAGED_FAILED", f"staged git apply failed: {ap1.stderr.decode(errors='replace')[:200]}", 1)
+            raise FleetExecError(
+                "APPLY_STAGED_FAILED",
+                f"staged git apply failed: {_sanitize_error_text(ap1.stderr.decode('utf-8', errors='replace'))}",
+                1,
+            )
     if unstaged_patch:
         _screen_patch_paths(shadow_dir, unstaged_patch, label="unstaged")
         ap2 = _git(shadow_dir, ["apply", "--binary", "--whitespace=nowarn"], check=False, text=False, input_data=unstaged_patch)
         if ap2.returncode != 0:
-            raise FleetExecError("APPLY_UNSTAGED_FAILED", f"unstaged git apply failed: {ap2.stderr.decode(errors='replace')[:200]}", 1)
+            raise FleetExecError(
+                "APPLY_UNSTAGED_FAILED",
+                f"unstaged git apply failed: {_sanitize_error_text(ap2.stderr.decode('utf-8', errors='replace'))}",
+                1,
+            )
 
     # Post-apply target-side symlink-escape screening (closes HIGH-1: crafted bundle/patch cannot plant escaping symlinks).
     try:

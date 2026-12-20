@@ -883,3 +883,155 @@ def test_git_and_payload_subprocess_guards(tmp_path: Path, monkeypatch) -> None:
     req = _make_base_request("a" * 40, wt_hash="deadbeef5678", bundle_file=str(fifo_payload))
     assert afe.handle_exec_stream(io.StringIO(json.dumps(req) + "\n")) == afe.EX_SECURITY
 
+
+def test_sync_shadow_worktree_manifest_and_bundle_symlink_guards(tmp_path: Path, monkeypatch) -> None:
+    import types
+
+    repo = tmp_path / "repo"
+    head_sha = _init_repo(repo)
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("ADE_FLEET_BUILD_CACHE", str(cache))
+    bundle = subprocess.run(["git", "-C", str(repo), "bundle", "create", "-", "HEAD"], capture_output=True, check=True).stdout
+    shadow = afe.resolve_shadow_dir("bigmac", "demo", "beef00002222")
+    afe.sync_shadow_worktree(shadow, head_sha=head_sha, bundle_bytes=bundle)
+
+    # Plant protected sentinels, an outside file, symlinks into .git, and a legitimate stale untracked file.
+    git_sentinel = shadow / ".git" / "ade-sentinel"
+    git_sentinel.write_text("keep-me", encoding="utf-8")
+    git_sentinel_upper = shadow / ".git" / "ade-sentinel-upper"
+    git_sentinel_upper.write_text("keep-upper", encoding="utf-8")
+    git_config = shadow / ".git" / "config"
+    git_config_before = git_config.read_bytes()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    link_to_cfg = shadow / "link-cfg"
+    os.symlink(str(git_config), link_to_cfg)
+    dir_link_to_git = shadow / "subgit"
+    os.symlink(str(shadow / ".git"), dir_link_to_git)
+    stale_file = shadow / "stale.txt"
+    stale_file.write_text("remove-me", encoding="utf-8")
+
+    manifest = shadow / ".git" / "ade-synced-untracked.json"
+    entries = [
+        "",
+        123,
+        ".git/ade-sentinel",
+        ".GIT/ade-sentinel-upper",
+        "subgit/ade-sentinel",
+        "link-cfg",
+        "../outside.txt",
+        "stale.txt",
+    ]
+    # Directly verify _unlink_shadow_manifest_entry skips .git, traversal, and symlink entries without unlinking them.
+    sfd = os.open(shadow.resolve(), os.O_RDONLY | afe._O_DIRECTORY | afe._O_NOFOLLOW | afe._O_CLOEXEC)
+    try:
+        for entry in entries[:-1]:
+            afe._unlink_shadow_manifest_entry(sfd, entry)
+    finally:
+        os.close(sfd)
+    assert git_sentinel.read_text(encoding="utf-8") == "keep-me"
+    assert git_sentinel_upper.read_text(encoding="utf-8") == "keep-upper"
+    assert git_config.read_bytes() == git_config_before
+    assert outside.read_text(encoding="utf-8") == "outside"
+    assert link_to_cfg.is_symlink()
+    assert dir_link_to_git.is_symlink()
+
+    manifest.write_text(json.dumps(entries), encoding="utf-8")
+    afe.sync_shadow_worktree(shadow, head_sha=head_sha, bundle_bytes=bundle)
+    assert git_sentinel.read_text(encoding="utf-8") == "keep-me"
+    assert git_sentinel_upper.read_text(encoding="utf-8") == "keep-upper"
+    assert git_config.read_bytes() == git_config_before
+    assert outside.read_text(encoding="utf-8") == "outside"
+    assert not stale_file.exists()
+
+    # Refuse symlink and FIFO at .git/ade-incoming.bundle without touching victim.txt.
+    fresh_shadow = afe.resolve_shadow_dir("bigmac", "demo", "beef00003333")
+    fresh_shadow.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(fresh_shadow), "init", "-q"], check=True)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched", encoding="utf-8")
+    incoming = fresh_shadow / ".git" / "ade-incoming.bundle"
+    os.symlink(str(victim), incoming)
+    with pytest.raises(afe.FleetExecError) as ei_bsym:
+        afe.sync_shadow_worktree(fresh_shadow, head_sha=head_sha, bundle_bytes=bundle)
+    assert ei_bsym.value.code == "UNSAFE_BUNDLE"
+    assert ei_bsym.value.exit_code == afe.EX_SECURITY
+    assert victim.read_text(encoding="utf-8") == "untouched"
+    assert incoming.is_symlink()
+    incoming.unlink()
+
+    os.mkfifo(incoming)
+    with pytest.raises(afe.FleetExecError) as ei_bfifo:
+        afe.sync_shadow_worktree(fresh_shadow, head_sha=head_sha, bundle_bytes=bundle)
+    assert ei_bfifo.value.code == "UNSAFE_BUNDLE"
+    incoming.unlink()
+
+    # Sanitize unb, ap1, and ap2 stderr in sync_shadow_worktree.
+    raw_err = "bad\x1b[31m\x1b]0;title\x07\u2028https://u:pw@ex.com/p?tok=1#f\nmore"
+    orig_git = afe._git
+
+    def _fake_git_bundle(r, args, **kw):
+        if args and args[0] == "fetch":
+            return types.SimpleNamespace(returncode=1, stdout="", stderr=raw_err)
+        return orig_git(r, args, **kw)
+
+    monkeypatch.setattr(afe, "_git", _fake_git_bundle)
+    with pytest.raises(afe.FleetExecError) as ei_unb:
+        afe.sync_shadow_worktree(fresh_shadow, head_sha=head_sha, bundle_bytes=bundle)
+    assert ei_unb.value.code == "BUNDLE_FAILED"
+    assert str(ei_unb.value) == "git bundle fetch failed: bad https://ex.com/p more"
+
+    def _fake_git_apply(r, args, **kw):
+        if args and args[0] == "apply" and "--numstat" in args:
+            return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        if args and args[0] == "apply":
+            return types.SimpleNamespace(returncode=1, stdout=b"", stderr=raw_err.encode("utf-8"))
+        return orig_git(r, args, **kw)
+
+    monkeypatch.setattr(afe, "_git", _fake_git_apply)
+    with pytest.raises(afe.FleetExecError) as ei_ap1:
+        afe.sync_shadow_worktree(shadow, head_sha=head_sha, staged_patch=b"diff")
+    assert ei_ap1.value.code == "APPLY_STAGED_FAILED"
+    assert str(ei_ap1.value) == "staged git apply failed: bad https://ex.com/p more"
+
+    with pytest.raises(afe.FleetExecError) as ei_ap2:
+        afe.sync_shadow_worktree(shadow, head_sha=head_sha, unstaged_patch=b"diff")
+    assert ei_ap2.value.code == "APPLY_UNSTAGED_FAILED"
+    assert str(ei_ap2.value) == "unstaged git apply failed: bad https://ex.com/p more"
+
+
+def test_sanitize_path_and_strict_json_edge_guards(tmp_path: Path, monkeypatch) -> None:
+    from typing import Any
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    for bad_ch in ("\u2028", "\u2029", "\ud800"):
+        assert afe._has_unsafe_path_chars(bad_ch) is True
+
+    assert afe._sanitize_error_text("err\x1b[31m\u2028https://u:pw@ex.com/p?tok=1#f") == "err https://ex.com/p"
+    assert afe._sanitize_error_text("a\x1b]0;title\x07b\x1b]2;other\x1b\\c") == "abc"
+    assert afe._sanitize_error_text("https://u:p/w@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert afe._sanitize_error_text("https://u:123/a/b@ex.com/p?t=1#f") == "https://ex.com/p"
+    assert afe._sanitize_error_text("https://ex.com/@alice/repo?t=1#f") == "https://ex.com/@alice/repo"
+    assert afe._sanitize_error_text("https://ex.com:8443/@alice/repo?t=1#f") == "https://ex.com:8443/@alice/repo"
+    assert afe._sanitize_error_text("a\u2029b\ud800c") == "a b c"
+
+    with pytest.raises(afe.FleetExecError) as ei_bs:
+        afe._expand_user_path("~/\\etc/passwd", label="test")
+    assert ei_bs.value.code == "INVALID_PATH"
+
+    for bad_json in ['"\\ud800"', '{"a":"\\ud800"}', '{"\\ud800":"a"}', '["\\udfff"]']:
+        with pytest.raises(ValueError, match="lone surrogate"):
+            afe._loads_strict_json(bad_json)
+    assert afe._loads_strict_json('"\\ud83d\\ude00"') == "\U0001f600"
+
+    sample = tmp_path / "sample.txt"
+    sample.write_text("ok", encoding="utf-8")
+    bad_max_values: list[Any] = [True, False, -1, 1.5]
+    for bad_max in bad_max_values:
+        with pytest.raises(ValueError, match="non-negative int"):
+            afe._loads_strict_json("{}", max_bytes=bad_max)
+        with pytest.raises(ValueError, match="non-negative int"):
+            afe._read_regular_file_bytes(sample, max_bytes=bad_max)
