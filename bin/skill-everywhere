@@ -127,7 +127,29 @@ fi
 priv_root="${SKILL_EVERYWHERE_PRIVATE:-$default_priv_root}"
 site_root="${SKILL_EVERYWHERE_SITE:-$default_site_root}"
 handqa_root="${SKILL_EVERYWHERE_HANDQA:-$HOME/src/handqa/skills}"
-secretspec_root="${SKILL_EVERYWHERE_SECRETSPEC:-$HOME/src/sudo-secretspec/skills}"
+# Client binary lookup. Tests set SKILL_EVERYWHERE_BIN_DIR to an isolated dir of stub binaries
+# instead of rewriting PATH (docs/code-review.md rule 2: never strip/reorder PATH in tests).
+# When SKILL_EVERYWHERE_BIN_DIR is set (even empty), it is authoritative and never falls back to PATH.
+resolve_cli() {
+  if [[ -n ${SKILL_EVERYWHERE_BIN_DIR+x} ]]; then
+    [[ -n $SKILL_EVERYWHERE_BIN_DIR && -f $SKILL_EVERYWHERE_BIN_DIR/$1 && -x $SKILL_EVERYWHERE_BIN_DIR/$1 ]] || return 1
+    printf '%s\n' "$SKILL_EVERYWHERE_BIN_DIR/$1"
+    return 0
+  fi
+  command -v "$1"
+}
+secretspec_checkout="$HOME/src/sudo-secretspec/skills"
+secretspec_root="${SKILL_EVERYWHERE_SECRETSPEC:-$secretspec_checkout}"
+secretspec_binary="$(resolve_cli sudo-secretspec || true)"
+if [[ -z ${SKILL_EVERYWHERE_SECRETSPEC+x} && ! -d $secretspec_checkout && -x $secretspec_binary ]]; then
+  secretspec_real="$(grealpath -e -- "$secretspec_binary" 2>/dev/null || true)"
+  if [[ $secretspec_real == */bin/sudo-secretspec ]]; then
+    packaged_skills="${secretspec_real%/bin/sudo-secretspec}/share/sudo-secretspec/skills"
+    if [[ -f $packaged_skills/sudo-secretspec/SKILL.md ]]; then
+      secretspec_root="$packaged_skills"
+    fi
+  fi
+fi
 chrome_root="${SKILL_EVERYWHERE_CHROME:-$HOME/src/chrome-use/skill-data}"
 
 _is_valid_tendcf_slug() {
@@ -172,7 +194,7 @@ _is_valid_site_skills_root() {
 }
 
 # Managed per-entry provenance ledger (Round 4 MEDIUM #2, 2026-11-24): tracks exact individual
-# site/private skill links (`link\t<dest>\t<target>`) and Grok Bot copies (`copy\t<dest>\t<source>`)
+# site/private and sudo-secretspec skill links (`link\t<dest>\t<target>`) and Grok Bot copies (`copy\t<dest>\t<source>`)
 # actually installed by `skill-everywhere` itself. Never written in `--check` or `--dry-run`, and
 # never populated by ADE-only or unrelated runs, so manually installed symlinks — even under a
 # previously selected site root or another valid inactive site — are never replaced or deleted.
@@ -194,6 +216,14 @@ fi
 _is_site_or_priv_src() {
   local s=$1
   [[ $s == "$priv_root"/* || $s == "$site_root"/* ]]
+}
+_record_skill_link() {
+  local dest=$1 src=$2
+  if _is_site_or_priv_src "$src" || [[ $src == "$secretspec_root"/* ]]; then
+    _ledger_set_entry link "$dest" "$src"
+  else
+    _ledger_del_entry link "$dest"
+  fi
 }
 _is_canonical_legacy_link() {
   local tgt=$1 sname=$2 base rbase
@@ -315,8 +345,19 @@ while [[ ${1:-} == -* ]]; do
   esac
   shift
 done
+rc=0
 if ((all)); then
   [[ $# == 0 && $mode != remove ]] || { echo 'error: --all accepts no names and cannot be used with --remove' >&2; exit 2; }
+  if [[ $mode == check ]]; then
+    if [[ -z ${SKILL_EVERYWHERE_SECRETSPEC+x} && $secretspec_root != "$secretspec_checkout" ]]; then
+      printf 'warning: skill root %s does not exist; checking installed skills from %s\n' \
+        "$secretspec_checkout" "$secretspec_root" >&2
+    fi
+    if [[ -x $secretspec_binary && ! -f $secretspec_root/sudo-secretspec/SKILL.md ]]; then
+      printf 'error: sudo-secretspec is installed but its SKILL.md is missing under %s\n' "$secretspec_root" >&2
+      rc=1
+    fi
+  fi
   names=()
   for root in "$ade_root" "$priv_root" "$site_root" "$handqa_root" "$secretspec_root" "$chrome_root"; do
     if [[ ! -d $root ]]; then
@@ -333,6 +374,7 @@ if ((all)); then
       [[ " ${names[*]:-} " == *" $name "* ]] || names+=("$name")
     done
   done
+  if ((rc && ${#names[@]} == 0)); then exit "$rc"; fi
   ((${#names[@]})) || { echo "error: no readable shared SKILL.md files under $ade_root, $priv_root, $site_root, $handqa_root, $secretspec_root or $chrome_root" >&2; exit 2; }
   set -- "${names[@]}"
 fi
@@ -340,17 +382,6 @@ fi
 only="${SKILL_EVERYWHERE_ONLY:-}"
 no_copy=0; [[ -z ${SKILL_EVERYWHERE_NO_COPY:-} ]] || no_copy=1
 wanted() { [[ -z $only || ",$only," == *",$1,"* ]]; }
-# Client binary lookup. Tests set SKILL_EVERYWHERE_BIN_DIR to an isolated dir of stub binaries
-# instead of rewriting PATH (docs/code-review.md rule 2: never strip/reorder PATH in tests).
-# When SKILL_EVERYWHERE_BIN_DIR is set (even empty), it is authoritative and never falls back to PATH.
-resolve_cli() {
-  if [[ -n ${SKILL_EVERYWHERE_BIN_DIR+x} ]]; then
-    [[ -n $SKILL_EVERYWHERE_BIN_DIR && -f $SKILL_EVERYWHERE_BIN_DIR/$1 && -x $SKILL_EVERYWHERE_BIN_DIR/$1 ]] || return 1
-    printf '%s\n' "$SKILL_EVERYWHERE_BIN_DIR/$1"
-    return 0
-  fi
-  command -v "$1"
-}
 has_cli() { resolve_cli "$1" >/dev/null 2>&1; }
 # Target availability for link/via targets. Most TUIs are detected by their CLI binary.
 # gemini (Antigravity under Paseo/macOS and Gemini CLI) reads ~/.gemini/skills even when
@@ -544,7 +575,6 @@ copy_target() {  # copy_target <dir>; uses $bin $name $src $mode $dry
   esac
 }
 
-rc=0
 for name in "$@"; do  # explicit names get the same check as --all names: `./graft` must not dodge the self-managed list
   [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "error: unsafe skill name: $name" >&2; exit 2; }
 done
@@ -664,7 +694,7 @@ for name in "$@"; do
         if [[ $state == missing ]]; then
           act "link $link" eval 'mkdir -p "$dir" && ln -s "$src" "$link"'
           if ((!dry)); then
-            _is_site_or_priv_src "$src" && _ledger_set_entry link "$link" "$src" || _ledger_del_entry link "$link"
+            _record_skill_link "$link" "$src"
             printf '  %-13s linked\n' "$bin"
           fi
         elif [[ $state == linked ]]; then
@@ -678,7 +708,7 @@ for name in "$@"; do
           # instead of replacing the link.
           act "relink $link direct" ln -sfn "$src" "$link"
           if ((!dry)); then
-            _is_site_or_priv_src "$src" && _ledger_set_entry link "$link" "$src" || _ledger_del_entry link "$link"
+            _record_skill_link "$link" "$src"
             printf '  %-13s relinked direct (was %s)\n' "$bin" "$state"
           fi
         elif [[ $state == dangling\ * || $state == migrating\ * ]]; then
@@ -688,7 +718,7 @@ for name in "$@"; do
           # cleanly on root transitions (2026-11-24, queue #123).
           act "relink $link" ln -sfn "$src" "$link"
           if ((!dry)); then
-            _is_site_or_priv_src "$src" && _ledger_set_entry link "$link" "$src" || _ledger_del_entry link "$link"
+            _record_skill_link "$link" "$src"
             printf '  %-13s relinked (was %s)\n' "$bin" "$state"
           fi
         elif ((third_party)) && [[ $state == "real dir/file (not ours)" ]]; then
