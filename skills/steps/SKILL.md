@@ -290,8 +290,9 @@ The card has no header chip, no per-option description, no `helpText` and no
       types `stop`. `multiSelect: false`. One question per widget, never two.
 3. **The widget ends the turn.** His pick (or typed text) arrives as his next
    message. Act on it (section 3), then send the next item's text and widget.
-4. **A dismissed widget is a decline.** Record the item as skipped (or left
-   open) and move on; do not re-ask it in this walk.
+4. **A dismissed widget is not a decision.** Leave the item pending. Do not
+   immediately re-ask it in the same turn. When the operator asks for `/steps`
+   or a picklist again, present the chooser for that pending item.
 5. **Grok Bot's own rules still bind.** Small picked items are done before the
    next question (section 3.1), but pushing, sending, posting and merging still
    need his explicit OK: an option he picks counts only if its label names that
