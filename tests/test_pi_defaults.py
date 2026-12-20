@@ -24,6 +24,10 @@ def reading(left):
 
 @pytest.fixture(autouse=True)
 def isolate(monkeypatch, tmp_path):
+    def offline(*_args, **_kwargs):
+        raise defaults.ade_coord.CoordinationError("BROKER_UNAVAILABLE")
+
+    monkeypatch.setattr(defaults.ade_coord, "call", offline)
     monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(tmp_path / "blocks.json"))
     monkeypatch.setattr(router, "AIUSE_CONFIG", tmp_path / "no-config.toml")
     monkeypatch.setattr(router, "paseo_providers", lambda: {"pi", "claude", "codex", "cursor"})
@@ -388,3 +392,215 @@ def test_invalid_cap_ttl_warns_without_activating_latch(monkeypatch, caplog):
     assert defaults.agent_cap('402 {"error":{"type":"billing_error","message":"Out of credits"}}',
                               "cursor/example", None, use_observation_time=True) == (None, None)
     assert "routing.pi_last_error.latch_ttl_seconds must be an integer" in caplog.text
+
+
+def test_confirmed_cap_publishes_exact_account_and_expiry_with_cas_retry(monkeypatch):
+    namespace = "opencode-go-dclark"
+    model = f"{namespace}/example"
+    another = {"reason": "quota", "at": "2026-12-20T14:00:00+00:00"}
+    state = {"key": defaults.FLEET_LATCH_KEY, "seq": 0, "record": None}
+    conflict = True
+
+    def fake_coord(command, request):
+        nonlocal conflict
+        assert request["key"] == defaults.FLEET_LATCH_KEY
+        if command == "fleet state get":
+            return state.copy()
+        assert command == "fleet state cas"
+        assert request["expected_seq"] == state["seq"]
+        if conflict:
+            conflict = False
+            state.update(seq=1, record={"schema_version": 1, "blocked": {namespace: another}})
+            raise defaults.ade_coord.FleetConflict(state.copy())
+        state.update(seq=2, record=request["record"])
+        return state.copy()
+
+    monkeypatch.setattr(defaults.ade_coord, "call", fake_coord)
+    observed = datetime.now(timezone.utc).replace(microsecond=0)
+    reset = observed + timedelta(days=1)
+    raw = SPEND_CAP.replace("2027-01-01 at 00:00", f"{reset:%Y-%m-%d at %H:%M}")
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "updatedAt": observed.isoformat(),
+                "model": ANTHROPIC_MODEL, "lastError": raw}
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["fleet_published"]
+    seq, records = defaults.fleet_latch_records()
+    assert seq == 2
+    assert records[namespace] == another
+    assert records["anthropic"]["at"] == observed.isoformat()
+    assert records["anthropic"]["until"] == reset.replace(second=0).isoformat()
+    assert defaults.latch_from_snapshot(snapshot | {
+        "model": model, "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}',
+    }, "worker", dry_run=False)["service"] == namespace
+    assert defaults.fleet_latch_records() == (seq, records)
+
+
+def test_mixed_latches_preserve_good_rows_and_isolate_invalid_keys(monkeypatch):
+    valid = {"reason": "quota", "at": datetime.now(timezone.utc).isoformat()}
+    initial = {"anthropic": valid | {"extra": "drop"}, "cursor": {"reason": ["invalid"]},
+               "another-host-pool": valid}
+    records, uncertain, unknown = defaults.parse_latches(initial)
+    assert records == {"anthropic": valid}
+    assert uncertain == {"cursor"}
+    assert unknown == 1
+
+    def fake_coord(command, request):
+        if command == "fleet state get":
+            return {"key": defaults.FLEET_LATCH_KEY, "seq": 5,
+                    "record": {"schema_version": 1, "blocked": initial}}
+        assert command == "fleet state cas"
+        assert request["expected_seq"] == 5
+        saved = request["record"]["blocked"]
+        assert saved == initial | {"zai": valid}
+        assert saved["anthropic"]["extra"] == "drop"
+        return {"key": defaults.FLEET_LATCH_KEY, "seq": 6}
+
+    monkeypatch.setattr(defaults.ade_coord, "call", fake_coord)
+    assert defaults.publish_latch_records({"zai": valid | {"extra": "drop"}})
+    assert not defaults.publish_latch_records({"another-host-pool": valid})
+
+
+def test_missing_timestamp_is_for_current_error_only_and_cannot_cross_clear():
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
+    start = datetime.now(timezone.utc)
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False,
+                                        allow_observation_time=False)["outcome"] == "no_cap"
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
+    record = defaults.local_latch_records()["cursor"]
+    assert start <= defaults.latch_time(record["at"]) <= datetime.now(timezone.utc)
+    assert defaults.latch_time(record["until"]) > defaults.latch_time(record["at"])
+    defaults.update_block("cursor", None)
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "no_cap"
+    assert defaults.local_latch_records() == {}
+
+
+def test_active_latch_publishes_the_stored_expiry_not_a_later_observation(monkeypatch):
+    observed = datetime.now(timezone.utc).replace(microsecond=0)
+    local_until = observed + timedelta(hours=1)
+    defaults.update_block("anthropic", "billing", until=local_until, observed_at=observed)
+    state = {"key": defaults.FLEET_LATCH_KEY, "seq": 3, "record": {"schema_version": 1, "blocked": {}}}
+
+    def fake_coord(command, request):
+        assert request["key"] == defaults.FLEET_LATCH_KEY
+        if command == "fleet state get":
+            return state.copy()
+        assert command == "fleet state cas"
+        state.update(seq=4, record=request["record"])
+        return state.copy()
+
+    monkeypatch.setattr(defaults.ade_coord, "call", fake_coord)
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": ANTHROPIC_MODEL,
+                "updatedAt": observed.isoformat(), "lastError": SPEND_CAP}
+    result = defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)
+    assert result["outcome"] == "latched"
+    assert result["fleet_published"] is True
+    published = defaults.fleet_latch_records()[1]["anthropic"]
+    assert published["until"] == local_until.isoformat()
+    assert published["until"] != "2027-01-01T00:00:00+00:00"
+    assert defaults.local_latch_records()["anthropic"] == published
+
+
+def test_inferred_observation_relatches_after_ttl_while_cutoff_remains(monkeypatch):
+    start = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    policy = dict(router.POLICY["routing"], pi_last_error={"latch_ttl_seconds": 60})
+    monkeypatch.setitem(router.POLICY, "routing", policy)
+
+    class Clock(datetime):
+        current = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    monkeypatch.setattr(defaults, "datetime", Clock)
+    defaults.update_block("cursor", "quota")
+    defaults.update_block("cursor", None)
+    path = router.pi_block_state_path()
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
+    Clock.current = start + timedelta(seconds=60)
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "no_cap"
+    assert "cursor" in json.loads(path.read_text())["cleared"]
+    Clock.current = start + timedelta(seconds=61)
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
+    saved = json.loads(path.read_text())
+    assert saved["cleared"]["cursor"] == start.isoformat()
+    assert saved["blocked"]["cursor"]["reason"] == "billing"
+
+
+def test_pre_clear_stated_reset_cannot_relatch_after_the_ttl(monkeypatch):
+    start = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    policy = dict(router.POLICY["routing"], pi_last_error={"latch_ttl_seconds": 60})
+    monkeypatch.setitem(router.POLICY, "routing", policy)
+
+    class Clock(datetime):
+        current = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    monkeypatch.setattr(defaults, "datetime", Clock)
+    defaults.update_block("anthropic", None)
+    path = router.pi_block_state_path()
+    before = path.read_bytes()
+    snapshot = {"id": "worker", "provider": "pi", "status": "idle", "model": ANTHROPIC_MODEL,
+                "updatedAt": (start - timedelta(seconds=1)).isoformat(), "lastError": SPEND_CAP}
+    Clock.current = start + timedelta(minutes=61)
+    result = defaults.latch_from_snapshot(snapshot, "worker", dry_run=False, allow_idle=True)
+    assert result["outcome"] == "no_cap"
+    assert path.read_bytes() == before
+    assert "anthropic" not in defaults.local_latch_records()
+
+
+def test_stated_reset_is_clamped_to_the_horizon():
+    observed = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    raw = SPEND_CAP.replace("2027-01-01", "2028-06-01")
+    reason, until = defaults.agent_cap(raw, ANTHROPIC_MODEL, observed.isoformat())
+    assert reason == "billing"
+    assert until == observed + defaults.STATED_RESET_HORIZON
+
+
+def test_cutoff_is_pruned_only_after_the_stated_reset_horizon(monkeypatch):
+    start = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    policy = dict(router.POLICY["routing"], pi_last_error={"latch_ttl_seconds": 60})
+    monkeypatch.setitem(router.POLICY, "routing", policy)
+
+    class Clock(datetime):
+        current = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    monkeypatch.setattr(defaults, "datetime", Clock)
+    defaults.update_block("cursor", None)
+    path = router.pi_block_state_path()
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
+    Clock.current = start + defaults.STATED_RESET_HORIZON
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
+    assert "cursor" in json.loads(path.read_text())["cleared"]
+    Clock.current = start + defaults.STATED_RESET_HORIZON + timedelta(seconds=1)
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
+    assert "cursor" not in json.loads(path.read_text()).get("cleared", {})
+
+
+def test_non_object_block_state_raises_value_error():
+    path = router.pi_block_state_path()
+    path.write_text("[]\n")
+    with pytest.raises(ValueError, match="invalid Pi latch state"):
+        defaults.read_block_state(path)
+    assert path.read_text() == "[]\n"
+
+
+def test_corrupt_clear_is_not_a_missing_cutoff():
+    path = router.pi_block_state_path()
+    payload = {"schema_version": 1, "blocked": {}, "cleared": {"cursor": 1}}
+    path.write_text(json.dumps(payload) + "\n")
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
+    with pytest.raises(ValueError, match="invalid Pi latch state"):
+        defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)
+    with pytest.raises(ValueError, match="invalid Pi latch state"):
+        defaults.update_block("cursor", "quota")
+    assert path.read_text() == json.dumps(payload) + "\n"

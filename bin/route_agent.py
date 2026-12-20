@@ -944,12 +944,12 @@ def pi_blocked_services() -> set[str]:
     except (OSError, ValueError):
         return pi_services
     if (not isinstance(data, dict) or data.get("schema_version") != 1
-            or not isinstance(data.get("blocked"), dict)
-            or any(not isinstance(k, str) or not isinstance(v, dict)
-                   or v.get("reason") not in ("quota", "billing")
-                   for k, v in data["blocked"].items())):
+            or not isinstance(data.get("blocked"), dict)):
         return pi_services
-    return {key for key, record in data["blocked"].items() if pi_latch_active(record)}
+    return {key for key, record in data["blocked"].items()
+            if key in pi_services and (not isinstance(record, dict)
+                                       or record.get("reason") not in ("quota", "billing")
+                                       or pi_latch_active(record))}
 
 
 def pi_acceptance_path() -> Path:

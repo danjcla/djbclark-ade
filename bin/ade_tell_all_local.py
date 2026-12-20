@@ -11,6 +11,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
+from functools import cached_property
 from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime
 import hashlib
@@ -24,11 +25,14 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 import time
 import uuid
 from urllib.parse import urlsplit
 
 import ade_coord
+import ade_fleet_config
+from ade_gh_app_token import GhAppTokenError, ss_get_secret_bytes
 from ade_fleet_router import local_host_name
 import ade_lead_of
 import ade_host_parity
@@ -45,6 +49,7 @@ from paseo_identity import PaseoIdentityAmbiguousError, resolve_paseo_agent_id
 LATEST = "latest.json"
 STATE_ENV = "ADE_TELL_ALL_LOCAL_STATE"
 IDLE_DELAY_SECONDS = 10.0
+QUOTA_READ_LOCK = Lock()
 DANN_HOSTS = {"dann", "techno-euphora"}
 PLAN_COMMAND = re.compile(r"^[/\$](loose|steps)(?=\s|$)", re.IGNORECASE)
 ACTIVE = {"running", "starting", "initializing"}
@@ -767,12 +772,14 @@ def send_environment(caller):
 
 
 def queue_message(client, target, prompt, env):
-    host = getattr(client, "endpoint", None)
-    if host is None:
+    if isinstance(client, RemoteIdleClient):
+        route = ["send", "--server", client.server]
+    else:
         daemon_target = client.target
         host = daemon_target.socket_path if daemon_target.kind == "unix" else daemon_target.host_header
+        route = ["--host", host, "send"]
     try:
-        argv = ["paseo", "--host", host, "send", "--no-wait", "--json", "--behavior", "queue", target, "--prompt", prompt]
+        argv = ["paseo", *route, "--no-wait", "--json", "--behavior", "queue", target, "--prompt", prompt]
         result = subprocess.run(
             argv,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -817,61 +824,108 @@ def paseo_json(*args, env, allow_status_handshake=False):
 
 
 class RemoteIdleClient:
-    """Read through Paseo's registered endpoint using the normal CLI auth."""
+    """Use the local daemon's authenticated registered-host link for remote reads."""
 
-    def __init__(self, server, endpoint, env):
+    def __init__(self, server, endpoint, env, fleet_host=None):
         self.server = server
         self.endpoint = endpoint
         self.env = env
+        self.fleet_host = fleet_host
 
-    def _read(self, *args):
-        return paseo_json("--host", self.endpoint, *args, env=self.env)
+    @contextmanager
+    def connect(self):
+        with PaseoClient(env=self.env, timeout=10).websocket() as root:
+            with root.routed(self.server) as remote:
+                if remote.server_info.get("serverId") != self.server:
+                    raise DaemonError("live endpoint does not match its registered server ID")
+                yield remote
 
     def verify_server(self):
-        observed = paseo_json("--host", self.endpoint, "daemon", "status",
-                              env=self.env, allow_status_handshake=True)
-        if (not isinstance(observed, dict) or observed.get("connectedDaemon") != "reachable"
-                or observed.get("serverId") != self.server):
-            raise DaemonError("live endpoint does not match its registered server ID")
-
-    def _rows(self, *args):
-        rows = self._read(*args)
-        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise DaemonError("Paseo remote inventory is not a row list")
-        return rows
+        for attempt in range(2):
+            try:
+                with self.connect():
+                    return
+            except (TimeoutError, DaemonError) as exc:
+                if not isinstance(exc, TimeoutError) and not str(exc).endswith("timed out"):
+                    raise
+                if attempt:
+                    raise DaemonError("registered host verification timed out after two attempts") from None
+                time.sleep(0.25)
 
     def list_agents(self, **_kwargs):
-        return self._rows("ls", "-g", "--background")
+        with self.connect() as remote:
+            return remote.fetch_agents(include_background=True, include_archived=False)
 
     def list_workspaces(self, **_kwargs):
-        return self._rows("workspace", "ls")
+        with self.connect() as remote:
+            return remote.fetch_workspaces(include_background=True)
 
     def list_pending_permissions(self):
-        return self._rows("permit", "ls")
+        with self.connect() as remote:
+            return remote.list_pending_permissions()
 
     def inspect_agent(self, ident, *, cli_shape=True):
-        info = self._read("agent", "inspect", ident)
-        if not isinstance(info, dict) or agent_id(info.get("Id")) != ident or info.get("Archived") is not False:
+        with self.connect() as remote:
+            info = remote.fetch_agent(ident)
+        if agent_id(info.get("id")) != ident or info.get("archivedAt") is not None:
             raise DaemonError("Remote agent could not be verified unarchived")
-        if cli_shape:
-            return info
-        # CLI inspect on older boxes omits labels. Refresh the summary instead of
-        # trusting the sweep's initial inventory for ownership or helper checks.
-        row = next((r for r in self.list_agents() if agent_id(r.get("id")) == ident), None)
-        if row is None or row.get("status") != "idle":
-            raise DaemonError("Remote agent is no longer listed idle")
-        return row | {"status": info.get("Status"), "archivedAt": info.get("ArchivedAt"),
-                      "pendingPermissions": info.get("PendingPermissions"),
-                      "parentAgentId": info.get("ParentAgentId")}
+        return snapshot_to_inspect_dict(info) if cli_shape else info
 
     def iter_agent_timeline_pages(self, ident, *, limit):
-        result = self._read("agent", "logs", ident, "--tail", str(max(limit, 100)))
-        if not isinstance(result, dict) or result.get("agentId") != ident or not isinstance(result.get("items"), list):
-            raise DaemonError("Remote timeline is unavailable")
-        yield result["items"], None, None
+        with self.connect() as remote:
+            yield from remote.iter_agent_timeline_pages(ident, limit=limit)
 
     def get_agent_activity(self, ident, *, limit):
         return {}
+
+    def list_models(self, provider):
+        with self.connect() as remote:
+            reply, _ = remote.rpc({"type": "list_provider_models_request", "provider": provider},
+                                  expected_type="list_provider_models_response")
+        models = reply.get("models")
+        if reply.get("provider") != provider or reply.get("error") or not isinstance(models, list):
+            raise DaemonError("Remote provider catalog unavailable")
+        return models
+
+    def local_latch_records(self):
+        host = self.fleet_host
+        if host is None or not host.ssh_alias:
+            return None
+        # The SSH alias comes from the operator's fleet inventory, keyed by server ID.
+        # The fixed command verifies the default Paseo profile before reading latch state.
+        command = 'cat "$HOME/.paseo/server-id" && "$HOME/src/djbclark-ade/bin/pi-default" --list-local-blocks'
+        try:
+            result = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                 "-o", "ConnectTimeout=3", "--", host.ssh_alias, command],
+                capture_output=True, text=True, timeout=6, check=False,
+            )
+            observed, _, payload = result.stdout.partition("\n")
+            if result.returncode or observed != self.server:
+                return None
+            view = json.loads(payload)
+            if (isinstance(view, dict) and view.get("schema_version") == 1
+                    and isinstance(view.get("blocked"), dict)):
+                return view["blocked"]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return None
+
+    def model_environment(self):
+        # The model helper takes a direct endpoint. Never send the coordinator's
+        # ambient daemon password to it. Scope the managed secret to its known WSS URL.
+        env = self.env.copy()
+        env.pop("PASEO_PASSWORD", None)
+        endpoint = urlsplit(self.endpoint)
+        if (endpoint.scheme == "wss" and endpoint.hostname == "bigmac.greyhound-sidemirror.ts.net"
+                and endpoint.port in {None, 443, 7263}):
+            try:
+                env["PASEO_PASSWORD"] = ss_get_secret_bytes(
+                    "PASEO_BIGMAC_DAEMON_PASSWORD", reason="Authenticate remote Paseo model switch",
+                ).decode("utf-8")
+            except (GhAppTokenError, UnicodeError):
+                return None
+        return env
 
 
 def connected_idle_hosts(env):
@@ -889,7 +943,7 @@ def connected_endpoint(value):
         url = urlsplit(value)
         if url.scheme not in {"ws", "wss", "tcp", "ssh"} or not url.hostname:
             return None
-        if url.password or url.query or url.fragment:
+        if url.password or (url.username and url.scheme != "ssh") or url.query or url.fragment:
             return None
         return value
     except ValueError:
@@ -1853,16 +1907,13 @@ def sweep_account_reading(info, service, account):
     return readings.get(account) or readings.get(label) or {}
 
 
-def quota_reason(provider, model, quota, latches, *, repo=None, error=None, updated_at=None, elapsed=0.0):
+def quota_reason(provider, model, quota, latches, *, repo=None, cap=None, require_reading=False, elapsed=0.0):
     service, account, key = quota_pool(provider, model)
     if not key:
         return "quota-unknown"
-    if service in latches or key in latches:
-        return "latched"
-    if error is not None:
-        reason, _ = pi_defaults.agent_cap(error, model, updated_at)
-        if reason is not None:
-            return reason
+    blocked = "latched" if service in latches or key in latches else cap
+    if blocked and not require_reading:
+        return blocked
     info = quota.get(service) or quota.get(router.PI_ACCOUNT_POOLS.get(service)) or {}
     if account is not None:
         if info.get("excluded"):
@@ -1873,7 +1924,7 @@ def quota_reason(provider, model, quota, latches, *, repo=None, error=None, upda
     if age is None or age + elapsed > router.STALE_SOFT or left is None:
         return "quota-unknown"
     if left == 0:
-        return "exhausted"
+        return blocked or "exhausted"
     if service.startswith("claude") and "fable" in model.lower():
         cap = router._pct((info.get("sublimits") or {}).get("fable"))
         cap_age = router._clean_age((info.get("sublimit_ages") or {}).get("fable"))
@@ -1882,6 +1933,8 @@ def quota_reason(provider, model, quota, latches, *, repo=None, error=None, upda
         left = min(left, cap)
         if left == 0:
             return "exhausted"
+    if blocked:
+        return blocked
     if router.plenty_remaining(info) is None:
         return "quota-unknown"
     scope = router.REPO_SCOPED.get(service)
@@ -1969,6 +2022,8 @@ class Monitor:
         self.quota_checks = {}
         self.quota_switches = []
         self.closed_depleted = {}
+        self.skipped_latch_rows = 0
+        self.unknown_latch_rows = 0
         self.switched_deliveries = {}
         self._host_quota = None
         self._quota_read_at = None
@@ -1979,46 +2034,121 @@ class Monitor:
                 and LOOSE_COMMAND.match(self.args.message or ""))
 
     def host_quota(self):
-        # The remote endpoint provides daemon RPC only. Its account quota and
-        # latch file cannot be inferred from this machine's readings.
         if self.remote:
-            return {}
+            with QUOTA_READ_LOCK:
+                self._quota_read_at = self.clock()
+                return router.load_snapshot(bypass_memo=True)[0]
         if self._host_quota is None:
-            self._quota_read_at = self.clock()
-            self._host_quota = router.load_snapshot(bypass_memo=True)[0]
+            with QUOTA_READ_LOCK:
+                self._quota_read_at = self.clock()
+                self._host_quota = router.load_snapshot(bypass_memo=True)[0]
         return self._host_quota
 
     def quota_elapsed(self):
         return max(0.0, self.clock() - self._quota_read_at) if self._quota_read_at is not None else 0.0
 
+    @cached_property
+    def target_latch_records(self):
+        return self.client.local_latch_records() if self.remote else {}
+
+    @cached_property
+    def external_latch_view(self):
+        try:
+            _, fleet = pi_defaults.fleet_latch_records()
+        except (ade_coord.CoordinationError, OSError, ValueError):
+            fleet = None
+        target = self.target_latch_records
+        if self.remote and fleet is None and target is None:
+            return None
+        active, skipped, unknown = set(), 0, 0
+        for source in (fleet, target):
+            records, uncertain, unknown_keys = pi_defaults.parse_latches(source or {})
+            active.update(uncertain)
+            active.update(key for key, record in records.items() if router.pi_latch_active(record))
+            skipped += len(uncertain)
+            unknown += unknown_keys
+        return active, skipped, unknown
+
+    def host_latches(self):
+        view = self.external_latch_view
+        if view is None:
+            return None
+        # A concurrent monitor can discover a cap during this pass. Its local
+        # latch must apply to the next send without repeating the remote reads.
+        active, skipped, unknown = view
+        local = router.pi_blocked_services()
+        try:
+            records, uncertain, unknown_keys = pi_defaults.parse_latches(pi_defaults.local_latch_records())
+        except (OSError, ValueError):
+            records, uncertain, unknown_keys = {}, set(), 0
+        self.skipped_latch_rows = skipped + len(uncertain)
+        self.unknown_latch_rows = unknown + unknown_keys
+        return active | local | uncertain | {key for key, record in records.items() if router.pi_latch_active(record)}
+
     def model_command(self, *args):
         argv = [str(Path(__file__).with_name("paseo-set-model")), *args]
+        env = self.env
         if self.remote:
-            argv.extend(("--host", self.client.endpoint))
-        return subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=15, check=False)
+            endpoint = ade_send_guard.cli_endpoint(self.client.endpoint)
+            env = self.client.model_environment() if endpoint else None
+            if env is None:
+                raise OSError("remote model endpoint authentication unavailable")
+            status = paseo_json("--host", endpoint, "daemon", "status", env=env, allow_status_handshake=True)
+            if (not isinstance(status, dict) or status.get("connectedDaemon") != "reachable"
+                    or status.get("serverId") != self.server):
+                raise OSError("remote model endpoint identity could not be verified")
+            argv.extend(("--host", endpoint))
+        return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=20, check=False)
+
+    def sweep_repo(self, cwd, labels):
+        if not self.remote:
+            return router.repo_of(cwd) if cwd else None
+        if isinstance(cwd, str) and any(
+                part == "techno-euphora" or part.startswith("techno-euphora-") for part in Path(cwd).parts):
+            return "techno-euphora"
+        repo = labels.get("ade.repo")
+        return repo.casefold() if isinstance(repo, str) else None
+
+    def skip_dann(self, labels, repo):
+        own_sweep = not self.remote and local_host_name().casefold() in DANN_HOSTS
+        return not own_sweep and (bool(labels_dann_role(labels)) or repo == "techno-euphora")
 
     def quota_prepare(self, target, info, *, dry_run=False, failed=None, excluded=frozenset()):
         labels = _row_labels(info)
         cwd = info.get("cwd")
-        repo = router.repo_of(cwd) if not self.remote and cwd else None
-        own_dann_sweep = not self.remote and local_host_name().casefold() in DANN_HOSTS
-        if not own_dann_sweep and (labels_dann_role(labels) or repo == "techno-euphora"):
+        repo = self.sweep_repo(cwd, labels)
+        if self.skip_dann(labels, repo):
             self.quota_checks[target] = {"id": target, "reason": "Dann runs its own sweeps"}
             return False, None
         model, provider = sweep_model(info), info.get("provider", "")
         role = "techno-euphora-lead" if repo == "techno-euphora" else labels.get("ade.role")
         quota = self.host_quota()
-        latches = set() if self.remote else router.pi_blocked_services()
-        reason = ("host-quota-latch-unverified" if self.remote else
-                  quota_reason(provider, model, quota, latches, repo=repo, error=info.get("lastError"),
-                               updated_at=info.get("updatedAt"), elapsed=self.quota_elapsed()))
-        check = {"id": target, "pool": quota_pool(provider, model)[2], "reason": reason}
+        pi = provider == "pi"
+        latches = self.host_latches() if pi else set()
+        cap = None
+        check = {"id": target, "pool": quota_pool(provider, model)[2]}
         self.quota_checks[target] = check
+        if pi and failed is None and info.get("lastError"):
+            try:
+                outcome = pi_defaults.latch_from_snapshot(
+                    dict(info, model=model), target, dry_run=dry_run, allow_idle=True)
+            except (OSError, ValueError):
+                check.update(reason="latch-state-unavailable", outcome="could not evaluate observed cap")
+                return False, None
+            if outcome["outcome"] in {"would_latch", "latched"}:
+                cap = outcome["reason"]
+                excluded = excluded | {outcome["service"]}
+                if outcome["outcome"] == "latched":
+                    check["fleet_latch_published"] = outcome["fleet_published"]
+        reason = ("host-quota-latch-unverified" if latches is None else
+                  quota_reason(provider, model, quota, latches, repo=repo, cap=cap,
+                               require_reading=self.remote and pi, elapsed=self.quota_elapsed()))
+        check["reason"] = reason
         if reason == "healthy" and failed is None:
             return True, None
         if reason in {"quota-unknown", "host-quota-latch-unverified"}:
             check["outcome"] = "quota not checked"
-            return failed is None, None
+            return (not self.remote or not pi) and failed is None, None
         if provider != "pi":
             if reason == "below-floor":
                 check["outcome"] = "native-provider: below dispatch floor with quota remaining"
@@ -2028,15 +2158,6 @@ class Monitor:
         blocked = latches | excluded
         if failed:
             blocked.add(failed)
-        elif not dry_run and reason in {"quota", "billing"}:
-            try:
-                outcome = pi_defaults.latch_from_snapshot(
-                    dict(info, model=model), target, dry_run=False, allow_idle=True)
-            except (OSError, ValueError):
-                check["outcome"] = "confirmed cap but latch write failed"
-                return False, None
-            if outcome["outcome"] == "latched":
-                blocked.add(outcome["service"])
         try:
             catalog = [row.get("id") for row in self.client.list_models("pi") if isinstance(row, dict)]
             replacement = choose_sweep_model(model, catalog, quota, blocked, repo, role,
@@ -2051,22 +2172,22 @@ class Monitor:
             return False, None
         fresh, _, _ = self._final_eligibility_check(
             target, self.args.non_worker, allow_error=failed is not None)
-        if fresh is None or fresh.get("provider") != provider or sweep_model(fresh) != model:
+        current_latches = self.host_latches()
+        if (fresh is None or fresh.get("provider") != provider or sweep_model(fresh) != model
+                or fresh.get("cwd") != cwd or _row_labels(fresh) != labels or current_latches is None):
             check["outcome"] = "eligibility changed before switch"
             return False, None
-        current_latches = router.pi_blocked_services()
         elapsed = self.quota_elapsed()
         current_reason = quota_reason(provider, model, quota, current_latches, repo=repo,
-                                      error=fresh.get("lastError"), updated_at=fresh.get("updatedAt"),
-                                      elapsed=elapsed)
+                                      require_reading=self.remote, elapsed=elapsed)
         if failed is None and current_reason in {"healthy", "quota-unknown"}:
             check["reason"] = current_reason
             check["outcome"] = "quota not checked" if current_reason == "quota-unknown" else "pool recovered"
-            return True, None
+            return current_reason == "healthy" or not self.remote, None
         if quota_reason("pi", replacement, quota, current_latches, repo=repo, elapsed=elapsed) != "healthy":
             check["outcome"] = "eligibility changed before switch"
             return failed is None and current_reason == "below-floor", None
-        event = {"id": target, "host": local_host_name(), "from": model,
+        event = {"id": target, "host": getattr(self, "host", local_host_name()), "from": model,
                  "to": replacement, "reason": reason, "readback_ok": False}
         self.quota_switches.append(event)
         try:
@@ -2079,14 +2200,19 @@ class Monitor:
                                     and view.get("archived") is False)
             if result.returncode == 0 and event["readback_ok"]:
                 return True, replacement
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (DaemonError, OSError, ValueError, subprocess.SubprocessError):
             pass
         check["outcome"] = "switch failed or readback did not match"
         return False, None
 
+    def replacement_unlatched(self, model):
+        latches = self.host_latches()
+        service, _, key = quota_pool("pi", model)
+        return latches is not None and service not in latches and key not in latches
+
     def retry_quota_cap(self, delivery):
         record = self.switched_deliveries.get(delivery.message_id)
-        if record is None or self.remote:
+        if record is None:
             return
         target = delivery.target
         if self.snapshot.status(target) != "error":
@@ -2102,17 +2228,21 @@ class Monitor:
             del self.switched_deliveries[delivery.message_id]
             return
         if outcome["outcome"] != "latched":
+            if outcome["outcome"] == "expired_cap":
+                del self.switched_deliveries[delivery.message_id]
             return
         del self.switched_deliveries[delivery.message_id]
         delivery.status = "quota-cap"
         if record.retried:
+            self.quota_checks[target]["fleet_latch_published"] = outcome["fleet_published"]
             self.quota_checks[target]["outcome"] = "fallback also capped and latched"
             return
         ready, replacement = self.quota_prepare(target, info, failed=outcome["service"], excluded=record.excluded)
+        self.quota_checks[target]["fleet_latch_published"] = outcome["fleet_published"]
         if not ready:
             return
         fresh, _, _ = self._final_eligibility_check(target, self.args.non_worker, allow_error=True)
-        if fresh is None or sweep_model(fresh) != replacement:
+        if fresh is None or sweep_model(fresh) != replacement or not self.replacement_unlatched(replacement):
             return
         message_id = str(uuid.uuid4())
         prompt = self.prompt(delivery.covered, message_id)
@@ -2122,12 +2252,13 @@ class Monitor:
         if status in {"queued", "sent", "completed"}:
             self.switched_deliveries[message_id] = QuotaDelivery(replacement, sent_after, record.excluded, retried=True)
 
-    def inspect_closed_quota(self, target, row, quota):
-        if self.remote or broadcast_exclusion_reason(target, row, self.assignments, self.args.non_worker):
+    def inspect_closed_quota(self, target, row, quota, latches):
+        if broadcast_exclusion_reason(target, row, self.assignments, self.args.non_worker):
             return
         model = sweep_model(row)
-        reason = quota_reason(row.get("provider", ""), model, quota, router.pi_blocked_services(),
-                              error=row.get("lastError"), updated_at=row.get("updatedAt"), elapsed=self.quota_elapsed())
+        provider = row.get("provider", "")
+        reason = quota_reason(provider, model, quota, latches if provider == "pi" else set(),
+                              elapsed=self.quota_elapsed())
         if reason not in {"healthy", "quota-unknown", "below-floor"}:
             self.closed_depleted[target] = {
                 "agent": self.snapshot.describe(target),
@@ -2194,6 +2325,9 @@ class Monitor:
                 self.record_skip(ident, f"vanished ({status})", status_override=status)
 
     def refresh(self):
+        self.__dict__.pop("target_latch_records", None)
+        self.__dict__.pop("external_latch_view", None)
+        self.skipped_latch_rows = self.unknown_latch_rows = 0
         if self.remote:
             self.client.verify_server()
         self.snapshot = Snapshot.read(self.client, self.server, self.caller)
@@ -2247,10 +2381,12 @@ class Monitor:
                             if ident != caller and (not scoped or ident in scope):
                                 self.required.add(ident)
                 closed = {ident for ident in scope if ident != caller and self.snapshot.status(ident) == "closed"}
-                if closed and self.quota_enabled() and not self.remote:
+                if closed and self.quota_enabled():
                     quota = self.host_quota()
+                    latches = (self.host_latches() if any(
+                        self.snapshot.agents[ident].get("provider") == "pi" for ident in closed) else set())
                     for ident in sorted(closed):
-                        self.inspect_closed_quota(ident, self.snapshot.agents[ident], quota)
+                        self.inspect_closed_quota(ident, self.snapshot.agents[ident], quota, latches or set())
                 for ident in sorted(scope):
                     if ident == caller or ident not in self.snapshot.agents:
                         continue
@@ -2373,7 +2509,7 @@ class Monitor:
     def _final_eligibility_check(self, target, non_worker, *, allow_running=False, allow_error=False):
         """Run fresh send-guard, inspect, worker, and permission checks before mutating/sending."""
         try:
-            location = {"remote_host": self.client.endpoint} if self.remote else {}
+            location = {"remote_server": self.server} if self.remote else {}
             decision = ade_send_guard.guard(target, env=self.env, source="tell-all-local", **location)
             guard_reason = clean(decision.reason)
             guard_unverified = (
@@ -2402,6 +2538,46 @@ class Monitor:
             return info, "", fresh_status
         except (DaemonError, ade_coord.CoordinationError, succession.SuccessionError, OSError):
             return None, "Paseo or ownership data unavailable during final send check", None
+
+    def has_pi_latch_targets(self):
+        return self.quota_enabled() and hasattr(self, "groups") and any(
+            row.get("provider") == "pi" and ident != self.caller
+            and (ident in self.groups or row.get("status") in {"error", "closed"})
+            and (not self.args.lead or ident in (self.initial_scope or ()))
+            and not broadcast_exclusion_reason(ident, row, self.assignments, self.args.non_worker)
+            for ident, row in self.snapshot.agents.items()
+        )
+
+    def publish_visible_caps(self):
+        if not self.has_pi_latch_targets():
+            return
+        if self.remote:
+            records = self.target_latch_records
+            if records:
+                valid, _, _ = pi_defaults.parse_latches(records)
+                pi_defaults.publish_latch_records(valid)
+        delivered = {delivery.target for delivery in self.deliveries}
+        for ident, row in self.snapshot.agents.items():
+            if (ident == self.caller or ident in delivered or row.get("status") != "error"
+                    or (self.args.lead and ident not in (self.initial_scope or ()))
+                    or row.get("provider") != "pi"
+                    or broadcast_exclusion_reason(ident, row, self.assignments, self.args.non_worker)):
+                continue
+            labels = _row_labels(row)
+            if self.skip_dann(labels, self.sweep_repo(row.get("cwd"), labels)):
+                continue
+            try:
+                fresh = self.client.inspect_agent(ident, cli_shape=False)
+                outcome = pi_defaults.latch_from_snapshot(
+                    dict(fresh, model=sweep_model(fresh)), ident, dry_run=False, allow_observation_time=False)
+            except (DaemonError, OSError, ValueError):
+                continue
+            if outcome["outcome"] == "latched":
+                self.quota_checks[ident] = {
+                    "id": ident, "pool": outcome["service"], "reason": "confirmed-cap",
+                    "outcome": ("fleet latch recorded" if outcome.get("fleet_published")
+                                else "local latch recorded; fleet publication unavailable"),
+                }
 
     def deliver(self):
         for delivery in list(self.deliveries):
@@ -2457,8 +2633,12 @@ class Monitor:
                     self._skip_waiting(target, waiting, self.quota_checks[target]["reason"])
                     continue
                 info, fail_reason, fresh_status = self._final_eligibility_check(target, non_worker)
-                if info is None or sweep_model(info) != (replacement or before):
-                    self._skip_waiting(target, waiting, fail_reason or "model changed before send",
+                sent_model = replacement or before
+                # Re-read after the inspect RPC. A parallel monitor can latch this pool while it is in flight.
+                if (info is None or sweep_model(info) != sent_model
+                        or ((replacement or info.get("provider") == "pi")
+                            and not self.replacement_unlatched(sent_model))):
+                    self._skip_waiting(target, waiting, fail_reason or "model or latch eligibility changed before send",
                                        status_override=fresh_status)
                     continue
             plan_mode_status = ""
@@ -2473,8 +2653,9 @@ class Monitor:
             sent_after = max(time.time(), agent_updated_epoch(info))
             status = queue_message(self.client, target, prompt, self.env)
             self.deliveries.append(Delivery(target, waiting | {target}, message_id, status, plan_mode_status))
-            if replacement and status in {"queued", "sent", "completed"}:
-                self.switched_deliveries[message_id] = QuotaDelivery(replacement, sent_after, frozenset({original_pool}))
+            if self.quota_enabled() and provider_value == "pi" and status in {"queued", "sent", "completed"}:
+                excluded = frozenset({original_pool}) if replacement else frozenset()
+                self.switched_deliveries[message_id] = QuotaDelivery(sweep_model(info), sent_after, excluded)
             sent_in_pass += 1
 
     def prompt(self, workers, message_id, *, plan_mode=False):
@@ -2555,6 +2736,8 @@ class Monitor:
                         self.quota_prepare(target, info, dry_run=True)
             payload["quota_checks"] = list(self.quota_checks.values())
             payload["quota_switches"] = self.quota_switches
+            payload["skipped_latch_rows"] = self.skipped_latch_rows
+            payload["unknown_latch_rows"] = self.unknown_latch_rows
             payload["closed_depleted"] = list(self.closed_depleted.values())
         if self.skipped or getattr(self.args, "idle_only", False) or getattr(self.args, "non_worker", False):
             payload["skipped"] = [self.skipped[ident] for ident in sorted(self.skipped)]
@@ -2646,6 +2829,10 @@ class FleetIdleSweep:
             self.unavailable["?"] = {"host": "?", "reason": "connected-host discovery failed"}
             return
 
+        try:
+            fleet_config = ade_fleet_config.load_fleet_config()
+        except (OSError, ValueError):
+            fleet_config = None
         endpoints = {}
         endpoint_owners = {}
         for row in rows:
@@ -2681,8 +2868,13 @@ class FleetIdleSweep:
                     self.unavailable.setdefault(ambiguous, {"server_id": ambiguous, "host": label,
                                                             "reason": "endpoint shared by multiple server IDs"})
                 continue
-            client = RemoteIdleClient(ident, raw_endpoint, local.env)
+            fleet_host = fleet_config.host_by_server_id(ident) if fleet_config else None
+            if fleet_host and fleet_host.name in DANN_HOSTS:
+                self.excluded.append({"server_id": ident, "host": host, "reason": "Dann runs its own sweeps"})
+                continue
+            client = RemoteIdleClient(ident, raw_endpoint, local.env, fleet_host)
             monitor = Monitor(self.args, client, local.caller, clock=self.clock, sleep=self.sleep, server=ident)
+            monitor.host = host
             self.monitors[ident] = (host, monitor)
 
     def seed_from_latest(self, directory_fd):
@@ -2705,23 +2897,32 @@ class FleetIdleSweep:
             server, (_, monitor) = item
             try:
                 getattr(monitor, method)()
-            except (DaemonError, OSError, ade_coord.CoordinationError, succession.SuccessionError):
-                return server
+            except (DaemonError, OSError, ade_coord.CoordinationError, succession.SuccessionError) as exc:
+                reason = "verification timed out after two attempts" if str(exc).endswith("after two attempts") else None
+                return server, f"{method} failed" + (f": {reason}" if reason else "")
             return None
 
         work = [(server, box) for server, box in self.monitors.items()
-                if method != "deliver" or server not in self.failures]
+                if method == "refresh" or server not in self.failures]
         if work:
             with ThreadPoolExecutor(max_workers=min(8, len(work))) as pool:
-                for server in pool.map(invoke, work):
-                    if server is not None:
-                        self.failures[server] = f"{method} failed"
+                for failure in pool.map(invoke, work):
+                    if failure is not None:
+                        server, reason = failure
+                        self.failures[server] = reason
 
     def refresh(self):
         self.failures.clear()
         self._each("refresh")
 
     def deliver(self):
+        if any(m.has_pi_latch_targets() for _, m in self.monitors.values()):
+            try:
+                valid, _, _ = pi_defaults.parse_latches(pi_defaults.local_latch_records())
+                pi_defaults.publish_latch_records(valid)
+            except (OSError, ValueError):
+                pass
+            self._each("publish_visible_caps")
         self._each("deliver")
 
     def pending(self):
@@ -2753,7 +2954,11 @@ class FleetIdleSweep:
             if not hasattr(monitor, "groups"):
                 continue
             box = monitor.report(kind, number, start, diagnose=diagnose and not failure)
-            combined["hosts"].append(scope | {"pending": box["pending"], "acknowledged": box["acknowledged"]})
+            host_report = scope | {"pending": box["pending"], "acknowledged": box["acknowledged"]}
+            if "skipped_latch_rows" in box:
+                host_report["skipped_latch_rows"] = box["skipped_latch_rows"]
+                host_report["unknown_latch_rows"] = box["unknown_latch_rows"]
+            combined["hosts"].append(host_report)
             for key in keys:
                 for row in box.get(key, ()):
                     combined[key].append(row | scope if isinstance(row, dict) else row)
