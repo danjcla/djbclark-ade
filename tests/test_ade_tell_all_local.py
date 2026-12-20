@@ -2425,7 +2425,8 @@ def fail_quota_turn(session, client, error):
 
 def test_idle_spend_cap_is_latched_and_original_pool_is_excluded(quota_sweep):
     session, client, _, events = quota_sweep
-    client.agents[LEAD].update(model=ANTHROPIC, lastError=SPEND_CAP)
+    client.agents[LEAD].update(model=ANTHROPIC, lastError=SPEND_CAP,
+                               updatedAt=datetime.now(timezone.utc).isoformat())
     session.refresh()
     assert session.report("plan", 0, 0)["quota_checks"][0]["planned_model"] == CURSOR
     assert not tell.router.pi_blocked_services()
@@ -2687,3 +2688,47 @@ def test_remote_local_latch_fallback_is_bound_to_server_identity(monkeypatch):
     assert client.local_latch_records() == blocked
     observed = "other-daemon"
     assert client.local_latch_records() is None
+
+
+def test_remote_native_agents_receive_loose_when_both_latch_sources_are_down(quota_sweep, monkeypatch):
+    session, client, quota, events = quota_sweep
+    session.remote = True
+    client.verify_server = lambda: None
+    client.local_latch_records = lambda: None
+    client.agents[SECOND] = row(SECOND, "idle", provider="codex", model="gpt-6-luna")
+    client.agents[WORKER] = row(WORKER, "idle", provider="claude", model="claude-haiku-5-5")
+    quota["codex"]["remaining"] = 80
+    quota["claude"] = {"remaining": 80, "age_s": tell.router.STALE_SOFT + 1}
+
+    def unavailable():
+        raise tell.ade_coord.CoordinationError("BROKER_UNAVAILABLE")
+
+    monkeypatch.setattr(tell.pi_defaults, "fleet_latch_records", unavailable)
+    session.refresh()
+    session.deliver()
+    assert {event for event in events} == {("send", SECOND), ("send", WORKER)}
+    assert session.quota_checks[LEAD]["reason"] == "host-quota-latch-unverified"
+    assert session.quota_checks[SECOND]["reason"] == "healthy"
+    assert session.quota_checks[WORKER]["outcome"] == "quota not checked"
+    assert not session.quota_switches
+
+
+def test_empty_fable_account_is_exhausted_without_a_sublimit():
+    assert tell.quota_reason("claude", "claude-fable-5", {"claude": {"remaining": 0, "age_s": 1}},
+                             set()) == "exhausted"
+
+
+def test_idle_and_error_sweep_cannot_replay_a_cleared_cap(quota_sweep):
+    session, client, _, events = quota_sweep
+    past = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
+    client.agents[LEAD].update(model=ANTHROPIC, lastError=SPEND_CAP, updatedAt=past)
+    client.agents[SECOND] = row(SECOND, "error", provider="pi", model=ANTHROPIC,
+                                lastError=SPEND_CAP, updatedAt=past)
+    tell.pi_defaults.update_block("anthropic", "billing")
+    tell.pi_defaults.update_block("anthropic", None)
+
+    session.refresh()
+    session.publish_visible_caps()
+    session.deliver()
+    assert events == [("send", LEAD)]
+    assert "anthropic" not in tell.router.pi_blocked_services()

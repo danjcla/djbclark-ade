@@ -2056,7 +2056,11 @@ class Monitor:
             return None
         active = set(local)
         self.skipped_latch_rows = 0
-        for source in (fleet, target):
+        try:
+            local_records = pi_defaults.local_latch_records()
+        except (OSError, ValueError):
+            local_records = {}
+        for source in (local_records, fleet, target):
             records, uncertain, skipped = pi_defaults.parse_latches(source or {})
             active.update(uncertain)
             active.update(key for key, record in records.items() if router.pi_latch_active(record))
@@ -2911,7 +2915,10 @@ class FleetIdleSweep:
             if not hasattr(monitor, "groups"):
                 continue
             box = monitor.report(kind, number, start, diagnose=diagnose and not failure)
-            combined["hosts"].append(scope | {"pending": box["pending"], "acknowledged": box["acknowledged"]})
+            host_report = scope | {"pending": box["pending"], "acknowledged": box["acknowledged"]}
+            if "skipped_latch_rows" in box:
+                host_report["skipped_latch_rows"] = box["skipped_latch_rows"]
+            combined["hosts"].append(host_report)
             for key in keys:
                 for row in box.get(key, ()):
                     combined[key].append(row | scope if isinstance(row, dict) else row)

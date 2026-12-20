@@ -372,8 +372,9 @@ fence plus launches can overrun; L4).
 
    Confirmed Pi caps write host-local state and merge into
    `ade.fleet.v1.quota.latches`. The fleet merge preserves the longer active
-   latch, and an Anthropic Console reset stated in UTC supplies its expiry.
-   A cap without a stated reset requires explicit clearing. Clear the host-local
+   latch. A daemon error expires at its stated reset or one configured TTL
+   after the observed error time. A local clear records a cutoff so a sweep
+   cannot replay an older error on that coordinator. Clear the host-local
    copies before removing that fleet entry with the coordination state CAS.
    An enrolled host can publish pre-existing latches by running its own sweep.
    The sweep lists closed depleted sessions and leaves them closed. It permits

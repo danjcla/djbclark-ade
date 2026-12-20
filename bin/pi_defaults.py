@@ -190,7 +190,8 @@ def update_block(service: str, reason: str | None, *, until: datetime | None = N
         else:
             if reason not in ("quota", "billing"):
                 raise ValueError("unknown failure class")
-            if observed_at is not None and not observation_available(data, service, observed_at, now, inferred=inferred):
+            if observed_at is not None and (until is None or until <= now or not observation_available(
+                    data, service, observed_at, now, inferred=inferred)):
                 return result | {"blocked": service in data["blocked"], "observation_ignored": True}
             if service in data["blocked"]:
                 if not isinstance(data["blocked"][service], dict) or data["blocked"][service].get("reason") not in ("quota", "billing"):

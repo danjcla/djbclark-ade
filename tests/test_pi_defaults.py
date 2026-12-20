@@ -416,14 +416,40 @@ def test_confirmed_cap_publishes_exact_account_and_expiry_with_cas_retry(monkeyp
         return state.copy()
 
     monkeypatch.setattr(defaults.ade_coord, "call", fake_coord)
-    snapshot = {"id": "worker", "provider": "pi", "status": "error",
-                "model": ANTHROPIC_MODEL, "lastError": SPEND_CAP}
+    observed = datetime.now(timezone.utc).replace(microsecond=0)
+    reset = observed + timedelta(days=1)
+    raw = SPEND_CAP.replace("2027-01-01 at 00:00", f"{reset:%Y-%m-%d at %H:%M}")
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "updatedAt": observed.isoformat(),
+                "model": ANTHROPIC_MODEL, "lastError": raw}
     assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["fleet_published"]
     seq, records = defaults.fleet_latch_records()
     assert seq == 2
     assert records[namespace] == another
-    assert records["anthropic"]["until"] == "2027-01-01T00:00:00+00:00"
+    assert records["anthropic"]["at"] == observed.isoformat()
+    assert records["anthropic"]["until"] == reset.replace(second=0).isoformat()
     assert defaults.latch_from_snapshot(snapshot | {
         "model": model, "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}',
     }, "worker", dry_run=False)["service"] == namespace
     assert defaults.fleet_latch_records() == (seq, records)
+
+
+def test_mixed_latches_preserve_good_rows_and_isolate_invalid_keys(monkeypatch):
+    valid = {"reason": "quota", "at": datetime.now(timezone.utc).isoformat()}
+    initial = {"anthropic": valid, "cursor": {"reason": "invalid"}, "another-host-pool": valid}
+    records, uncertain, skipped = defaults.parse_latches(initial)
+    assert records == {"anthropic": valid}
+    assert uncertain == {"cursor"}
+    assert skipped == 2
+
+    def fake_coord(command, request):
+        if command == "fleet state get":
+            return {"key": defaults.FLEET_LATCH_KEY, "seq": 5,
+                    "record": {"schema_version": 1, "blocked": initial}}
+        assert command == "fleet state cas"
+        assert request["expected_seq"] == 5
+        assert request["record"]["blocked"] == initial | {"zai": valid}
+        return {"key": defaults.FLEET_LATCH_KEY, "seq": 6}
+
+    monkeypatch.setattr(defaults.ade_coord, "call", fake_coord)
+    assert defaults.publish_latch_records({"zai": valid})
+    assert not defaults.publish_latch_records({"another-host-pool": valid})

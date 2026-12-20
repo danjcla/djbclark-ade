@@ -42,16 +42,17 @@ or `--non-worker` when the operator asks for that narrower sweep.
      sending. If the switched turn reports a confirmed cap, the sweep latches
      the pool and tries at most one fallback.
    - The coordinator's merged quota applies to the same account on every box.
-     Missing or stale account readings hold the send. Confirmed failure latches
-     from the coordinator, the target, and fleet coordination exclude a pool.
-     If fleet coordination is unavailable, the sweep needs an authenticated
-     read of the target's local latches before it can proceed.
+     Missing or stale readings hold remote Pi sends. Confirmed failure latches
+     from the coordinator, the target, and fleet coordination exclude a Pi pool.
+     Without fleet coordination, the sweep needs an authenticated read of the
+     target's local latches before it can send to a remote Pi session.
    - Remote inventory, checks, and queued delivery use the registered Paseo
-     connection. A remote Pi switch verifies the direct endpoint, runs
-     `paseo-set-model --host`, and reads the model back on that host before
-     queuing the audit. Unavailable authentication or readback holds the send.
-     Native providers that need a switch are listed with the
-     [rung 1 or self-handoff path](../../docs/quota-recovery.md).
+     connection. A remote Pi switch verifies the direct endpoint and reads
+     the model back on that host before queuing the audit. Unavailable
+     authentication or readback holds the send.
+   - Native sessions with unverified readings or positive quota below their
+     dispatch floor receive the audit unchanged. Depleted native sessions
+     are listed with the [rung 1 or self-handoff path](../../docs/quota-recovery.md).
      Use `--no-quota-switch` to explicitly bypass quota checks and switching.
    - `--codex-plan-mode` leaves the leading slash invocation for eligible
      non-worker Codex tabs so a daemon-side Plan Mode plugin can own the turn.
