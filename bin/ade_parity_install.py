@@ -62,19 +62,59 @@ _PEM_HDR_PREFIXES = ("proc-type:", "dek-info:", "version:", "comment:")
 _AUTH_HEADER_RE = re.compile(r"(?i)\b(?:proxy-)?authorization(?:[\"']?[ \t]*[:=][ \t]*)")
 _MULTI_PARAM_SCHEMES = frozenset({"digest", "oauth", "mac", "aws4-hmac-sha256"})
 _STANDALONE_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic|digest)([ \t]+)")
-_SCHEME_URL_RE = re.compile(r"(?i)[A-Za-z][A-Za-z0-9+.-]{1,31}(?:://|%3a%2f%2f)")
+_SCHEME_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{1,31}\Z")
+_ANY_SCHEME_SEP_RE = re.compile(r"(?i)://|%3a%2f%2f|%253a%252f%252f")
 _SENSITIVE_KEY_PART_RE = re.compile(
     r"(?i)(?:^|[_-])(?:token|secret|password|passwd|pwd|api[-_]?key|apikey|"
     r"private[-_]?key|client[-_]?secret|access[-_]?key|auth(?:[-_]?token)?|"
     r"authorization|session(?:[-_]?id)?|jsessionid|cookie|credential|creds|"
     r"sig|signature|key|code|jwt|sas|bearer|oauth)(?:$|[_-])"
 )
-_STANDALONE_KV_RE = re.compile(
-    r"(?i)\b([A-Za-z0-9_.-]{1,64})([ \t]*[:=][ \t]*)"
-    r"(\"[^\"\r\n]{0,512}\"|'[^'\r\n]{0,512}'|[^\s\"'`,;)\]}>]{1,512})"
+_SENSITIVE_HINTS = (
+    "token", "secret", "pass", "pwd", "key", "auth", "session",
+    "cookie", "cred", "sig", "code", "jwt", "sas", "bearer", "oauth",
 )
-_URL_STOP_CHARS = frozenset(" \t\r\n\"'`<>)]}")
+_STANDALONE_KV_PLAIN_RE = re.compile(
+    r"(?i)\b([A-Za-z0-9_.-]{1,64})([ \t]*[:=][ \t]*)"
+    r"(\[REDACTED\]|\"[^\"\r\n]{0,512}\"|'[^'\r\n]{0,512}'|[^\s\"'`,;)\]}>&]{1,512})"
+)
+_STANDALONE_KV_PCT_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9_.-])(?<!%)(?<!%[0-9A-Fa-f])(?<!%25)(?<!%25[0-9A-Fa-f])"
+    r"|(?<=%26)|(?<=%2526)|(?<=%3b)|(?<=%253b)|(?<=%3f)|(?<=%253f))"
+    r"([A-Za-z0-9_.-]{1,64})([ \t]*(?:[:=]|%253d|%3d)[ \t]*)"
+    r"(\[REDACTED\]|\"[^\"\r\n]{0,512}\"|'[^'\r\n]{0,512}'|(?:[^%\s\"'`,;)\]}>&]|%(?!2526|26)){1,512})"
+)
+_URL_STOP_RE = re.compile(r"[ \t\r\n\"'`<>)\]}]")
+_IPV6_LIT_RE = re.compile(r"\[[0-9A-Fa-f:.%]+\]")
+_URL_SCAN_PLAIN_RE = re.compile(r"[/?#;@]")
+_URL_SCAN_PCT_RE = re.compile(r"[/?#;@%]")
+_URL_BODY_PLAIN_RE = re.compile(r"[/?#;@:]")
+_URL_BODY_PCT_RE = re.compile(r"[/?#;@:%]")
+_URL_PATH_PLAIN_RE = re.compile(r"[?#;]")
+_URL_PATH_PCT_RE = re.compile(r"[?#;%]")
+_URL_MATRIX_END_PLAIN_RE = re.compile(r"[/?#]")
+_URL_MATRIX_END_PCT_RE = re.compile(r"[/?#%]")
 _URL_TRAIL_PUNCT = frozenset(".,;:")
+_PCT_URL_DELIMS = {
+    "2f": "/",
+    "2F": "/",
+    "3f": "?",
+    "3F": "?",
+    "23": "#",
+    "3b": ";",
+    "3B": ";",
+    "40": "@",
+    "3a": ":",
+    "3A": ":",
+}
+_PCT_LIST_SEPS = frozenset({"2c", "2C", "3b", "3B"})
+_PCT_BARE_DELIM_HINT_RE = re.compile(r"(?i)%(?:25)?(?:3f|23|3b)")
+_BARE_DELIM_PLAIN_RE = re.compile(r"[?#;]")
+_BARE_DELIM_RE = re.compile(r"(?i)[?#;]|%(?:25)?(?:3f|23|3b)")
+_BARE_Q_BREAK_PLAIN_RE = re.compile(r"[ \t\r\n\"'`<>)\]}/?#;]")
+_BARE_Q_BREAK_RE = re.compile(r"(?i)[ \t\r\n\"'`<>)\]}/?#;]|%(?:25)?(?:2f|3f|23|3b)")
+_AMP_PCT_RE = re.compile(r"(?i)%2526|%26")
+_EQ_PCT_RE = re.compile(r"(?i)=|%253d|%3d")
 
 
 def _is_control_char(ch: str) -> bool:
@@ -323,13 +363,149 @@ def _redact_auth_headers(text: str) -> str:
     return "".join(out)
 
 
-def _match_pct(text: str, pos: int, encoded: str) -> int:
-    """Return length of matching literal or percent-encoded delimiter at ``pos``, else 0."""
-    if text[pos] == encoded[0]:
+def _decode_delim(text: str, pos: int, end: int) -> tuple[str, int]:
+    """Return (canonical_delim, token_len) at pos for / ? # ; @ :, else ('', 0)."""
+    ch = text[pos]
+    if ch in "/?#;@:":
+        return ch, 1
+    if ch == "%" and pos + 3 <= end:
+        code = text[pos + 1:pos + 3]
+        mapped = _PCT_URL_DELIMS.get(code)
+        if mapped is not None:
+            return mapped, 3
+        if code == "25" and pos + 5 <= end:
+            mapped = _PCT_URL_DELIMS.get(text[pos + 3:pos + 5])
+            if mapped is not None:
+                return mapped, 5
+    return "", 0
+
+
+def _prev_list_sep_len(text: str, pos: int) -> int:
+    """Return length of comma/semicolon (or single/double pct-encoded) right before pos, else 0."""
+    if pos >= 1 and text[pos - 1] in ",;":
         return 1
-    if text[pos] == "%" and pos + 3 <= len(text) and text[pos:pos + 3].lower() == encoded[1]:
+    if pos >= 3 and text[pos - 3] == "%" and text[pos - 2:pos] in _PCT_LIST_SEPS:
         return 3
+    if pos >= 5 and text[pos - 5:pos - 2] == "%25" and text[pos - 2:pos] in _PCT_LIST_SEPS:
+        return 5
     return 0
+
+
+def _looks_like_host_port(text: str, start: int, end: int) -> bool:
+    """Return True if text[start:end] is a plain host or host:valid_port (not user:pass or user:)."""
+    if start >= end:
+        return False
+    if text[start] == "[":
+        close_idx = text.find("]", start + 1, end)
+        if close_idx == -1:
+            return False
+        rest_start = close_idx + 1
+        if rest_start >= end:
+            return True
+        d_ch, d_len = _decode_delim(text, rest_start, end)
+        if d_ch != ":":
+            return False
+        port = text[rest_start + d_len:end]
+        return port.isascii() and port.isdigit() and 1 <= len(port) <= 5 and 1 <= int(port) <= 65535
+
+    colon_pos = -1
+    colon_len = 0
+    i = start
+    while i < end:
+        ch = text[i]
+        if ch == ":":
+            if colon_pos != -1:
+                return False
+            colon_pos = i
+            colon_len = 1
+            i += 1
+            continue
+        if ch == "%":
+            d_ch, d_len = _decode_delim(text, i, end)
+            if d_ch == ":":
+                if colon_pos != -1:
+                    return False
+                colon_pos = i
+                colon_len = d_len
+                i += d_len
+                continue
+        i += 1
+    if colon_pos == -1:
+        return True
+    if colon_pos == start:
+        return False
+    port = text[colon_pos + colon_len:end]
+    return port.isascii() and port.isdigit() and 1 <= len(port) <= 5 and 1 <= int(port) <= 65535
+
+
+def _redact_url_path_params(body: str, start: int, end: int, *, has_pct: bool) -> str:
+    """Redact matrix (;), query (?), and fragment (#) segments including single/double pct-encoding."""
+    path_re = _URL_PATH_PCT_RE if has_pct else _URL_PATH_PLAIN_RE
+    matrix_re = _URL_MATRIX_END_PCT_RE if has_pct else _URL_MATRIX_END_PLAIN_RE
+    out: list[str] = []
+    plain_start = start
+    i = start
+    while i < end:
+        m = path_re.search(body, i, end)
+        if m is None:
+            break
+        pos = m.start()
+        if has_pct and body[pos] == "%":
+            d_ch, d_len = _decode_delim(body, pos, end)
+            if not d_ch:
+                i = pos + 1
+                continue
+        else:
+            d_ch = body[pos]
+            d_len = 1
+        if d_ch == "?":
+            if pos + d_len < end:
+                if pos > plain_start:
+                    out.append(body[plain_start:pos])
+                out.append("?[REDACTED]")
+                return "".join(out)
+            i = pos + d_len
+            continue
+        if d_ch == "#":
+            if pos + d_len < end:
+                if pos > plain_start:
+                    out.append(body[plain_start:pos])
+                out.append("#[REDACTED]")
+                return "".join(out)
+            i = pos + d_len
+            continue
+        if d_ch == ";":
+            if pos + d_len < end:
+                if pos > plain_start:
+                    out.append(body[plain_start:pos])
+                out.append(";[REDACTED]")
+                j = pos + d_len
+                while j < end:
+                    mm = matrix_re.search(body, j, end)
+                    if mm is None:
+                        j = end
+                        break
+                    mp = mm.start()
+                    if has_pct and body[mp] == "%":
+                        d2, d2_len = _decode_delim(body, mp, end)
+                        if d2 in ("/", "?", "#"):
+                            j = mp
+                            break
+                        j = mp + (d2_len if d2_len else 1)
+                    else:
+                        j = mp
+                        break
+                i = j
+                plain_start = j
+                continue
+            i = pos + d_len
+            continue
+        i = pos + d_len
+    if plain_start == start:
+        return body[start:end]
+    if plain_start < end:
+        out.append(body[plain_start:end])
+    return "".join(out)
 
 
 def _redact_url_body(body: str) -> str:
@@ -337,145 +513,369 @@ def _redact_url_body(body: str) -> str:
     if n == 0:
         return body
 
-    # Scan authority boundary (first '/', '?', '#', ';', or percent-encoded equivalents).
-    auth_end = n
-    i = 0
-    last_at: tuple[int, int] | None = None
-    while i < n:
-        ch = body[i]
-        if ch in "/?#;" or (
-            ch == "%" and i + 3 <= n and body[i:i + 3].lower() in ("%2f", "%3f", "%23", "%3b")
-        ):
-            auth_end = i
-            break
-        if ch == "@":
-            last_at = (i, 1)
-        elif ch == "%" and i + 3 <= n and body[i:i + 3].lower() == "%40":
-            last_at = (i, 3)
-        i += 1
+    has_pct = "%" in body
+    has_at = "@" in body
+    if not has_at and has_pct:
+        body_low = body.lower()
+        has_at = "%40" in body_low or "%2540" in body_low
+    if not has_at:
+        return _redact_url_path_params(body, 0, n, has_pct=has_pct)
 
-    if last_at is not None:
-        at_pos, at_len = last_at
-        if at_pos > 0:
-            host_part = body[at_pos + at_len:auth_end]
-            at_tok = body[at_pos:at_pos + at_len]
-            prefix = f"[REDACTED]{at_tok}{host_part}"
-        else:
-            prefix = body[:auth_end]
-    else:
-        prefix = body[:auth_end]
-
-    if auth_end >= n:
-        return prefix
-
-    out = [prefix]
-    i = auth_end
-    while i < n:
-        ch = body[i]
-        q_len = _match_pct(body, i, ("?", "%3f"))
-        if q_len:
-            if i + q_len < n:
-                out.append("?[REDACTED]")
-                return "".join(out)
-            out.append(body[i:])
-            return "".join(out)
-        h_len = _match_pct(body, i, ("#", "%23"))
-        if h_len:
-            if i + h_len < n:
-                out.append("#[REDACTED]")
-                return "".join(out)
-            out.append(body[i:])
-            return "".join(out)
-        s_len = _match_pct(body, i, (";", "%3b"))
-        if s_len:
-            if i + s_len < n:
-                out.append(";[REDACTED]")
-                i += s_len
-                while i < n:
-                    if body[i] in "/?#" or (
-                        body[i] == "%" and i + 3 <= n and body[i:i + 3].lower() in ("%2f", "%3f", "%23")
-                    ):
-                        break
-                    i += 1
+    body_re = _URL_BODY_PCT_RE if has_pct else _URL_BODY_PLAIN_RE
+    out: list[str] = []
+    cur = 0
+    while cur < n:
+        # Scan up to '?'/'#' for userinfo '@' (incl. non-slash '@' past '/', usr:/@, usr://@),
+        # or a nested scheme separator '://' inside a path after a valid authority slash.
+        last_at_pos = -1
+        last_at_len = 0
+        seg_start = cur
+        first_slash = -1
+        first_slash_run_end = -1
+        auth_ok: bool | None = None
+        prev_slash_end = -1
+        prev_slash_count = 0
+        in_matrix = False
+        nested_sep_end = -1
+        i = cur
+        while i < n:
+            m = body_re.search(body, i, n)
+            if m is None:
+                break
+            pos = m.start()
+            if has_pct and body[pos] == "%":
+                d_ch, d_len = _decode_delim(body, pos, n)
+                if not d_ch:
+                    i = pos + 1
+                    continue
+            else:
+                d_ch = body[pos]
+                d_len = 1
+            if d_ch == "?" or d_ch == "#":
+                break
+            if d_ch == "@":
+                eligible = False
+                if pos > cur:
+                    if prev_slash_end != pos:
+                        eligible = True
+                    else:
+                        if auth_ok is None and first_slash != -1:
+                            auth_ok = _looks_like_host_port(body, seg_start, first_slash)
+                        if auth_ok is False:
+                            eligible = True
+                        elif pos == first_slash_run_end and prev_slash_count >= 2:
+                            eligible = True
+                if eligible:
+                    last_at_pos = pos
+                    last_at_len = d_len
+                    seg_start = pos + d_len
+                    first_slash = -1
+                    first_slash_run_end = -1
+                    auth_ok = None
+                    prev_slash_end = -1
+                    prev_slash_count = 0
+                    in_matrix = False
+                i = pos + d_len
                 continue
-            out.append(body[i:])
-            return "".join(out)
-        out.append(ch)
-        i += 1
+            if d_ch == "/":
+                in_matrix = False
+                if first_slash == -1:
+                    first_slash = pos
+                    prev_slash_count = 1
+                    first_slash_run_end = pos + d_len
+                elif prev_slash_end == pos:
+                    prev_slash_count += 1
+                    if first_slash_run_end == pos:
+                        first_slash_run_end = pos + d_len
+                else:
+                    prev_slash_count = 1
+                prev_slash_end = pos + d_len
+                i = pos + d_len
+                continue
+            if d_ch == ";":
+                if first_slash == -1:
+                    first_slash = pos
+                in_matrix = True
+                i = pos + d_len
+                continue
+            if d_ch == ":":
+                if first_slash != -1 and not in_matrix:
+                    sep_m = _ANY_SCHEME_SEP_RE.match(body, pos)
+                    if sep_m is not None:
+                        if auth_ok is None:
+                            auth_ok = _looks_like_host_port(body, seg_start, first_slash)
+                        if auth_ok:
+                            nested_sep_end = sep_m.end()
+                            break
+                i = pos + d_len
+                continue
+            i = pos + d_len
+
+        if last_at_pos != -1:
+            out.append("[REDACTED]")
+            out.append(body[last_at_pos:last_at_pos + last_at_len])
+            path_start = last_at_pos + last_at_len
+        else:
+            path_start = cur
+
+        if nested_sep_end != -1:
+            out.append(_redact_url_path_params(body, path_start, nested_sep_end, has_pct=has_pct))
+            cur = nested_sep_end
+            continue
+
+        out.append(_redact_url_path_params(body, path_start, n, has_pct=has_pct))
+        break
     return "".join(out)
 
 
+def _find_next_url(text: str, start: int, *, has_pct_sep: bool) -> tuple[int, int] | None:
+    """Find next (scheme_start, body_start) URL prefix at or after start without backtracking."""
+    n = len(text)
+    search_pos = start
+    while search_pos < n:
+        if has_pct_sep:
+            sep_m = _ANY_SCHEME_SEP_RE.search(text, search_pos)
+            if sep_m is None:
+                return None
+            sep_pos = sep_m.start()
+            sep_end = sep_m.end()
+        else:
+            sep_pos = text.find("://", search_pos)
+            if sep_pos == -1:
+                return None
+            sep_end = sep_pos + 3
+        lo = start if sep_pos - 32 < start else sep_pos - 32
+        pm = _SCHEME_PREFIX_RE.search(text, lo, sep_pos)
+        if pm is not None:
+            scheme_start = pm.start()
+            if (
+                scheme_start >= 2
+                and text[scheme_start - 2] == "%"
+                and text[scheme_start - 1:scheme_start + 1] in _PCT_LIST_SEPS
+                and sep_pos - (scheme_start + 1) >= 2
+                and text[scheme_start + 1].isascii()
+                and text[scheme_start + 1].isalpha()
+            ):
+                scheme_start += 1
+            return scheme_start, sep_end
+        search_pos = sep_end
+    return None
+
+
 def _redact_urls(text: str) -> str:
-    if "://" not in text and "%3a%2f%2f" not in text.lower():
+    has_pct = "%" in text
+    has_pct_sep = False
+    if has_pct:
+        text_low = text.lower()
+        has_pct_sep = "%3a%2f%2f" in text_low or "%253a%252f%252f" in text_low
+    if "://" not in text and not has_pct_sep:
         return text
+    scan_re = _URL_SCAN_PCT_RE if has_pct else _URL_SCAN_PLAIN_RE
     out: list[str] = []
     n = len(text)
     pos = 0
-    while pos < n:
-        match = _SCHEME_URL_RE.search(text, pos)
-        if not match:
-            out.append(text[pos:])
-            break
-        out.append(text[pos:match.start()])
-        scheme = match.group(0)
-        k = match.end()
-        while k < n and text[k] not in _URL_STOP_CHARS:
-            k += 1
+    stop_pos = -1
+    next_url = _find_next_url(text, 0, has_pct_sep=has_pct_sep)
+    while next_url is not None:
+        m_start, body_start = next_url
+        if m_start > pos:
+            out.append(text[pos:m_start])
+        if stop_pos < body_start:
+            stop_scan_start = body_start
+            while True:
+                stop_m = _URL_STOP_RE.search(text, stop_scan_start)
+                if stop_m is None:
+                    stop_pos = n
+                    break
+                sp = stop_m.start()
+                if text[sp] == "]":
+                    lb = text.rfind("[", body_start, sp)
+                    if lb != -1 and (
+                        lb == body_start
+                        or text[lb - 1] == "@"
+                        or (lb >= 3 and text[lb - 3:lb].lower() == "%40")
+                        or (lb >= 5 and text[lb - 5:lb].lower() == "%2540")
+                    ):
+                        if _IPV6_LIT_RE.fullmatch(text, lb, sp + 1) is not None:
+                            stop_scan_start = sp + 1
+                            continue
+                stop_pos = sp
+                break
+
+        cand = _find_next_url(text, body_start, has_pct_sep=has_pct_sep)
+        k = stop_pos
+        scan = body_start
+        seen_qh = False
+        seen_slash = False
+        seen_at = False
+        first_slash = -1
+        seg_start = body_start
+        while cand is not None and cand[0] < stop_pos:
+            cand_start, cand_end = cand
+            while scan < cand_start and not seen_qh:
+                sm = scan_re.search(text, scan, cand_start)
+                if sm is None:
+                    scan = cand_start
+                    break
+                sp = sm.start()
+                if has_pct and text[sp] == "%":
+                    d_ch, d_len = _decode_delim(text, sp, cand_start)
+                    if not d_ch:
+                        scan = sp + 1
+                        continue
+                else:
+                    d_ch = text[sp]
+                    d_len = 1
+                if d_ch == "?" or d_ch == "#":
+                    seen_qh = True
+                    break
+                if d_ch == "@":
+                    seen_at = True
+                    if first_slash == -1:
+                        seg_start = sp + d_len
+                    scan = sp + d_len
+                    continue
+                if d_ch == "/":
+                    if first_slash == -1:
+                        first_slash = sp
+                    seen_slash = True
+                    scan = sp + d_len
+                    continue
+                if d_ch == ";":
+                    if first_slash == -1:
+                        first_slash = sp
+                    scan = sp + d_len
+                    continue
+                scan = sp + d_len
+            if seen_qh:
+                k = stop_pos
+                while cand is not None and cand[0] < stop_pos:
+                    cand = _find_next_url(text, cand[1], has_pct_sep=has_pct_sep)
+                break
+            if cand_start > body_start:
+                sep_len = _prev_list_sep_len(text, cand_start)
+                if sep_len:
+                    auth_end = first_slash if first_slash != -1 else cand_start - sep_len
+                    if seen_at or seen_slash or _looks_like_host_port(text, seg_start, auth_end):
+                        k = cand_start
+                        break
+                elif seen_slash:
+                    if seen_at or _looks_like_host_port(text, seg_start, first_slash):
+                        k = cand_start
+                        break
+            cand = _find_next_url(text, cand_end, has_pct_sep=has_pct_sep)
+
         trail_end = k
-        while trail_end > match.end() and text[trail_end - 1] in _URL_TRAIL_PUNCT:
+        while trail_end > body_start and text[trail_end - 1] in _URL_TRAIL_PUNCT:
             trail_end -= 1
-        body = text[match.end():trail_end]
-        out.append(scheme)
-        out.append(_redact_url_body(body))
-        out.append(text[trail_end:k])
+        out.append(text[m_start:body_start])
+        out.append(_redact_url_body(text[body_start:trail_end]))
+        if k > trail_end:
+            out.append(text[trail_end:k])
         pos = k
+        if cand is not None and cand[0] < k:
+            next_url = _find_next_url(text, k, has_pct_sep=has_pct_sep)
+        else:
+            next_url = cand
+    if pos < n:
+        out.append(text[pos:])
     return "".join(out)
 
 
 def _is_sensitive_key(raw_key: str) -> bool:
     key = raw_key
     if "%" in key and len(key) <= 128:
-        try:
-            key = unquote(key)
-        except (ValueError, TypeError, UnicodeError):
-            key = raw_key
+        for _ in range(2):
+            if "%" not in key:
+                break
+            try:
+                decoded = unquote(key)
+            except (ValueError, TypeError, UnicodeError):
+                break
+            if decoded == key:
+                break
+            key = decoded
     return bool(_SENSITIVE_KEY_PART_RE.search(key))
 
 
 def _redact_bare_delims_and_tokens(text: str) -> str:
     """Redact standalone query/fragment/matrix secrets, scheme tokens, and sensitive k=v pairs."""
-    if "?" in text or "#" in text or ";" in text:
+    has_pct = "%" in text
+    if has_pct:
+        has_sens_hint = True
+    else:
+        text_low = text.lower()
+        has_sens_hint = any(h in text_low for h in _SENSITIVE_HINTS)
+    has_bare_delim = (
+        "#" in text
+        or (has_sens_hint and ("?" in text or ";" in text))
+        or (has_pct and _PCT_BARE_DELIM_HINT_RE.search(text) is not None)
+    )
+    if has_bare_delim:
+        delim_re = _BARE_DELIM_RE if has_pct else _BARE_DELIM_PLAIN_RE
+        break_re = _BARE_Q_BREAK_RE if has_pct else _BARE_Q_BREAK_PLAIN_RE
+        sens_search = _SENSITIVE_KEY_PART_RE.search
         out: list[str] = []
         n = len(text)
         i = 0
-        while i < n:
-            ch = text[i]
-            if ch in ("?", "#", ";"):
-                # Skip already-redacted placeholders.
-                if text.startswith("[REDACTED]", i + 1):
-                    out.append(ch)
-                    out.append("[REDACTED]")
-                    i += 11
-                    continue
-                k = i + 1
-                while k < n and text[k] not in _URL_STOP_CHARS:
-                    if ch in ("?", ";") and text[k] in "/?#;":
-                        break
-                    k += 1
-                segment = text[i + 1:k]
-                if segment and ("=" in segment or "%3d" in segment.lower()):
+        plain_start = 0
+        stop_pos = -1
+        next_m = delim_re.search(text, 0)
+        while next_m is not None:
+            m = next_m
+            next_m = None
+            d_pos = m.start()
+            d_end = m.end()
+            if has_pct and d_end - d_pos > 1:
+                ch = _PCT_URL_DELIMS.get(text[d_end - 2:d_end], text[d_pos:d_end])
+            else:
+                ch = text[d_pos]
+            if d_end < n and text[d_end] == "[" and text.startswith("[REDACTED]", d_end):
+                i = d_end + 10
+                next_m = delim_re.search(text, i)
+                continue
+            if ch == "#":
+                if stop_pos < d_end:
+                    stop_m = _URL_STOP_RE.search(text, d_end)
+                    stop_pos = stop_m.start() if stop_m else n
+                k = stop_pos
+            else:
+                brk_m = break_re.search(text, d_end)
+                if brk_m is not None:
+                    k = brk_m.start()
+                    brk_ch = text[k]
+                    if brk_ch in ("?", "#", ";"):
+                        next_m = brk_m
+                    elif has_pct and brk_ch == "%" and brk_m.end() - k > 1 and text[brk_m.end() - 2:brk_m.end()].lower() in ("3f", "23", "3b"):
+                        next_m = brk_m
+                else:
+                    k = n
+            if d_end < k:
+                segment = text[d_end:k]
+                seg_has_pct = has_pct and "%" in segment
+                if "=" in segment or (seg_has_pct and _EQ_PCT_RE.search(segment) is not None):
                     should_redact = False
                     if ch == "#":
                         should_redact = True
+                    elif not seg_has_pct:
+                        if "&" not in segment:
+                            eq = segment.find("=")
+                            if eq > 0 and sens_search(segment[:eq]) is not None:
+                                should_redact = True
+                        else:
+                            for part in segment.split("&"):
+                                eq = part.find("=")
+                                if eq > 0 and sens_search(part[:eq]) is not None:
+                                    should_redact = True
+                                    break
                     else:
-                        norm_seg = segment.replace("%26", "&").replace("%26".upper(), "&")
+                        norm_seg = _AMP_PCT_RE.sub("&", segment)
                         for part in norm_seg.split("&"):
-                            eq = part.find("=")
-                            eq_len = 1
-                            if eq == -1:
-                                low = part.lower()
-                                eq = low.find("%3d")
-                                eq_len = 3
+                            eq_m = _EQ_PCT_RE.search(part)
+                            if eq_m is None:
+                                continue
+                            eq = eq_m.start()
+                            eq_len = eq_m.end() - eq
                             if eq > 0 and _is_sensitive_key(part[:eq]):
                                 should_redact = True
                                 break
@@ -483,15 +883,21 @@ def _redact_bare_delims_and_tokens(text: str) -> str:
                                 should_redact = True
                                 break
                     if should_redact:
+                        if d_pos > plain_start:
+                            out.append(text[plain_start:d_pos])
                         out.append(f"{ch}[REDACTED]")
                         i = k
+                        plain_start = k
+                        if next_m is None and i < n:
+                            next_m = delim_re.search(text, i)
                         continue
-                out.append(text[i:k])
-                i = k
-                continue
-            out.append(ch)
-            i += 1
-        text = "".join(out)
+            i = k
+            if next_m is None and i < n:
+                next_m = delim_re.search(text, i)
+        if plain_start > 0:
+            if plain_start < n:
+                out.append(text[plain_start:])
+            text = "".join(out)
 
     # Standalone scheme-prefixed credentials (outside explicit Authorization headers).
     out = []
@@ -558,17 +964,24 @@ def _redact_bare_delims_and_tokens(text: str) -> str:
             pos = val_start
     text = "".join(out)
 
+    if not has_sens_hint:
+        return text
+
+    sens_search = _SENSITIVE_KEY_PART_RE.search
+
     def _repl_kv(match: re.Match[str]) -> str:
         key, sep, val = match.group(1), match.group(2), match.group(3)
         if val == "[REDACTED]" or val in ('"[REDACTED]"', "'[REDACTED]'"):
             return match.group(0)
-        if _is_sensitive_key(key):
+        is_sens = _is_sensitive_key(key) if "%" in key else (sens_search(key) is not None)
+        if is_sens:
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
                 return f"{key}{sep}{val[0]}[REDACTED]{val[0]}"
             return f"{key}{sep}[REDACTED]"
         return match.group(0)
 
-    return _STANDALONE_KV_RE.sub(_repl_kv, text)
+    kv_re = _STANDALONE_KV_PCT_RE if has_pct else _STANDALONE_KV_PLAIN_RE
+    return kv_re.sub(_repl_kv, text)
 
 
 def _sanitize_message(raw: object, *, limit: int | None = None) -> str:

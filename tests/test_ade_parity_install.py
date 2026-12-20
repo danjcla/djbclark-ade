@@ -654,10 +654,84 @@ def test_sanitize_message_redacts_secrets_ansi_and_preserves_clean_urls_and_hand
     assert parity._sanitize_message("\x9fline1\nline2\x9cc1apc") == "c1apc"
     assert parity._sanitize_message("a\x00\x07\x7f\x85\u202eb") == "a b"
 
+    # Comma/semicolon adjacent URLs, separator preservation inside passwords, and matrix+next URL.
+    ex_id = "EX" + "ID1"
+    s2 = "SE" + "C2"
+    u1 = "al" + "ice"
+    u2 = "b" + "ob"
+    dom_com = "example.com"
+    dom_test = "example.test"
+    dom_evil = "evil.test"
+
+    assert parity._sanitize_message(
+        "".join(["https://", u1, ":", ex_id, "@", dom_com, ",https://", u2, ":", s2, "@", dom_test])
+    ) == "https://[REDACTED]@example.com,https://[REDACTED]@example.test"
+    assert parity._sanitize_message(
+        "".join(["https://", u1, ":", ex_id, "@", dom_com, ";https://", u2, ":", s2, "@", dom_test])
+    ) == "https://[REDACTED]@example.com;https://[REDACTED]@example.test"
+    assert parity._sanitize_message(
+        "".join(["https://", dom_com, ",https://", u2, ":", s2, "@", dom_test])
+    ) == "https://example.com,https://[REDACTED]@example.test"
+    assert parity._sanitize_message(
+        "".join(["https://", dom_com, ";https://", u2, ":", s2, "@", dom_test])
+    ) == "https://example.com;https://[REDACTED]@example.test"
+    assert parity._sanitize_message(
+        "".join(["https://", u1, ":", ex_id, ",", s2, "@", dom_com, "/p"])
+    ) == "https://[REDACTED]@example.com/p"
+    assert parity._sanitize_message(
+        "".join(["https://", u1, ":", ex_id, ";", s2, "@", dom_com, "/p"])
+    ) == "https://[REDACTED]@example.com/p"
+
+    # Slash/@ password forms and unredacted non-port authority forms.
+    for sample, expected in (
+        ("".join(["https://", u1, ":", ex_id, "/", s2, "@", dom_test, "/p"]), "https://[REDACTED]@example.test/p"),
+        ("".join(["https://", u1, ":", ex_id, "@s/", s2, "@", dom_test, "/p"]), "https://[REDACTED]@example.test/p"),
+        ("".join(["https://", u1, ":", ex_id, ".com/", s2, "@", dom_test, "/p"]), "https://[REDACTED]@example.test/p"),
+        ("".join(["https://", u1, ":", ex_id, "@s.com/", s2, "@", dom_test, "/p"]), "https://[REDACTED]@example.test/p"),
+        ("".join(["https://", u1, "/", ex_id, "@", dom_evil]), "https://[REDACTED]@evil.test"),
+        ("".join(["https://", u1, ":/@", dom_test]), "https://[REDACTED]@example.test"),
+        ("".join(["https://", u1, "://@", dom_test]), "https://[REDACTED]@example.test"),
+        ("".join(["https://[::1]:/@", dom_test]), "https://[REDACTED]@example.test"),
+        ("".join(["https://", u1, ":", ex_id, "@[::1]:8080/api?raw=", s2]), "https://[REDACTED]@[::1]:8080/api?[REDACTED]"),
+        ("".join(["https://intranet:8080//@", dom_test]), "https://[REDACTED]@example.test"),
+        ("".join(["https://", dom_com, "/proxy/https://", u1, ":", ex_id, "@", dom_evil, "/cb?k=", s2]), "https://example.com/proxy/https://[REDACTED]@evil.test/cb?[REDACTED]"),
+        ("".join(["https://", dom_com, "/go/https://", u1, ":", ex_id, "@", dom_evil, "/cb"]), "https://example.com/go/https://[REDACTED]@evil.test/cb"),
+        ("".join(["https://", dom_com, "/go_https://", u1, ":", ex_id, "@", dom_evil, "/cb"]), "https://example.com/go_https://[REDACTED]@evil.test/cb"),
+        ("".join(["https://", dom_com, "/r/://", u1, ":", ex_id, "@", dom_evil]), "https://example.com/r/://[REDACTED]@evil.test"),
+        ("".join(["https://", dom_com, "/proxy/https%3A%2F%2F", u1, "%3A", ex_id, "%40", dom_evil, "%2Fcb"]), "https://example.com/proxy/https%3A%2F%2F[REDACTED]%40evil.test%2Fcb"),
+        ("".join(["https://", dom_com, "/proxy/https%253A%252F%252F", u1, "%253A", ex_id, "%2540", dom_evil, "%252Fcb"]), "https://example.com/proxy/https%253A%252F%252F[REDACTED]%2540evil.test%252Fcb"),
+    ):
+        cleaned = parity._sanitize_message(sample)
+        assert ex_id not in cleaned and s2 not in cleaned
+        assert cleaned == expected
+
+    # Single/double percent-encoded bare delimiters, redirect chains, and standalone KV %3D/%253D.
+    for sample in (
+        "".join(["err %23id_", "token%3D", ex_id]),
+        "".join(["err %2523id_", "token%253D", ex_id]),
+        "".join(["?access_", "token%3D", ex_id]),
+        "".join(["?access_", "token%253D", ex_id]),
+        "".join(["%3Faccess_", "token%3D", ex_id]),
+        "".join(["%253Faccess_", "token%253D", ex_id]),
+        "".join(["?redirect=https%3A%2F%2Fclean.", dom_test, "%26to", "ken%3D", s2]),
+        "".join(["?redirect=https%253A%252F%252Fclean.", dom_test, "%2526to", "ken%253D", s2]),
+        "".join(["next=https%3A%2F%2F", u1, "%3A", ex_id, "%40", dom_evil]),
+        "".join(["next=https%253A%252F%252F", u1, "%253A", ex_id, "%2540", dom_evil]),
+        "".join(["next=https%253A%252F%252F", dom_evil, "%252Fcb%253Fto", "ken%253D", s2]),
+    ):
+        cleaned = parity._sanitize_message(sample)
+        assert ex_id not in cleaned and s2 not in cleaned and "[REDACTED]" in cleaned
+
     # Clean URLs, handles, and prose preserved.
     for clean in (
         "https://example.com/docs/guide",
         "https://example.com/@alice/notes",
+        "https://[::1]:8080/@alice/repo",
+        "https://intranet:8080/@alice/repo",
+        "[::1]:8080/@alice/repo",
+        "intranet:8080/@alice/repo",
+        "@alice/repo",
+        "Unauthorized: bad",
         "alice@example.com",
         "git@example.com:org/repo.git",
         "@alice",
@@ -666,7 +740,7 @@ def test_sanitize_message_redacts_secrets_ansi_and_preserves_clean_urls_and_hand
     ):
         assert parity._sanitize_message(clean) == clean
 
-    err = parity.ParityInstallError(f"bad {url_full} \x1b[31mmsg\x1b[0m")
+    err = parity.ParityInstallError(" ".join(["bad", url_full, "\x1b[31mmsg\x1b[0m"]))
     assert tok not in str(err) and "\x1b" not in str(err) and "msg" in str(err)
 
 
@@ -674,21 +748,33 @@ def test_50k_adversarial_benchmarks_under_100ms():
     pem_hdr = "-" * 5 + "BEGIN " + "SYNTHETIC" + " KEY" + "-" * 5
     h_auth = "Auth" + "orization"
     sch_dig = "D" + "igest"
+    u1 = "al" + "ice"
+    s1 = "EX" + "ID1"
     cases = [
         "\x1b[" * 25_000,
         "\x1b]0;" + ("a" * 50_000),
         (pem_hdr + " ") * 1_500,
+        ("-" * 5 + "BEGIN ") * 5_950,
         f"{h_auth}: {sch_dig} " + ('k="v", ' * 7_000),
         "https://" + ("a" * 50_000),
         "?a=1&" * 10_000,
+        ";a=1&" * 10_000,
         "#" + "x=" + ("a" * 50_000),
         "a" * 50_000,
+        "https://a.example.com," * 2_272,
+        "https://a.example.com;" * 2_272,
+        "".join(["https://", u1, ":", s1, "@example.com,"]) * 1_900,
+        "".join(["https://", u1, ":", s1, "@example.com;"]) * 1_900,
+        "a@b.test/" * 5_555,
+        "https://" + ("a@b.test/" * 5_555),
+        "%25" * 16_667,
+        "https://example.com/a" + ("://" * 16_000),
     ]
     for sample in cases:
         t0 = time.perf_counter()
         parity._sanitize_message(sample)
         elapsed = time.perf_counter() - t0
-        assert elapsed < 0.1, f"sanitize took {elapsed:.4f}s"
+        assert elapsed < 0.05, f"sanitize took {elapsed:.4f}s (len={len(sample)})"
 
     dummy = Path("/cfg")
     t0 = time.perf_counter()
