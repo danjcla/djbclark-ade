@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "skill-everywhere"
+REPO = Path(__file__).resolve().parents[1]
+SCRIPT = REPO / "bin" / "skill-everywhere"
+UPDATE_UNIT = REPO / "libexec" / "ade-updates.d" / "65-secretspec-skills"
 
 
 @pytest.fixture
@@ -31,7 +33,8 @@ def catalog(tmp_path):
     codex.write_text("#!/bin/sh\nexit 0\n")
     codex.chmod(0o755)
     env = dict(os.environ, HOME=str(home), CODEX_HOME=str(home / ".codex"),
-               BASH_ENV="/dev/null", SKILL_EVERYWHERE_ADE=str(public),
+               BASH_ENV="/dev/null", XDG_STATE_HOME=str(tmp_path / "state"),
+               SKILL_EVERYWHERE_ADE=str(public),
                SKILL_EVERYWHERE_PRIVATE=str(private), SKILL_EVERYWHERE_SITE=str(site),
                SKILL_EVERYWHERE_HANDQA=str(handqa),
                SKILL_EVERYWHERE_SECRETSPEC=str(secretspec),
@@ -39,6 +42,7 @@ def catalog(tmp_path):
                SKILL_EVERYWHERE_ONLY="codex",
                SKILL_EVERYWHERE_BIN_DIR=str(bindir))
     env.pop("ENV", None)
+    env.pop("SKILL_EVERYWHERE_STATE_FILE", None)
     paseo_skill(home)  # a live client always has the Paseo-synced copy
     return home, public, private, env
 
@@ -292,14 +296,16 @@ def test_secretspec_configured_root_beats_package(catalog, tmp_path, packaged_se
     binary, _ = make_secretspec_package(tmp_path / "package")
     packaged_secretspec.symlink_to(binary)
     checkout = home / "src/sudo-secretspec/skills"
-    checkout.mkdir(parents=True)
-    skill(checkout, "sudo-secretspec")
     root = checkout
     if override:
         root = tmp_path / "override"
         root.mkdir()
         skill(root, "sudo-secretspec")
         env["SKILL_EVERYWHERE_SECRETSPEC"] = str(root)
+        assert not checkout.exists()
+    else:
+        checkout.mkdir(parents=True)
+        skill(checkout, "sudo-secretspec")
     applied = run(catalog, "--all")
     assert applied.returncode == 0, applied.stderr + applied.stdout
     assert (home / ".agents/skills/sudo-secretspec").readlink() == root / "sudo-secretspec"
@@ -321,11 +327,26 @@ def test_secretspec_package_upgrade_repoints_links(catalog, tmp_path, packaged_s
     if remove_old:
         shutil.rmtree(old)
     assert run(catalog, "--check", "--all").returncode == 1
-    applied = run(catalog, "--all")
+    update_env = dict(catalog[3], ADE_ROOT=str(REPO), ADE_DRY_RUN="1")
+    preview = subprocess.run([str(UPDATE_UNIT)], env=update_env, capture_output=True, text=True, timeout=30)
+    assert preview.returncode == 0 and "would relink" in preview.stdout, preview.stderr + preview.stdout
+    assert (links / "sudo-secretspec").readlink() == root / "sudo-secretspec"
+    update_env["ADE_DRY_RUN"] = "0"
+    applied = subprocess.run([str(UPDATE_UNIT)], env=update_env, capture_output=True, text=True, timeout=30)
     assert applied.returncode == 0, applied.stderr + applied.stdout
     for name in ("secretspec", "sudo-secretspec"):
         assert (links / name).readlink() == new_root / name
     assert run(catalog, "--check", "--all").returncode == 0
+
+
+def test_broad_secretspec_override_does_not_record_an_ade_link(catalog, tmp_path):
+    home, public, _, env = catalog
+    source = skill(public, "secretspec")
+    env["SKILL_EVERYWHERE_SECRETSPEC"] = str(tmp_path)
+    assert run(catalog, "secretspec").returncode == 0
+    assert (home / ".agents/skills/secretspec").readlink() == source
+    ledger = Path(env["XDG_STATE_HOME"]) / "skill-everywhere/managed-links.tsv"
+    assert not ledger.exists() or "secretspec" not in ledger.read_text()
 
 
 def test_secretspec_package_without_binary_is_skipped(catalog, tmp_path, packaged_secretspec):
@@ -351,6 +372,7 @@ def test_check_fails_when_installed_secretspec_package_lacks_compat_skill(catalo
     checked = run(catalog, "--check", "--all")
     assert checked.returncode == 1
     assert "sudo-secretspec is installed but its SKILL.md is missing" in checked.stderr
+    assert "packaged skill is missing at" in checked.stderr
     assert "checking installed skills" not in checked.stderr
 
 

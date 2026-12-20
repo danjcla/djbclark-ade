@@ -141,12 +141,21 @@ resolve_cli() {
 secretspec_checkout="$HOME/src/sudo-secretspec/skills"
 secretspec_root="${SKILL_EVERYWHERE_SECRETSPEC:-$secretspec_checkout}"
 secretspec_binary="$(resolve_cli sudo-secretspec || true)"
+secretspec_package_error=""
 if [[ -z ${SKILL_EVERYWHERE_SECRETSPEC+x} && ! -d $secretspec_checkout && -x $secretspec_binary ]]; then
-  secretspec_real="$(grealpath -e -- "$secretspec_binary" 2>/dev/null || true)"
-  if [[ $secretspec_real == */bin/sudo-secretspec ]]; then
+  # The no-option form also works with BSD realpath. Verify the resolved file
+  # explicitly because GNU realpath allows a missing last component by default.
+  [[ $secretspec_binary == /* ]] || secretspec_binary="$PWD/$secretspec_binary"
+  if ! secretspec_real="$(grealpath "$secretspec_binary" 2>/dev/null)" || [[ ! -f $secretspec_real || ! -x $secretspec_real ]]; then
+    secretspec_package_error="could not resolve executable $secretspec_binary with realpath"
+  elif [[ $secretspec_real != */bin/sudo-secretspec ]]; then
+    secretspec_package_error="resolved executable $secretspec_real is outside the expected bin/sudo-secretspec layout"
+  else
     packaged_skills="${secretspec_real%/bin/sudo-secretspec}/share/sudo-secretspec/skills"
     if [[ -f $packaged_skills/sudo-secretspec/SKILL.md ]]; then
       secretspec_root="$packaged_skills"
+    else
+      secretspec_package_error="packaged skill is missing at $packaged_skills/sudo-secretspec/SKILL.md"
     fi
   fi
 fi
@@ -219,7 +228,8 @@ _is_site_or_priv_src() {
 }
 _record_skill_link() {
   local dest=$1 src=$2
-  if _is_site_or_priv_src "$src" || [[ $src == "$secretspec_root"/* ]]; then
+  if _is_site_or_priv_src "$src" ||
+    [[ $src == "$secretspec_root/secretspec" || $src == "$secretspec_root/sudo-secretspec" ]]; then
     _ledger_set_entry link "$dest" "$src"
   else
     _ledger_del_entry link "$dest"
@@ -346,6 +356,9 @@ while [[ ${1:-} == -* ]]; do
   shift
 done
 rc=0
+if [[ -n $secretspec_package_error ]] && { ((all)) || [[ " $* " == *" secretspec "* || " $* " == *" sudo-secretspec "* ]]; }; then
+  printf 'warning: sudo-secretspec package discovery: %s\n' "$secretspec_package_error" >&2
+fi
 if ((all)); then
   [[ $# == 0 && $mode != remove ]] || { echo 'error: --all accepts no names and cannot be used with --remove' >&2; exit 2; }
   if [[ $mode == check ]]; then

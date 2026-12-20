@@ -50,8 +50,10 @@ churn can no longer break skill loading):
   skill directory absent, the installer resolves the `sudo-secretspec` executable to its real
   path and uses `<prefix>/share/sudo-secretspec/skills/` when it contains
   `sudo-secretspec/SKILL.md`. This works for versioned package paths such as the Nix store
-  and Homebrew's Cellar. A later sync updates links recorded by the installer after package
-  upgrades. `--check --all` names the fallback when used and exits 1 if the executable is
+  and Homebrew's Cellar. Discovery trusts the first `sudo-secretspec` on `PATH` as it trusts
+  the user-writable source checkout. The daily ADE tool updater repairs package links on hosts
+  where it runs. Run `skill-everywhere secretspec sudo-secretspec` for immediate repair after an
+  upgrade. `--check --all` names the fallback when used and exits 1 if the executable is
   installed but the selected root lacks `sudo-secretspec/SKILL.md`. An explicit
   `SKILL_EVERYWHERE_SECRETSPEC` disables the fallback. This root resolves after public,
   private, site and handqa, and before `chrome-use`. Both complete skill directories are symlinked

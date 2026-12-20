@@ -505,7 +505,8 @@ def test_classify(state, want):
     assert cw.classify_skill_state(state) == want
 
 
-@pytest.mark.skipif(not all(shutil.which(t) for t in ("ggrep", "gsed", "greadlink", "grealpath")),
+@pytest.mark.skipif(not all(shutil.which("g" + t) or (sys.platform.startswith("linux") and shutil.which(t))
+                            for t in ("grep", "sed", "readlink", "realpath")),
                     reason="skill-everywhere needs GNU tools")
 def test_skills_real_script_against_fixture_home(tmp_path):
     """The real read-only script, fixture HOME/roots/stub binaries: linked, then a dangling link."""
@@ -521,7 +522,8 @@ def test_skills_real_script_against_fixture_home(tmp_path):
     (home / ".claude" / "skills" / "paseo").mkdir()  # Paseo-managed skill present on Claude
     env = {"SKILL_EVERYWHERE_ADE": str(ade), "SKILL_EVERYWHERE_PRIVATE": str(tmp_path / "p"),
            "SKILL_EVERYWHERE_SITE": str(tmp_path / "s"), "SKILL_EVERYWHERE_HANDQA": str(tmp_path / "h"),
-           "SKILL_EVERYWHERE_CHROME": str(tmp_path / "c")}
+           "SKILL_EVERYWHERE_CHROME": str(tmp_path / "c"),
+           "SKILL_EVERYWHERE_BIN_DIR": str(bindir)}
     (home / "agent-data" / "workflows").mkdir(parents=True)
 
     def run(argv, e):
@@ -1003,7 +1005,7 @@ def test_registry_allowlist_rejects_unknown_server_auth_and_measured_keys(tmp_pa
 
 def test_cli_main_exits_1_on_error_row(tmp_path):
     (tmp_path / ".claude.json").write_text("{corrupt SECRET_CLI", encoding="utf-8")
-    env = {**os.environ, "HOME": str(tmp_path)}
+    env = {**os.environ, "HOME": str(tmp_path), "SKILL_EVERYWHERE_BIN_DIR": ""}
     cp = subprocess.run(
         [sys.executable, str(REPO / "bin" / "ade_client_wiring.py")],
         capture_output=True,

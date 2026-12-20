@@ -40,10 +40,11 @@ Follows strict Unix `run-parts` + systemd `*.d` drop-in conventions:
 | `50-codex` | Standalone native Codex CLI, local Paseo model catalog, and `codex plugin marketplace upgrade` | Runs the standalone installer only for `~/.codex/packages/standalone/` and fails closed on CLI and marketplace updates if `config/forks.toml` is missing. Uses `paseo provider diagnostic codex --json` after installation and to retry pending catalog refreshes. |
 | `55-codex-doc-budget` | Raises `project_doc_max_bytes` in `$CODEX_HOME/config.toml` to the instruction-size target (raise-only; [codex-doc-budget.md](codex-doc-budget.md)) | Edits only that one top-level key, atomically, with a `tomllib` check and a backup; skips a host without `~/.codex`, fails on malformed TOML without writing, leaves a limit of `0` (project docs off) alone. |
 | `60-other-agent-clis` | `@deepseek-ai/dsh` (+ native binding repair + `~/.dsh/profiles/*`), `macroscope` (`MACROSCOPE_REQUIRE_CHECKSUM=1`, requires install state), `chrome-use` (+ ff-only pull if non-fork), `venicecode` | Explicitly skips `~/.hermes/hermes-agent` fork, fails closed on unreadable `chrome-use` `origin` remote, and skips any `djbclark/*`/`frdminc/*` remote. |
+| `65-secretspec-skills` | Refreshes the `secretspec` and `sudo-secretspec` skills after package upgrades | Skips when `sudo-secretspec` is unavailable. Uses [skill-everywhere](skill-everywhere.md) link ownership rules and honors the updater's dry-run mode. |
 
 ## Shared fork guard (`bin/ade_fork_guard.py`)
 
-Every drop-in imports `ade_fork_guard` (injected via `PYTHONPATH`), reading `config/forks.toml`
+Drop-ins that update forkable tools import `ade_fork_guard` (injected via `PYTHONPATH`), reading `config/forks.toml`
 (failing closed if missing or if `npm_packages` is invalid) and enforcing the same protection across
 Pi, Paseo, Claude, npm, and git.
 
