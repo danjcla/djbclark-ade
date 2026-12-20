@@ -22,9 +22,11 @@ import sys
 import time
 import unicodedata
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from urllib.parse import unquote
 
 import ade_browser_task as tasks
 
@@ -68,23 +70,385 @@ _DARWIN_SYSTEM_SYMLINKS: dict[str, str] = {
     "tmp": "private/tmp",
     "etc": "private/etc",
 }
-_ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)")
-_ANSI_DCS_RE = re.compile(r"(?:\x1b[PX^_]|\x90|\x98|\x9e|\x9f)[^\x1b\x9c]*(?:\x1b\\|\x9c|\Z)")
-_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\[|\x9b)[0-?]*\Z")
-_ANSI_ESC_RE = re.compile(r"\x1b[()*+\-./][0-?@-~]|\x1b[@-Z\\-_]|\x1b|[\x80-\x9f]")
-# Redact RFC userinfo and non-RFC slash-bearing passwords while preserving
-# path-level @user segments (including after host:port/).
-_URL_CREDS_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.-]*://)"
-    r"(?:"
-    r"[^\s/@?#]+@"
-    r"|"
-    r"[^\s/:@?#]*:(?!\d{1,5}/)[^\s@?#]+@"
-    r")"
-)
-_URL_CREDS_TRUNCATED_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@?#]*:(?!\d{1,5}/)[^\s?#]+\Z"
-)
+_URL_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
+_URL_STOP_CHARS = frozenset(" \t\r\n\f\v,;\"'`<>()")
+_IPV6_HOST_CHARS = frozenset("0123456789abcdefABCDEF:.")
+_HOST_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
+_SECRET_QUERY_KEYS = frozenset({
+    "access_token",
+    "api_key",
+    "apikey",
+    "auth",
+    "auth_token",
+    "authorization",
+    "client_secret",
+    "id_token",
+    "key",
+    "passwd",
+    "password",
+    "private_token",
+    "refresh_token",
+    "secret",
+    "session",
+    "session_id",
+    "sig",
+    "signature",
+    "token",
+    "x_amz_credential",
+    "x_amz_security_token",
+    "x_amz_signature",
+    "x_goog_credential",
+    "x_goog_signature",
+})
+
+
+def _strip_ansi(text: str) -> str:
+    """Strip ANSI CSI/OSC/DCS/SOS/PM/APC, C1 controls, and ESC sequences in O(n)."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    plain_start = 0
+    while i < n:
+        ch = text[i]
+        code = ord(ch)
+        if ch == "\x1b":
+            if plain_start < i:
+                out.append(text[plain_start:i])
+            if i + 1 >= n:
+                i += 1
+                plain_start = i
+                break
+            nxt = text[i + 1]
+            nxt_code = ord(nxt)
+            if nxt == "[":
+                j = i + 2
+                while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                    j += 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+            elif nxt == "]":
+                j = i + 2
+                while j < n:
+                    c = text[j]
+                    if c == "\x07" or c == "\x9c":
+                        j += 1
+                        break
+                    if c == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        j += 2
+                        break
+                    j += 1
+                i = j
+            elif nxt in ("P", "X", "^", "_"):
+                j = i + 2
+                while j < n:
+                    c = text[j]
+                    if c == "\x9c":
+                        j += 1
+                        break
+                    if c == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        j += 2
+                        break
+                    j += 1
+                i = j
+            elif 0x20 <= nxt_code <= 0x2F:
+                j = i + 2
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x30 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+            elif 0x30 <= nxt_code <= 0x5F:
+                i += 2
+            else:
+                i += 1
+            plain_start = i
+            continue
+        if 0x80 <= code <= 0x9F:
+            if plain_start < i:
+                out.append(text[plain_start:i])
+            if ch == "\x9b":
+                j = i + 1
+                while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                    j += 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+            elif ch == "\x9d":
+                j = i + 1
+                while j < n:
+                    c = text[j]
+                    if c == "\x07" or c == "\x9c":
+                        j += 1
+                        break
+                    if c == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        j += 2
+                        break
+                    j += 1
+                i = j
+            elif ch in ("\x90", "\x98", "\x9e", "\x9f"):
+                j = i + 1
+                while j < n:
+                    c = text[j]
+                    if c == "\x9c":
+                        j += 1
+                        break
+                    if c == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        j += 2
+                        break
+                    j += 1
+                i = j
+            else:
+                i += 1
+            plain_start = i
+            continue
+        i += 1
+    if plain_start < n:
+        out.append(text[plain_start:])
+    return "".join(out)
+
+
+def _is_valid_port(port: str) -> bool:
+    return (
+        bool(port)
+        and port.isascii()
+        and port.isdigit()
+        and not port.startswith("0")
+        and len(port) <= 5
+        and 1 <= int(port) <= 65535
+    )
+
+
+def _parse_host_port(seg: str) -> tuple[bool, bool]:
+    """Return ``(is_clean_host, has_port)`` for an authority candidate."""
+    if not seg:
+        return False, False
+    if seg.startswith("["):
+        close = seg.find("]")
+        if close == -1:
+            return False, False
+        ipv6 = seg[1:close]
+        if (
+            not ipv6
+            or ":" not in ipv6
+            or "..." in ipv6
+            or not all(ch in _IPV6_HOST_CHARS for ch in ipv6)
+        ):
+            return False, False
+        rest = seg[close + 1:]
+        if not rest:
+            return True, False
+        if rest.startswith(":") and _is_valid_port(rest[1:]):
+            return True, True
+        return False, False
+    if seg.count(":") > 1:
+        return False, False
+    if ":" in seg:
+        host, port = seg.split(":", 1)
+        if not _is_valid_port(port):
+            return False, True
+        has_port = True
+    else:
+        host = seg
+        has_port = False
+    if not host or not host.isascii() or ".." in host:
+        return False, has_port
+    labels = host.split(".")
+    if not all(_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        return False, has_port
+    if len(labels) > 1 or has_port or host.casefold() == "localhost":
+        return True, has_port
+    return False, False
+
+
+def _looks_like_host(seg: str) -> bool:
+    return bool(seg) and (
+        "." in seg or ":" in seg or seg.startswith("[") or seg.casefold() == "localhost"
+    )
+
+
+def _scrub_query_string(query: str) -> str:
+    if not query or "=" not in query:
+        return query
+    parts = query.split("&")
+    changed = False
+    for idx, part in enumerate(parts):
+        if "=" not in part:
+            continue
+        raw_key, _eq, _val = part.partition("=")
+        norm = raw_key
+        for _ in range(2):
+            decoded = unquote(norm)
+            if decoded == norm:
+                break
+            norm = decoded
+        if norm.strip().casefold().replace("-", "_") in _SECRET_QUERY_KEYS:
+            parts[idx] = raw_key + "=<redacted>"
+            changed = True
+    return "&".join(parts) if changed else query
+
+
+def _scrub_query_and_fragment(qf_part: str) -> str:
+    if not qf_part:
+        return qf_part
+    segments = qf_part.split("#")
+    first = segments[0]
+    if first.startswith("?"):
+        segments[0] = "?" + _scrub_query_string(first[1:])
+    for idx in range(1, len(segments)):
+        frag = segments[idx]
+        q_idx = frag.find("?")
+        if q_idx != -1:
+            segments[idx] = frag[:q_idx + 1] + _scrub_query_string(frag[q_idx + 1:])
+    return "#".join(segments)
+
+
+def _advance_userinfo_at(before_qf: str, cur_at: int) -> int:
+    while True:
+        next_at = before_qf.find("@", cur_at + 1)
+        if next_at == -1:
+            return cur_at
+        if before_qf[next_at - 1] == "/":
+            slash_pos = before_qf.find("/", cur_at + 1)
+            cur_host = before_qf[cur_at + 1:] if slash_pos == -1 else before_qf[cur_at + 1:slash_pos]
+            is_clean, _has_port = _parse_host_port(cur_host)
+            after_end = before_qf.find("/", next_at + 1)
+            after_seg = before_qf[next_at + 1:] if after_end == -1 else before_qf[next_at + 1:after_end]
+            if is_clean and not _looks_like_host(after_seg):
+                return cur_at
+        cur_at = next_at
+
+
+def _scrub_url_segment(
+    scheme: str,
+    rest: str,
+    *,
+    inherit_query: bool = False,
+    truncated: bool = False,
+) -> str:
+    q_idx = rest.find("?")
+    h_idx = rest.find("#")
+    if q_idx == -1 and h_idx == -1:
+        before_qf = rest
+        qf_part = ""
+    elif q_idx == -1:
+        before_qf = rest[:h_idx]
+        qf_part = rest[h_idx:]
+    elif h_idx == -1:
+        before_qf = rest[:q_idx]
+        qf_part = rest[q_idx:]
+    else:
+        cut = q_idx if q_idx < h_idx else h_idx
+        before_qf = rest[:cut]
+        qf_part = rest[cut:]
+
+    inherited_q = ""
+    if inherit_query:
+        amp_idx = before_qf.find("&")
+        if amp_idx != -1:
+            inherited_q = "&" + _scrub_query_string(before_qf[amp_idx + 1:])
+            before_qf = before_qf[:amp_idx]
+
+    at_idx = before_qf.find("@")
+    if at_idx == -1:
+        if truncated and not qf_part and not inherited_q:
+            return scheme + "://<redacted>"
+        return scheme + "://" + before_qf + inherited_q + _scrub_query_and_fragment(qf_part)
+
+    slash_idx = before_qf.find("/")
+    if slash_idx == -1 or at_idx < slash_idx:
+        redacted_at = _advance_userinfo_at(before_qf, at_idx)
+        cleaned_before = "<redacted>" + before_qf[redacted_at:]
+    else:
+        first_seg = before_qf[:slash_idx]
+        is_clean, has_port = _parse_host_port(first_seg)
+        after_end = before_qf.find("/", at_idx + 1)
+        after_seg = before_qf[at_idx + 1:] if after_end == -1 else before_qf[at_idx + 1:after_end]
+        host_after_at = _looks_like_host(after_seg)
+        if not is_clean:
+            redact = True
+        elif before_qf[at_idx - 1] != "/":
+            redact = host_after_at
+        else:
+            redact = has_port and host_after_at
+        if redact:
+            redacted_at = _advance_userinfo_at(before_qf, at_idx)
+            cleaned_before = "<redacted>" + before_qf[redacted_at:]
+        else:
+            cleaned_before = before_qf
+    return scheme + "://" + cleaned_before + inherited_q + _scrub_query_and_fragment(qf_part)
+
+
+def _find_scheme_start(text: str, sep: int, lower_bound: int) -> int:
+    start = sep
+    while start > lower_bound and text[start - 1] in _URL_SCHEME_CHARS:
+        start -= 1
+    while start < sep and not (text[start].isascii() and text[start].isalpha()):
+        start += 1
+    return start
+
+
+def _scrub_url_credentials(text: str, *, truncated_at_end: bool = False) -> str:
+    """Redact RFC userinfo, slash-bearing passwords, and secret query keys in O(n)."""
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        sep = text.find("://", pos)
+        if sep == -1:
+            out.append(text[pos:])
+            break
+        scheme_start = _find_scheme_start(text, sep, pos)
+        if scheme_start >= sep:
+            out.append(text[pos:sep + 3])
+            pos = sep + 3
+            continue
+        out.append(text[pos:scheme_start])
+        chunk_end = sep + 3
+        while chunk_end < n and text[chunk_end] not in _URL_STOP_CHARS:
+            chunk_end += 1
+
+        # Collect nested "://" occurrences in this contiguous token in one linear pass.
+        entries: list[tuple[int, int]] = [(scheme_start, sep)]
+        scan = sep + 3
+        while scan < chunk_end:
+            nested_sep = text.find("://", scan, chunk_end)
+            if nested_sep == -1:
+                break
+            prev_sep = entries[-1][1]
+            nested_start = _find_scheme_start(text, nested_sep, prev_sep + 3)
+            if nested_start < nested_sep and nested_start > prev_sep + 3:
+                between = text[prev_sep + 3:nested_start]
+                prev_char = text[nested_start - 1]
+                if prev_char != ":" or any(ch in between for ch in "/?#&=@"):
+                    entries.append((nested_start, nested_sep))
+            scan = nested_sep + 3
+
+        inherit_query = False
+        last_index = len(entries) - 1
+        for idx, (s_start, s_sep) in enumerate(entries):
+            scheme = text[s_start:s_sep]
+            rest_end = entries[idx + 1][0] if idx < last_index else chunk_end
+            rest = text[s_sep + 3:rest_end]
+            is_tail_truncated = truncated_at_end and idx == last_index and chunk_end == n
+            out.append(
+                _scrub_url_segment(
+                    scheme,
+                    rest,
+                    inherit_query=inherit_query,
+                    truncated=is_tail_truncated,
+                )
+            )
+            if "?" in rest:
+                last_q = rest.rfind("?")
+                last_h = rest.rfind("#")
+                inherit_query = last_q > last_h
+        pos = chunk_end
+    return "".join(out)
 
 
 def _has_surrogate(text: str) -> bool:
@@ -97,14 +461,11 @@ def _has_unsafe_char(text: str) -> bool:
 
 def _sanitize_diagnostic(text: str, *, limit: int = 512) -> str:
     """Strip ANSI/C1/unsafe Unicode controls and redact URL credentials."""
-    if not isinstance(text, str):
+    if type(text) is not str:
         text = str(text)
     truncated_scan = len(text) > _MAX_DIAGNOSTIC_SCAN
     sample = text[:_MAX_DIAGNOSTIC_SCAN]
-    sample = _ANSI_OSC_RE.sub("", sample)
-    sample = _ANSI_DCS_RE.sub("", sample)
-    sample = _ANSI_CSI_RE.sub("", sample)
-    sample = _ANSI_ESC_RE.sub("", sample)
+    sample = _strip_ansi(sample)
     chars: list[str] = []
     for ch in sample:
         if ch in ("\r", "\n", "\t", "\u2028", "\u2029"):
@@ -113,9 +474,7 @@ def _sanitize_diagnostic(text: str, *, limit: int = 512) -> str:
             continue
         else:
             chars.append(ch)
-    cleaned = _URL_CREDS_RE.sub(r"\1<redacted>@", "".join(chars))
-    if truncated_scan:
-        cleaned = _URL_CREDS_TRUNCATED_RE.sub(r"\1<redacted>", cleaned)
+    cleaned = _scrub_url_credentials("".join(chars), truncated_at_end=truncated_scan)
     if len(cleaned) > limit:
         cleaned = cleaned[:limit]
     return cleaned
@@ -206,7 +565,7 @@ def _validate_owner_repo(value: Any, *, kind: str) -> str:
 
 
 def _is_positive_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+    return type(value) is int and value >= 1
 
 
 def _open_dir_nofollow(path: Path, *, create: bool = False, mode: int = 0o700) -> int:
@@ -215,9 +574,14 @@ def _open_dir_nofollow(path: Path, *, create: bool = False, mode: int = 0o700) -
     On macOS, permits only root-owned ``/var``, ``/tmp``, and ``/etc`` symlinks
     targeting ``private/<name>`` (followed component-wise with O_NOFOLLOW).
     """
+    raw_input = os.fspath(path)
+    if (type(raw_input) is not str or not raw_input
+            or _has_unsafe_char(raw_input)
+            or any(part == ".." for part in re.split(r"[/\\]", raw_input))):
+        raise tasks.BrowserTaskError("invalid directory path")
     abs_path = _abs_path(path)
     raw = os.fspath(abs_path)
-    if _has_unsafe_char(raw) or any(part == ".." for part in raw.split("/")):
+    if _has_unsafe_char(raw) or any(part == ".." for part in re.split(r"[/\\]", raw)):
         raise tasks.BrowserTaskError("invalid directory path")
     parts = [part for part in raw.split("/") if part and part != "."]
     try:
@@ -341,6 +705,101 @@ def _read_bytes_nofollow(path: Path, *, max_bytes: int = _MAX_JSON_BYTES) -> byt
             pass
 
 
+def _prescan_json_bounds(text: str, *, max_depth: int, max_nodes: int) -> None:
+    """Reject excess container depth, node count, or integer digits before json.loads()."""
+    n = len(text)
+    i = 0
+    depth = 0
+    nodes = 0
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n,:":
+            i += 1
+            continue
+        if ch == "{" or ch == "[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nesting limit exceeded")
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON node limit exceeded")
+            i += 1
+            continue
+        if ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                quote = text.find('"', i)
+                if quote == -1:
+                    i = n
+                    break
+                bs = 0
+                k = quote - 1
+                while k >= i and text[k] == "\\":
+                    bs += 1
+                    k -= 1
+                i = quote + 1
+                if bs % 2 == 0:
+                    break
+            while i < n and text[i] in " \t\r\n":
+                i += 1
+            if i < n and text[i] == ":":
+                i += 1
+                continue
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON node limit exceeded")
+            continue
+        if ch == "-" or ("0" <= ch <= "9"):
+            num_start = i + 1 if ch == "-" else i
+            j = num_start
+            while j < n and "0" <= text[j] <= "9":
+                j += 1
+            int_digits = j - num_start
+            is_float = j < n and text[j] in ".eE"
+            if is_float:
+                if text[j] == ".":
+                    j += 1
+                    while j < n and "0" <= text[j] <= "9":
+                        j += 1
+                if j < n and text[j] in "eE":
+                    j += 1
+                    if j < n and text[j] in "+-":
+                        j += 1
+                    while j < n and "0" <= text[j] <= "9":
+                        j += 1
+            elif int_digits > _MAX_INT_DIGITS:
+                raise ValueError("JSON integer exceeds digit limit")
+            i = j if j > i else i + 1
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON node limit exceeded")
+            continue
+        if text.startswith("true", i):
+            i += 4
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON node limit exceeded")
+            continue
+        if text.startswith("false", i):
+            i += 5
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON node limit exceeded")
+            continue
+        if text.startswith("null", i):
+            i += 4
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON node limit exceeded")
+            continue
+        break
+
+
 def _strict_json_loads(
     raw: bytes | str,
     *,
@@ -349,11 +808,11 @@ def _strict_json_loads(
     max_nodes: int = _MAX_JSON_NODES,
 ) -> Any:
     """Parse JSON strictly, rejecting non-finite numbers, dup keys, surrogates, and DoS shapes."""
-    if isinstance(raw, bytes):
+    if type(raw) is bytes:
         if len(raw) > max_bytes:
             raise ValueError("JSON payload exceeds byte cap")
         text = raw.decode("utf-8", errors="strict")
-    elif isinstance(raw, str):
+    elif type(raw) is str:
         if _has_surrogate(raw):
             raise ValueError("lone surrogate in JSON text")
         if len(raw) > max_bytes or len(raw.encode("utf-8", errors="strict")) > max_bytes:
@@ -361,6 +820,8 @@ def _strict_json_loads(
         text = raw
     else:
         raise TypeError("JSON payload must be str or bytes")
+
+    _prescan_json_bounds(text, max_depth=max_depth, max_nodes=max_nodes)
 
     pair_count = 0
 
@@ -388,7 +849,7 @@ def _strict_json_loads(
             pair_count += 1
             if pair_count > max_nodes:
                 raise ValueError("JSON node limit exceeded")
-            if isinstance(key, str) and _has_surrogate(key):
+            if type(key) is str and _has_surrogate(key):
                 raise ValueError("lone surrogate in JSON key")
             obj[key] = value
         return obj
@@ -404,7 +865,7 @@ def _strict_json_loads(
     except RecursionError as error:
         raise ValueError("JSON nesting limit exceeded") from error
 
-    stack: list[tuple[Any, int]] = [(data, 1 if isinstance(data, (dict, list)) else 0)]
+    stack: list[tuple[Any, int]] = [(data, 1 if type(data) in (dict, list) else 0)]
     nodes = 0
     while stack:
         item, depth = stack.pop()
@@ -413,22 +874,22 @@ def _strict_json_loads(
             raise ValueError("JSON node limit exceeded")
         if depth > max_depth:
             raise ValueError("JSON nesting limit exceeded")
-        if isinstance(item, str):
+        if type(item) is str:
             if _has_surrogate(item):
                 raise ValueError("lone surrogate in JSON string")
-        elif isinstance(item, dict):
+        elif type(item) is dict:
             for key, value in item.items():
-                if isinstance(key, str) and _has_surrogate(key):
+                if type(key) is str and _has_surrogate(key):
                     raise ValueError("lone surrogate in JSON key")
                 if nodes + len(stack) >= max_nodes:
                     raise ValueError("JSON node limit exceeded")
-                next_depth = depth + 1 if isinstance(value, (dict, list)) else depth
+                next_depth = depth + 1 if type(value) in (dict, list) else depth
                 stack.append((value, next_depth))
-        elif isinstance(item, list):
+        elif type(item) is list:
             for value in item:
                 if nodes + len(stack) >= max_nodes:
                     raise ValueError("JSON node limit exceeded")
-                next_depth = depth + 1 if isinstance(value, (dict, list)) else depth
+                next_depth = depth + 1 if type(value) in (dict, list) else depth
                 stack.append((value, next_depth))
     return data
 
@@ -549,11 +1010,10 @@ def _run(
     *,
     timeout: int | float = _RUN_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[str]:
-    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout) or timeout <= 0):
+    if not _finite_time(timeout) or timeout <= 0:
         raise tasks.BrowserTaskError("subprocess timeout must be a positive finite number")
     if (not isinstance(argv, (list, tuple)) or not argv
-            or not all(isinstance(arg, str) and not _has_unsafe_char(arg) for arg in argv)
+            or not all(type(arg) is str and not _has_unsafe_char(arg) for arg in argv)
             or not argv[0]):
         raise tasks.BrowserTaskError("subprocess argv must be non-empty strings without control characters")
     cmd = list(argv)
@@ -572,7 +1032,7 @@ def _run(
     except subprocess.TimeoutExpired as error:
         raw_stderr = (
             error.stderr.decode("utf-8", errors="replace")
-            if isinstance(error.stderr, bytes)
+            if type(error.stderr) is bytes
             else (error.stderr or "")
         )
         raise subprocess.TimeoutExpired(
@@ -583,7 +1043,7 @@ def _run(
         ) from None
     except OSError as error:
         detail = error.strerror or str(error)
-        if isinstance(error.filename, str) and error.filename:
+        if type(error.filename) is str and error.filename:
             detail = detail + ": " + error.filename
         raise OSError(error.errno, _sanitize_diagnostic(detail)) from None
     return subprocess.CompletedProcess(
@@ -728,7 +1188,7 @@ def _digest(rendered: tasks.Rendered) -> str:
 
 
 def _finite_time(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if type(value) not in (int, float):
         return False
     try:
         return math.isfinite(value)
@@ -747,14 +1207,13 @@ def _read(path: Path, name: str) -> dict[str, Any]:
         raise tasks.BrowserTaskError(
             "task record missing or unreadable: invalid JSON (no completion proof)"
         ) from error
-    schema_version = record.get("schema_version") if isinstance(record, dict) else None
-    if (not isinstance(record, dict)
-            or isinstance(schema_version, bool)
-            or not isinstance(schema_version, int)
+    schema_version = record.get("schema_version") if type(record) is dict else None
+    if (type(record) is not dict
+            or type(schema_version) is not int
             or schema_version != 1
             or record.get("name") != name):
         raise tasks.BrowserTaskError("invalid task record identity/schema")
-    if (not isinstance(record.get("task_id"), str) or record.get("task_id") not in SUPPORTED_TASKS
+    if (type(record.get("task_id")) is not str or record.get("task_id") not in SUPPORTED_TASKS
             or record.get("state") not in ("pending", "completed", "expired")):
         raise tasks.BrowserTaskError("unsupported task/state in record")
     if record["task_id"] == "github-app-create":
@@ -763,7 +1222,7 @@ def _read(path: Path, name: str) -> dict[str, Any]:
         _validate_owner_repo(record.get(key), kind=key)
     if "notify_owner" in record:
         notify_owner = record["notify_owner"]
-        if (not isinstance(notify_owner, str) or _has_unsafe_char(notify_owner)
+        if (type(notify_owner) is not str or _has_unsafe_char(notify_owner)
                 or ".." in notify_owner or not NOTIFY_OWNER.fullmatch(notify_owner)):
             raise tasks.BrowserTaskError("invalid notify-owner ID")
     for key in ("created_at", "deadline_at"):
@@ -773,23 +1232,23 @@ def _read(path: Path, name: str) -> dict[str, Any]:
     if record["deadline_at"] <= record["created_at"]:
         raise tasks.BrowserTaskError("invalid task deadline")
     root_value = record.get("root")
-    if not isinstance(root_value, str):
+    if type(root_value) is not str:
         raise tasks.BrowserTaskError("invalid task root")
     root_path = _validate_user_path(root_value, label="task root")
     if not root_path.is_absolute() or root_value.startswith("~"):
         raise tasks.BrowserTaskError("invalid task root")
-    if (not isinstance(record.get("template_sha256"), str)
+    if (type(record.get("template_sha256")) is not str
             or not _SHA256_HEX.fullmatch(record["template_sha256"])):
         raise tasks.BrowserTaskError("invalid template binding")
     deadline_re = re.compile(r"\Abrowser-task-" + re.escape(name) + r"-[0-9a-f]{16}\Z")
-    if not isinstance(record.get("deadline_name"), str) or not deadline_re.fullmatch(record["deadline_name"]):
+    if type(record.get("deadline_name")) is not str or not deadline_re.fullmatch(record["deadline_name"]):
         raise tasks.BrowserTaskError("invalid deadline binding")
     if record.get("state") == "completed":
         completed = record.get("completed_at")
         observation = record.get("observation")
         if (not _finite_time(completed)
                 or not record["created_at"] <= completed < record["deadline_at"]
-                or not isinstance(observation, dict)):
+                or type(observation) is not dict):
             raise tasks.BrowserTaskError("completed task lacks valid bound API observation proof")
         if not _completed_observation_ok(record, observation, completed):
             raise tasks.BrowserTaskError("completed task lacks valid bound API observation proof")
@@ -884,7 +1343,7 @@ def track(
         _write(path, record)
         try:
             proc = runner(argv)
-            rc_ok = not isinstance(proc.returncode, bool) and proc.returncode == 0
+            rc_ok = type(proc.returncode) is int and proc.returncode == 0
             try:
                 reply = _strict_json_loads(proc.stdout) if rc_ok else None
             except (ValueError, TypeError):
@@ -900,7 +1359,7 @@ def track(
                     and _REG_ID_HEX.fullmatch(reply["reg_id"])):
                 record["monitoring"] = "registered"
                 record["deadline_registration_id"] = reply["reg_id"]
-            elif isinstance(proc.returncode, int) and not isinstance(proc.returncode, bool) and proc.returncode != 0:
+            elif type(proc.returncode) is int and proc.returncode != 0:
                 record["monitoring"] = "registration-failed"
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -981,7 +1440,7 @@ def verify(
         if record["state"] == "completed" and record.get("monitoring") == "registered":
             try:
                 proc = runner([sys.executable, "-I", str(DEADLINE), "done", record["deadline_name"]])
-                rc_ok = not isinstance(proc.returncode, bool) and proc.returncode == 0
+                rc_ok = type(proc.returncode) is int and proc.returncode == 0
                 record["deadline_cleanup"] = "done" if rc_ok else "failed"
             except (OSError, subprocess.TimeoutExpired):
                 record["deadline_cleanup"] = "unknown"
@@ -1114,7 +1573,7 @@ def _observe_task(record: dict[str, Any], observation: dict[str, Any],
         return _observe_app(record, observation, runner)
     try:
         proc = runner(_verify_argv(record))
-        rc_ok = not isinstance(proc.returncode, bool) and proc.returncode == 0
+        rc_ok = type(proc.returncode) is int and proc.returncode == 0
         data = _strict_json_loads(proc.stdout) if rc_ok else None
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
         data = None
@@ -1186,7 +1645,7 @@ def _observe_app(record: dict[str, Any], observation: dict[str, Any],
     )
     try:
         proc = runner(_verify_argv(record))
-        rc_ok = not isinstance(proc.returncode, bool) and proc.returncode == 0
+        rc_ok = type(proc.returncode) is int and proc.returncode == 0
         app = _strict_json_loads(proc.stdout) if rc_ok else None
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
         app = None
@@ -1208,7 +1667,7 @@ def _observe_app(record: dict[str, Any], observation: dict[str, Any],
                 and observation["perm_pull_requests"] == "read")
     try:
         proc = runner(_installations_argv())
-        rc_ok = not isinstance(proc.returncode, bool) and proc.returncode == 0
+        rc_ok = type(proc.returncode) is int and proc.returncode == 0
         rows = _strict_json_loads(proc.stdout) if rc_ok else None
     except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
         rows = None
@@ -1231,7 +1690,7 @@ def _observe_app(record: dict[str, Any], observation: dict[str, Any],
             continue
         try:
             proc = runner(_installation_repos_argv(iid))
-            rc_ok = not isinstance(proc.returncode, bool) and proc.returncode == 0
+            rc_ok = type(proc.returncode) is int and proc.returncode == 0
             repos = _strict_json_loads(proc.stdout) if rc_ok else None
         except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
             repos = None

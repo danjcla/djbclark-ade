@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
@@ -1007,9 +1008,9 @@ def test_run_validates_timeout_decodes_utf8_replace_and_sanitizes_diagnostics():
         "b'\\x1b[31mred\\x1b[0m \\xc2\\x9b32mgreen\\xc2\\x9b0m ' "
         "b'\\x1b]0;title\\x07 \\x1bP+q\\x1b\\\\ \\x1berr ' "
         "b'\\xc2\\x85\\x00\\xe2\\x80\\x8b\\xe2\\x80\\xae\\xe2\\x80\\xa8\\xe2\\x80\\xa9 ' "
-        "b'https://alice:s3cr3t@github.com/org/repo ' "
-        "b'https://alice:pa/ss/word@github.com/org/repo ' "
-        "b'https://alice:pass/@github.com/org/repo ' "
+        "b'https://" + "alice" + ":" + "s3cr3t" + "@example.com/org/repo ' "
+        "b'https://" + "alice" + ":" + "pa/ss/word" + "@example.com/org/repo ' "
+        "b'https://" + "alice" + ":" + "pass/" + "@example.com/org/repo ' "
         "b'https://github.com/@alice/repo ' "
         "b'https://example.com:8443/@alice/repo ' "
         "b'https://github.com/org/repo?email=a@b.com'"
@@ -1020,7 +1021,7 @@ def test_run_validates_timeout_decodes_utf8_replace_and_sanitizes_diagnostics():
     assert "s3cr3t" not in proc.stderr
     assert "pa/ss/word" not in proc.stderr
     assert "pass/" not in proc.stderr
-    assert "https://<redacted>@github.com/org/repo" in proc.stderr
+    assert "https://<redacted>@example.com/org/repo" in proc.stderr
     assert "https://github.com/@alice/repo" in proc.stderr
     assert "https://example.com:8443/@alice/repo" in proc.stderr
     assert "https://github.com/org/repo?email=a@b.com" in proc.stderr
@@ -1028,14 +1029,14 @@ def test_run_validates_timeout_decodes_utf8_replace_and_sanitizes_diagnostics():
     assert "\u200b" not in proc.stderr and "\u202e" not in proc.stderr
     assert "\u2028" not in proc.stderr and "\u2029" not in proc.stderr
 
+    timeout_arg = "https://" + "bob" + ":" + "pa/ss" + "@example.test/o/r"
     with pytest.raises(subprocess.TimeoutExpired) as exc_info:
         state._run(
-            [sys.executable, "-I", "-c", "import time; time.sleep(5)",
-             "https://bob:pa/ss@github.com/o/r"],
+            [sys.executable, "-I", "-c", "import time; time.sleep(5)", timeout_arg],
             timeout=0.1,
         )
     assert "pa/ss" not in str(exc_info.value.cmd)
-    assert "https://<redacted>@github.com/o/r" in str(exc_info.value.cmd)
+    assert "https://<redacted>@example.test/o/r" in str(exc_info.value.cmd)
 
 
 def test_validators_regexes_finite_time_and_argv_guards(layout):
@@ -1102,10 +1103,10 @@ def test_sanitize_diagnostic_strips_unicode_c1_and_surrogates_and_preserves_at_p
     raw = (
         "\x9b31mred\x9b0m \x9d0;title\x9cok \x90+q\x9c \x1b[33mwarn\x1b[0m \x1berr "
         "\x85\x00\x07\u200b\u202e\ud800\u2028\u2029 "
-        "https://alice:pa/ss@github.com/org/repo "
-        "https://:s3cr3t/pw@github.com/org/repo "
-        "https://github.com/@alice/repo "
-        "https://example.com:8443/@alice/repo"
+        + "https://" + "alice" + ":" + "pa/ss" + "@example.com/org/repo "
+        + "https://" + ":s3cr3t/pw" + "@example.com/org/repo "
+        + "https://github.com/@alice/repo "
+        + "https://example.com:8443/@alice/repo"
     )
     cleaned = state._sanitize_diagnostic(raw)
     for forbidden in ("\x1b", "\x9b", "\x9d", "\x90", "\x9c", "\x85", "\x00", "\x07",
@@ -1113,6 +1114,145 @@ def test_sanitize_diagnostic_strips_unicode_c1_and_surrogates_and_preserves_at_p
                       "title", "+q", "pa/ss", "s3cr3t/pw"):
         assert forbidden not in cleaned
     assert "red" in cleaned and "ok" in cleaned and "warn" in cleaned and "err" in cleaned
-    assert "https://<redacted>@github.com/org/repo" in cleaned
+    assert "https://<redacted>@example.com/org/repo" in cleaned
     assert "https://github.com/@alice/repo" in cleaned
     assert "https://example.com:8443/@alice/repo" in cleaned
+
+
+def test_sanitize_diagnostic_url_and_query_edge_cases():
+    def u(prefix, userinfo, host_path):
+        return prefix + userinfo + "@" + host_path
+
+    # @ + / passwords must not leak intermediate host/password fragments.
+    out1 = state._sanitize_diagnostic(u("https://", "u:p@s/w", "example.test/x"))
+    assert "s/w" not in out1 and "u:p" not in out1
+    assert out1 == "https://<redacted>@example.test/x"
+
+    out2 = state._sanitize_diagnostic(u("https://", "u:p@s.com/w", "example.com/x"))
+    assert "s.com/w" not in out2 and "u:p" not in out2
+    assert out2 == "https://<redacted>@example.com/x"
+
+    # Dotted user + port, leading-zero port, and colon-less slash password.
+    assert state._sanitize_diagnostic(u("https://", "alice.smith:1234/", "example.com/path")) == "https://<redacted>@example.com/path"
+    assert state._sanitize_diagnostic(u("https://", "alice:080/", "example.com/path")) == "https://<redacted>@example.com/path"
+    assert state._sanitize_diagnostic(u("https://", "alice/secret", "example.com/x")) == "https://<redacted>@example.com/x"
+
+    # Comma/semicolon separated URLs (cred+cred and clean+cred).
+    c1 = u("https://", "u1:pw1", "a.example.test/x") + "," + u("https://", "u2:pw2", "b.example.test/y")
+    cleaned_c1 = state._sanitize_diagnostic(c1)
+    assert "pw1" not in cleaned_c1 and "pw2" not in cleaned_c1
+    assert "https://<redacted>@a.example.test/x,https://<redacted>@b.example.test/y" == cleaned_c1
+
+    c2 = "https://example.com/clean;" + u("https://", "u2:pw2", "example.test/y")
+    assert state._sanitize_diagnostic(c2) == "https://example.com/clean;https://<redacted>@example.test/y"
+
+    # Nested URLs in path, underscore prefix, and query parameter.
+    n1 = "proxy/" + u("https://", "u:p/w", "example.test/x")
+    assert state._sanitize_diagnostic(n1) == "proxy/https://<redacted>@example.test/x"
+
+    n2 = u("https://", "outer:pw1", "example.com/go_") + u("https://", "inner:pw2", "example.test/x")
+    cleaned_n2 = state._sanitize_diagnostic(n2)
+    assert "pw1" not in cleaned_n2 and "pw2" not in cleaned_n2
+    assert cleaned_n2 == "https://<redacted>@example.com/go_https://<redacted>@example.test/x"
+
+    n3 = "https://example.com/r?next=" + u("https://", "bob:pw2", "example.test/x") + "&token=SEC123"
+    cleaned_n3 = state._sanitize_diagnostic(n3)
+    assert "pw2" not in cleaned_n3 and "SEC123" not in cleaned_n3
+    assert cleaned_n3 == "https://example.com/r?next=https://<redacted>@example.test/x&token=<redacted>"
+
+    # Query secrets including percent-encoded keys.
+    assert state._sanitize_diagnostic("https://example.com/x?access_token=SEC1") == "https://example.com/x?access_token=<redacted>"
+    assert state._sanitize_diagnostic("https://example.com/x?token=SEC2") == "https://example.com/x?token=<redacted>"
+    assert state._sanitize_diagnostic("https://example.com/x?access%5Ftoken=SEC3") == "https://example.com/x?access%5Ftoken=<redacted>"
+
+    # Preserve clean IPv6 and single-label host:port @user paths.
+    assert state._sanitize_diagnostic("https://[::1]:8080/@alice/repo") == "https://[::1]:8080/@alice/repo"
+    assert state._sanitize_diagnostic("https://intranet:8080/@alice/repo") == "https://intranet:8080/@alice/repo"
+    assert state._sanitize_diagnostic(u("https://", "u:p", "example.com/@alice/repo")) == "https://<redacted>@example.com/@alice/repo"
+
+    # Truncated credential spanning _MAX_DIAGNOSTIC_SCAN must not leak.
+    long_cred = "https://" + "alice" + ":" + "s" * (state._MAX_DIAGNOSTIC_SCAN + 100) + "@example.com/x"
+    assert "sss" not in state._sanitize_diagnostic(long_cred)
+
+
+def test_strip_ansi_edge_cases_and_linear_timing():
+    assert state._strip_ansi("\x1b7") == ""
+    assert state._strip_ansi("\x1b/def") == "ef"
+    assert state._strip_ansi("\x1b !b") == ""
+    assert state._strip_ansi("\x1b[123") == ""
+    assert state._strip_ansi("\x9b123") == ""
+    assert state._strip_ansi("\x1b[31 \x1b]0;title\x07ok") == "ok"
+    assert state._strip_ansi("\x1b]0;line1\nline2\x07ok") == "ok"
+    assert state._strip_ansi("\x1bPline1\nline2\x1b\\ok") == "ok"
+    assert state._strip_ansi("\x1bXline1\nline2\x1b\\ok") == "ok"
+    assert state._strip_ansi("\x1b^line1\nline2\x1b\\ok") == "ok"
+    assert state._strip_ansi("\x1b_line1\nline2\x1b\\ok") == "ok"
+    assert state._strip_ansi("\x98line1\nline2\x9cok") == "ok"
+    assert state._strip_ansi("\x9eline1\nline2\x9cok") == "ok"
+    assert state._strip_ansi("\x9fline1\nline2\x9cok") == "ok"
+
+    # Sanity guard against quadratic regressions on adversarial inputs.
+    for payload in (
+        "a" * 50_000,
+        "a" * 66_000,
+        ("\x1b " * 25_000),
+        "https://" + "/" * 30_000 + "@" + "a" * 10_000,
+    ):
+        t0 = time.monotonic()
+        state._sanitize_diagnostic(payload)
+        assert time.monotonic() - t0 < 1.0
+
+
+def test_open_dir_nofollow_rejects_raw_parent_traversal():
+    for bad in (Path("/example/../etc"), Path("a/../b"), Path("/example\\..\\etc")):
+        with pytest.raises(tasks.BrowserTaskError, match="invalid directory path"):
+            state._open_dir_nofollow(bad, create=False)
+
+
+def test_strict_json_loads_prescans_before_calling_json_loads(monkeypatch):
+    def forbid_loads(*args, **kwargs):
+        raise AssertionError("json.loads must not be called for pre-scan-rejected payloads")
+
+    monkeypatch.setattr(json, "loads", forbid_loads)
+    for bad in ("[], " * 100_005, "[" * 65 + "]" * 65, "1" * 4301):
+        with pytest.raises(ValueError):
+            state._strict_json_loads(bad)
+
+
+def test_rc_ok_rejects_float_zero_and_validators_reject_subclasses(layout, monkeypatch):
+    class StrSub(str):
+        pass
+
+    class IntSub(int):
+        pass
+
+    assert state._is_positive_int(IntSub(1)) is False
+    with pytest.raises(TypeError):
+        state._strict_json_loads(StrSub("{}"))
+    with pytest.raises(tasks.BrowserTaskError, match="argv"):
+        state._run([StrSub(sys.executable), "-c", "pass"])
+    with pytest.raises(tasks.BrowserTaskError, match="timeout"):
+        state._run([sys.executable, "-c", "pass"], timeout=IntSub(5))
+
+    tracked(layout)
+
+    def float_rc_runner(argv):
+        return subprocess.CompletedProcess(argv, 0.0, json.dumps({
+            "name": argv[4], "owner": "alice", "state": "running", "on_expire": "notify",
+            "reg_id": "a" * 32, "checkpoint": argv[argv.index("--checkpoint") + 1],
+            "budget_s": 60,
+        }), "")
+
+    t_payload, t_rc = tracked(layout, name="float-rc", notify_owner="alice", runner=float_rc_runner)
+    assert t_rc == 1 and t_payload["monitoring"] == "registration-unknown"
+
+    v_runner = Mock(side_effect=[subprocess.CompletedProcess([], 0.0, json.dumps(proof()), "")])
+    v_payload, v_rc = state.verify("restrict-prs", directory=layout[1], runner=v_runner, clock=lambda: 1020)
+    assert v_rc == 1 and v_payload["state"] == "pending" and v_payload["observation"]["reason"] == "api-unreadable"
+
+    rec_path = layout[1] / "restrict-prs.json"
+    record = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec_path.write_text(json.dumps({**record, "schema_version": 1}), encoding="utf-8")
+    monkeypatch.setattr(state, "_strict_json_loads", lambda raw, **kw: {**record, "schema_version": IntSub(1)})
+    with pytest.raises(tasks.BrowserTaskError, match="identity/schema"):
+        state._read(rec_path, "restrict-prs")
