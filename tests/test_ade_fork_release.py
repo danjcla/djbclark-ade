@@ -1589,7 +1589,15 @@ def test_cross_module_receipt_accepted_and_spoofs_rejected(deployment, evidence)
     # Different module name is rejected.
     alt_spec = importlib.util.spec_from_file_location('ade_fork_release_alt', _RELEASE_PATH)
     alt = importlib.util.module_from_spec(alt_spec)
-    alt_spec.loader.exec_module(alt)
+    prev_alt = sys.modules.get(alt_spec.name)
+    sys.modules[alt_spec.name] = alt
+    try:
+        alt_spec.loader.exec_module(alt)
+    finally:
+        if prev_alt is None:
+            sys.modules.pop(alt_spec.name, None)
+        else:
+            sys.modules[alt_spec.name] = prev_alt
     alt_receipt = alt.make_receipt(bindings, policy, results)
 
     class SubReceipt(m.Receipt):
@@ -1674,10 +1682,103 @@ def test_cross_module_receipt_accepted_and_spoofs_rejected(deployment, evidence)
     object.__setattr__(tampered_own_sub, 'encoded', _BytesSub(valid_bytes))
     tampered_own_none = m.make_receipt(bindings, policy, results)
     object.__setattr__(tampered_own_none, 'encoded', None)
+    tampered_own_sha = m.make_receipt(bindings, policy, results)
+    object.__getattribute__(tampered_own_sha, '__dict__')['sha256'] = '0' * 64
+    tampered_own_setattr = m.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_own_setattr, '__setattr__', lambda *_: None)
+    tampered_own_extra = m.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_own_extra, 'extra', 1)
+    tampered_own_deleted = m.make_receipt(bindings, policy, results)
+    object.__delattr__(tampered_own_deleted, 'encoded')
     tampered_other = other.make_receipt(bindings, policy, results)
     object.__setattr__(tampered_other, 'encoded', bytearray(valid_bytes))
     tampered_other_sub = other.make_receipt(bindings, policy, results)
     object.__setattr__(tampered_other_sub, 'encoded', _BytesSub(valid_bytes))
+    tampered_other_sha = other.make_receipt(bindings, policy, results)
+    object.__getattribute__(tampered_other_sha, '__dict__')['sha256'] = '0' * 64
+    tampered_other_extra = other.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_other_extra, 'extra', 1)
+    tampered_other_deleted = other.make_receipt(bindings, policy, results)
+    object.__delattr__(tampered_other_deleted, 'encoded')
+
+    # compile(..., own_code.co_filename) + forged sha256 + post-creation __setattr__ spoof.
+    own_code = m.Receipt.sha256.fget.__code__
+    forged_src = (
+        'from __future__ import annotations\n'
+        '@dataclass(frozen=True)\n'
+        'class Receipt:\n'
+        '    """Immutable encoded content, not an authentication credential."""\n'
+        '    encoded: bytes\n'
+        '    def __post_init__(self):\n'
+        '        if type(self.encoded) is not bytes:\n'
+        "            raise ContractError('receipt must contain immutable bytes')\n"
+        '    @property\n'
+        '    def sha256(self):\n'
+        f'        return {"0" * 64!r}\n'
+    )
+    forged_ns = {'__name__': 'ade_fork_release', '__file__': m.__file__, 'dataclass': dataclass, 'ContractError': m.ContractError}
+    exec(compile(forged_src, own_code.co_filename, 'exec'), forged_ns)
+    ForgedReceipt = forged_ns['Receipt']
+    ForgedReceipt.__setattr__ = lambda self, k, v: object.__setattr__(self, k, v)
+    compiled_spoof = ForgedReceipt(valid_bytes)
+    assert compiled_spoof.sha256 == '0' * 64
+    compiled_spoof.encoded = b'mutated'
+    compiled_spoof.encoded = valid_bytes
+
+    # Exact Receipt source compiled with own filename: reject fake hashlib and post-creation mutations.
+    pad = '\n' * max(0, getattr(m.Receipt, '__firstlineno__', 2) - 2)
+    exact_src = (
+        'from __future__ import annotations\n' + pad
+        + '@dataclass(frozen=True)\n'
+        'class Receipt:\n'
+        '    """Immutable encoded content, not an authentication credential."""\n'
+        '    encoded: bytes\n'
+        '\n'
+        '    def __post_init__(self):\n'
+        '        if type(self.encoded) is not bytes:\n'
+        "            raise ContractError('receipt must contain immutable bytes')\n"
+        '\n'
+        '    @property\n'
+        '    def sha256(self):\n'
+        '        return hashlib.sha256(self.encoded).hexdigest()\n'
+    )
+
+    def _compile_exact(hl):
+        ns = {
+            '__name__': 'ade_fork_release',
+            '__file__': m.__file__,
+            'dataclass': dataclass,
+            'ContractError': m.ContractError,
+            'hashlib': hl,
+        }
+        exec(compile(exact_src, own_code.co_filename, 'exec'), ns)
+        return ns['Receipt']
+
+    fake_hashlib = SimpleNamespace(sha256=lambda _: SimpleNamespace(hexdigest=lambda: '0' * 64))
+    fake_hl_spoof = _compile_exact(fake_hashlib)(valid_bytes)
+    assert fake_hl_spoof.sha256 == '0' * 64
+
+    mut_setattr_cls = _compile_exact(_hashlib)
+    mut_setattr_cls.__setattr__ = lambda self, k, v: object.__setattr__(self, k, v)
+    mut_setattr_spoof = mut_setattr_cls(valid_bytes)
+    mut_setattr_spoof.encoded = b'mutated'
+    mut_setattr_spoof.encoded = valid_bytes
+
+    mut_delattr_cls = _compile_exact(_hashlib)
+    mut_delattr_cls.__delattr__ = lambda self, k: object.__delattr__(self, k)
+    mut_delattr_spoof = mut_delattr_cls(valid_bytes)
+
+    extra_attr_cls = _compile_exact(_hashlib)
+    extra_attr_cls.extra = 1
+    extra_attr_spoof = extra_attr_cls(valid_bytes)
+
+    wrong_closure_cls = _compile_exact(_hashlib)
+    wrong_closure_cls.__setattr__ = m.Receipt.__setattr__
+    wrong_closure_spoof = wrong_closure_cls(valid_bytes)
+
+    fset_sha_cls = _compile_exact(_hashlib)
+    fset_sha_cls.sha256 = property(fget=fset_sha_cls.sha256.fget, fset=lambda *_: None)
+    fset_sha_spoof = fset_sha_cls(valid_bytes)
 
     for bad in (
         alt_receipt,
@@ -1696,8 +1797,22 @@ def test_cross_module_receipt_accepted_and_spoofs_rejected(deployment, evidence)
         tampered_own,
         tampered_own_sub,
         tampered_own_none,
+        tampered_own_sha,
+        tampered_own_setattr,
+        tampered_own_extra,
+        tampered_own_deleted,
         tampered_other,
         tampered_other_sub,
+        tampered_other_sha,
+        tampered_other_extra,
+        tampered_other_deleted,
+        compiled_spoof,
+        fake_hl_spoof,
+        mut_setattr_spoof,
+        mut_delattr_spoof,
+        extra_attr_spoof,
+        wrong_closure_spoof,
+        fset_sha_spoof,
     ):
         with pytest.raises(m.ContractError, match='receipt required'):
             m.validate(bad, bindings, policy, artifact=artifact)

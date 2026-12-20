@@ -679,48 +679,191 @@ def make_receipt(bindings: dict, policy: dict, results: dict) -> Receipt:
     return Receipt(canonical({'bindings': bindings, 'results': results}))
 
 
-def _is_receipt(value: object) -> bool:
-    if type(value) is Receipt:
-        try:
-            return type(object.__getattribute__(value, 'encoded')) is bytes
-        except AttributeError:
-            return False
-    cls = type(value)
+def _same_code(other_code: object, own_code: object) -> bool:
+    if type(other_code) is not type(own_code) or type(other_code.co_filename) is not str:
+        return False
+    same_file = (
+        other_code.co_filename == own_code.co_filename
+        if own_code.co_filename == '<string>'
+        else os.path.realpath(other_code.co_filename) == os.path.realpath(own_code.co_filename)
+    )
+    return (
+        same_file
+        and other_code.co_code == own_code.co_code
+        and len(other_code.co_consts) == len(own_code.co_consts)
+        and all(
+            type(a) is type(b) and a == b
+            for a, b in zip(other_code.co_consts, own_code.co_consts, strict=True)
+        )
+        and other_code.co_names == own_code.co_names
+        and other_code.co_varnames == own_code.co_varnames
+        and other_code.co_freevars == own_code.co_freevars
+        and other_code.co_cellvars == own_code.co_cellvars
+        and other_code.co_argcount == own_code.co_argcount
+        and other_code.co_posonlyargcount == own_code.co_posonlyargcount
+        and other_code.co_kwonlyargcount == own_code.co_kwonlyargcount
+        and other_code.co_flags == own_code.co_flags
+    )
+
+
+def _same_receipt_func(other_fn: object, own_fn: object, cls: type, *, check_closure: bool = True) -> bool:
+    if type(other_fn) is not type(own_fn):
+        return False
     if (
-        type(cls) is not type
-        or cls.__name__ != 'Receipt'
-        or cls.__module__ != __name__
-        or getattr(cls, '__qualname__', None) != 'Receipt'
-        or cls.__bases__ != (object,)
+        type(other_fn.__module__) is not str
+        or other_fn.__module__ != own_fn.__module__
+        or type(other_fn.__qualname__) is not str
+        or other_fn.__qualname__ != own_fn.__qualname__
+        or other_fn.__defaults__ is not own_fn.__defaults__
+        or other_fn.__kwdefaults__ is not own_fn.__kwdefaults__
+        or not _same_code(getattr(other_fn, '__code__', None), getattr(own_fn, '__code__', None))
     ):
         return False
-    fields = cls.__dict__.get('__dataclass_fields__')
-    params = cls.__dict__.get('__dataclass_params__')
-    sha_prop = cls.__dict__.get('sha256')
-    if (
-        type(fields) is not dict
-        or tuple(fields) != ('encoded',)
-        or getattr(params, 'frozen', False) is not True
-        or type(sha_prop) is not property
-        or sha_prop.fget is None
-        or sha_prop.fset is not None
-        or sha_prop.fdel is not None
-        or getattr(sha_prop.fget, '__module__', None) != __name__
-        or getattr(sha_prop.fget, '__qualname__', None) != 'Receipt.sha256'
-    ):
-        return False
-    other_code = getattr(sha_prop.fget, '__code__', None)
-    own_code = getattr(Receipt.sha256.fget, '__code__', None)
-    if (
-        other_code is None
-        or own_code is None
-        or os.path.realpath(other_code.co_filename) != os.path.realpath(own_code.co_filename)
-    ):
+    if not check_closure:
+        return True
+    own_cl = own_fn.__closure__
+    other_cl = other_fn.__closure__
+    if own_cl is None:
+        return other_cl is None
+    if type(other_cl) is not tuple or len(other_cl) != len(own_cl):
         return False
     try:
-        return type(object.__getattribute__(value, 'encoded')) is bytes
+        for o_cell, r_cell in zip(other_cl, own_cl, strict=True):
+            expected_cell = cls if r_cell.cell_contents is Receipt else r_cell.cell_contents
+            if o_cell.cell_contents is not expected_cell:
+                return False
+    except ValueError:
+        return False
+    return True
+
+
+def _valid_receipt_globals(candidate: object) -> bool:
+    return (
+        type(candidate) is dict
+        and type(candidate.get('__name__')) is str
+        and candidate.get('__name__') == __name__
+        and type(candidate.get('__file__')) is str
+        and os.path.realpath(candidate['__file__']) == os.path.realpath(__file__)
+        and candidate.get('hashlib') is hashlib
+        and candidate.get('__builtins__') is globals().get('__builtins__')
+        and candidate.get('bytes', bytes) is bytes
+        and candidate.get('type', type) is type
+        and candidate.get('super', super) is super
+        and candidate.get('hash', hash) is hash
+        and candidate.get('NotImplemented', NotImplemented) is NotImplemented
+    )
+
+
+def _is_receipt(value: object) -> bool:
+    cls = type(value)
+    if cls is not Receipt:
+        if (
+            type(cls) is not type
+            or type(cls.__name__) is not str
+            or cls.__name__ != 'Receipt'
+            or type(cls.__module__) is not str
+            or cls.__module__ != __name__
+            or type(getattr(cls, '__qualname__', None)) is not str
+            or cls.__qualname__ != 'Receipt'
+            or cls.__bases__ != (object,)
+        ):
+            return False
+        own_dict = Receipt.__dict__
+        cls_dict = cls.__dict__
+        if frozenset(cls_dict) != frozenset(own_dict):
+            return False
+        if (
+            type(cls_dict['__module__']) is not str
+            or cls_dict['__module__'] != __name__
+            or type(cls_dict['__doc__']) is not str
+            or cls_dict['__doc__'] != own_dict['__doc__']
+            or type(cls_dict['__match_args__']) is not tuple
+            or cls_dict['__match_args__'] != own_dict['__match_args__']
+            or type(cls_dict['__annotations__']) is not dict
+            or cls_dict['__annotations__'] != own_dict['__annotations__']
+            or any(type(k) is not str or type(v) is not str for k, v in cls_dict['__annotations__'].items())
+        ):
+            return False
+        for desc_name in ('__dict__', '__weakref__'):
+            desc = cls_dict[desc_name]
+            own_desc = own_dict[desc_name]
+            expected_objclass = cls if own_desc.__objclass__ is Receipt else own_desc.__objclass__
+            if (
+                type(desc) is not type(own_desc)
+                or desc.__name__ != own_desc.__name__
+                or desc.__objclass__ is not expected_objclass
+            ):
+                return False
+        if '__firstlineno__' in own_dict:
+            if type(cls_dict['__firstlineno__']) is not int or cls_dict['__firstlineno__'] != own_dict['__firstlineno__']:
+                return False
+        if '__static_attributes__' in own_dict:
+            if (
+                type(cls_dict['__static_attributes__']) is not tuple
+                or cls_dict['__static_attributes__'] != own_dict['__static_attributes__']
+            ):
+                return False
+        if '__replace__' in own_dict and cls_dict['__replace__'] is not own_dict['__replace__']:
+            return False
+        own_params = own_dict['__dataclass_params__']
+        params = cls_dict['__dataclass_params__']
+        if type(params) is not type(own_params):
+            return False
+        if any(getattr(params, slot) is not getattr(own_params, slot) for slot in own_params.__slots__):
+            return False
+        fields = cls_dict['__dataclass_fields__']
+        if type(fields) is not dict or tuple(fields) != ('encoded',) or type(next(iter(fields))) is not str:
+            return False
+        own_field = own_dict['__dataclass_fields__']['encoded']
+        field = fields['encoded']
+        if type(field) is not type(own_field):
+            return False
+        for slot in own_field.__slots__:
+            got, want = getattr(field, slot), getattr(own_field, slot)
+            if slot in ('name', 'type', 'doc', 'metadata'):
+                if type(got) is not type(want) or got != want:
+                    return False
+            elif got is not want:
+                return False
+        sha_prop = cls_dict['sha256']
+        if (
+            type(sha_prop) is not property
+            or sha_prop.fset is not None
+            or sha_prop.fdel is not None
+            or not _same_receipt_func(sha_prop.fget, own_dict['sha256'].fget, cls)
+        ):
+            return False
+        other_globals = sha_prop.fget.__globals__
+        if not _valid_receipt_globals(other_globals):
+            return False
+        post_init = cls_dict['__post_init__']
+        if (
+            not _same_receipt_func(post_init, own_dict['__post_init__'], cls)
+            or post_init.__globals__ is not other_globals
+        ):
+            return False
+        for method_name in ('__init__', '__setattr__', '__delattr__', '__eq__', '__hash__'):
+            other_fn = cls_dict[method_name]
+            if not _same_receipt_func(other_fn, own_dict[method_name], cls):
+                return False
+            fn_globals = other_fn.__globals__
+            if (
+                fn_globals is not other_globals
+                and fn_globals is not globals()
+                and not _valid_receipt_globals(fn_globals)
+            ):
+                return False
+        if not _same_receipt_func(cls_dict['__repr__'], own_dict['__repr__'], cls, check_closure=False):
+            return False
+    try:
+        inst_dict = object.__getattribute__(value, '__dict__')
     except AttributeError:
         return False
+    return (
+        type(inst_dict) is dict
+        and set(inst_dict) == {'encoded'}
+        and type(inst_dict['encoded']) is bytes
+    )
 
 
 def validate(receipt: Receipt, expected: dict, policy: dict, *,
