@@ -56,10 +56,19 @@ _MAX_STRUCT_DEPTH = 32
 _MAX_STRUCT_NODES = 50_000
 _MAX_NUMBER_CHARS = 100
 _MAX_INT_BITS = 340
+_MAX_SERVER_ID_LEN = 128
+_MAX_REFUSED_REASONS = 16
+_MAX_REASON_ITEM_LEN = 128
+_MAX_REASON_SCAN_CHARS = 4096
 _PASEO_TIMEOUT_S = 3.0
 _BAD_STR_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
-_HOST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}\Z")
+_HOST_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,252}\Z")
+_SAFE_INT_RE = re.compile(r"\A[+-]?[0-9]+\Z")
+_JSON_WS_RE = re.compile(r"[ \t\r\n]+")
+_TOML_HWS_RE = re.compile(r"[ \t\r]+")
+_ANSI_INTRO_RE = re.compile(r"[\x1b\x90\x98\x9b\x9d\x9e\x9f]")
+_ANSI_STR_TERM_RE = re.compile(r"\x07|\x1b\\|\x9c|\n")
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -100,11 +109,91 @@ def _has_bad_str_chars(value: str) -> bool:
     return any(ch == "\x00" or unicodedata.category(ch) in _BAD_STR_CATEGORIES for ch in value)
 
 
+def _strip_ansi(text: str) -> str:
+    n = len(text)
+    if n == 0 or _ANSI_INTRO_RE.search(text) is None:
+        return text
+    out: list[str] = []
+    i = 0
+    while i < n:
+        m = _ANSI_INTRO_RE.search(text, i)
+        if m is None:
+            out.append(text[i:])
+            break
+        start = m.start()
+        if start > i:
+            out.append(text[i:start])
+        ch = text[start]
+        if ch == "\x9b":
+            j = start + 1
+            while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                j += 1
+            while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                j += 1
+            if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                j += 1
+            i = j
+        elif ch in "\x90\x98\x9d\x9e\x9f":
+            tm = _ANSI_STR_TERM_RE.search(text, start + 1)
+            if tm is None:
+                break
+            i = tm.end()
+        else:
+            nxt = start + 1
+            if nxt >= n:
+                break
+            c2 = text[nxt]
+            if c2 == "[":
+                j = nxt + 1
+                while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                    j += 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+            elif c2 in "]PX^_":
+                tm = _ANSI_STR_TERM_RE.search(text, nxt + 1)
+                if tm is None:
+                    break
+                i = tm.end()
+            elif 0x20 <= ord(c2) <= 0x2F:
+                j = nxt + 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x30 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+            elif c2 in "\x1b\x90\x98\x9b\x9d\x9e\x9f":
+                i = nxt
+            else:
+                i = nxt + 1
+    return "".join(out)
+
+
+def _sanitize_reason_token(raw: Any, max_len: int = _MAX_REASON_ITEM_LEN) -> str:
+    try:
+        text = raw if isinstance(raw, str) else str(raw)
+    except Exception:  # noqa: BLE001
+        return ""
+    if len(text) > _MAX_REASON_SCAN_CHARS:
+        text = text[:_MAX_REASON_SCAN_CHARS]
+    stripped = _strip_ansi(text)
+    cleaned = "".join(
+        ch for ch in stripped if ch != "\x00" and unicodedata.category(ch) not in _BAD_STR_CATEGORIES
+    ).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
+    return cleaned
+
+
 def _is_valid_host_name(value: Any) -> bool:
     return (
         isinstance(value, str)
         and bool(value)
         and not value.startswith("-")
+        and not value.endswith(".")
+        and ".." not in value
         and not _has_bad_str_chars(value)
         and not any(ch.isspace() for ch in value)
         and _HOST_NAME_RE.fullmatch(value) is not None
@@ -164,15 +253,15 @@ def _validate_user_path(raw: Any, *, home_dir: Path | None = None) -> Path | Non
 
 
 def _safe_float(val: Any, default: float | None = None) -> float | None:
-    if type(val) is bool or val is None:
+    if val is None or type(val) is bool:
         return default
-    if isinstance(val, (int, float)):
+    if type(val) is int or type(val) is float:
         try:
             f = float(val)
         except (OverflowError, ValueError):
             return default
         return f if math.isfinite(f) else default
-    if isinstance(val, str):
+    if type(val) is str:
         s = val.strip()
         if not s or len(s) > _MAX_NUMBER_CHARS or _has_bad_str_chars(s):
             return default
@@ -185,11 +274,11 @@ def _safe_float(val: Any, default: float | None = None) -> float | None:
 
 
 def _safe_int(val: Any, default: int | None = None) -> int | None:
-    if type(val) is bool or val is None:
+    if val is None or type(val) is bool:
         return default
-    if isinstance(val, int):
+    if type(val) is int:
         return val if val.bit_length() <= _MAX_INT_BITS else default
-    if isinstance(val, float):
+    if type(val) is float:
         if not math.isfinite(val):
             return default
         try:
@@ -197,9 +286,14 @@ def _safe_int(val: Any, default: int | None = None) -> int | None:
         except (OverflowError, ValueError):
             return default
         return n if n.bit_length() <= _MAX_INT_BITS else default
-    if isinstance(val, str):
+    if type(val) is str:
         s = val.strip()
-        if not s or len(s) > _MAX_NUMBER_CHARS or _has_bad_str_chars(s):
+        if (
+            not s
+            or len(s) > _MAX_NUMBER_CHARS
+            or _has_bad_str_chars(s)
+            or _SAFE_INT_RE.fullmatch(s) is None
+        ):
             return default
         try:
             n = int(s)
@@ -256,12 +350,19 @@ def _read_regular_bytes_nofollow(path: Path | str, max_bytes: int) -> bytes | No
                         return None
                     priv_fd = os.open("private", _DIR_OPEN_FLAGS, dir_fd=dir_fd)
                     try:
-                        if os.fstat(priv_fd).st_uid != 0:
+                        priv_st = os.fstat(priv_fd)
+                        if not stat.S_ISDIR(priv_st.st_mode) or priv_st.st_uid != 0:
                             return None
-                        next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=priv_fd)
-                        if os.fstat(next_fd).st_uid != 0:
-                            _close_fd(next_fd)
-                            return None
+                        cand_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=priv_fd)
+                        try:
+                            next_st = os.fstat(cand_fd)
+                            if not stat.S_ISDIR(next_st.st_mode) or next_st.st_uid != 0:
+                                _close_fd(cand_fd)
+                                return None
+                        except BaseException:
+                            _close_fd(cand_fd)
+                            raise
+                        next_fd = cand_fd
                     finally:
                         _close_fd(priv_fd)
                 else:
@@ -324,29 +425,302 @@ def _reject_dup_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _check_json_depth(text: str, max_depth: int) -> None:
+def _prescan_json_bounds(
+    text: str,
+    *,
+    max_depth: int,
+    max_nodes: int,
+    max_number_chars: int = _MAX_NUMBER_CHARS,
+) -> None:
+    n = len(text)
+    i = 0
     depth = 0
-    in_str = False
-    escaped = False
-    for ch in text:
-        if in_str:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
+    nodes = 0
+    # True for object ({), False for array ([).
+    containers: list[bool] = []
+    expect_key = False
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            m = _JSON_WS_RE.match(text, i)
+            i = m.end() if m is not None else i + 1
             continue
         if ch == '"':
-            in_str = True
-        elif ch in "{[":
+            if not expect_key:
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ValueError("JSON node limit exceeded")
+            j = i + 1
+            while True:
+                q = text.find('"', j)
+                if q < 0:
+                    raise ValueError("unterminated JSON string")
+                bs = 0
+                k = q - 1
+                while k >= j and text[k] == "\\":
+                    bs += 1
+                    k -= 1
+                if bs % 2 == 0:
+                    i = q + 1
+                    break
+                j = q + 1
+            continue
+        if ch in "{[":
             depth += 1
             if depth > max_depth:
                 raise ValueError("JSON nesting depth exceeded")
-        elif ch in "}]":
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON node limit exceeded")
+            is_obj = ch == "{"
+            containers.append(is_obj)
+            expect_key = is_obj
+            i += 1
+            continue
+        if ch in "}]":
             depth -= 1
-            if depth < 0:
+            if depth < 0 or not containers:
                 raise ValueError("unbalanced JSON closing delimiter")
+            if containers.pop() != (ch == "}"):
+                raise ValueError("mismatched JSON closing delimiter")
+            expect_key = False
+            i += 1
+            continue
+        if ch == ":":
+            expect_key = False
+            i += 1
+            continue
+        if ch == ",":
+            expect_key = bool(containers) and containers[-1]
+            i += 1
+            continue
+        if ch == "-" or ("0" <= ch <= "9"):
+            j = i + 1
+            while j < n and text[j] in "0123456789+-.eE":
+                j += 1
+                if j - i > max_number_chars:
+                    raise ValueError("JSON number token too long")
+            if not expect_key:
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ValueError("JSON node limit exceeded")
+            i = j
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (text[j].isalpha() or text[j] == "_"):
+                j += 1
+                if j - i > 5:
+                    raise ValueError("invalid JSON literal")
+            tok = text[i:j]
+            if tok not in ("true", "false", "null"):
+                raise ValueError(f"invalid JSON literal: {tok}")
+            if not expect_key:
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ValueError("JSON node limit exceeded")
+            i = j
+            continue
+        raise ValueError("unexpected character in JSON")
+    if depth != 0:
+        raise ValueError("unclosed JSON container")
+
+
+def _skip_toml_quoted(text: str, i: int) -> int:
+    n = len(text)
+    if text.startswith('"""', i):
+        j = i + 3
+        while True:
+            q = text.find('"', j)
+            if q < 0:
+                raise ValueError("unterminated TOML multiline basic string")
+            bs = 0
+            k = q - 1
+            while k >= j and text[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 0 and text.startswith('"""', q):
+                end = q + 3
+                extra = 0
+                while extra < 2 and end < n and text[end] == '"':
+                    end += 1
+                    extra += 1
+                return end
+            j = q + 1
+    if text.startswith("'''", i):
+        q = text.find("'''", i + 3)
+        if q < 0:
+            raise ValueError("unterminated TOML multiline literal string")
+        end = q + 3
+        extra = 0
+        while extra < 2 and end < n and text[end] == "'":
+            end += 1
+            extra += 1
+        return end
+    if text[i] == '"':
+        j = i + 1
+        while True:
+            q = text.find('"', j)
+            if q < 0:
+                raise ValueError("unterminated TOML basic string")
+            bs = 0
+            k = q - 1
+            while k >= j and text[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 0:
+                return q + 1
+            j = q + 1
+    q = text.find("'", i + 1)
+    if q < 0:
+        raise ValueError("unterminated TOML literal string")
+    return q + 1
+
+
+def _prescan_toml_bounds(
+    text: str,
+    *,
+    max_depth: int,
+    max_nodes: int,
+    max_number_chars: int = _MAX_NUMBER_CHARS,
+) -> None:
+    n = len(text)
+    i = 0
+    containers: list[str] = []
+    nodes = 1
+    line_start = True
+    expect_value = False
+    after_eq = False
+    key_segments = 1
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r":
+            m = _TOML_HWS_RE.match(text, i)
+            i = m.end() if m is not None else i + 1
+            continue
+        if ch == "\n":
+            line_start = True
+            after_eq = False
+            key_segments = 1
+            expect_value = bool(containers) and containers[-1] == "["
+            i += 1
+            continue
+        if ch == "#":
+            nl = text.find("\n", i + 1)
+            if nl < 0:
+                break
+            i = nl
+            continue
+        if ch in "\"'":
+            i = _skip_toml_quoted(text, i)
+            line_start = False
+            after_eq = False
+            expect_value = False
+            continue
+        if line_start and not containers and ch == "[":
+            is_arr_tbl = i + 1 < n and text[i + 1] == "["
+            if is_arr_tbl and i + 2 < n and text[i + 2] == "[":
+                raise ValueError("invalid TOML table header")
+            j = i + (2 if is_arr_tbl else 1)
+            segments = 1
+            closed = False
+            while j < n:
+                hc = text[j]
+                if hc == "\n":
+                    raise ValueError("unterminated TOML table header")
+                if hc in "\"'":
+                    j = _skip_toml_quoted(text, j)
+                    continue
+                if hc == ".":
+                    segments += 1
+                    if segments > max_depth:
+                        raise ValueError("TOML table depth exceeded")
+                    j += 1
+                    continue
+                if hc == "]":
+                    if is_arr_tbl:
+                        if j + 1 >= n or text[j + 1] != "]":
+                            raise ValueError("unterminated TOML array-of-tables header")
+                        j += 2
+                    else:
+                        j += 1
+                    closed = True
+                    break
+                j += 1
+            if not closed:
+                raise ValueError("unterminated TOML table header")
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("TOML node limit exceeded")
+            line_start = False
+            after_eq = False
+            expect_value = False
+            key_segments = 1
+            i = j
+            continue
+        line_start = False
+        if ch in "[{":
+            containers.append(ch)
+            if len(containers) > max_depth:
+                raise ValueError("TOML nesting depth exceeded")
+            if not after_eq:
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ValueError("TOML node limit exceeded")
+            after_eq = False
+            key_segments = 1
+            expect_value = ch == "["
+            i += 1
+            continue
+        if ch in "]}":
+            expected = "[" if ch == "]" else "{"
+            if not containers or containers.pop() != expected:
+                raise ValueError("mismatched TOML closing delimiter")
+            after_eq = False
+            expect_value = False
+            key_segments = 1
+            i += 1
+            continue
+        if ch == "=":
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("TOML node limit exceeded")
+            after_eq = True
+            expect_value = True
+            key_segments = 1
+            i += 1
+            continue
+        if ch == ",":
+            after_eq = False
+            key_segments = 1
+            if containers and containers[-1] == "[":
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ValueError("TOML node limit exceeded")
+                expect_value = True
+            else:
+                expect_value = False
+            i += 1
+            continue
+        if expect_value and (ch in "-+" or ("0" <= ch <= "9")):
+            j = i + 1
+            while j < n and text[j] not in " \t\r\n#,]}":
+                j += 1
+                if j - i > max_number_chars:
+                    raise ValueError("TOML numeric token too long")
+            i = j
+            after_eq = False
+            expect_value = False
+            continue
+        if ch == "." and not expect_value and (not containers or containers[-1] == "{"):
+            key_segments += 1
+            if len(containers) + key_segments - 1 > max_depth:
+                raise ValueError("TOML key depth exceeded")
+        after_eq = False
+        expect_value = False
+        i += 1
+    if containers:
+        raise ValueError("unclosed TOML container")
 
 
 def _validate_structured_data(data: Any, *, max_depth: int = _MAX_STRUCT_DEPTH, max_nodes: int = _MAX_STRUCT_NODES) -> None:
@@ -363,9 +737,17 @@ def _validate_structured_data(data: Any, *, max_depth: int = _MAX_STRUCT_DEPTH, 
             for key, val in node.items():
                 if not isinstance(key, str) or _LONE_SURROGATE_RE.search(key) is not None:
                     raise ValueError("invalid structured dict key")
+                if depth + 1 > max_depth:
+                    raise ValueError("structured data depth limit exceeded")
+                if nodes + len(stack) >= max_nodes:
+                    raise ValueError("structured data node limit exceeded")
                 stack.append((val, depth + 1))
         elif isinstance(node, (list, tuple)):
             for item in node:
+                if depth + 1 > max_depth:
+                    raise ValueError("structured data depth limit exceeded")
+                if nodes + len(stack) >= max_nodes:
+                    raise ValueError("structured data node limit exceeded")
                 stack.append((item, depth + 1))
         elif isinstance(node, str):
             if _LONE_SURROGATE_RE.search(node) is not None:
@@ -375,9 +757,8 @@ def _validate_structured_data(data: Any, *, max_depth: int = _MAX_STRUCT_DEPTH, 
         elif isinstance(node, float):
             if not math.isfinite(node):
                 raise ValueError("non-finite float in structured data")
-        elif isinstance(node, int):
-            if node.bit_length() > _MAX_INT_BITS:
-                raise ValueError("integer exceeds safe size in structured data")
+        elif isinstance(node, int) and node.bit_length() > _MAX_INT_BITS:
+            raise ValueError("integer exceeds safe size in structured data")
 
 
 def _loads_strict_json(text: str, *, max_bytes: int = _MAX_JSON_BYTES) -> Any:
@@ -387,7 +768,7 @@ def _loads_strict_json(text: str, *, max_bytes: int = _MAX_JSON_BYTES) -> Any:
         raise ValueError("raw lone surrogate in JSON text")
     if len(text.encode("utf-8", errors="strict")) > max_bytes:
         raise ValueError("JSON payload exceeds byte cap")
-    _check_json_depth(text, _MAX_STRUCT_DEPTH)
+    _prescan_json_bounds(text, max_depth=_MAX_STRUCT_DEPTH, max_nodes=_MAX_STRUCT_NODES)
     data = json.loads(
         text,
         parse_constant=_reject_json_constant,
@@ -421,6 +802,7 @@ def _load_toml_safe(path: Path) -> dict[str, Any] | None:
         text = raw.decode("utf-8", errors="strict")
         if _LONE_SURROGATE_RE.search(text) is not None:
             return None
+        _prescan_toml_bounds(text, max_depth=_MAX_STRUCT_DEPTH, max_nodes=_MAX_STRUCT_NODES)
         data = tomllib.loads(text)
         if not isinstance(data, dict):
             return None
@@ -624,20 +1006,7 @@ def load_repo_constraints(repo_dir: Path | None) -> dict[str, Any]:
     data = _load_toml_safe(p)
     if not isinstance(data, dict):
         return {}
-    out = dict(data)
-    if "worker_os" in out:
-        wos = out["worker_os"]
-        if not isinstance(wos, str) or not wos or wos != wos.strip() or _has_bad_str_chars(wos):
-            out.pop("worker_os", None)
-    if "required_capabilities" in out:
-        rcaps = out["required_capabilities"]
-        if not isinstance(rcaps, list):
-            out.pop("required_capabilities", None)
-        else:
-            out["required_capabilities"] = [
-                x for x in rcaps if isinstance(x, str) and x and x == x.strip() and not _has_bad_str_chars(x)
-            ]
-    return out
+    return dict(data)
 
 
 def read_online_server_ids(paseo_cli: str = "paseo") -> set[str] | None:
@@ -943,7 +1312,7 @@ def _normalize_caps(required_caps: Any) -> tuple[set[str], bool]:
     caps: set[str] = set()
     invalid = False
     for item in required_caps:
-        if isinstance(item, str) and item and not _has_bad_str_chars(item):
+        if isinstance(item, str) and item and item == item.strip() and not _has_bad_str_chars(item):
             caps.add(item)
         else:
             invalid = True
@@ -995,9 +1364,22 @@ def filter_candidate_hosts(
     skew_s = _safe_float(settings.get("beacon_future_skew_seconds"), DEFAULT_FUTURE_SKEW_S)
     if skew_s is None or skew_s < 0:
         skew_s = DEFAULT_FUTURE_SKEW_S
-    req_os_invalid = not isinstance(required_os, str) or not required_os or _has_bad_str_chars(required_os)
+    req_os_invalid = (
+        not isinstance(required_os, str)
+        or not required_os
+        or required_os != required_os.strip()
+        or _has_bad_str_chars(required_os)
+    )
     req_caps, req_caps_invalid = _normalize_caps(required_caps)
-    online_set = online_server_ids if isinstance(online_server_ids, (set, frozenset, list, tuple)) else None
+    online_set = (
+        {
+            s
+            for s in online_server_ids
+            if isinstance(s, str) and s and s == s.strip() and not _has_bad_str_chars(s) and len(s) <= _MAX_SERVER_ID_LEN
+        }
+        if isinstance(online_server_ids, (set, frozenset, list, tuple))
+        else None
+    )
     extra_map = extra_reserved_by_host if isinstance(extra_reserved_by_host, dict) else {}
     c_os = (
         caller_os
@@ -1028,6 +1410,8 @@ def filter_candidate_hosts(
         if not is_local:
             if not isinstance(srv_id, str) or not srv_id.strip():
                 reasons.append("missing_server_id")
+            elif _has_bad_str_chars(srv_id) or srv_id != srv_id.strip() or len(srv_id) > _MAX_SERVER_ID_LEN:
+                reasons.append("invalid_server_id")
             elif online_set is None:
                 reasons.append("peer_status_unknown")
             elif srv_id not in online_set:
@@ -1079,9 +1463,17 @@ def filter_candidate_hosts(
                 if not bref:
                     bref_items = ["admit_refused"]
                 elif isinstance(bref, (list, tuple)):
-                    bref_items = [str(x) for x in bref]
+                    cleaned = [
+                        tok
+                        for x in bref[:_MAX_REFUSED_REASONS]
+                        if (tok := _sanitize_reason_token(x))
+                    ]
+                    if len(bref) > _MAX_REFUSED_REASONS:
+                        cleaned.append(f"+{len(bref) - _MAX_REFUSED_REASONS}_more")
+                    bref_items = cleaned or ["admit_refused"]
                 else:
-                    bref_items = [str(bref)]
+                    tok = _sanitize_reason_token(bref)
+                    bref_items = [tok] if tok else ["admit_refused"]
                 reasons.append(f"admit_workers_refused:{','.join(bref_items)}")
             raw_max = beacon.get("max_agents")
             raw_run = beacon.get("running_agents")
@@ -1122,7 +1514,12 @@ def _check_local_constraints(
     violations: list[str] = []
     lh = local_hcfg if isinstance(local_hcfg, dict) else {}
     local_os = str(lh.get("os") or caller_os or "").lower()
-    if not isinstance(eff_os, str) or not eff_os or _has_bad_str_chars(eff_os):
+    if (
+        not isinstance(eff_os, str)
+        or not eff_os
+        or eff_os != eff_os.strip()
+        or _has_bad_str_chars(eff_os)
+    ):
         violations.append("invalid_required_os")
     elif eff_os != "any" and local_os != eff_os.lower():
         violations.append(f"os_mismatch:{local_os or 'unknown'}!={eff_os}")

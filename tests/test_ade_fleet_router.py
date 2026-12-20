@@ -1010,7 +1010,14 @@ def test_read_regular_bytes_darwin_root_symlink_exception(monkeypatch) -> None:
     closed: list[int] = []
     read_done = {"done": False}
 
-    def _run_case(*, link_uid: int, target: str, priv_uid: int = 0) -> bytes | None:
+    def _run_case(
+        *,
+        link_uid: int,
+        target: str,
+        priv_uid: int = 0,
+        fstat_err_fd: int | None = None,
+        non_dir_fd: int | None = None,
+    ) -> bytes | None:
         read_done["done"] = False
         closed.clear()
 
@@ -1039,8 +1046,11 @@ def test_read_regular_bytes_darwin_root_symlink_exception(monkeypatch) -> None:
         real_close = os.close
 
         def fake_fstat(fd: int):
+            if fstat_err_fd is not None and fd == fstat_err_fd:
+                raise OSError(errno.EIO, "fstat failed")
             if fd in (11, 12):
-                return types.SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=priv_uid)
+                mode = (stat.S_IFREG | 0o644) if fd == non_dir_fd else (stat.S_IFDIR | 0o755)
+                return types.SimpleNamespace(st_mode=mode, st_uid=priv_uid)
             if fd == 13:
                 return types.SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=2)
             return real_fstat(fd)
@@ -1073,6 +1083,12 @@ def test_read_regular_bytes_darwin_root_symlink_exception(monkeypatch) -> None:
     assert _run_case(link_uid=501, target="private/var") is None
     assert _run_case(link_uid=0, target="other/var") is None
     assert _run_case(link_uid=0, target="private/var", priv_uid=501) is None
+    assert _run_case(link_uid=0, target="private/var", fstat_err_fd=12) is None
+    assert set(closed) == {10, 11, 12}
+    assert _run_case(link_uid=0, target="private/var", non_dir_fd=11) is None
+    assert set(closed) == {10, 11}
+    assert _run_case(link_uid=0, target="private/var", non_dir_fd=12) is None
+    assert set(closed) == {10, 11, 12}
 
 
 def test_load_toml_safe_nofollow_bounds_and_strict_validation(tmp_path: Path, monkeypatch) -> None:
@@ -1400,7 +1416,7 @@ def test_host_dispatch_filter_select_and_repo_constraint_guards(tmp_path: Path) 
     )
     assert hp_heavy.target_host in ("vps-hub", "mac", "bigmac")
 
-    # load_repo_constraints sanitizes worker_os/required_capabilities while preserving memory_class.
+    # load_repo_constraints preserves raw invalid worker_os/required_capabilities so downstream gates refuse them.
     repo = tmp_path / "repo"
     (repo / ".ade").mkdir(parents=True)
     (repo / ".ade" / "fleet.toml").write_text(
@@ -1409,6 +1425,205 @@ def test_host_dispatch_filter_select_and_repo_constraint_guards(tmp_path: Path) 
     )
     rc = afr.load_repo_constraints(repo)
     assert rc["memory_class"] == "heavy"
-    assert "worker_os" not in rc
-    assert rc["required_capabilities"] == ["xcode"]
+    assert rc["worker_os"] == " linux "
+    assert rc["required_capabilities"] == ["xcode", 123, " bad "]
+    elig_rc, rej_rc = afr.filter_candidate_hosts(
+        _make_snapshot(now_ts=now_ts),
+        caller_host="bigmac",
+        required_os=rc["worker_os"],
+        required_caps=rc["required_capabilities"],
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert elig_rc == []
+    assert "invalid_required_os" in rej_rc["vps-hub"]
+    assert "invalid_required_cap" in rej_rc["vps-hub"]
+    hp_rc = afr.select_host_for_slice(
+        kind="code",
+        ranked_candidates=[{"service": "codex", "provider": "codex", "model": "gpt", "rank": 1}],
+        snapshot=_make_snapshot(now_ts=now_ts),
+        caller_host="bigmac",
+        caller_os="macos",
+        requested_os=rc["worker_os"],
+        required_caps=rc["required_capabilities"],
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert "invalid_required_os" in hp_rc.constraint_warnings
+    assert "invalid_required_cap" in hp_rc.constraint_warnings
+
+    # Non-string worker_os and non-list required_capabilities are also preserved (never silently dropped).
+    (repo / ".ade" / "fleet.toml").write_text(
+        'worker_os = 123\nrequired_capabilities = "xcode"\n',
+        encoding="utf-8",
+    )
+    rc2 = afr.load_repo_constraints(repo)
+    assert rc2["worker_os"] == 123
+    assert rc2["required_capabilities"] == "xcode"
+    elig_rc2, rej_rc2 = afr.filter_candidate_hosts(
+        _make_snapshot(now_ts=now_ts),
+        caller_host="bigmac",
+        required_os=rc2["worker_os"],
+        required_caps=rc2["required_capabilities"],
+        online_server_ids={"srv_mac", "srv_vps"},
+        now_ts=now_ts,
+    )
+    assert elig_rc2 == []
+    assert "invalid_required_os" in rej_rc2["vps-hub"]
+    assert "invalid_required_cap" in rej_rc2["vps-hub"]
     assert afr.load_repo_constraints(Path("repo\x00bad")) == {}
+
+
+def test_prescan_json_toml_and_push_time_structured_bounds(tmp_path: Path, monkeypatch) -> None:
+    def _fail_loads(*_a, **_kw):
+        raise AssertionError("parser must not be called when prescan rejects")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(afr.json, "loads", _fail_loads)
+        for bad_json in (
+            "[]," * 100_005,
+            "[" + ("[]," * 100_005) + "[]]",
+            "[" + ("1," * 50_001) + "1]",
+            ("[" * (afr._MAX_STRUCT_DEPTH + 1)) + ("]" * (afr._MAX_STRUCT_DEPTH + 1)),
+            '{"a": ' + ("9" * 4500) + "}",
+            "[" + ("a" * 20) + "]",
+        ):
+            with pytest.raises(ValueError):
+                afr._loads_strict_json(bad_json)
+
+    # Valid escaped quotes and exact boundary count still parse.
+    parsed = afr._loads_strict_json(r'{"a": "x\\\"y", "b": [{}, {}], "c": true, "d": null, "e": false}')
+    assert parsed == {"a": 'x\\"y', "b": [{}, {}], "c": True, "d": None, "e": False}
+    with monkeypatch.context() as mp:
+        mp.setattr(afr, "_MAX_STRUCT_NODES", 3)
+        assert afr._loads_strict_json('{"a": 1, "b": 2}') == {"a": 1, "b": 2}
+        with pytest.raises(ValueError, match="node limit"):
+            afr._loads_strict_json('{"a": 1, "b": 2, "c": 3}')
+
+    # _validate_structured_data aborts at push time on flat 500k-element arrays.
+    with pytest.raises(ValueError, match="node limit"):
+        afr._validate_structured_data([0] * 500_000)
+
+    if afr.tomllib is None:
+        pytest.skip("tomllib unavailable")
+
+    # Real config/fleet.toml and multiline TOML strings parse cleanly through prescanner.
+    real_cfg = afr._load_toml_safe(ROOT / "config" / "fleet.toml")
+    assert isinstance(real_cfg, dict) and "fleet" in real_cfg
+    multi = tmp_path / "multi.toml"
+    multi.write_text(
+        'a = """hello\nworld\\"ok""""\nb = \'\'\'raw\\slash\'\'\'\nc = "x#y[z]"\n'
+        "[t.sub]\nd = [1, 2, { e = 3.5 }]\n",
+        encoding="utf-8",
+    )
+    loaded_multi = afr._load_toml_safe(multi)
+    assert loaded_multi is not None
+    assert loaded_multi["t"]["sub"]["d"] == [1, 2, {"e": 3.5}]
+
+    # Oversized/deep TOML inputs are rejected pre-parse without invoking tomllib.loads.
+    bad_tomls = [
+        "".join(f"k{i}=1\n" for i in range(50_005)),
+        "x = [" + ",".join("1" for _ in range(50_005)) + "]\n",
+        "x = " + ("[" * (afr._MAX_STRUCT_DEPTH + 1)) + ("]" * (afr._MAX_STRUCT_DEPTH + 1)) + "\n",
+        "[" + ".".join(f"s{i}" for i in range(afr._MAX_STRUCT_DEPTH + 1)) + "]\nk = 1\n",
+        ".".join(f"s{i}" for i in range(afr._MAX_STRUCT_DEPTH + 2)) + " = 1\n",
+        "x = " + ("9" * 4500) + "\n",
+    ]
+    with monkeypatch.context() as mp:
+        mp.setattr(afr.tomllib, "loads", _fail_loads)
+        for idx, payload in enumerate(bad_tomls):
+            p = tmp_path / f"prescan_bad_{idx}.toml"
+            p.write_text(payload, encoding="utf-8")
+            assert afr._load_toml_safe(p) is None, f"case {idx}"
+
+
+def test_host_name_exact_numeric_and_reason_sanitization_guards() -> None:
+    # _is_valid_host_name rejects double dots, trailing dots, and newlines while allowing valid FQDNs.
+    for bad_host in ("a..b", "host.", ".host", "host\n", "\nhost", "a.\nb", "", "-host"):
+        assert afr._is_valid_host_name(bad_host) is False, repr(bad_host)
+    for good_host in ("a", "vps-hub", "node1.example.com", "host_1"):
+        assert afr._is_valid_host_name(good_host) is True, repr(good_host)
+
+    # _safe_float and _safe_int require exact int/float/str types and reject underscores/Unicode digits in _safe_int.
+    class SubInt(int):
+        pass
+
+    class SubFloat(float):
+        pass
+
+    class SubStr(str):
+        pass
+
+    assert afr._safe_int(SubInt(7)) is None
+    assert afr._safe_float(SubInt(7)) is None
+    assert afr._safe_int(SubFloat(7.0)) is None
+    assert afr._safe_float(SubFloat(7.0)) is None
+    assert afr._safe_int(SubStr("7")) is None
+    assert afr._safe_float(SubStr("7.5")) is None
+    for bad_int_str in ("1_000", "1_2", "\u0661\u0662\u0663", "\u00b2", "1.0", "1e2", ""):
+        assert afr._safe_int(bad_int_str) is None, repr(bad_int_str)
+    assert afr._safe_int("42") == 42
+    assert afr._safe_int("-42") == -42
+    assert afr._safe_int("+42") == 42
+    assert afr._safe_int(" 42 ") == 42
+    assert afr._safe_int(42) == 42
+    assert afr._safe_int(42.5) == 42
+
+    # _strip_ansi handles edge-case sequences cleanly in linear time.
+    assert afr._strip_ansi("\x1b7") == ""
+    assert afr._strip_ansi("\x1b/def") == "ef"
+    assert afr._strip_ansi("\x1b !b") == ""
+    assert afr._strip_ansi("\x1b[123") == ""
+    assert afr._strip_ansi("\x9b123") == ""
+    assert afr._strip_ansi("\x1b[31 \x1b]0;title\x07ok") == "ok"
+    assert afr._strip_ansi("\x1bPfoo\nreal") == "real"
+    assert afr._strip_ansi("\x1b\x1b[31mhi") == "hi"
+
+    # filter_candidate_hosts scrubs ANSI/control/bidi/surrogate chars and caps refused_reasons and server_id.
+    now_ts = 1_700_000_000.0
+    snap = _make_snapshot(now_ts=now_ts)
+    snap["beacons"]["vps-hub"]["admit_workers_ok"] = False
+    snap["beacons"]["vps-hub"]["refused_reasons"] = [
+        "\x1b[31mload\x1b[0m\u202e\x00\ud800\n",
+        "x" * 300,
+        "\x1b[32m\x00\u2028",
+        *[f"r{i}" for i in range(20)],
+    ]
+    snap["hosts"]["mac"]["server_id"] = "srv_mac\x1b[31m\u202e"
+    elig, rej = afr.filter_candidate_hosts(
+        snap,
+        caller_host="bigmac",
+        online_server_ids={"srv_vps", "srv_mac\x1b[31m\u202e"},
+        now_ts=now_ts,
+    )
+    assert [h["name"] for h, _b, _t in elig] == ["bigmac"]
+    assert "invalid_server_id" in rej["mac"]
+    snap["hosts"]["mac"]["server_id"] = "s" * 129
+    _, rej_long_srv = afr.filter_candidate_hosts(
+        snap,
+        caller_host="bigmac",
+        online_server_ids={"srv_vps", "s" * 129},
+        now_ts=now_ts,
+    )
+    assert "invalid_server_id" in rej_long_srv["mac"]
+    refused_line = next(r for r in rej["vps-hub"] if r.startswith("admit_workers_refused:"))
+    assert "\x1b" not in refused_line
+    assert "\x00" not in refused_line
+    assert "\u202e" not in refused_line
+    assert "\ud800" not in refused_line
+    assert "\n" not in refused_line
+    assert "load" in refused_line
+    assert ("x" * 128) in refused_line
+    assert ("x" * 129) not in refused_line
+    assert "+7_more" in refused_line
+    assert afr._over_load_ceiling(rej["vps-hub"]) is True
+
+    # All-control refused_reasons falls back to admit_refused.
+    snap["beacons"]["vps-hub"]["refused_reasons"] = ["\x1b[31m\x00\u202e"]
+    _, rej_empty = afr.filter_candidate_hosts(
+        snap,
+        caller_host="bigmac",
+        online_server_ids={"srv_vps"},
+        now_ts=now_ts,
+    )
+    assert "admit_workers_refused:admit_refused" in rej_empty["vps-hub"]
