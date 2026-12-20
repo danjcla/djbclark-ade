@@ -461,6 +461,50 @@ fails closed with `UNKNOWN_COORDINATION_OUTCOME`). This keeps `archived_send_gat
 lookups working from a checkout with no `node_modules`; any lookup failure still refuses ("enrolled authority
 unavailable; no local fallback").
 
+### Installing the runtime bundle and recovering missing daemon dependencies (2026-12-20)
+
+Unlike the Python CLI helper (`ade_coord.runtime_root()`), the Paseo plugin (`plugins/ade-coord/server/runtime-paths.mjs`)
+derives its runtime root solely from `~/.paseo/config.json` -> `plugins["ade-coord"].path` (resolving two levels up
+from `plugins/ade-coord`) and spawns `<root>/lib/ade-coord/daemon.js` directly with no fallback to another tree.
+Node resolves `@nats-io/*` from `<root>/lib/ade-coord/node_modules`.
+
+On an enrolled host, the intended plugin path is `~/.local/share/djbclark-ade/coord/current/plugins/ade-coord`,
+populated by `bin/ade-coord-install` from the CI-built `ade-coord-runtime` artifact (`.github/workflows/nats-runtime.yml`).
+`bin/ade-paseo-plugins` switches `ade-coord` from `config/paseo-plugins.toml`'s fallback
+`~/src/djbclark-ade/plugins/ade-coord` to `~/.local/share/djbclark-ade/coord/current/plugins/ade-coord` only when
+that installed directory already exists on disk. If `ade-coord` points at a source checkout without
+`lib/ade-coord/node_modules` (or an incomplete runtime directory), `CoordDaemon` exits immediately with
+`ERR_MODULE_NOT_FOUND`, `plugins/ade-coord` logs one remediation line (`paseo plugin logs ade-coord`),
+`coord.sock` is never created, and `ade-fleet doctor` reports `fleet.coord_deps_missing.<host>`. If `ade-coord`
+points at the canonical checkout with `lib/ade-coord/node_modules` installed there (which `.gitignore` hides
+from `fleet.checkout_dirty.<host>`), `ade-fleet doctor` reports `fleet.coord_runtime_from_checkout.<host>`.
+
+To recover a host whose coord daemon lacks dependencies (**do not** run `npm install` in `~/src/djbclark-ade`):
+
+1. Download `ade-coord-runtime.tar.gz` and `ade-coord-runtime.sha256` from the latest green
+   `NATS runtime distribution` (`nats-runtime.yml`) run on `master`:
+   ```sh
+   gh run download <run-id> --name ade-coord-runtime --dir /tmp/ade-coord-runtime
+   ```
+2. Install the verified archive atomically into `~/.local/share/djbclark-ade/coord`:
+   ```sh
+   sha="$(awk '{print $1}' /tmp/ade-coord-runtime/ade-coord-runtime.sha256)"
+   ~/src/djbclark-ade/bin/ade-coord-install /tmp/ade-coord-runtime/ade-coord-runtime.tar.gz --sha256 "$sha"
+   ```
+   Confirm the JSON output reports `"ok": true` and `~/.local/share/djbclark-ade/coord/current/lib/ade-coord/node_modules` exists.
+3. Point Paseo at `~/.local/share/djbclark-ade/coord/current/plugins/ade-coord` (dry-run first, then reconcile with operator approval):
+   ```sh
+   ~/src/djbclark-ade/bin/ade-paseo-plugins reconcile --manifest ~/src/djbclark-ade/config/paseo-plugins.toml --dry-run --json
+   ~/src/djbclark-ade/bin/ade-paseo-plugins reconcile --manifest ~/src/djbclark-ade/config/paseo-plugins.toml --json
+   ```
+   Reload `ade-coord` (`paseo plugin reload ade-coord`, or restart the Paseo daemon if reconcile reports `restart_required`).
+4. If an earlier workaround ran `npm install` inside `~/src/djbclark-ade/lib/ade-coord`, remove
+   `~/src/djbclark-ade/lib/ade-coord/node_modules` and `~/src/djbclark-ade/lib/ade-coord/package-lock.json`
+   after Paseo is running from `coord/current`, so `~/src/djbclark-ade` and deploy-scope fingerprinting
+   (`bin/ade_local_plugins.py`) stay clean.
+5. Verify with `ade-fleet doctor` that `fleet.coord_deps_missing.<host>`, `fleet.coord_sock_absent.<host>`,
+   and `fleet.nats_unreachable.<host>` are clear.
+
 Managed launch recovery is explicit: `job inspect` takes `{job_id}`; `job reconcile`
 adds independent `evidence` proving no launch/child; `job bind` adds observed `pid`
 and endpoint `evidence`; `job complete` adds `result` and verifies the recorded

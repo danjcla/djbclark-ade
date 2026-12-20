@@ -16,6 +16,13 @@ __pycache__/
 .ruff_cache/
 .zcode/
 
+# Node dependency trees created by npm install / npm ci anywhere under the repo
+# (runtime deployments use the CI-built ade-coord-runtime artifact via bin/ade-coord-install, never a shared checkout).
+node_modules/
+# lib/ade-coord/package.json tracks "latest"; CI resolves it during release/conformance builds and hashes the
+# generated lockfile into ade-runtime-build.json rather than committing one to git.
+lib/ade-coord/package-lock.json
+
 # SkillOpt-Sleep dirs: kept until the operator removes the harvested dirs (E10 report G).
 /.skillopt-sleep/
 /.skillopt-sleep-handoff/
