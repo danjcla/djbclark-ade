@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -19,9 +20,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import selectors
 import stat
 import subprocess
 import sys
+import time
 from typing import Protocol
 import unicodedata
 from urllib.parse import quote, unquote
@@ -71,6 +74,8 @@ _SKIP_REASONS = frozenset({"not_patch_release", "already_integrated"})
 
 DEFAULT_TIMEOUT_S = 120.0
 MAX_TIMEOUT_S = 3600.0
+MAX_SUBPROCESS_OUTPUT_BYTES = 16 * 1024 * 1024
+_SUBPROCESS_READ_CHUNK = 65_536
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_JSON_DEPTH = 64
 MAX_JSON_NODES = 100_000
@@ -82,7 +87,6 @@ _MAX_URL_DEPTH = 5
 _BAD_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _PEM_LABEL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_")
 _SCHEME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-_")
-_KV_DELIMS = frozenset("&;,")
 _SENSITIVE_EXACT = frozenset({
     "token", "access_token", "id_token", "refresh_token", "auth_token", "api_token",
     "bearer", "auth", "authorization", "key", "api_key", "apikey", "secret",
@@ -112,6 +116,9 @@ _PORT_RE = re.compile(r"\A[1-9][0-9]{0,4}\Z")
 _HOST_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _AUTH_RE = re.compile(r"(?i)((?:proxy-)?authorization)(['\"]?[ \t]*:[ \t]*)(['\"]?)")
+_URL_TERM_RE = re.compile(r"""[\s"'<>`\x00-\x1f\x7f,;]""")
+_KV_DELIM_RE = re.compile(r"[&;,]")
+_PQF_START_RE = re.compile(r"[?#]")
 _JSON_WS = frozenset(" \t\r\n")
 _JSON_DIGITS = frozenset("0123456789")
 
@@ -121,7 +128,7 @@ def _safe_close(fd: int | None) -> None:
         return
     try:
         os.close(fd)
-    except BaseException:  # noqa: BLE001 - cleanup must not mask an active exception or leak subsequent fds
+    except OSError:
         pass
 
 
@@ -188,6 +195,37 @@ def _validate_raw_path(path: Path | str) -> list[str]:
     return [part for part in raw.split("/") if part and part != "."]
 
 
+def _check_root_dir_stat(st: os.stat_result) -> None:
+    if (
+        not stat.S_ISDIR(st.st_mode)
+        or st.st_uid != 0
+        or ((st.st_mode & 0o022) != 0 and not (st.st_mode & stat.S_ISVTX))
+    ):
+        raise Held("unsafe_path")
+
+
+def _open_macos_root_alias(cur_fd: int, part: str, dir_flags: int) -> int:
+    lst = os.lstat(part, dir_fd=cur_fd)
+    if not stat.S_ISLNK(lst.st_mode) or lst.st_uid != 0:
+        raise Held("unsafe_path")
+    target = os.readlink(part, dir_fd=cur_fd)
+    if target not in (f"private/{part}", f"/private/{part}"):
+        raise Held("unsafe_path")
+    priv_fd: int | None = None
+    target_fd: int | None = None
+    try:
+        priv_fd = os.open("private", dir_flags, dir_fd=cur_fd)
+        _check_root_dir_stat(os.fstat(priv_fd))
+        target_fd = os.open(part, dir_flags, dir_fd=priv_fd)
+        _check_root_dir_stat(os.fstat(target_fd))
+        result_fd = target_fd
+        target_fd = None
+        return result_fd
+    finally:
+        _safe_close(target_fd)
+        _safe_close(priv_fd)
+
+
 def _open_dir_nofollow(path: Path | str, *, create: bool = False, mode: int = 0o700) -> tuple[int, Path]:
     """Walk path components from `/` with O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC."""
     parts = _validate_raw_path(path)
@@ -200,56 +238,38 @@ def _open_dir_nofollow(path: Path | str, *, create: bool = False, mode: int = 0o
                 raise Held("invalid_path")
             next_fd: int | None = None
             created = False
-            if sys.platform == "darwin" and idx == 0 and part in ("var", "tmp", "etc"):
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise Held("unsafe_path") from None
                 try:
-                    lst = os.lstat(part, dir_fd=cur_fd)
-                except FileNotFoundError:
-                    lst = None
-                if lst is not None and stat.S_ISLNK(lst.st_mode):
-                    if lst.st_uid != 0:
-                        raise Held("unsafe_path")
-                    target = os.readlink(part, dir_fd=cur_fd)
-                    if target not in (f"private/{part}", f"/private/{part}"):
-                        raise Held("unsafe_path")
-                    priv_fd: int | None = None
-                    target_fd: int | None = None
-                    try:
-                        priv_fd = os.open("private", dir_flags, dir_fd=cur_fd)
-                        pst = os.fstat(priv_fd)
-                        if not stat.S_ISDIR(pst.st_mode) or pst.st_uid != 0:
-                            raise Held("unsafe_path")
-                        target_fd = os.open(part, dir_flags, dir_fd=priv_fd)
-                        tst = os.fstat(target_fd)
-                        if not stat.S_ISDIR(tst.st_mode) or tst.st_uid != 0:
-                            raise Held("unsafe_path")
-                        next_fd = target_fd
-                        target_fd = None
-                    finally:
-                        _safe_close(target_fd)
-                        _safe_close(priv_fd)
-            if next_fd is None:
-                try:
-                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-                except FileNotFoundError:
-                    if not create:
-                        raise Held("unsafe_path") from None
-                    try:
-                        os.mkdir(part, mode, dir_fd=cur_fd)
-                        created = True
-                    except FileExistsError:
-                        pass
-                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
-                try:
-                    nst = os.fstat(next_fd)
-                    if not stat.S_ISDIR(nst.st_mode):
-                        raise Held("unsafe_path")
-                    if created:
-                        os.fchmod(next_fd, mode)
-                        os.fsync(next_fd)
-                        os.fsync(cur_fd)
-                except BaseException:
-                    _safe_close(next_fd)
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if (
+                    exc.errno in (errno.ELOOP, errno.ENOTDIR)
+                    and sys.platform == "darwin"
+                    and idx == 0
+                    and part in ("var", "tmp", "etc")
+                ):
+                    next_fd = _open_macos_root_alias(cur_fd, part, dir_flags)
+                else:
                     raise
+            try:
+                nst = os.fstat(next_fd)
+                if not stat.S_ISDIR(nst.st_mode):
+                    raise Held("unsafe_path")
+                if created:
+                    os.fchmod(next_fd, mode)
+                    os.fsync(next_fd)
+                    os.fsync(cur_fd)
+            except BaseException:
+                _safe_close(next_fd)
+                raise
             old_fd = cur_fd
             cur_fd = next_fd
             _safe_close(old_fd)
@@ -309,7 +329,7 @@ def _atomic_write_bytes(dir_fd: int, name: str, data: bytes, *, file_mode: int =
         if not replaced:
             try:
                 os.unlink(tmp_name, dir_fd=dir_fd)
-            except BaseException:  # noqa: BLE001 - cleanup must not mask an active write/replace exception
+            except OSError:
                 pass
 
 
@@ -562,9 +582,50 @@ def _strict_json_loads(
     return parsed
 
 
-def _is_url_terminator(ch: str) -> bool:
+def _has_adjacent_scheme(text: str, start: int) -> bool:
+    n = len(text)
+    limit = min(n, start + 32)
+    j = start
+    while j < limit and text[j] in _SCHEME_CHARS:
+        j += 1
+    return j > start and text.startswith("://", j)
+
+
+def _trim_unmatched_parens(text: str, start: int, end: int) -> int:
+    if end <= start or text[end - 1] != ")":
+        return end
+    seg = text[start:end]
+    excess = seg.count(")") - seg.count("(")
+    while excess > 0 and end > start and text[end - 1] == ")":
+        end -= 1
+        excess -= 1
+    return end
+
+
+def _is_url_terminator(ch: str, text: str | None = None, idx: int = -1) -> bool:
     code = ord(ch)
-    return ch.isspace() or ch in "\"'<>`" or code < 0x20 or code == 0x7F
+    if ch.isspace() or ch in "\"'<>`" or code < 0x20 or code == 0x7F:
+        return True
+    if ch in ",;" and text is not None and idx >= 0:
+        return _has_adjacent_scheme(text, idx + 1)
+    return False
+
+
+def _find_url_end(text: str, start: int) -> int:
+    n = len(text)
+    pos = start
+    while pos < n:
+        match = _URL_TERM_RE.search(text, pos)
+        if match is None:
+            return n
+        idx = match.start()
+        if match.group(0) in ",;":
+            if _has_adjacent_scheme(text, idx + 1):
+                return idx
+            pos = idx + 1
+            continue
+        return idx
+    return n
 
 
 def _cap_with_url_cutback(text: str, max_chars: int = MAX_SANITIZE_CHARS) -> str:
@@ -573,7 +634,7 @@ def _cap_with_url_cutback(text: str, max_chars: int = MAX_SANITIZE_CHARS) -> str
         return text
     limit = max_chars
     tok_start = limit
-    while tok_start > 0 and not _is_url_terminator(text[tok_start - 1]):
+    while tok_start > 0 and not _is_url_terminator(text[tok_start - 1], text, tok_start - 1):
         tok_start -= 1
     if "://" in text[tok_start : min(n, limit + 3)]:
         return text[:tok_start]
@@ -814,6 +875,8 @@ def _is_valid_host_port(authority: str) -> bool:
 
 
 def _multi_unquote(value: str, max_passes: int = _MAX_UNQUOTE_PASSES) -> str:
+    if "%" not in value:
+        return value
     cur = value
     for _ in range(max_passes):
         nxt = unquote(cur)
@@ -867,18 +930,25 @@ def _redact_relative_pqf(value: str, depth: int) -> str:
         out_parts.append(_redact_kv_section(query, depth))
     if has_frag:
         out_parts.append("#")
-        out_parts.append(_redact_kv_section(frag, depth))
+        fq = frag.find("?")
+        if fq != -1 and "=" not in frag[:fq]:
+            out_parts.append(_redact_kv_section(frag[:fq], depth))
+            out_parts.append("?")
+            out_parts.append(_redact_kv_section(frag[fq + 1 :], depth))
+        else:
+            out_parts.append(_redact_kv_section(frag, depth))
     return "".join(out_parts)
 
 
 def _redact_kv_section(raw: str, depth: int) -> str:
+    if "=" not in raw and "%" not in raw and "://" not in raw:
+        return raw
     n = len(raw)
     i = 0
     out: list[str] = []
     while i < n:
-        j = i
-        while j < n and raw[j] not in _KV_DELIMS:
-            j += 1
+        match = _KV_DELIM_RE.search(raw, i)
+        j = match.start() if match is not None else n
         seg = raw[i:j]
         eq = seg.find("=")
         if eq != -1:
@@ -926,6 +996,13 @@ def _redact_kv_section(raw: str, depth: int) -> str:
     return "".join(out)
 
 
+def _redact_fragment_value(frag: str, depth: int) -> str:
+    fq = frag.find("?")
+    if fq != -1 and "=" not in frag[:fq]:
+        return _redact_kv_section(frag[:fq], depth) + "?" + _redact_kv_section(frag[fq + 1 :], depth)
+    return _redact_kv_section(frag, depth)
+
+
 def _redact_url(url: str, depth: int) -> str:
     sep = url.find("://")
     if sep == -1:
@@ -935,13 +1012,15 @@ def _redact_url(url: str, depth: int) -> str:
     first_delim = _find_first_delim(rest, "/?#")
     before_delim = rest[:first_delim]
     q_or_frag = _find_first_delim(rest, "?#")
+    nested_sep = rest.find("://", 0, q_or_frag)
+    search_end = nested_sep if nested_sep != -1 else q_or_frag
 
     if "@" in before_delim:
-        at_idx = before_delim.rfind("@")
-        authority = "[REDACTED]@" + before_delim[at_idx + 1 :]
-        pqf = rest[first_delim:]
+        at_idx = rest.rfind("@", 0, search_end)
+        next_delim = _find_first_delim(rest, "/?#", at_idx + 1)
+        authority = "[REDACTED]@" + rest[at_idx + 1 : next_delim]
+        pqf = rest[next_delim:]
     elif not _is_valid_host_port(before_delim):
-        search_end = q_or_frag if first_delim < q_or_frag else len(rest)
         at_idx = rest.rfind("@", 0, search_end)
         if at_idx != -1:
             next_delim = _find_first_delim(rest, "/?#", at_idx + 1)
@@ -951,8 +1030,24 @@ def _redact_url(url: str, depth: int) -> str:
             authority = before_delim
             pqf = rest[first_delim:]
     else:
-        authority = before_delim
-        pqf = rest[first_delim:]
+        scan = first_delim
+        bad_at = -1
+        while scan < search_end:
+            idx = rest.find("@", scan, search_end)
+            if idx == -1:
+                break
+            if idx == 0 or rest[idx - 1] != "/":
+                bad_at = idx
+                break
+            scan = idx + 1
+        if bad_at != -1:
+            at_idx = rest.rfind("@", bad_at, search_end)
+            next_delim = _find_first_delim(rest, "/?#", at_idx + 1)
+            authority = "[REDACTED]@" + rest[at_idx + 1 : next_delim]
+            pqf = rest[next_delim:]
+        else:
+            authority = before_delim
+            pqf = rest[first_delim:]
 
     hash_idx = pqf.find("#")
     if hash_idx != -1:
@@ -982,20 +1077,23 @@ def _redact_url(url: str, depth: int) -> str:
         parts.append(_redact_kv_section(query, depth))
     if has_frag:
         parts.append("#")
-        parts.append(_redact_kv_section(frag, depth))
+        parts.append(_redact_fragment_value(frag, depth))
     return "".join(parts)
 
 
-def _redact_urls(text: str, depth: int = 0) -> str:
-    if depth > _MAX_URL_DEPTH or "://" not in text:
+def _redact_urls(text: str, depth: int = 0, *, scrub_bare: bool = False) -> str:
+    if depth > _MAX_URL_DEPTH:
         return text
+    if "://" not in text:
+        return _redact_bare_pqf(text, depth) if scrub_bare else text
     n = len(text)
     pos = 0
     out: list[str] = []
     while pos < n:
         idx = text.find("://", pos)
         if idx == -1:
-            out.append(text[pos:])
+            tail = text[pos:]
+            out.append(_redact_bare_pqf(tail, depth) if scrub_bare else tail)
             break
         scan_floor = max(pos, idx - 32)
         scheme_start = idx
@@ -1004,19 +1102,42 @@ def _redact_urls(text: str, depth: int = 0) -> str:
         while scheme_start < idx and not (text[scheme_start].isascii() and text[scheme_start].isalpha()):
             scheme_start += 1
         if scheme_start == idx:
-            out.append(text[pos : idx + 3])
+            chunk = text[pos : idx + 3]
+            out.append(_redact_bare_pqf(chunk, depth) if scrub_bare else chunk)
             pos = idx + 3
             continue
-        url_end = idx + 3
-        while url_end < n and not _is_url_terminator(text[url_end]):
-            url_end += 1
+        url_end = _find_url_end(text, idx + 3)
+        url_end = _trim_unmatched_parens(text, scheme_start, url_end)
         url_text = text[scheme_start:url_end]
-        while url_text.endswith(")") and url_text.count(")") > url_text.count("("):
-            url_end -= 1
-            url_text = text[scheme_start:url_end]
-        out.append(text[pos:scheme_start])
+        gap = text[pos:scheme_start]
+        out.append(_redact_bare_pqf(gap, depth) if scrub_bare else gap)
         out.append(_redact_url(url_text, depth))
         pos = url_end
+    return "".join(out)
+
+
+def _redact_bare_pqf(text: str, depth: int = 0) -> str:
+    """Scrub secret query/fragment KV pairs even when no URL scheme is present."""
+    if depth > _MAX_URL_DEPTH or ("?" not in text and "#" not in text):
+        return text
+    n = len(text)
+    pos = 0
+    out: list[str] = []
+    while pos < n:
+        match = _PQF_START_RE.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        idx = match.start()
+        end = _find_url_end(text, idx + 1)
+        end = _trim_unmatched_parens(text, idx, end)
+        seg = text[idx:end]
+        out.append(text[pos:idx])
+        if "=" in seg or "%" in seg or "://" in seg:
+            out.append(_redact_relative_pqf(seg, depth))
+        else:
+            out.append(seg)
+        pos = end
     return "".join(out)
 
 
@@ -1028,7 +1149,7 @@ def sanitize_text(text: str, *, max_chars: int = MAX_SANITIZE_CHARS) -> str:
     cleaned = strip_ansi(capped)
     cleaned = _redact_pem(cleaned)
     cleaned = _redact_auth(cleaned)
-    cleaned = _redact_urls(cleaned, 0)
+    cleaned = _redact_urls(cleaned, 0, scrub_bare=True)
     return cleaned
 
 
@@ -1158,9 +1279,121 @@ class PatchCiAuthority:
                 and same_prefix)
 
 
+def _validate_max_output_bytes(value: object) -> int:
+    if type(value) is not int or value <= 0 or value > MAX_SUBPROCESS_OUTPUT_BYTES:
+        raise Held("invalid_output_limit")
+    return value
+
+
+def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5.0)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def _run_bounded_subprocess(
+    argv: list[str],
+    *,
+    cwd: Path | str | None,
+    env: dict[str, str],
+    timeout: float,
+    max_output_bytes: int,
+) -> subprocess.CompletedProcess[str]:
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        close_fds=True,
+        shell=False,
+    )
+    sel: selectors.BaseSelector | None = None
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    total_bytes = 0
+    try:
+        sel = selectors.DefaultSelector()
+        for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+            if stream is None:
+                continue
+            os.set_blocking(stream.fileno(), False)
+            sel.register(stream, selectors.EVENT_READ, data=name)
+        while sel.get_map():
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                _terminate_and_reap(proc)
+                raise subprocess.TimeoutExpired(argv, timeout)
+            events = sel.select(timeout=remaining_s)
+            if not events:
+                _terminate_and_reap(proc)
+                raise subprocess.TimeoutExpired(argv, timeout)
+            for key, _mask in events:
+                stream = key.fileobj
+                read_limit = min(_SUBPROCESS_READ_CHUNK, max_output_bytes - total_bytes + 1)
+                try:
+                    chunk = os.read(key.fd, read_limit)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    sel.unregister(stream)
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > max_output_bytes:
+                    _terminate_and_reap(proc)
+                    raise Held("command_output_limit:" + argv[0])
+                if key.data == "stdout":
+                    out_chunks.append(chunk)
+                else:
+                    err_chunks.append(chunk)
+        remaining_s = deadline - time.monotonic()
+        if remaining_s <= 0:
+            _terminate_and_reap(proc)
+            raise subprocess.TimeoutExpired(argv, timeout)
+        try:
+            returncode = proc.wait(timeout=remaining_s)
+        except subprocess.TimeoutExpired:
+            _terminate_and_reap(proc)
+            raise
+    except BaseException:
+        _terminate_and_reap(proc)
+        raise
+    finally:
+        if sel is not None:
+            for key in list(sel.get_map().values()):
+                sel.unregister(key.fileobj)
+            sel.close()
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    stdout_text = b"".join(out_chunks).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    stderr_text = b"".join(err_chunks).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return subprocess.CompletedProcess(argv, returncode, stdout_text, stderr_text)
+
+
 class Runner:
-    def __init__(self, timeout: int | float = DEFAULT_TIMEOUT_S) -> None:
+    def __init__(
+        self,
+        timeout: int | float = DEFAULT_TIMEOUT_S,
+        max_output_bytes: int = MAX_SUBPROCESS_OUTPUT_BYTES,
+    ) -> None:
         self.timeout = _validate_timeout(timeout)
+        self.max_output_bytes = _validate_max_output_bytes(max_output_bytes)
 
     def __call__(self, argv: list[str], cwd: Path | None = None, timeout: int | float | None = None):
         checked_argv = _validate_argv(argv)
@@ -1172,18 +1405,12 @@ class Runner:
         effective_timeout = self.timeout if timeout is None else _validate_timeout(timeout)
         home = resolve_home(os.environ)
         env = dict(os.environ, HOME=home, GIT_TERMINAL_PROMPT="0", GIT_MERGE_AUTOEDIT="no")
-        return subprocess.run(
+        return _run_bounded_subprocess(
             checked_argv,
             cwd=cwd,
             env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            close_fds=True,
             timeout=effective_timeout,
-            shell=False,
-            check=False,
+            max_output_bytes=self.max_output_bytes,
         )
 
 
@@ -1201,7 +1428,7 @@ class Sync:
         bin_dir = str(Path(__file__).resolve().parent)
         if bin_dir not in sys.path:
             sys.path.insert(0, bin_dir)
-        import ade_gh_cache  # noqa: PLC0415
+        import ade_gh_cache
 
         def _raw_runner(argv: list[str]) -> tuple[int, str, str]:
             checked = _validate_argv(argv)
@@ -1449,7 +1676,7 @@ class Sync:
             if locked and lock_fd is not None:
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except BaseException:  # noqa: BLE001 - unlock cleanup must not mask an active exception or skip fd close
+                except OSError:
                     pass
             _safe_close(lock_fd)
             _safe_close(parent_fd)

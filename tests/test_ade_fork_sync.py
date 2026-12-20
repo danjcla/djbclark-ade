@@ -476,34 +476,69 @@ def test_patch_ci_authority_rejects_actions_token(monkeypatch):
 def test_runner_subprocess_flags_and_timeout_guards(monkeypatch, tmp_path):
     import ade_fork_sync as mod
     captured = {}
+    real_popen = subprocess.Popen
 
-    def fake_run(argv, **kwargs):
+    def spy_popen(argv, **kwargs):
         captured['argv'] = argv
         captured['kwargs'] = kwargs
-        return subprocess.CompletedProcess(argv, 0, 'ok', '')
+        return real_popen(argv, **kwargs)
 
-    monkeypatch.setattr(mod.subprocess, 'run', fake_run)
+    monkeypatch.setattr(mod.subprocess, 'Popen', spy_popen)
     monkeypatch.setenv('HOME', str(tmp_path))
     runner = mod.Runner()
-    res = runner(['git', '--version'], cwd=tmp_path)
+    res = runner([sys.executable, '-c', 'print("ok")'], cwd=tmp_path)
     assert res.returncode == 0
+    assert res.stdout == 'ok\n'
+    assert res.stderr == ''
     kw = captured['kwargs']
     assert kw['stdin'] is subprocess.DEVNULL
+    assert kw['stdout'] is subprocess.PIPE
+    assert kw['stderr'] is subprocess.PIPE
     assert kw['close_fds'] is True
-    assert kw['encoding'] == 'utf-8'
-    assert kw['errors'] == 'replace'
     assert kw['shell'] is False
-    assert kw['check'] is False
-    assert kw['timeout'] == 120.0
     assert kw['env']['HOME'] == str(tmp_path)
     assert kw['env']['GIT_TERMINAL_PROMPT'] == '0'
     assert kw['env']['GIT_MERGE_AUTOEDIT'] == 'no'
+    monkeypatch.setattr(mod.subprocess, 'Popen', real_popen)
+
+    # Newline normalization, UTF-8 errors="replace", and multi-byte chunk safety.
+    utf8_res = runner([
+        sys.executable, '-c',
+        'import sys; sys.stdout.buffer.write(b"a\\r\\nb\\xff\\xc3\\xa9"); sys.stderr.buffer.write(b"err\\xfe\\r\\n")',
+    ])
+    assert utf8_res.stdout == 'a\nb\ufffd\u00e9'
+    assert utf8_res.stderr == 'err\ufffd\n'
+
+    # Exact byte cap succeeds; cap + 1 on stdout, stderr, or combined kills child and raises Held.
+    capped = mod.Runner(timeout=10.0, max_output_bytes=10)
+    exact_res = capped([sys.executable, '-c', 'import sys; sys.stdout.buffer.write(b"0123456789")'])
+    assert exact_res.stdout == '0123456789'
+
+    for script in (
+        'import sys, time; sys.stdout.buffer.write(b"x" * 1024 * 1024); sys.stdout.flush(); time.sleep(5)',
+        'import sys, time; sys.stderr.buffer.write(b"e" * 11); sys.stderr.flush(); time.sleep(5)',
+        'import sys; sys.stdout.buffer.write(b"123456"); sys.stderr.buffer.write(b"12345")',
+    ):
+        with pytest.raises(Held, match='command_output_limit:'):
+            capped([sys.executable, '-c', script])
+
+    # Timeout kills child cleanly both while streaming and when hanging after closing pipes.
+    for script in (
+        'import os, sys, time; os.close(1); os.close(2); time.sleep(5)',
+        'import sys, time\nwhile True:\n sys.stdout.write("a"); sys.stdout.flush(); time.sleep(0.01)\n',
+    ):
+        with pytest.raises(subprocess.TimeoutExpired):
+            mod.Runner(timeout=0.15)([sys.executable, '-c', script])
 
     for bad_timeout in (10**400, True, False, 0, -5, float('nan'), float('inf'), float('-inf'), 1e9, '10'):
         with pytest.raises(Held, match='invalid_timeout'):
             mod.Runner(timeout=bad_timeout)
         with pytest.raises(Held, match='invalid_timeout'):
             runner(['git', '--version'], timeout=bad_timeout)
+
+    for bad_limit in (True, False, 0, -1, 10.5, '10', mod.MAX_SUBPROCESS_OUTPUT_BYTES + 1):
+        with pytest.raises(Held, match='invalid_output_limit'):
+            mod.Runner(max_output_bytes=bad_limit)
 
     def raise_timeout(argv, cwd=None):
         raise subprocess.TimeoutExpired(argv, 1)
@@ -800,12 +835,27 @@ def test_dirfd_symlink_macos_lock_and_atomic_json(monkeypatch, tmp_path):
         os.close(parent_fd)
 
     # macOS root-owned /var|/tmp|/etc -> private/<part> allowance and rejections.
-    def run_macos_case(*, platform, sym_uid, target, priv_uid, priv_mode, tgt_uid, tgt_mode, path_arg=None):
+    import errno as errno_mod
+
+    def run_macos_case(
+        *,
+        platform,
+        sym_uid,
+        target,
+        priv_uid,
+        priv_mode,
+        tgt_uid,
+        tgt_mode,
+        path_arg=None,
+        open_errno=errno_mod.ELOOP,
+        direct_open_ok=False,
+    ):
         part_name = 't' + 'mp'
         root_target = '/' + part_name
         walk_path = root_target if path_arg is None else path_arg
         fake_fds = {10: '/', 15: '/sub', 20: '/private', 30: '/private/' + part_name}
         closed = []
+        lstat_calls = []
 
         class FakeStat:
             def __init__(self, st_mode, st_uid):
@@ -815,6 +865,10 @@ def test_dirfd_symlink_macos_lock_and_atomic_json(monkeypatch, tmp_path):
         def fake_open(p, flags, mode=0o777, *, dir_fd=None):
             if p == '/':
                 return 10
+            if p == part_name and dir_fd == 10:
+                if direct_open_ok:
+                    return 30
+                raise OSError(open_errno, 'alias')
             if p == 'sub' and dir_fd == 10:
                 return 15
             if p == 'private' and dir_fd == 10:
@@ -822,10 +876,11 @@ def test_dirfd_symlink_macos_lock_and_atomic_json(monkeypatch, tmp_path):
             if p == part_name and dir_fd == 20:
                 return 30
             if p == part_name and dir_fd == 15:
-                raise OSError(40, 'Too many levels of symbolic links')
+                raise OSError(errno_mod.ELOOP, 'Too many levels of symbolic links')
             raise OSError('unexpected open')
 
         def fake_lstat(p, *, dir_fd=None):
+            lstat_calls.append((p, dir_fd))
             assert p == part_name and dir_fd == 10
             return FakeStat(stat_mod.S_IFLNK | 0o777, sym_uid)
 
@@ -853,19 +908,30 @@ def test_dirfd_symlink_macos_lock_and_atomic_json(monkeypatch, tmp_path):
             try:
                 fd_out, canon = mod._open_dir_nofollow(walk_path)
                 assert fd_out == 30 and str(canon) == root_target
+                if direct_open_ok:
+                    assert lstat_calls == []
             finally:
                 assert 10 in closed or 20 in closed or 30 in closed
 
     part = 't' + 'mp'
+    # Direct open succeeds on macOS without calling lstat.
+    run_macos_case(
+        platform='darwin', sym_uid=0, target='private/' + part,
+        priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o755,
+        tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o755,
+        direct_open_ok=True,
+    )
     run_macos_case(
         platform='darwin', sym_uid=0, target='private/' + part,
         priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o755,
         tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o1777,
+        open_errno=errno_mod.ELOOP,
     )
     run_macos_case(
         platform='darwin', sym_uid=0, target='/private/' + part,
         priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o755,
         tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o1777,
+        open_errno=errno_mod.ENOTDIR,
     )
     for bad_kw in (
         dict(platform='linux', sym_uid=0, target='private/' + part, priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o755, tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o1777),
@@ -874,6 +940,12 @@ def test_dirfd_symlink_macos_lock_and_atomic_json(monkeypatch, tmp_path):
         dict(platform='darwin', sym_uid=0, target='private/' + part, priv_uid=501, priv_mode=stat_mod.S_IFDIR | 0o755, tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o1777),
         dict(platform='darwin', sym_uid=0, target='private/' + part, priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o755, tgt_uid=501, tgt_mode=stat_mod.S_IFDIR | 0o1777),
         dict(platform='darwin', sym_uid=0, target='private/' + part, priv_uid=0, priv_mode=stat_mod.S_IFREG | 0o644, tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o1777),
+        dict(platform='darwin', sym_uid=0, target='private/' + part, priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o775, tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o1777),
+        dict(platform='darwin', sym_uid=0, target='private/' + part, priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o777, tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o1777),
+        dict(platform='darwin', sym_uid=0, target='private/' + part, priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o755, tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o775),
+        dict(platform='darwin', sym_uid=0, target='private/' + part, priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o755, tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o777),
+        dict(platform='darwin', sym_uid=0, target='private/' + part, priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o755, tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o757),
+        dict(platform='darwin', sym_uid=0, target='private/' + part, priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o755, tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o1777, open_errno=errno_mod.EACCES),
         dict(platform='darwin', sym_uid=0, target='private/' + part, priv_uid=0, priv_mode=stat_mod.S_IFDIR | 0o755, tgt_uid=0, tgt_mode=stat_mod.S_IFDIR | 0o1777, path_arg='/sub/' + part),
     ):
         with pytest.raises(Held, match='unsafe_path'):
@@ -945,12 +1017,41 @@ def test_sanitizer_probes_and_linear_benchmarks():
     assert mod.sanitize_text(pem_hdr + '\n' + sec) == '[REDACTED_PEM]'
 
     # URL / authority / query / fragment / nested / go_ probes.
+    sec2 = 'SEC' + 'RET_' + 'TWO'
+    sw1 = 's' + '/' + 'w'
+    sw2 = 's.example' + '/' + 'w'
     assert sec not in mod.sanitize_text(scheme + u + ':' + sec + '@example.com/repo')
     assert sec not in mod.sanitize_text(scheme + u + ':' + sec + '/@example.com/repo')
     assert sec not in mod.sanitize_text(scheme + u + ':/@example.com/repo')
     assert sec not in mod.sanitize_text(scheme + u + ':08080/@example.com/repo')
+    assert sec not in mod.sanitize_text(scheme + u + ':0/@example.com/repo')
     assert sec not in mod.sanitize_text(scheme + u + ':80.1/@example.com/repo')
     assert sec not in mod.sanitize_text(scheme + u + ':' + p + '/w@example.com/repo')
+    # Comma/semicolon adjacent URLs (cred+cred and clean+cred).
+    comma_cc = mod.sanitize_text(scheme + u + ':' + sec + '@a.example/x,' + scheme + u + ':' + sec2 + '@b.example/y')
+    assert sec not in comma_cc and sec2 not in comma_cc
+    semi_cc = mod.sanitize_text(scheme + u + ':' + sec + '@a.example/x;' + scheme + u + ':' + sec2 + '@b.example/y')
+    assert sec not in semi_cc and sec2 not in semi_cc
+    comma_cl = mod.sanitize_text(scheme + 'a.example/x,' + scheme + u + ':' + sec + '@b.example/y')
+    assert sec not in comma_cl and 'a.example/x,' in comma_cl
+    semi_cl = mod.sanitize_text(scheme + 'a.example/x;' + scheme + u + ':' + sec + '@b.example/y')
+    assert sec not in semi_cl and 'a.example/x;' in semi_cl
+    # @ + / password forms (short host and dotted host) and slash-only passwords.
+    out_sw1 = mod.sanitize_text(scheme + u + ':' + p + '@' + sw1 + '@evil.test/repo')
+    assert sw1 not in out_sw1 and p not in out_sw1 and 'evil.test/repo' in out_sw1
+    out_sw2 = mod.sanitize_text(scheme + u + ':' + p + '@' + sw2 + '@evil.test/repo')
+    assert sw2 not in out_sw2 and p not in out_sw2 and 'evil.test/repo' in out_sw2
+    out_slash_only = mod.sanitize_text(scheme + 'alice' + '/' + sec + '@evil.test/repo')
+    assert sec not in out_slash_only and 'evil.test/repo' in out_slash_only
+    out_slash_only_no_path = mod.sanitize_text(scheme + 'alice' + '/' + sec + '@evil.test')
+    assert sec not in out_slash_only_no_path and 'evil.test' in out_slash_only_no_path
+    out_slash_only_dot = mod.sanitize_text(scheme + 'alice.bob' + '/' + sec + '@evil.test/repo')
+    assert sec not in out_slash_only_dot and 'evil.test/repo' in out_slash_only_dot
+    # Nested path URLs (clean outer + cred inner, and cred outer + cred inner).
+    nested_clean = mod.sanitize_text(scheme + 'a.example/r/' + scheme + u + ':' + sec + '@b.example/y')
+    assert sec not in nested_clean and 'a.example/r/' in nested_clean
+    nested_both = mod.sanitize_text(scheme + u + ':' + sec + '@a.example/r/' + scheme + u + ':' + sec2 + '@b.example/y')
+    assert sec not in nested_both and sec2 not in nested_both and 'a.example/r/' in nested_both
     assert mod.sanitize_text(scheme + 'example.com/?access_token=' + sec) == scheme + 'example.com/?access_token=[REDACTED]'
     assert mod.sanitize_text(scheme + 'example.com/?token=' + sec) == scheme + 'example.com/?token=[REDACTED]'
     assert mod.sanitize_text(scheme + 'example.com/?access%5Ftoken=' + sec) == scheme + 'example.com/?access%5Ftoken=[REDACTED]'
@@ -958,9 +1059,21 @@ def test_sanitizer_probes_and_linear_benchmarks():
     assert mod.sanitize_text(scheme + 'example.com/?a=1;token=' + sec) == scheme + 'example.com/?a=1;token=[REDACTED]'
     assert mod.sanitize_text(scheme + 'example.com/?a=1,token=' + sec) == scheme + 'example.com/?a=1,token=[REDACTED]'
     assert mod.sanitize_text(scheme + 'example.com/#id_token=' + sec) == scheme + 'example.com/#id_token=[REDACTED]'
+    assert mod.sanitize_text(scheme + 'example.com/#route?token=' + sec) == scheme + 'example.com/#route?token=[REDACTED]'
     assert sec not in mod.sanitize_text(scheme + 'example.com/?next=https%3A%2F%2F' + u + '%3A' + sec + '%40other.example%2F%3Faccess%255Ftoken%3D' + sec)
     assert sec not in mod.sanitize_text('go_' + scheme + u + ':' + sec + '@example.com/?go_token=' + sec)
     assert sec not in mod.sanitize_text(scheme + 'example.com/?go_url=' + scheme + u + ':' + sec + '@other.example/')
+    # Bare query and fragment secret-KV scrubbing (without `://`, and alongside clean URLs).
+    assert mod.sanitize_text('#id_token=' + sec) == '#id_token=[REDACTED]'
+    assert mod.sanitize_text('#access_token=' + sec) == '#access_token=[REDACTED]'
+    assert mod.sanitize_text('cb #id_token=' + sec + '&ok=1') == 'cb #id_token=[REDACTED]&ok=1'
+    assert mod.sanitize_text('(#id_token=' + sec + ')') == '(#id_token=[REDACTED])'
+    assert mod.sanitize_text('?access_token=' + sec) == '?access_token=[REDACTED]'
+    assert mod.sanitize_text('cb ?access_token=' + sec + '&x=1') == 'cb ?access_token=[REDACTED]&x=1'
+    assert mod.sanitize_text('cb ?access%255Ftoken=' + sec) == 'cb ?access%255Ftoken=[REDACTED]'
+    assert mod.sanitize_text('#route?token=' + sec) == '#route?token=[REDACTED]'
+    mixed = mod.sanitize_text('see ' + scheme + 'example.com/docs ?access_token=' + sec + ' #id_token=' + sec2)
+    assert sec not in mixed and sec2 not in mixed and 'example.com/docs' in mixed
 
     # Preserved safe forms.
     for safe in (
@@ -970,6 +1083,9 @@ def test_sanitizer_probes_and_linear_benchmarks():
         'intranet:8080/@alice/repo',
         '@alice/repo',
         scheme + 'example.com/#section-2',
+        scheme + 'example.com/?page=2&sort=asc',
+        '#section-2',
+        '?page=2&sort=asc',
     ):
         assert mod.sanitize_text(safe) == safe
 
@@ -985,6 +1101,8 @@ def test_sanitizer_probes_and_linear_benchmarks():
         ('66k_a', 'a' * 66_000),
         ('50k_esc_space', ('\x1b ' * 25_000)),
         ('url_30k_slash_at_10k_a', scheme + ('/' * 30_000) + '@' + ('a' * 10_000)),
+        ('url_30k_close_parens', scheme + 'example.com/' + (')' * 30_000)),
+        ('65k_bare_q', '?' + ('a=1&' * 16_000)),
         ('5950_pem_begin', ('-----' + 'BEGIN ') * 5950),
     ):
         t0 = time.perf_counter()
