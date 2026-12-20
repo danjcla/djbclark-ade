@@ -61,13 +61,15 @@ class Fleet:
             raw_hosts = directory.get("hosts")
             if not _is_row_iterable(raw_hosts):
                 raise DaemonError("Paseo host-directory hosts payload is invalid")
-            self.local_server = local_server
-            self.self_host = dict(self_entry)
-            self.hosts = {
+            self_host = dict(self_entry)
+            hosts = {
                 row["serverId"]: dict(row) for row in raw_hosts
                 if isinstance(row, Mapping) and row.get("enabled") is True
-                and _valid_server_id(row.get("serverId")) and row["serverId"] != self.local_server
+                and _valid_server_id(row.get("serverId")) and row["serverId"] != local_server
             }
+            self.local_server = local_server
+            self.self_host = self_host
+            self.hosts = hosts
             return self
         except BaseException:
             try:

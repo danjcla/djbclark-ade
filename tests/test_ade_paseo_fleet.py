@@ -451,6 +451,31 @@ def test_enter_preserves_original_error_when_close_raises_oserror():
     root2.close.assert_called_once()
 
 
+def test_enter_leaves_fleet_uninitialized_when_raw_hosts_iteration_fails():
+    def failing_hosts():
+        yield {"serverId": REMOTE, "enabled": True, "status": "online"}
+        raise RuntimeError("mid-iter boom")
+
+    root = host(LOCAL, {SENDER: agent(SENDER)})
+    root.host_directory.return_value = {
+        "self": {"serverId": LOCAL, "name": "local"},
+        "hosts": failing_hosts(),
+    }
+    view = Fleet(Mock(websocket=Mock(return_value=root)))
+    with pytest.raises(RuntimeError, match="mid-iter boom"):
+        view.__enter__()
+    root.close.assert_called_once()
+    assert view.local_server is None
+    assert view.self_host == {}
+    assert view.hosts == {}
+    assert view.unavailable == set()
+    with pytest.raises(DaemonError, match="not an enabled registered host"):
+        with view.connect(LOCAL):
+            pass
+    with pytest.raises(DaemonError, match="not initialized"):
+        view.get(SENDER)
+
+
 @pytest.mark.parametrize("bad_server", [None, 123, "", "srv\nlocal", "srv\x7f", "srv\x85", ["srv"]])
 def test_host_name_rejects_invalid_server_id(fleet, bad_server):
     view, _, _, _ = fleet
