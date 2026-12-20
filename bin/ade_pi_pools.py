@@ -41,7 +41,7 @@ def acceptance_path() -> Path:
 
 
 def _coerce_roles(raw: object) -> list[str]:
-    if raw is None or isinstance(raw, (str, bytes, bytearray, memoryview)) or not isinstance(raw, Iterable):
+    if raw is None or isinstance(raw, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(raw, Iterable):
         return []
     out: list[str] = []
     for item in raw:

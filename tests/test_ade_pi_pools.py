@@ -150,6 +150,7 @@ def test_status_rows_coerces_roles_notes_and_non_mapping_rows(monkeypatch):
         "pool-bytes": {"accepted": True, "accepted_for_roles": b"worker", "note": ["note"]},
         "pool-bytearray": {"accepted": True, "accepted_for_roles": bytearray(b"worker"), "note": None},
         "pool-memview": {"accepted": True, "accepted_for_roles": memoryview(b"worker"), "note": True},
+        "pool-mapping": {"accepted": False, "accepted_for_roles": {"worker": False}, "note": "map"},
         "pool-int": {"accepted": False, "accepted_for_roles": 42, "note": "ok"},
         "pool-mixed": {
             "accepted": False,
@@ -157,6 +158,7 @@ def test_status_rows_coerces_roles_notes_and_non_mapping_rows(monkeypatch):
             "note": "mixed note",
         },
     })
+    assert pools._coerce_roles({"worker": False}) == []
     by_pool = {row["pool"]: row for row in pools.status_rows()}
     assert by_pool["cursor"] == {
         "pool": "cursor",
@@ -170,6 +172,7 @@ def test_status_rows_coerces_roles_notes_and_non_mapping_rows(monkeypatch):
     assert by_pool["pool-bytes"]["accepted_for_roles"] == [] and by_pool["pool-bytes"]["note"] == ""
     assert by_pool["pool-bytearray"]["accepted_for_roles"] == [] and by_pool["pool-bytearray"]["note"] == ""
     assert by_pool["pool-memview"]["accepted_for_roles"] == [] and by_pool["pool-memview"]["note"] == ""
+    assert by_pool["pool-mapping"]["accepted_for_roles"] == [] and by_pool["pool-mapping"]["note"] == "map"
     assert by_pool["pool-int"]["accepted_for_roles"] == [] and by_pool["pool-int"]["note"] == "ok"
     assert by_pool["pool-mixed"]["accepted_for_roles"] == ["research", "code"]
     assert by_pool["pool-mixed"]["note"] == "mixed note"
