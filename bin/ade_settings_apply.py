@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import errno
 import json
 import math
 import os
@@ -67,12 +68,73 @@ _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _BAD_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
-_ANSI_OSC = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c\n]*(?:\x07|\x1b\\|\x9c|$)")
+_ANSI_OSC = re.compile(r"(?:\x1b\]|\x9d)(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c|$)")
+_ANSI_DCS = re.compile(r"(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c|$)")
 _ANSI_CSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
-_URL_USERINFO = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@?#]+@")
-_URL_SECRET_PARAM = re.compile(
-    r"(?i)([?&#](?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|key|secret|pass(?:word|wd)?|auth|sig(?:nature)?|x-amz-[a-z0-9-]+)=)[^&#\s]+"
-)
+_ANSI_ESC = re.compile(r"\x1b[@-Z\\-_]")
+_URL = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s'\"<>)]+)")
+_IPV6_HOST_RE = re.compile(r"^\[[0-9a-fA-F:.]+\](?::([0-9]+))?$")
+_HOST_LABEL_PORT_RE = re.compile(r"^([A-Za-z0-9.-]+):([0-9]+)$")
+
+
+def _is_valid_port(port_str: str) -> bool:
+    return port_str.isdigit() and 1 <= len(port_str) <= 5 and 1 <= int(port_str) <= 65535
+
+
+def _is_host_domain(seg: str) -> bool:
+    if not seg:
+        return False
+    m6 = _IPV6_HOST_RE.match(seg)
+    if m6:
+        return m6.group(1) is None or _is_valid_port(m6.group(1))
+    mp = _HOST_LABEL_PORT_RE.match(seg)
+    if mp:
+        return _is_valid_port(mp.group(2)) or "." in mp.group(1) or mp.group(1).lower() == "localhost"
+    return "." in seg or seg.lower() == "localhost"
+
+
+def _is_clean_authority(prefix: str) -> bool:
+    if not prefix or "@" in prefix:
+        return False
+    m6 = _IPV6_HOST_RE.match(prefix)
+    if m6:
+        return m6.group(1) is None or _is_valid_port(m6.group(1))
+    mp = _HOST_LABEL_PORT_RE.match(prefix)
+    if mp:
+        return _is_valid_port(mp.group(2))
+    return bool(re.fullmatch(r"[A-Za-z0-9.-]+", prefix)) and ("." in prefix or prefix.lower() == "localhost")
+
+
+def _scrub_url(m: re.Match[str]) -> str:
+    scheme, rest = m.group(1), m.group(2)
+    base = rest.split("?", 1)[0].split("#", 1)[0]
+    if "@" not in base:
+        return scheme + base
+    slash = base.find("/")
+    if slash == -1:
+        return scheme + "[redacted]@" + base.rsplit("@", 1)[1]
+    prefix = base[:slash]
+    after = base[slash:]
+    cut = prefix.rfind("@") if "@" in prefix else -1
+    for i, ch in enumerate(after):
+        if ch != "@":
+            continue
+        pos = slash + i
+        if after[i - 1] != "/":
+            cut = pos
+            continue
+        if i == 1:
+            if ":" in prefix or not _is_clean_authority(prefix):
+                seg = after[i + 1 :].split("/", 1)[0]
+                if _is_host_domain(seg):
+                    cut = pos
+        elif not _is_clean_authority(prefix):
+            seg = after[i + 1 :].split("/", 1)[0]
+            if _is_host_domain(seg):
+                cut = pos
+    if cut == -1:
+        return scheme + base
+    return scheme + "[redacted]@" + base[cut + 1 :]
 
 
 def _close_quietly(fd: int | None) -> None:
@@ -87,9 +149,10 @@ def _close_quietly(fd: int | None) -> None:
 def _sanitize_err(value: object) -> str:
     s = str(value)
     s = _ANSI_OSC.sub("", s)
+    s = _ANSI_DCS.sub("", s)
     s = _ANSI_CSI.sub("", s)
-    s = _URL_USERINFO.sub(r"\1[redacted]@", s)
-    s = _URL_SECRET_PARAM.sub(r"\1[redacted]", s)
+    s = _ANSI_ESC.sub("", s)
+    s = _URL.sub(_scrub_url, s)
     s = "".join(
         " " if ch in "\r\n\t" else ch
         for ch in s
@@ -117,11 +180,68 @@ def _safe_home() -> str:
     _validate_cli_text("HOME", raw)
     if not os.path.isabs(raw):
         raise ValueError("HOME must be an absolute path")
+    if ".." in Path(raw).parts:
+        raise ValueError("HOME must not contain parent-directory traversal")
     return raw
 
 
+_DARWIN_SYSTEM_ROOT_SYMLINKS = frozenset({"var", "tmp", "etc"})
+
+
+def _darwin_private_root_target(root_fd: int, part: str) -> str | None:
+    if sys.platform != "darwin" or part not in _DARWIN_SYSTEM_ROOT_SYMLINKS:
+        return None
+    try:
+        st = os.lstat(part, dir_fd=root_fd)
+    except OSError:
+        return None
+    if not stat.S_ISLNK(st.st_mode) or st.st_uid != 0:
+        return None
+    try:
+        target = os.readlink(part, dir_fd=root_fd)
+    except OSError:
+        return None
+    expected = f"private/{part}"
+    if target not in (expected, "/" + expected):
+        return None
+    return expected
+
+
 def _open_dir_nofollow(directory: Path) -> int:
-    return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    path_str = os.fspath(directory)
+    if "\x00" in path_str:
+        raise ValueError("directory path contains NUL")
+    if directory.is_absolute():
+        cur_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | _O_CLOEXEC)
+        parts = directory.parts[1:]
+        at_root = True
+    else:
+        cur_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | _O_CLOEXEC)
+        parts = directory.parts
+        at_root = False
+    try:
+        for part in parts:
+            if not part or part == ".":
+                continue
+            if at_root and part in _DARWIN_SYSTEM_ROOT_SYMLINKS:
+                priv_target = _darwin_private_root_target(cur_fd, part)
+                if priv_target is not None:
+                    priv_fd = os.open("private", os.O_RDONLY | os.O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
+                    _close_quietly(cur_fd)
+                    cur_fd = priv_fd
+                    next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
+                    _close_quietly(cur_fd)
+                    cur_fd = next_fd
+                    at_root = False
+                    continue
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
+            _close_quietly(cur_fd)
+            cur_fd = next_fd
+            at_root = False
+        return cur_fd
+    except BaseException:
+        _close_quietly(cur_fd)
+        raise
 
 
 def _resolve_regular_path(path: Path) -> Path:
@@ -244,7 +364,11 @@ def _loads_strict_json(raw: str | bytes | bytearray | memoryview, *, max_bytes: 
     elif isinstance(raw, str):
         if len(raw) > limit:
             raise ValueError(f"JSON input exceeds maximum size ({limit} bytes)")
-        if len(raw.encode("utf-8")) > limit:
+        try:
+            encoded_len = len(raw.encode("utf-8"))
+        except UnicodeEncodeError as e:
+            raise ValueError("JSON input contains lone surrogate") from e
+        if encoded_len > limit:
             raise ValueError(f"JSON input exceeds maximum size ({limit} bytes)")
         text = raw
     else:
@@ -259,6 +383,10 @@ def _loads_strict_json(raw: str | bytes | bytearray | memoryview, *, max_bytes: 
         )
     except (RecursionError, OverflowError) as e:
         raise ValueError("JSON nesting or numeric limit exceeded") from e
+    except ValueError as e:
+        if "int_max_str_digits" in str(e) or "Exceeds the limit" in str(e):
+            raise ValueError("JSON integer exceeds maximum digit limit") from e
+        raise
     _validate_json_tree(data, depth_limit)
     return data
 
@@ -825,7 +953,16 @@ def main(argv=None) -> int:
                 print("ade-settings-apply: live file changed while merging; nothing written, rerun", file=sys.stderr)
                 return 1
             try:
-                bk = backup_path(live_p)
+                real_live = _resolve_regular_path(live_p)
+                try:
+                    pfd = _open_dir_nofollow(live_p.parent)
+                except OSError as e:
+                    if e.errno not in (errno.ELOOP, errno.ENOTDIR):
+                        raise
+                    bk = backup_path(real_live)
+                else:
+                    _close_quietly(pfd)
+                    bk = backup_path(live_p)
                 bk = write_backup(live_p, live_bytes, bk)
                 write_atomic(live_p, merged)
             except (OSError, ValueError) as e:

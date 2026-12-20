@@ -745,7 +745,7 @@ def test_main_error_sanitization_and_exit_codes(tmp_path, monkeypatch, capsys):
     assert rc == 2
     assert "hunter2" not in err and "secretval" not in err
     assert "\x1b" not in err and "\u202e" not in err and "\u2028" not in err and "\u2029" not in err and "\x00" not in err
-    assert "[redacted]" in err and "ok=1" in err
+    assert "[redacted]" in err and "ok=1" not in err and "host.example/cb" in err
 
     monkeypatch.setattr(sa, "merge", lambda *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()))
     assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp)]) == 130
@@ -764,3 +764,149 @@ def test_main_error_sanitization_and_exit_codes(tmp_path, monkeypatch, capsys):
     assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp)]) == 2
     assert sa.main(["--home", str(tmp_path), "--live", str(lp), "--template", str(tp), "--render-template"]) == 2
     capsys.readouterr()
+
+
+def test_apply_with_symlinked_claude_dir_backs_up_beside_real(tmp_path):
+    dotfiles_claude = tmp_path / "dotfiles_claude"
+    dotfiles_claude.mkdir()
+    real_settings = dotfiles_claude / "settings.json"
+    real_settings.write_text(json.dumps({"model": "opus"}) + "\n")
+    real_settings.chmod(0o600)
+    sym_claude = tmp_path / ".claude"
+    os.symlink(dotfiles_claude, sym_claude)
+    link_settings = sym_claude / "settings.json"
+    tp = tmp_path / "t.tmpl"
+    tp.write_text(json.dumps({"sandbox": {"enabled": True}}))
+
+    rc = sa.main(["--apply", "--home", str(tmp_path), "--live", str(link_settings), "--template", str(tp)])
+    assert rc == 0
+    assert sym_claude.is_symlink()
+    assert json.loads(real_settings.read_text()) == {"model": "opus", "sandbox": {"enabled": True}}
+    assert stat.S_IMODE(os.lstat(real_settings).st_mode) == 0o600
+    baks = list(dotfiles_claude.glob("settings.json.bak-*"))
+    assert len(baks) == 1 and json.loads(baks[0].read_text()) == {"model": "opus"}
+    assert stat.S_IMODE(os.lstat(baks[0]).st_mode) == 0o600
+
+
+def test_open_dir_nofollow_darwin_root_symlink_exception(tmp_path, monkeypatch):
+    import pytest
+
+    fake_root = tmp_path / "root"
+    (fake_root / "private" / "var" / "folders" / "ab").mkdir(parents=True)
+    os.symlink("private/var", fake_root / "var")
+    os.symlink(fake_root / "private" / "var" / "folders", fake_root / "private" / "var" / "symleaf")
+
+    real_open = os.open
+    real_lstat = os.lstat
+    real_readlink = os.readlink
+    root_fds: set[int] = set()
+    uid_holder = {"uid": 0}
+    target_holder = {"target": "private/var"}
+
+    def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is None and os.fspath(path) == "/":
+            fd = real_open(fake_root, flags, mode)
+            root_fds.add(fd)
+            return fd
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def fake_lstat(path, *, dir_fd=None):
+        st = real_lstat(path, dir_fd=dir_fd)
+        if dir_fd in root_fds and os.fspath(path) == "var":
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, uid_holder["uid"], st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    def fake_readlink(path, *, dir_fd=None):
+        if dir_fd in root_fds and os.fspath(path) == "var":
+            return target_holder["target"]
+        return real_readlink(path, dir_fd=dir_fd)
+
+    def fake_close(fd):
+        root_fds.discard(fd)
+        real_close(fd)
+
+    real_close = os.close
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "readlink", fake_readlink)
+    monkeypatch.setattr(os, "close", fake_close)
+
+    fd = sa._open_dir_nofollow(Path("/var/folders/ab"))
+    try:
+        assert os.stat(fd).st_ino == os.stat(fake_root / "private" / "var" / "folders" / "ab").st_ino
+    finally:
+        os.close(fd)
+
+    # Non-leaf symlink under /var must still fail closed.
+    with pytest.raises(OSError):
+        sa._open_dir_nofollow(Path("/var/symleaf"))
+
+    # Non-root-owned /var symlink must fail closed.
+    uid_holder["uid"] = 1000
+    with pytest.raises(OSError):
+        sa._open_dir_nofollow(Path("/var/folders/ab"))
+    uid_holder["uid"] = 0
+
+    # Unexpected symlink target must fail closed.
+    target_holder["target"] = "other/var"
+    with pytest.raises(OSError):
+        sa._open_dir_nofollow(Path("/var/folders/ab"))
+    target_holder["target"] = "private/var"
+
+    # Non-darwin platforms must reject /var symlink even when root-owned.
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(OSError):
+        sa._open_dir_nofollow(Path("/var/folders/ab"))
+
+
+def test_sanitize_err_ansi_and_url_scrubbing():
+    assert sa._sanitize_err("a\x1bP1;2qdata\x1b\\b") == "ab"
+    assert sa._sanitize_err("a\x90qdata\x9cb") == "ab"
+    assert sa._sanitize_err("a\x1bXsos\x1b\\b") == "ab"
+    assert sa._sanitize_err("a\x98sos\x9cb") == "ab"
+    assert sa._sanitize_err("a\x1b^pm\x1b\\b") == "ab"
+    assert sa._sanitize_err("a\x9epm\x9cb") == "ab"
+    assert sa._sanitize_err("a\x1b_apc\x1b\\b") == "ab"
+    assert sa._sanitize_err("a\x9fapc\x9cb") == "ab"
+    assert sa._sanitize_err("a\x1bMb") == "ab"
+    assert sa._sanitize_err("a\x1b]0;foo\nbar\x07c") == "ac"
+    assert sa._sanitize_err("a\x1b]0;foo\nbar\x1b\\c") == "ac"
+
+    assert sa._sanitize_err("https://u:pw@ex.com/p?foo=bar#frag") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("https://u:p/w@ex.com/p?t=1#f") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("https://u:123/a/b@ex.com/p?t=1#f") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("https://u:123/@ex.com/p?t=1#f") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("https://u:123/@localhost/p?t=1#f") == "https://[redacted]@localhost/p"
+    assert sa._sanitize_err("https://u/p@ex.com/p?t=1#f") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("https://u:p@1/2@ex.com/p?t=1#f") == "https://[redacted]@ex.com/p"
+    assert sa._sanitize_err("(https://u:pw@ex.com/p?token=abc)") == "(https://[redacted]@ex.com/p)"
+    assert sa._sanitize_err("https://ex.com/@alice/r?t=1#f") == "https://ex.com/@alice/r"
+    assert sa._sanitize_err("https://host:8080/@alice/r?t=1#f") == "https://host:8080/@alice/r"
+    assert sa._sanitize_err("https://ex.com/@alice.smith/r?t=1#f") == "https://ex.com/@alice.smith/r"
+    assert sa._sanitize_err("https://u:p/w@ex.com:8080/@alice/r?t=1#f") == "https://[redacted]@ex.com:8080/@alice/r"
+    assert sa._sanitize_err("https://ex.com/p?foo=bar#frag") == "https://ex.com/p"
+    assert sa._sanitize_err("https://ex.com/p#frag") == "https://ex.com/p"
+
+
+def test_safe_home_rejects_parent_traversal(monkeypatch):
+    import pytest
+
+    for bad_home in ("/opt/h/../../etc", "/opt/h/..", "/../h"):
+        monkeypatch.setattr(os, "environ", {"HOME": bad_home})
+        with pytest.raises(ValueError, match="parent-directory traversal"):
+            sa._safe_home()
+
+    monkeypatch.setattr(os, "environ", {"HOME": "/opt/a..b"})
+    assert sa._safe_home() == "/opt/a..b"
+
+
+def test_loads_strict_json_raw_surrogate_and_large_int():
+    import pytest
+
+    with pytest.raises(ValueError) as exc_sur:
+        sa._loads_strict_json("\ud800")
+    assert type(exc_sur.value) is ValueError
+
+    with pytest.raises(ValueError, match="integer exceeds maximum digit limit"):
+        sa._loads_strict_json('{"a": ' + ("9" * 5000) + "}")
