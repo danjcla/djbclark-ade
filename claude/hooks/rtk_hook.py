@@ -54,7 +54,7 @@ def _with_gate_fixes(event: dict, raw: str) -> str:
 def main() -> int:
     try:
         raw = sys.stdin.read()
-    except (OSError, UnicodeDecodeError):
+    except (OSError, ValueError):
         return 0
     try:
         event = json.loads(raw)
@@ -68,8 +68,16 @@ def main() -> int:
         return 0
     raw = _with_gate_fixes(event, raw)
     try:
-        done = subprocess.run(["rtk", "hook", "claude"], input=raw, capture_output=True, text=True, timeout=10, check=False)
-    except (OSError, subprocess.SubprocessError):
+        done = subprocess.run(
+            ["rtk", "hook", "claude"],
+            input=raw,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
         return 0
     sys.stdout.write(done.stdout)
     sys.stderr.write(done.stderr)

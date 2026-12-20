@@ -139,6 +139,14 @@ def test_main_fails_open_on_stdin_oserror(monkeypatch: pytest.MonkeyPatch) -> No
     assert mod.main() == 0
 
 
+def test_main_fails_open_on_closed_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_hook()
+    closed = io.StringIO('{"tool_name": "Bash", "tool_input": {"command": "git status"}}')
+    closed.close()
+    monkeypatch.setattr(mod.sys, "stdin", closed)
+    assert mod.main() == 0
+
+
 def test_main_bypasses_rtk_inside_claude_worktree(tmp_path: Path) -> None:
     marker = tmp_path / "rtk-called"
     env = _install_fake_rtk(
@@ -269,6 +277,9 @@ def test_with_gate_fixes_passes_through_when_spec_or_loader_is_none(
     [
         subprocess.TimeoutExpired(cmd=["rtk", "hook", "claude"], timeout=10),
         FileNotFoundError("rtk not found"),
+        UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1, "invalid start byte"),
+        UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed"),
+        ValueError("subprocess value error"),
     ],
 )
 def test_main_fails_open_on_rtk_subprocess_errors(
@@ -284,6 +295,42 @@ def test_main_fails_open_on_rtk_subprocess_errors(
     monkeypatch.setattr(mod.sys, "stdin", io.StringIO(payload))
     monkeypatch.setattr(mod.subprocess, "run", raise_err)
     assert mod.main() == 0
+
+
+def test_main_replaces_non_utf8_rtk_stdout(tmp_path: Path) -> None:
+    env = _install_fake_rtk(
+        tmp_path,
+        "import sys\nsys.stdout.buffer.write(b'\\xff\\xfe')\nsys.exit(0)\n",
+    )
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git status"}})
+    res = _run_hook_subprocess(payload, env=env)
+    assert res.returncode == 0
+    assert res.stdout == "\ufffd\ufffd"
+    assert res.stderr == ""
+
+
+def test_main_fails_open_on_lone_surrogate_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_hook()
+    seen = tmp_path / "rtk-stdin"
+    env = _install_fake_rtk(
+        tmp_path,
+        "\n".join(
+            [
+                "import sys",
+                "from pathlib import Path",
+                f"Path({str(seen)!r}).write_bytes(sys.stdin.buffer.read())",
+                "sys.exit(0)",
+            ]
+        ),
+    )
+    raw = '{"tool_name": "Bash", "tool_input": {"command": "echo \ud800"}}'
+    monkeypatch.setenv("PATH", env["PATH"])
+    monkeypatch.setattr(mod.sys, "stdin", io.StringIO(raw))
+    assert mod.main() == 0
+    assert seen.read_bytes() == b'{"tool_name": "Bash", "tool_input": {"command": "echo ?"}}'
 
 
 @pytest.mark.parametrize("returncode", [0, 2, 7])
