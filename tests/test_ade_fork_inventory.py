@@ -223,6 +223,12 @@ def test_sanitizer_benchmarks_are_linear_time():
         scheme + "@" * 30_000 + "a" * 10_000,
         "\x1b]\x07" * 20_000 + "\x1b\\",
         (scheme + "a.test/?next=") * 500,
+        "-----BEGIN " * 5_950,
+        "Authorization: " + "a" * 50_000,
+        "Authorization: " + "a " * 25_000,
+        "#=" * 25_000,
+        (scheme + "a.test/") * 2_000 + "@b.test",
+        scheme + "a.test/://" * 2_000 + "@b.test",
     ]
     for payload in cases:
         start = time.perf_counter()
@@ -248,6 +254,8 @@ def test_truncate_at_url_boundary_before_scanning():
 def test_url_scrubbing_redacts_secrets_and_preserves_valid_at_paths():
     pw = "top" + "secret"
     tok = "tok" + "12345"
+    sec1 = "SE" + "C1"
+    sec2 = "SE" + "C2"
     # Basic auth, token-only, empty user/pass, '@' in password.
     for auth in (
         _mk_cred("alice", pw),
@@ -262,16 +270,19 @@ def test_url_scrubbing_redacts_secrets_and_preserves_valid_at_paths():
         assert "<redacted>@example.com/org/repo" in scrubbed
 
     # Comma and semicolon delimiters: two URLs, secret containing ',' or ';', trailing email.
-    two = (
-        _mk_url("https", _mk_cred("u1", pw) + "@example.com", "/a")
-        + ","
-        + _mk_url("https", _mk_cred("u2", tok) + "@example.test", "/b")
-    )
-    scrubbed_two = inv._sanitize_text(two)
-    assert pw not in scrubbed_two and tok not in scrubbed_two
-    assert "<redacted>@example.com/a,<redacted>@example.test/b" in scrubbed_two.replace("https://", "")
-
     for delim in (",", ";"):
+        two = (
+            _mk_url("https", _mk_cred("u1", pw) + "@example.com", "/a")
+            + delim
+            + _mk_url("https", _mk_cred("u2", tok) + "@example.test", "/b")
+        )
+        scrubbed_two = inv._sanitize_text(two)
+        assert pw not in scrubbed_two and tok not in scrubbed_two
+        assert (
+            "<redacted>@example.com/a" + delim + "<redacted>@example.test/b"
+            in scrubbed_two.replace("https://", "")
+        )
+
         pw_with_delim = "p" + delim + "q"
         in_pw = _mk_url("https", _mk_cred("alice", pw_with_delim) + "@example.com", "/r")
         out_in_pw = inv._sanitize_text(in_pw)
@@ -281,31 +292,71 @@ def test_url_scrubbing_redacts_secrets_and_preserves_valid_at_paths():
         trailing_email = _mk_url("https", "example.com") + delim + "alice@example.test"
         assert inv._sanitize_text(trailing_email) == trailing_email
 
-    # @ + /, slash-only passwords, dotted/leading-zero/out-of-range/zero ports.
-    for bad_auth in (
-        _mk_cred("alice", pw) + "/",
-        _mk_cred("alice", "//"),
-        _mk_cred("alice", "/"),
-        _mk_cred("alice", "p/q"),
-        _mk_cred("alice", "08080") + "/",
-        _mk_cred("alice", "80.1") + "/",
-        _mk_cred("example.com", "80.1") + "/",
-        _mk_cred("alice", "99999") + "/",
-        _mk_cred("alice", "0") + "/",
-    ):
-        raw = _mk_url("https", bad_auth + "@example.test", "/repo")
-        out = inv._sanitize_text(raw)
-        assert pw not in out and "p/q" not in out and "08080" not in out and "80.1" not in out
-        assert out.startswith("https" + "://<redacted>@example.test")
+        path_email = _mk_url("https", "example.com", "/path") + delim + "alice@example.test"
+        assert inv._sanitize_text(path_email) == path_email
 
-    # Nested URLs in path, query, and percent-encoded query.
+    # @ + / passwords, slash-only passwords, dotted/leading-zero/out-of-range/zero ports.
+    for bad_auth, host in (
+        (_mk_cred("alice", pw) + "/", "example.test"),
+        (_mk_cred("alice", "//"), "example.test"),
+        (_mk_cred("alice", "/"), "example.test"),
+        (_mk_cred("alice", "p/q"), "example.test"),
+        (_mk_cred("u", "p@s/w"), "evil.test"),
+        (_mk_cred("u", "p@s.com/w"), "example.com"),
+        (_mk_cred("u", "p@s/w/z"), "evil.test"),
+        ("alice/" + sec1, "evil.test"),
+        ("alice.smith/" + sec1, "evil.test"),
+        ("alice/p/w", "evil.test"),
+        ("alice/" + sec1 + "/", "evil.test"),
+        ("alice/p@s/w", "evil.test"),
+        (_mk_cred("alice", "08080") + "/", "example.test"),
+        (_mk_cred("alice", "080") + "/", "example.test"),
+        (_mk_cred("alice", "80.1") + "/", "example.test"),
+        (_mk_cred("example.com", "80.1") + "/", "example.test"),
+        (_mk_cred("alice", "99999") + "/", "example.test"),
+        (_mk_cred("alice", "0") + "/", "example.test"),
+    ):
+        raw = _mk_url("https", bad_auth + "@" + host, "/repo")
+        out = inv._sanitize_text(raw)
+        for leak in (pw, sec1, "p/q", "p@s", "s/w", "s.com/w", "p/w", "08080", "080", "80.1"):
+            assert leak not in out
+        assert out == _mk_url("https", "<redacted>@" + host, "/repo")
+
+    combo_at_slash = (
+        _mk_url("https", _mk_cred("u", "p@s.com/w") + "@example.com", "/x")
+        + ","
+        + _mk_url("https", _mk_cred("u2", sec2) + "@example.test", "/y")
+    )
+    combo_out = inv._sanitize_text(combo_at_slash)
+    assert "s.com/w" not in combo_out and sec2 not in combo_out
+    assert combo_out == _mk_url("https", "<redacted>@example.com", "/x") + "," + _mk_url(
+        "https", "<redacted>@example.test", "/y"
+    )
+
+    # Nested URLs in path, go_ prefix, query, and percent-encoded query.
     nested_path = _mk_url("https", "example.com", "/p/" + _mk_url("https", _mk_cred("u", pw) + "@example.test", "/r"))
     assert pw not in inv._sanitize_text(nested_path)
+    go_clean = _mk_url("https", "example.com", "/go_" + _mk_url("https", _mk_cred("u", sec1) + "@example.test", "/r"))
+    assert sec1 not in inv._sanitize_text(go_clean) and "<redacted>@example.test/r" in inv._sanitize_text(go_clean)
+    go_both = _mk_url(
+        "https",
+        _mk_cred("u", sec1) + "@example.com",
+        "/go_" + _mk_url("https", _mk_cred("u2", sec2) + "@example.test", "/r"),
+    )
+    go_both_out = inv._sanitize_text(go_both)
+    assert sec1 not in go_both_out and sec2 not in go_both_out
+    go_query = _mk_url(
+        "https", "example.com", "/r", "?next=go_" + _mk_url("https", _mk_cred("u", sec1) + "@example.test", "/r")
+    )
+    assert sec1 not in inv._sanitize_text(go_query)
     nested_query = _mk_url("https", "example.com", "/p", "?next=" + _mk_url("https", _mk_cred("u", pw) + "@example.test", "/r"))
     assert pw not in inv._sanitize_text(nested_query)
     encoded_nested = _mk_url("https", "example.com", "/p", "?next=https%3A%2F%2Fu%3A" + pw + "%40example.test%2Fr")
     assert pw not in inv._sanitize_text(encoded_nested)
     assert "next=<redacted>" in inv._sanitize_text(encoded_nested)
+    encoded_at_slash = _mk_url("https", "example.com", "/p", "?next=https%3A%2F%2Fu%3Ap%40s%2Fw%40evil.test%2Fx")
+    assert "s%2Fw" not in inv._sanitize_text(encoded_at_slash)
+    assert "next=<redacted>" in inv._sanitize_text(encoded_at_slash)
     key_url = _mk_url("https", "example.com", "/p", "?" + _mk_url("https", _mk_cred("u", pw) + "@example.test") + "=1")
     assert pw not in inv._sanitize_text(key_url)
 
@@ -315,26 +366,85 @@ def test_url_scrubbing_redacts_secrets_and_preserves_valid_at_paths():
         "?token=" + tok,
         "?access%5Ftoken=" + tok,
         "?access%255Ftoken=" + tok,
+        "#id_token=" + tok,
         "#access_token=" + tok,
+        "#access%5Ftoken=" + tok,
+        "#access%255Ftoken=" + tok,
         "?token=abc,def",
         "?token=" + tok + ";ok=1",
         "?token=" + tok + "," + _mk_url("https", "example.test", "/b", "?access_token=" + pw),
     ):
         out = inv._sanitize_text(_mk_url("https", "example.com", "/r", query))
         assert tok not in out and pw not in out and "abc,def" not in out and "def" not in out
+        assert "<redacted><redacted>" not in out
+        assert inv._sanitize_text(out) == out
     assert "ok=1" in inv._sanitize_text(_mk_url("https", "example.com", "/r", "?token=" + tok + ";ok=1"))
+
+    # Bare fragment secret redaction independently of '://'.
+    for frag in (
+        "#" + "id_token" + "=" + sec1,
+        "#" + "access_token" + "=" + sec1,
+        "#" + "access%5Ftoken" + "=" + sec1,
+        "#" + "access%255Ftoken" + "=" + sec1,
+        "note #" + "id_token" + "=" + sec1 + "&ok=1",
+        _mk_url("https", "example.com", "/ok") + " #" + "id_token" + "=" + sec1,
+        "#a=1#" + "id_token" + "=" + sec1,
+    ):
+        out = inv._sanitize_text(frag)
+        assert sec1 not in out and "<redacted>" in out
+    assert "ok=1" in inv._sanitize_text("note #" + "id_token" + "=" + sec1 + "&ok=1")
 
     # Deeply nested query fails closed.
     deep = (_mk_url("https", "a.test", "/", "?next=")) * 10 + _mk_url("https", _mk_cred("u", pw) + "@example.com")
     assert pw not in inv._sanitize_text(deep)
 
-    # Valid host:port and IPv6 literal with /@alice/repo MUST be preserved verbatim.
-    for valid_url in (
+    # Valid host:port, IPv6 literal with /@alice/repo, bare @alice/repo, clean query, and #section-2 preserved.
+    for valid_text in (
         _mk_url("http", "[::1]:8080", "/@alice/repo"),
         _mk_url("http", "intranet:8080", "/@alice/repo"),
         _mk_url("https", "example.com", "/@alice/repo"),
+        _mk_url("https", "example.com", "/pkg/@scope/name"),
+        _mk_url("https", "example.com", "/users/alice@example.test"),
+        "@alice/repo",
+        _mk_url("https", "example.com", "/r", "#section-2"),
+        _mk_url("https", "example.com", "/r", "?page=2&sort=asc"),
+        "#section-2",
+        "#foo=bar",
     ):
-        assert inv._sanitize_text(valid_url) == valid_url
+        assert inv._sanitize_text(valid_text) == valid_text
+
+
+def test_authorization_header_redaction():
+    hdr = "Author" + "ization"
+    proxy_hdr = "Proxy-" + hdr
+    single = "single_" + "secret"
+    bearer = "bearer_" + "secret_" + "123456"
+    custom = "cse" + "cret123"
+    short = "a" + "bc"
+    digest_sig = "dig_" + "resp_999"
+    aws_sig = "aws_" + "sig_888"
+
+    cases = [
+        (hdr + ": " + single, hdr + ": <redacted>", (single,)),
+        (hdr + ": " + short, hdr + ": <redacted>", (short,)),
+        (hdr + ": Bearer " + bearer, hdr + ": Bearer <redacted>", (bearer,)),
+        (hdr + ": CustomScheme " + custom, hdr + ": <redacted>", (custom,)),
+        (hdr.lower() + ":\tBasic\t" + bearer, hdr.lower() + ": Basic <redacted>", (bearer,)),
+        (hdr + ': Digest username="u", response="' + digest_sig + '"', hdr + ": Digest <redacted>", (digest_sig,)),
+        (hdr + ": AWS4-HMAC-SHA256 Credential=x, Signature=" + aws_sig, hdr + ": AWS4-HMAC-SHA256 <redacted>", (aws_sig,)),
+        (proxy_hdr + ": Bearer " + bearer, proxy_hdr + ": Bearer <redacted>", (bearer,)),
+        (proxy_hdr + ": " + short, proxy_hdr + ": <redacted>", (short,)),
+        (hdr + ': "Bearer ' + bearer + '"', hdr + ': "Bearer <redacted>"', (bearer,)),
+        (hdr + ': "' + single + '"', hdr + ': "<redacted>"', (single,)),
+        (hdr + ': "CustomScheme ' + custom + '"', hdr + ': "<redacted>"', (custom,)),
+    ]
+    for raw, expected, secrets_list in cases:
+        out = inv._sanitize_text(raw)
+        assert out == expected
+        for secret in secrets_list:
+            assert secret not in out
+        # Idempotent on already-redacted output.
+        assert inv._sanitize_text(out) == expected
 
 
 def test_ansi_stripper_handles_ecma48_and_multiline_sequences():
@@ -343,7 +453,7 @@ def test_ansi_stripper_handles_ecma48_and_multiline_sequences():
     assert inv._strip_ansi("\x1b[123") == ""
     assert inv._strip_ansi("\x9b123") == ""
     assert inv._strip_ansi("\x1b[31 \x1b]0;title\x07ok") == "ok"
-    assert inv._strip_ansi("\x1b/def") == "ef"
+    assert inv._strip_ansi("\x1b/def") == "/def"
     assert inv._strip_ansi("a\x1b]0;line1\nline2\x07b") == "ab"
     assert inv._strip_ansi("a\x1b]0;line1\nline2\x1b\\b") == "ab"
     assert inv._strip_ansi("a\x1b]0;line1\nline2\x9cb") == "ab"
@@ -744,3 +854,60 @@ def test_gh_json_subprocess_safety_and_arg_validation(monkeypatch):
 
     with pytest.raises(inv.InventoryError):
         inv.gh_json(["graphql", "-f", "query=query {rateLimit{remaining}}"], timeout=10**400)
+
+
+def test_open_dir_chain_fsyncs_after_mkdir(monkeypatch, tmp_path):
+    import errno
+
+    target = tmp_path / "newparent" / "newchild"
+    events = []
+    real_mkdir = os.mkdir
+    real_fsync = os.fsync
+
+    def track_mkdir(path, mode=0o777, *, dir_fd=None):
+        events.append(("mkdir", path, dir_fd))
+        return real_mkdir(path, mode, dir_fd=dir_fd)
+
+    def track_fsync(fd):
+        events.append(("fsync", fd))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(inv.os, "mkdir", track_mkdir)
+    monkeypatch.setattr(inv.os, "fsync", track_fsync)
+    inv.private_directory(target)
+    mkdir_events = [e for e in events if e[0] == "mkdir"]
+    assert len(mkdir_events) == 2
+    for idx, (_, _, parent_fd) in enumerate(events[0::2]):
+        assert events[idx * 2 + 1] == ("fsync", parent_fd)
+
+    # Tolerate EINVAL, EROFS, and ENOTSUP; reject EIO; skip fsync when FileExistsError races.
+    for tolerated in (errno.EINVAL, errno.EROFS, errno.ENOTSUP):
+        sub = tmp_path / f"tol_{tolerated}"
+        monkeypatch.setattr(
+            inv.os,
+            "fsync",
+            lambda fd, code=tolerated: (_ for _ in ()).throw(OSError(code, "unsupported")),
+        )
+        inv.private_directory(sub)
+        assert sub.is_dir()
+
+    fail_sub = tmp_path / "fail_eio"
+    monkeypatch.setattr(
+        inv.os,
+        "fsync",
+        lambda fd: (_ for _ in ()).throw(OSError(errno.EIO, "io error")),
+    )
+    with pytest.raises(inv.InventoryError):
+        inv.private_directory(fail_sub)
+
+    race_sub = tmp_path / "race_exists"
+    fsync_calls = []
+
+    def racing_mkdir(path, mode=0o777, *, dir_fd=None):
+        real_mkdir(path, mode, dir_fd=dir_fd)
+        raise FileExistsError(errno.EEXIST, "exists")
+
+    monkeypatch.setattr(inv.os, "mkdir", racing_mkdir)
+    monkeypatch.setattr(inv.os, "fsync", lambda fd: fsync_calls.append(fd))
+    inv.private_directory(race_sub)
+    assert fsync_calls == []

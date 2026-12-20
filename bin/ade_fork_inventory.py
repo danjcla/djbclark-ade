@@ -31,6 +31,15 @@ DNS_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _ANSI_TRIGGER_RE = re.compile(r"[\x1b\x80-\x9f]")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _HEX_RE = re.compile(r"\A[0-9A-Fa-f]{4}\Z")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?P<prefix>(?:proxy-)?authorization[ \t]*:[ \t]*[\"'`]?)"
+    r"(?:"
+    r"(?P<param_scheme>digest|oauth|vapid|aws4-hmac-sha256)[ \t]+(?:<redacted>|[^\r\n;<>]+)"
+    r"|(?P<known_scheme>basic|bearer|dpop|hoba|mutual|negotiate|scram-sha-1|scram-sha-256|token)[ \t]+(?:<redacted>|[\"'`]?[^\s\"'`,;<>]+)"
+    r"|[A-Za-z][A-Za-z0-9._+-]*[ \t]+(?:<redacted>|[\"'`]?[^\s\"'`,;<>]+)"
+    r"|(?:<redacted>|[^\s\"'`,;<>]+)"
+    r")"
+)
 
 QUERY = """query($owner:String!,$cursor:String){
   rateLimit { remaining }
@@ -235,8 +244,8 @@ def _strip_ansi(text: str) -> str:
                         break
                     j += 1
                 i = j
-            elif 0x20 <= ncode <= 0x2F:
-                # nF escape sequence: intermediate bytes 0x20..0x2F followed by final 0x30..0x7E.
+            elif 0x20 <= ncode <= 0x2E:
+                # nF escape sequence (excluding 0x2F '/' lead so ESC / paths stay visible).
                 j += 1
                 while j < n and 0x20 <= ord(text[j]) <= 0x2F:
                     j += 1
@@ -296,9 +305,26 @@ def _strip_ansi(text: str) -> str:
 
 def _is_url_stop(ch: str) -> bool:
     code = ord(ch)
-    if ch.isspace() or code < 0x20 or 0x7F <= code <= 0x9F or ch in _URL_STOP_CHARS:
+    if code < 0x80:
+        return code <= 0x20 or code == 0x7F or ch in _URL_STOP_CHARS
+    if ch.isspace() or code <= 0x9F:
         return True
     return unicodedata.category(ch) in _BAD_UNICODE_CATEGORIES
+
+
+def _scan_url_end(text: str, start: int, n: int, *, stop_at_hash: bool = False) -> int:
+    idx = start
+    while idx < n:
+        ch = text[idx]
+        if stop_at_hash and ch == "#":
+            break
+        if ch == "<" and text.startswith("<redacted>", idx):
+            idx += 10
+            continue
+        if _is_url_stop(ch):
+            break
+        idx += 1
+    return idx
 
 
 def _is_valid_port(port_str: str) -> bool:
@@ -492,6 +518,20 @@ def _find_first_in(text: str, start: int, end: int, chars: str) -> int:
     return -1
 
 
+def _advance_find(text: str, cached: int, start: int, needle: str) -> int:
+    if cached != -1 and cached < start:
+        return text.find(needle, start)
+    return cached
+
+
+def _min_in_range(limit: int, start: int, *positions: int) -> int:
+    best = limit
+    for pos in positions:
+        if pos != -1 and start <= pos < best:
+            best = pos
+    return best
+
+
 def _scrub_urls(text: str, *, _depth: int = 0) -> str:
     """Linear-time O(N) URL credential and sensitive query parameter redactor."""
     n = len(text)
@@ -503,6 +543,10 @@ def _scrub_urls(text: str, *, _depth: int = 0) -> str:
     cached_at = -2
     cached_qmark = -2
     cached_hash = -2
+    cached_comma = -2
+    cached_semi = -2
+    cached_slash = -2
+    cached_next_colon = -2
     next_colon = text.find("://", 0)
     while next_colon != -1:
         scheme_start = _find_scheme_start(text, pos, next_colon)
@@ -513,9 +557,7 @@ def _scrub_urls(text: str, *, _depth: int = 0) -> str:
             continue
         after_scheme = next_colon + 3
         if after_scheme >= cached_url_end:
-            url_end = after_scheme
-            while url_end < n and not _is_url_stop(text[url_end]):
-                url_end += 1
+            url_end = _scan_url_end(text, after_scheme, n)
             cached_url_end = url_end
         else:
             url_end = cached_url_end
@@ -523,9 +565,19 @@ def _scrub_urls(text: str, *, _depth: int = 0) -> str:
         out.append(text[pos:after_scheme])
         pos = after_scheme
 
-        if cached_at != -1 and cached_at < after_scheme:
-            cached_at = text.find("@", after_scheme)
-        has_at = cached_at != -1 and cached_at < url_end
+        cached_next_colon = _advance_find(text, cached_next_colon, after_scheme, "://")
+        eff_end = url_end
+        probe = cached_next_colon
+        while probe != -1 and probe < url_end:
+            next_scheme = _find_scheme_start(text, after_scheme, probe)
+            if next_scheme is not None and next_scheme > after_scheme:
+                eff_end = next_scheme
+                break
+            probe = text.find("://", probe + 3)
+            cached_next_colon = probe
+
+        cached_at = _advance_find(text, cached_at, after_scheme, "@")
+        has_at = cached_at != -1 and cached_at < eff_end
 
         redacted_authority = False
         if has_at:
@@ -538,12 +590,42 @@ def _scrub_urls(text: str, *, _depth: int = 0) -> str:
                     redact_auth = True
                 elif delim_ch in ("?", "#"):
                     redact_auth = False
-                else:
+                elif delim_ch in (",", ";"):
                     candidate = text[after_scheme:first_delim]
                     redact_auth = not _is_valid_host_port(candidate)
+                else:
+                    # delim_ch == "/": catch invalid host:port and slash-only passwords
+                    # (e.g. alice/SEC1@host) while preserving /@alice/repo and /pkg/@scope.
+                    candidate = text[after_scheme:first_delim]
+                    if not _is_valid_host_port(candidate):
+                        redact_auth = True
+                    elif first_delim + 1 == cached_at:
+                        redact_auth = False
+                    else:
+                        cached_qmark = _advance_find(text, cached_qmark, first_delim + 1, "?")
+                        cached_hash = _advance_find(text, cached_hash, first_delim + 1, "#")
+                        cached_comma = _advance_find(text, cached_comma, first_delim + 1, ",")
+                        cached_semi = _advance_find(text, cached_semi, first_delim + 1, ";")
+                        if _min_in_range(cached_at, first_delim + 1, cached_qmark, cached_hash, cached_comma, cached_semi) < cached_at:
+                            redact_auth = False
+                        else:
+                            cached_slash = _advance_find(text, cached_slash, first_delim + 1, "/")
+                            has_inner_slash = cached_slash != -1 and first_delim + 1 <= cached_slash < cached_at
+                            if not has_inner_slash:
+                                redact_auth = True
+                            elif "." not in candidate and ":" not in candidate and candidate[0] != "[":
+                                redact_auth = True
+                            else:
+                                redact_auth = False
             if redact_auth:
-                next_delim = _find_first_in(text, cached_at + 1, url_end, "/\\?#;,")
-                limit = url_end if next_delim == -1 else next_delim
+                # Scan across '/' for passwords containing '@' + '/' (e.g. u:p@s/w@host),
+                # stopping before query/fragment/list delimiters or the next nested scheme.
+                scan_from = cached_at + 1
+                cached_qmark = _advance_find(text, cached_qmark, scan_from, "?")
+                cached_hash = _advance_find(text, cached_hash, scan_from, "#")
+                cached_comma = _advance_find(text, cached_comma, scan_from, ",")
+                cached_semi = _advance_find(text, cached_semi, scan_from, ";")
+                limit = _min_in_range(eff_end, scan_from, cached_qmark, cached_hash, cached_comma, cached_semi)
                 last_at = text.rfind("@", cached_at, limit)
                 if last_at == -1:
                     last_at = cached_at
@@ -553,46 +635,87 @@ def _scrub_urls(text: str, *, _depth: int = 0) -> str:
                 next_colon = text.find("://", pos)
 
         if not redacted_authority:
-            auth_delim = _find_first_in(text, after_scheme, url_end, "/\\?#;,")
-            auth_end = url_end if auth_delim == -1 else auth_delim
+            auth_delim = _find_first_in(text, after_scheme, eff_end, "/\\?#;,")
+            auth_end = eff_end if auth_delim == -1 else auth_delim
             out.append(text[after_scheme:auth_end])
             pos = auth_end
             next_colon = text.find("://", pos)
 
-        if cached_qmark != -1 and cached_qmark < pos:
-            cached_qmark = text.find("?", pos)
-        if cached_hash != -1 and cached_hash < pos:
-            cached_hash = text.find("#", pos)
+        cached_qmark = _advance_find(text, cached_qmark, pos, "?")
+        cached_hash = _advance_find(text, cached_hash, pos, "#")
 
         qf_candidates: list[int] = []
-        if cached_qmark != -1 and pos <= cached_qmark < url_end:
+        if cached_qmark != -1 and pos <= cached_qmark < eff_end:
             qf_candidates.append(cached_qmark)
-        if cached_hash != -1 and pos <= cached_hash < url_end:
+        if cached_hash != -1 and pos <= cached_hash < eff_end:
             qf_candidates.append(cached_hash)
         if qf_candidates:
             qf_idx = min(qf_candidates)
-            if next_colon != -1 and next_colon < url_end:
-                next_scheme = _find_scheme_start(text, pos, next_colon)
-                nested_before_qf = next_scheme is not None and next_scheme < qf_idx
-            else:
-                nested_before_qf = False
-            if not nested_before_qf:
-                out.append(text[pos:qf_idx])
-                out.append(_scrub_query_and_fragment(text[qf_idx:url_end], _depth=_depth))
-                pos = url_end
-                next_colon = text.find("://", pos)
+            out.append(text[pos:qf_idx])
+            out.append(_scrub_query_and_fragment(text[qf_idx:url_end], _depth=_depth))
+            pos = url_end
+            next_colon = text.find("://", pos)
     if pos < n:
         out.append(text[pos:])
     return "".join(out)
 
 
+def _scrub_bare_fragments(text: str) -> str:
+    """Scrub secret key=value pairs in '#' fragments independently of '://'."""
+    if "#" not in text or "=" not in text:
+        return text
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    hash_idx = text.find("#", 0)
+    while hash_idx != -1:
+        end = _scan_url_end(text, hash_idx + 1, n, stop_at_hash=True)
+        out.append(text[pos:hash_idx + 1])
+        frag = text[hash_idx + 1:end]
+        eq = frag.find("=")
+        if eq == -1:
+            out.append(frag)
+        elif (
+            "%" not in frag
+            and "&" not in frag
+            and ";" not in frag
+            and "," not in frag
+            and "://" not in frag
+            and (eq == 0 or (frag[:eq].isascii() and frag[:eq].lower() not in _SENSITIVE_QUERY_KEYS))
+        ):
+            out.append(frag)
+        else:
+            out.append(_scrub_query_string(frag, _depth=0))
+        pos = end
+        hash_idx = text.find("#", pos)
+    if pos < n:
+        out.append(text[pos:])
+    return "".join(out)
+
+
+def _redact_auth_header(match: re.Match[str]) -> str:
+    prefix = match.group("prefix")
+    scheme = match.group("param_scheme") or match.group("known_scheme")
+    if scheme is not None:
+        return prefix + scheme + " <redacted>"
+    return prefix + "<redacted>"
+
+
+def _scrub_auth_headers(text: str) -> str:
+    if "authorization" not in text.lower():
+        return text
+    return _AUTH_HEADER_RE.sub(_redact_auth_header, text)
+
+
 def _sanitize_text(text: object, *, max_output: int = MAX_ERROR_CHARS) -> str:
-    """Cap, strip ANSI, redact URL secrets, and remove unsafe control characters in O(N)."""
+    """Cap, strip ANSI, redact URL/fragment/header secrets, and remove unsafe control characters in O(N)."""
     if type(text) is not str:
         text = str(text)
     bounded = _truncate_at_url_boundary(text, MAX_SANITIZE_CHARS)
     cleaned = _strip_ansi(bounded)
     cleaned = _scrub_urls(cleaned)
+    cleaned = _scrub_bare_fragments(cleaned)
+    cleaned = _scrub_auth_headers(cleaned)
     chars: list[str] = []
     for ch in cleaned:
         if ch in ("\r", "\n", "\t"):
@@ -912,10 +1035,18 @@ def _open_dir_chain(path: Path | str, *, create: bool) -> int:
             except FileNotFoundError:
                 if not create:
                     raise
+                created = False
                 try:
                     os.mkdir(part, 0o700, dir_fd=cur_fd)
+                    created = True
                 except FileExistsError:
                     pass
+                if created:
+                    try:
+                        os.fsync(cur_fd)
+                    except OSError as error:
+                        if error.errno not in {errno.EINVAL, errno.EROFS, errno.ENOTSUP}:
+                            raise
                 next_fd = os.open(part, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=cur_fd)
             except OSError as error:
                 if error.errno == errno.ELOOP and sys.platform == "darwin" and idx == 0 and part in _MACOS_SYSTEM_LINKS:
