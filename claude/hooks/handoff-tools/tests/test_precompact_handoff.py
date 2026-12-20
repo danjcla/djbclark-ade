@@ -394,6 +394,71 @@ def test_hook_main_frontmatter_sanitizes_control_chars_and_blocks_yaml_injection
     assert "extra" not in parsed
 
 
+def test_yaml_scalar_strips_lone_surrogates_and_c1_controls():
+    assert precompact_handoff._yaml_scalar("\ud800", "unknown") == "unknown"
+    assert precompact_handoff._yaml_scalar("\udfff", "") == ""
+    assert precompact_handoff._yaml_scalar("a\ud800\udfffb", "") == "ab"
+    assert precompact_handoff._yaml_scalar("a\ud800b: c", "") == '"ab: c"'
+    assert precompact_handoff._yaml_scalar("\x80", "unknown") == "unknown"
+    assert precompact_handoff._yaml_scalar("\x9b", "") == ""
+    assert precompact_handoff._yaml_scalar("a\x80\x9bb", "") == "ab"
+    assert precompact_handoff._yaml_scalar("a\x85b", "") == "a b"
+
+
+def test_hook_main_lone_surrogate_json_writes_valid_utf8_sidecar(monkeypatch, tmp_path, repo):
+    state_root = tmp_path / "handoffs"
+    nudge_path = tmp_path / "nudges.json"
+    monkeypatch.setattr(precompact_handoff, "STATE_ROOT", state_root)
+    monkeypatch.setattr(precompact_handoff, "NUDGE_STATE_PATH", nudge_path)
+    monkeypatch.setenv("HANDOFF_ENRICH", "0")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"session_id": "s\\ud800x", "trigger": "auto"}'))
+
+    precompact_handoff.hook_main()
+
+    files = list(state_root.rglob("precompact-*.md"))
+    assert len(files) == 1
+    assert list(state_root.rglob("*.tmp")) == []
+    content = files[0].read_text(encoding="utf-8")
+    assert "\ufffd" not in content
+    fm_lines, parsed = _extract_frontmatter(content)
+    assert len(fm_lines) == 10
+    assert parsed["session_id"] == "sx"
+    assert parsed["trigger"] == "auto"
+
+
+@pytest.mark.parametrize(
+    ("raw_repo", "raw_task", "expected_repo", "expected_task"),
+    [
+        ("my-repo\ninjected: true", "my-task: value", "my-repo injected: true", "my-task: value"),
+        ("my-repo: value", "my-task\ninjected: true", "my-repo: value", "my-task injected: true"),
+    ],
+)
+def test_hook_main_repo_and_workspace_block_yaml_injection(
+    monkeypatch, tmp_path, repo, raw_repo, raw_task, expected_repo, expected_task
+):
+    state_root = tmp_path / "handoffs"
+    nudge_path = tmp_path / "nudges.json"
+    monkeypatch.setattr(precompact_handoff, "STATE_ROOT", state_root)
+    monkeypatch.setattr(precompact_handoff, "NUDGE_STATE_PATH", nudge_path)
+    monkeypatch.setenv("HANDOFF_ENRICH", "0")
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(precompact_handoff, "resolve_workspace", lambda _cwd: (raw_repo, raw_task))
+    monkeypatch.setattr(precompact_handoff, "run_git", lambda args, cwd: "")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "sess-rw", "trigger": "auto"})))
+
+    precompact_handoff.hook_main()
+
+    files = list(state_root.rglob("precompact-*.md"))
+    assert len(files) == 1
+    assert list(state_root.rglob("*.tmp")) == []
+    fm_lines, parsed = _extract_frontmatter(files[0].read_text(encoding="utf-8"))
+    assert len(fm_lines) == 10
+    assert "injected" not in parsed
+    assert parsed["repo"] == expected_repo
+    assert parsed["workspace"] == expected_task
+
+
 def test_hook_main_sidecar_fdopen_failure_closes_fd_and_cleans_tmp(monkeypatch, tmp_path, repo):
     state_root = tmp_path / "handoffs"
     nudge_path = tmp_path / "nudges.json"

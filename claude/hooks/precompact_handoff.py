@@ -174,11 +174,16 @@ _YAML_SPECIAL_START = "-?:,[]{}#&*!|>'\"%@`"
 
 
 def _yaml_scalar(value, default=""):
-    """Return a single-line YAML frontmatter scalar with control chars stripped."""
+    """Return a single-line YAML frontmatter scalar with control and surrogate chars stripped."""
     if not isinstance(value, str):
         return default
     cleaned = value.translate({0x0D: " ", 0x0A: " ", 0x85: " ", 0x2028: " ", 0x2029: " "})
-    cleaned = "".join(ch for ch in cleaned if 0x20 <= ord(ch) != 0x7F)
+    cleaned = "".join(
+        ch for ch in cleaned
+        if 0x20 <= ord(ch) != 0x7F
+        and not (0x80 <= ord(ch) <= 0x9F)
+        and not (0xD800 <= ord(ch) <= 0xDFFF)
+    )
     if not cleaned.strip():
         return default
     if (
@@ -240,8 +245,8 @@ def hook_main():
         f"updated_at: {now.strftime('%Y-%m-%dT%H:%M:%S%z')}",
         f"session_id: {_yaml_scalar(session_id, 'unknown')}",
         f"transcript_path: {_yaml_scalar(data.get('transcript_path'), '')}",
-        f"repo: {repo}",
-        f"workspace: {task}",
+        f"repo: {_yaml_scalar(repo, 'no-git')}",
+        f"workspace: {_yaml_scalar(task, 'root')}",
         f"branch: {_yaml_scalar(branch, '(not a git tree)')}",
         f"head_sha: {_yaml_scalar(head_sha, '')}",
     ]
@@ -274,7 +279,7 @@ def hook_main():
     try:
         fd, tmp = tempfile.mkstemp(dir=state_dir,
                                    prefix=".precompact.", suffix=".tmp")
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
             fd = None
             f.write(body)
         os.replace(tmp, sidecar)
