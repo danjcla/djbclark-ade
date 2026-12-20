@@ -116,9 +116,11 @@ def read_block_state(path: Path) -> dict:
         data = json.loads(path.read_text())
     except FileNotFoundError:
         return {"schema_version": 1, "blocked": {}}
+    cleared = data.get("cleared", {})
     if (not isinstance(data, dict) or data.get("schema_version") != 1
             or not isinstance(data.get("blocked"), dict)
-            or not isinstance(data.get("cleared", {}), dict)):
+            or not isinstance(cleared, dict)
+            or any(latch_time(value) is None for value in cleared.values())):
         raise ValueError("invalid Pi latch state")
     return data
 
@@ -153,7 +155,7 @@ def publish_latch_records(records: dict) -> bool:
         for _ in range(3):
             seq, prior = fleet_latch_records()
             known, _, _ = parse_latches(prior)
-            merged = prior | known  # Keep opaque rows from other config revisions.
+            merged = dict(prior)  # Overwrite only published keys; keep every other row verbatim.
             for key, value in records.items():
                 current = known.get(key)
                 if (current is None or not router.pi_latch_active(current)
@@ -176,6 +178,45 @@ def publish_latch_records(records: dict) -> bool:
     return False
 
 
+def latch_ttl() -> timedelta | None:
+    config = (router.POLICY.get("routing") or {}).get("pi_last_error") or {}
+    seconds = config.get("latch_ttl_seconds", 3600)
+    if type(seconds) is not int or not 1 <= seconds <= 86400:
+        return None
+    return timedelta(seconds=seconds)
+
+
+def prune_cleared(data: dict, now: datetime) -> bool:
+    """Drop clear cutoffs older than the latch TTL. An invalid TTL keeps them."""
+    cleared = data.get("cleared")
+    if not cleared:
+        return False
+    ttl = latch_ttl()
+    if ttl is None:
+        return False
+    changed = False
+    for key, value in list(cleared.items()):
+        stamp = latch_time(value)
+        if stamp is not None and stamp < now - ttl:
+            del cleared[key]
+            changed = True
+    return changed
+
+
+def write_block_state(path: Path, data: dict) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(data, out, sort_keys=True)
+            out.write("\n")
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def update_block(service: str, reason: str | None, *, until: datetime | None = None,
                  observed_at: datetime | None = None, inferred: bool = False) -> dict:
     """Latch confirmed failures until a stated reset or an explicit clear."""
@@ -186,34 +227,30 @@ def update_block(service: str, reason: str | None, *, until: datetime | None = N
         data = read_block_state(path)
         result = {"schema_version": 1, "service": service, "blocked": reason is not None}
         now = datetime.now(timezone.utc)
+        if reason is not None and reason not in ("quota", "billing"):
+            raise ValueError("unknown failure class")
+        pruned = prune_cleared(data, now)
         if reason is None:
             data["blocked"].pop(service, None)
             data.setdefault("cleared", {})[service] = now.isoformat()
+            write_block_state(path, data)
         else:
-            if reason not in ("quota", "billing"):
-                raise ValueError("unknown failure class")
             if observed_at is not None and (until is None or until <= now or not observation_available(
                     data, service, observed_at, now, inferred=inferred)):
+                if pruned:
+                    write_block_state(path, data)
                 return result | {"blocked": service in data["blocked"], "observation_ignored": True}
             if service in data["blocked"]:
                 if not isinstance(data["blocked"][service], dict) or data["blocked"][service].get("reason") not in ("quota", "billing"):
                     raise ValueError("invalid block state; preserve it for inspection")
                 if router.pi_latch_active(data["blocked"][service]):
+                    if pruned:
+                        write_block_state(path, data)
                     return result
             data["blocked"][service] = {"reason": reason, "at": (observed_at or now).isoformat()}
             if until is not None:
                 data["blocked"][service]["until"] = until.isoformat()
-        fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
-        try:
-            with os.fdopen(fd, "w") as out:
-                json.dump(data, out, sort_keys=True)
-                out.write("\n")
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(temporary, path)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+            write_block_state(path, data)
     return result
 
 
@@ -289,9 +326,8 @@ def agent_cap(
     now = datetime.now(timezone.utc)
     until = cap_reset(raw, model)
     if until is None:
-        config = (router.POLICY.get("routing") or {}).get("pi_last_error") or {}
-        seconds = config.get("latch_ttl_seconds", 3600)
-        if type(seconds) is not int or not 1 <= seconds <= 86400:
+        ttl = latch_ttl()
+        if ttl is None:
             logging.getLogger(__name__).warning("routing.pi_last_error.latch_ttl_seconds must be an integer from 1 to 86400")
             return None, None
         try:
@@ -303,7 +339,7 @@ def agent_cap(
                 return None, None
             if observed.tzinfo is None:
                 return None, None
-            until = observed + timedelta(seconds=seconds)
+            until = observed + ttl
         except (ValueError, OverflowError):
             return None, None
     if until <= now:
@@ -312,7 +348,13 @@ def agent_cap(
 
 
 def observation_available(data: dict, service: str, observed: datetime, now: datetime, *, inferred: bool) -> bool:
-    cleared = latch_time(data.get("cleared", {}).get(service))
+    raw = data.get("cleared", {}).get(service) if isinstance(data.get("cleared"), dict) else None
+    cleared = None if raw is None else latch_time(raw)
+    if raw is not None and cleared is None:
+        raise ValueError("invalid Pi latch state")
+    ttl = latch_ttl()
+    if cleared is not None and ttl is not None and cleared < now - ttl:
+        cleared = None
     return observed <= now + timedelta(seconds=30) and (cleared is None or (not inferred and observed > cleared))
 
 
@@ -359,8 +401,11 @@ def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool, allow_i
         status = update_block(service, reason, until=expiry, observed_at=observed, inferred=inferred)
         if status.get("observation_ignored"):
             return dict(result, outcome="no_cap")
-        record = {"reason": reason, "at": observed.isoformat(), "until": expiry.isoformat()}
-        result["fleet_published"] = publish_latch_records({service: record})
+        stored = local_latch_records().get(service)
+        if isinstance(stored, dict) and router.pi_latch_active(stored):
+            result["fleet_published"] = publish_latch_records({service: stored})
+        else:
+            result["fleet_published"] = False
     return dict(result, outcome="would_latch" if dry_run else "latched", service=service, reason=reason)
 
 def main(argv: list[str] | None = None) -> int:

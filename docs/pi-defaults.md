@@ -145,11 +145,18 @@ An account-bound session latches its exact namespace, such as
 result. `clinepass/*` is the configured primary namespace.
 
 C4. `bin/pi-default --clear-block zai` removes only that latch after the operator
-has established recovery. It also writes a per-key `cleared` cutoff, so older
-error snapshots cannot relatch that pool. A timestamp-less inspection cannot
-cross this cutoff. A fleet clear also needs the
-[coordination state CAS](quota-recovery.md). Other pools and unrelated state
-are retained.
+has established recovery. It writes that pool's `cleared` cutoff as a
+timezone-aware timestamp. A snapshot can relatch the pool only when its
+`updatedAt` is later than the cutoff. A timestamp-less inspection cannot
+relatch the pool while the cutoff is not older than
+`[routing.pi_last_error].latch_ttl_seconds` (default one hour). A cutoff
+older than that TTL no longer blocks, and the next latch write removes it.
+When `latch_ttl_seconds` is not an integer from 1 to 86400, age does not
+remove cutoffs. A missing cutoff does not block. A non-string, unparseable,
+or timezone-naive cutoff makes latch state invalid: `read_block_state`
+raises, the file is not rewritten, and the observation is not latched. A
+fleet clear also needs the [coordination state CAS](quota-recovery.md).
+Other pools and unrelated state are retained.
 
 ## D. Rollout and rollback
 

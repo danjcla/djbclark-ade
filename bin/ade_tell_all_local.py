@@ -2633,8 +2633,11 @@ class Monitor:
                     self._skip_waiting(target, waiting, self.quota_checks[target]["reason"])
                     continue
                 info, fail_reason, fresh_status = self._final_eligibility_check(target, non_worker)
-                if (info is None or sweep_model(info) != (replacement or before)
-                        or (replacement and not self.replacement_unlatched(replacement))):
+                sent_model = replacement or before
+                # Re-read after the inspect RPC. A parallel monitor can latch this pool while it is in flight.
+                if (info is None or sweep_model(info) != sent_model
+                        or ((replacement or info.get("provider") == "pi")
+                            and not self.replacement_unlatched(sent_model))):
                     self._skip_waiting(target, waiting, fail_reason or "model or latch eligibility changed before send",
                                        status_override=fresh_status)
                     continue

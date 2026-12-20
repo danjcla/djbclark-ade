@@ -448,7 +448,9 @@ def test_mixed_latches_preserve_good_rows_and_isolate_invalid_keys(monkeypatch):
                     "record": {"schema_version": 1, "blocked": initial}}
         assert command == "fleet state cas"
         assert request["expected_seq"] == 5
-        assert request["record"]["blocked"] == initial | {"anthropic": valid, "zai": valid}
+        saved = request["record"]["blocked"]
+        assert saved == initial | {"zai": valid}
+        assert saved["anthropic"]["extra"] == "drop"
         return {"key": defaults.FLEET_LATCH_KEY, "seq": 6}
 
     monkeypatch.setattr(defaults.ade_coord, "call", fake_coord)
@@ -469,3 +471,70 @@ def test_missing_timestamp_is_for_current_error_only_and_cannot_cross_clear():
     defaults.update_block("cursor", None)
     assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "no_cap"
     assert defaults.local_latch_records() == {}
+
+
+def test_active_latch_publishes_the_stored_expiry_not_a_later_observation(monkeypatch):
+    observed = datetime.now(timezone.utc).replace(microsecond=0)
+    local_until = observed + timedelta(hours=1)
+    defaults.update_block("anthropic", "billing", until=local_until, observed_at=observed)
+    state = {"key": defaults.FLEET_LATCH_KEY, "seq": 3, "record": {"schema_version": 1, "blocked": {}}}
+
+    def fake_coord(command, request):
+        assert request["key"] == defaults.FLEET_LATCH_KEY
+        if command == "fleet state get":
+            return state.copy()
+        assert command == "fleet state cas"
+        state.update(seq=4, record=request["record"])
+        return state.copy()
+
+    monkeypatch.setattr(defaults.ade_coord, "call", fake_coord)
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": ANTHROPIC_MODEL,
+                "updatedAt": observed.isoformat(), "lastError": SPEND_CAP}
+    result = defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)
+    assert result["outcome"] == "latched"
+    assert result["fleet_published"] is True
+    published = defaults.fleet_latch_records()[1]["anthropic"]
+    assert published["until"] == local_until.isoformat()
+    assert published["until"] != "2027-01-01T00:00:00+00:00"
+    assert defaults.local_latch_records()["anthropic"] == published
+
+
+def test_clear_older_than_the_latch_ttl_is_pruned_and_can_relatch(monkeypatch):
+    start = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    policy = dict(router.POLICY["routing"], pi_last_error={"latch_ttl_seconds": 60})
+    monkeypatch.setitem(router.POLICY, "routing", policy)
+
+    class Clock(datetime):
+        current = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    monkeypatch.setattr(defaults, "datetime", Clock)
+    defaults.update_block("cursor", "quota")
+    defaults.update_block("cursor", None)
+    path = router.pi_block_state_path()
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
+    Clock.current = start + timedelta(seconds=60)
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "no_cap"
+    assert "cursor" in json.loads(path.read_text())["cleared"]
+    Clock.current = start + timedelta(seconds=61)
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
+    saved = json.loads(path.read_text())
+    assert "cursor" not in saved.get("cleared", {})
+    assert saved["blocked"]["cursor"]["reason"] == "billing"
+
+
+def test_corrupt_clear_is_not_a_missing_cutoff():
+    path = router.pi_block_state_path()
+    payload = {"schema_version": 1, "blocked": {}, "cleared": {"cursor": 1}}
+    path.write_text(json.dumps(payload) + "\n")
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
+    with pytest.raises(ValueError, match="invalid Pi latch state"):
+        defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)
+    with pytest.raises(ValueError, match="invalid Pi latch state"):
+        defaults.update_block("cursor", "quota")
+    assert path.read_text() == json.dumps(payload) + "\n"

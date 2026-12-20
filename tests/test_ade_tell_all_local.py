@@ -2779,3 +2779,32 @@ def test_native_only_pass_skips_latch_io_even_with_a_closed_session(quota_sweep,
     session.publish_visible_caps()
     session.deliver()
     assert events == [("send", LEAD)]
+
+
+def test_parallel_local_latch_blocks_an_unswitched_pi_send(quota_sweep, monkeypatch):
+    session, client, _, events = quota_sweep
+    client.agents[LEAD]["model"] = CURSOR
+    session.refresh()
+    original_prepare = session.quota_prepare
+    original_check = session._final_eligibility_check
+    after_prepare = False
+
+    def prepare(*args, **kwargs):
+        nonlocal after_prepare
+        result = original_prepare(*args, **kwargs)
+        after_prepare = True
+        return result
+
+    def latch_during_final_check(*args, **kwargs):
+        nonlocal after_prepare
+        if after_prepare:
+            tell.pi_defaults.update_block("cursor", "billing")
+            after_prepare = False
+        return original_check(*args, **kwargs)
+
+    monkeypatch.setattr(session, "quota_prepare", prepare)
+    monkeypatch.setattr(session, "_final_eligibility_check", latch_during_final_check)
+    session.deliver()
+    assert session.quota_checks[LEAD]["reason"] == "healthy"
+    assert events == []
+    assert session.skipped[LEAD]["reason"] == "model or latch eligibility changed before send"
