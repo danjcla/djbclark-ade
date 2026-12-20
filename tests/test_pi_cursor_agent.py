@@ -5,10 +5,13 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "bin" / "pi-cursor-agent"
@@ -40,8 +43,9 @@ def _load_launcher_module():
     return mod
 
 
-def _make_fake_target(tmp_path: Path) -> tuple[Path, Path]:
-    fake = tmp_path / "fake-cursor-agent"
+def _make_fake_target(tmp_path: Path, rel_path: str = "fake-cursor-agent") -> tuple[Path, Path]:
+    fake = tmp_path / rel_path
+    fake.parent.mkdir(parents=True, exist_ok=True)
     fake.write_text(FAKE_TARGET.format(python=sys.executable), encoding="utf-8")
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
     out = tmp_path / "recorded.json"
@@ -53,18 +57,22 @@ def _run_launcher(
     args: list[str],
     *,
     extra_env: dict[str, str] | None = None,
+    fake_rel: str = "fake-cursor-agent",
+    isolate_home: bool = True,
 ) -> tuple[subprocess.CompletedProcess[str], dict]:
-    fake, out = _make_fake_target(tmp_path)
-    cfg_dir = tmp_path / "cursor-cfg"
-    cfg_dir.mkdir(exist_ok=True)
+    fake, out = _make_fake_target(tmp_path, rel_path=fake_rel)
     env = {
         k: v
         for k, v in os.environ.items()
         if not k.upper().startswith(("CURSOR_", "GROK_BUILD_"))
+        and k != "XDG_CONFIG_HOME"
     }
+    if isolate_home:
+        fake_home = tmp_path / "home"
+        fake_home.mkdir(exist_ok=True)
+        env["HOME"] = str(fake_home)
     env["PI_CURSOR_AGENT_BIN"] = str(fake)
     env["FAKE_CURSOR_OUT"] = str(out)
-    env["CURSOR_CONFIG_DIR"] = str(cfg_dir)
     env["KEEP_ME"] = "retained"
     if extra_env:
         env.update(extra_env)
@@ -227,7 +235,7 @@ def test_pops_credential_env_vars_case_insensitively(tmp_path: Path):
         },
     )
     assert rec["argv"] == ["models"]
-    assert set(rec["env"].keys()) == {"KEEP_ME", "CURSOR_CONFIG_DIR"}
+    assert rec["env"] == {"KEEP_ME": "retained"}
     for secret in (s_lower, s_mixed, s_tok, s_cmd, s_ref):
         assert secret not in proc.stderr
         assert secret not in proc.stdout
@@ -255,20 +263,90 @@ def test_single_warning_when_both_argv_and_env_stripped(tmp_path: Path):
     assert "CURSOR_API_KEY" in lines[0]
 
 
-def test_warns_without_value_when_cli_config_sets_token_command(tmp_path: Path):
-    cfg_dir = tmp_path / "cursor-cfg"
-    cfg_dir.mkdir(exist_ok=True)
+def test_cli_config_token_command_warning_matches_cursor_agent_lookup_order(tmp_path: Path):
+    """Test all three lookup branches: $CURSOR_CONFIG_DIR, else $XDG_CONFIG_HOME/cursor,
+    else $HOME/.cursor (never $HOME/.config/cursor when XDG_CONFIG_HOME is unset)."""
     secret_cmd = "my-secret-token-generator --key=xyz_999"
-    (cfg_dir / "cli-config.json").write_text(
-        json.dumps({"tokenCommand": secret_cmd}),
-        encoding="utf-8",
+
+    # Branch 1: default $HOME/.cursor/cli-config.json (both env vars unset).
+    t1 = tmp_path / "branch_home"
+    t1.mkdir()
+    home1 = t1 / "home"
+    (home1 / ".cursor").mkdir(parents=True)
+    (home1 / ".cursor" / "cli-config.json").write_text(
+        json.dumps({"tokenCommand": secret_cmd}), encoding="utf-8"
     )
-    proc, rec = _run_launcher(tmp_path, ["models"])
-    assert rec["argv"] == ["models"]
-    assert secret_cmd not in proc.stderr
-    assert secret_cmd not in proc.stdout
-    assert "tokenCommand" in proc.stderr
-    assert "cli-config.json" in proc.stderr
+    proc1, _ = _run_launcher(t1, ["models"])
+    assert secret_cmd not in proc1.stderr and secret_cmd not in proc1.stdout
+    assert "tokenCommand" in proc1.stderr
+    assert str(home1 / ".cursor" / "cli-config.json") in proc1.stderr
+
+    # Verify $HOME/.config/cursor/cli-config.json is NOT read when XDG_CONFIG_HOME is unset.
+    t1_neg = tmp_path / "branch_home_dotconfig_ignored"
+    t1_neg.mkdir()
+    home_neg = t1_neg / "home"
+    (home_neg / ".config" / "cursor").mkdir(parents=True)
+    (home_neg / ".config" / "cursor" / "cli-config.json").write_text(
+        json.dumps({"tokenCommand": secret_cmd}), encoding="utf-8"
+    )
+    proc_neg, _ = _run_launcher(t1_neg, ["models"])
+    assert proc_neg.stderr == ""
+
+    # Branch 2: $XDG_CONFIG_HOME/cursor/cli-config.json (CURSOR_CONFIG_DIR unset).
+    t2 = tmp_path / "branch_xdg"
+    t2.mkdir()
+    xdg = t2 / "xdg"
+    (xdg / "cursor").mkdir(parents=True)
+    (xdg / "cursor" / "cli-config.json").write_text(
+        json.dumps({"tokenCommand": secret_cmd}), encoding="utf-8"
+    )
+    proc2, _ = _run_launcher(t2, ["models"], extra_env={"XDG_CONFIG_HOME": str(xdg)})
+    assert secret_cmd not in proc2.stderr and secret_cmd not in proc2.stdout
+    assert "tokenCommand" in proc2.stderr
+    assert str(xdg / "cursor" / "cli-config.json") in proc2.stderr
+
+    # Branch 3: $CURSOR_CONFIG_DIR/cli-config.json takes precedence over XDG and HOME.
+    t3 = tmp_path / "branch_cursor_config_dir"
+    t3.mkdir()
+    explicit_dir = t3 / "custom-cursor"
+    explicit_dir.mkdir(parents=True)
+    (explicit_dir / "cli-config.json").write_text(
+        json.dumps({"tokenCommand": secret_cmd}), encoding="utf-8"
+    )
+    proc3, _ = _run_launcher(
+        t3,
+        ["models"],
+        extra_env={"CURSOR_CONFIG_DIR": str(explicit_dir), "XDG_CONFIG_HOME": str(t3 / "unused-xdg")},
+    )
+    assert secret_cmd not in proc3.stderr and secret_cmd not in proc3.stdout
+    assert "tokenCommand" in proc3.stderr
+    assert str(explicit_dir / "cli-config.json") in proc3.stderr
+
+
+def test_bundle_version_mismatch_emits_notice_while_matching_version_is_silent(tmp_path: Path):
+    mod = _load_launcher_module()
+    # Matching scanned version -> silent.
+    t_match = tmp_path / "match"
+    t_match.mkdir()
+    p_match, _ = _run_launcher(
+        t_match,
+        ["models"],
+        fake_rel=f"versions/{mod.SCANNED_CURSOR_AGENT_VERSION}/cursor-agent",
+    )
+    assert p_match.stderr == ""
+
+    # Newer unscanned version -> one value-free stderr notice naming both versions.
+    t_new = tmp_path / "newer"
+    t_new.mkdir()
+    p_new, _ = _run_launcher(
+        t_new,
+        ["models"],
+        fake_rel="versions/2027.01.05-abcdef0/cursor-agent",
+    )
+    lines = [ln for ln in p_new.stderr.splitlines() if ln.strip()]
+    assert len(lines) == 1
+    assert "2027.01.05-abcdef0" in lines[0]
+    assert mod.SCANNED_CURSOR_AGENT_VERSION in lines[0]
 
 
 def test_unrelated_args_pass_through_unchanged_without_warning(tmp_path: Path):
@@ -281,74 +359,68 @@ def test_unrelated_args_pass_through_unchanged_without_warning(tmp_path: Path):
         "--model", "auto", "--trust", "--", "--api-key", "literal-prompt-arg", "--token-command", "literal",
     ]
     assert proc.stderr == ""
-    assert set(rec["env"].keys()) == {"KEEP_ME", "CURSOR_CONFIG_DIR"}
+    assert rec["env"] == {"KEEP_ME": "retained"}
 
 
-def test_bundle_credential_inventory_coverage_and_drift_detection():
-    """Verify full coverage of cursor-agent 2026.12.15-99da7c2 credential inputs,
-    preservation of non-credential CURSOR_* env vars, and loud failure when a newer
-    bundle introduces an uncovered credential input."""
+def test_scan_bundle_credentials_on_synthetic_minified_bundles(tmp_path: Path):
+    """Unit test for scan_bundle_credentials: verifies minified JS extraction catches
+    known & class-matched credentials, ignores reviewed non-credential vars, and fails
+    loudly when a newer bundle introduces an uncovered credential env var or flag."""
     mod = _load_launcher_module()
-    assert mod.SCANNED_CURSOR_AGENT_VERSION == "2026.12.15-99da7c2"
 
-    # Complete credential inventory scanned from bundle 2026.12.15-99da7c2:
-    bundle_2026_12_15_envs = (
-        "CURSOR_API_KEY",
-        "CURSOR_API_KEY_FILE",
-        "CURSOR_AUTH_TOKEN",
-        "CURSOR_AUTH_TOKEN_FILE",
-        "CURSOR_SERVICE_ACCOUNT_KEY",
-        "CURSOR_TOKEN_COMMAND",
-        "CURSOR_REFRESH_TOKEN",
-        "CURSOR_IDENTITY_TOKEN",
-        "CURSOR_LOCAL_AGENT_API_KEY",
-        "CURSOR_LOCAL_AGENT_API_KEY_HELPER",
-        "CURSOR_LLM_GATEWAY_API_KEY_HELPER",
-        "CURSOR_ASKPASS_SECRET",
-        "GROK_BUILD_API_KEY",
-        "GROK_BUILD_API_KEY_FILE",
-        "GROK_BUILD_AUTH_TOKEN",
-        "GROK_BUILD_AUTH_TOKEN_FILE",
-        "GROK_BUILD_SERVICE_ACCOUNT_KEY",
+    clean_dir = tmp_path / "clean_bundle"
+    clean_dir.mkdir()
+    (clean_dir / "index.js").write_text(
+        'const a=process.env.CURSOR_API_KEY,b=process.env.CURSOR_TOKEN_COMMAND,'
+        'c=process.env.CURSOR_REFRESH_TOKEN,d=process.env.CURSOR_CLI_DPOP_KEY,'
+        'e=process.env.CURSOR_OAUTH_BEARER_TOKEN;'
+        'cmd.option("--api-key <key>").option("--token-command <cmd>").option("--secret-key <k>");',
+        encoding="utf-8",
     )
-    bundle_2026_12_15_flags = (
-        "--api-key",
-        "--api-key-file",
-        "--auth-token",
-        "--auth-token-file",
-        "--token-command",
-        "--local-agent-api-key",
-        "--identity-token-file",
-        "--session-token-file",
-    )
-    uncovered_envs, uncovered_flags = mod.find_uncovered_credentials(
-        bundle_2026_12_15_envs,
-        bundle_2026_12_15_flags,
-    )
+    envs, flags = mod.scan_bundle_credentials(str(clean_dir))
+    assert "CURSOR_CLI_DPOP_KEY" not in envs
+    assert "--secret-key" not in flags
+    assert "CURSOR_OAUTH_BEARER_TOKEN" in envs
+    uncovered_envs, uncovered_flags = mod.find_uncovered_credentials(envs, flags)
     assert uncovered_envs == []
     assert uncovered_flags == []
 
-    # Non-credential CURSOR_* vars from bundle 2026.12.15-99da7c2 must NOT be stripped.
-    non_cred_envs = (
-        "CURSOR_AGENT_PATH",
-        "CURSOR_CONFIG_DIR",
-        "CURSOR_DATA_DIR",
-        "CURSOR_API_ENDPOINT",
-        "CURSOR_CLI_DPOP_KEY",
-        "CURSOR_AUTH_TOKEN_EXPIRES_AT",
-        "CURSOR_CLI_TOKEN_LIFETIME",
-        "CURSOR_CLI_API_KEY_EXCHANGE_LIMIT",
-        "CURSOR_SANDBOX",
-        "CURSOR_LOGIN",
+    drifted_dir = tmp_path / "drifted_bundle"
+    drifted_dir.mkdir()
+    (drifted_dir / "index.js").write_text(
+        'const x=process.env.CURSOR_NOVEL_TOKEN_BLOB;'
+        'cmd.option("--oauth-bearer-token <tok>");',
+        encoding="utf-8",
     )
-    for var in non_cred_envs:
-        assert not mod.is_stripped_env_var(var), f"non-credential var {var} was wrongly stripped"
+    d_envs, d_flags = mod.scan_bundle_credentials(str(drifted_dir))
+    u_envs, u_flags = mod.find_uncovered_credentials(d_envs, d_flags)
+    assert u_envs == ["CURSOR_NOVEL_TOKEN_BLOB"]
+    assert u_flags == ["--oauth-bearer-token"]
 
-    # Simulated future bundle drift: class-matched env is caught automatically, while
-    # a novel non-matching credential env or new CLI flag is reported loudly.
-    future_uncovered_envs, future_uncovered_flags = mod.find_uncovered_credentials(
-        (*bundle_2026_12_15_envs, "CURSOR_OAUTH_BEARER_TOKEN", "CURSOR_NOVEL_AUTH_BLOB"),
-        (*bundle_2026_12_15_flags, "--oauth-bearer-file"),
+
+def test_installed_cursor_agent_bundle_credentials_are_covered():
+    """Real drift check against the locally installed cursor-agent bundle (skips cleanly
+    when no bundle is installed, e.g. on CI). Fails loudly if a newer installed bundle
+    adds a credential env var or CLI value flag not stripped by bin/pi-cursor-agent."""
+    mod = _load_launcher_module()
+    exe = shutil.which("cursor-agent")
+    bundle_dir = mod.resolve_bundle_dir(exe) if exe else None
+    if bundle_dir is None:
+        versions_root = Path.home() / ".local" / "share" / "cursor-agent" / "versions"
+        if versions_root.is_dir():
+            candidates = sorted(
+                p for p in versions_root.iterdir() if p.is_dir() and (p / "index.js").is_file()
+            )
+            if candidates:
+                bundle_dir = str(candidates[-1])
+    if bundle_dir is None:
+        pytest.skip("no local cursor-agent bundle installed")
+
+    discovered_envs, discovered_flags = mod.scan_bundle_credentials(bundle_dir)
+    assert discovered_envs, f"bundle scan found no credential env vars in {bundle_dir}"
+    assert discovered_flags, f"bundle scan found no credential flags in {bundle_dir}"
+    uncovered_envs, uncovered_flags = mod.find_uncovered_credentials(
+        discovered_envs, discovered_flags
     )
-    assert future_uncovered_envs == ["CURSOR_NOVEL_AUTH_BLOB"]
-    assert future_uncovered_flags == ["--oauth-bearer-file"]
+    assert uncovered_envs == [], f"uncovered credential env vars in {bundle_dir}: {uncovered_envs}"
+    assert uncovered_flags == [], f"uncovered credential flags in {bundle_dir}: {uncovered_flags}"

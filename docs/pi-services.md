@@ -21,28 +21,38 @@ via `--api-key` in command arguments (exposing the key in process listings) and
 `cursor-agent` persists an `apiKey` record into `~/.config/cursor/auth.json`
 that causes `cursor-agent acp` to wipe `auth.json` to `{"signedOut": true}`.
 As a defense-in-depth guard (2026-12-20, scanned against `cursor-agent`
-`2026.12.15-99da7c2`), `bin/pi-cursor-agent` strips credential value flags
-(`--api-key`, `--api-key-file`, `--auth-token`, `--auth-token-file`,
-`--token-command`, `--local-agent-api-key`, `--identity-token-file`,
-`--session-token-file`, in both `--flag <val>` and `--flag=<val>` forms, before
-`--`) from forwarded argv and removes Cursor/Grok-Build credential environment
-variables case-insensitively by explicit list and suffix class (`CURSOR_*` and
-`GROK_BUILD_*` ending in `_API_KEY*`, `_SERVICE_ACCOUNT_KEY*`, `_TOKEN*`,
-`_TOKEN_COMMAND`, `_SECRET*`, `_PASSWORD*`, `_CREDENTIAL*` — covering
-`credential-env.js`, `CURSOR_TOKEN_COMMAND`, `CURSOR_REFRESH_TOKEN`, and
-local/worker credential inputs while preserving non-credential settings like
-`CURSOR_CONFIG_DIR`, `CURSOR_API_ENDPOINT`, and `CURSOR_CLI_DPOP_KEY`) from the
-child environment before exec, printing one stderr warning naming only the
-stripped flag/variable names (never values). Setting `tokenCommand` inside
-`~/.config/cursor/cli-config.json` causes the same `apiKey` overwrite hazard
-and is outside the wrapper's reach; `bin/pi-cursor-agent` emits a value-free
-stderr warning if `tokenCommand` is present there. Note that `-H`/`--header`
-and `--endpoint`/`CURSOR_API_ENDPOINT` do not write `auth.json` and pass
-through unchanged. This guard stops the stripped credentials from reaching
-`cursor-agent` or overwriting `~/.config/cursor/auth.json` and narrows argv
-exposure to the wrapper's startup window; the real fix is to keep
-`CURSOR_API_KEY` out of `agents.providers.pi.env` and remove `--api-key`
-forwarding in `frdminc/pi-cursor-provider`. Use the retained OAuth CLI login
+`2026.12.15-99da7c2`), `bin/pi-cursor-agent` strips the root/agent credential
+value flags (`--api-key`, `--api-key-file`, `--auth-token`,
+`--auth-token-file`, `--token-command`, `--local-agent-api-key`,
+`--identity-token-file`, `--session-token-file`, in both `--flag <val>` and
+`--flag=<val>` forms, before `--`) from forwarded argv and removes
+Cursor/Grok-Build credential environment variables case-insensitively by
+explicit floor and suffix class (`CURSOR_*` and `GROK_BUILD_*` ending in
+`_API_KEY*`, `_SERVICE_ACCOUNT_KEY*`, `_TOKEN*`, `_TOKEN_COMMAND`, `_SECRET*`,
+`_PASSWORD*`, `_CREDENTIAL*` — covering `credential-env.js`,
+`CURSOR_TOKEN_COMMAND`, `CURSOR_REFRESH_TOKEN`, and local/worker credential
+inputs while preserving non-credential settings like `CURSOR_CONFIG_DIR`,
+`CURSOR_API_ENDPOINT`, and `CURSOR_CLI_DPOP_KEY`) from the child environment
+before exec, printing one stderr warning naming only the stripped flag/variable
+names (never values). Setting `tokenCommand` inside `cli-config.json` in the
+Cursor config dir (`$CURSOR_CONFIG_DIR`, else `$XDG_CONFIG_HOME/cursor`, else
+`~/.cursor/cli-config.json` — distinct from `auth.json` at
+`$XDG_CONFIG_HOME/cursor/auth.json` / `~/.config/cursor/auth.json`) causes the
+same `apiKey` overwrite hazard and is outside the wrapper's reach;
+`bin/pi-cursor-agent` checks that exact path and emits a value-free stderr
+warning if `tokenCommand` is present. When a resolved versioned `cursor-agent`
+bundle moves past `SCANNED_CURSOR_AGENT_VERSION`, the wrapper prints a one-line
+stderr notice, and `tests/test_pi_cursor_agent.py` runs `scan_bundle_credentials`
+against the locally installed bundle (skipping cleanly when none is installed
+on CI) to catch newly added credential inputs mechanically. Out-of-scope inputs
+that do not write `auth.json` or belong to unrelated subcommands (`bedrock` AWS
+keys, `automations --key`, `ANTHROPIC_AUTH_TOKEN`, `GROK_BOT_*`, `-H`/`--header`,
+and `--endpoint`/`CURSOR_API_ENDPOINT`) pass through unchanged. This guard
+stops the stripped credentials from reaching `cursor-agent` or overwriting
+`~/.config/cursor/auth.json` and narrows argv exposure to the wrapper's startup
+window; the real fix is to keep `CURSOR_API_KEY` out of
+`agents.providers.pi.env` and remove `--api-key` forwarding in
+`frdminc/pi-cursor-provider`. Use the retained OAuth CLI login
 (`NO_OPEN_BROWSER=1 agent login` on headless Linux). Normal `cursor-agent` must
 be on PATH; no binary or version path is pinned (`PI_CURSOR_AGENT_BIN` is a
 test-only override that fails closed with exit 127 when invalid, not an

@@ -2,15 +2,20 @@
 """Cursor provider child launcher: preserve CLI auth; run print mode unattended."""
 import json
 import os
+import re
 import shutil
 import sys
 
-# Complete credential-input inventory scanned read-only from installed
-# cursor-agent bundle 2026.12.15-99da7c2 (`~/.local/share/cursor-agent/versions/2026.12.15-99da7c2/`):
+# Root/agent credential inputs that can authenticate `cursor-agent` or persist an
+# `apiKey` record into `auth.json`, scanned read-only from installed bundle
+# `2026.12.15-99da7c2` (`~/.local/share/cursor-agent/versions/2026.12.15-99da7c2/`):
 #   - ../constants/dist/credential-env.js & ../constants/dist/product-env.js
 #   - ./src/authority-token-command.ts (CURSOR_TOKEN_COMMAND, --token-command)
 #   - ./src/authority-refresh-token.ts (CURSOR_REFRESH_TOKEN)
 #   - root & worker CLI option definitions in index.js
+# Out of scope (do not write `auth.json` or belong to unrelated flows Pi does not
+# invoke): Bedrock AWS keys, `automations --key`, `ANTHROPIC_AUTH_TOKEN`,
+# `GROK_BOT_*`, `-H`/`--header`, and `--endpoint`/`CURSOR_API_ENDPOINT`.
 SCANNED_CURSOR_AGENT_VERSION = "2026.12.15-99da7c2"
 
 # Class-based env matcher (upper-cased): strips both the pinned bundle inventory
@@ -70,6 +75,34 @@ STRIPPED_VALUE_FLAGS = (
     "--session-token-file",
 )
 
+# Read-only bundle drift scanner patterns & reviewed non-credential allowlists
+# (used by tests/test_pi_cursor_agent.py against any locally installed bundle).
+_BUNDLE_ENV_RE = re.compile(r"\b((?:CURSOR|GROK_BUILD)_[A-Z0-9_]+)\b")
+_BUNDLE_CRED_ENV_HINT_RE = re.compile(
+    r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|CREDENTIALS)(?:_|$)"
+)
+_BUNDLE_FLAG_VALUE_RE = re.compile(r"(--[a-z][a-z0-9-]+)\s+(?:<[^>]+>|\[[^\]]+\])")
+_BUNDLE_CRED_FLAG_HINT_RE = re.compile(
+    r"(?:^|-)(?:api-key|token|secret|password|credential|account-key)(?:-|$)"
+)
+
+REVIEWED_NON_CREDENTIAL_ENV_VARS = frozenset({
+    "CURSOR_AGENT_CREDENTIALS_URL",
+    "CURSOR_AUTH_TOKEN_EXPIRES_AT",
+    "CURSOR_CLI_API_KEY_EXCHANGE_LIMIT",
+    "CURSOR_CLI_DPOP_KEY",
+    "CURSOR_CLI_TOKEN_LIFETIME",
+    "CURSOR_CLI_WINDOWS_CREDENTIAL_MANAGER",
+    "CURSOR_IDENTITY_TOKEN_EXPIRES_AT",
+    "CURSOR_LLM_GATEWAY_API_KEY_HELPER_TTL_MS",
+    "CURSOR_LOCAL_AGENT_API_KEY_HELPER_TTL_MS",
+    "CURSOR_WORKER_DISABLE_OUTBOUND_STREAM_TOKEN_REFRESH",
+})
+
+REVIEWED_NON_AGENT_CRED_FLAGS = frozenset({
+    "--secret-key",  # `bedrock configure --secret-key <key>` (AWS Bedrock, not Cursor auth.json)
+})
+
 
 def is_stripped_env_var(name):
     """Return True if `name` matches a known or class-based Cursor/Grok-Build credential env var."""
@@ -84,6 +117,74 @@ def find_uncovered_credentials(env_names, value_flags):
     uncovered_envs = sorted(name for name in env_names if not is_stripped_env_var(name))
     uncovered_flags = sorted(flag for flag in value_flags if flag not in STRIPPED_VALUE_FLAGS)
     return uncovered_envs, uncovered_flags
+
+
+def extract_bundle_version(executable):
+    """Return the version directory name if `executable` resolves under `.../versions/<ver>/...`."""
+    if not executable:
+        return None
+    real = os.path.realpath(executable)
+    parts = os.path.normpath(real).split(os.sep)
+    if len(parts) >= 3 and parts[-3] == "versions" and parts[-2]:
+        return parts[-2]
+    return None
+
+
+def resolve_bundle_dir(executable):
+    """Return the resolved versioned bundle directory containing `index.js`, or None."""
+    if not executable or extract_bundle_version(executable) is None:
+        return None
+    bdir = os.path.dirname(os.path.realpath(executable))
+    if os.path.isfile(os.path.join(bdir, "index.js")):
+        return bdir
+    return None
+
+
+def check_bundle_version(executable):
+    """Return a value-free notice if a resolved versioned bundle differs from the scanned version."""
+    ver = extract_bundle_version(executable)
+    if ver and ver != SCANNED_CURSOR_AGENT_VERSION:
+        return (
+            f"pi-cursor-agent: notice: cursor-agent bundle {ver} differs from "
+            f"scanned version {SCANNED_CURSOR_AGENT_VERSION}; re-run bundle "
+            "credential scan (docs/pi-services.md)"
+        )
+    return None
+
+
+def scan_bundle_credentials(bundle_dir):
+    """Read-only scan of JS files under a cursor-agent bundle directory.
+
+    Returns (discovered_envs, discovered_flags) after excluding explicitly reviewed
+    non-credential / non-agent-auth entries.
+    """
+    envs = set()
+    flags = set()
+    for root, _, files in os.walk(bundle_dir):
+        for fn in files:
+            if not fn.endswith((".js", ".mjs", ".cjs")):
+                continue
+            path = os.path.join(root, fn)
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                    txt = fh.read()
+            except OSError:
+                continue
+            for match in _BUNDLE_ENV_RE.finditer(txt):
+                name = match.group(1)
+                if (
+                    _BUNDLE_CRED_ENV_HINT_RE.search(name)
+                    and name not in REVIEWED_NON_CREDENTIAL_ENV_VARS
+                ):
+                    envs.add(name)
+            for match in _BUNDLE_FLAG_VALUE_RE.finditer(txt):
+                flag = match.group(1)
+                if (
+                    _BUNDLE_CRED_FLAG_HINT_RE.search(flag)
+                    and flag not in REVIEWED_NON_AGENT_CRED_FLAGS
+                ):
+                    flags.add(flag)
+    return sorted(envs), sorted(flags)
 
 
 def strip_api_key_args(args):
@@ -142,15 +243,25 @@ def format_strip_warning(stripped_flags, stripped_env):
     )
 
 
-def check_cli_config_token_command(env):
-    """Warn (value-free) if Cursor's `cli-config.json` sets `tokenCommand` outside wrapper control."""
+def resolve_cli_config_path(env):
+    """Resolve `cli-config.json` in cursor-agent's exact lookup order:
+    $CURSOR_CONFIG_DIR, else $XDG_CONFIG_HOME/cursor, else $HOME/.cursor."""
     cfg_dir = (env.get("CURSOR_CONFIG_DIR") or "").strip()
     if cfg_dir:
         base = os.path.expanduser(cfg_dir)
     else:
-        home = env.get("HOME") or os.path.expanduser("~")
-        base = os.path.join(home, ".config", "cursor")
-    cfg_path = os.path.join(base, "cli-config.json")
+        xdg = (env.get("XDG_CONFIG_HOME") or "").strip()
+        if xdg:
+            base = os.path.join(os.path.expanduser(xdg), "cursor")
+        else:
+            home = (env.get("HOME") or "").strip() or os.path.expanduser("~")
+            base = os.path.join(home, ".cursor")
+    return os.path.join(base, "cli-config.json")
+
+
+def check_cli_config_token_command(env):
+    """Warn (value-free) if Cursor's `cli-config.json` sets `tokenCommand` outside wrapper control."""
+    cfg_path = resolve_cli_config_path(env)
     try:
         with open(cfg_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -213,6 +324,9 @@ def main(argv=None, env=None):
     cfg_warning = check_cli_config_token_command(child_env)
     if cfg_warning:
         print(cfg_warning, file=sys.stderr)
+    ver_notice = check_bundle_version(executable)
+    if ver_notice:
+        print(ver_notice, file=sys.stderr)
     os.execve(executable, _with_print_force(cleaned, executable), child_env)
 
 
