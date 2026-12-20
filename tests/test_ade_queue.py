@@ -4,6 +4,7 @@ Every test builds a throwaway repo directory in tmp_path (git only where a test 
 real script on it with --repo, so the checkout's own docs/queue.md and docs/queue.d/ are never touched. The last tests read
 the real repository: its fragments are valid and its docs/queue.md is what they render.
 """
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -793,3 +794,57 @@ def test_validate_citation_flags_and_default_unchanged(tmp_path):
     assert r_clean.returncode == 0 and r_clean.stderr == ""
 
 
+def test_check_doc_citations_iso_dates_and_commonmark_fences(tmp_path):
+    repo = make_repo(tmp_path, {
+        "carried": [("1", "**One**")],
+        "done": [("2", "two")],
+    })
+    (repo / "docs" / "edge.md").write_text(
+        "\n".join([
+            "Ignored year-month: Done 2026-11 and Carried 2026-01.",
+            "Ignored date: Done 2026-11-06.",
+            "Ignored timestamp: Done 2026-11-06T12:00:00Z and Done 2026-11-06Z.",
+            "Ignored range: Carried 12-34.",
+            "Valid 4-digit id: Carried 2026.",
+            "```foo```",
+            "After start-of-line inline backticks: Carried 88.",
+            "```foo`bar",
+            "After backtick-in-info line: Carried 89.",
+            "    ```",
+            "After 4-space fence still scanned: Carried 90.",
+            "    ```",
+            "   ```md",
+            "Inside 3-space fence skipped: Carried 501.",
+            "    ```",
+            "Still inside after 4-space close attempt: Carried 502.",
+            "```info",
+            "Still inside after info line: Carried 503.",
+            "```\v",
+            "Still inside after non-space/tab trailing char: Carried 504.",
+            "   ``` \t",
+            "After valid closing fence: Done 91.",
+            "~~~`backtick-ok`",
+            "Inside tilde fence with backticks skipped: Stale 505.",
+            "~~~~ \t",
+            "After longer tilde closing fence: Closed 92.",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    _, _, items = q.load(repo)
+    assert q.check_doc_citations(repo, items) == [
+        "docs/edge.md:11: cites Carried 90 (not found in docs/queue.d/)",
+        "docs/edge.md:22: cites Done 91 (not found in docs/queue.d/)",
+        "docs/edge.md:26: cites Closed 92 (not found in docs/queue.d/)",
+        "docs/edge.md:5: cites Carried 2026 (not found in docs/queue.d/)",
+        "docs/edge.md:7: cites Carried 88 (not found in docs/queue.d/)",
+        "docs/edge.md:9: cites Carried 89 (not found in docs/queue.d/)",
+    ]
+
+
+def test_read_text_refuses_fifo_without_blocking(tmp_path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo unavailable")
+    fifo = tmp_path / "pipe.md"
+    os.mkfifo(fifo)
+    with pytest.raises(OSError, match="not a regular file"):
+        q.read_text(fifo)
