@@ -171,7 +171,10 @@ test("a soft-steer offer leaves the running turn alone and idle dispatch asks fo
   const server = makeServer();
   const state = { active: new Set(), pendingContinue: new Map() };
   registerAdeCodexPlanServer(server, { state, log: () => {} });
-  const agent = { id: "a1", provider: "codex", status: "running", options: {}, metadata: {} };
+  const agent = {
+    id: "a1", provider: "codex", status: "running", activeTurn: { turnId: "first" },
+    nextTurnPending: false, options: {}, metadata: {},
+  };
   const { paseo, calls } = makeFakePaseo(agent);
   const hook = server.hooks.get("agent.prompt.before");
   const prompt = [
@@ -185,8 +188,9 @@ test("a soft-steer offer leaves the running turn alone and idle dispatch asks fo
   assert.equal(state.active.has(agent.id), false);
   assert.deepEqual(agent.metadata, {});
 
-  agent.status = "idle";
-  const result = await hook({ request: { ...request, activeTurnBehavior: "queue" } }, { paseo });
+  agent.activeTurn = null;
+  agent.nextTurnPending = true;
+  const result = await hook({ request: { ...request, activeTurnBehavior: "steer" } }, { paseo });
   assert.deepEqual(result.options, { plan_mode: true });
   assert.equal(agent.metadata[META_COMMAND], "loose");
 });
