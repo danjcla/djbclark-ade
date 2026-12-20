@@ -29,6 +29,15 @@ container system status    # must report "status running"
 1. **Start if stopped:** If `container system status` says the apiserver is stopped or unregistered, run `container system start`. (Historical note: a stale Homebrew launchd plist without `--disable-kernel-install` triggers login loops per `apple/container#2489`; `brew services restart container` refreshes the plist when needed.)
 2. **Never start while a Tart VM is already running unless `container` came up first:** Check `tart list` first! Starting a `container` while a Tart VM owns `bridge100` (`192.168.65.1`) destroys Tart's bridge and kills both networks. Start `container` before `tart` if both must coexist ([`../tart/SKILL.md`](../tart/SKILL.md)).
 
+Lease before startup and refresh during work. Clean up job containers and release the leases when done.
+The reaper is a backstop for forgotten VMs.
+Use `ade-vm-reaper lease acquire --backend container-system --name apiserver` before `container system start`,
+and `ade-vm-reaper lease acquire --backend container --name NAME` before starting each named container or builder
+(use the `--name` you pass to `container run`, or the builder name). Touch long-lived leases and repeat
+each command with `release` after cleanup. If you brought up the apiserver for the job, use `container system stop`
+once the other containers and users have finished.
+See the [lease examples](../../docs/vm-reaper.md).
+
 ## C. Silent exit-0 XPC trap (`bgrun-container-guard`)
 
 - **Critical failure mode:** When `container-apiserver` drops XPC mid-command, `container run` can print `Error: interrupted: "XPC connection error: Connection invalid"` on stderr and **still exit `0`**!
@@ -59,4 +68,4 @@ container run -d --name <tool>-linux \
 ```
 
 - Pass required environment variables explicitly via `container exec -e KEY=VAL ...`; host shell environment is not inherited automatically.
-- For interactive browser/OAuth logins inside the container, launch `container exec -it -w /root <tool>-linux <cmd>` inside a Paseo terminal (`create_terminal`). Clean up temporary containers (`container rm -f <tool>-linux`) once done.
+- For interactive browser/OAuth logins inside the container, launch `container exec -it -w /root <tool>-linux <cmd>` inside a Paseo terminal (`create_terminal`). Clean up temporary containers with `container rm -f <tool>-linux` once done, then release the lease.
