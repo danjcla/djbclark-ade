@@ -290,6 +290,8 @@ def test_cli_empty_path_refused_without_touching_cwd(tmp_path):
     "sub/.",
     "sub/..",
     "sub/./",
+    "night.json/",
+    "night.json//",
     "~no_such_user_xyz/night.json",
 ])
 def test_coerce_path_rejects_unsafe_inputs(bad_path):
@@ -298,11 +300,12 @@ def test_coerce_path_rejects_unsafe_inputs(bad_path):
 
 
 def test_coerce_path_rejects_tilde_with_empty_or_unset_home(monkeypatch):
-    monkeypatch.setenv("HOME", "")
-    with pytest.raises(ValueError):
-        nightly._coerce_path("~/night.json")
-    with pytest.raises(ValueError):
-        nightly._coerce_path("~")
+    for blank in ("", "   ", "\t\n"):
+        monkeypatch.setenv("HOME", blank)
+        with pytest.raises(ValueError):
+            nightly._coerce_path("~/night.json")
+        with pytest.raises(ValueError):
+            nightly._coerce_path("~")
     monkeypatch.delenv("HOME", raising=False)
     with pytest.raises(ValueError):
         nightly._coerce_path("~/night.json")
@@ -352,3 +355,35 @@ def test_keyboard_interrupt_returns_130(monkeypatch):
 
     monkeypatch.setattr(nightly, "_read_json_file", interrupt)
     assert nightly.main(["classify", "review.json"]) == 130
+
+
+def test_locked_uses_nonblock_and_refuses_fifo(tmp_path, monkeypatch):
+    import os
+
+    real_open = os.open
+    seen_flags = []
+
+    def spy_open(path, flags, *args, **kwargs):
+        seen_flags.append((Path(path), flags))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", spy_open)
+
+    ledger = tmp_path / "night.json"
+    with nightly.locked(ledger):
+        pass
+    assert seen_flags
+    lock_path, flags = seen_flags[0]
+    assert lock_path == tmp_path / "night.json.lock"
+    assert flags & nightly._O_NONBLOCK == nightly._O_NONBLOCK
+    assert flags & nightly._O_NOFOLLOW == nightly._O_NOFOLLOW
+    assert flags & nightly._O_CLOEXEC == nightly._O_CLOEXEC
+
+    fifo_ledger = tmp_path / "fifo-night.json"
+    fifo_lock = tmp_path / "fifo-night.json.lock"
+    os.mkfifo(fifo_lock)
+    with pytest.raises(ValueError, match="not a regular file"):
+        with nightly.locked(fifo_ledger):
+            pass
+    assert seen_flags[-1][0] == fifo_lock
+    assert seen_flags[-1][1] & nightly._O_NONBLOCK == nightly._O_NONBLOCK

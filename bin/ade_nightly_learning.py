@@ -35,7 +35,7 @@ def _coerce_path(path) -> Path:
     if raw.lstrip().startswith("~"):
         if raw != raw.lstrip():
             raise ValueError("invalid path")
-        if (raw == "~" or raw.startswith("~/")) and not os.environ.get("HOME"):
+        if (raw == "~" or raw.startswith("~/")) and not os.environ.get("HOME", "").strip():
             raise ValueError("invalid path")
         try:
             p = Path(raw).expanduser()
@@ -45,12 +45,12 @@ def _coerce_path(path) -> Path:
             raise ValueError("invalid path")
     else:
         p = Path(raw)
-    stripped = raw.rstrip("/")
     if (
-        not stripped
-        or stripped in {".", ".."}
-        or stripped.endswith("/.")
-        or stripped.endswith("/..")
+        raw.endswith(("/", os.sep))
+        or (os.altsep and raw.endswith(os.altsep))
+        or raw in {".", ".."}
+        or raw.endswith("/.")
+        or raw.endswith("/..")
         or not p.name
         or p.name in {".", ".."}
     ):
@@ -130,7 +130,11 @@ def locked(path):
     # Stable sidecar inode: replacing the ledger must not replace its lock.
     path = _coerce_path(path)
     lock_path = path.with_name(path.name + ".lock")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_CLOEXEC, 0o600)
+    fd = os.open(
+        lock_path,
+        os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+        0o600,
+    )
     acquired = False
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
