@@ -1,10 +1,14 @@
 """Isolated Pi durable evidence fixtures. No live session or credentials."""
+import datetime
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
-from ade_first_turn import pi_first_turn, EvidenceError
+import ade_first_turn
+from ade_first_turn import pi_first_turn, owned_read, stamp, _loads_strict_json, EvidenceError
 
 @pytest.fixture
 def evidence(tmp_path):
@@ -110,3 +114,217 @@ def test_supported_metadata_is_validated_before_verdict(evidence, metadata, bad_
             pi_first_turn(home, record, {'Status': 'idle'})
     else:
         assert pi_first_turn(home, record, {'Status': 'idle'})['state'] == 'complete'
+
+
+def test_owned_read_rejects_fifo_symlink_and_oversized(tmp_path, monkeypatch):
+    if hasattr(os, 'mkfifo'):
+        fifo = tmp_path / 'pipe.jsonl'
+        os.mkfifo(fifo)
+        with pytest.raises(EvidenceError, match='unsafe or oversized'):
+            owned_read(fifo, 1024)
+    target = tmp_path / 'real.json'
+    target.write_text('0123456789', encoding='utf-8')
+    link = tmp_path / 'link.json'
+    link.symlink_to(target)
+    with pytest.raises(OSError):
+        owned_read(link, 1024)
+    with pytest.raises(EvidenceError, match='unsafe or oversized'):
+        owned_read(target, 5)
+    utf8 = tmp_path / 'utf8.txt'
+    utf8.write_text('éééé', encoding='utf-8')  # 4 chars, 8 bytes
+    with pytest.raises(EvidenceError, match='unsafe or oversized'):
+        owned_read(utf8, 5)
+    real_fstat = os.fstat
+
+    def shrinking_fstat(fd):
+        st = real_fstat(fd)
+        return os.stat_result((stat.S_IFREG | 0o600, st.st_ino, st.st_dev, st.st_nlink,
+                               st.st_uid, st.st_gid, 2, st.st_atime, st.st_mtime, st.st_ctime))
+
+    monkeypatch.setattr(os, 'fstat', shrinking_fstat)
+    with pytest.raises(EvidenceError, match='oversized'):
+        owned_read(target, 5)
+
+
+@pytest.mark.parametrize('limit', [True, False, -1, 1.5])
+def test_owned_read_rejects_invalid_limits(tmp_path, limit):
+    sample = tmp_path / 'sample.txt'
+    sample.write_text('ok', encoding='utf-8')
+    with pytest.raises(EvidenceError, match='size limit'):
+        owned_read(sample, limit)
+
+
+def test_owned_read_rejects_nul_and_bad_utf8(tmp_path):
+    sample = tmp_path / 'sample.txt'
+    sample.write_bytes(b'\xff')
+    with pytest.raises(EvidenceError, match='unsafe native evidence path'):
+        owned_read(str(sample) + '\x00', 1024)
+    with pytest.raises(EvidenceError, match='unsafe native evidence path'):
+        owned_read(os.fsencode(sample) + b'\x00', 1024)
+    with pytest.raises(UnicodeDecodeError):
+        owned_read(sample, 1024)
+
+
+@pytest.mark.parametrize('bad_successor', [
+    '../secret',
+    'a/b',
+    'a\\b',
+    '.',
+    '..',
+    'a..b',
+    'bad\x00id',
+    'bad\nid',
+    'bad\u202eid',
+    '',
+])
+def test_successor_path_traversal_rejected(evidence, bad_successor):
+    home, record, _, _, _ = evidence
+    record['successor'] = bad_successor
+    with pytest.raises(EvidenceError, match='successor'):
+        pi_first_turn(home, record, {'Status': 'idle'})
+
+
+@pytest.mark.parametrize('raw', [
+    '{"a": NaN}',
+    '{"a": Infinity}',
+    '{"a": -Infinity}',
+    '{"a": 1e999}',
+    '{"a": 1, "a": 2}',
+])
+def test_strict_json_rejects_nonfinite_and_duplicate_keys(evidence, raw):
+    home, record, transcript, _, _ = evidence
+    with pytest.raises(EvidenceError, match='malformed native json'):
+        _loads_strict_json(raw)
+    stored_path = home / 'agents/fixture-project/fixture-id.json'
+    stored_path.write_text(raw, encoding='utf-8')
+    with pytest.raises(EvidenceError, match='malformed native json'):
+        pi_first_turn(home, record, {'Status': 'idle'})
+    stored_path.write_text(json.dumps({
+        'id': 'fixture-id', 'cwd': record['cwd'], 'provider': 'pi',
+        'config': {'model': 'pool/model'},
+        'persistence': {'provider': 'pi', 'sessionId': 'session-id', 'nativeHandle': str(transcript)},
+    }), encoding='utf-8')
+    transcript.write_text(raw + '\n', encoding='utf-8')
+    with pytest.raises(EvidenceError, match='malformed native json'):
+        pi_first_turn(home, record, {'Status': 'idle'})
+
+
+def test_strict_json_catches_recursion_error(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise RecursionError('too deep')
+
+    monkeypatch.setattr(json, 'loads', boom)
+    with pytest.raises(EvidenceError, match='malformed native json'):
+        _loads_strict_json('{}')
+
+
+@pytest.mark.parametrize('bad_output', [float('inf'), float('-inf'), float('nan')])
+def test_nonfinite_output_and_allow_nan_fail_closed(evidence, monkeypatch, bad_output):
+    home, record, transcript, terminal, _ = evidence
+    stored_path = home / 'agents/fixture-project/fixture-id.json'
+    stored = json.loads(stored_path.read_text(encoding='utf-8'))
+    header = {'type': 'session', 'version': 3, 'id': 'session-id', 'cwd': record['cwd']}
+    bad_terminal = json.loads(json.dumps(terminal))
+    bad_terminal['message']['usage']['output'] = bad_output
+    seq = iter([stored, header, bad_terminal])
+    monkeypatch.setattr(ade_first_turn, '_loads_strict_json', lambda _text: next(seq))
+    assert pi_first_turn(home, record, {'Status': 'idle'}) == {
+        'state': 'pending', 'cause': 'no-successful-terminal-output'
+    }
+    proof = {'session_id': 'session-id', 'entry_id': 'e1', 'terminal_digest': 'deadbeef'}
+    extra_terminal = json.loads(json.dumps(terminal))
+    extra_terminal['extra'] = bad_output
+    seq2 = iter([stored, header, extra_terminal])
+    monkeypatch.setattr(ade_first_turn, '_loads_strict_json', lambda _text: next(seq2))
+    with pytest.raises(EvidenceError, match='unavailable or malformed'):
+        pi_first_turn(home, record, {'Status': 'running'}, proof=proof)
+
+
+@pytest.mark.parametrize('field,bad_value', [
+    ('stored', []),
+    ('stored', 'text'),
+    ('persistence', []),
+    ('persistence', None),
+    ('config', None),
+    ('config', []),
+    ('header', []),
+    ('header', None),
+])
+def test_non_dict_shapes_fail_closed(evidence, field, bad_value):
+    home, record, transcript, terminal, _ = evidence
+    stored_path = home / 'agents/fixture-project/fixture-id.json'
+    stored = json.loads(stored_path.read_text(encoding='utf-8'))
+    if field == 'stored':
+        stored_path.write_text(json.dumps(bad_value), encoding='utf-8')
+    elif field in ('persistence', 'config'):
+        stored[field] = bad_value
+        stored_path.write_text(json.dumps(stored), encoding='utf-8')
+    else:
+        transcript.write_text(json.dumps(bad_value) + '\n' + json.dumps(terminal) + '\n', encoding='utf-8')
+    with pytest.raises(EvidenceError):
+        pi_first_turn(home, record, {'Status': 'idle'})
+
+
+@pytest.mark.parametrize('bad_usage', [None, [], 'invalid', 42])
+def test_non_dict_usage_is_pending(evidence, bad_usage):
+    home, record, _, terminal, write = evidence
+    terminal['message']['usage'] = bad_usage
+    write(terminal)
+    assert pi_first_turn(home, record, {'Status': 'idle'}) == {
+        'state': 'pending', 'cause': 'no-successful-terminal-output'
+    }
+
+
+@pytest.mark.parametrize('bad_version', [True, False, 3.0, '3'])
+def test_header_version_requires_exact_int_3(evidence, bad_version):
+    home, record, transcript, terminal, _ = evidence
+    header = {'type': 'session', 'version': bad_version, 'id': 'session-id', 'cwd': record['cwd']}
+    transcript.write_text(json.dumps(header) + '\n' + json.dumps(terminal) + '\n', encoding='utf-8')
+    with pytest.raises(EvidenceError, match='header mismatch'):
+        pi_first_turn(home, record, {'Status': 'idle'})
+
+
+@pytest.mark.parametrize('bad_stamp', [
+    '',
+    123,
+    '2026-11-18T12:00:01',
+    '2026-11-18T12:00:01Z\n',
+    '2026-11-18T12:00:01Z\u202e',
+    '2026-11-18T12:00:01Z\u2028',
+    '2026-11-18T12:00:01Z\u2029',
+    '2026-11-18T12:00:01Z' + '0' * 115,
+    '0001-01-01T00:00:00+14:00',
+    '9999-12-31T23:59:59-14:00',
+])
+def test_stamp_rejects_unsafe_overlong_and_overflow(bad_stamp):
+    with pytest.raises(EvidenceError, match='invalid native timestamp'):
+        stamp(bad_stamp)
+
+
+def test_stamp_preserves_tzinfo():
+    parsed = stamp('2026-11-18T12:00:01+02:00')
+    assert parsed.utcoffset() == datetime.timedelta(hours=2)
+
+
+def test_input_and_handle_validation(evidence):
+    home, record, _, _, _ = evidence
+    with pytest.raises(EvidenceError):
+        pi_first_turn(home, [], {'Status': 'idle'})
+    with pytest.raises(EvidenceError):
+        pi_first_turn(home, record, [])
+    with pytest.raises(EvidenceError):
+        pi_first_turn(home, record, {'Status': 'idle'}, proof=[])
+    with pytest.raises(EvidenceError):
+        pi_first_turn('', record, {'Status': 'idle'})
+    with pytest.raises(EvidenceError):
+        pi_first_turn(str(home) + '\x00', record, {'Status': 'idle'})
+    bad_cwd = {**record, 'cwd': '/fixture/\x00project'}
+    with pytest.raises(EvidenceError):
+        pi_first_turn(home, bad_cwd, {'Status': 'idle'})
+    stored_path = home / 'agents/fixture-project/fixture-id.json'
+    stored = json.loads(stored_path.read_text(encoding='utf-8'))
+    for bad_handle in (None, '', '/fixture/a\x00.jsonl', '/fixture/a\n.jsonl'):
+        stored['persistence']['nativeHandle'] = bad_handle
+        stored_path.write_text(json.dumps(stored), encoding='utf-8')
+        with pytest.raises(EvidenceError, match='not canonical'):
+            pi_first_turn(home, record, {'Status': 'idle'})
