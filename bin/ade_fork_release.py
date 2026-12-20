@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import errno
 import fcntl
 import hashlib
 import json
@@ -10,41 +11,566 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
+import sys
 import tempfile
-import uuid
 from typing import Callable
+from urllib.parse import unquote
+import uuid
+
+# Match ade_fork_plugins.MAX_BYTES (64 MiB) for canonical/parse snapshots; keep
+# receipts (16 MiB) and journal records (1 MiB) strictly smaller.
+_MAX_JSON_BYTES = 64 * 1024 * 1024
+_MAX_RECEIPT_BYTES = 16 * 1024 * 1024
+_MAX_JOURNAL_BYTES = 1 * 1024 * 1024
+_MAX_JSON_DEPTH = 128
+_MAX_JSON_NODES = 250_000
+_MAX_INT_DIGITS = 4300
+_MAX_INT_LIMIT = 10 ** _MAX_INT_DIGITS
+_MAX_INT_BIT_THRESHOLD = _MAX_INT_LIMIT.bit_length()
+_MAX_REASON_LEN = 512
+_MAX_PEM_HEADER_SCAN = 128
+_MAX_URL_DEPTH = 4
+_MAX_UNQUOTE_PASSES = 4
+
+_SHA256_RE = re.compile(r'[0-9a-f]{64}')
+_COMMIT_RE = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
+_TX_ID_RE = re.compile(r'[a-f0-9]{32}')
+_JSON_SCAN_RE = re.compile(r'["{}\[\]]|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null')
+_CTRL_OR_ESC_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]')
+_OSC_END_RE = re.compile(r'\x07|\x1b\\|\x9c')
+_ST_END_RE = re.compile(r'\x1b\\|\x9c')
+_PEM_LABEL_RE = re.compile(r'[A-Z0-9][A-Z0-9 _-]*')
+_AUTH_HEADER_RE = re.compile(
+    r'(?i)(\b(?:proxy-)?authorization["\']?\s*[:=]\s*)(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\r\n]+)'
+)
+_BARE_SECRET_KV_RE = re.compile(
+    r'(?i)([#?&;]\s*(?:id_token|access_token|refresh_token|security_token|session_token|'
+    r'auth_token|token|client_secret|secret|password|passwd|pwd|api_key|apikey|auth|'
+    r'sig|signature|code|jwt|bearer|credential|private_key|jsessionid|phpsessid|'
+    r'sessionid|session_id|session)\s*=)([^&#;\s"\']*)'
+)
+_KV_SPLIT_RE = re.compile(r'([&;])')
+
+_PEM_BEGIN = '-----BEGIN '
+_PEM_END = '-----END '
+_PEM_DASH = '-----'
+_SCHEME_CHARS = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-._')
+_URL_END_CHARS = frozenset(' \t\r\n"\'<>`')
+_TRAILING_PUNCT = frozenset(',;.!?)]}')
+_MACOS_ROOT_ALIASES = frozenset({'var', 'tmp', 'etc'})
+_SENSITIVE_KEY_WORDS = (
+    'token', 'secret', 'pass', 'pwd', 'key', 'auth', 'sig',
+    'session', 'cookie', 'jwt', 'bearer', 'cred', 'oauth',
+    'signature', 'sas', 'jsessionid', 'phpsessid',
+)
+_SENSITIVE_KEY_EXACT = frozenset({
+    'code', 'auth_code', 'authorization_code', 'access_code',
+    'sv', 'se', 'sp', 'sr', 'st', 'sid', 'pw',
+    'x-amz-security-token', 'x-amz-signature', 'x-amz-credential',
+})
+_DIR_OPEN_FLAGS = (
+    os.O_RDONLY
+    | os.O_DIRECTORY
+    | os.O_NOFOLLOW
+    | os.O_NONBLOCK
+    | getattr(os, 'O_CLOEXEC', 0)
+)
+_FILE_READ_FLAGS = (
+    os.O_RDONLY
+    | os.O_NOFOLLOW
+    | os.O_NONBLOCK
+    | getattr(os, 'O_CLOEXEC', 0)
+)
+_LOCK_OPEN_FLAGS = (
+    os.O_CREAT
+    | os.O_RDWR
+    | os.O_NOFOLLOW
+    | os.O_NONBLOCK
+    | getattr(os, 'O_CLOEXEC', 0)
+)
+
+
+def _has_control(value: str) -> bool:
+    return _CTRL_OR_ESC_RE.search(value) is not None
+
+
+def _strip_ansi_and_controls(text: str) -> str:
+    """Strip 7-bit/C1 ANSI escape sequences (nF range 0x20..0x2E) and C0/DEL/C1 controls."""
+    if _CTRL_OR_ESC_RE.search(text) is None:
+        return text
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    search = _CTRL_OR_ESC_RE.search
+    while pos < n:
+        match = search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        j = match.start()
+        if j > pos:
+            out.append(text[pos:j])
+        ch = text[j]
+        code = ord(ch)
+        if ch == '\x1b':
+            if j + 1 < n:
+                nxt = text[j + 1]
+                n_ord = ord(nxt)
+                if nxt == ']':
+                    end_m = _OSC_END_RE.search(text, j + 2)
+                    pos = n if end_m is None else end_m.end()
+                    continue
+                if nxt in 'PX^_':
+                    end_m = _ST_END_RE.search(text, j + 2)
+                    pos = n if end_m is None else end_m.end()
+                    continue
+                if nxt == '[':
+                    k = j + 2
+                    while k < n and 0x30 <= ord(text[k]) <= 0x3F:
+                        k += 1
+                    while k < n and 0x20 <= ord(text[k]) <= 0x2F:
+                        k += 1
+                    if k < n and 0x40 <= ord(text[k]) <= 0x7E:
+                        pos = k + 1
+                    else:
+                        pos = j + 1
+                    continue
+                if 0x20 <= n_ord <= 0x2E:
+                    k = j + 2
+                    while k < n and 0x20 <= ord(text[k]) <= 0x2E:
+                        k += 1
+                    if k < n and 0x30 <= ord(text[k]) <= 0x7E:
+                        pos = k + 1
+                    else:
+                        pos = j + 1
+                    continue
+                if 0x30 <= n_ord <= 0x7E:
+                    pos = j + 2
+                    continue
+            pos = j + 1
+        elif ch == '\x9d':
+            end_m = _OSC_END_RE.search(text, j + 1)
+            pos = n if end_m is None else end_m.end()
+        elif ch in '\x90\x98\x9e\x9f':
+            end_m = _ST_END_RE.search(text, j + 1)
+            pos = n if end_m is None else end_m.end()
+        elif ch == '\x9b':
+            k = j + 1
+            while k < n and 0x30 <= ord(text[k]) <= 0x3F:
+                k += 1
+            while k < n and 0x20 <= ord(text[k]) <= 0x2F:
+                k += 1
+            if k < n and 0x40 <= ord(text[k]) <= 0x7E:
+                pos = k + 1
+            else:
+                pos = j + 1
+        elif ch == '\r':
+            if j + 1 < n and text[j + 1] == '\n':
+                out.append('\n')
+                pos = j + 2
+            else:
+                out.append('\n')
+                pos = j + 1
+        elif ch == '\n' or ch == '\t':
+            out.append(ch)
+            pos = j + 1
+        elif code < 32 or 0x7F <= code <= 0x9F:
+            pos = j + 1
+        else:
+            out.append(ch)
+            pos = j + 1
+    return ''.join(out)
+
+
+def _scrub_pem(text: str) -> str:
+    """Redact PEM blocks in O(N) with header search bounded to 128 characters."""
+    if _PEM_BEGIN not in text:
+        return text
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        start = text.find(_PEM_BEGIN, pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        label_start = start + len(_PEM_BEGIN)
+        limit = min(n, start + _MAX_PEM_HEADER_SCAN)
+        end_hdr = text.find(_PEM_DASH, label_start, limit)
+        if end_hdr == -1:
+            out.append(text[pos:label_start])
+            pos = label_start
+            continue
+        label = text[label_start:end_hdr]
+        if not label or _PEM_LABEL_RE.fullmatch(label) is None:
+            out.append(text[pos:label_start])
+            pos = label_start
+            continue
+        hdr_end = end_hdr + len(_PEM_DASH)
+        end_marker = f'{_PEM_END}{label}{_PEM_DASH}'
+        end_pos = text.find(end_marker, hdr_end)
+        out.append(text[pos:start])
+        out.append('[REDACTED:pem]')
+        if end_pos == -1:
+            pos = n
+            break
+        pos = end_pos + len(end_marker)
+    return ''.join(out)
+
+
+def _scrub_auth_headers(text: str) -> str:
+    if 'authorization' not in text.lower():
+        return text
+    return _AUTH_HEADER_RE.sub(r'\1[REDACTED]', text)
+
+
+def _unquote_multi(text: str) -> tuple[str, bool]:
+    """Decode percent-encoding up to _MAX_UNQUOTE_PASSES; flag still-encoded tails."""
+    cur = text
+    for _ in range(_MAX_UNQUOTE_PASSES):
+        if '%' not in cur:
+            return cur, False
+        nxt = unquote(cur)
+        if nxt == cur:
+            return cur, False
+        cur = nxt
+    still_changing = '%' in cur and unquote(cur) != cur
+    return cur, still_changing
+
+
+def _is_sensitive_key(key: str) -> bool:
+    decoded, still_changing = _unquote_multi(key)
+    low = decoded.lower()
+    if still_changing or low in _SENSITIVE_KEY_EXACT:
+        return True
+    return any(word in low for word in _SENSITIVE_KEY_WORDS)
+
+
+def _scrub_bare_secrets(text: str) -> str:
+    if '=' not in text:
+        return text
+    return _BARE_SECRET_KV_RE.sub(r'\1[REDACTED]', text)
+
+
+def _scrub_payload_once(text: str, depth: int) -> str:
+    out = _scrub_pem(text)
+    out = _scrub_auth_headers(out)
+    out = _scrub_urls_once(out, depth)
+    out = _scrub_bare_secrets(out)
+    return out
+
+
+def _scrub_query_value(value: str, depth: int) -> str:
+    if not value:
+        return value
+    if depth >= _MAX_URL_DEPTH:
+        if '://' in value or '@' in value or '%' in value or _BARE_SECRET_KV_RE.search(value):
+            return '[REDACTED]'
+        return value
+    cur = _scrub_payload_once(value, depth + 1)
+    if '%' in cur:
+        decoded, still_changing = _unquote_multi(cur)
+        if decoded != cur:
+            scrubbed = _scrub_payload_once(decoded, depth + 1)
+            if scrubbed != decoded or still_changing:
+                return '[REDACTED]' if still_changing else scrubbed
+    return cur
+
+
+def _scrub_kv_string(raw: str, depth: int) -> str:
+    if not raw:
+        return raw
+    parts = _KV_SPLIT_RE.split(raw)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+            continue
+        if '=' in part:
+            key, val = part.split('=', 1)
+            if _is_sensitive_key(key):
+                out.append(f'{key}=[REDACTED]')
+            else:
+                out.append(f'{key}={_scrub_query_value(val, depth)}')
+        else:
+            out.append(_scrub_query_value(part, depth))
+    return ''.join(out)
+
+
+def _scrub_url_rest(rest: str, depth: int) -> str:
+    q_pos = rest.find('?')
+    h_pos = rest.find('#')
+    if q_pos == -1 and h_pos == -1:
+        qf_pos = len(rest)
+    elif q_pos == -1:
+        qf_pos = h_pos
+    elif h_pos == -1:
+        qf_pos = q_pos
+    else:
+        qf_pos = q_pos if q_pos < h_pos else h_pos
+    pre_qf = rest[:qf_pos]
+    if '@' in pre_qf:
+        at_pos = pre_qf.rfind('@')
+        pre_qf = '[REDACTED]@' + pre_qf[at_pos + 1:]
+    pre_qf = _scrub_bare_secrets(pre_qf)
+    if qf_pos == len(rest):
+        return pre_qf
+    tail = rest[qf_pos:]
+    if tail[0] == '?':
+        frag_pos = tail.find('#')
+        if frag_pos == -1:
+            return pre_qf + '?' + _scrub_kv_string(tail[1:], depth)
+        return (
+            pre_qf
+            + '?'
+            + _scrub_kv_string(tail[1:frag_pos], depth)
+            + '#'
+            + _scrub_kv_string(tail[frag_pos + 1:], depth)
+        )
+    return pre_qf + '#' + _scrub_kv_string(tail[1:], depth)
+
+
+def _scrub_urls_once(text: str, depth: int = 0) -> str:
+    """Scrub URL userinfo, sensitive query/fragment fields, and nested URLs in O(N)."""
+    if '://' not in text:
+        return text
+    if depth >= _MAX_URL_DEPTH:
+        return '[REDACTED:url]'
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        sep = text.find('://', pos)
+        if sep == -1:
+            out.append(text[pos:])
+            break
+        scheme_start = sep
+        while scheme_start > pos and text[scheme_start - 1] in _SCHEME_CHARS:
+            scheme_start -= 1
+        if scheme_start == sep or not text[scheme_start].isalpha():
+            out.append(text[pos:sep + 3])
+            pos = sep + 3
+            continue
+        url_end = sep + 3
+        while url_end < n and text[url_end] not in _URL_END_CHARS:
+            url_end += 1
+        trim_end = url_end
+        if trim_end > sep + 3 and text[trim_end - 1] in _TRAILING_PUNCT:
+            span = text[sep + 3:trim_end]
+            p_bal = span.count('(') - span.count(')')
+            b_bal = span.count('[') - span.count(']')
+            c_bal = span.count('{') - span.count('}')
+            while trim_end > sep + 3 and text[trim_end - 1] in _TRAILING_PUNCT:
+                ch = text[trim_end - 1]
+                if ch == ')':
+                    if p_bal >= 0:
+                        break
+                    p_bal += 1
+                elif ch == ']':
+                    if b_bal >= 0:
+                        break
+                    b_bal += 1
+                elif ch == '}':
+                    if c_bal >= 0:
+                        break
+                    c_bal += 1
+                trim_end -= 1
+        out.append(text[pos:scheme_start])
+        out.append(text[scheme_start:sep])
+        out.append('://')
+        out.append(_scrub_url_rest(text[sep + 3:trim_end], depth))
+        out.append(text[trim_end:url_end])
+        pos = url_end
+    return ''.join(out)
+
+
+def _sanitize_text(text: str, *, max_len: int | None = None) -> str:
+    """Sanitize untrusted error text in O(N) before surfacing or raising."""
+    if type(text) is not str:
+        return 'invalid_error_message'
+    out = _strip_ansi_and_controls(text)
+    out = _scrub_payload_once(out, 0)
+    if '%' in out:
+        decoded, still_changing = _unquote_multi(out)
+        if decoded != out:
+            scrubbed = _scrub_payload_once(decoded, 0)
+            if scrubbed != decoded or still_changing:
+                out = '[REDACTED]' if still_changing else scrubbed
+    if '\n' in out or '\r' in out or '\t' in out:
+        out = out.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ')
+    if _CTRL_OR_ESC_RE.search(out) is not None:
+        out = _CTRL_OR_ESC_RE.sub('', out)
+    if max_len is not None and len(out) > max_len:
+        out = out[:max_len]
+    return out
 
 
 class ContractError(ValueError):
     """Malformed input, invalid evidence, or corrupt journal; no implicit repair."""
 
+    def __init__(self, *args):
+        if args and type(args[0]) is str:
+            args = (_sanitize_text(args[0], max_len=_MAX_REASON_LEN),) + args[1:]
+        super().__init__(*args)
+
+
+def _check_json_tree(value) -> None:
+    """Iteratively validate exact JSON types, depth, nodes, int digits, cycles, and UTF-8."""
+    stack: list[tuple[object, int]] = [(value, 0)]
+    active: set[int] = set()
+    nodes = 0
+    while stack:
+        item, depth = stack.pop()
+        if depth < 0:
+            active.discard(-depth)
+            continue
+        nodes += 1
+        if nodes > _MAX_JSON_NODES:
+            raise ContractError('JSON too many nodes')
+        t = type(item)
+        if t is str:
+            try:
+                item.encode('utf-8')
+            except UnicodeEncodeError as e:
+                raise ContractError('not finite JSON') from e
+        elif t is int:
+            abs_v = -item if item < 0 else item
+            if abs_v.bit_length() >= _MAX_INT_BIT_THRESHOLD and abs_v >= _MAX_INT_LIMIT:
+                raise ContractError('JSON integer too large')
+        elif t is bool or item is None:
+            continue
+        elif t is float:
+            if not math.isfinite(item):
+                raise ContractError('not finite JSON')
+        elif t is list:
+            if depth >= _MAX_JSON_DEPTH:
+                raise ContractError('JSON nesting too deep')
+            oid = id(item)
+            if oid in active:
+                raise ContractError('cyclic JSON')
+            active.add(oid)
+            stack.append((None, -oid))
+            next_depth = depth + 1
+            for child in reversed(item):
+                stack.append((child, next_depth))
+        elif t is dict:
+            if depth >= _MAX_JSON_DEPTH:
+                raise ContractError('JSON nesting too deep')
+            oid = id(item)
+            if oid in active:
+                raise ContractError('cyclic JSON')
+            active.add(oid)
+            stack.append((None, -oid))
+            next_depth = depth + 1
+            for k, v in item.items():
+                if type(k) is not str:
+                    raise ContractError('not finite JSON')
+                try:
+                    k.encode('utf-8')
+                except UnicodeEncodeError as e:
+                    raise ContractError('not finite JSON') from e
+                stack.append((v, next_depth))
+        else:
+            raise ContractError('not finite JSON')
+
 
 def canonical(value) -> bytes:
     """Version-1 canonical JSON: exact JSON types, sorted keys, UTF-8, no NaN."""
-    def check(v):
-        if type(v) in (str, int, bool, type(None)):
-            return
-        if type(v) is float and math.isfinite(v):
-            return
-        if type(v) is list:
-            for item in v:
-                check(item)
-            return
-        if type(v) is dict and all(type(k) is str for k in v):
-            for item in v.values():
-                check(item)
-            return
-        raise ContractError('not finite JSON')
     try:
-        check(value)
-        return json.dumps(value, sort_keys=True, separators=(',', ':'),
-                          ensure_ascii=False, allow_nan=False).encode('utf-8')
+        _check_json_tree(value)
+        encoded = json.dumps(value, sort_keys=True, separators=(',', ':'),
+                             ensure_ascii=False, allow_nan=False).encode('utf-8')
+    except ContractError:
+        raise
     except (ValueError, TypeError, UnicodeError, RecursionError) as e:
         raise ContractError('not finite JSON') from e
+    if len(encoded) > _MAX_JSON_BYTES:
+        raise ContractError('JSON exceeds maximum size')
+    return encoded
 
 
 def digest(value) -> str:
     return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def _precheck_json(data: str) -> None:
+    """Enforce byte, UTF-8/surrogate, depth, node, and integer-digit caps before json.loads."""
+    if type(data) is not str:
+        raise ContractError('invalid JSON')
+    if len(data) > _MAX_JSON_BYTES:
+        raise ContractError('JSON exceeds maximum size')
+    try:
+        raw = data.encode('utf-8')
+    except UnicodeEncodeError as e:
+        raise ContractError('invalid JSON') from e
+    if len(raw) > _MAX_JSON_BYTES:
+        raise ContractError('JSON exceeds maximum size')
+    n = len(data)
+    pos = 0
+    depth = 0
+    nodes = 0
+    scan = _JSON_SCAN_RE.search
+    while pos < n:
+        match = scan(data, pos)
+        if match is None:
+            break
+        tok = match.group(0)
+        ch = tok[0]
+        if ch == '"':
+            start = match.end()
+            j = data.find('"', start)
+            while j != -1:
+                backslashes = 0
+                k = j - 1
+                while k >= start and data[k] == '\\':
+                    backslashes += 1
+                    k -= 1
+                if backslashes % 2 == 0:
+                    break
+                j = data.find('"', j + 1)
+            if j == -1:
+                raise ContractError('invalid JSON')
+            nodes += 1
+            pos = j + 1
+        elif ch == '{' or ch == '[':
+            depth += 1
+            if depth > _MAX_JSON_DEPTH:
+                raise ContractError('JSON nesting too deep')
+            nodes += 1
+            pos = match.end()
+        elif ch == '}' or ch == ']':
+            depth -= 1
+            if depth < 0:
+                raise ContractError('invalid JSON')
+            pos = match.end()
+        else:
+            if ch <= '9' and len(tok) > _MAX_INT_DIGITS:
+                raise ContractError('JSON integer too large')
+            nodes += 1
+            pos = match.end()
+        if nodes > _MAX_JSON_NODES:
+            raise ContractError('JSON too many nodes')
+    if depth != 0:
+        raise ContractError('invalid JSON')
+
+
+def _reject_constant(_token: str):
+    raise ContractError('non-finite JSON')
+
+
+def _parse_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ContractError('non-finite JSON')
+    return val
+
+
+def _parse_int(token: str) -> int:
+    digits = token[1:] if token.startswith('-') else token
+    if len(digits) > _MAX_INT_DIGITS:
+        raise ContractError('JSON integer too large')
+    return int(token)
 
 
 def parse(data: str) -> object:
@@ -52,15 +578,24 @@ def parse(data: str) -> object:
     def pairs(items):
         result = {}
         for key, value in items:
-            if key in result:
+            if type(key) is not str or key in result:
                 raise ContractError('duplicate key')
             result[key] = value
         return result
+    _precheck_json(data)
     try:
-        result = json.loads(data, object_pairs_hook=pairs)
+        result = json.loads(
+            data,
+            object_pairs_hook=pairs,
+            parse_constant=_reject_constant,
+            parse_float=_parse_float,
+            parse_int=_parse_int,
+        )
         canonical(result)
         return result
-    except (ValueError, TypeError, RecursionError) as e:
+    except ContractError:
+        raise
+    except (ValueError, TypeError, UnicodeError, RecursionError) as e:
         raise ContractError('invalid JSON') from e
 
 
@@ -70,6 +605,16 @@ FIELDS = {'schema_version', 'component', 'upstream_commit', 'fork_commit',
           'policy_digest', 'feature_contract_digest', 'authority', 'evaluator'}
 
 
+def _nonempty_clean_str(value) -> bool:
+    if type(value) is not str or not value or not value.strip() or _has_control(value):
+        return False
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _expected(expected, policy):
     canonical(expected)
     canonical(policy)
@@ -77,26 +622,38 @@ def _expected(expected, policy):
         raise ContractError('expected bindings must be complete')
     if type(expected['schema_version']) is not int or expected['schema_version'] != 1:
         raise ContractError('unsupported schema')
-    if type(policy) is not dict or not isinstance(policy.get('features'), dict) or not policy['features']:
+    if type(policy) is not dict:
         raise ContractError('trusted feature contract required')
-    if any(not isinstance(k, str) or not k or not v for k, v in policy['features'].items()):
+    features = policy.get('features')
+    if type(features) is not dict or not features:
+        raise ContractError('trusted feature contract required')
+    if any(not _nonempty_clean_str(k) or not v for k, v in features.items()):
         raise ContractError('empty feature contract')
-    if expected['policy_digest'] != digest(policy) or expected['feature_contract_digest'] != digest(policy['features']):
+    if 'compatibility_group' in policy and not _identity(policy['compatibility_group']):
+        raise ContractError('invalid compatibility group')
+    if expected['policy_digest'] != digest(policy) or expected['feature_contract_digest'] != digest(features):
         raise ContractError('trusted policy binding mismatch')
     for key in FIELDS - {'schema_version', 'dependencies', 'applied_patches'}:
-        if type(expected[key]) is not str or not expected[key]:
+        if not _nonempty_clean_str(expected[key]):
             raise ContractError('empty binding: ' + key)
     for key in ('upstream_commit', 'fork_commit'):
-        if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', expected[key]):
+        if _COMMIT_RE.fullmatch(expected[key]) is None:
             raise ContractError('invalid commit')
     deps = expected['dependencies']
-    if type(deps) is not dict or any(not k or type(v) is not str or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', v) for k, v in deps.items()):
+    if type(deps) is not dict or any(
+        not _nonempty_clean_str(k) or type(v) is not str or _COMMIT_RE.fullmatch(v) is None
+        for k, v in deps.items()
+    ):
         raise ContractError('invalid dependencies')
     patches = expected['applied_patches']
-    if type(patches) is not list or any(type(p) is not str or not p for p in patches) or len(set(patches)) != len(patches):
+    if (
+        type(patches) is not list
+        or any(not _nonempty_clean_str(p) for p in patches)
+        or len(set(patches)) != len(patches)
+    ):
         raise ContractError('invalid patch identities')
     for key in ('artifact_sha256', 'policy_digest', 'patch_manifest_digest', 'feature_contract_digest'):
-        if not re.fullmatch('[0-9a-f]{64}', expected[key]):
+        if _SHA256_RE.fullmatch(expected[key]) is None:
             raise ContractError('invalid digest')
 
 
@@ -117,13 +674,19 @@ class Receipt:
 def make_receipt(bindings: dict, policy: dict, results: dict) -> Receipt:
     """Evaluator-side encoding only; does NOT authenticate results."""
     _expected(bindings, policy)
+    if type(results) is not dict:
+        raise ContractError('results must be a mapping')
     return Receipt(canonical({'bindings': bindings, 'results': results}))
 
 
 def validate(receipt: Receipt, expected: dict, policy: dict, *,
              artifact: bytes | None = None, artifact_digest: str | None = None) -> None:
     """Pure exact binding check. Caller must separately authenticate CI evidence."""
+    if type(receipt) is not Receipt:
+        raise ContractError('receipt required')
     _expected(expected, policy)
+    if len(receipt.encoded) > _MAX_RECEIPT_BYTES:
+        raise ContractError('JSON exceeds maximum size')
     try:
         record = parse(receipt.encoded.decode('utf-8'))
     except UnicodeError as e:
@@ -138,9 +701,15 @@ def validate(receipt: Receipt, expected: dict, policy: dict, *,
         raise ContractError('feature evidence mismatch')
     if artifact is None and artifact_digest is None:
         raise ContractError('artifact evidence required')
+    if artifact is not None and type(artifact) is not bytes:
+        raise ContractError('artifact must be immutable bytes')
     if artifact is not None and hashlib.sha256(artifact).hexdigest() != expected['artifact_sha256']:
         raise ContractError('artifact mismatch')
-    if artifact_digest is not None and artifact_digest != expected['artifact_sha256']:
+    if artifact_digest is not None and (
+        type(artifact_digest) is not str
+        or _SHA256_RE.fullmatch(artifact_digest) is None
+        or artifact_digest != expected['artifact_sha256']
+    ):
         raise ContractError('artifact digest mismatch')
 
 
@@ -213,11 +782,110 @@ class Adapters:
     reuse: Callable | None = None
 
 
-def _identity(value):
-    return type(value) is str and 0 < len(value) <= 1024 and not any(ord(c) < 32 for c in value)
+def _identity(value) -> bool:
+    return type(value) is str and len(value) <= 1024 and _nonempty_clean_str(value)
+
+
+def _validate_group(group) -> str:
+    if (
+        not _identity(group)
+        or group in {'.', '..'}
+        or '..' in group
+        or '/' in group
+        or '\\' in group
+        or any(ch.isspace() for ch in group)
+    ):
+        raise ContractError('invalid compatibility group')
+    return group
+
+
+def _validate_directory(directory) -> Path:
+    # Require an explicit non-tilde path; never call expanduser or fall back to HOME.
+    if directory is None or type(directory) is bytes:
+        raise ContractError('invalid journal directory')
+    try:
+        raw = os.fspath(directory)
+    except (TypeError, ValueError) as e:
+        raise ContractError('invalid journal directory') from e
+    if not _nonempty_clean_str(raw):
+        raise ContractError('invalid journal directory')
+    if raw.startswith('~'):
+        raise ContractError('unexpanded tilde in journal directory')
+    path = Path(raw)
+    if '..' in path.parts:
+        raise ContractError('unsafe journal directory')
+    return Path(os.path.abspath(raw))
+
+
+def _check_root_alias_dir(fd: int) -> None:
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (
+        (st.st_mode & 0o022) and not (st.st_mode & stat.S_ISVTX)
+    ):
+        raise ContractError('unsafe journal path')
+
+
+def _open_macos_root_alias(root_fd: int, part: str, flags: int) -> int:
+    link_st = os.stat(part, dir_fd=root_fd, follow_symlinks=False)
+    if not stat.S_ISLNK(link_st.st_mode) or link_st.st_uid != 0:
+        raise ContractError('unsafe journal path')
+    target = os.readlink(part, dir_fd=root_fd)
+    if target not in (f'private/{part}', f'/private/{part}'):
+        raise ContractError('unsafe journal path')
+    priv_fd = os.open('private', flags, dir_fd=root_fd)
+    try:
+        _check_root_alias_dir(priv_fd)
+        next_fd = os.open(part, flags, dir_fd=priv_fd)
+    finally:
+        os.close(priv_fd)
+    try:
+        _check_root_alias_dir(next_fd)
+    except Exception:
+        os.close(next_fd)
+        raise
+    return next_fd
+
+
+def _open_dir_nofollow(directory: Path, *, create: bool = False) -> int:
+    if not directory.is_absolute() or '..' in directory.parts:
+        raise ContractError('unsafe journal path')
+    parts = [p for p in directory.parts[1:] if p and p != '.']
+    cur_fd = os.open('/', _DIR_OPEN_FLAGS)
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                else:
+                    os.fsync(cur_fd)
+                next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
+            except OSError as exc:
+                if (
+                    sys.platform == 'darwin'
+                    and idx == 0
+                    and exc.errno == errno.ELOOP
+                    and part in _MACOS_ROOT_ALIASES
+                ):
+                    next_fd = _open_macos_root_alias(cur_fd, part, _DIR_OPEN_FLAGS)
+                else:
+                    raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
 
 
 def _context(value):
+    if type(value) is not dict:
+        raise ContractError('invalid transaction context')
     try:
         c = TransactionContext(**value)
     except (TypeError, ValueError) as error:
@@ -228,13 +896,16 @@ def _context(value):
             (c.baseline is not None and not _identity(c.baseline)) or
             type(c.cas_generation) is not int or c.cas_generation < 0 or
             type(c.generation) is not int or c.generation != c.cas_generation + 1 or
-            type(c.transaction_id) is not str or not re.fullmatch('[a-f0-9]{32}', c.transaction_id) or
-            type(c.rule_digest) is not str or not re.fullmatch('[a-f0-9]{64}', c.rule_digest)):
+            type(c.transaction_id) is not str or _TX_ID_RE.fullmatch(c.transaction_id) is None or
+            type(c.rule_digest) is not str or _SHA256_RE.fullmatch(c.rule_digest) is None):
         raise ContractError('invalid transaction context')
+    _validate_group(c.group)
     return c
 
 
 def _reservation(value):
+    if type(value) is not dict:
+        raise ContractError('invalid reservation intent')
     try:
         r = ReservationIntent(**value)
     except (TypeError, ValueError) as error:
@@ -253,22 +924,119 @@ class Journal:
                               'preflight', 'stage', 'activate', 'verify', 'recover', 'recovery_required', 'known_failed_held'}
 
     def __init__(self, directory: Path, group: str):
-        self.directory = Path(directory)
-        self.group = group
+        self.directory = _validate_directory(directory)
+        self.group = _validate_group(group)
         self.path = self.directory / (digest(group) + '.json')
+
+    def _entry_parts(self, suffix: str | None = None) -> tuple[Path, str]:
+        path = self.path if suffix is None else self.path.with_suffix(suffix)
+        name = path.name
+        if not name or name in {'.', '..'} or '/' in name or '\\' in name or _has_control(name):
+            raise ContractError('unsafe journal path')
+        return _validate_directory(path.parent), name
 
     @contextmanager
     def locked(self):
-        self.directory.mkdir(parents=True, exist_ok=True)
-        with self.path.with_suffix('.lock').open('a+b') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
+        directory, lock_name = self._entry_parts('.lock')
+        try:
+            dir_fd = _open_dir_nofollow(directory, create=True)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ContractError('unsafe journal path') from exc
+            raise
+        lock_fd = -1
+        try:
+            try:
+                lock_fd = os.open(lock_name, _LOCK_OPEN_FLAGS, 0o600, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ContractError('unsafe journal lock') from exc
+                raise
+            st = os.fstat(lock_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ContractError('unsafe journal lock')
+            if (st.st_mode & 0o777) != 0o600 and st.st_uid == os.geteuid():
+                os.fchmod(lock_fd, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            if lock_fd >= 0:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+            os.close(dir_fd)
+
+    def _exists_nofollow(self) -> bool:
+        directory, file_name = self._entry_parts()
+        try:
+            dir_fd = _open_dir_nofollow(directory, create=False)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ContractError('unsafe journal path') from exc
+            raise
+        try:
+            os.stat(file_name, dir_fd=dir_fd, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+        finally:
+            os.close(dir_fd)
 
     def read(self):
-        if not self.path.exists():
-            raise ContractError('journal not enrolled')
-        row = parse(self.path.read_text())
-        if type(row) is not dict or row.get('group') != self.group:
+        directory, file_name = self._entry_parts()
+        try:
+            dir_fd = _open_dir_nofollow(directory, create=False)
+        except FileNotFoundError as exc:
+            raise ContractError('journal not enrolled') from exc
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ContractError('unsafe journal path') from exc
+            raise
+        try:
+            try:
+                fd = os.open(file_name, _FILE_READ_FLAGS, dir_fd=dir_fd)
+            except FileNotFoundError as exc:
+                raise ContractError('journal not enrolled') from exc
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ContractError('unsafe journal file') from exc
+                raise
+            try:
+                before = os.fstat(fd)
+                if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                    raise ContractError('unsafe journal file')
+                if before.st_size > _MAX_JOURNAL_BYTES:
+                    raise ContractError('journal exceeds maximum size')
+                chunks = bytearray()
+                remaining = _MAX_JOURNAL_BYTES + 1
+                while remaining > 0:
+                    chunk = os.read(fd, min(65536, remaining))
+                    if not chunk:
+                        break
+                    chunks.extend(chunk)
+                    remaining -= len(chunk)
+                if len(chunks) > _MAX_JOURNAL_BYTES:
+                    raise ContractError('journal exceeds maximum size')
+                raw = bytes(chunks)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dir_fd)
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeError as exc:
+            raise ContractError('invalid journal UTF-8') from exc
+        row = parse(text)
+        if type(row) is not dict or type(row.get('group')) is not str or row.get('group') != self.group:
             raise ContractError('incompatible group')
         if set(row) != {'schema_version', 'group', 'generation', 'verified', 'baseline',
                         'state', 'candidate', 'transaction', 'promotion_hold'} or type(row['schema_version']) is not int or row['schema_version'] != 2:
@@ -305,7 +1073,8 @@ class Journal:
                         ore.daemon_incarnation != r.daemon_incarnation or ore.plugin_generation > r.plugin_generation):
                     raise ContractError('inconsistent reservation origin')
                 if oc.generation == c.generation:
-                    if oc != c: raise ContractError('changed original transaction')
+                    if oc != c:
+                        raise ContractError('changed original transaction')
                 elif c.kind != ('reconcile' if oc.kind == 'deploy' else oc.kind) or c.target != (oc.verified if oc.kind == 'deploy' else oc.target):
                     raise ContractError('changed original recovery direction')
             elif row['state'] == 'known_failed_held':
@@ -328,27 +1097,72 @@ class Journal:
 
     def write(self, row):
         data = canonical(row)
-        fd, name = tempfile.mkstemp(dir=self.directory, prefix='.transaction-')
+        if len(data) > _MAX_JOURNAL_BYTES:
+            raise ContractError('journal exceeds maximum size')
+        directory, file_name = self._entry_parts()
         try:
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(name, self.path)
-            directory_fd = os.open(self.directory, os.O_RDONLY)
+            dir_fd = _open_dir_nofollow(directory, create=False)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ContractError('unsafe journal path') from exc
+            raise
+        name = None
+        tmp_name = None
+        verified_tmp = False
+        replaced = False
+        try:
+            fd, name = tempfile.mkstemp(dir=directory, prefix='.transaction-')
+            tmp_name = os.path.basename(name)
             try:
-                os.fsync(directory_fd)
+                tmp_st = os.fstat(fd)
+                created = os.stat(tmp_name, dir_fd=dir_fd, follow_symlinks=False)
+                if (
+                    not stat.S_ISREG(created.st_mode)
+                    or created.st_dev != tmp_st.st_dev
+                    or created.st_ino != tmp_st.st_ino
+                ):
+                    raise ContractError('unsafe journal temp file')
+                verified_tmp = True
+                os.fchmod(fd, 0o600)
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    count = os.write(fd, view[written:])
+                    if count <= 0:
+                        raise OSError(errno.EIO, 'short journal write')
+                    written += count
+                os.fsync(fd)
             finally:
-                os.close(directory_fd)
+                os.close(fd)
+            if os.replace in os.supports_dir_fd:
+                os.replace(tmp_name, file_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            else:
+                os.replace(name, directory / file_name)
+            replaced = True
+            os.fsync(dir_fd)
         finally:
-            if os.path.exists(name):
-                os.unlink(name)
+            if verified_tmp and not replaced and tmp_name is not None:
+                try:
+                    if os.unlink in os.supports_dir_fd:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    elif name is not None:
+                        os.unlink(name)
+                except OSError:
+                    pass
+            os.close(dir_fd)
 
     def enroll(self, verified: str, adapters: Adapters):
         with self.locked():
-            if self.path.exists():
+            if self._exists_nofollow():
                 raise ContractError('already enrolled')
-            if not _identity(verified) or adapters.authority('enroll', verified) is not True or adapters.observe() != verified or adapters.retained(verified) is not True:
+            observed = adapters.observe()
+            if (
+                not _identity(verified)
+                or adapters.authority('enroll', verified) is not True
+                or type(observed) is not str
+                or observed != verified
+                or adapters.retained(verified) is not True
+            ):
                 raise ContractError('enrollment evidence missing')
             self.write({'schema_version': 2, 'group': self.group, 'generation': 0,
                         'verified': verified, 'baseline': None, 'state': 'runtime_verified',
@@ -363,7 +1177,7 @@ class Journal:
     @staticmethod
     def _hooks(adapters, rule_digest):
         return (all(callable(f) for f in (adapters.prepare, adapters.reserve, adapters.finish)) and
-                type(rule_digest) is str and re.fullmatch('[a-f0-9]{64}', rule_digest) is not None)
+                type(rule_digest) is str and _SHA256_RE.fullmatch(rule_digest) is not None)
 
     def _begin(self, row, adapters, context, policy=None):
         """Plan is read-only. No BEGIN until its exact nonsecret intent is durable."""
@@ -424,13 +1238,15 @@ class Journal:
 
     def _reuse(self, row, adapters, context):
         """No BEGIN, token reconstruction or fallback on any same-held failure."""
-        if not callable(adapters.reuse): raise ContractError('same_held_reuse_required')
+        if not callable(adapters.reuse):
+            raise ContractError('same_held_reuse_required')
         origin = row['transaction']['origin']
         original_context = _context(origin['context'])
         original_intent = _reservation(origin['reservation'])
         current = _reservation(row['transaction']['reservation'])
         intent = adapters.prepare(context)
-        if type(intent) is not ReservationIntent: raise ContractError('reservation plan required')
+        if type(intent) is not ReservationIntent:
+            raise ContractError('reservation plan required')
         _reservation(asdict(intent))
         if (intent != current or intent.native_generation != original_intent.native_generation or
                 intent.server_id != original_intent.server_id or intent.daemon_incarnation != original_intent.daemon_incarnation):
@@ -453,8 +1269,10 @@ class Journal:
     def _release(self, row, adapters, context):
         intent = _reservation(row['transaction']['reservation'])
         # No unauthorized release after verification waits; this state never rolls back.
+        observed = adapters.observe()
         if (adapters.authority('verify', context.target) is not True or
-                adapters.retained(context.target) is not True or adapters.observe() != context.target or
+                adapters.retained(context.target) is not True or
+                type(observed) is not str or observed != context.target or
                 adapters.verify(context.target) is not True or
                 adapters.authority('verify', context.target) is not True):
             return Result('hold', 'verified_release_not_authorized', row['generation'])
@@ -478,18 +1296,28 @@ class Journal:
                rule_digest: str | None = None) -> Result:
         if type(artifact) is not bytes:
             raise ContractError('artifact must be immutable bytes')
+        if type(dry_run) is not bool:
+            raise ContractError('invalid dry_run flag')
         policy = parse(canonical(policy).decode('utf-8'))
         expected = parse(canonical(expected).decode('utf-8'))
         validate(receipt, expected, policy, artifact=artifact)
-        if policy.get('compatibility_group') != self.group:
+        if type(policy.get('compatibility_group')) is not str or policy.get('compatibility_group') != self.group:
             raise ContractError('incompatible candidate group')
         target = receipt.sha256
         if dry_run:
+            if type(generation) is not int or generation < 0:
+                raise ContractError('invalid generation')
             return Result('dry_run', 'no callbacks or filesystem changes', generation)
         with self.locked():
             row = self.read()
             def result(status, reason): return Result(status, reason, row['generation'])
-            if type(generation) is not int or generation < 0 or row['generation'] != generation or row['verified'] != previous:
+            if (
+                type(generation) is not int
+                or generation < 0
+                or row['generation'] != generation
+                or type(previous) is not str
+                or row['verified'] != previous
+            ):
                 return result('hold', 'stale_job')
             if row['state'] != 'runtime_verified':
                 adapters.observe()
@@ -498,21 +1326,31 @@ class Journal:
                 return result('hold', 'promotion_hold')
             if target == previous:
                 return result('hold', 'already_verified')
-            if adapters.observe() != previous:
+            observed = adapters.observe()
+            if type(observed) is not str or observed != previous:
                 return result('recovery_required', 'runtime_drift')
-            if migration != 'binary_only': return result('hold', 'unsafe_migration')
-            if adapters.authenticate(receipt) is not True: return result('hold', 'unauthenticated_evidence')
-            if not self._hooks(adapters, rule_digest): return result('hold', 'reservation_required')
-            if adapters.retained(previous) is not True: return result('hold', 'recovery_artifact_missing')
+            if type(migration) is not str or migration != 'binary_only':
+                return result('hold', 'unsafe_migration')
+            if adapters.authenticate(receipt) is not True:
+                return result('hold', 'unauthenticated_evidence')
+            if not self._hooks(adapters, rule_digest):
+                return result('hold', 'reservation_required')
+            if adapters.retained(previous) is not True:
+                return result('hold', 'recovery_artifact_missing')
             context = self._new_context(row, 'deploy', target, rule_digest)
             # prepare binds callbacks to the actual locked context, before authority checks.
             try:
                 # Initial authority checks happen inside _begin's read-only prepare binding.
                 started = self._begin(row, adapters, context, policy)
             except Exception as error:  # noqa: BLE001 - adapter or journal failure holds with a bounded reason (fails closed)
-                return result('hold' if row['state'] == 'runtime_verified' else 'recovery_required', str(error) if isinstance(error, ContractError) else 'reservation_prepare_failed')
-            if started is None: return result('recovery_required', 'reservation_unknown')
-            if started is False: return result('hold', 'busy')
+                return result(
+                    'hold' if row['state'] == 'runtime_verified' else 'recovery_required',
+                    _sanitize_text(str(error), max_len=_MAX_REASON_LEN) if isinstance(error, ContractError) else 'reservation_prepare_failed',
+                )
+            if started is None:
+                return result('recovery_required', 'reservation_unknown')
+            if started is False:
+                return result('hold', 'busy')
             native_started = False
             try:
                 for operation in ('preflight', 'stage', 'activate', 'verify'):
@@ -520,26 +1358,35 @@ class Journal:
                         raise ContractError('authority_revoked')
                     if canonical(adapters.policy()) != canonical(policy):
                         raise ContractError('policy_changed')
-                    if operation == 'activate' and (adapters.observe() != previous or adapters.retained(previous) is not True):
-                        raise ContractError('activation_precondition_changed')
+                    if operation == 'activate':
+                        pre_obs = adapters.observe()
+                        if type(pre_obs) is not str or pre_obs != previous or adapters.retained(previous) is not True:
+                            raise ContractError('activation_precondition_changed')
                     row['state'] = operation
                     self.write(row)
-                    if operation == 'stage': adapters.stage(target, artifact)
+                    if operation == 'stage':
+                        adapters.stage(target, artifact)
                     elif operation == 'activate':
                         native_started = True
                         outcome = adapters.activate(target)
-                        if type(outcome) is KnownFailedHeld: return self._known_failed(row, outcome)
-                        if outcome is not None: raise ContractError('unconfirmed native outcome')
+                        if type(outcome) is KnownFailedHeld:
+                            return self._known_failed(row, outcome)
+                        if outcome is not None:
+                            raise ContractError('unconfirmed native outcome')
                     elif getattr(adapters, operation)(target) is not True:
                         raise ContractError(operation + ' refused')
-                if adapters.authority('verify', target) is not True or adapters.observe() != target or adapters.retained(target) is not True:
+                post_obs = adapters.observe()
+                if adapters.authority('verify', target) is not True or type(post_obs) is not str or post_obs != target or adapters.retained(target) is not True:
                     raise ContractError('runtime or retained artifact mismatch')
                 committed = dict(row, state='verified_held', verified=target, baseline=previous)
                 self.write(committed)
             except Exception as error:  # noqa: BLE001 - adapter or journal failure journals recovery_required with a bounded reason (fails closed)
                 row['state'] = 'reservation_unknown' if native_started else 'recovery_required'
                 self.write(row)
-                return result('recovery_required', str(error) if isinstance(error, ContractError) else 'callback_or_journal_failure')
+                return result(
+                    'recovery_required',
+                    _sanitize_text(str(error), max_len=_MAX_REASON_LEN) if isinstance(error, ContractError) else 'callback_or_journal_failure',
+                )
             return self._release(committed, adapters, context)
 
     def recover(self, adapters: Adapters, *, generation: int, rollback_target: str | None = None,
@@ -547,21 +1394,26 @@ class Journal:
         with self.locked():
             row = self.read()
             def result(status, reason): return Result(status, reason, row['generation'])
-            if type(generation) is not int or generation < 0 or row['generation'] != generation: return result('hold', 'stale_job')
-            if row['state'] in self.RELEASE_STATES: return result('hold', 'release_reconciliation_required')
-            if row['state'] in {'reservation_intent', 'reservation_unknown', 'activate', 'verify', 'recover'}: return result('hold', 'reservation_unknown')
+            if type(generation) is not int or generation < 0 or row['generation'] != generation:
+                return result('hold', 'stale_job')
+            if row['state'] in self.RELEASE_STATES:
+                return result('hold', 'release_reconciliation_required')
+            if row['state'] in {'reservation_intent', 'reservation_unknown', 'activate', 'verify', 'recover'}:
+                return result('hold', 'reservation_unknown')
             if row['state'] == 'runtime_verified':
-                if rollback_target is None: return result('hold', 'no_unfinished_transaction')
-                if row['baseline'] is None or rollback_target != row['baseline']:
+                if rollback_target is None:
+                    return result('hold', 'no_unfinished_transaction')
+                if type(rollback_target) is not str or row['baseline'] is None or rollback_target != row['baseline']:
                     return result('hold', 'rollback_target_not_baseline')
                 kind, target = 'verified-rollback', rollback_target
             else:
                 old = _context(row['transaction']['context'])
                 kind = old.kind if old.kind != 'deploy' else 'reconcile'
                 target = old.target if old.kind != 'deploy' else old.verified
-                if rollback_target is not None and rollback_target != target:
+                if rollback_target is not None and (type(rollback_target) is not str or rollback_target != target):
                     return result('hold', 'recovery_direction_conflict')
-            if not self._hooks(adapters, rule_digest): return result('hold', 'recovery_not_authorized_or_available')
+            if not self._hooks(adapters, rule_digest):
+                return result('hold', 'recovery_not_authorized_or_available')
             context = self._new_context(row, kind, target, rule_digest)
             same_held = row['state'] == 'known_failed_held'
             if 'origin' in (row['transaction'] or {}) and not same_held:
@@ -569,9 +1421,14 @@ class Journal:
             try:
                 started = self._reuse(row, adapters, context) if same_held else self._begin(row, adapters, context)
             except Exception as error:  # noqa: BLE001 - adapter or journal failure holds with a bounded reason (fails closed)
-                return result('hold', str(error) if isinstance(error, ContractError) else 'reservation_prepare_failed')
-            if started is None: return result('recovery_required', 'reservation_unknown')
-            if started is False: return result('hold', 'busy')
+                return result(
+                    'hold',
+                    _sanitize_text(str(error), max_len=_MAX_REASON_LEN) if isinstance(error, ContractError) else 'reservation_prepare_failed',
+                )
+            if started is None:
+                return result('recovery_required', 'reservation_unknown')
+            if started is False:
+                return result('hold', 'busy')
             try:
                 adapters.observe()
                 if any(adapters.authority(op, target) is not True for op in ('recover', 'verify')) or adapters.retained(target) is not True:
@@ -579,9 +1436,19 @@ class Journal:
                 row['state'] = 'recover'
                 self.write(row)
                 outcome = adapters.recover(target)
-                if type(outcome) is KnownFailedHeld: return self._known_failed(row, outcome)
-                if outcome is not None: raise ContractError('unconfirmed native outcome')
-                if adapters.authority('verify', target) is not True or adapters.authority('recover', target) is not True or adapters.observe() != target or adapters.retained(target) is not True or adapters.verify(target) is not True:
+                if type(outcome) is KnownFailedHeld:
+                    return self._known_failed(row, outcome)
+                if outcome is not None:
+                    raise ContractError('unconfirmed native outcome')
+                observed = adapters.observe()
+                if (
+                    adapters.authority('verify', target) is not True
+                    or adapters.authority('recover', target) is not True
+                    or type(observed) is not str
+                    or observed != target
+                    or adapters.retained(target) is not True
+                    or adapters.verify(target) is not True
+                ):
                     raise ContractError('recovery verification failed')
                 committed = dict(row, state='verified_held', verified=target,
                                  baseline=None if kind == 'verified-rollback' else row['baseline'],
@@ -597,16 +1464,31 @@ class Journal:
         """Clear rollback promotion hold only under a distinct current explicit grant."""
         with self.locked():
             row = self.read()
-            if type(generation) is not int or generation < 0 or row['generation'] != generation: return Result('hold', 'stale_job', row['generation'])
+            if type(generation) is not int or generation < 0 or row['generation'] != generation:
+                return Result('hold', 'stale_job', row['generation'])
             if row['state'] != 'runtime_verified' or not row['promotion_hold']:
                 return Result('hold', 'resume_not_available', row['generation'])
             try:
                 c = self._new_context(row, 'resume', row['verified'], rule_digest)
-                if not callable(adapters.prepare): raise ContractError('context binding required')
+                if not callable(adapters.prepare):
+                    raise ContractError('context binding required')
                 adapters.prepare(c)  # read-only, never reserve/END
-                if any(adapters.authority(op, c.target) is not True for op in ('resume', 'verify')) or adapters.retained(c.target) is not True or adapters.observe() != c.target or adapters.verify(c.target) is not True:
+                obs1 = adapters.observe()
+                if (
+                    any(adapters.authority(op, c.target) is not True for op in ('resume', 'verify'))
+                    or adapters.retained(c.target) is not True
+                    or type(obs1) is not str
+                    or obs1 != c.target
+                    or adapters.verify(c.target) is not True
+                ):
                     raise ContractError('resume not authorized')
-                if any(adapters.authority(op, c.target) is not True for op in ('resume', 'verify')) or adapters.retained(c.target) is not True or adapters.observe() != c.target:
+                obs2 = adapters.observe()
+                if (
+                    any(adapters.authority(op, c.target) is not True for op in ('resume', 'verify'))
+                    or adapters.retained(c.target) is not True
+                    or type(obs2) is not str
+                    or obs2 != c.target
+                ):
                     raise ContractError('resume revoked')
             except Exception:  # noqa: BLE001 - adapter callbacks are untrusted: any failure denies the resume (fails closed)
                 return Result('hold', 'resume_not_authorized', row['generation'])
@@ -620,8 +1502,10 @@ class Journal:
         with self.locked():
             row = self.read()
             def result(status, reason): return Result(status, reason, row['generation'])
-            if type(generation) is not int or generation < 0 or row['generation'] != generation: return result('hold', 'stale_job')
-            if row['state'] not in self.RELEASE_STATES: return result('hold', 'no_release_intent')
+            if type(generation) is not int or generation < 0 or row['generation'] != generation:
+                return result('hold', 'stale_job')
+            if row['state'] not in self.RELEASE_STATES:
+                return result('hold', 'no_release_intent')
             original = _context(row['transaction']['context'])
             intent = _reservation(row['transaction']['reservation'])
             try:
@@ -631,11 +1515,24 @@ class Journal:
                 adapters.prepare(c)
                 if any(adapters.authority(op, c.target) is not True for op in ('reconcile-release', 'verify')):
                     raise ContractError('release reconciliation not authorized')
-                if adapters.retained(c.target) is not True or adapters.observe() != c.target or adapters.verify(c.target) is not True:
+                obs1 = adapters.observe()
+                if (
+                    adapters.retained(c.target) is not True
+                    or type(obs1) is not str
+                    or obs1 != c.target
+                    or adapters.verify(c.target) is not True
+                ):
                     raise ContractError('release target not verified')
                 if adapters.released(original, intent) is not True:
                     raise ContractError('matched authorized idle not proven')
-                if any(adapters.authority(op, c.target) is not True for op in ('reconcile-release', 'verify')) or adapters.retained(c.target) is not True or adapters.observe() != c.target or adapters.verify(c.target) is not True:
+                obs2 = adapters.observe()
+                if (
+                    any(adapters.authority(op, c.target) is not True for op in ('reconcile-release', 'verify'))
+                    or adapters.retained(c.target) is not True
+                    or type(obs2) is not str
+                    or obs2 != c.target
+                    or adapters.verify(c.target) is not True
+                ):
                     raise ContractError('release reconciliation revoked')
             except Exception:  # noqa: BLE001 - adapter callbacks are untrusted: any failure keeps release reconciliation required (fails closed)
                 return result('hold', 'release_reconciliation_required')

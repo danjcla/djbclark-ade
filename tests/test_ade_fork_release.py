@@ -938,3 +938,583 @@ def test_corrupt_known_failure_origin_never_reconstructs_ownership(deployment, e
     j.write(row)
     with pytest.raises(m.ContractError): j.read()
     assert f.calls.count('begin') == 1 and 'reuse' not in f.calls
+
+
+# --- Hardening regression tests ---
+
+def _rfc_url(*parts):
+    return ''.join(parts)
+
+
+def _fake_pem(label='PRIVATE KEY', body='ZmFrZS1rZXktbWF0ZXJpYWw=', closed=True):
+    head = '-----' + 'BEG' + 'IN ' + label + '-----'
+    if not closed:
+        return head + '\n' + body
+    tail = '-----' + 'EN' + 'D ' + label + '-----'
+    return head + '\n' + body + '\n' + tail
+
+
+class _StrSub(str):
+    pass
+
+
+class _IntSub(int):
+    pass
+
+
+class _DictSub(dict):
+    pass
+
+
+class _ListSub(list):
+    pass
+
+
+class _BytesSub(bytes):
+    pass
+
+
+def test_parse_precheck_blocks_before_json_loads(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise AssertionError('json.loads must not be called')
+
+    monkeypatch.setattr(m.json, 'loads', boom)
+    with pytest.raises(m.ContractError, match='maximum size'):
+        m.parse(' ' * (m._MAX_JSON_BYTES + 1))
+    # Multi-byte UTF-8 under char cap but over UTF-8 byte cap.
+    with pytest.raises(m.ContractError, match='maximum size'):
+        m.parse('"' + ('é' * (m._MAX_JSON_BYTES // 2 + 2)) + '"')
+    with pytest.raises(m.ContractError, match='nesting too deep'):
+        m.parse('[' * 129 + '1' + ']' * 129)
+    with pytest.raises(m.ContractError, match='nesting too deep'):
+        m.parse('{"a":' * 129 + '1' + '}' * 129)
+    with pytest.raises(m.ContractError, match='too many nodes'):
+        m.parse('[' + ','.join(['0'] * (m._MAX_JSON_NODES + 1)) + ']')
+    with pytest.raises(m.ContractError, match='integer too large'):
+        m.parse('1' * 4301)
+    with pytest.raises(m.ContractError, match='integer too large'):
+        m.parse('-' + '9' * 4301)
+    with pytest.raises(m.ContractError, match='integer too large'):
+        m.parse('0.' + '1' * 4300)
+    with pytest.raises(m.ContractError):
+        m.parse('"\ud800"')
+    with pytest.raises(m.ContractError):
+        m.parse('"unterminated')
+
+
+def test_parse_and_canonical_edge_limits():
+    assert m.parse('[' * 128 + '1' + ']' * 128) is not None
+    assert m.parse('{"a": ' + ('9' * 4300) + '}')['a'] == 10 ** 4300 - 1
+    assert m.parse(r'"\\"') == '\\'
+    assert m.parse(r'"\""') == '"'
+    assert m.parse(r'"\ud83d\ude00"') == '😀'
+    assert m.canonical(10 ** 4300 - 1)
+    with pytest.raises(m.ContractError, match='integer too large'):
+        m.canonical(10 ** 4300)
+    for bad in ('1e309', '-1e309', 'NaN', 'Infinity', '-Infinity',
+                '{"a":1,"a":2}', '{"x":{"a":1,"a":2}}',
+                r'"\ud800"', r'{"\udfff":1}', '"\ud800"'):
+        with pytest.raises(m.ContractError):
+            m.parse(bad)
+    for bad_obj in ('\ud800', {'\udfff': 1}, _StrSub('x'), _IntSub(1),
+                    _DictSub({'a': 1}), _ListSub([1]), float('nan'), float('-inf')):
+        with pytest.raises(m.ContractError):
+            m.canonical(bad_obj)
+
+
+def test_canonical_rejects_cycles_and_allows_small_dag():
+    cyclic_list = []
+    cyclic_list.append(cyclic_list)
+    with pytest.raises(m.ContractError, match='cyclic'):
+        m.canonical(cyclic_list)
+    cyclic_dict = {}
+    cyclic_dict['self'] = cyclic_dict
+    with pytest.raises(m.ContractError, match='cyclic'):
+        m.canonical(cyclic_dict)
+    shared = [1, 2]
+    assert m.canonical([shared, shared]) == b'[[1,2],[1,2]]'
+    # Exponential DAG blowup is caught by the node cap.
+    node = [1]
+    for _ in range(25):
+        node = [node, node]
+    with pytest.raises(m.ContractError, match='too many nodes'):
+        m.canonical(node)
+
+
+def test_parse_wraps_recursion_error(monkeypatch):
+    def recurse(*_args, **_kwargs):
+        raise RecursionError('too deep')
+
+    monkeypatch.setattr(m.json, 'loads', recurse)
+    with pytest.raises(m.ContractError, match='invalid JSON'):
+        m.parse('[1]')
+
+
+def test_strict_types_and_control_char_validation(evidence, tmp_path):
+    artifact, policy, bindings, results = evidence
+    r = receipt(evidence)
+    with pytest.raises(m.ContractError):
+        m.Receipt(_BytesSub(b'abc'))
+    with pytest.raises(m.ContractError):
+        m.validate('not-a-receipt', bindings, policy, artifact=artifact)
+    with pytest.raises(m.ContractError):
+        m.validate(r, bindings, policy, artifact=_BytesSub(artifact))
+    with pytest.raises(m.ContractError):
+        m.validate(r, bindings, policy, artifact_digest=_StrSub(bindings['artifact_sha256']))
+    with pytest.raises(m.ContractError):
+        m.make_receipt(bindings, _DictSub(policy), results)
+    with pytest.raises(m.ContractError):
+        m.make_receipt(bindings, policy, _ListSub([]))
+    bad_policy = copy.deepcopy(policy)
+    bad_policy['features'] = _DictSub(policy['features'])
+    with pytest.raises(m.ContractError):
+        m.make_receipt(bindings, bad_policy, results)
+    bad_bindings = copy.deepcopy(bindings)
+    bad_bindings['component'] = 'bad\x7fname'
+    with pytest.raises(m.ContractError):
+        m.make_receipt(bad_bindings, policy, results)
+    assert not m._identity('   ')
+    assert not m._identity('a\x7fb')
+    assert not m._identity('a\x85b')
+    assert not m._identity('a\ud800b')
+    assert not m._identity(_StrSub('ok'))
+    j = m.Journal(tmp_path / 'j', 'pilot.v1')
+    assert j.group == 'pilot.v1'
+    with pytest.raises(m.ContractError):
+        j.deploy(r, bindings, policy, artifact, Fake(policy).adapter,
+                 previous='old', generation=True, dry_run=True)
+    with pytest.raises(m.ContractError):
+        j.deploy(r, bindings, policy, artifact, Fake(policy).adapter,
+                 previous='old', generation=-1, dry_run=True)
+    with pytest.raises(m.ContractError):
+        j.deploy(r, bindings, policy, artifact, Fake(policy).adapter,
+                 previous='old', generation=0, dry_run='yes')
+
+
+@pytest.mark.parametrize('bad_group', [
+    '', ' ', 'a b', 'a\tb', 'a/b', 'a\\b', '.', '..', 'a..b',
+    'a\x00b', 'a\nb', 'a\x7fb', 'a\x85b', '\ud800', _StrSub('grp'), 123, None,
+])
+def test_journal_rejects_bad_group(tmp_path, bad_group):
+    with pytest.raises(m.ContractError, match='group'):
+        m.Journal(tmp_path / 'j', bad_group)
+
+
+class _BadFspath:
+    def __init__(self, err):
+        self.err = err
+
+    def __fspath__(self):
+        raise self.err
+
+
+@pytest.mark.parametrize('bad_dir', [
+    None, b'/example/dir', 123, '', '   ', _BadFspath(TypeError('nope')),
+    _BadFspath(ValueError('nope')), '~', '~/journal', '~user/journal', '~user',
+    'bad\x00dir', 'bad\ndir', 'bad\x7fdir', 'bad\x85dir', 'bad\ud800dir',
+    'a/../b', '/a/../b',
+])
+def test_journal_rejects_bad_directory(bad_dir):
+    with pytest.raises(m.ContractError, match='directory'):
+        m.Journal(bad_dir, 'compatible-pilot')
+
+
+def test_journal_accepts_pathlike_and_rejects_tilde_even_with_home(tmp_path, monkeypatch):
+    class _GoodPath:
+        def __fspath__(self):
+            return str(tmp_path / 'via-pathlike')
+
+    j = m.Journal(_GoodPath(), 'compatible-pilot')
+    assert j.directory == tmp_path / 'via-pathlike'
+    monkeypatch.setenv('HOME', str(tmp_path))
+    with pytest.raises(m.ContractError, match='tilde'):
+        m.Journal('~/journal', 'compatible-pilot')
+    monkeypatch.delenv('HOME', raising=False)
+    with pytest.raises(m.ContractError, match='tilde'):
+        m.Journal('~/journal', 'compatible-pilot')
+
+
+def test_journal_dir_lock_and_file_modes_and_symlink_guards(tmp_path, evidence):
+    import os
+    import stat
+
+    f = Fake(evidence[1])
+    nested = tmp_path / 'a' / 'b' / 'journal'
+    j = m.Journal(nested, 'compatible-pilot')
+    j.enroll('old', f.adapter)
+    assert stat.S_IMODE(nested.stat().st_mode) == 0o700
+    assert stat.S_IMODE(j.path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(j.path.with_suffix('.lock').stat().st_mode) == 0o600
+    assert j.read()['verified'] == 'old'
+
+    # Symlinked journal file rejected on read.
+    real_copy = tmp_path / 'real.json'
+    real_copy.write_bytes(j.path.read_bytes())
+    j.path.unlink()
+    j.path.symlink_to(real_copy)
+    with pytest.raises(m.ContractError, match='unsafe journal file'):
+        j.read()
+    # Enroll refuses dangling symlink too.
+    j.path.unlink()
+    j.path.symlink_to(tmp_path / 'nonexistent.json')
+    with pytest.raises(m.ContractError, match='already enrolled'):
+        j.enroll('old', f.adapter)
+    j.path.unlink()
+
+    # Hardlinked journal file rejected on read.
+    j.path.write_bytes(real_copy.read_bytes())
+    os.link(j.path, tmp_path / 'hardlink.json')
+    with pytest.raises(m.ContractError, match='unsafe journal file'):
+        j.read()
+    (tmp_path / 'hardlink.json').unlink()
+
+    # Symlinked lockfile rejected.
+    lock_path = j.path.with_suffix('.lock')
+    lock_path.unlink()
+    lock_path.symlink_to(tmp_path / 'other.lock')
+    with pytest.raises(m.ContractError, match='unsafe journal lock'):
+        with j.locked():
+            pass
+    lock_path.unlink()
+
+    # Hardlinked lockfile rejected.
+    lock_path.write_bytes(b'')
+    os.link(lock_path, tmp_path / 'hardlink.lock')
+    with pytest.raises(m.ContractError, match='unsafe journal lock'):
+        with j.locked():
+            pass
+    (tmp_path / 'hardlink.lock').unlink()
+    lock_path.unlink()
+
+    # FIFO journal file and lockfile rejected without blocking.
+    os.mkfifo(lock_path)
+    with pytest.raises(m.ContractError, match='unsafe journal lock'):
+        with j.locked():
+            pass
+    lock_path.unlink()
+    j.path.unlink()
+    os.mkfifo(j.path)
+    with pytest.raises(m.ContractError, match='unsafe journal file'):
+        j.read()
+    j.path.unlink()
+
+    # Symlinked directory rejected.
+    link_dir = tmp_path / 'sym-journal'
+    link_dir.symlink_to(nested)
+    sym_j = m.Journal(link_dir, 'compatible-pilot')
+    with pytest.raises(m.ContractError, match='unsafe journal path'):
+        with sym_j.locked():
+            pass
+    with pytest.raises(m.ContractError, match='unsafe journal path'):
+        sym_j.read()
+    with pytest.raises(m.ContractError, match='unsafe journal path'):
+        sym_j.write({'a': 1})
+
+    # Oversize journal rejected on read.
+    j.path.write_bytes(b' ' * (m._MAX_JOURNAL_BYTES + 1))
+    with pytest.raises(m.ContractError, match='maximum size'):
+        j.read()
+    # Invalid UTF-8 rejected on read.
+    j.path.write_bytes(b'\xff\xfe')
+    with pytest.raises(m.ContractError, match='UTF-8'):
+        j.read()
+
+
+def test_journal_read_rejects_growing_file_and_unrolls_lock_on_error(tmp_path, evidence, monkeypatch):
+    import fcntl
+    import os
+
+    f = Fake(evidence[1])
+    j = m.Journal(tmp_path / 'j', 'compatible-pilot')
+    j.enroll('old', f.adapter)
+
+    unlock_calls = []
+    real_flock = fcntl.flock
+
+    def track_flock(fd, op):
+        if op == fcntl.LOCK_UN:
+            unlock_calls.append(op)
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(m.fcntl, 'flock', track_flock)
+    with pytest.raises(RuntimeError, match='boom'):
+        with j.locked():
+            raise RuntimeError('boom')
+    assert unlock_calls == [fcntl.LOCK_UN]
+
+    # Simulate file growing beyond cap after fstat.
+    def fake_read(_fd, size):
+        return b' ' * size
+
+    monkeypatch.setattr(os, 'read', fake_read)
+    with pytest.raises(m.ContractError, match='maximum size'):
+        j.read()
+
+
+def test_journal_write_fchmod_before_fsync_and_cleanup(tmp_path, evidence, monkeypatch):
+    import os
+
+    f = Fake(evidence[1])
+    j = m.Journal(tmp_path / 'j', 'compatible-pilot')
+    j.enroll('old', f.adapter)
+    row = j.read()
+
+    events = []
+    real_fchmod = os.fchmod
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def track_fchmod(fd, mode):
+        events.append(('fchmod', mode))
+        return real_fchmod(fd, mode)
+
+    def track_fsync(fd):
+        events.append(('fsync', fd))
+        return real_fsync(fd)
+
+    def track_replace(*args, **kwargs):
+        events.append(('replace',))
+        return real_replace(*args, **kwargs)
+
+    monkeypatch.setattr(os, 'fchmod', track_fchmod)
+    monkeypatch.setattr(os, 'fsync', track_fsync)
+    monkeypatch.setattr(os, 'replace', track_replace)
+    j.write(row)
+    assert events[0] == ('fchmod', 0o600)
+    assert events[1][0] == 'fsync'
+    assert events[2] == ('replace',)
+    assert events[3][0] == 'fsync'
+
+    # Failure before replace cleans up temp file.
+    def fail_replace(*_args, **_kwargs):
+        raise OSError('replace failed')
+
+    monkeypatch.setattr(os, 'replace', fail_replace)
+    with pytest.raises(OSError, match='replace failed'):
+        j.write(row)
+    assert [p.name for p in j.directory.iterdir() if p.name.startswith('.transaction-')] == []
+
+    # Failure on dir fsync after replace does not remove committed file.
+    monkeypatch.setattr(os, 'replace', real_replace)
+    fsync_count = {'n': 0}
+
+    def fail_dir_fsync(fd):
+        fsync_count['n'] += 1
+        if fsync_count['n'] == 2:
+            raise OSError('dir fsync failed')
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, 'fsync', fail_dir_fsync)
+    with pytest.raises(OSError, match='dir fsync failed'):
+        j.write(row)
+    assert j.path.exists()
+
+
+def test_macos_root_alias_guard(monkeypatch):
+    import errno
+    import os
+    import stat as stat_mod
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(m.sys, 'platform', 'darwin')
+    real_open = os.open
+    real_stat = os.stat
+    real_fstat = os.fstat
+    real_readlink = os.readlink
+    real_close = os.close
+
+    def run_case(*, link_uid=0, link_target='private/var', priv_uid=0, priv_mode=0o755,
+                 target_uid=0, target_mode=0o755):
+        closed = []
+        fds = {10: 'root', 20: 'priv', 30: 'target'}
+
+        def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+            if path == '/' and dir_fd is None:
+                return 10
+            if path == 'var' and dir_fd == 10:
+                raise OSError(errno.ELOOP, 'symlink loop')
+            if path == 'private' and dir_fd == 10:
+                return 20
+            if path == 'var' and dir_fd == 20:
+                return 30
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        def fake_stat(path, *, dir_fd=None, follow_symlinks=True):
+            if path == 'var' and dir_fd == 10 and not follow_symlinks:
+                return SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777, st_uid=link_uid)
+            return real_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        def fake_fstat(fd):
+            if fd == 20:
+                return SimpleNamespace(st_mode=stat_mod.S_IFDIR | priv_mode, st_uid=priv_uid)
+            if fd == 30:
+                return SimpleNamespace(st_mode=stat_mod.S_IFDIR | target_mode, st_uid=target_uid)
+            return real_fstat(fd)
+
+        def fake_readlink(path, *, dir_fd=None):
+            if path == 'var' and dir_fd == 10:
+                return link_target
+            return real_readlink(path, dir_fd=dir_fd)
+
+        def fake_close(fd):
+            if fd in fds:
+                closed.append(fd)
+                return
+            real_close(fd)
+
+        monkeypatch.setattr(os, 'open', fake_open)
+        monkeypatch.setattr(os, 'stat', fake_stat)
+        monkeypatch.setattr(os, 'fstat', fake_fstat)
+        monkeypatch.setattr(os, 'readlink', fake_readlink)
+        monkeypatch.setattr(os, 'close', fake_close)
+        return m._open_dir_nofollow(Path('/var'), create=False), closed
+
+    fd, closed = run_case(link_target='private/var')
+    assert fd == 30 and 10 in closed and 20 in closed
+    fd, _ = run_case(link_target='/private/var', target_mode=0o1777)
+    assert fd == 30
+    for bad in (
+        dict(link_uid=1000),
+        dict(link_target='/evil/var'),
+        dict(priv_uid=1000),
+        dict(priv_mode=0o777),
+        dict(target_uid=1000),
+        dict(target_mode=0o777),
+    ):
+        with pytest.raises(m.ContractError, match='unsafe journal path'):
+            run_case(**bad)
+
+
+def test_sanitize_urls_auth_pem_ansi_and_controls():
+    pw = 's3cr3t' + '_pw'
+    tok = 'tok_' + '987654321'
+    # Userinfo edge cases: comma, semicolon, @+/, slash-only pw, dotted, leading-zero, port-0, go_
+    cases = [
+        _rfc_url('https://', 'alice:p,w', '@example.com/a'),
+        _rfc_url('https://', 'alice:p;w', '@example.com/a'),
+        _rfc_url('https://', 'alice:p/w', '@example.com/a'),
+        _rfc_url('https://', 'alice:/', '@example.com/a'),
+        _rfc_url('https://', ':/', '@example.com/a'),
+        _rfc_url('https://', 'a.b:', pw, '/x@example.com/a'),
+        _rfc_url('https://', 'a.b:0123/x', '@example.com/a'),
+        _rfc_url('https://', 'a.b:0/x', '@example.com/a'),
+        _rfc_url('https://', 'a.b:8080/', pw, '@example.com/a'),
+        _rfc_url('go_https://', 'alice:', pw, '@example.com/a'),
+    ]
+    for raw in cases:
+        cleaned = m._sanitize_text('err ' + raw)
+        assert '[REDACTED]@example.com/a' in cleaned, (raw, cleaned)
+        assert pw not in cleaned and 'alice' not in cleaned
+
+    # Nested and percent-encoded nested URLs in non-secret query values + sensitive keys.
+    nested = (
+        'https://example.com/proxy?next='
+        + 'https%3A%2F%2F' + 'user%3A' + pw + '%40inner.example.com%2F%3Fapi_key%3D' + tok
+        + '&foo%5Ftoken=' + tok + '&page=2'
+    )
+    cleaned_nested = m._sanitize_text(nested)
+    assert pw not in cleaned_nested and tok not in cleaned_nested
+    assert 'page=2' in cleaned_nested
+
+    # Double and 5x percent-encoded URLs.
+    from urllib.parse import quote
+    dbl = 'https://example.com/?r=https%253A%252F%252F' + 'user%253A' + pw + '%2540inner.example.com'
+    assert pw not in m._sanitize_text(dbl)
+    five_val = 'https://' + 'user:' + pw + '@inner.example.com/'
+    for _ in range(5):
+        five_val = quote(five_val, safe='')
+    five = 'https://example.com/?r=' + five_val
+    cleaned_five = m._sanitize_text(five)
+    assert '[REDACTED]' in cleaned_five and pw not in cleaned_five
+
+    # Bare #id_token= without :// and percent-encoded bare form.
+    bare = '/callback#id_token=' + tok + '&ok=1'
+    cleaned_bare = m._sanitize_text(bare)
+    assert tok not in cleaned_bare and '#id_token=[REDACTED]&ok=1' in cleaned_bare
+    enc_bare = 'err %23id_token%3D' + tok
+    assert tok not in m._sanitize_text(enc_bare)
+
+    # Authorization / Proxy-Authorization: two-token, custom scheme, single-token, 3-char, quoted.
+    for hdr in (
+        'Authorization: Bearer ' + tok,
+        'Authorization: Basic ' + 'dXNlcjpwYXNz',
+        'Authorization: CustomScheme ' + tok,
+        'Authorization: ' + tok,
+        'Authorization: abc',
+        'Proxy-Authorization: Bearer ' + tok,
+        'Proxy-Authorization: xyz',
+        "{'Authorization': 'Bearer " + tok + "', 'ok': 1}",
+    ):
+        cleaned_hdr = m._sanitize_text(hdr)
+        assert tok not in cleaned_hdr
+        assert 'abc' not in cleaned_hdr or 'Authorization: [REDACTED]' in cleaned_hdr
+        assert 'xyz' not in cleaned_hdr
+        assert 'dXNlcjpwYXNz' not in cleaned_hdr
+        assert '[REDACTED]' in cleaned_hdr
+
+    # PEM redaction (closed and unterminated).
+    pem_secret = 'MII' + 'secretbody123'
+    assert pem_secret not in m._sanitize_text('fail ' + _fake_pem(body=pem_secret) + ' done')
+    assert 'done' in m._sanitize_text('fail ' + _fake_pem(body=pem_secret) + ' done')
+    assert pem_secret not in m._sanitize_text('fail ' + _fake_pem(body=pem_secret, closed=False))
+
+    # ANSI nF 0x20..0x2E boundary + multiline 7-bit & C1 OSC/DCS/SOS/PM/APC + controls.
+    assert m._sanitize_text('\x1b/def') == '/def'
+    assert m._sanitize_text('\x1b(Bdef') == 'def'
+    assert m._sanitize_text('\x1b.Adef') == 'def'
+    assert m._sanitize_text('\x1b[31mred\x1b[0m') == 'red'
+    for seq in (
+        '\x1b]0;line1\nline2\x07',
+        '\x1b]0;line1\nline2\x1b\\',
+        '\x9d0;line1\nline2\x9c',
+        '\x1bPline1\nline2\x1b\\',
+        '\x90line1\nline2\x9c',
+        '\x1bXline1\nline2\x1b\\',
+        '\x98line1\nline2\x9c',
+        '\x1b^line1\nline2\x1b\\',
+        '\x9eline1\nline2\x9c',
+        '\x1b_line1\nline2\x1b\\',
+        '\x9fline1\nline2\x9c',
+    ):
+        assert m._sanitize_text('a' + seq + 'b') == 'ab'
+    assert m._sanitize_text('a\x00\x07\x08\x7f\x80\x85\x97b') == 'ab'
+    assert m._sanitize_text('100% ok') == '100% ok'
+    assert m._sanitize_text('bad%20input') == 'bad%20input'
+
+
+def test_adapter_contract_error_is_sanitized_and_str_subclass_rejected(deployment, evidence):
+    j, f = deployment
+    tok = 'tok_' + 'adaptersecret'
+    def bad_prepare(_ctx):
+        raise m.ContractError('Authorization: Bearer ' + tok + '\x1b[31m\n#id_token=' + tok)
+    f.adapter.prepare = bad_prepare
+    res = deploy(j, f, evidence)
+    assert res.status == 'hold'
+    assert tok not in res.reason and '\x1b' not in res.reason and '\n' not in res.reason
+
+    # observe returning a str subclass must fail closed.
+    f2 = Fake(evidence[1])
+    j2 = m.Journal(j.directory.parent / 'j2', 'compatible-pilot')
+    j2.enroll('old', f2.adapter)
+    f2.adapter.observe = lambda: _StrSub('old')
+    assert deploy(j2, f2, evidence).status == 'recovery_required'
+
+
+def test_scrubber_linear_time_benchmarks():
+    import time
+
+    pem_prefix = '-----' + 'BEG' + 'IN '
+    payloads = [
+        pem_prefix * 5950,
+        '://' * 16666,
+        'https://example.com/' + (')' * 50000),
+        '\x1b]a\x07' * 12500,
+        '\x1b[0' * 16666,
+        '%25' * 16666,
+        'https://example.com/?' + ('a=1&' * 12500),
+    ]
+    for data in payloads:
+        t0 = time.perf_counter()
+        m._sanitize_text(data)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.5, (len(data), elapsed)
