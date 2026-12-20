@@ -377,9 +377,11 @@ would churn every commit and conflict across worktrees: the lead's reading, put 
 keeps its upstream's layout** (`~/CLAUDE.md` item 20): commit nothing graft writes there; exclude both. The upstream
 papercut draft: [docs/upstream-issues.md](docs/upstream-issues.md).
 **Trail (graft's new name, 2026-12-20):** the same rule covers Trail's files. Commit its portable `.trail/`
-README, `.gitignore` and hook script, plus `.trail/learnings/` notes. `.trail/cache/` and `statusline.cjs` stay
-ignored by `.trail/.gitignore`. Do not run `trail init` here: it deletes the committed graft wiring. Whether to
-migrate is a queued operator decision ([docs/queue.md](docs/queue.md), graft-to-Trail).
+README, `.gitignore` and hook script, plus Trail's learnings notes; its cache folder and status-line script stay
+ignored by `.trail/.gitignore`. Do not run `trail init` here: it deletes the committed graft wiring. The Trail hook
+script is not wired, and before anyone wires it, it must get the #827 `ADE_GRAFT_ALLOW_PROJECT_HOOKS` gate: as
+shipped, it imports Trail from the project's own files. Whether to migrate is a queued operator decision
+([docs/queue.md](docs/queue.md), graft-to-Trail).
 
 <!-- graft:start -->
 ## Graft — repo context graph

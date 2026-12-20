@@ -1,5 +1,9 @@
 # .trail
 
+> **djbclark-ade note (2026-12-20):** this repo does not wire the hook script below. graft's committed wiring is
+> still in charge. Do not run `trail init`, and do not add the script to `.claude/settings.json` until it carries
+> the `ADE_GRAFT_ALLOW_PROJECT_HOOKS` gate from #827. Background: AGENTS.md "Graft files in git" and queue 179.
+
 What coding sessions on this repo worked out, kept next to the code so the
 next session, yours or a teammate's, starts from it instead of digging again.
 
