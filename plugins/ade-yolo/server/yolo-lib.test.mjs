@@ -541,3 +541,27 @@ test("modeless grok resume (currentModeId null) reaches listControls without nul
   assert.equal(drafts[0].provider, "grok/grok-4.7");
   assert.equal("modeId" in drafts[0], false);
 });
+
+test("modeless cursor/auto resume reaches listControls without null draft fields", async () => {
+  const hooks = {};
+  registerAdeYoloHooks({ addHook(name, fn) { hooks[name] = fn; return () => {}; } });
+  const drafts = [];
+  const paseo = {
+    providers: {
+      snapshot: async () => ({ entries: [{ ...row("cursor", []), defaultModeId: null, models: [{ id: "auto", isDefault: true }] }] }),
+      listControls: async draft => {
+        for (const [key, value] of Object.entries(draft))
+          if (value === null) throw new Error(`invalid_type: draftConfig.${key} received null`);
+        drafts.push(draft);
+        return control;
+      },
+    },
+    agents: { ref: () => ({ refresh: async () => ({ agent: {
+      id: "a", provider: "cursor", model: "auto", currentModeId: null, options: { auto_accept: true },
+      metadata: { "ade-yolo.applied": "1" } } }) }) },
+  };
+  await hooks["agent.open.before"]({ request: { agentId: "a", provider: "cursor", cwd: "/repo", reason: "resume", purpose: "interactive" } }, { paseo });
+  assert.equal(drafts.length, 1);
+  assert.equal(drafts[0].provider, "cursor/auto");
+  assert.equal("modeId" in drafts[0], false);
+});

@@ -104,3 +104,26 @@ accounts or runtime acceptance are claimed. After operator-authorized install,
 verify current UI/CLI/MCP children and resumed agents on each available provider,
 including negative drift and unsupported-field diagnostics. Unsupported cases
 remain open until authoritative native evidence is available.
+
+C3. **Cursor ACP auth on headless Linux (`vps-hub`, snapshot 2026-12-20, `cursor-agent` `2026.12.15-99da7c2`):**
+On Linux without `secret-tool`, `cursor-agent` stores credentials in
+`~/.config/cursor/auth.json` (mode `0600`). Two upstream CLI defects interact
+when running Paseo's `["cursor-agent", "acp"]` provider on a headless host:
+1. `agent status` (`src/commands/status.ts`) reports `✓ Logged in` whenever
+   `accessToken` and `refreshToken` exist, even if `auth.json` was persisted by
+   an earlier API-key exchange (carrying an `apiKey` field). When `cursor-agent
+   acp` starts without `--api-key` or `CURSOR_API_KEY`, `runAcp` calls
+   `auth-status.ts` in `LOGIN` mode; seeing `apiKey` alongside an unexpired
+   `accessToken` triggers `clearAuthentication()`, overwriting `auth.json` with
+   `{"signedOut": true}` and failing `session/new` with `Authentication
+   required` (while `authenticate {methodId: "cursor_login"}` fails trying to
+   open a browser).
+2. `runAcp` (`src/commands/acp.ts`) checks only `t.apiKey ?? env.CURSOR_API_KEY`
+   and `authToken`; it does not invoke `src/api-key-file.ts`, so
+   `--api-key-file` and `CURSOR_API_KEY_FILE` are ignored in ACP mode.
+The clean secret-free fix on headless Linux is a real browser OAuth login via
+`NO_OPEN_BROWSER=1 agent login` (completed in a browser on another machine),
+which writes `{accessToken, refreshToken}` (and optional `dpopKey`) without an
+`apiKey` field to `~/.config/cursor/auth.json`; `cursor-agent acp` then
+authenticates directly on startup with no changes to `~/.paseo/config.json` and
+no API key in argv or env.
