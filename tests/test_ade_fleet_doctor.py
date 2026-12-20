@@ -431,7 +431,36 @@ def test_coord_deps_partial_and_installed_release_symlink(monkeypatch, tmp_path,
     found, _, _ = doctor.scan(config, ["local"], "local", tmp_path, NOW)
     keys = {item.cause for item in found}
     assert "fleet.coord_deps_missing.local" not in keys
+    assert "fleet.coord_runtime_from_checkout.local" not in keys
     assert "fleet.coord_sock_absent.local" in keys
+
+
+def test_coord_runtime_from_checkout_reported_when_deps_present(monkeypatch, tmp_path, config):
+    for key in ("ADE_COORD_CONFIG", "ADE_COORD_ENROLLMENT_MARKER", "ADE_FLEET_COORD_SOCK", "PASEO_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(doctor, "check_secrets", lambda *_: None)
+    monkeypatch.setattr(doctor, "check_checkout", lambda *_: None)
+    monkeypatch.setattr(doctor, "check_sampler", lambda *_: None)
+    monkeypatch.setattr(state, "read_local_beacon", lambda **_: beacon("local"))
+    monkeypatch.setattr(state.CoordFleetClient, "list_beacons", lambda *_, **__: ({}, None))
+
+    checkout = tmp_path / "src/djbclark-ade"
+    plugin = checkout / "plugins/ade-coord"
+    plugin.mkdir(parents=True)
+    _populate_coord_packages(checkout)
+    _write_paseo_coord_config(tmp_path / ".paseo", plugin)
+
+    found, _, _ = doctor.scan(config, ["local"], "local", tmp_path, NOW)
+    by_cause = {item.cause: item for item in found}
+    assert "fleet.coord_deps_missing.local" not in by_cause
+    assert "fleet.coord_runtime_from_checkout.local" in by_cause
+    finding = by_cause["fleet.coord_runtime_from_checkout.local"]
+    assert finding.fix_class == "operator"
+    assert "canonical checkout" in finding.detail
+    assert "bin/ade-coord-install" in finding.step
+    assert "~/.local/share/djbclark-ade/coord/current/plugins/ade-coord" in finding.step
+    assert "bin/ade-paseo-plugins reconcile" in finding.step
+    assert "lib/ade-coord/node_modules" in finding.step
 
 
 def test_coord_deps_respects_paseo_home_disabled_and_untrusted_config(monkeypatch, tmp_path):

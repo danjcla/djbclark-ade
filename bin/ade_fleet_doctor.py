@@ -154,28 +154,44 @@ def missing_coord_packages(root):
     ]
 
 
-def check_coord_deps(add, home):
+def check_coord_deps(add, home, repo=None):
     root = configured_coord_runtime_root(home)
     if root is None:
         return False
     missing = missing_coord_packages(root)
-    if not missing:
-        return False
-    node_modules = root / "lib" / "ade-coord" / "node_modules"
-    if not node_modules.is_dir():
-        detail = f"Configured ade-coord runtime ({root}) lacks lib/ade-coord/node_modules"
-    else:
-        detail = f"Configured ade-coord runtime ({root}) is missing runtime packages: {', '.join(missing)}"
-    add(
-        "coord_deps_missing",
-        "operator",
-        detail,
-        "Install the ade-coord-runtime CI artifact with bin/ade-coord-install, reconcile the ade-coord "
-        "plugin to ~/.local/share/djbclark-ade/coord/current/plugins/ade-coord with "
-        "bin/ade-paseo-plugins reconcile, and reload ade-coord; do not run npm install in a shared checkout",
-        len(missing),
-    )
-    return True
+    if missing:
+        node_modules = root / "lib" / "ade-coord" / "node_modules"
+        if not node_modules.is_dir():
+            detail = f"Configured ade-coord runtime ({root}) lacks lib/ade-coord/node_modules"
+        else:
+            detail = f"Configured ade-coord runtime ({root}) is missing runtime packages: {', '.join(missing)}"
+        add(
+            "coord_deps_missing",
+            "operator",
+            detail,
+            "Install the ade-coord-runtime CI artifact with bin/ade-coord-install, reconcile the ade-coord "
+            "plugin to ~/.local/share/djbclark-ade/coord/current/plugins/ade-coord with "
+            "bin/ade-paseo-plugins reconcile, and reload ade-coord; do not run npm install in a shared checkout",
+            len(missing),
+        )
+        return True
+    canonical = home / "src/djbclark-ade" if repo is None else repo
+    try:
+        from_checkout = root == canonical.resolve(strict=True)
+    except (OSError, RuntimeError):
+        from_checkout = False
+    if from_checkout:
+        add(
+            "coord_runtime_from_checkout",
+            "operator",
+            f"Configured ade-coord runtime ({root}) points at the canonical checkout instead of "
+            "~/.local/share/djbclark-ade/coord/current",
+            "Install the ade-coord-runtime CI artifact with bin/ade-coord-install, reconcile the ade-coord "
+            "plugin to ~/.local/share/djbclark-ade/coord/current/plugins/ade-coord with "
+            "bin/ade-paseo-plugins reconcile, reload ade-coord, and remove lib/ade-coord/node_modules and "
+            "lib/ade-coord/package-lock.json from the shared checkout",
+        )
+    return False
 
 
 def credential_boundary(config):
@@ -483,7 +499,7 @@ def scan(config, hosts, local, home, now):
                 if not enrolled:
                     add("coord_unenrolled", "operator", "CoordDaemon enrollment marker is missing or invalid",
                         "Enroll this host using the approved ade-coord provisioning workflow")
-                deps_missing = check_coord_deps(add, home)
+                deps_missing = check_coord_deps(add, home, repo)
                 sock = state.resolve_coord_sock(home=home)
                 if sock is None or not sock.is_socket():
                     if not deps_missing:

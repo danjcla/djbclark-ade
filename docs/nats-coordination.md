@@ -475,7 +475,9 @@ populated by `bin/ade-coord-install` from the CI-built `ade-coord-runtime` artif
 that installed directory already exists on disk. If `ade-coord` points at a source checkout without
 `lib/ade-coord/node_modules` (or an incomplete runtime directory), `CoordDaemon` exits immediately with
 `ERR_MODULE_NOT_FOUND`, `plugins/ade-coord` logs one remediation line (`paseo plugin logs ade-coord`),
-`coord.sock` is never created, and `ade-fleet doctor` reports `fleet.coord_deps_missing.<host>`.
+`coord.sock` is never created, and `ade-fleet doctor` reports `fleet.coord_deps_missing.<host>`. If `ade-coord`
+points at the canonical checkout with `lib/ade-coord/node_modules` installed there (which `.gitignore` hides
+from `fleet.checkout_dirty.<host>`), `ade-fleet doctor` reports `fleet.coord_runtime_from_checkout.<host>`.
 
 To recover a host whose coord daemon lacks dependencies (**do not** run `npm install` in `~/src/djbclark-ade`):
 
