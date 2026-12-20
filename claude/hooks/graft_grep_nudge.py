@@ -95,7 +95,7 @@ def _strip_literals(cmd: str) -> str:
         line = lines[i]
         out.append(line)
         m = _HEREDOC_RE.search(line)
-        if m:
+        if m and not line.lstrip().startswith("#"):
             delim = m.group(2)
             j = i + 1
             while j < len(lines) and lines[j].strip() != delim:
@@ -104,9 +104,41 @@ def _strip_literals(cmd: str) -> str:
                 i = j
         i += 1
     s = "\n".join(out)
-    s = re.sub(r"'[^']*'", "''", s)
-    s = re.sub(r'"(?:\\.|[^"\\])*"', '""', s, flags=re.DOTALL)
-    return s
+    # Single-pass O(N) quote scanner avoids quadratic regex backtracking on unclosed \" runs.
+    stripped: List[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\":
+            stripped.append(s[i : i + 2])
+            i += 2
+        elif ch == "'":
+            end = s.find("'", i + 1)
+            if end == -1:
+                stripped.append(s[i:])
+                break
+            stripped.append("''")
+            i = end + 1
+        elif ch == '"':
+            j = i + 1
+            while j < n:
+                cur = s[j]
+                if cur == "\\":
+                    j += 2
+                elif cur == '"':
+                    break
+                else:
+                    j += 1
+            if j >= n:
+                stripped.append(s[i:])
+                break
+            stripped.append('""')
+            i = j + 1
+        else:
+            stripped.append(ch)
+            i += 1
+    return "".join(stripped)
 
 
 def run_hook(

@@ -8,6 +8,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -192,6 +193,75 @@ def test_mismatched_heredoc_quotes_rejected() -> None:
     mod = _load_hook()
     cmd = "cat <<'EOF\"\nrg foo\nEOF"
     assert "rg foo" in mod._strip_literals(cmd)
+
+
+def test_strip_literals_unclosed_escaped_double_quotes_is_linear() -> None:
+    mod = _load_hook()
+    payload = '"\\' * 10000
+    start = time.monotonic()
+    result = mod._strip_literals(payload)
+    elapsed = time.monotonic() - start
+    assert result == payload
+    assert elapsed < 0.2
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'echo "don\'t" && rg foo && echo "can\'t"',
+        "echo it\\'s && rg foo && echo can\\'t",
+        'echo "line1\\\nrg x\nline2" && rg foo',
+        "echo 'a\\' && rg foo",
+        "# cat <<EOF\nrg foo\nEOF",
+        'echo "unclosed && rg foo',
+        "echo 'unclosed && rg foo",
+    ],
+)
+def test_bash_quotes_escapes_and_commented_heredoc_still_nudge(tmp_path: Path, cmd: str) -> None:
+    mod = _load_hook()
+    repo = _make_indexed_repo(tmp_path / "repo")
+    markers = tmp_path / "markers"
+    markers.mkdir()
+
+    res = mod.run_hook(
+        {
+            "cwd": str(repo),
+            "tool_name": "Bash",
+            "tool_input": {"command": cmd},
+            "session_id": "quote-nudge",
+        },
+        marker_dir=markers,
+    )
+    _assert_nudge_payload(res)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'echo "line1\nrg foo\nline2"',
+        'echo "line1\\\nrg foo\nline2"',
+        'echo "a\\\\" && echo "rg bar"',
+        'echo "don\'t" && echo "grep foo"',
+        "echo \\\\'rg foo'",
+    ],
+)
+def test_bash_multiline_and_escaped_quotes_are_silent(tmp_path: Path, cmd: str) -> None:
+    mod = _load_hook()
+    repo = _make_indexed_repo(tmp_path / "repo")
+    markers = tmp_path / "markers"
+    markers.mkdir()
+
+    res = mod.run_hook(
+        {
+            "cwd": str(repo),
+            "tool_name": "Bash",
+            "tool_input": {"command": cmd},
+            "session_id": "quote-silent",
+        },
+        marker_dir=markers,
+    )
+    assert res is None
+    assert list(markers.iterdir()) == []
 
 
 @pytest.mark.parametrize(
