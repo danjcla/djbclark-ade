@@ -88,6 +88,7 @@ _SECRET_PARAM_KEYS = frozenset({
     "signature", "sig", "x-amz-signature", "x-amz-security-token", "x-amz-credential",
     "x-goog-signature", "x-goog-credential", "x-goog-security-token",
     "private_key", "key", "auth", "authorization", "session", "session_id", "sessionid",
+    "jsessionid", "phpsessid",
     "cookie", "bearer", "code", "credential", "credentials", "jwt", "sas", "sv",
     "oauth_token", "oauth_signature", "api_token", "pat", "go_token",
 })
@@ -337,6 +338,59 @@ def _redact_pem(text: str) -> str:
     return "".join(out)
 
 
+def _scan_quoted_end(text: str, start: int, n: int) -> int:
+    quote = text[start]
+    i = start + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            return i + 1
+        i += 1
+    return -1
+
+
+def _scan_auth_param_end(text: str, start: int, n: int, *, allow_semi: bool = False) -> int:
+    k_end = start
+    while k_end < n:
+        ch = text[k_end]
+        if ch.isascii() and (ch.isalnum() or ch in "_-."):
+            k_end += 1
+        else:
+            break
+    if k_end == start:
+        return -1
+    eq = k_end
+    while eq < n and text[eq] in (" ", "\t"):
+        eq += 1
+    if eq >= n or text[eq] != "=":
+        return -1
+    v_start = eq + 1
+    while v_start < n and text[v_start] in (" ", "\t"):
+        v_start += 1
+    if v_start >= n:
+        return eq + 1
+    if text[v_start] in ("\"", "'"):
+        q_end = _scan_quoted_end(text, v_start, n)
+        return n if q_end == -1 else q_end
+    v_end = v_start
+    while v_end < n:
+        ch = text[v_end]
+        if ch in (" ", "\t", "\r", "\n", ",", ")", "]", "}", "<", ">"):
+            break
+        if ch == ";":
+            if allow_semi and v_end + 1 < n and text[v_end + 1].isascii() and (
+                text[v_end + 1].isalnum() or text[v_end + 1] in "_-"
+            ):
+                v_end += 1
+                continue
+            break
+        v_end += 1
+    return v_end
+
+
 def _redact_auth_headers(text: str) -> str:
     if "authorization" not in text.lower():
         return text
@@ -366,13 +420,13 @@ def _redact_auth_headers(text: str) -> str:
             break
         if text[val_start] in ("\"", "'"):
             quote = text[val_start]
-            q_end = text.find(quote, val_start + 1)
+            q_end = _scan_quoted_end(text, val_start, n)
             if q_end == -1:
                 out.append("[REDACTED]")
                 pos = n
                 break
             out.append(f"{quote}[REDACTED]{quote}")
-            pos = q_end + 1
+            pos = q_end
             continue
         j = val_start
         while j < n and text[j] not in _AUTH_VALUE_DELIMS:
@@ -385,24 +439,43 @@ def _redact_auth_headers(text: str) -> str:
         k = j
         while k < n and text[k] in (" ", "\t"):
             k += 1
-        if k > j and k < n and text[k] not in _AUTH_VALUE_DELIMS:
-            t2 = k
-            while t2 < n and text[t2] not in _AUTH_VALUE_DELIMS:
-                t2 += 1
+        if k > j and k < n and (text[k] not in _AUTH_VALUE_DELIMS or text[k] in ("\"", "'")):
+            tok1_low = tok1.lower()
+            is_param_scheme = tok1_low in ("digest", "hawk", "aws4-hmac-sha256")
+            allow_semi = tok1_low == "aws4-hmac-sha256"
+            if is_param_scheme:
+                p_end = _scan_auth_param_end(text, k, n, allow_semi=allow_semi)
+                if p_end != -1:
+                    t2 = p_end
+                elif text[k] in ("\"", "'"):
+                    q_end = _scan_quoted_end(text, k, n)
+                    t2 = n if q_end == -1 else q_end
+                else:
+                    t2 = k
+                    while t2 < n and text[t2] not in _AUTH_VALUE_DELIMS:
+                        t2 += 1
+            elif text[k] in ("\"", "'"):
+                q_end = _scan_quoted_end(text, k, n)
+                t2 = n if q_end == -1 else q_end
+            else:
+                t2 = k
+                while t2 < n and text[t2] not in _AUTH_VALUE_DELIMS:
+                    t2 += 1
             tok2 = text[k:t2]
-            if tok1.lower() in _KNOWN_AUTH_SCHEMES:
+            if tok1_low in _KNOWN_AUTH_SCHEMES:
                 end_pos = t2
-                if tok1.lower() in ("digest", "hawk", "aws4-hmac-sha256"):
+                if is_param_scheme:
                     scan = t2
                     while scan < n:
-                        if text[scan] == ",":
-                            p = scan + 1
-                            while p < n and text[p] in (" ", "\t"):
+                        ws = scan
+                        while ws < n and text[ws] in (" ", "\t"):
+                            ws += 1
+                        if ws < n and text[ws] == ",":
+                            p = ws + 1
+                            while p < n and text[p] in (" ", "\t", ","):
                                 p += 1
-                            p_end = p
-                            while p_end < n and text[p_end] not in (" ", "\t", ";", ")", "]", "}", "<", ">"):
-                                p_end += 1
-                            if "=" in text[p:p_end]:
+                            p_end = _scan_auth_param_end(text, p, n, allow_semi=allow_semi)
+                            if p_end != -1:
                                 end_pos = p_end
                                 scan = p_end
                                 continue
@@ -501,12 +574,24 @@ def _scrub_kv_segment(segment: str, *, depth: int) -> str:
         return segment
     if "://" not in segment and "%" not in segment and "=" not in segment:
         return segment
+    seg_can_decode_secret = False
+    if depth < _MAX_SCRUB_DEPTH and "%" in segment:
+        dec_seg = _bounded_unquote(segment)
+        if dec_seg != segment:
+            seg_can_decode_secret = (
+                "://" in dec_seg
+                or dec_seg.count("=") > segment.count("=")
+            )
     out: list[str] = []
     n = len(segment)
     pos = 0
+    amp = segment.find("&", 0)
+    semi = segment.find(";", 0)
     while pos <= n:
-        amp = segment.find("&", pos)
-        semi = segment.find(";", pos)
+        if amp != -1 and amp < pos:
+            amp = segment.find("&", pos)
+        if semi != -1 and semi < pos:
+            semi = segment.find(";", pos)
         if amp == -1 and semi == -1:
             end = n
             delim = ""
@@ -534,11 +619,11 @@ def _scrub_kv_segment(segment: str, *, depth: int) -> str:
                     out.append(scrubbed_pair)
             elif _is_secret_key(key):
                 out.append(f"{key}=[REDACTED]")
-            elif depth < _MAX_SCRUB_DEPTH and val and ("://" in val or "%" in val):
+            elif depth < _MAX_SCRUB_DEPTH and val and ("://" in val or (seg_can_decode_secret and "%" in val)):
                 new_val = _scrub_urls_and_params(val, depth=depth + 1) if "://" in val else val
-                if "%" in new_val:
+                if seg_can_decode_secret and "%" in new_val:
                     decoded = _bounded_unquote(new_val)
-                    if decoded != new_val:
+                    if decoded != new_val and ("://" in decoded or "=" in decoded):
                         scrubbed_dec = _scrub_urls_and_params(decoded, depth=depth + 1)
                         scrubbed_dec = _redact_bare_secret_params(scrubbed_dec, _decode_pass=False)
                         if scrubbed_dec != decoded:
@@ -546,11 +631,11 @@ def _scrub_kv_segment(segment: str, *, depth: int) -> str:
                 out.append(f"{key}={new_val}")
             else:
                 out.append(pair)
-        elif depth < _MAX_SCRUB_DEPTH and pair and ("://" in pair or "%" in pair):
+        elif depth < _MAX_SCRUB_DEPTH and pair and ("://" in pair or (seg_can_decode_secret and "%" in pair)):
             new_pair = _scrub_urls_and_params(pair, depth=depth + 1) if "://" in pair else pair
-            if "%" in new_pair:
+            if seg_can_decode_secret and "%" in new_pair:
                 decoded = _bounded_unquote(new_pair)
-                if decoded != new_pair:
+                if decoded != new_pair and ("://" in decoded or "=" in decoded):
                     scrubbed_dec = _scrub_urls_and_params(decoded, depth=depth + 1)
                     scrubbed_dec = _redact_bare_secret_params(scrubbed_dec, _decode_pass=False)
                     if scrubbed_dec != decoded:
@@ -582,12 +667,15 @@ def _scrub_single_url(scheme: str, rest: str, *, depth: int) -> str:
     path_part = tail[:qf_pos]
     qf_part = tail[qf_pos:]
 
-    if "@" in authority:
+    has_at_auth = "@" in authority
+    host_for_check = authority
+    if has_at_auth:
         last_at = authority.rfind("@")
-        authority = "[REDACTED]@" + authority[last_at + 1:]
-    elif "@" in path_part:
+        host_for_check = authority[last_at + 1:]
+        authority = "[REDACTED]@" + host_for_check
+    if "@" in path_part:
         is_safe_handle = (
-            _is_valid_authority_no_creds(authority)
+            _is_valid_authority_no_creds(host_for_check)
             and path_part.startswith("/@")
             and "@" not in path_part[2:]
         )
@@ -595,6 +683,14 @@ def _scrub_single_url(scheme: str, rest: str, *, depth: int) -> str:
             last_at = path_part.rfind("@")
             authority = "[REDACTED]"
             path_part = "@" + path_part[last_at + 1:]
+    elif ";" in host_for_check:
+        semi_idx = host_for_check.find(";")
+        clean_host = host_for_check[:semi_idx + 1] + _scrub_kv_segment(host_for_check[semi_idx + 1:], depth=depth)
+        authority = f"[REDACTED]@{clean_host}" if has_at_auth else clean_host
+
+    if ";" in path_part:
+        semi_idx = path_part.find(";")
+        path_part = path_part[:semi_idx + 1] + _scrub_kv_segment(path_part[semi_idx + 1:], depth=depth)
 
     if qf_part:
         if qf_part.startswith("?"):
@@ -736,7 +832,10 @@ def _redact_bare_secret_params(text: str, *, _decode_pass: bool = True) -> str:
         word = res[pos:end]
         if "%" in word:
             decoded = _bounded_unquote(word)
-            if decoded != word:
+            if decoded != word and any(
+                decoded.count(tok) > word.count(tok)
+                for tok in ("://", "@", "=", "?", "#", "&", ";", "/")
+            ):
                 scrubbed = _scrub_urls_and_params(decoded, depth=1)
                 scrubbed = _redact_bare_params_once(scrubbed)
                 if scrubbed != decoded:
@@ -1179,7 +1278,9 @@ def _run_bounded(
             close_fds=True,
             start_new_session=True,
         )
-        assert proc.stdout is not None and proc.stderr is not None
+        if proc.stdout is None or proc.stderr is None:
+            _kill_and_reap(proc)
+            return None
         sel = selectors.DefaultSelector()
         for label, pipe in (("out", proc.stdout), ("err", proc.stderr)):
             os.set_blocking(pipe.fileno(), False)

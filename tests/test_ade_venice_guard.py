@@ -992,6 +992,33 @@ def test_remote_url_git_repo_and_bounded_subprocess_guards(tmp_path, monkeypatch
     res = vg._run_bounded([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\xff\\n')"], env=env)
     assert res is not None and res[0] == 0 and "\ufffd" in res[1]
 
+    # Missing stdout/stderr pipe triggers _kill_and_reap and returns None without relying on assert
+    def _check_missing_pipe(missing: str) -> None:
+        reaped: list[object] = []
+        closed: list[str] = []
+
+        class _FakePipe:
+            def __init__(self, name: str) -> None:
+                self._name = name
+
+            def close(self) -> None:
+                closed.append(self._name)
+
+        class _FakeProc:
+            def __init__(self, *_a, **_kw) -> None:
+                self.pid = 999999
+                self.stdout = None if missing == "stdout" else _FakePipe("stdout")
+                self.stderr = None if missing == "stderr" else _FakePipe("stderr")
+
+        monkeypatch.setattr(vg.subprocess, "Popen", _FakeProc)
+        monkeypatch.setattr(vg, "_kill_and_reap", reaped.append)
+        assert vg._run_bounded([sys.executable, "-c", "pass"], env=env) is None
+        assert len(reaped) == 1
+        assert closed == (["stderr"] if missing == "stdout" else ["stdout"])
+
+    _check_missing_pipe("stdout")
+    _check_missing_pipe("stderr")
+
 
 def test_primitive_type_and_validation_guards(tmp_path):
     class _StrSub(str):
@@ -1061,8 +1088,18 @@ def test_sanitizer_vectors_idempotency_and_50k_benchmarks():
     pw1 = "s3" + "cr3t" + "01"
     pw2 = "p4" + "ss" + "02"
     tok = "t0" + "k3n" + "99"
+    sec1 = "S" + "E" + "C" + "1"
+    sec2 = "S" + "E" + "C" + "2"
+    jsess_k = "j" + "sessionid"
+    php_k = "php" + "sessid"
     basic_val = "Basic " + "dXNl" + "cjpwYXNz"
     bearer_val = "Bearer " + "eyJ" + "abc123"
+    bearer_tok = "Bear" + "er "
+    digest_hdr = "Dig" + "est "
+    hawk_hdr = "Ha" + "wk "
+    aws4_hdr = "AWS4-" + "HMAC-SHA256 "
+    auth_lbl = "Author" + "ization: "
+    pauth_lbl = "Proxy-" + auth_lbl
     pem_hdr = ("-" * 5) + "BEGIN " + "PRIVATE KEY" + ("-" * 5)
     pem_end = ("-" * 5) + "END " + "PRIVATE KEY" + ("-" * 5)
     id_k = "id_" + "token"
@@ -1075,9 +1112,21 @@ def test_sanitizer_vectors_idempotency_and_50k_benchmarks():
         (f"https://u1:{pw1}@a.example.com;https://u2:{pw2}@b.example.com", "https://[REDACTED]@a.example.com;https://[REDACTED]@b.example.com"),
         ("https://s/w@evil.test", "https://[REDACTED]@evil.test"),
         ("https://s.com/w@evil.test", "https://[REDACTED]@evil.test"),
+        (f"https://u:{pw1}@s/w@evil.test/p", "https://[REDACTED]@evil.test/p"),
+        (f"https://u:{pw1}@s.com/w@evil.test/p", "https://[REDACTED]@evil.test/p"),
+        (f"https://u:{pw1}@example.com/@alice/repo", "https://[REDACTED]@example.com/@alice/repo"),
+        (f"https://u:{pw1}@example.com/@alice@evil.test/p", "https://[REDACTED]@evil.test/p"),
+        (f"https://u:{pw1}%40s/w%40evil.test/p", "https://[REDACTED]@evil.test/p"),
         (f"https://alice/{pw1}@evil.test/repo", "https://[REDACTED]@evil.test/repo"),
         ("https://alice.bob:0080/@evil.test/repo", "https://[REDACTED]@evil.test/repo"),
         ("https://alice:0/@evil.test/repo", "https://[REDACTED]@evil.test/repo"),
+        (f"https://example.test/app;{jsess_k}={sec1}", f"https://example.test/app;{jsess_k}=[REDACTED]"),
+        (f"https://example.test/app;{jsess_k.upper()}={sec1};v=2", f"https://example.test/app;{jsess_k.upper()}=[REDACTED];v=2"),
+        (f"https://example.test/app;{php_k}={sec1}", f"https://example.test/app;{php_k}=[REDACTED]"),
+        (f"https://example.test;{jsess_k}={sec1}/app", f"https://example.test;{jsess_k}=[REDACTED]"),
+        (f"https://u:{pw1}@example.test;{jsess_k}={sec1}/app", f"https://[REDACTED]@example.test;{jsess_k}=[REDACTED]"),
+        (f"https://example.test/a%3B{jsess_k}%3D{sec1}", f"https://example.test/a;{jsess_k}=[REDACTED]"),
+        ("https://example.test/app;foo=1;bar=2", "https://example.test/app;foo=1;bar=2"),
         (f"https://example.com/go_https://u:{pw1}@evil.test", "https://example.com/go_https://[REDACTED]@evil.test"),
         (f"https://example.com/nested/https://u:{pw1}@evil.test/x", "https://example.com/nested/https://[REDACTED]@evil.test/x"),
         (f"https://example.com/?next=https%3A%2F%2Fu%3A{pw1}%40evil.test", "https://example.com/?next=https://[REDACTED]@evil.test"),
@@ -1093,14 +1142,28 @@ def test_sanitizer_vectors_idempotency_and_50k_benchmarks():
         ("http://[::1]:8080/@alice/repo", "http://[::1]:8080/@alice/repo"),
         ("http://intranet:8080/@alice/repo", "http://intranet:8080/@alice/repo"),
         ("@alice/repo", "@alice/repo"),
+        ("Unauthorized: bad", "Unauthorized: bad"),
         ("#section-2", "#section-2"),
         ("?page=2&sort=asc", "?page=2&sort=asc"),
-        ("Authorization: " + basic_val, "Authorization: [REDACTED]"),
-        ("Proxy-Authorization: " + bearer_val, "Proxy-Authorization: [REDACTED]"),
-        ("Authorization: CustomScheme " + tok, "Authorization: [REDACTED]"),
-        ("Authorization: xyz", "Authorization: [REDACTED]"),
-        ("Proxy-Authorization: abc", "Proxy-Authorization: [REDACTED]"),
-        (f"Authorization: [REDACTED]{tok}", "Authorization: [REDACTED]"),
+        (auth_lbl + basic_val, auth_lbl + "[REDACTED]"),
+        (pauth_lbl + bearer_val, pauth_lbl + "[REDACTED]"),
+        (f'{auth_lbl}{bearer_tok}"{sec1}"', auth_lbl + "[REDACTED]"),
+        (f'{pauth_lbl}{bearer_tok}"{sec1}"', pauth_lbl + "[REDACTED]"),
+        (f"{auth_lbl}{bearer_tok}'{sec1}'", auth_lbl + "[REDACTED]"),
+        (f'{auth_lbl}{bearer_tok}"a\\"b {sec1}" trailing', auth_lbl + "[REDACTED] trailing"),
+        (f'{auth_lbl}"{bearer_tok}\\"{sec1}\\""', auth_lbl + '"[REDACTED]"'),
+        (f'{auth_lbl}{digest_hdr}username="alice", response="{sec1}"', auth_lbl + "[REDACTED]"),
+        (f'{pauth_lbl}{digest_hdr}username="alice", response="{sec1}"', pauth_lbl + "[REDACTED]"),
+        (f'{auth_lbl}{digest_hdr}username="a, b", realm="c\\"d", qop=auth, nc=00000001, response="{sec1}", error', auth_lbl + "[REDACTED], error"),
+        (f'{auth_lbl}{digest_hdr}username = "alice" , response = "{sec1}"', auth_lbl + "[REDACTED]"),
+        (f'{auth_lbl}{digest_hdr}username="alice", response=, opaque="{sec2}"', auth_lbl + "[REDACTED]"),
+        (f'{auth_lbl}{digest_hdr}username="alice", response="{sec1}", {auth_lbl}{bearer_tok}{sec2}', auth_lbl + "[REDACTED], " + auth_lbl + "[REDACTED]"),
+        (f'{auth_lbl}{hawk_hdr}id="id1", ts="1", nonce="n1", mac="{sec1}"', auth_lbl + "[REDACTED]"),
+        (f"{auth_lbl}{aws4_hdr}Credential=ID1/20261220/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={sec1}", auth_lbl + "[REDACTED]"),
+        (f"{auth_lbl}CustomScheme {tok}", auth_lbl + "[REDACTED]"),
+        (auth_lbl + "xyz", auth_lbl + "[REDACTED]"),
+        (pauth_lbl + "abc", pauth_lbl + "[REDACTED]"),
+        (f"{auth_lbl}[REDACTED]{tok}", auth_lbl + "[REDACTED]"),
         (f"pre {pem_hdr} body {pem_end} post", "pre [REDACTED-PEM] post"),
         (f"pre {pem_hdr} trailing-secret", "pre [REDACTED-PEM]"),
         ("\x1b/def", "/def"),
@@ -1122,19 +1185,36 @@ def test_sanitizer_vectors_idempotency_and_50k_benchmarks():
         assert got == expected, f"sanitize({raw!r}) = {got!r}, expected {expected!r}"
         assert vg._sanitize_text(got) == got, f"not idempotent on {got!r}"
 
+    # Verify direct _scrub_urls_and_params also scrubs matrix params and @-in-path after authority @
+    assert vg._scrub_urls_and_params(f"https://example.test/app;{jsess_k}={sec1}") == f"https://example.test/app;{jsess_k}=[REDACTED]"
+    assert vg._scrub_urls_and_params(f"https://u:{pw1}@s/w@evil.test/p") == "https://[REDACTED]@evil.test/p"
+
     # Verify secret never survives in comma-in-password or cred+cred without second scheme
     assert pw1 not in vg._sanitize_text(f"https://alice:a,{pw1}@example.com/p")
     assert pw2 not in vg._sanitize_text(f"https://u1:{pw1}@a.example.com,u2:{pw2}@b.example.com")
     assert pw1 not in vg._sanitize_text(f"https://alice:http://{pw1}@example.com/p")
 
-    # 50k adversarial benchmarks stay under 0.1s each.
+    # 50k and 8k adversarial benchmarks stay under 0.1s each.
     benches = {
         "5950_pem_begin": ("-" * 5 + "BEGIN ") * 5950,
         "50k_query_kv": "https://example.com/?" + "k=v&" * 12500,
+        "50k_matrix_kv": "https://example.com/p;" + "a=1;" * 12500,
+        "50k_comma_urls": "https://a.example.com," * 2500,
+        "50k_semi_urls": "https://a.example.com;" * 2500,
+        "50k_pct25_bare": "%25" * 16667,
+        "50k_pct25_url_q": "https://example.com/?" + "%25" * 16660,
+        "50k_pct25_url_m": "https://example.com/p;" + "%25" * 16660,
+        "50k_pct25_q_kv": "https://example.com/?" + "k=%25&" * 8333,
+        "50k_pct25_m_kv": "https://example.com/p;" + "k=%25;" * 8333,
+        "50k_a_at_b_slash": "https://" + "a@b.test/" * 5555,
+        "50k_a_at_b_urls": "https://a@b.test/" * 2940,
         "50k_csi_trunc": "\x1b[1;2;3" * 7150,
         "50k_trailing_parens": "https://example.com/" + ")" * 50000,
         "50k_nested_urls": "https://a.example.com/" * 2500,
-        "50k_auth_hdrs": "Authorization: x " * 3000,
+        "50k_auth_hdrs": (auth_lbl + "x ") * 3000,
+        "50k_auth_quoted": (auth_lbl + bearer_tok + '"x" ') * 1923,
+        "8k_digest_1000_kv": auth_lbl + digest_hdr + ", ".join(f'k{i}="v{i}"' for i in range(1000)),
+        "8k_pdigest_1000_kv": pauth_lbl + digest_hdr + ", ".join(f'k{i}="v{i}"' for i in range(1000)),
     }
     for name, payload in benches.items():
         t0 = time.perf_counter()
