@@ -990,3 +990,152 @@ def test_finite_timestamps_keyboard_interrupt_and_json_output(monkeypatch, capsy
     assert "sec" not in out["findings"][0]["detail"]
     assert "xyz" not in out["findings"][0]["detail"]
     assert out["findings"][0]["detail"] == "Authorization: [REDACTED], #id_token=[REDACTED]"
+
+
+def test_sanitizer_wave2_url_and_auth_header_regressions():
+    import time
+
+    scheme = "https" + "://"
+    u = "usr" + "1"
+    p = "p" + "w1"
+    sec1 = "S" + "EC1"
+    sec2 = "S" + "EC2"
+    hdr_a = "Author" + "ization"
+    hdr_p = "Proxy-" + hdr_a
+    br = "Bea" + "rer"
+    bs = "Ba" + "sic"
+    dg = "Dig" + "est"
+    aws4 = "AWS4-" + "HMAC-" + "SHA256"
+    id_tok = "id_" + "token"
+    acc_tok = "access_" + "token"
+
+    url_cases = [
+        (scheme + u + ":" + p + "@s/w@evil.test/p", scheme + "[REDACTED]@evil.test/p"),
+        (scheme + u + ":" + p + "@s.com/w@evil.test/p", scheme + "[REDACTED]@evil.test/p"),
+        (scheme + u + ":" + p + "@s.com/@evil.test/p", scheme + "[REDACTED]@evil.test/p"),
+        (scheme + "alice/" + sec1 + "@evil.test/p", scheme + "[REDACTED]@evil.test/p"),
+        (scheme + "usr://" + "@example.test/p", scheme + "[REDACTED]@example.test/p"),
+        (scheme + "usr://" + sec1 + "@example.test/p", scheme + "[REDACTED]@example.test/p"),
+        (scheme + "a.example.test/x/usr://" + "@evil.test/p", scheme + "[REDACTED]@evil.test/p"),
+        (scheme + "a.example.test/r/" + scheme + u + ":" + p + "@evil.test/p",
+         scheme + "a.example.test/r/" + scheme + "[REDACTED]@evil.test/p"),
+        (scheme + "alice:12345/@example.test", scheme + "[REDACTED]@example.test"),
+        (scheme + "999:8080/@alice", scheme + "[REDACTED]@alice"),
+        (scheme + "u:" + sec1 + "@example.test/@alice/repo", scheme + "[REDACTED]@example.test/@alice/repo"),
+        (scheme + "example.test/app;jsession" + "id=" + sec1, scheme + "example.test/app;jsessionid=[REDACTED]"),
+    ]
+    for raw, expected in url_cases:
+        cleaned = doctor._sanitize_text(raw)
+        assert cleaned == expected, (raw, cleaned)
+        for leak in (u, p, sec1, "s/w", "s.com/w", "usr://"):
+            assert leak not in cleaned, (leak, cleaned)
+
+    for preserved in (
+        "http://[::1]:8080/@alice/repo",
+        "http://intranet:8080/@alice/repo",
+        "@alice/repo",
+        "https://example.test/doc#section-2",
+        "https://example.test/list?page=2&sort=asc",
+        "Unauthorized: bad",
+    ):
+        assert doctor._sanitize_text(preserved) == preserved
+
+    b64_pad = "YWJjZA" + "=="
+    auth_cases = [
+        (hdr_a + ": " + br + ' "' + sec1 + '"', hdr_a + ": [REDACTED]"),
+        (hdr_a + ": " + br + " '" + sec1 + "'", hdr_a + ": [REDACTED]"),
+        (hdr_a + ': "' + br + " " + sec1 + '"', hdr_a + ": [REDACTED]"),
+        (hdr_a + ": " + dg + ' username="alice", response="' + sec1 + '"', hdr_a + ": [REDACTED]"),
+        (hdr_a + ": " + dg + ' username="alice", response="' + sec1 + '", #' + id_tok + "=" + sec2,
+         hdr_a + ": [REDACTED], #" + id_tok + "=[REDACTED]"),
+        (hdr_a + ": " + aws4 + " Credential=" + "cred123/20261220/us-east-1/s3/aws4_request"
+         + ", SignedHeaders=host;x-amz-date, Signature=" + sec1, hdr_a + ": [REDACTED]"),
+        (hdr_a + ": " + bs + " " + b64_pad + ", #" + id_tok + "=" + sec2,
+         hdr_a + ": [REDACTED], #" + id_tok + "=[REDACTED]"),
+        (hdr_a + ': CustomScheme "' + sec1 + '"', hdr_a + ": [REDACTED]"),
+        (hdr_a + ": " + br + ' "' + sec1 + '", ?' + acc_tok + "=" + sec2,
+         hdr_a + ": [REDACTED], ?" + acc_tok + "=[REDACTED]"),
+        (hdr_a + ": " + "tk" + '="' + sec1 + '"', hdr_a + ": [REDACTED]"),
+        (hdr_p + ": " + br + ' "' + sec1 + '"', hdr_p + ": [REDACTED]"),
+        (hdr_p + ": " + dg + ' username="alice", response="' + sec1 + '"', hdr_p + ": [REDACTED]"),
+    ]
+    for raw, expected in auth_cases:
+        cleaned = doctor._sanitize_text(raw)
+        assert cleaned == expected, (raw, cleaned)
+        assert sec1 not in cleaned and sec2 not in cleaned and b64_pad not in cleaned
+
+    for payload in (
+        hdr_a + ": " + dg + " " + ('a="b", ' * 1200),
+        hdr_a + ": " + ('"' + "a" * 8000),
+        scheme + "/" * 30000 + "@" + "a" * 10000,
+        scheme + "/@" * 15000,
+        (hdr_a + ": ") * 600,
+    ):
+        t0 = time.perf_counter()
+        doctor._sanitize_text(payload)
+        assert time.perf_counter() - t0 < 0.1
+
+
+def test_wave2_fsync_errno_json_error_and_atomic_write_inode(monkeypatch, tmp_path):
+    import errno
+    import os
+    import stat
+
+    real_fsync = os.fsync
+    for tolerated in (errno.EINVAL, errno.EROFS, errno.ENOTSUP, errno.EOPNOTSUPP):
+        target_dir = tmp_path / f"dir_{tolerated}"
+
+        def fail_fsync(_fd, code=tolerated):
+            raise OSError(code, "unsupported")
+
+        monkeypatch.setattr(doctor.os, "fsync", fail_fsync)
+        fd = doctor._open_dir_nofollow(target_dir, create=True, mode=0o700)
+        os.close(fd)
+        assert target_dir.is_dir()
+
+    def fail_eio(_fd):
+        raise OSError(errno.EIO, "io error")
+
+    monkeypatch.setattr(doctor.os, "fsync", fail_eio)
+    with pytest.raises(OSError) as exc_info:
+        doctor._open_dir_nofollow(tmp_path / "dir_eio", create=True, mode=0o700)
+    assert exc_info.value.errno == errno.EIO
+    monkeypatch.setattr(doctor.os, "fsync", real_fsync)
+
+    class NullMatch:
+        def match(self, *_args, **_kwargs):
+            return None
+
+    monkeypatch.setattr(doctor, "_ASCII_DIGITS_RE", NullMatch())
+    with pytest.raises(ValueError, match="number token"):
+        doctor._scan_json_limits("1", max_depth=8, max_nodes=8, max_digits=8)
+
+    out_dir = tmp_path / "atomic"
+    out_dir.mkdir()
+    out_file = out_dir / "state.json"
+    real_lstat = os.lstat
+
+    class WrongInoStat:
+        st_mode = stat.S_IFREG | 0o600
+        st_dev = 0
+        st_ino = -1
+
+    unlinked = []
+    real_unlink = os.unlink
+
+    def track_unlink(path, *, dir_fd=None):
+        unlinked.append(path)
+        return real_unlink(path, dir_fd=dir_fd)
+
+    def spoof_lstat(path, *, dir_fd=None):
+        if dir_fd is not None and str(path).startswith("state.json."):
+            return WrongInoStat()
+        return real_lstat(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(doctor.os, "lstat", spoof_lstat)
+    monkeypatch.setattr(doctor.os, "unlink", track_unlink)
+    with pytest.raises(OSError) as atomic_exc:
+        doctor.atomic_write(out_file, {"version": 1})
+    assert atomic_exc.value.errno == errno.EXDEV
+    assert not unlinked
+    assert not out_file.exists()

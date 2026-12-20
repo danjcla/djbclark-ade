@@ -81,9 +81,18 @@ _CTRL_OR_ESC_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _JSON_SPECIAL_RE = re.compile(r'["{}\[\]0-9]')
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN ", re.IGNORECASE)
 _PEM_LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,100}")
+_AUTH_PARAM_VAL = (
+    r"""(?:"(?:[^"\\\r\n]|\\[^\r\n])*"?|'(?:[^'\\\r\n]|\\[^\r\n])*'?|[^\s,=<>\"'][^\s,\"'<>]*)"""
+)
+_AUTH_PARAM = rf"[A-Za-z0-9._-]{{1,64}}[ \t]*=[ \t]*{_AUTH_PARAM_VAL}"
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)\b((?:proxy-)?authorization)[ \t]*[:=][ \t]*[\"']?"
-    r"(?:([A-Za-z][A-Za-z0-9._+-]{0,31})[ \t]+([^\s,;\"'<>]+)|([^\s,;\"'<>]+))[\"']?"
+    r"(?i)\b((?:proxy-)?authorization)[ \t]*[:=][ \t]*"
+    r"(?:\"(?:[^\"\\\r\n]|\\[^\r\n])*\"?|'(?:[^'\\\r\n]|\\[^\r\n])*'?"
+    rf"|[A-Za-z][A-Za-z0-9._+-]{{0,31}}[ \t]+{_AUTH_PARAM}(?:[ \t]*,[ \t]*{_AUTH_PARAM})*"
+    r"|[A-Za-z][A-Za-z0-9._+-]{0,31}[ \t]+"
+    r"(?:\"(?:[^\"\\\r\n]|\\[^\r\n])*\"?|'(?:[^'\\\r\n]|\\[^\r\n])*'?|[^\s,;\"'<>]+)"
+    rf"|{_AUTH_PARAM}"
+    r"|[^\s,;\"'<>]+)"
 )
 _AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)[ \t]+([A-Za-z0-9._~+/=-]{4,})")
 _TOKEN_SHAPES = (
@@ -481,8 +490,10 @@ def _is_canonical_host_port(host_part: str, port_part: str) -> bool:
     lowered = host_part.lower()
     if lowered == "localhost":
         return True
-    if "." not in host_part or len(host_part) > 253:
+    if len(host_part) > 253:
         return False
+    if "." not in host_part:
+        return _DNS_LABEL_RE.fullmatch(host_part) is not None and any(ch.isalpha() for ch in host_part)
     labels = host_part.split(".")
     if any(_DNS_LABEL_RE.fullmatch(label) is None for label in labels):
         return False
@@ -573,6 +584,27 @@ def _scheme_start_before(text: str, sep: int) -> int:
     return start
 
 
+def _looks_like_host_after_at(after_at: str) -> bool:
+    seg = after_at.split("/", 1)[0]
+    if not seg:
+        return False
+    return "." in seg or ":" in seg or seg.startswith("[") or seg.lower() == "localhost"
+
+
+def _find_last_cred_at_in_path(auth_and_path: str, slash_idx: int) -> int:
+    end = len(auth_and_path)
+    while end > slash_idx + 1:
+        idx = auth_and_path.rfind("@", slash_idx + 1, end)
+        if idx == -1:
+            return -1
+        if auth_and_path[idx - 1] != "/":
+            return idx
+        if idx >= 3 and auth_and_path[idx - 3 : idx] == "://":
+            return idx
+        end = idx
+    return -1
+
+
 def _scrub_single_url(url: str, sep_offset: int, *, depth: int) -> str:
     scheme_prefix = url[: sep_offset + 3]
     rest = url[sep_offset + 3 :]
@@ -594,15 +626,30 @@ def _scrub_single_url(url: str, sep_offset: int, *, depth: int) -> str:
             auth_and_path = "[REDACTED]@" + auth_and_path[at_idx + 1 :]
     else:
         before_slash = auth_and_path[:slash_idx]
-        at_before = before_slash.rfind("@")
-        if at_before != -1:
-            auth_and_path = "[REDACTED]@" + auth_and_path[at_before + 1 :]
+        cred_at = _find_last_cred_at_in_path(auth_and_path, slash_idx)
+        if cred_at != -1:
+            auth_and_path = "[REDACTED]@" + auth_and_path[cred_at + 1 :]
         else:
-            at_in_path = auth_and_path.rfind("@", slash_idx + 1)
-            if at_in_path != -1 and ":" in before_slash:
-                hp = _split_host_and_port(before_slash)
-                if hp is None or not _is_canonical_host_port(hp[0], hp[1]):
+            at_before = before_slash.rfind("@")
+            if at_before != -1:
+                at_in_path = auth_and_path.rfind("@", slash_idx + 1)
+                if at_in_path != -1 and _looks_like_host_after_at(auth_and_path[at_in_path + 1 :]):
                     auth_and_path = "[REDACTED]@" + auth_and_path[at_in_path + 1 :]
+                else:
+                    auth_and_path = "[REDACTED]@" + auth_and_path[at_before + 1 :]
+            else:
+                at_in_path = auth_and_path.rfind("@", slash_idx + 1)
+                if at_in_path != -1 and ":" in before_slash:
+                    hp = _split_host_and_port(before_slash)
+                    if hp is None or not _is_canonical_host_port(hp[0], hp[1]):
+                        auth_and_path = "[REDACTED]@" + auth_and_path[at_in_path + 1 :]
+                    elif (
+                        "." not in hp[0]
+                        and not hp[0].startswith("[")
+                        and hp[0].lower() != "localhost"
+                        and _looks_like_host_after_at(auth_and_path[at_in_path + 1 :])
+                    ):
+                        auth_and_path = "[REDACTED]@" + auth_and_path[at_in_path + 1 :]
 
     if tail:
         tail = _scrub_url_tail(tail, depth=depth)
@@ -621,6 +668,7 @@ def _scrub_urls(text: str, *, depth: int) -> str:
         return text
     out: list[str] = []
     pos = 0
+    stop_end = -1
     while pos < n:
         sep = text.find("://", pos)
         if sep == -1:
@@ -633,20 +681,34 @@ def _scrub_urls(text: str, *, depth: int) -> str:
             out.append(text[pos : sep + 3])
             pos = sep + 3
             continue
-        next_sep = text.find("://", sep + 3)
-        limit = n
-        if next_sep != -1:
+        if stop_end <= sep + 3:
+            stop_match = _URL_STOP_RE.search(text, sep + 3)
+            stop_end = stop_match.start() if stop_match is not None else n
+        limit = stop_end
+        search_pos = sep + 3
+        found_next = False
+        while search_pos < stop_end:
+            next_sep = text.find("://", search_pos, stop_end)
+            if next_sep == -1:
+                break
             next_scheme = _scheme_start_before(text, next_sep)
+            if next_scheme == sep + 3 or (
+                next_sep + 3 < stop_end
+                and text[next_sep + 3] == "@"
+                and next_scheme > sep + 3
+                and text[next_scheme - 1] == "/"
+            ):
+                search_pos = next_sep + 3
+                continue
             if sep + 3 <= next_scheme < next_sep:
                 limit = next_scheme
-        stop_match = _URL_STOP_RE.search(text, sep + 3, limit)
-        if stop_match is not None:
-            url_end = stop_match.start()
-        else:
-            url_end = limit
-            if next_sep != -1 and limit < n:
-                while url_end > sep + 3 and text[url_end - 1] in ",;":
-                    url_end -= 1
+                found_next = True
+                break
+            search_pos = next_sep + 3
+        url_end = limit
+        if found_next:
+            while url_end > sep + 3 and text[url_end - 1] in ",;":
+                url_end -= 1
         out.append(text[pos:scheme_start])
         out.append(_scrub_single_url(text[scheme_start:url_end], sep - scheme_start, depth=depth))
         pos = max(url_end, sep + 3)
@@ -925,7 +987,11 @@ def _open_dir_nofollow(path: Path, *, create: bool = False, mode: int = 0o700) -
                 except FileExistsError:
                     created = False
                 if created:
-                    os.fsync(cur_fd)
+                    try:
+                        os.fsync(cur_fd)
+                    except OSError as exc:
+                        if exc.errno not in (errno.EINVAL, errno.EROFS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                            raise
                 next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
                 if created:
                     os.fchmod(next_fd, mode)
@@ -1066,7 +1132,8 @@ def _scan_json_limits(text: str, *, max_depth: int, max_nodes: int, max_digits: 
             continue
         # ASCII digit run.
         d_match = _ASCII_DIGITS_RE.match(text, i)
-        assert d_match is not None
+        if d_match is None:
+            raise ValueError("Invalid JSON number token")
         end = d_match.end()
         if end - i > max_digits:
             raise ValueError("JSON number exceeds digit limit")
@@ -1233,27 +1300,40 @@ def atomic_write(path: Path, data: dict) -> None:
         raise ValueError("Invalid state file path")
     target = Path(abs_str)
     dir_fd = _open_dir_nofollow(target.parent, create=False)
-    tmp_name = ""
+    tmp_base = ""
+    tmp_st: os.stat_result | None = None
     fd = -1
     replaced = False
     try:
         fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", dir=target.parent)
+        tmp_base = os.path.basename(tmp_name)
+        tmp_st = os.fstat(fd)
+        cur_st = os.lstat(tmp_base, dir_fd=dir_fd)
+        if (not stat.S_ISREG(tmp_st.st_mode)
+                or not stat.S_ISREG(cur_st.st_mode)
+                or tmp_st.st_dev != cur_st.st_dev
+                or tmp_st.st_ino != cur_st.st_ino):
+            raise OSError(errno.EXDEV, "Temporary file changed directory or inode")
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as out:
             fd = -1
             out.write(payload)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(os.path.basename(tmp_name), target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.replace(tmp_base, target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         replaced = True
         os.fsync(dir_fd)
     finally:
         if fd != -1:
             with contextlib.suppress(OSError):
                 os.close(fd)
-        if tmp_name and not replaced:
+        if tmp_base and not replaced and tmp_st is not None:
             with contextlib.suppress(OSError):
-                os.unlink(os.path.basename(tmp_name), dir_fd=dir_fd)
+                cur_st = os.lstat(tmp_base, dir_fd=dir_fd)
+                if (stat.S_ISREG(cur_st.st_mode)
+                        and cur_st.st_dev == tmp_st.st_dev
+                        and cur_st.st_ino == tmp_st.st_ino):
+                    os.unlink(tmp_base, dir_fd=dir_fd)
         os.close(dir_fd)
 
 
