@@ -28,7 +28,7 @@ def clean(value: str) -> str:
 
 
 def _has_ctrl(value: str) -> bool:
-    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+    return any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in value)
 
 
 def _unique_json_pairs(pairs: list[tuple[str, object]]) -> dict:
@@ -74,12 +74,12 @@ def field(record: dict, *keys: str) -> str | None:
 
 
 def read_bounded(path: Path, limit: int) -> bytes:
-    if limit < 0:
+    if type(limit) is not int or limit < 0:
         return b""
     flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     try:
         fd = os.open(os.fspath(path), flags)
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         return b""
     try:
         st = os.fstat(fd)
@@ -118,10 +118,9 @@ def parse(raw: bytes) -> dict:
 
 def _safe_home() -> Path | None:
     raw = os.environ.get("HOME", "")
-    home = raw.strip()
-    if not home or _has_ctrl(raw) or not os.path.isabs(home):
+    if not raw or raw != raw.strip() or _has_ctrl(raw) or not os.path.isabs(raw):
         return None
-    return Path(home)
+    return Path(raw)
 
 
 def _safe_path(raw: str | None) -> Path | None:
@@ -269,7 +268,9 @@ def cli_json(host: str, *args: str):
         or any(ch.isspace() for ch in host)
     ):
         raise paseo.DaemonError("invalid Paseo host")
-    cmd_label = clean(" ".join(str(arg) for arg in args[:2]))
+    if not all(isinstance(arg, str) and "\x00" not in arg for arg in args):
+        raise paseo.DaemonError("invalid Paseo argument")
+    cmd_label = clean(" ".join(args[:2]))
     try:
         result = subprocess.run(
             ["paseo", f"--host={host}", "--json", *args],
@@ -283,10 +284,10 @@ def cli_json(host: str, *args: str):
         )
     except subprocess.TimeoutExpired as exc:
         raise paseo.DaemonError(f"paseo {cmd_label} timed out") from exc
-    except (OSError, OverflowError) as exc:
+    except (OSError, OverflowError, ValueError) as exc:
         raise paseo.DaemonError(f"paseo {cmd_label} failed: {clean(str(exc))}") from exc
     if type(result.returncode) is not int or result.returncode != 0:
-        raise paseo.DaemonError(f"paseo {cmd_label} exited {result.returncode}")
+        raise paseo.DaemonError(f"paseo {cmd_label} exited {clean(str(result.returncode))}")
     stdout = result.stdout
     if not isinstance(stdout, str):
         raise paseo.DaemonError(f"paseo {cmd_label} returned invalid output")
