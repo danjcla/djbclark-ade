@@ -127,7 +127,8 @@ its error, or its routing service cannot be read or identified. Dry runs report
 a confirmed cap without touching the latch. The state is locked and replaced atomically with mode 0600
 at `~/.local/state/ade/pi-defaults/blocks.json`. Records contain the pool key,
 failure class, timestamp and an expiry for daemon-error evidence. The reset
-time stated by the provider wins. Without a stated reset, the expiry is the
+time stated by the provider wins, clamped to 31 days after the observation.
+Without a stated reset, the expiry is the
 snapshot's `updatedAt` plus `[routing.pi_last_error].latch_ttl_seconds`
 (default one hour). A current error inspected by the dispatch detector or
 `--latch-from-agent` uses inspection time if the daemon omitted `updatedAt`.
@@ -146,17 +147,20 @@ result. `clinepass/*` is the configured primary namespace.
 
 C4. `bin/pi-default --clear-block zai` removes only that latch after the operator
 has established recovery. It writes that pool's `cleared` cutoff as a
-timezone-aware timestamp. A snapshot can relatch the pool only when its
-`updatedAt` is later than the cutoff. A timestamp-less inspection cannot
-relatch the pool while the cutoff is not older than
-`[routing.pi_last_error].latch_ttl_seconds` (default one hour). A cutoff
-older than that TTL no longer blocks, and the next latch write removes it.
-When `latch_ttl_seconds` is not an integer from 1 to 86400, age does not
-remove cutoffs. A missing cutoff does not block. A non-string, unparseable,
-or timezone-naive cutoff makes latch state invalid: `read_block_state`
-raises, the file is not rewritten, and the observation is not latched. A
-fleet clear also needs the [coordination state CAS](quota-recovery.md).
-Other pools and unrelated state are retained.
+timezone-aware timestamp. A snapshot with `updatedAt` can relatch the pool
+only when that timestamp is later than the cutoff, however old the cutoff is.
+A timestamp-less inspection cannot relatch the pool while the cutoff is not
+older than `[routing.pi_last_error].latch_ttl_seconds` (default one hour).
+Once the cutoff is older than that TTL, a timestamp-less inspection may
+relatch. The cutoff record stays until a latch write finds it older than the
+longer of that TTL and 31 days, the maximum horizon of a stated reset. When
+`latch_ttl_seconds` is not an integer from 1 to 86400, age does not remove
+cutoffs and does not release a timestamp-less inspection. A missing cutoff
+does not block. A non-string, unparseable, or timezone-naive cutoff makes
+latch state invalid: `read_block_state` raises, the file is not rewritten,
+and the observation is not latched. A fleet clear also needs the
+[coordination state CAS](quota-recovery.md). Other pools and unrelated state
+are retained.
 
 ## D. Rollout and rollback
 

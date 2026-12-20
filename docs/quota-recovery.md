@@ -373,8 +373,12 @@ fence plus launches can overrun; L4).
    Confirmed Pi caps write host-local state and merge into
    `ade.fleet.v1.quota.latches`. The fleet merge preserves the longer active
    latch. A daemon error expires at its stated reset or one configured TTL
-   after the observed error time. A local clear records a cutoff so a sweep
-   cannot replay an older error on that coordinator. Clear the host-local
+   after the observed error time. A stated reset more than 31 days after the
+   observation is clamped to that horizon. A local clear records a cutoff so a
+   sweep cannot replay an older timestamped error on that coordinator, at any
+   age of the cutoff. The cutoff record is kept until it is older than the
+   longer of the latch TTL and that 31-day horizon. A timestamp-less inspection
+   may proceed once the cutoff is older than the TTL. Clear the host-local
    copies before removing that fleet entry with the coordination state CAS.
    An enrolled host can publish pre-existing latches by running its own sweep.
    The sweep lists closed depleted sessions and leaves them closed. It permits

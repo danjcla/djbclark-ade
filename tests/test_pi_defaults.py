@@ -499,7 +499,7 @@ def test_active_latch_publishes_the_stored_expiry_not_a_later_observation(monkey
     assert defaults.local_latch_records()["anthropic"] == published
 
 
-def test_clear_older_than_the_latch_ttl_is_pruned_and_can_relatch(monkeypatch):
+def test_inferred_observation_relatches_after_ttl_while_cutoff_remains(monkeypatch):
     start = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
     policy = dict(router.POLICY["routing"], pi_last_error={"latch_ttl_seconds": 60})
     monkeypatch.setitem(router.POLICY, "routing", policy)
@@ -523,8 +523,74 @@ def test_clear_older_than_the_latch_ttl_is_pruned_and_can_relatch(monkeypatch):
     Clock.current = start + timedelta(seconds=61)
     assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
     saved = json.loads(path.read_text())
-    assert "cursor" not in saved.get("cleared", {})
+    assert saved["cleared"]["cursor"] == start.isoformat()
     assert saved["blocked"]["cursor"]["reason"] == "billing"
+
+
+def test_pre_clear_stated_reset_cannot_relatch_after_the_ttl(monkeypatch):
+    start = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    policy = dict(router.POLICY["routing"], pi_last_error={"latch_ttl_seconds": 60})
+    monkeypatch.setitem(router.POLICY, "routing", policy)
+
+    class Clock(datetime):
+        current = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    monkeypatch.setattr(defaults, "datetime", Clock)
+    defaults.update_block("anthropic", None)
+    path = router.pi_block_state_path()
+    before = path.read_bytes()
+    snapshot = {"id": "worker", "provider": "pi", "status": "idle", "model": ANTHROPIC_MODEL,
+                "updatedAt": (start - timedelta(seconds=1)).isoformat(), "lastError": SPEND_CAP}
+    Clock.current = start + timedelta(minutes=61)
+    result = defaults.latch_from_snapshot(snapshot, "worker", dry_run=False, allow_idle=True)
+    assert result["outcome"] == "no_cap"
+    assert path.read_bytes() == before
+    assert "anthropic" not in defaults.local_latch_records()
+
+
+def test_stated_reset_is_clamped_to_the_horizon():
+    observed = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    raw = SPEND_CAP.replace("2027-01-01", "2028-06-01")
+    reason, until = defaults.agent_cap(raw, ANTHROPIC_MODEL, observed.isoformat())
+    assert reason == "billing"
+    assert until == observed + defaults.STATED_RESET_HORIZON
+
+
+def test_cutoff_is_pruned_only_after_the_stated_reset_horizon(monkeypatch):
+    start = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    policy = dict(router.POLICY["routing"], pi_last_error={"latch_ttl_seconds": 60})
+    monkeypatch.setitem(router.POLICY, "routing", policy)
+
+    class Clock(datetime):
+        current = start
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    monkeypatch.setattr(defaults, "datetime", Clock)
+    defaults.update_block("cursor", None)
+    path = router.pi_block_state_path()
+    snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": "cursor/example",
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
+    Clock.current = start + defaults.STATED_RESET_HORIZON
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
+    assert "cursor" in json.loads(path.read_text())["cleared"]
+    Clock.current = start + defaults.STATED_RESET_HORIZON + timedelta(seconds=1)
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["outcome"] == "latched"
+    assert "cursor" not in json.loads(path.read_text()).get("cleared", {})
+
+
+def test_non_object_block_state_raises_value_error():
+    path = router.pi_block_state_path()
+    path.write_text("[]\n")
+    with pytest.raises(ValueError, match="invalid Pi latch state"):
+        defaults.read_block_state(path)
+    assert path.read_text() == "[]\n"
 
 
 def test_corrupt_clear_is_not_a_missing_cutoff():
