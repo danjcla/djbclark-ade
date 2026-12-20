@@ -218,7 +218,7 @@ class GhAppTokenError(RuntimeError):
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse all 3xx redirects so Authorization Bearer JWT/tokens are never forwarded."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         safe_code = code if type(code) is int else 0
         raise urllib.error.HTTPError(
             req.full_url,
@@ -569,7 +569,16 @@ def _redact_kv_pairs(segment: str, *, depth: int = 0) -> tuple[str, bool]:
         else:
             k = item[:eq]
             v = item[eq + 1 :]
-            if _is_sensitive_key(k):
+            unq_k = _multi_unquote(k) if (":" in k or "%" in k) else k
+            if depth < _MAX_NESTED_URL_DEPTH and "://" in unq_k:
+                unq_item = _multi_unquote(item)
+                scrubbed_item = _redact_urls(unq_item, _depth=depth + 1)
+                if scrubbed_item != unq_item:
+                    out.append(scrubbed_item)
+                    changed = True
+                else:
+                    out.append(item)
+            elif _is_sensitive_key(k):
                 out.append(f"{k}=[REDACTED]")
                 changed = True
             elif depth < _MAX_NESTED_URL_DEPTH and v:
@@ -583,6 +592,11 @@ def _redact_kv_pairs(segment: str, *, depth: int = 0) -> tuple[str, bool]:
                         out.append(item)
                 elif "=" in unq and unq != v:
                     scrubbed_kv, sub_changed = _redact_kv_pairs(unq, depth=depth + 1)
+                    if "?" in scrubbed_kv or "#" in scrubbed_kv:
+                        scrubbed_nested = _redact_bare_fragments(scrubbed_kv, _depth=depth + 1)
+                        if scrubbed_nested != scrubbed_kv:
+                            scrubbed_kv = scrubbed_nested
+                            sub_changed = True
                     if sub_changed:
                         out.append(f"{k}={scrubbed_kv}")
                         changed = True
@@ -617,6 +631,50 @@ def _find_url_end(text: str, start: int) -> int:
     return j
 
 
+def _find_scheme_start(text: str, sep: int, min_pos: int) -> int:
+    s_start = sep
+    limit = max(min_pos, sep - 32)
+    while s_start > limit and _is_scheme_char(text[s_start - 1]):
+        s_start -= 1
+    return s_start
+
+
+def _find_nested_url_end(text: str, auth_start: int, run_end: int) -> int:
+    """Stop before a subsequent `,`/`;`-delimited or path-nested `scheme://` within `run_end`."""
+    scan = auth_start
+    qf_cursor = auth_start
+    while scan < run_end:
+        next_sep = text.find("://", scan, run_end)
+        if next_sep == -1:
+            return run_end
+        if text.find("?", qf_cursor, next_sep) != -1 or text.find("#", qf_cursor, next_sep) != -1:
+            return run_end
+        qf_cursor = next_sep + 3
+        s2 = _find_scheme_start(text, next_sep, auth_start)
+        if s2 < next_sep and text[s2].isascii() and text[s2].isalpha():
+            if s2 > auth_start and text[s2 - 1] in ",;":
+                return s2 - 1
+            return s2
+        scan = next_sep + 3
+    return run_end
+
+
+def _find_path_end_after_at(path: str, start: int, cached_slash: int, cached_bslash: int) -> tuple[int, int, int]:
+    """Return (cand_end, next_slash, next_bslash) using forward-only cached delimiter lookups."""
+    n = len(path)
+    if cached_slash != -1 and cached_slash < start:
+        cached_slash = path.find("/", start)
+    if cached_bslash != -1 and cached_bslash < start:
+        cached_bslash = path.find("\\", start)
+    if cached_slash != -1 and cached_bslash != -1:
+        return min(cached_slash, cached_bslash), cached_slash, cached_bslash
+    if cached_slash != -1:
+        return cached_slash, cached_slash, cached_bslash
+    if cached_bslash != -1:
+        return cached_bslash, cached_slash, cached_bslash
+    return n, cached_slash, cached_bslash
+
+
 def _redact_authority_and_path(text: str, auth_start: int, qf_start: int) -> tuple[str, int]:
     """Redact userinfo (including malformed/slash-only/dotted/leading-zero ports with @+/).
 
@@ -634,32 +692,39 @@ def _redact_authority_and_path(text: str, auth_start: int, qf_start: int) -> tup
     elif "@" in authority:
         at_idx = authority.rfind("@")
         hostport = authority[at_idx + 1 :]
-        if hostport and not _is_valid_hostport(hostport) and "@" in path:
-            red_tail = _redact_path_to_host_at(path)
+        hostport_valid = bool(hostport and _is_valid_hostport(hostport))
+        if "@" in path:
+            red_tail = _redact_path_to_host_at(path, require_non_slash_before=hostport_valid)
             if red_tail is not None:
                 red_auth_path = "[REDACTED]" + red_tail
+            elif hostport_valid:
+                red_auth_path = "[REDACTED]@" + hostport + path
             else:
                 red_auth_path = "[REDACTED]" + path
-        elif hostport and not _is_valid_hostport(hostport):
+        elif hostport and not hostport_valid:
             red_auth_path = "[REDACTED]" + path
         else:
             red_auth_path = "[REDACTED]@" + hostport + path
     elif not _is_valid_hostport(authority):
         # Malformed host/port (e.g. user:p/w@host, user:/@host, user:08080/@host, user:80.1/@host)
         if "@" in path:
-            red_tail = _redact_path_to_host_at(path)
-            if red_tail is not None:
-                red_auth_path = "[REDACTED]" + red_tail
-            else:
-                red_auth_path = "[REDACTED]" + path
+            red_tail = _redact_path_to_host_at(path, require_non_slash_before=False)
+            red_auth_path = "[REDACTED]" + (red_tail if red_tail is not None else path)
         else:
             red_auth_path = "[REDACTED]" + path
     elif "%" in authority:
         unq_auth = _multi_unquote(authority)
         if "@" in unq_auth or ":" in unq_auth or "\\" in unq_auth or "/" in unq_auth:
             red_auth_path = "[REDACTED]" + path
+        elif "@" in path:
+            red_tail = _redact_path_to_host_at(path, require_non_slash_before=True)
+            red_auth_path = ("[REDACTED]" + red_tail) if red_tail is not None else (authority + path)
         else:
             red_auth_path = authority + path
+    elif "@" in path:
+        # Catch slash-only passwords (e.g. alice/SECRET@evil.test) while preserving `/@alice/repo`.
+        red_tail = _redact_path_to_host_at(path, require_non_slash_before=True)
+        red_auth_path = ("[REDACTED]" + red_tail) if red_tail is not None else (authority + path)
     else:
         red_auth_path = authority + path
 
@@ -674,59 +739,88 @@ def _redact_authority_and_path(text: str, auth_start: int, qf_start: int) -> tup
     return red_auth_path, qf_start
 
 
-def _redact_path_to_host_at(path: str) -> str | None:
+def _redact_path_to_host_at(path: str, *, require_non_slash_before: bool = False) -> str | None:
     """Scan forward linearly for the `@hostport` boundary inside a path segment."""
     n = len(path)
     scan = 0
+    cached_slash = 0
+    cached_bslash = 0
+    last_valid_non_slash_at = -1
+    first_valid_slash_at = -1
+    last_non_slash_at = -1
     last_at = -1
     while scan < n:
         at_pos = path.find("@", scan)
         if at_pos == -1:
             break
         last_at = at_pos
-        slash_after = path.find("/", at_pos + 1)
-        cand_end = n if slash_after == -1 else slash_after
-        cand_hostport = path[at_pos + 1 : cand_end]
-        if cand_hostport and _is_valid_hostport(cand_hostport):
-            return path[at_pos:]
+        preceded_by_sep = at_pos > 0 and path[at_pos - 1] in "/\\"
+        if not preceded_by_sep:
+            last_non_slash_at = at_pos
+        cand_end, cached_slash, cached_bslash = _find_path_end_after_at(
+            path, at_pos + 1, cached_slash, cached_bslash
+        )
+        cand_len = cand_end - (at_pos + 1)
+        if 0 < cand_len <= 320:
+            cand_hostport = path[at_pos + 1 : cand_end]
+            if _is_valid_hostport(cand_hostport):
+                if not preceded_by_sep:
+                    last_valid_non_slash_at = at_pos
+                elif first_valid_slash_at == -1:
+                    first_valid_slash_at = at_pos
         scan = at_pos + 1
-    if last_at != -1:
+    if last_valid_non_slash_at != -1:
+        return path[last_valid_non_slash_at:]
+    if not require_non_slash_before and first_valid_slash_at != -1:
+        return path[first_valid_slash_at:]
+    if last_non_slash_at != -1:
+        return path[last_non_slash_at:]
+    if not require_non_slash_before and last_at != -1:
         return path[last_at:]
     return None
 
 
 def _redact_bare_fragments(text: str, *, _depth: int = 0) -> str:
-    """Redact standalone `#id_token=SECRET` fragments while preserving `#section-2`."""
-    if "#" not in text:
+    """Redact standalone `#id_token=SECRET` and `?access_token=SECRET` while preserving clean segments."""
+    if "#" not in text and "?" not in text:
         return text
     n = len(text)
     out: list[str] = []
     pos = 0
+    next_q = 0
+    next_h = 0
     while pos < n:
-        h = text.find("#", pos)
-        if h == -1:
+        if next_q != -1 and next_q < pos:
+            next_q = text.find("?", pos)
+        if next_h != -1 and next_h < pos:
+            next_h = text.find("#", pos)
+        if next_q == -1 and next_h == -1:
             out.append(text[pos:])
             break
-        out.append(text[pos : h + 1])
-        f_end = h + 1
-        while f_end < n:
-            ch = text[f_end]
+        if next_q != -1 and (next_h == -1 or next_q < next_h):
+            delim_pos = next_q
+        else:
+            delim_pos = next_h
+        out.append(text[pos : delim_pos + 1])
+        seg_end = delim_pos + 1
+        while seg_end < n:
+            ch = text[seg_end]
             oc = ord(ch)
-            if ch in _URL_STOP_CHARS or ch == "#" or oc < 0x20 or oc == 0x7F:
+            if ch in _URL_STOP_CHARS or ch == "#" or ch == "?" or oc < 0x20 or oc == 0x7F:
                 break
-            f_end += 1
-        frag = text[h + 1 : f_end]
-        if "=" in frag:
-            scrubbed, _ = _redact_kv_pairs(frag, depth=_depth)
+            seg_end += 1
+        seg = text[delim_pos + 1 : seg_end]
+        if "=" in seg:
+            scrubbed, _ = _redact_kv_pairs(seg, depth=_depth)
             out.append(scrubbed)
         else:
-            out.append(frag)
-        pos = f_end
+            out.append(seg)
+        pos = seg_end
     return "".join(out)
 
 
 def _redact_urls(text: str, *, _depth: int = 0) -> str:
-    """Manual O(N) URL scanner redacting userinfo, query, fragment, and bare `#key=val`."""
+    """Manual O(N) URL scanner redacting userinfo, query, fragment, and bare `?`/`#` secrets."""
     if _depth > _MAX_NESTED_URL_DEPTH:
         return text
     if "://" not in text:
@@ -734,25 +828,30 @@ def _redact_urls(text: str, *, _depth: int = 0) -> str:
     n = len(text)
     out: list[str] = []
     pos = 0
+    run_end = 0
     while pos < n:
         sep = text.find("://", pos)
         if sep == -1:
             out.append(_redact_bare_fragments(text[pos:], _depth=_depth))
             break
         # Walk backwards at most 32 chars to locate the ASCII scheme
-        s_start = sep
-        limit = max(pos, sep - 32)
-        while s_start > limit and _is_scheme_char(text[s_start - 1]):
-            s_start -= 1
+        s_start = _find_scheme_start(text, sep, pos)
         if s_start == sep or not text[s_start].isascii() or not text[s_start].isalpha():
             out.append(_redact_bare_fragments(text[pos : sep + 3], _depth=_depth))
             pos = sep + 3
             continue
 
-        out.append(_redact_bare_fragments(text[pos:s_start], _depth=_depth))
+        if s_start > pos:
+            out.append(_redact_bare_fragments(text[pos:s_start], _depth=_depth))
         scheme_sep = text[s_start : sep + 3]
         auth_start = sep + 3
-        url_end = _find_url_end(text, auth_start)
+        if auth_start >= run_end:
+            run_end = _find_url_end(text, auth_start)
+        url_end = _find_nested_url_end(text, auth_start, run_end)
+        if url_end == auth_start:
+            out.append(scheme_sep)
+            pos = url_end
+            continue
         q_idx = text.find("?", auth_start, url_end)
         f_idx = text.find("#", auth_start, url_end)
         if q_idx != -1 and f_idx != -1:
@@ -1359,11 +1458,19 @@ def _open_macos_root_alias(root_fd: int, part: str, dir_flags: int) -> int:
     try:
         priv_fd = os.open("private", dir_flags, dir_fd=root_fd)
         st_priv = os.fstat(priv_fd)
-        if not stat.S_ISDIR(st_priv.st_mode) or st_priv.st_uid != 0:
+        if (
+            not stat.S_ISDIR(st_priv.st_mode)
+            or st_priv.st_uid != 0
+            or ((st_priv.st_mode & 0o022) != 0 and not (st_priv.st_mode & stat.S_ISVTX))
+        ):
             raise GhAppTokenError("refused symlink token cache parent directory")
         target_fd = os.open(part, dir_flags, dir_fd=priv_fd)
         st_target = os.fstat(target_fd)
-        if not stat.S_ISDIR(st_target.st_mode) or st_target.st_uid != 0:
+        if (
+            not stat.S_ISDIR(st_target.st_mode)
+            or st_target.st_uid != 0
+            or ((st_target.st_mode & 0o022) != 0 and not (st_target.st_mode & stat.S_ISVTX))
+        ):
             raise GhAppTokenError("refused symlink token cache parent directory")
         ret_fd = target_fd
         target_fd = -1
@@ -2217,7 +2324,7 @@ def _read_cached_token(path: Path, now: float, *, expected_api_base: str) -> Min
 def _write_cached_token_at(dir_fd: int, filename: str, minted: MintedToken) -> None:
     try:
         lst = os.lstat(filename, dir_fd=dir_fd)
-        if stat.S_ISLNK(lst.st_mode):
+        if not stat.S_ISREG(lst.st_mode):
             return
     except FileNotFoundError:
         pass

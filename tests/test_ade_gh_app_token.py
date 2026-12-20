@@ -1235,6 +1235,18 @@ def test_cache_dir_fd_lock_hardening_and_atomic_write_order(
     with pytest.raises(app_tok.GhAppTokenError, match="non-regular"):
         app_tok.get_or_mint_token(cache_path=fifo_cache, force_refresh=True)
 
+    # Non-regular cache targets (directory, FIFO) are skipped cleanly without temp files
+    dir_target = new_dir / "dir-token.json"
+    dir_target.mkdir()
+    fifo_target = new_dir / "fifo-target.json"
+    os.mkfifo(fifo_target, 0o600)
+    before = sorted(p.name for p in new_dir.iterdir())
+    app_tok._write_cached_token(dir_target, minted)
+    app_tok._write_cached_token(fifo_target, minted)
+    assert sorted(p.name for p in new_dir.iterdir()) == before
+    assert dir_target.is_dir()
+    assert stat.S_ISFIFO(fifo_target.lstat().st_mode)
+
 
 def test_macos_root_alias_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     import errno as _errno
@@ -1254,6 +1266,7 @@ def test_macos_root_alias_validation(monkeypatch: pytest.MonkeyPatch) -> None:
         target: str,
         priv_uid: int,
         tgt_uid: int,
+        priv_mode: int = stat.S_IFDIR | 0o755,
         tgt_mode: int = stat.S_IFDIR | 0o755,
         raise_on_target_fstat: bool = False,
     ) -> int:
@@ -1280,7 +1293,7 @@ def test_macos_root_alias_validation(monkeypatch: pytest.MonkeyPatch) -> None:
 
         def fake_fstat(fd):
             if fd == 200:
-                return _St(stat.S_IFDIR | 0o755, priv_uid)
+                return _St(priv_mode, priv_uid)
             if fd == 300:
                 if raise_on_target_fstat:
                     raise KeyboardInterrupt("simulated interrupt")
@@ -1310,13 +1323,44 @@ def test_macos_root_alias_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _run_alias(platform="darwin", lnk_uid=0, target="/private/var", priv_uid=0, tgt_uid=0) == 300
     assert set(closed) == {100, 200}
 
-    # Non-darwin, wrong target, non-root symlink/private/target all fail closed and close fds
+    # Sticky-bit world-writable root directory (e.g. /private/tmp) is permitted
+    assert (
+        _run_alias(
+            platform="darwin",
+            lnk_uid=0,
+            target="private/var",
+            priv_uid=0,
+            tgt_uid=0,
+            tgt_mode=stat.S_IFDIR | 0o1777,
+        )
+        == 300
+    )
+    assert set(closed) == {100, 200}
+
+    assert (
+        _run_alias(
+            platform="darwin",
+            lnk_uid=0,
+            target="private/var",
+            priv_uid=0,
+            tgt_uid=0,
+            priv_mode=stat.S_IFDIR | 0o1777,
+        )
+        == 300
+    )
+    assert set(closed) == {100, 200}
+
+    # Non-darwin, wrong target, non-root or non-sticky writable symlink/private/target all fail closed and close fds
     for kwargs in (
         {"platform": "linux", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0},
         {"platform": "darwin", "lnk_uid": 501, "target": "private/var", "priv_uid": 0, "tgt_uid": 0},
         {"platform": "darwin", "lnk_uid": 0, "target": "../private/var", "priv_uid": 0, "tgt_uid": 0},
         {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 501, "tgt_uid": 0},
         {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 501},
+        {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0, "priv_mode": stat.S_IFDIR | 0o775},
+        {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0, "priv_mode": stat.S_IFDIR | 0o757},
+        {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0, "tgt_mode": stat.S_IFDIR | 0o775},
+        {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0, "tgt_mode": stat.S_IFDIR | 0o757},
         {"platform": "darwin", "lnk_uid": 0, "target": "private/var", "priv_uid": 0, "tgt_uid": 0, "tgt_mode": stat.S_IFREG | 0o755},
     ):
         with pytest.raises(app_tok.GhAppTokenError, match="symlink"):
@@ -1342,7 +1386,12 @@ def test_sanitizer_linear_benchmarks_and_redaction_matrix() -> None:
         ("50k_a", "a" * 50_000),
         ("66k_a", "a" * 66_000),
         ("50k_esc", "\x1b" + " " * 50_000),
+        ("25k_dcs", "\x1bP" * 25_000),
+        ("15k_osc", "\x1b]0;" + "a" * 15_000),
+        ("50k_csi", "\x1b[" + "0" * 50_000),
         ("https_30k", "https://" + "/" * 30_000 + "@" + "a" * 10_000),
+        ("https_rep", "https://" * 10_000),
+        ("https_at_rep", "https://a" + "/" * 30_000 + "w@" + "a" * 10_000),
         ("5950_pem", pem_beg * 5950),
     ):
         t0 = time.perf_counter()
@@ -1379,21 +1428,53 @@ def test_sanitizer_linear_benchmarks_and_redaction_matrix() -> None:
     ):
         assert app_tok._strip_ansi(inp) == exp
 
-    # URL, query, fragment, Authorization, and dynamically constructed token prefixes
+    # URL, query, fragment, Authorization, Proxy-Authorization, and dynamically constructed token prefixes
     pw = "S3CR" + "3TVAL"
+    sec1 = "SEC" + "1VAL"
+    sec2 = "SEC" + "2VAL"
+    at_pw1 = "s/" + "w"
+    at_pw2 = "s.com/" + "w"
     gh_tok_a = "gh" + "s_" + "A" * 36
     gh_tok_b = "gh" + "p_" + "B" * 36
     for inp, exp in (
         (f"https://{u}:{pw}@example.test/repo", "https://[REDACTED]@example.test/repo"),
         (f"https://{u}:p/w@example.test/@alice/repo", "https://[REDACTED]@example.test/@alice/repo"),
+        (f"https://{u}:{at_pw1}@example.test/r", "https://[REDACTED]@example.test/r"),
+        (f"https://{u}:{pw}@{at_pw1}@example.test/r", "https://[REDACTED]@example.test/r"),
+        (f"https://{u}:{pw}@{at_pw2}@example.test/r", "https://[REDACTED]@example.test/r"),
+        (f"https://{u}:{pw}@{at_pw2}@example.test/@alice/repo", "https://[REDACTED]@example.test/@alice/repo"),
+        (f"https://{u}:{pw}@s/w@a/b@example.test/r", "https://[REDACTED]@example.test/r"),
+        (f"https://alice/{sec1}@example.test/r", "https://[REDACTED]@example.test/r"),
+        (f"https://alice/{sec1}@example.test", "https://[REDACTED]@example.test"),
+        (f"https://alice/p1/{sec1}@example.test/@bob/repo", "https://[REDACTED]@example.test/@bob/repo"),
+        (f"https://alice/{sec1}@127.0.0.1:08080/r", "https://[REDACTED]@127.0.0.1:08080/r"),
         (f"https://{u}:80.80/@example.test/repo", "https://[REDACTED]@example.test/repo"),
         (f"https://{u}:08080/@example.test/repo", "https://[REDACTED]@example.test/repo"),
+        (f"https://{u}:0/@example.test/repo", "https://[REDACTED]@example.test/repo"),
         (f"https://{u}:/@example.test/repo", "https://[REDACTED]@example.test/repo"),
+        (f"https://a.example/p,https://{u}:{sec1}@b.example/r", "https://a.example/p,https://[REDACTED]@b.example/r"),
+        (f"https://a.example/p;https://{u}:{sec1}@b.example/r", "https://a.example/p;https://[REDACTED]@b.example/r"),
+        (f"https://{u}:{sec1}@a.example/p,https://{u}:{sec2}@b.example/r", "https://[REDACTED]@a.example/p,https://[REDACTED]@b.example/r"),
+        (f"https://{u}:{sec1}@a.example/p;https://{u}:{sec2}@b.example/r", "https://[REDACTED]@a.example/p;https://[REDACTED]@b.example/r"),
+        (f"https://a.example/r/https://{u}:{sec1}@b.example/x", "https://a.example/r/https://[REDACTED]@b.example/x"),
+        (f"https://a.example/r/go_https://{u}:{sec1}@b.example/x", "https://a.example/r/go_https://[REDACTED]@b.example/x"),
+        (f"https://a.example/?k=1,https://{u}:{sec1}@b.example/r?x=1&token={sec2}", "https://a.example/?k=1,https://[REDACTED]@b.example/r?x=1&token=[REDACTED]"),
+        (f"https://a.example/?k=1,https://{u}:{sec1}@b.example/r?access_token={sec2}", "https://a.example/?k=1,https://[REDACTED]@b.example/r?access_token=[REDACTED]"),
+        (f"https://a.example/p;token={sec1};https://{u}:{sec2}@b.example/r", "https://a.example/p;token=[REDACTED];https://[REDACTED]@b.example/r"),
         ("https://[::1]:8080/@alice/repo", "https://[::1]:8080/@alice/repo"),
         ("https://intranet:8080/@alice/repo", "https://intranet:8080/@alice/repo"),
+        ("https://example.test/api/@alice/repo", "https://example.test/api/@alice/repo"),
         ("@alice/repo", "@alice/repo"),
         ("#section-2", "#section-2"),
+        ("?page=2&sort=asc", "?page=2&sort=asc"),
+        ("https://example.test/?page=2&sort=asc", "https://example.test/?page=2&sort=asc"),
+        (f"cb ?access_token={sec1}&x=1", "cb ?access_token=[REDACTED]&x=1"),
+        (f"cb ?access%5Ftoken={sec1}", "cb ?access%5Ftoken=[REDACTED]"),
+        (f"cb ?access_token={sec1}#id_token={sec2}", "cb ?access_token=[REDACTED]#id_token=[REDACTED]"),
+        (f"cb #/route?access_token={sec1}", "cb #/route?access_token=[REDACTED]"),
+        (f"cb ?next=%2Ffoo%3Faccess_token%3D{sec1}", "cb ?next=/foo?access_token=[REDACTED]"),
         (f"#id_token={pw}", "#id_token=[REDACTED]"),
+        (f"#access_token={pw}", "#access_token=[REDACTED]"),
         (f"https://example.test/?access_token={pw},token={pw};access%5Ftoken={pw}", "https://example.test/?access_token=[REDACTED],token=[REDACTED];access%5Ftoken=[REDACTED]"),
         (f"https://example.test/?access%255Ftoken={pw}", "https://example.test/?access%255Ftoken=[REDACTED]"),
         (f"https://example.test/cb#id_token={pw}", "https://example.test/cb#id_token=[REDACTED]"),
@@ -1401,15 +1482,17 @@ def test_sanitizer_linear_benchmarks_and_redaction_matrix() -> None:
         (f"go_https://{u}:{pw}@example.test/x", "go_https://[REDACTED]@example.test/x"),
         (f"https://example.test/?https://{u}:{pw}@example.org/", "https://example.test/?https://[REDACTED]@example.org/"),
         (f"Authorization: Bearer {pw}", "Authorization: Bearer [REDACTED]"),
+        (f"Authorization: Basic {pw}", "Authorization: Basic [REDACTED]"),
         (f"Authorization: {pw}", "Authorization: [REDACTED]"),
-        (f"Authorization: Custom {pw}", "Authorization: [REDACTED]"),
+        (f"Authorization: CustomScheme {pw}", "Authorization: [REDACTED]"),
+        (f"Proxy-Authorization: Bearer {pw}", "Proxy-Authorization: Bearer [REDACTED]"),
+        (f"Proxy-Authorization: CustomScheme {pw}", "Proxy-Authorization: [REDACTED]"),
         (f"tok {gh_tok_a} {gh_tok_b}", "tok [REDACTED] [REDACTED]"),
     ):
         got = app_tok._sanitize_text(inp, max_len=None)
-        assert got == exp
-        assert pw not in got
-        assert gh_tok_a not in got
-        assert gh_tok_b not in got
+        assert got == exp, f"{inp!r} -> {got!r} != {exp!r}"
+        for forbidden in (pw, sec1, sec2, at_pw1, at_pw2, gh_tok_a, gh_tok_b):
+            assert forbidden not in got, f"{forbidden!r} leaked in {got!r}"
 
 
 def test_no_primitive_isinstance_in_module() -> None:
