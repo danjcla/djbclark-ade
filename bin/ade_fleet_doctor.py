@@ -483,7 +483,24 @@ def process(args, config, hosts, local, home):
     return findings, outcomes, failed
 
 
+def _runtime_error(prefix: str, exc: BaseException) -> int:
+    """One line on stderr and exit 2. Python's own exit 1 would look like findings."""
+    text = " ".join(str(exc).split())
+    if len(text) > 200:
+        text = text[:197] + "..."
+    print(f"{prefix}: runtime error: {type(exc).__name__}: {text}", file=sys.stderr)
+    return 2
+
+
 def command(args):
+    """Exit 2 for an unexpected exception, never Python's exit 1 (a scheduled findings code)."""
+    try:
+        return _command(args)
+    except Exception as exc:  # noqa: BLE001 - exit 1 would look like findings under SuccessExitStatus
+        return _runtime_error("ade-fleet doctor", exc)
+
+
+def _command(args):
     try:
         config = fleet.load_fleet_config(overlay_path=args.overlay)
         home = Path.home()

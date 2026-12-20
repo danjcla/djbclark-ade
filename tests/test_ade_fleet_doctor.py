@@ -338,6 +338,50 @@ def test_fast_forward_refuses_claim_under_another_spelling(monkeypatch, tmp_path
     assert not doctor.fast_forward(repo, "a" * 40)
 
 
+def test_unexpected_exception_is_exit_2(monkeypatch, capsys):
+    def boom(**_kwargs):
+        raise RuntimeError("doctor boom\nsecond line")
+
+    monkeypatch.setattr(doctor.fleet, "load_fleet_config", boom)
+    args = argparse.Namespace(overlay=None, json=False, fix=False, notify=False, all=False, host=None)
+    assert doctor.command(args) == 2
+    err = capsys.readouterr().err
+    assert err == "ade-fleet doctor: runtime error: RuntimeError: doctor boom second line\n"
+    assert "Traceback" not in err
+
+
+def test_value_error_stays_the_handled_doctor_error(monkeypatch, capsys):
+    def boom(**_kwargs):
+        raise ValueError("bad host")
+
+    monkeypatch.setattr(doctor.fleet, "load_fleet_config", boom)
+    assert doctor.command(argparse.Namespace(overlay=None)) == 2
+    assert capsys.readouterr().err == "ade-fleet doctor: bad host\n"
+
+
+def test_doctor_lazy_import_failure_is_exit_2(monkeypatch, capsys):
+    import builtins
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+
+    loader = SourceFileLoader("ade_fleet_cli_r2", str(ROOT / "bin" / "ade-fleet"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    real = builtins.__import__
+
+    def guarded(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "ade_fleet_doctor":
+            raise ImportError("broken checkout")
+        return real(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", guarded)
+    assert mod.cmd_doctor(argparse.Namespace()) == 2
+    err = capsys.readouterr().err
+    assert "runtime error" in err and "ImportError" in err and "Traceback" not in err
+
+
 def test_git_probe_ignores_repo_overrides(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_DIR", "/foreign")
     monkeypatch.setenv("GIT_WORK_TREE", "/foreign-tree")
