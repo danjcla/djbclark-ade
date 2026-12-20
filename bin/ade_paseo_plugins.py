@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
@@ -88,6 +89,8 @@ def validate_settings(row: dict) -> None:
         for key, value in values.items():
             if not key or not isinstance(value, SCALAR):
                 raise ValueError(f"{pid}: settings {sid}.{key}: expected a boolean, number or string")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"{pid}: settings {sid}.{key}: expected a finite number")
             if isinstance(value, str) and value.startswith("~") and value != "~" and not value.startswith("~/"):
                 raise ValueError(f"{pid}: settings {sid}.{key}: only ~ and ~/ expand")
 
@@ -530,15 +533,30 @@ def same_value(left: object, right: object) -> bool:
     return type(left) is type(right) and left == right
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def check_settings_dirs(home: Path, pid: str) -> tuple[Path, Path]:
+    """Return (plugin-settings, plugin-settings/<pid>), refusing symlinks or non-directories."""
+    root = home / "plugin-settings"
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ValueError(f"{pid}: plugin-settings is not a directory")
+    target = root / pid
+    if target.is_symlink() or (target.exists() and not target.is_dir()):
+        raise ValueError(f"{pid}: plugin settings are not a directory")
+    return root, target
+
+
 def read_envelope(path: Path) -> dict:
     """Read a plugin settings envelope; a missing file is an empty one."""
     if path.is_symlink():
         raise ValueError(f"{path.name}: refusing a symlinked settings file")
     try:
-        envelope = json.loads(path.read_text())
+        envelope = json.loads(path.read_text(), parse_constant=_reject_json_constant)
     except FileNotFoundError:
         return {"version": SETTINGS_VERSION, "values": {}}
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
         raise ValueError(f"{path.name}: unreadable settings ({type(exc).__name__})") from exc
     if not isinstance(envelope, dict) or type(envelope.get("version")) is not int:
         raise ValueError(f"{path.name}: unrecognized settings envelope")
@@ -551,6 +569,7 @@ def read_envelope(path: Path) -> dict:
 
 def settings_drift(home: Path, plugin: dict) -> list[str]:
     """Names of declared keys whose saved value differs; raises ValueError if unreadable."""
+    check_settings_dirs(home, plugin["id"])
     drift = []
     for sid, values in expand_settings(plugin["settings"]).items():
         current = read_envelope(settings_path(home, plugin["id"], sid))["values"]
@@ -568,7 +587,7 @@ def write_json_private(path: Path, data: dict) -> None:
     try:
         with os.fdopen(descriptor, "w") as handle:
             os.fchmod(handle.fileno(), 0o600)
-            json.dump(data, handle)
+            json.dump(data, handle, allow_nan=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -579,6 +598,7 @@ def write_json_private(path: Path, data: dict) -> None:
 
 def apply_settings(home: Path, plugin: dict) -> list[str]:
     """Merge only the declared keys into each settings envelope (atomic, 0600)."""
+    check_settings_dirs(home, plugin["id"])
     pending = []
     for sid, values in expand_settings(plugin["settings"]).items():
         path = settings_path(home, plugin["id"], sid)
@@ -592,13 +612,12 @@ def apply_settings(home: Path, plugin: dict) -> list[str]:
 
 
 def backup_settings(home: Path, pid: str) -> Path | None:
-    """Copy plugin-settings/<pid> to a private temp dir before `plugin remove` deletes it."""
-    source = home / "plugin-settings" / pid
+    """Copy plugin-settings/<pid> to a private durable state dir before `plugin remove` deletes it."""
+    _, source = check_settings_dirs(home, pid)
     if not (source.exists() or source.is_symlink()):
         return None
-    if source.is_symlink() or not source.is_dir():
-        raise ValueError(f"{pid}: plugin settings are not a directory")
-    backup = Path(tempfile.mkdtemp(prefix=f"ade-plugin-settings-{pid}-"))
+    backup_root = settings_backup_root()
+    backup = Path(tempfile.mkdtemp(prefix=f"{pid}-", dir=backup_root))
     try:
         backup.chmod(0o700)
         shutil.copytree(source, backup / pid, symlinks=True)
@@ -611,7 +630,7 @@ def backup_settings(home: Path, pid: str) -> Path | None:
 def restore_settings(home: Path, pid: str, backup: Path) -> None:
     """Put a backup back atomically (staged beside the target, files renamed into place)."""
     source = backup / pid
-    target = home / "plugin-settings" / pid
+    _, target = check_settings_dirs(home, pid)
     ensure_private_parent(target)
     stage = Path(tempfile.mkdtemp(dir=target.parent, prefix=f".{pid}.restore-"))
     try:
@@ -622,6 +641,8 @@ def restore_settings(home: Path, pid: str, backup: Path) -> None:
             for item in sorted(stage.rglob("*")):
                 destination = target / item.relative_to(stage)
                 if item.is_dir() and not item.is_symlink():
+                    if destination.is_symlink():
+                        raise ValueError(f"{pid}: refusing symlinked settings subdirectory: {item.relative_to(stage)}")
                     destination.mkdir(mode=0o700, exist_ok=True)
                 else:
                     os.replace(item, destination)
@@ -690,6 +711,19 @@ def apply_pin_guards(receipt: dict, guards: dict) -> None:
             )
 
 
+def _restore_backup_record(receipt: dict, pid: str, prev_backup: str | None) -> None:
+    backups = receipt.setdefault("settings_backups", {})
+    if prev_backup is None:
+        backups.pop(pid, None)
+    else:
+        backups[pid] = prev_backup
+
+
+def record_backup_receipt(receipt: dict) -> None:
+    """Persist the reconcile receipt before `remove` so the backup path survives a crash."""
+    write_receipt(receipt_path(receipt["host"], "reconcile"), json.dumps(receipt, allow_nan=False) + "\n")
+
+
 def run_commands(
     home: Path, row: dict, action: str, commands: list[list[str]], receipt: dict,
 ) -> str:
@@ -701,6 +735,7 @@ def run_commands(
     """
     pid = row["id"]
     backup = None
+    prev_backup = None
     restored = False
     step = "plan"
     try:
@@ -710,6 +745,11 @@ def run_commands(
                 step = "settings backup"
                 # Paseo's remove deletes plugin-settings/<id>; fail closed before it runs.
                 backup = backup_settings(home, pid)
+                if backup is not None:
+                    backups = receipt.setdefault("settings_backups", {})
+                    prev_backup = backups.get(pid)
+                    backups[pid] = str(backup)
+                    record_backup_receipt(receipt)
                 step = "remove"
             cli(home, *command)
             if step == "install" and "--pin" in command[:-2]:
@@ -720,7 +760,12 @@ def run_commands(
                 restored = True
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         message = f"{step} failed: {exc}"
-        if backup is not None and not restored and step == "settings restore":
+        if backup is not None and step == "settings backup":
+            # Remove never ran, so live settings are untouched; drop the unused backup.
+            shutil.rmtree(backup, ignore_errors=True)
+            _restore_backup_record(receipt, pid, prev_backup)
+            backup = None
+        elif backup is not None and not restored and step == "settings restore":
             message += f"; backup kept at {backup}"
         elif backup is not None and not restored:
             try:
@@ -733,6 +778,7 @@ def run_commands(
     finally:
         if backup is not None and restored:
             shutil.rmtree(backup, ignore_errors=True)
+            _restore_backup_record(receipt, pid, prev_backup)
     return "plugin settings preserved" if backup is not None else ""
 
 
@@ -745,6 +791,21 @@ def refresh_inventory(manifest: list[dict], receipt: dict, home: Path, actions: 
             row["action"] = action
             if detail:
                 row["detail"] = "; ".join(filter(None, (row["detail"], detail)))
+            if (
+                action in ("migrated", "installed")
+                and row.get("settings") is not None
+                and row["state"] not in ("ok", "settings_drift")
+            ):
+                retained = (
+                    "restored settings remain on disk"
+                    if "plugin settings preserved" in detail
+                    else "declared settings remain unapplied"
+                )
+                row["detail"] = "; ".join(filter(None, (
+                    row["detail"],
+                    f"WARNING: {row['id']} is {row['state']} (daemon status {row['actual']['status']}) "
+                    f"after {action} with declared settings; {retained}",
+                )))
     receipt["plugins"] = fresh
     apply_pin_guards(receipt, receipt["pin_migrations_unconfirmed"])
 
@@ -879,8 +940,35 @@ def parse_timestamp(value: object) -> datetime | None:
     return None
 
 
+def state_base() -> Path:
+    raw = os.environ.get("XDG_STATE_HOME", "").strip()
+    if raw and os.path.isabs(raw):
+        return Path(raw)
+    return Path.home() / ".local/state"
+
+
+def state_dir() -> Path:
+    return state_base() / "djbclark-ade" / "paseo-plugins"
+
+
+def settings_backup_root() -> Path:
+    check = state_base()
+    for part in ("djbclark-ade", "paseo-plugins", "settings-backup"):
+        check = check / part
+        if check.is_symlink():
+            raise ValueError(f"refusing symlinked backup directory: {check}")
+        if check.exists() and not check.is_dir():
+            raise ValueError(f"settings backup path is not a directory: {check}")
+    root = check
+    ensure_private_parent(root / "placeholder")
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"settings backup directory is not a directory: {root}")
+    root.chmod(0o700)
+    return root
+
+
 def receipt_path(host: str, mode: str) -> Path:
-    return Path.home() / ".local/state/djbclark-ade/paseo-plugins" / f"receipt-{host}.{mode}.json"
+    return state_dir() / f"receipt-{host}.{mode}.json"
 
 
 @contextmanager
@@ -899,6 +987,7 @@ def prior_reconcile(path: Path, host: str) -> dict:
         or prior.get("mode") != "reconcile"
         or not isinstance(prior.get("mutation_summary", []), list)
         or not isinstance(prior.get("pin_migrations_unconfirmed", {}), dict)
+        or not isinstance(prior.get("settings_backups", {}), dict)
         or not isinstance(prior.get("plugins", []), list)
     ):
         raise ValueError("invalid prior reconcile receipt")
@@ -916,7 +1005,7 @@ def ack_restart(host: str) -> int:
             prior = prior_reconcile(path, host)
             if prior.get("restart_required") is True:
                 clear_restart(prior)
-                write_receipt(path, json.dumps(prior) + "\n")
+                write_receipt(path, json.dumps(prior, allow_nan=False) + "\n")
     except (OSError, ValueError) as exc:
         print(f"Cannot acknowledge Paseo restart: {exc}", file=sys.stderr)
         return 3
@@ -952,6 +1041,7 @@ def run_host(
         guards = receipt["pin_migrations_unconfirmed"]
         if same_home:
             guards.update(prior.get("pin_migrations_unconfirmed", {}))
+            receipt["settings_backups"].update(prior.get("settings_backups", {}))
         # Also serialize mutations to one daemon if callers use different host labels.
         lock = (home / ".ade-plugin-reconcile.lock").open("a") if mutate else nullcontext()
         with lock as handle:
@@ -989,14 +1079,14 @@ def emit_receipt(receipt: dict, path: Path | None, attempted: list[dict], error:
     }
     receipt["summary"] = summary
     receipt["ok"] = error is None and not (summary["drift"] or summary["failed"])
-    output = json.dumps(receipt) + "\n"
+    output = json.dumps(receipt, allow_nan=False) + "\n"
     try:
         if path is not None:
             write_receipt(path, output)
     except OSError as exc:
         print(f"Cannot write Paseo plugin receipt: {exc}", file=sys.stderr)
         receipt.update(ok=False, error=str(exc))
-        print(json.dumps(receipt))
+        print(json.dumps(receipt, allow_nan=False))
         return 4 if attempted else 3
     print(output, end="")
     if summary["failed"] or (error is not None and attempted):
@@ -1045,6 +1135,7 @@ def main(argv: list[str] | None = None) -> int:
         "manifest_sha256": hashlib.sha256(raw).hexdigest(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "ok": False, "pin_capable": False, "plugins": [], "pin_migrations_unconfirmed": {},
+        "settings_backups": {},
     }
     clear_restart(receipt)
     try:
