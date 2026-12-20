@@ -334,3 +334,71 @@ def test_main_handles_keyboard_interrupt_bad_launch_and_control_chars(monkeypatc
         err = capsys.readouterr().err
         assert err.startswith("lead profiles: ")
         assert not mod._has_control_chars(err.rstrip("\n"))
+
+
+def test_validate_path_rejects_fspath_value_error_leading_space_tilde_and_empty_home(tmp_path, monkeypatch):
+    import ade_lead_profiles as mod
+
+    class ValueErrorFspath:
+        def __fspath__(self):
+            raise ValueError("bad fspath")
+
+    with pytest.raises(ValueError, match="must be a valid path"):
+        mod._validate_path(ValueErrorFspath(), "Paseo config")
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for raw in ("  ~/cfg.json", "\t~/cfg.json", "  ~nosuchuser/cfg.json"):
+        with pytest.raises(ValueError, match="leading whitespace"):
+            mod._validate_path(raw, "Paseo config", expand_user=True)
+
+    monkeypatch.setenv("HOME", "")
+    for raw in ("~", "~/cfg.json"):
+        with pytest.raises(ValueError, match="cannot expand '~'"):
+            mod._validate_path(raw, "Paseo config", expand_user=True)
+
+    monkeypatch.setenv("HOME", "   ")
+    with pytest.raises(ValueError, match="cannot expand '~'"):
+        mod._validate_path("~/cfg.json", "Paseo config", expand_user=True)
+
+    monkeypatch.delenv("HOME", raising=False)
+    for raw in ("~", "~/cfg.json"):
+        with pytest.raises(ValueError, match="cannot expand '~'"):
+            mod._validate_path(raw, "Paseo config", expand_user=True)
+
+
+def test_write_provider_rejects_nan_on_noop_and_recursion_errors(tmp_path, monkeypatch):
+    import ade_lead_profiles as mod
+
+    entry = provider_entry("pilot")
+    nan_noop = tmp_path / "nan_noop.json"
+    raw_nan = json.dumps({"x": float("nan"), "agents": {"providers": {"hermes-pilot": entry}}})
+    nan_noop.write_text(raw_nan)
+    with pytest.raises(ValueError):
+        write_provider(nan_noop, "hermes-pilot", entry)
+    assert nan_noop.read_text() == raw_nan
+
+    existing = tmp_path / "existing.json"
+    existing.write_text(json.dumps({"agents": {"providers": {"hermes-pilot": entry}}}))
+
+    def boom_dumps(*_args, **_kwargs):
+        raise RecursionError("too deep")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mod.json, "dumps", boom_dumps)
+        with pytest.raises(ValueError, match="cannot parse Paseo config JSON"):
+            write_provider(existing, "hermes-pilot", entry)
+
+    fresh = tmp_path / "fresh.json"
+    fresh.write_text("{}")
+    with monkeypatch.context() as mp:
+        mp.setattr(mod.json, "dumps", boom_dumps)
+        with pytest.raises(ValueError, match="cannot parse Paseo config JSON"):
+            write_provider(fresh, "hermes-pilot", entry)
+    assert fresh.read_text() == "{}"
+
+    class RecursiveEq(dict):
+        def __eq__(self, _other):
+            raise RecursionError("eq too deep")
+
+    with pytest.raises(ValueError, match="cannot parse Paseo config JSON"):
+        write_provider(existing, "hermes-pilot", RecursiveEq(entry))

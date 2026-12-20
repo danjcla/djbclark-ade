@@ -43,8 +43,8 @@ def _validate_path(path: object, label: str, *, expand_user: bool = False) -> Pa
         raise ValueError(f"{label} path must be a str or PathLike")
     try:
         raw = os.fspath(path)
-    except TypeError:
-        raise ValueError(f"{label} path must be a str or PathLike") from None
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} must be a valid path") from None
     if not isinstance(raw, str):
         raise ValueError(f"{label} path must be a str or PathLike")
     if not raw or not raw.strip():
@@ -53,6 +53,11 @@ def _validate_path(path: object, label: str, *, expand_user: bool = False) -> Pa
         raise ValueError(f"{label} path must not contain NUL bytes")
     result = Path(raw)
     if expand_user:
+        raw_text = raw.lstrip()
+        if raw_text.startswith("~") and not raw.startswith("~"):
+            raise ValueError(f"{label} path must not have leading whitespace before '~'")
+        if (raw == "~" or raw.startswith("~/")) and not os.environ.get("HOME", "").strip():
+            raise ValueError(f"{label} cannot expand '~'")
         try:
             result = result.expanduser()
         except RuntimeError as exc:
@@ -193,11 +198,19 @@ def write_provider(path: Path, provider: str, entry: dict) -> bool:
     if not isinstance(providers, dict):
         raise ValueError("Paseo config agents.providers must be an object")
     if provider in providers:
-        if providers[provider] == entry:
+        try:
+            json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False)
+            matches = providers[provider] == entry
+        except RecursionError:
+            raise ValueError("cannot parse Paseo config JSON") from None
+        if matches:
             return False
         raise ValueError(f"Paseo config already has a different {provider} entry")
     providers[provider] = entry
-    payload = (json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    try:
+        payload = (json.dumps(config, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    except RecursionError:
+        raise ValueError("cannot parse Paseo config JSON") from None
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".lead-provider-", delete=False) as output:
         temp = Path(output.name)
         try:
