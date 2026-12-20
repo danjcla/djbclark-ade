@@ -753,5 +753,623 @@ def test_remote_ssh_timeout_unclaims_pre_spawn_and_preserves_post_spawn(tmp_path
     assert "/x/repo-other-wt/b.py" in rewritten
 
 
+def test_validated_home_absent_fallback_and_fail_closed_invalid_values(tmp_path: Path, monkeypatch) -> None:
+    valid_dir = tmp_path / "my home"
+    valid_dir.mkdir()
+
+    # Valid absolute path with interior space is accepted when HOME is present.
+    assert fwr._validated_home({"HOME": str(valid_dir)}) == valid_dir
+
+    # Strictly when "HOME" is absent, fall back to validated Path.home().
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: valid_dir))
+    assert fwr._validated_home({}) == valid_dir
+
+    # Invalid Path.home() fallback still fails closed when "HOME" is absent.
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: Path("relative/home")))
+    with pytest.raises(ValueError, match="HOME"):
+        fwr._validated_home({})
+
+    # Present-but-invalid HOME must never fall back to Path.home().
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: valid_dir))
+    bad_homes: list[object] = [
+        "",
+        None,
+        "   ",
+        f" {valid_dir}",
+        f"{valid_dir} ",
+        "relative/path",
+        "~",
+        "~/sub",
+        f"{valid_dir}\x00x",
+        f"{valid_dir}\nx",
+        f"{valid_dir}\rx",
+        f"{valid_dir}\tx",
+        f"{valid_dir}\u200bx",
+        f"{valid_dir}\ud800x",
+        f"{valid_dir}\u2028x",
+        f"{valid_dir}\u2029x",
+        f"{valid_dir}/../escape",
+    ]
+    for bad in bad_homes:
+        with pytest.raises(ValueError, match="HOME"):
+            fwr._validated_home({"HOME": bad})
+
+    # scan_brief_local_paths uses _validated_home() when home=None.
+    monkeypatch.setenv("HOME", "relative/bad")
+    with pytest.raises(ValueError, match="HOME"):
+        fwr.scan_brief_local_paths("check ~/foo", allowed_roots=[])
 
 
+def test_open_dir_nofollow_traversal_symlink_and_macos_alias_checks(tmp_path: Path, monkeypatch) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(real_dir)
+
+    with pytest.raises(RuntimeError, match=r"\.\."):
+        fwr._open_dir_nofollow(real_dir / ".." / "real")
+
+    with pytest.raises(RuntimeError, match="invalid"):
+        fwr._open_dir_nofollow(Path(f"{real_dir}\x00bad"))
+
+    with pytest.raises(RuntimeError, match="symlink"):
+        fwr._open_dir_nofollow(link_dir / "sub", create=True)
+
+    # Simulate macOS root-owned /var -> private/var alias verification via dir_fd.
+    opened: list[tuple[str, int | None, int]] = []
+    closed: list[int] = []
+    fd_roles = {10: "root", 11: "private", 12: "var", 13: "sub"}
+    next_fd = {"v": 10}
+
+    def fake_open(name: str, flags: int, dir_fd: int | None = None):
+        if name == "/" and dir_fd is None:
+            opened.append((name, dir_fd, 10))
+            return 10
+        if dir_fd == 10 and name == "var":
+            raise OSError(40, "Too many levels of symbolic links")
+        if dir_fd == 10 and name == "private":
+            opened.append((name, dir_fd, 11))
+            return 11
+        if dir_fd == 11 and name == "var":
+            opened.append((name, dir_fd, 12))
+            return 12
+        if dir_fd == 12 and name == "sub":
+            next_fd["v"] = 13
+            opened.append((name, dir_fd, 13))
+            return 13
+        raise AssertionError((name, dir_fd))
+
+    st_state = {"priv_uid": 0, "priv_mode": stat.S_IFDIR | 0o755, "var_uid": 0, "var_mode": stat.S_IFDIR | 0o755, "lnk_uid": 0, "lnk_target": "private/var"}
+
+    def fake_lstat(name: str, dir_fd: int | None = None):
+        assert (name, dir_fd) == ("var", 10)
+        return os.stat_result((stat.S_IFLNK | 0o777, 1, 1, 1, st_state["lnk_uid"], 0, 0, 0, 0, 0))
+
+    def fake_readlink(name: str, dir_fd: int | None = None):
+        assert (name, dir_fd) == ("var", 10)
+        return st_state["lnk_target"]
+
+    real_fstat = os.fstat
+    real_close = os.close
+
+    def fake_fstat(fd: int):
+        if fd not in fd_roles:
+            return real_fstat(fd)
+        role = fd_roles[fd]
+        if role == "private":
+            return os.stat_result((st_state["priv_mode"], 2, 1, 1, st_state["priv_uid"], 0, 0, 0, 0, 0))
+        if role == "var":
+            return os.stat_result((st_state["var_mode"], 3, 1, 1, st_state["var_uid"], 0, 0, 0, 0, 0))
+        return os.stat_result((stat.S_IFDIR | 0o755, 4, 1, 1, 0, 0, 0, 0, 0, 0))
+
+    def fake_close(fd: int):
+        if fd not in fd_roles:
+            real_close(fd)
+            return
+        closed.append(fd)
+
+    monkeypatch.setattr(fwr.sys, "platform", "darwin")
+    monkeypatch.setattr(fwr.os, "open", fake_open)
+    monkeypatch.setattr(fwr.os, "lstat", fake_lstat)
+    monkeypatch.setattr(fwr.os, "readlink", fake_readlink)
+    monkeypatch.setattr(fwr.os, "fstat", fake_fstat)
+    monkeypatch.setattr(fwr.os, "close", fake_close)
+
+    # Valid macOS /var -> private/var succeeds and closes intermediate fds.
+    res_fd = fwr._open_dir_nofollow(Path("/var/sub"))
+    assert res_fd == 13
+    assert set(closed) == {10, 11, 12}
+
+    # Non-root /private fails closed and closes opened fds.
+    closed.clear()
+    st_state["priv_uid"] = 501
+    with pytest.raises(RuntimeError, match="/private"):
+        fwr._open_dir_nofollow(Path("/var/sub"))
+    assert 11 in closed and 10 in closed
+
+    # Non-dir or non-root /private/var fails closed and closes both fds.
+    closed.clear()
+    st_state["priv_uid"] = 0
+    st_state["var_uid"] = 501
+    with pytest.raises(RuntimeError, match="/private/var"):
+        fwr._open_dir_nofollow(Path("/var/sub"))
+    assert 12 in closed and 11 in closed and 10 in closed
+
+    # Wrong symlink target fails closed.
+    closed.clear()
+    st_state["var_uid"] = 0
+    st_state["lnk_target"] = "other/var"
+    with pytest.raises(RuntimeError, match="symlinked"):
+        fwr._open_dir_nofollow(Path("/var/sub"))
+    assert 10 in closed
+
+    # On non-darwin platforms, even root-owned /var -> private/var is refused.
+    closed.clear()
+    st_state["lnk_target"] = "private/var"
+    monkeypatch.setattr(fwr.sys, "platform", "linux")
+    with pytest.raises(RuntimeError, match="symlink"):
+        fwr._open_dir_nofollow(Path("/var/sub"))
+    assert 10 in closed
+
+
+def test_atomic_write_json_safety_and_cleanup(tmp_path: Path, monkeypatch) -> None:
+    target = tmp_path / "nested" / "sidecar.json"
+    fwr._atomic_write_json(target, {"ok": True}, mode=0o600)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+
+    # Refuses symlink target and symlinked parent.
+    sym = tmp_path / "sym.json"
+    sym.symlink_to(target)
+    with pytest.raises(RuntimeError, match="symlink"):
+        fwr._atomic_write_json(sym, {"x": 1})
+
+    sym_dir = tmp_path / "symdir"
+    sym_dir.symlink_to(target.parent)
+    with pytest.raises(RuntimeError, match="symlink"):
+        fwr._atomic_write_json(sym_dir / "x.json", {"x": 1})
+
+    # Refuses traversal, invalid mode (including bool), non-finite float, lone surrogate.
+    with pytest.raises(RuntimeError, match=r"\.\."):
+        fwr._atomic_write_json(tmp_path / "a" / ".." / "b.json", {"x": 1})
+    with pytest.raises(ValueError, match="mode"):
+        fwr._atomic_write_json(target, {"x": 1}, mode=True)
+    with pytest.raises(RuntimeError, match="serialize"):
+        fwr._atomic_write_json(target, {"bad": float("nan")})
+    with pytest.raises(RuntimeError, match="serialize"):
+        fwr._atomic_write_json(target, {"bad": "\ud800"})
+
+    # Cleans up temporary file if os.replace fails.
+    def boom_replace(*_a, **_kw):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(fwr.os, "replace", boom_replace)
+    out_dir = tmp_path / "cleanup"
+    with pytest.raises(OSError, match="replace failed"):
+        fwr._atomic_write_json(out_dir / "state.json", {"k": "v"})
+    assert list(out_dir.iterdir()) == []
+
+
+def test_load_fleet_toml_fallback_safety(tmp_path: Path, monkeypatch) -> None:
+    overlay = tmp_path / "fleet.toml"
+    _write_fleet_overlay(overlay)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(overlay))
+    assert "vps-hub" in fwr._load_fleet_toml_fallback()["hosts"]
+
+    # Reject group-writable overlay.
+    os.chmod(overlay, 0o660)
+    assert fwr._load_fleet_toml_fallback() == {"hosts": {}}
+    os.chmod(overlay, 0o600)
+
+    # Reject oversized overlay (> 2 MiB).
+    big = tmp_path / "big.toml"
+    big.write_bytes(b"#" * (fwr._MAX_TOML_BYTES + 10))
+    os.chmod(big, 0o600)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(big))
+    assert fwr._load_fleet_toml_fallback() == {"hosts": {}}
+
+    # Reject symlinked overlay and symlinked parent.
+    sym = tmp_path / "sym.toml"
+    sym.symlink_to(overlay)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(sym))
+    assert fwr._load_fleet_toml_fallback() == {"hosts": {}}
+
+    sym_dir = tmp_path / "symdir"
+    sym_dir.symlink_to(tmp_path)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(sym_dir / "fleet.toml"))
+    with pytest.raises(RuntimeError, match="symlink"):
+        fwr._load_fleet_toml_fallback()
+
+    # Reject traversal and ~user syntax.
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", f"{tmp_path}/../fleet.toml")
+    with pytest.raises(ValueError, match=r"\.\."):
+        fwr._load_fleet_toml_fallback()
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", "~other/fleet.toml")
+    with pytest.raises(ValueError, match="unsupported"):
+        fwr._load_fleet_toml_fallback()
+
+
+def test_ssh_target_format_cmd_and_subprocess_guards(monkeypatch) -> None:
+    valid_targets = [
+        "vps-hub",
+        "node.example.test",
+        "alice@vps-hub",
+        "192.0.2.10",
+        "alice@192.0.2.10",
+        "::1",
+        "2001:db8::1",
+        "fe80::1%eth0",
+        "[2001:db8::1]",
+        "alice@[2001:db8::1]",
+        "[fe80::1%eth0]",
+    ]
+    for tgt in valid_targets:
+        assert fwr._validate_ssh_target(tgt) == tgt
+
+    bad_targets = [
+        "",
+        "-oProxyCommand=id",
+        "alice@-vps",
+        "-alice@vps",
+        "vps hub",
+        "vps\nhub",
+        "vps\x00hub",
+        "vps\u200bhub",
+        "vps;id",
+        "a@b@c",
+        "[::1",
+        "[invalid]",
+        "[127.0.0.1]",
+        "[::1]extra",
+        "alice@vps:22",
+        "ssh://vps.example.test",
+    ]
+    for bad in bad_targets:
+        with pytest.raises(ValueError, match="ssh_target|IPv6"):
+            fwr._validate_ssh_target(bad)
+
+    for bad_argv in [
+        [],
+        ["-flag"],
+        ["~"],
+        ["~user/bin/tool"],
+        ["~//etc/tool"],
+        ["~/../bin/tool"],
+        ["/a/../bin/tool"],
+        ["ok", "bad\x00arg"],
+        ["ok", "bad\ud800arg"],
+    ]:
+        with pytest.raises(ValueError):
+            fwr._format_remote_cmd(bad_argv)
+
+    seen_kwargs: list[dict[str, object]] = []
+
+    def fake_run(cmd, **kw):
+        seen_kwargs.append({"cmd": cmd, **kw})
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(fwr.subprocess, "run", fake_run)
+    monkeypatch.setenv("ADE_FLEET_SSH_BIN", "ssh")
+    fwr._ssh_run("alice@[2001:db8::1]", ["~/bin/tool", "--ok"], timeout=10.0)
+    assert seen_kwargs[-1]["stdin"] is subprocess.DEVNULL
+    assert seen_kwargs[-1]["close_fds"] is True
+    assert seen_kwargs[-1]["timeout"] == 10.0
+    assert "--" in seen_kwargs[-1]["cmd"]
+
+    fwr._ssh_run("vps-hub", ["~/bin/tool"], input_bytes=b"hi", timeout=15.0)
+    assert "stdin" not in seen_kwargs[-1]
+    assert seen_kwargs[-1]["input"] == b"hi"
+    assert seen_kwargs[-1]["close_fds"] is True
+
+    for bad_to in (True, False, 0, -1.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="timeout"):
+            fwr._ssh_run("vps-hub", ["~/bin/tool"], timeout=bad_to)
+
+    for bad_bin in ("-x", "/a/../ssh", "ssh\n", "   "):
+        monkeypatch.setenv("ADE_FLEET_SSH_BIN", bad_bin)
+        with pytest.raises(ValueError, match="ADE_FLEET_SSH_BIN"):
+            fwr._ssh_bin()
+    monkeypatch.delenv("ADE_FLEET_SSH_BIN", raising=False)
+
+    for bad_rbin in ("-x", "relative/bin", "~user/bin", "/a/../bin", "/a\nb"):
+        monkeypatch.setenv("ADE_FLEET_REMOTE_ADE_BIN", bad_rbin)
+        with pytest.raises(ValueError, match="ADE_FLEET_REMOTE_ADE_BIN"):
+            fwr._remote_ade_bin()
+    monkeypatch.delenv("ADE_FLEET_REMOTE_ADE_BIN", raising=False)
+
+    with pytest.raises(ValueError):
+        fwr._spawn_sync_watcher(["-bad"])
+    with pytest.raises(ValueError):
+        fwr._spawn_sync_watcher(["python3", "ok\x00bad"])
+
+    for bad_git_dir in ("", "-C", "/a\x00b"):
+        with pytest.raises(ValueError):
+            fwr._git(bad_git_dir, ["status"])
+
+
+def test_parse_json_strict_guards() -> None:
+    assert fwr._parse_json_strict('{"a": 1, "b": "ok"}', label="t") == {"a": 1, "b": "ok"}
+
+    # Byte cap (including multi-byte UTF-8).
+    with pytest.raises(ValueError, match="bytes"):
+        fwr._parse_json_strict('{"a": "' + "x" * 100 + '"}', label="t", max_bytes=64)
+    with pytest.raises(ValueError, match="bytes"):
+        fwr._parse_json_strict('"' + ("\u2603" * 25) + '"', label="t", max_bytes=64)
+
+    # Pre-parse nesting depth cap.
+    with pytest.raises(ValueError, match="depth"):
+        fwr._parse_json_strict("[" * 40 + "]" * 40, label="t", max_depth=32)
+
+    # Node count cap.
+    with pytest.raises(ValueError, match="nodes"):
+        fwr._parse_json_strict("[" + ",".join("1" for _ in range(50)) + "]", label="t", max_nodes=20)
+
+    # Duplicate keys, non-standard constants, surrogates, invalid UTF-8, >4300-digit ints, float overflow.
+    for payload in [
+        '{"a": 1, "a": 2}',
+        '{"x": NaN}',
+        '{"x": Infinity}',
+        '{"x": -Infinity}',
+        '{"x": "\ud800"}',
+        '{"x": "\\ud800"}',
+        '{"n": ' + ("9" * 4301) + "}",
+        '{"f": 1e999999}',
+        b'{"x": "\xff"}',
+    ]:
+        with pytest.raises(ValueError):
+            fwr._parse_json_strict(payload, label="t")
+
+
+def test_scrub_text_redacts_ansi_urls_secrets_and_is_linear_time() -> None:
+    import time
+
+    # Dynamic RFC 2606 fixtures (no literal real-domain Basic-Auth URLs or real tokens).
+    auth_url = "https://" + "alice" + ":" + "s3cr" + "et@example.com/repo.git?token=abc123&mode=1#access_token=xyz"
+    ipv6_url = "ssh://" + "bob" + ":" + "pw" + "val@[2001:db8::1]:2222/path?sig=999."
+    pem_blk = "-----" + "BEGIN " + "PRIVATE KEY-----\nline1\n-----" + "END " + "PRIVATE KEY-----"
+    fake_tok = "ghp_" + ("A" * 24)
+
+    raw = (
+        "\x1b[31merr\x1b[0m "
+        "\x1b]8;;https://example.test\x07link\x1b]8;;\x07 "
+        "\x1b]0;multi\nline\x1b\\ "
+        "\x1bP1$q\ndcs\nbody\x1b\\ "
+        "\x9b1mbold\x9b0m "
+        f"{auth_url} {ipv6_url}\n"
+        "Authorization: Bearer tok_val_123\n"
+        f"api_key=val456 {fake_tok} {pem_blk} "
+        "ok\u202e\u200b\u2028end"
+    )
+    cleaned = fwr._scrub_text(raw)
+    for forbidden in (
+        "\x1b",
+        "\x9b",
+        "\u202e",
+        "\u200b",
+        "\u2028",
+        "s3cr" + "et",
+        "abc123",
+        "xyz",
+        "pw" + "val",
+        "999",
+        "tok_val_123",
+        "val456",
+        fake_tok,
+        "line1",
+        "multi",
+        "dcs",
+    ):
+        assert forbidden not in cleaned
+    assert "https://[REDACTED]@example.com/repo.git?[REDACTED]#[REDACTED]" in cleaned
+    assert "ssh://[REDACTED]@[2001:db8::1]:2222/path?[REDACTED]." in cleaned
+    assert "[REDACTED:private-key]" in cleaned
+    assert "[REDACTED:token]" in cleaned
+
+    # Bounded input cap.
+    capped = fwr._scrub_text("a" * (fwr._MAX_SCRUB_INPUT_CHARS + 500))
+    assert capped.endswith("...[truncated]")
+
+    # Linear-time benchmark: 50k plain 'a's, 50k ESC+space, and repeated OSC terminators (< 0.1s each).
+    for sample in ("a" * 50_000, "\x1b " * 25_000, ("\x1b]a\x07" * 10_000)):
+        t0 = time.perf_counter()
+        _ = fwr._scrub_text(sample)
+        assert (time.perf_counter() - t0) < 0.1
+
+
+def test_admit_remote_launch_remote_and_archive_validation_and_scrubbing(tmp_path: Path, monkeypatch) -> None:
+    repo, _origin, _fork, _sha = _init_repo_with_remotes(tmp_path)
+    overlay = tmp_path / "fleet.toml"
+    _write_fleet_overlay(overlay)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(overlay))
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "bigmac")
+    monkeypatch.setenv("ADE_FLEET_NO_SPAWN_SYNC", "1")
+    monkeypatch.setenv("ADE_FLEET_SYNC_TIMEOUT_S", "inf")
+
+    # _admit_remote rejects option-injecting or non-string reservation id.
+    monkeypatch.setattr(
+        fwr,
+        "_ssh_run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout=b'{"ok": true, "reservation": "--all"}', stderr=b""),
+    )
+    rc, res_id, err = fwr._admit_remote("vps-hub")
+    assert rc == 1 and res_id is None and "invalid reservation" in err
+
+    # _admit_remote scrubs secrets/ANSI in error details.
+    secret_url = "https://" + "u" + ":" + "p" + "w@a.test/x?k=v"
+    monkeypatch.setattr(
+        fwr,
+        "_ssh_run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 1, stdout=b"", stderr=f"\x1b[31m{secret_url}\x1b[0m".encode()),
+    )
+    rc2, _res2, err2 = fwr._admit_remote("vps-hub")
+    assert rc2 == 1 and "pw" not in err2 and "\x1b" not in err2 and "[REDACTED]@a.test" in err2
+
+    # _release_remote_admit refuses option-injecting reservation ids without calling SSH.
+    monkeypatch.setattr(fwr, "_ssh_run", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not ssh")))
+    fwr._release_remote_admit("vps-hub", "--delete-all")
+
+    # _resolve_target_host_cfg uses exact bool check for eligible_workers.
+    import types as _types
+
+    orig_afc = sys.modules.get("ade_fleet_config")
+    monkeypatch.setitem(
+        sys.modules,
+        "ade_fleet_config",
+        _types.SimpleNamespace(
+            load_fleet_config=lambda: {
+                "hosts": {"vps-hub": {"name": "vps-hub", "ssh_target": "vps-hub", "eligible_workers": "true"}}
+            }
+        ),
+    )
+    with pytest.raises(ValueError, match="eligible_workers=false"):
+        fwr._resolve_target_host_cfg("vps-hub")
+    if orig_afc is not None:
+        monkeypatch.setitem(sys.modules, "ade_fleet_config", orig_afc)
+    else:
+        monkeypatch.delitem(sys.modules, "ade_fleet_config", raising=False)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(overlay))
+
+    # archive_window_remote rejects option-injecting arguments and scrubs stderr.
+    with pytest.raises(ValueError, match="lead"):
+        fwr.archive_window_remote(
+            target_host="vps-hub",
+            lead="-bad",
+            window_middle=None,
+            repo="demo-repo",
+            placement="worker",
+            idle_handled=False,
+            dry_run=True,
+        )
+    monkeypatch.setattr(
+        fwr,
+        "_ssh_run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout=b'{"archived": true}\n', stderr=f"\x1b[32m{secret_url}\x1b[0m\n".encode()),
+    )
+    arc, aout, aerr = fwr.archive_window_remote(
+        target_host="vps-hub",
+        lead="11111111-1111-4111-8111-111111111111",
+        window_middle=None,
+        repo="demo-repo",
+        placement="worker",
+        idle_handled=False,
+        dry_run=True,
+    )
+    assert arc == 0 and json.loads(aout)["archived"] is True
+    assert "\x1b" not in aerr and "pw" not in aerr and "[REDACTED]@a.test" in aerr
+
+    # launch_remote refuses ok != True (e.g. ok: 1) from ade-remote-worktree.
+    def fake_ssh_bad_wt(_target: str, argv: list[str], **_kw):
+        prog = Path(argv[0]).name
+        if prog == "load-watch" and "admit" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true, "reservation": "lw-1"}', stderr=b"")
+        if prog == "load-watch" and "release" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+        if prog == "ade-remote-worktree":
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"ok": 1, "repo_path": "/r/demo", "worktree_path": "/r/wt"}).encode(), stderr=b""
+            )
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(fwr, "_ssh_run", fake_ssh_bad_wt)
+    with pytest.raises(RuntimeError, match="provisioning error"):
+        fwr.launch_remote(
+            target_host="vps-hub",
+            force_remote=False,
+            lead="11111111-1111-4111-8111-111111111111",
+            slice_name="s1",
+            repo="demo-repo",
+            cwd=str(repo),
+            worktree=None,
+            primary_checkout=str(repo),
+            placement="worker",
+            window_middle=None,
+            no_footer=False,
+            mcp_list=[],
+            paseo_flags=["--provider", "claude", "--no-wait"],
+            brief=f"Check {repo}",
+            labelled_paths=set(),
+            report_patterns=[],
+            done_patterns=[],
+            local_report_info=None,
+            report_generated=False,
+            reserve_local_stub_fn=lambda _info: (0, 0),
+            is_nats_enrolled=False,
+            reservation_id=None,
+            frontier_plan=None,
+        )
+
+    # launch_remote guards spawnedAtMs against bool/non-finite values and scrubs run_err.
+    lease_events: list[tuple[str, object]] = []
+
+    class FakeLease:
+        def __init__(self, **_kw):
+            pass
+
+        def start(self):
+            pass
+
+        def bind_admit_reservation(self, rid):
+            lease_events.append(("bind", rid))
+
+        def mark_spawned(self, aid, spawned_at_ms=None):
+            lease_events.append(("spawned", (aid, spawned_at_ms)))
+
+        def stop_uncertain(self):
+            raise RuntimeError("lease cleanup boom")
+
+        def release_pre_spawn(self):
+            pass
+
+    import types
+
+    monkeypatch.setitem(sys.modules, "ade_fleet_state", types.SimpleNamespace(ActiveLaunchLease=FakeLease))
+
+    def fake_ssh_ok(_target: str, argv: list[str], **_kw):
+        prog = Path(argv[0]).name
+        if prog == "load-watch" and "admit" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout=b'{"ok": true, "reservation": "lw-9"}', stderr=b"")
+        if prog == "load-watch" and "release" in argv:
+            lease_events.append(("released", argv[2]))
+            return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+        if prog == "ade-remote-worktree":
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"ok": True, "repo_path": "/r/demo", "worktree_path": "/r/wt"}).encode(), stderr=b""
+            )
+        if prog == "ade-worker-run":
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({"agentId": "22222222-2222-4222-8222-222222222222", "spawnedAtMs": True}).encode(),
+                stderr=b"",
+            )
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(fwr, "_ssh_run", fake_ssh_ok)
+    lrc, lout = fwr.launch_remote(
+        target_host="vps-hub",
+        force_remote=False,
+        lead="11111111-1111-4111-8111-111111111111",
+        slice_name="s1",
+        repo="demo-repo",
+        cwd=str(repo),
+        worktree=None,
+        primary_checkout=str(repo),
+        placement="worker",
+        window_middle=None,
+        no_footer=False,
+        mcp_list=[],
+        paseo_flags=["--provider", "claude", "--no-wait"],
+        brief=f"Check {repo}",
+        labelled_paths=set(),
+        report_patterns=[],
+        done_patterns=[],
+        local_report_info=None,
+        report_generated=False,
+        reserve_local_stub_fn=lambda _info: (0, 0),
+        is_nats_enrolled=False,
+        reservation_id=None,
+        frontier_plan=None,
+    )
+    assert lrc == 0 and lout is not None
+    assert ("spawned", ("22222222-2222-4222-8222-222222222222", None)) in lease_events
+    assert ("released", "lw-9") in lease_events
