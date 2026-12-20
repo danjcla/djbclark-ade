@@ -39,7 +39,6 @@ BIN = Path(__file__).resolve().parent.parent.parent / "bin"
 _MAX_ID_CHARS = 256
 _MAX_SESSION_CHARS = _MAX_ID_CHARS - 20  # room for ":sha256-<12 hex>" inside _MAX_ID_CHARS
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
-_CWD_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _clean_id(value: object, limit: int = _MAX_ID_CHARS) -> str:
@@ -86,7 +85,9 @@ def decision_for(payload: object, grant_path: str | None = None, owner_uid: int 
     tool_use_id = _clean_id(payload.get("tool_use_id"))
     request_id = tool_use_id or ((session + ":" if session else "") + "sha256-" + digest)
     cwd = payload.get("cwd")
-    detail = {"cwd": cwd} if isinstance(cwd, str) and cwd.startswith("/") and not _CWD_CONTROL_RE.search(cwd) else None   # a relative rm is judged against it
+    if isinstance(cwd, str) and _CONTROL_RE.search(cwd):
+        return None
+    detail = {"cwd": cwd} if isinstance(cwd, str) and cwd.startswith("/") else None   # a relative rm is judged against it
     req = window.Request(agent_id=agent, request_id=request_id, provider=req.provider,
                          name=req.name, kind=req.kind, title="", description="", input=req.input, detail=detail, metadata=None)
     verdict = window.decide(req, home)

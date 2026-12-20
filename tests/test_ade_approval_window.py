@@ -2485,11 +2485,59 @@ def test_hook_sanitizes_ids_and_rejects_control_chars_in_cwd(tmp_path, monkeypat
         p = hook_payload(tool_input={"command": "rm -rf *"})
         p["cwd"] = bad_cwd
         assert run_hook(p, tmp_path, grant) is None
-    assert seen_details == [None, None]
+    assert seen_details == []
     p_ok = hook_payload(tool_input={"command": "rm -rf *"})
     p_ok["cwd"] = safe_cwd
     assert run_hook(p_ok, tmp_path, grant) == ALLOW
-    assert seen_details[-1] == {"cwd": safe_cwd}
+    assert seen_details == [{"cwd": safe_cwd}]
+
+
+@pytest.mark.parametrize("command", ["rm foo", "rm -rf foo"])
+def test_hook_fails_closed_on_control_chars_in_protected_cwd(tmp_path, monkeypatch, command):
+    grant = write_grant(tmp_path)
+    home_dir = tmp_path / "home"
+    clean_protected = home_dir / ".local" / "state" / "fiefd" / "sub"
+    newline_protected = home_dir / ".local" / "state" / "fiefd" / "sub\ndir"
+    clean_protected.mkdir(parents=True)
+    newline_protected.mkdir(parents=True)
+
+    # Sanity check: a clean protected cwd is held by policy (not allowed).
+    clean_log = tmp_path / "clean" / "p.jsonl"
+    clean_payload = hook_payload(tool_input={"command": command})
+    clean_payload["cwd"] = str(clean_protected)
+    assert HOOK.decision_for(clean_payload, grant_path=grant, owner_uid=UID, log_path=clean_log,
+                             home=str(home_dir), now=NOW) is None
+    assert lines(clean_log)[0]["rule"].startswith("denylist:")
+
+    # Fail closed before calling decide() for control chars (including real POSIX \n dir), C1, line breaks, and surrogates.
+    decide_calls = []
+    real_decide = W.decide
+
+    def spy_decide(req, home=None):
+        decide_calls.append((req.detail, home))
+        return real_decide(req, home)
+
+    monkeypatch.setattr(W, "decide", spy_decide)
+    fail_log = tmp_path / "fail" / "p.jsonl"
+    for bad_cwd in (
+        str(newline_protected),
+        str(clean_protected) + "\x00tail",
+        str(clean_protected) + "\rdir",
+        str(clean_protected) + "\tdir",
+        str(clean_protected) + "\x7fdir",
+        str(clean_protected) + "\x85dir",
+        str(clean_protected) + "\x9bdir",
+        str(clean_protected) + "\u2028dir",
+        str(clean_protected) + "\u2029dir",
+        str(clean_protected) + "\ud800dir",
+        str(clean_protected) + "\udfffdir",
+    ):
+        payload = hook_payload(tool_input={"command": command})
+        payload["cwd"] = bad_cwd
+        assert HOOK.decision_for(payload, grant_path=grant, owner_uid=UID, log_path=fail_log,
+                                 home=str(home_dir), now=NOW) is None
+    assert decide_calls == []
+    assert not fail_log.exists()
 
 
 def test_hook_deduplicates_sys_path_bin_entry(tmp_path, monkeypatch):
