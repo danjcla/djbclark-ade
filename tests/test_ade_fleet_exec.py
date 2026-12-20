@@ -10,6 +10,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
 if str(BIN) not in sys.path:
@@ -492,3 +494,36 @@ def test_shadow_lock_fd_handoff_and_file_payloads(tmp_path: Path, monkeypatch) -
 
 
 
+
+
+@pytest.mark.parametrize(
+    ("argv", "repo_cfg", "expected"),
+    [
+        (["cargo", "build", "--release"], {}, "heavy"),
+        (["./gradlew"], {}, "heavy"),
+        (["cargo", "buildah"], {}, "normal"),
+        (["cargo", "metadata"], {}, "normal"),
+        (["just", "package", "all"], {"heavy_commands": ["just package *"]}, "heavy"),
+        (["cargo", "test"], {"heavy_commands": ["just package *"]}, "heavy"),
+        (["make"], {"memory_class": "heavy"}, "heavy"),
+        (["docker", "run", "ubuntu"], {}, "heavy"),
+        (["docker", "compose", "up", "-d"], {}, "heavy"),
+        (["docker", "buildx", "build", "."], {}, "heavy"),
+        (["docker", "compose", "upstream"], {}, "normal"),
+        (["kiri", "k8s", "start"], {}, "heavy"),
+        (["kiri", "machine", "create", "work"], {}, "heavy"),
+        (["podman", "run", "alpine"], {}, "heavy"),
+        (["podman", "machine", "start"], {}, "heavy"),
+        (["container", "run", "alpine"], {}, "heavy"),
+        (["container", "list"], {}, "normal"),
+        (["tart", "run", "work"], {}, "heavy"),
+        (["orchard", "run", "work"], {}, "heavy"),
+        (["open", "-a", "Try Omarchy"], {}, "heavy"),
+        (["qemu-system-aarch64", "-m", "2048"], {}, "heavy"),
+    ],
+)
+def test_classify_command_memory(argv, repo_cfg, expected):
+    from ade_fleet_config import load_fleet_config
+
+    config = load_fleet_config(root=BIN.parent, include_overlay=False)
+    assert afe.classify_command_memory(argv, repo_cfg, config.heavy_commands) == expected
