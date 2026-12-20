@@ -27,6 +27,11 @@ concurrency:
   group: tests-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && format('push-{0}', github.sha) || format('{0}-{1}', github.event_name, github.run_id)) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  FORK_CI_VERIFY: ${{ github.repository == 'frdminc/djbclark-ade' && vars.ADE_FORK_CI == 'on' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+  FORK_CI_REPO: danjcla/djbclark-ade
+  FORK_CI_WORKFLOW: fork-ci.yml
+
 jobs:
   pytest:
     # On request only (operator, 2026-10-29: "Nothing needs to use macos unless specifically
@@ -46,23 +51,26 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.3.2
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
 
       # The repo's scripts and the tests' fake agents call the g-prefixed GNU tools
       # (gwc, ghead, gdate, ggrep, gsed, gawk, ...); the runner has the BSD ones only.
       - name: Install the GNU tools
         run: brew install coreutils findutils gnu-sed grep gawk
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: latest
 
       - name: Prepare CI-only CJS fixture compiler
         timeout-minutes: 10
-        run: npm install --prefix "$RUNNER_TEMP/ade-cjs-fixture" --no-audit --no-fund esbuild
+        # Preserve the existing ephemeral compiler fixture on both runners.
+        run: npm install --prefix "$RUNNER_TEMP/ade-cjs-fixture" --no-audit --no-fund esbuild # zizmor: ignore[adhoc-packages]
 
       - name: Run the test suite
         env:
@@ -81,24 +89,86 @@ jobs:
     timeout-minutes: 75
 
     steps:
-      # fetch-depth 0 so we can diff against the PR base / push before SHA for the
-      # event-specific suite selection.
+      - &compare-ci-trees
+        name: Compare PR head and merge trees
+        id: ci_trees
+        if: env.FORK_CI_VERIFY == 'true'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # The normal PR checkout tests the synthetic merge commit. Only use
+          # a push run as evidence when it tested the identical source tree.
+          repo="$RUNNER_TEMP/ci-trees.git"
+          git init --bare "$repo"
+          if ! timeout 25 git -C "$repo" fetch --no-tags --depth=1 --filter=tree:0 \
+              https://github.com/frdminc/djbclark-ade.git "$GITHUB_SHA" "$HEAD_SHA"; then
+            echo "Could not compare trees; running Tests in the upstream repository."
+            exit 0
+          fi
+          merge_tree=$(git -C "$repo" show -s --format=%T "$GITHUB_SHA")
+          head_tree=$(git -C "$repo" show -s --format=%T "$HEAD_SHA")
+          if [[ -n "$merge_tree" && "$merge_tree" == "$head_tree" ]]; then
+            echo "match=true" >> "$GITHUB_OUTPUT"
+          fi
+      - &verify-fork-ci
+        name: Verify fork CI
+        if: steps.ci_trees.outputs.match == 'true'
+        timeout-minutes: 2
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/$FORK_CI_REPO/actions"
+          page="https://github.com/$FORK_CI_REPO/actions/workflows/$FORK_CI_WORKFLOW"
+          lookup() {
+            "${ADE_FORK_CI_CURL:-curl}" --fail --silent --show-error --max-time 15 \
+              -H 'Accept: application/vnd.github+json' "$@"
+          }
+          if ! run=$(lookup --get "$api/workflows/$FORK_CI_WORKFLOW/runs" \
+              --data-urlencode "head_sha=$HEAD_SHA" --data-urlencode "branch=$HEAD_BRANCH" \
+              --data-urlencode event=push --data-urlencode per_page=20 |
+            jq -ce --arg repo "$FORK_CI_REPO" --arg sha "$HEAD_SHA" \
+              --arg path ".github/workflows/$FORK_CI_WORKFLOW" --arg branch "$HEAD_BRANCH" '
+              [.workflow_runs[] | select(.head_sha == $sha and .path == $path
+                and .head_branch == $branch and .event == "push"
+                and .repository.full_name == $repo and .head_repository.full_name == $repo)]
+              | max_by(.id) | select(.id | type == "number")'); then
+            echo "fork CI pending/failed: $page" >&2
+            exit 1
+          fi
+          id=$(jq -r '.id' <<< "$run")
+          if ! jq -e '.status == "completed" and .conclusion == "success"' <<< "$run" >/dev/null ||
+            ! lookup "$api/runs/$id/jobs?per_page=100" |
+              jq -e '
+                .total_count == 2 and
+                ([.jobs[] | .name] | sort) == ["fork-context-policy", "fork-pytest-linux"] and
+                all(.jobs[]; .conclusion == "success" and
+                  .runner_group_name == "GitHub Actions" and .runner_group_id == 0)' >/dev/null; then
+            echo "fork CI pending/failed: https://github.com/$FORK_CI_REPO/actions/runs/$id" >&2
+            exit 1
+          fi
+          echo "fork CI passed: https://github.com/$FORK_CI_REPO/actions/runs/$id"
+      # Local suite selection needs full history. Fork-backed checks need
+      # only the current tree to validate changelog fragments.
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ steps.ci_trees.outputs.match == 'true' && 1 || 0 }}
+          persist-credentials: false
 
-      # Reject unstamped PR fragments before installing tools, including when
-      # the suite selector would normally skip a changelog-only change.
       - name: Validate changelog fragments
         run: python3 bin/changelog-fold --check
       - name: Check Paseo plugin manifest
+        if: steps.ci_trees.outputs.match != 'true'
         run: bin/ade-paseo-plugins check --manifest config/paseo-plugins.toml
 
       # Keep pytest-linux reporting on docs/changelog-only changes so valid ones
       # satisfy required checks without a ruleset edit. context-policy still runs.
       # PR prose allowlist and master push high-risk paths are documented in docs/ci-notes.md.
       - name: Decide whether the full suite is required
+        if: steps.ci_trees.outputs.match != 'true'
         id: suite
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -145,7 +215,7 @@ jobs:
 
       - name: Set up uv
         if: steps.suite.outputs.needed == 'true'
-        uses: astral-sh/setup-uv@v10.3.2
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
 
       # On Linux the tools exist under their plain names (GNU sed, grep, find and gawk; on
       # ubuntu-26.04 the coreutils are Rust uutils, not GNU), but the repo's scripts
@@ -184,7 +254,7 @@ jobs:
           done
           echo "$bindir" >> "$GITHUB_PATH"
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         if: steps.suite.outputs.needed == 'true'
         with:
           node-version: 24
@@ -207,7 +277,8 @@ jobs:
       - name: Prepare CI-only CJS fixture compiler
         if: steps.suite.outputs.needed == 'true'
         timeout-minutes: 10
-        run: npm install --prefix "$RUNNER_TEMP/ade-cjs-fixture" --no-audit --no-fund esbuild
+        # Preserve the existing ephemeral compiler fixture on both runners.
+        run: npm install --prefix "$RUNNER_TEMP/ade-cjs-fixture" --no-audit --no-fund esbuild # zizmor: ignore[adhoc-packages]
 
       - name: Run the test suite
         id: full_suite
@@ -241,7 +312,7 @@ jobs:
         run: python3 .github/scripts/pytest-shadow-workflow.py summarize
 
       - name: Skipped full suite
-        if: steps.suite.outputs.needed != 'true'
+        if: ${{ steps.ci_trees.outputs.match != 'true' && (steps.suite.outputs.needed != 'true') }}
         run: |
           echo "pytest-linux short-circuit: see the suite decision above. context-policy runs independently."
 
@@ -249,34 +320,45 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - *compare-ci-trees
+      - *verify-fork-ci
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.ci_trees.outputs.match != 'true'
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v10.3.2
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        if: steps.ci_trees.outputs.match != 'true'
       - name: Go policy, native compaction and Claude nudges
+        if: steps.ci_trees.outputs.match != 'true'
         run: >-
           uv run --with pytest --with pyyaml
           python -m pytest tests/test_go_model_policy.py tests/test_go_context_plugin.py
           claude/hooks/handoff-tools/tests/test_context_size_nudge.py
           tests/test_instruction_lint.py -q
       - name: Instruction-file lint (errors block, warnings report)
+        if: steps.ci_trees.outputs.match != 'true'
         run: uv run python bin/instruction-lint --root .
       - name: Correctness lint (bin/ade-lint, docs/lint-gate.md; zero-findings baseline)
-        uses: ./.github/actions/ade-lint
+        if: steps.ci_trees.outputs.match != 'true'
+        # Keep the local-action syntax supported by actionlint (docs/lint-gate.md).
+        uses: ./.github/actions/ade-lint # zizmor: ignore[self-repository]
         with:
           repo: ${{ github.workspace }}
       - name: Roster generation succeeds (stored rows are published separately)
+        if: steps.ci_trees.outputs.match != 'true'
         run: python3 bin/ade-roster > /dev/null
 
       # docs/queue.md is generated from docs/queue.d/ (docs/parallel-dev.md section III). This runs here, not only in
       # pytest-linux, because a docs-only diff short-circuits that job.
       - name: Queue fragments are valid and docs/queue.md is what they render
+        if: steps.ci_trees.outputs.match != 'true'
         run: python3 bin/ade-queue build --check
 
       # S6 (2026-11-12): the hardening policy is valid on every change, and the
       # observe-only drift report is printed for the operator. Read-only: no
       # gh calls, no renewal, no canary (the corpus is never committed).
       - name: Hardening policy check (observe-only, local)
+        if: steps.ci_trees.outputs.match != 'true'
         run: |
           set -eu
           bin/ade-harden check --root .
