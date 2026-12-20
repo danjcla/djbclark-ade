@@ -24,12 +24,13 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import types
 import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 BIN = Path(__file__).resolve().parent
 if str(BIN) not in sys.path:
@@ -51,6 +52,8 @@ MAX_OWNER_REPO_LEN = 100
 MAX_VAR_VALUE_LEN = 4096
 MAX_TEMPLATE_BYTES = 262_144
 MAX_CONFIG_BYTES = 65_536
+MAX_CONFIG_DEPTH = 32
+MAX_CONFIG_NODES = 2_000
 MAX_FRONTMATTER_BYTES = 16_384
 MAX_FRONTMATTER_KEYS = 128
 MAX_PROMPT_BYTES = 1_048_576
@@ -64,8 +67,39 @@ _MAX_INT_BIT_LENGTH = 14285
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _DISALLOWED_UNICODE_CATS = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
-_URL_END_DELIMS = frozenset("\"'<>()[]{}")
-_AUTH_END_DELIMS = frozenset("/?#\\")
+_URL_SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
+_URL_STOP_CHARS = frozenset(" \t\r\n\f\v,;\"'`<>(){}")
+_IPV6_HOST_CHARS = frozenset("0123456789abcdefABCDEF:.")
+_HOST_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
+_TOML_HWS_RE = re.compile(r"[ \t\r]+")
+_SECRET_QUERY_KEYS = frozenset(
+    {
+        "access_token",
+        "api_key",
+        "apikey",
+        "auth",
+        "auth_token",
+        "authorization",
+        "client_secret",
+        "id_token",
+        "key",
+        "passwd",
+        "password",
+        "private_token",
+        "refresh_token",
+        "secret",
+        "session",
+        "session_id",
+        "sig",
+        "signature",
+        "token",
+        "x_amz_credential",
+        "x_amz_security_token",
+        "x_amz_signature",
+        "x_goog_credential",
+        "x_goog_signature",
+    }
+)
 
 # Never ship or run a template that widens access (S7 §4).
 WIDEN_TASK_IDS: frozenset[str] = frozenset(
@@ -85,6 +119,12 @@ SECRET_ARGV_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)^--?(?:private[-_]?key|pem|client[-_]?secret|token|password)(=|$)"),
 )
 
+_AUTH_HEADER_RE = re.compile(
+    r"(?i:(?<![A-Za-z0-9_-])(?:proxy-)?authorization\\?[\"']?[ \t]{0,8}[:=][ \t]{0,8}\\?[\"']?"
+    r"(?:(?:bearer|basic|token|bot|digest)[ \t]{1,8})?"
+    r"(?!\[redacted\]|<redacted>|\\?[\"']?(?:[ \t\r\n]|$))[^\s\"',\\]{4,})"
+)
+
 SECRET_BODY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"-----BEGIN"),
     re.compile(r"(?<![A-Za-z0-9])S[UAONCX][A-Z2-7]{56}(?![A-Za-z0-9])"),
@@ -101,14 +141,15 @@ SECRET_BODY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"xox[abprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."),
     re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}://[^/\s:@]{1,128}:[^/\s@]{1,256}@"),
-    re.compile(r"(?i:\bBearer\s{1,16}[A-Za-z0-9._~+/=-]{16,})"),
+    _AUTH_HEADER_RE,
+    re.compile(r"(?i:\bBearer[ \t]{1,16}[A-Za-z0-9._~+/=-]{16,})"),
     re.compile(r"(?i:(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w-]{0,64}[\"']?\s{0,16}[=:]\s{0,16}[\"']?\S{8,})"),
 )
-_BODY_FAST_PATTERNS: tuple[re.Pattern[str], ...] = SECRET_BODY_PATTERNS[:14] + SECRET_BODY_PATTERNS[15:16]
+_BODY_FAST_PATTERNS: tuple[re.Pattern[str], ...] = SECRET_BODY_PATTERNS[:14] + SECRET_BODY_PATTERNS[15:17]
 _KEY_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 _SECRET_KEY_NAME_RE = re.compile(
     r"^(?:(?:x-)?api[-_]?key|apikey|credential|passw(?:or)?d\w*|"
-    r"(?:auth|access|refresh|bot|client|private)?[-_]?(?:token|secret)|"
+    r"(?:auth|access|refresh|bot|client|private|id)?[-_]?(?:token|secret)|"
     r"\w*[-_](?:key|secret|token|password)|"
     r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)[\w-]*)$",
     re.IGNORECASE,
@@ -130,27 +171,19 @@ _PEER_LINK_PRE_DELIVERY_RE = re.compile(
 
 
 def _load_shared_secret_patterns() -> tuple[re.Pattern[str], ...]:
-    """Load shared credential patterns from bin/ade-template-check when available (floor always applies)."""
+    """Load shared credential patterns from bin/ade-template-check via verified fd (floor always applies)."""
     try:
-        from importlib.machinery import SourceFileLoader
-        from importlib.util import module_from_spec, spec_from_loader
-
         candidate = BIN / "ade-template-check"
-        lst = os.lstat(candidate)
-        if not stat.S_ISREG(lst.st_mode):
-            return ()
-        path = str(candidate)
-        spec = spec_from_loader("ade_template_check_browser", SourceFileLoader("ade_template_check_browser", path))
-        if spec is None or spec.loader is None:
-            return ()
-        mod = module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        source = _read_text_nofollow(candidate, max_bytes=MAX_TEMPLATE_BYTES, kind="ade-template-check")
+        mod = types.ModuleType("ade_template_check_browser")
+        mod.__file__ = str(candidate)
+        exec(compile(source, str(candidate), "exec"), mod.__dict__)
         return tuple(rx for label, rx in mod.PATTERNS if label not in _SKIP_SHARED_SECRET_LABELS)
     except Exception:  # noqa: BLE001 — floor patterns always stay active
         return ()
 
 
-_SHARED_SECRET_PATTERNS = _load_shared_secret_patterns()
+_SHARED_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = ()
 
 SECRET_FLAGS: frozenset[str] = frozenset(
     {
@@ -240,10 +273,6 @@ def _has_disallowed_chars(value: str, *, allow_whitespace: tuple[str, ...] = ())
     return False
 
 
-def _is_scheme_char(ch: str) -> bool:
-    return ch.isascii() and (ch.isalnum() or ch in "+.-")
-
-
 def _strip_ansi_and_controls(text: str, *, allow_newlines: bool = False) -> str:
     """Strip ANSI CSI/OSC/DCS/SOS/PM/APC/ESC sequences and disallowed controls in strict O(N) time."""
     out: list[str] = []
@@ -278,7 +307,7 @@ def _strip_ansi_and_controls(text: str, *, allow_newlines: bool = False) -> str:
                     i += 1
                 continue
             ncode = ord(nxt)
-            if 0x20 <= ncode <= 0x2F:
+            if 0x20 <= ncode <= 0x2E:
                 i += 2
                 while i < n and 0x20 <= ord(text[i]) <= 0x2F:
                     i += 1
@@ -327,74 +356,273 @@ def _strip_ansi_and_controls(text: str, *, allow_newlines: bool = False) -> str:
     return "".join(out)
 
 
-def _find_url_bounds(text: str, sep: int, min_start: int) -> tuple[int, int, int]:
-    """Return (url_start, auth_end, url_end) around a '://' separator without regex backtracking."""
-    n = len(text)
-    start = sep
-    while start > min_start and _is_scheme_char(text[start - 1]):
-        start -= 1
-    end = sep + 3
-    while end < n:
-        ch = text[end]
-        if ch.isspace() or ch in _URL_END_DELIMS or ord(ch) < 0x20 or ord(ch) == 0x7F:
-            break
-        end += 1
-    auth_end = sep + 3
-    while auth_end < end and text[auth_end] not in _AUTH_END_DELIMS:
-        auth_end += 1
-    return start, auth_end, end
+def _is_valid_port(port: str) -> bool:
+    return (
+        bool(port)
+        and port.isascii()
+        and port.isdigit()
+        and not port.startswith("0")
+        and len(port) <= 5
+        and 1 <= int(port) <= 65535
+    )
 
 
-def _has_url_userinfo(text: str) -> bool:
-    """Linear O(N) check for scheme://user:pass@authority credentials using str.find('://')."""
-    pos = 0
+def _parse_host_port(seg: str) -> tuple[bool, bool]:
+    """Return (is_clean_host, has_port) for an authority candidate."""
+    if not seg:
+        return False, False
+    if seg.startswith("["):
+        close = seg.find("]")
+        if close == -1:
+            return False, False
+        ipv6 = seg[1:close]
+        if (
+            not ipv6
+            or ":" not in ipv6
+            or "..." in ipv6
+            or not all(ch in _IPV6_HOST_CHARS for ch in ipv6)
+        ):
+            return False, False
+        rest = seg[close + 1 :]
+        if not rest:
+            return True, False
+        if rest.startswith(":") and _is_valid_port(rest[1:]):
+            return True, True
+        return False, False
+    if seg.count(":") > 1:
+        return False, False
+    if ":" in seg:
+        host, port = seg.split(":", 1)
+        if not _is_valid_port(port):
+            return False, True
+        has_port = True
+    else:
+        host = seg
+        has_port = False
+    if not host or not host.isascii() or ".." in host:
+        return False, has_port
+    labels = host.split(".")
+    if not all(_HOST_LABEL_RE.fullmatch(label) for label in labels):
+        return False, has_port
+    if len(labels) > 1 or has_port or host.casefold() == "localhost":
+        return True, has_port
+    return False, False
+
+
+def _looks_like_host(seg: str) -> bool:
+    return bool(seg) and (
+        "." in seg or ":" in seg or seg.startswith("[") or seg.casefold() == "localhost"
+    )
+
+
+def _scrub_secret_kv_pairs(segment: str) -> str:
+    if not segment or "=" not in segment:
+        return segment
+    parts = segment.split("&")
+    changed = False
+    for idx, part in enumerate(parts):
+        if "=" not in part:
+            continue
+        raw_key, _eq, _val = part.partition("=")
+        norm = raw_key
+        for _ in range(3):
+            decoded = unquote(norm)
+            if decoded == norm:
+                break
+            norm = decoded
+        if norm.strip().casefold().replace("-", "_") in _SECRET_QUERY_KEYS:
+            parts[idx] = raw_key + "=<redacted>"
+            changed = True
+    return "&".join(parts) if changed else segment
+
+
+def _scrub_query_and_fragment(qf_part: str) -> str:
+    if not qf_part:
+        return qf_part
+    segments = qf_part.split("#")
+    first = segments[0]
+    if first.startswith("?"):
+        segments[0] = "?<redacted>" if len(first) > 1 else "?"
+    for idx in range(1, len(segments)):
+        frag = segments[idx]
+        q_idx = frag.find("?")
+        if q_idx != -1:
+            prefix = _scrub_secret_kv_pairs(frag[:q_idx])
+            suffix = _scrub_secret_kv_pairs(frag[q_idx + 1 :])
+            segments[idx] = prefix + "?" + suffix
+        else:
+            segments[idx] = _scrub_secret_kv_pairs(frag)
+    return "#".join(segments)
+
+
+def _advance_userinfo_at(before_qf: str, cur_at: int) -> int:
     while True:
-        sep = text.find("://", pos)
-        if sep == -1:
-            return False
-        _, auth_end, end = _find_url_bounds(text, sep, pos)
-        auth_start = sep + 3
-        last_at = text.rfind("@", auth_start, auth_end)
-        if last_at > auth_start:
-            colon = text.find(":", auth_start, last_at)
-            if colon > auth_start and colon + 1 < last_at:
-                return True
-        pos = max(end, auth_start)
+        next_at = before_qf.find("@", cur_at + 1)
+        if next_at == -1:
+            return cur_at
+        if before_qf[next_at - 1] == "/":
+            slash_pos = before_qf.find("/", cur_at + 1, next_at)
+            cur_host = before_qf[cur_at + 1 : next_at - 1] if slash_pos == -1 else before_qf[cur_at + 1 : slash_pos]
+            is_clean, _has_port = _parse_host_port(cur_host)
+            after_end = before_qf.find("/", next_at + 1)
+            after_seg = before_qf[next_at + 1 :] if after_end == -1 else before_qf[next_at + 1 : after_end]
+            if is_clean and not _looks_like_host(after_seg):
+                return cur_at
+        cur_at = next_at
 
 
-def _scrub_urls(text: str) -> str:
-    """Linear O(N) URL scrubber redacting userinfo, query parameters, and fragments."""
+def _scrub_url_segment(
+    scheme: str,
+    rest: str,
+    *,
+    inherit_query: bool = False,
+    truncated: bool = False,
+) -> tuple[str, bool]:
+    q_idx = rest.find("?")
+    h_idx = rest.find("#")
+    if q_idx == -1 and h_idx == -1:
+        before_qf = rest
+        qf_part = ""
+    elif q_idx == -1:
+        before_qf = rest[:h_idx]
+        qf_part = rest[h_idx:]
+    elif h_idx == -1:
+        before_qf = rest[:q_idx]
+        qf_part = rest[q_idx:]
+    else:
+        cut = q_idx if q_idx < h_idx else h_idx
+        before_qf = rest[:cut]
+        qf_part = rest[cut:]
+
+    inherited_q = ""
+    if inherit_query:
+        amp_idx = before_qf.find("&")
+        if amp_idx != -1:
+            inherited_q = "&<redacted>" if amp_idx + 1 < len(before_qf) else "&"
+            before_qf = before_qf[:amp_idx]
+
+    at_idx = before_qf.find("@")
+    if at_idx == -1:
+        if truncated and not qf_part and not inherited_q:
+            return scheme + "://<redacted>", False
+        return scheme + "://" + before_qf + inherited_q + _scrub_query_and_fragment(qf_part), False
+
+    slash_idx = before_qf.find("/")
+    if slash_idx == -1 or at_idx < slash_idx:
+        redact = True
+    else:
+        first_seg = before_qf[:slash_idx]
+        is_clean, has_port = _parse_host_port(first_seg)
+        after_end = before_qf.find("/", at_idx + 1)
+        after_seg = before_qf[at_idx + 1 :] if after_end == -1 else before_qf[at_idx + 1 : after_end]
+        host_after_at = _looks_like_host(after_seg)
+        if not is_clean:
+            redact = True
+        elif before_qf[at_idx - 1] != "/":
+            redact = host_after_at
+        else:
+            redact = has_port and host_after_at
+    if redact:
+        redacted_at = _advance_userinfo_at(before_qf, at_idx)
+        cleaned_before = "<redacted>" + before_qf[redacted_at:]
+    else:
+        cleaned_before = before_qf
+    return scheme + "://" + cleaned_before + inherited_q + _scrub_query_and_fragment(qf_part), redact
+
+
+def _find_scheme_start(text: str, sep: int, lower_bound: int) -> int:
+    start = sep
+    while start > lower_bound and text[start - 1] in _URL_SCHEME_CHARS:
+        start -= 1
+    while start < sep and not (text[start].isascii() and text[start].isalpha()):
+        start += 1
+    return start
+
+
+def _is_url_stop(ch: str) -> bool:
+    return ch in _URL_STOP_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F
+
+
+def _scrub_url_credentials(text: str, *, truncated_at_end: bool = False) -> tuple[str, bool]:
+    """Redact RFC userinfo, slash-bearing passwords, query strings, and secret fragments in strict O(N)."""
     if "://" not in text:
-        return text
+        return text, False
     out: list[str] = []
-    pos = 0
+    saw_cred = False
     n = len(text)
+    pos = 0
     while pos < n:
         sep = text.find("://", pos)
         if sep == -1:
             out.append(text[pos:])
             break
-        start, auth_end, end = _find_url_bounds(text, sep, pos)
-        out.append(text[pos:start])
-        out.append(text[start : sep + 3])
-        auth = text[sep + 3 : auth_end]
-        if "@" in auth:
-            out.append("<redacted>@" + auth.rsplit("@", 1)[1])
-        else:
-            out.append(auth)
-        rest = text[auth_end:end]
-        q = rest.find("?")
-        h = rest.find("#")
-        if q != -1 and (h == -1 or q < h):
-            out.append(rest[:q] + "?<redacted>")
-            if h != -1:
-                out.append("#<redacted>")
-        elif h != -1:
-            out.append(rest[:h] + "#<redacted>")
-        else:
-            out.append(rest)
-        pos = max(end, sep + 3)
-    return "".join(out)
+        scheme_start = _find_scheme_start(text, sep, pos)
+        if scheme_start >= sep:
+            out.append(text[pos : sep + 3])
+            pos = sep + 3
+            continue
+        out.append(text[pos:scheme_start])
+        chunk_end = sep + 3
+        while chunk_end < n and not _is_url_stop(text[chunk_end]):
+            chunk_end += 1
+
+        # Collect nested "://" occurrences in this contiguous token in strict O(N) time.
+        entries: list[tuple[int, int]] = [(scheme_start, sep)]
+        saw_between_delim = False
+        delim_scan = sep + 3
+        scan = sep + 3
+        while scan < chunk_end:
+            nested_sep = text.find("://", scan, chunk_end)
+            if nested_sep == -1:
+                break
+            prev_sep = entries[-1][1]
+            nested_start = _find_scheme_start(text, nested_sep, prev_sep + 3)
+            if nested_start < nested_sep and nested_start > prev_sep + 3:
+                if nested_start > delim_scan:
+                    if any(ch in "/?#&=@" for ch in text[delim_scan:nested_start]):
+                        saw_between_delim = True
+                    delim_scan = nested_start
+                prev_char = text[nested_start - 1]
+                if prev_char != ":" or saw_between_delim:
+                    entries.append((nested_start, nested_sep))
+                    saw_between_delim = False
+                    delim_scan = nested_sep + 3
+            scan = nested_sep + 3
+
+        inherit_query = False
+        last_index = len(entries) - 1
+        for idx, (s_start, s_sep) in enumerate(entries):
+            scheme = text[s_start:s_sep]
+            rest_end = entries[idx + 1][0] if idx < last_index else chunk_end
+            rest = text[s_sep + 3 : rest_end]
+            is_tail_truncated = truncated_at_end and idx == last_index and chunk_end == n
+            seg_out, seg_cred = _scrub_url_segment(
+                scheme,
+                rest,
+                inherit_query=inherit_query,
+                truncated=is_tail_truncated,
+            )
+            out.append(seg_out)
+            if seg_cred:
+                saw_cred = True
+            if "?" in rest:
+                last_q = rest.rfind("?")
+                last_h = rest.rfind("#")
+                inherit_query = last_q > last_h
+        pos = chunk_end
+    return "".join(out), saw_cred
+
+
+def _has_url_userinfo(text: str) -> bool:
+    """Linear O(N) check for URL userinfo / credential-bearing authorities."""
+    _, has_cred = _scrub_url_credentials(text, truncated_at_end=False)
+    return has_cred
+
+
+def _scrub_urls(text: str, *, truncated_at_end: bool = False) -> str:
+    """Linear O(N) URL scrubber redacting userinfo, query parameters, and secret fragments."""
+    cleaned, _ = _scrub_url_credentials(text, truncated_at_end=truncated_at_end)
+    return cleaned
 
 
 def _find_secret_key_value_spans(text: str, *, skip_redacted: bool = False) -> list[tuple[int, int]]:
@@ -487,9 +715,10 @@ def _sanitize_diagnostic(text: Any, *, max_len: int = 300) -> str:
     """Bound, strip ANSI/controls, redact URL userinfo/query/fragments and secrets in O(N) time."""
     if not isinstance(text, str):
         return ""
+    truncated = len(text) > MAX_SANITIZE_INPUT_CHARS
     capped = text[:MAX_SANITIZE_INPUT_CHARS]
     cleaned = _strip_ansi_and_controls(capped, allow_newlines=False)
-    cleaned = _scrub_urls(cleaned)
+    cleaned = _scrub_urls(cleaned, truncated_at_end=truncated)
     cleaned = _scrub_secret_patterns(cleaned)
     collapsed = " ".join(cleaned.split())
     return collapsed[:max_len]
@@ -551,7 +780,7 @@ def _resolve_home(env: Mapping[str, str] | None = None) -> Path:
 
 
 def _open_nofollow_dir(path: Path | str, *, kind: str = "directory") -> int:
-    """Walk path component-by-component with O_NOFOLLOW; allow macOS root /var,/tmp,/etc -> private/<part>."""
+    """Walk path component-by-component with O_NOFOLLOW; allow macOS root /var,/tmp,/etc -> (/)private/<part>."""
     checked = _validate_path(path, kind=kind, allow_relative=True)
     if checked.is_absolute():
         abs_path = checked
@@ -584,7 +813,7 @@ def _open_nofollow_dir(path: Path | str, *, kind: str = "directory") -> int:
                         target = os.readlink(part, dir_fd=dfd)
                     except OSError as link_exc:
                         raise BrowserTaskError(f"cannot inspect symlink /{part} in {kind}") from link_exc
-                    if target != f"private/{part}":
+                    if target not in (f"private/{part}", f"/private/{part}"):
                         raise BrowserTaskError(f"refusing unexpected symlink target for /{part} in {kind}") from exc
                     priv_fd = os.open("private", dir_flags, dir_fd=dfd)
                     try:
@@ -676,6 +905,9 @@ def _read_text_nofollow(path: Path, *, max_bytes: int, kind: str) -> str:
         _safe_close(dir_fd)
 
 
+_SHARED_SECRET_PATTERNS = _load_shared_secret_patterns()
+
+
 def _write_atomic_private(dir_fd: int, name: str, text: str, *, mode: int = 0o600) -> None:
     _validate_single_filename(name, kind="temp")
     if not isinstance(text, str) or _has_surrogates(text):
@@ -704,6 +936,7 @@ def _write_atomic_private(dir_fd: int, name: str, text: str, *, mode: int = 0o60
         fd = -1
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         replaced = True
+        os.fsync(dir_fd)
     finally:
         _safe_close(fd)
         if not replaced:
@@ -715,6 +948,107 @@ def _write_atomic_private(dir_fd: int, name: str, text: str, *, mode: int = 0o60
 
 def _reject_json_constant(value: str) -> Any:
     raise BrowserTaskError(f"invalid JSON constant: {value!r}")
+
+
+def _prescan_json_bounds(
+    raw: str,
+    *,
+    max_nodes: int = MAX_JSON_NODES,
+    max_depth: int = MAX_JSON_DEPTH,
+    kind: str = "JSON",
+) -> None:
+    """Single-pass O(N) pre-parse check blocking excess containers, depth, nodes, and integer digits."""
+    n = len(raw)
+    i = 0
+    depth = 0
+    nodes = 0
+    while i < n:
+        ch = raw[i]
+        if ch in " \t\r\n,:":
+            i += 1
+            continue
+        if ch == "{" or ch == "[":
+            depth += 1
+            if depth > max_depth:
+                raise BrowserTaskError(f"{kind} exceeds maximum nesting depth ({max_depth})")
+            nodes += 1
+            if nodes > max_nodes:
+                raise BrowserTaskError(f"{kind} exceeds maximum node count ({max_nodes})")
+            i += 1
+            continue
+        if ch == "}" or ch == "]":
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                quote = raw.find('"', i)
+                if quote == -1:
+                    i = n
+                    break
+                bs = 0
+                k = quote - 1
+                while k >= i and raw[k] == "\\":
+                    bs += 1
+                    k -= 1
+                i = quote + 1
+                if bs % 2 == 0:
+                    break
+            while i < n and raw[i] in " \t\r\n":
+                i += 1
+            if i < n and raw[i] == ":":
+                i += 1
+                continue
+            nodes += 1
+            if nodes > max_nodes:
+                raise BrowserTaskError(f"{kind} exceeds maximum node count ({max_nodes})")
+            continue
+        if ch == "-" or ("0" <= ch <= "9"):
+            num_start = i + 1 if ch == "-" else i
+            j = num_start
+            while j < n and "0" <= raw[j] <= "9":
+                j += 1
+            int_digits = j - num_start
+            is_float = j < n and raw[j] in ".eE"
+            if is_float:
+                if raw[j] == ".":
+                    j += 1
+                    while j < n and "0" <= raw[j] <= "9":
+                        j += 1
+                if j < n and raw[j] in "eE":
+                    j += 1
+                    if j < n and raw[j] in "+-":
+                        j += 1
+                    while j < n and "0" <= raw[j] <= "9":
+                        j += 1
+            elif int_digits > _MAX_INT_DIGITS:
+                raise BrowserTaskError(f"{kind} integer exceeds {_MAX_INT_DIGITS} digits")
+            i = j if j > i else i + 1
+            nodes += 1
+            if nodes > max_nodes:
+                raise BrowserTaskError(f"{kind} exceeds maximum node count ({max_nodes})")
+            continue
+        if raw.startswith("true", i):
+            i += 4
+            nodes += 1
+            if nodes > max_nodes:
+                raise BrowserTaskError(f"{kind} exceeds maximum node count ({max_nodes})")
+            continue
+        if raw.startswith("false", i):
+            i += 5
+            nodes += 1
+            if nodes > max_nodes:
+                raise BrowserTaskError(f"{kind} exceeds maximum node count ({max_nodes})")
+            continue
+        if raw.startswith("null", i):
+            i += 4
+            nodes += 1
+            if nodes > max_nodes:
+                raise BrowserTaskError(f"{kind} exceeds maximum node count ({max_nodes})")
+            continue
+        break
 
 
 def _validate_json_value(
@@ -733,7 +1067,7 @@ def _validate_json_value(
         nodes += 1
         if nodes > max_nodes:
             raise BrowserTaskError(f"{kind} exceeds maximum node count ({max_nodes})")
-        if node is None or isinstance(node, bool):
+        if node is None or type(node) is bool:
             continue
         if type(node) is int:
             if node.bit_length() > _MAX_INT_BIT_LENGTH:
@@ -760,10 +1094,18 @@ def _validate_json_value(
                     raise BrowserTaskError(f"{kind} object key must be a valid string without surrogates")
                 if len(k) > MAX_PATH_LEN:
                     raise BrowserTaskError(f"{kind} object key exceeds maximum length")
+                if depth + 1 > max_depth:
+                    raise BrowserTaskError(f"{kind} exceeds maximum nesting depth ({max_depth})")
+                if nodes + len(stack) >= max_nodes:
+                    raise BrowserTaskError(f"{kind} exceeds maximum node count ({max_nodes})")
                 stack.append((v, depth + 1))
             continue
         if type(node) is list:
             for item in node:
+                if depth + 1 > max_depth:
+                    raise BrowserTaskError(f"{kind} exceeds maximum nesting depth ({max_depth})")
+                if nodes + len(stack) >= max_nodes:
+                    raise BrowserTaskError(f"{kind} exceeds maximum node count ({max_nodes})")
                 stack.append((item, depth + 1))
             continue
         raise BrowserTaskError(f"{kind} contains unsupported value type: {type(node).__name__}")
@@ -787,8 +1129,35 @@ def _parse_json_bounded(
         raise BrowserTaskError(f"{kind} is not valid UTF-8") from exc
     if len(raw_bytes) > max_bytes:
         raise BrowserTaskError(f"{kind} exceeds maximum size ({max_bytes} bytes)")
+    _prescan_json_bounds(raw, max_nodes=max_nodes, max_depth=max_depth, kind=kind)
+
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise BrowserTaskError(f"{kind} contains duplicate object key: {_diag_repr(k, max_len=64)}")
+            obj[k] = v
+        return obj
+
+    def _strict_int(token: str) -> int:
+        if len(token.lstrip("-")) > _MAX_INT_DIGITS:
+            raise BrowserTaskError(f"{kind} integer exceeds {_MAX_INT_DIGITS} digits")
+        return int(token)
+
+    def _strict_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise BrowserTaskError(f"{kind} contains non-finite float")
+        return value
+
     try:
-        parsed = json.loads(raw, parse_constant=_reject_json_constant)
+        parsed = json.loads(
+            raw,
+            parse_constant=_reject_json_constant,
+            parse_int=_strict_int,
+            parse_float=_strict_float,
+            object_pairs_hook=_reject_dup_keys,
+        )
     except BrowserTaskError:
         raise
     except (json.JSONDecodeError, ValueError, OverflowError, RecursionError) as exc:
@@ -799,7 +1168,7 @@ def _parse_json_bounded(
 
 def _validate_github_url(url: str, *, task_id: str) -> str:
     if (
-        not isinstance(url, str)
+        type(url) is not str
         or not url
         or _has_disallowed_chars(url)
         or any(ch.isspace() for ch in url)
@@ -816,6 +1185,13 @@ def _validate_github_url(url: str, *, task_id: str) -> str:
         raise BrowserTaskError(
             f"task {task_id!r}: invalid url: {_diag_repr(url, max_len=160)}"
         ) from exc
+    decoded_path = parsed.path
+    for _ in range(3):
+        nxt = unquote(decoded_path)
+        if nxt == decoded_path:
+            break
+        decoded_path = nxt
+    low_path = parsed.path.lower()
     if (
         parsed.scheme != "https"
         or parsed.netloc != "github.com"
@@ -823,7 +1199,21 @@ def _validate_github_url(url: str, *, task_id: str) -> str:
         or parsed.username is not None
         or parsed.password is not None
         or port is not None
+        or parsed.query
+        or "?" in url
+        or parsed.fragment
+        or "#" in url
+        or unquote(decoded_path) != decoded_path
+        or "%2e" in low_path
+        or "%2f" in low_path
+        or "%5c" in low_path
+        or "\\" in decoded_path
+        or "//" in decoded_path
+        or _has_disallowed_chars(decoded_path)
         or ".." in parsed.path.split("/")
+        or ".." in decoded_path.split("/")
+        or "." in parsed.path.split("/")
+        or "." in decoded_path.split("/")
     ):
         raise BrowserTaskError(
             f"task {task_id!r}: url must start with https://github.com/, got {_diag_repr(url, max_len=160)}"
@@ -1016,6 +1406,204 @@ def list_templates(prompts_dir: Path) -> list[Template]:
         _safe_close(dir_fd)
 
 
+def _skip_toml_quoted(text: str, i: int) -> int:
+    n = len(text)
+    if text.startswith('"""', i):
+        j = i + 3
+        while True:
+            q = text.find('"', j)
+            if q < 0:
+                raise ValueError("unterminated TOML multiline basic string")
+            bs = 0
+            k = q - 1
+            while k >= j and text[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 0 and text.startswith('"""', q):
+                end = q + 3
+                extra = 0
+                while extra < 2 and end < n and text[end] == '"':
+                    end += 1
+                    extra += 1
+                return end
+            j = q + 1
+    if text.startswith("'''", i):
+        q = text.find("'''", i + 3)
+        if q < 0:
+            raise ValueError("unterminated TOML multiline literal string")
+        end = q + 3
+        extra = 0
+        while extra < 2 and end < n and text[end] == "'":
+            end += 1
+            extra += 1
+        return end
+    if text[i] == '"':
+        j = i + 1
+        while True:
+            q = text.find('"', j)
+            if q < 0:
+                raise ValueError("unterminated TOML basic string")
+            bs = 0
+            k = q - 1
+            while k >= j and text[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 0:
+                return q + 1
+            j = q + 1
+    q = text.find("'", i + 1)
+    if q < 0:
+        raise ValueError("unterminated TOML literal string")
+    return q + 1
+
+
+def _prescan_toml_bounds(
+    text: str,
+    *,
+    max_depth: int = MAX_CONFIG_DEPTH,
+    max_nodes: int = MAX_CONFIG_NODES,
+    max_number_chars: int = _MAX_INT_DIGITS,
+) -> None:
+    """Single-pass O(N) pre-parse check blocking excess TOML depth, nodes, and long numeric tokens."""
+    n = len(text)
+    i = 0
+    containers: list[str] = []
+    nodes = 1
+    line_start = True
+    expect_value = False
+    after_eq = False
+    key_segments = 1
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r":
+            m = _TOML_HWS_RE.match(text, i)
+            i = m.end() if m is not None else i + 1
+            continue
+        if ch == "\n":
+            line_start = True
+            after_eq = False
+            key_segments = 1
+            expect_value = bool(containers) and containers[-1] == "["
+            i += 1
+            continue
+        if ch == "#":
+            nl = text.find("\n", i + 1)
+            if nl < 0:
+                break
+            i = nl
+            continue
+        if ch in "\"'":
+            i = _skip_toml_quoted(text, i)
+            line_start = False
+            after_eq = False
+            expect_value = False
+            continue
+        if line_start and not containers and ch == "[":
+            is_arr_tbl = i + 1 < n and text[i + 1] == "["
+            if is_arr_tbl and i + 2 < n and text[i + 2] == "[":
+                raise ValueError("invalid TOML table header")
+            j = i + (2 if is_arr_tbl else 1)
+            segments = 1
+            closed = False
+            while j < n:
+                hc = text[j]
+                if hc == "\n":
+                    raise ValueError("unterminated TOML table header")
+                if hc in "\"'":
+                    j = _skip_toml_quoted(text, j)
+                    continue
+                if hc == ".":
+                    segments += 1
+                    if segments > max_depth:
+                        raise ValueError("TOML table depth exceeded")
+                    j += 1
+                    continue
+                if hc == "]":
+                    if is_arr_tbl:
+                        if j + 1 >= n or text[j + 1] != "]":
+                            raise ValueError("unterminated TOML array-of-tables header")
+                        j += 2
+                    else:
+                        j += 1
+                    closed = True
+                    break
+                j += 1
+            if not closed:
+                raise ValueError("unterminated TOML table header")
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("TOML node limit exceeded")
+            line_start = False
+            after_eq = False
+            expect_value = False
+            key_segments = 1
+            i = j
+            continue
+        line_start = False
+        if ch in "[{":
+            containers.append(ch)
+            if len(containers) > max_depth:
+                raise ValueError("TOML nesting depth exceeded")
+            if not after_eq:
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ValueError("TOML node limit exceeded")
+            after_eq = False
+            key_segments = 1
+            expect_value = ch == "["
+            i += 1
+            continue
+        if ch in "]}":
+            expected = "[" if ch == "]" else "{"
+            if not containers or containers.pop() != expected:
+                raise ValueError("mismatched TOML closing delimiter")
+            after_eq = False
+            expect_value = False
+            key_segments = 1
+            i += 1
+            continue
+        if ch == "=":
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("TOML node limit exceeded")
+            after_eq = True
+            expect_value = True
+            key_segments = 1
+            i += 1
+            continue
+        if ch == ",":
+            after_eq = False
+            key_segments = 1
+            if containers and containers[-1] == "[":
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ValueError("TOML node limit exceeded")
+                expect_value = True
+            else:
+                expect_value = False
+            i += 1
+            continue
+        if expect_value and (ch in "-+" or ("0" <= ch <= "9")):
+            j = i + 1
+            while j < n and text[j] not in " \t\r\n#,]}":
+                j += 1
+                if j - i > max_number_chars:
+                    raise ValueError("TOML numeric token too long")
+            i = j
+            after_eq = False
+            expect_value = False
+            continue
+        if ch == "." and not expect_value and (not containers or containers[-1] == "{"):
+            key_segments += 1
+            if len(containers) + key_segments - 1 > max_depth:
+                raise ValueError("TOML key depth exceeded")
+        after_eq = False
+        expect_value = False
+        i += 1
+    if containers:
+        raise ValueError("unclosed TOML container")
+
+
 def load_github_defaults(root: Path) -> dict[str, str]:
     """Best-effort owner/repo/app_name/manifest from config/github.toml."""
     checked_root = _validate_path(root, kind="root")
@@ -1035,11 +1623,12 @@ def load_github_defaults(root: Path) -> dict[str, str]:
     finally:
         _safe_close(dir_fd)
     try:
+        _prescan_toml_bounds(text)
         data = tomllib.loads(text)
     except (tomllib.TOMLDecodeError, ValueError, RecursionError):
         return {}
     gh = data.get("github")
-    if not isinstance(gh, dict):
+    if type(gh) is not dict:
         return {}
     out: dict[str, str] = {}
     for key, alias in (
@@ -1483,7 +2072,7 @@ def _sign_peer_link_body(
         if not isinstance(sign_key_env, str) or not ENV_VAR_RE.fullmatch(sign_key_env):
             raise BrowserTaskError("--sign-key-env must be a valid environment variable name")
     if sign_exp_seconds is not None:
-        if not (isinstance(sign_exp_seconds, int) and not isinstance(sign_exp_seconds, bool)):
+        if type(sign_exp_seconds) is not int:
             raise BrowserTaskError("--sign-exp-seconds must be an integer (not bool)")
         if not (1 <= sign_exp_seconds <= MAX_SIGN_EXP_SECONDS):
             raise BrowserTaskError(f"--sign-exp-seconds must be between 1 and {MAX_SIGN_EXP_SECONDS}")
@@ -1673,7 +2262,10 @@ def _relay_via_peer_link(
     stdout_text = proc.stdout if isinstance(proc.stdout, str) else ""
     stderr_text = proc.stderr if isinstance(proc.stderr, str) else ""
     msg_id = _extract_peer_link_msg_id(stdout_text, stderr_text)
-    if proc.returncode == 0:
+    rc = proc.returncode
+    rc_is_int = type(rc) is int
+    rc_label = str(rc) if rc_is_int else type(rc).__name__
+    if rc_is_int and rc == 0:
         return RelayResult(
             status="sent",
             task_id=rendered.task_id,
@@ -1689,15 +2281,15 @@ def _relay_via_peer_link(
             sign_key_id=sign_key_id,
             sign_nonce=sign_nonce,
         )
-    err = _sanitize_diagnostic(stderr_text or stdout_text, max_len=300) or f"exit {proc.returncode}"
-    if msg_id is not None or proc.returncode == 1:
+    err = _sanitize_diagnostic(stderr_text or stdout_text, max_len=300) or f"exit {rc_label}"
+    if msg_id is not None or (rc_is_int and rc == 1):
         # Either the delivery receipt was emitted (including exit 2 after storage on --publish lock error)
         # or peer-link exited 1 after writing the durable Maildir entry.
         return RelayResult(
             status="stored-unnotified",
             task_id=rendered.task_id,
             detail=(
-                f"peer-link exited {proc.returncode} after storing mailbox entry ({err}); "
+                f"peer-link exited {rc_label} after storing mailbox entry ({err}); "
                 "publish or wake did not complete (sync/inspect mailbox; do not duplicate via manual paste)"
             ),
             prompt=None,
@@ -1708,7 +2300,7 @@ def _relay_via_peer_link(
             sign_key_id=sign_key_id,
             sign_nonce=sign_nonce,
         )
-    if proc.returncode == 2 and _PEER_LINK_PRE_DELIVERY_RE.search(stderr_text[:MAX_SANITIZE_INPUT_CHARS]):
+    if rc_is_int and rc == 2 and _PEER_LINK_PRE_DELIVERY_RE.search(stderr_text[:MAX_SANITIZE_INPUT_CHARS]):
         return RelayResult(
             status="unsent",
             task_id=rendered.task_id,
@@ -1724,7 +2316,7 @@ def _relay_via_peer_link(
         status="unknown",
         task_id=rendered.task_id,
         detail=(
-            f"peer-link exited {proc.returncode} ({err}); mailbox delivery state is unknown "
+            f"peer-link exited {rc_label} ({err}); mailbox delivery state is unknown "
             "(inspect mailbox before retrying; do not duplicate via manual paste)"
         ),
         prompt=None,
@@ -1773,11 +2365,11 @@ def relay_task(
     """
     if not isinstance(rendered, Rendered):
         raise BrowserTaskError("rendered must be a Rendered instance")
-    if not isinstance(dry_run, bool):
+    if type(dry_run) is not bool:
         raise BrowserTaskError("dry_run must be a bool")
-    if not isinstance(publish, bool):
+    if type(publish) is not bool:
         raise BrowserTaskError("publish must be a bool")
-    if not isinstance(signed, bool):
+    if type(signed) is not bool:
         raise BrowserTaskError("signed must be a bool")
     if not isinstance(via, str) or via not in RELAY_VIAS:
         raise BrowserTaskError(f"via must be one of {', '.join(RELAY_VIAS)}: {_diag_repr(via)}")
@@ -1897,11 +2489,12 @@ def relay_task(
             prompt=rendered.text,
             transport="coding-bot",
         )
-    if proc.returncode != 0:
+    if type(proc.returncode) is not int or proc.returncode != 0:
         raw_err = (proc.stderr if isinstance(proc.stderr, str) else "") or (
             proc.stdout if isinstance(proc.stdout, str) else ""
         )
-        err = _sanitize_diagnostic(raw_err, max_len=300) or f"exit {proc.returncode}"
+        rc_label = str(proc.returncode) if type(proc.returncode) is int else type(proc.returncode).__name__
+        err = _sanitize_diagnostic(raw_err, max_len=300) or f"exit {rc_label}"
         return RelayResult(
             status="unsent",
             task_id=rendered.task_id,

@@ -881,6 +881,9 @@ def test_open_nofollow_dir_darwin_root_symlinks(monkeypatch: pytest.MonkeyPatch)
         fd = _run_case(f"/{part}", open_errno=errno.ELOOP, link_target=f"private/{part}")
         assert fd >= 11
         assert 10 in closed
+        fd_abs = _run_case(f"/{part}", open_errno=errno.ELOOP, link_target=f"/private/{part}")
+        assert fd_abs >= 11
+        assert 10 in closed
 
     # Also allow macOS ENOTDIR error when opening root symlink with O_DIRECTORY | O_NOFOLLOW.
     fd_enotdir = _run_case("/var", open_errno=errno.ENOTDIR, link_target="private/var")
@@ -911,7 +914,24 @@ def test_open_nofollow_dir_darwin_root_symlinks(monkeypatch: pytest.MonkeyPatch)
 def test_atomic_private_write_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dfd = abt._open_nofollow_dir(tmp_path, kind="tmp")
     try:
-        abt._write_atomic_private(dfd, "prompt.md", "hello\n", mode=0o600)
+        events: list[tuple[str, int | None]] = []
+        orig_replace = os.replace
+        orig_fsync = os.fsync
+
+        def trace_replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+            events.append(("replace", dst_dir_fd))
+            return orig_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        def trace_fsync(fd: int) -> None:
+            events.append(("fsync", fd))
+            return orig_fsync(fd)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "replace", trace_replace)
+            mp.setattr(os, "fsync", trace_fsync)
+            abt._write_atomic_private(dfd, "prompt.md", "hello\n", mode=0o600)
+        assert ("replace", dfd) in events
+        assert events[-1] == ("fsync", dfd)
         p = tmp_path / "prompt.md"
         assert p.read_text(encoding="utf-8") == "hello\n"
         assert (p.stat().st_mode & 0o777) == 0o600
@@ -1004,8 +1024,8 @@ def test_home_resolution_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     assert called is False
 
 
-def test_json_and_input_validation_guards(tmp_path: Path) -> None:
-    # Bounded JSON parser guards.
+def test_json_and_input_validation_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Bounded JSON parser guards (including pre-parse node/depth/digit caps and duplicate keys).
     assert abt._parse_json_bounded('{"ok": true, "n": 42}') == {"ok": True, "n": 42}
     with pytest.raises(abt.BrowserTaskError, match="maximum size"):
         abt._parse_json_bounded('"' + ("a" * 300) + '"', max_bytes=100)
@@ -1013,6 +1033,18 @@ def test_json_and_input_validation_guards(tmp_path: Path) -> None:
         abt._parse_json_bounded("[" * 40 + "]" * 40, max_depth=32)
     with pytest.raises(abt.BrowserTaskError, match="node count"):
         abt._parse_json_bounded("[" + ",".join("1" for _ in range(50)) + "]", max_nodes=20)
+    with pytest.raises(abt.BrowserTaskError, match="duplicate object key"):
+        abt._parse_json_bounded('{"a": 1, "a": 2}')
+    with pytest.raises(abt.BrowserTaskError, match="duplicate object key"):
+        abt._parse_json_bounded('{"a": 1, "\\u0061": 2}')
+    with monkeypatch.context() as mp:
+        mp.setattr(json, "loads", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("json.loads must not run")))
+        with pytest.raises(abt.BrowserTaskError, match="node count"):
+            abt._parse_json_bounded("[" + ("[],") * 100_005 + "[]]", max_bytes=1_000_000)
+        with pytest.raises(abt.BrowserTaskError, match="nesting depth"):
+            abt._parse_json_bounded("[" * 40 + "]" * 40, max_depth=32)
+        with pytest.raises(abt.BrowserTaskError, match="4300 digits"):
+            abt._parse_json_bounded('{"x": ' + ("9" * 4301) + "}")
     for bad_const in ("NaN", "Infinity", "-Infinity"):
         with pytest.raises(abt.BrowserTaskError, match="constant"):
             abt._parse_json_bounded(f'{{"x": {bad_const}}}')
@@ -1030,6 +1062,24 @@ def test_json_and_input_validation_guards(tmp_path: Path) -> None:
         abt._validate_json_value({"x": float("inf")})
     with pytest.raises(abt.BrowserTaskError, match="4300 digits"):
         abt._validate_json_value({"x": 10**4300})
+
+    # Pre-parse TOML bounds block excess depth, nodes, and numeric tokens before tomllib.loads().
+    deep_toml_root = tmp_path / "deep-toml"
+    (deep_toml_root / "config").mkdir(parents=True)
+    (deep_toml_root / "config" / "github.toml").write_text(
+        "[github]\nowner = \"acme\"\nnested = " + ("[" * 40) + ("]" * 40) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="depth"):
+        abt._prescan_toml_bounds((deep_toml_root / "config" / "github.toml").read_text(encoding="utf-8"))
+    with pytest.raises(ValueError, match="node limit"):
+        abt._prescan_toml_bounds("[github]\na = [" + ",".join("1" for _ in range(2500)) + "]\n")
+    with pytest.raises(ValueError, match="numeric token"):
+        abt._prescan_toml_bounds("x = " + ("9" * 5000) + "\n")
+    assert abt.load_github_defaults(deep_toml_root) == {}
+
+    # Shared secret patterns loaded cleanly without SourceFileLoader TOCTOU.
+    assert len(abt._SHARED_SECRET_PATTERNS) > 0
 
     # Signed envelope extractor validates JSON bounds.
     deep_env = "```ade-signed-message-v1\n" + ("[" * 40 + "]" * 40) + "\n```\n"
@@ -1054,12 +1104,18 @@ def test_json_and_input_validation_guards(tmp_path: Path) -> None:
     with pytest.raises(abt.BrowserTaskError, match="invalid widens_access"):
         abt._parse_frontmatter("---\nwidens_access: maybe\n---\nbody\n")
 
-    # GitHub URL validation rejects userinfo, port, traversal, backslash, and scrubs diagnostics.
+    # GitHub URL validation rejects userinfo, port, query, fragment, traversal (including encoded), backslash.
     user_info_url = "https://" + "github.com" + "@example.com/org/repo"
     for bad_url in (
         user_info_url,
         "https://github.com:443/org/repo",
         "https://github.com/org/../repo",
+        "https://github.com/org/%2e%2e/repo",
+        "https://github.com/org/%252e%252e/repo",
+        "https://github.com/org/r?a=1",
+        "https://github.com/org/r?",
+        "https://github.com/org/r#frag",
+        "https://github.com/org%2f..%2frepo",
         "https://github.com/org\\repo",
         "https://github.com/org/repo\x1b[31m",
     ):
@@ -1141,6 +1197,30 @@ def test_subprocess_safety_and_error_sanitization(tmp_path: Path, monkeypatch: p
     assert launch_err.status == "unsent"
     assert launch_err.prompt == rendered.text
 
+    # Non-int returncode (bool / float) must never be treated as exit 0/1/2.
+    comm = tmp_path / "comm-rc"
+    comm.mkdir()
+    for bad_rc in (False, 0.0, True, 1.0, 2.0):
+        res_pl = abt.relay_task(
+            rendered,
+            dry_run=False,
+            via="peer-link",
+            peer_link="/fake/peer-link",
+            peer_link_comm=str(comm),
+            runner=lambda argv, _rc=bad_rc, **kw: subprocess.CompletedProcess(
+                argv, _rc, stdout="", stderr="refusing to run"
+            ),
+        )
+        assert res_pl.status == "unknown"
+    for bad_rc in (False, 0.0):
+        res_cb = abt.relay_task(
+            rendered,
+            dry_run=False,
+            coding_bot="/fake/coding-bot",
+            runner=lambda argv, _rc=bad_rc, **kw: subprocess.CompletedProcess(argv, _rc, stdout="ok", stderr=""),
+        )
+        assert res_cb.status == "unsent"
+
     basic_url = "https://" + "u" + ":" + "p" + "@example.com/path?tok=topsecret"
     dirty_err = f"\x1b]0;title\nline2\x07\x1bP1$r0m\x1b\\\x1b[31mfail\x1b[0m {basic_url} " + ("z" * 400)
     failed = abt.relay_task(
@@ -1157,11 +1237,11 @@ def test_subprocess_safety_and_error_sanitization(tmp_path: Path, monkeypatch: p
     assert len(failed.detail) < 400
 
 
-def test_sanitizer_and_secret_scrubbing_linear_time() -> None:
+def test_sanitizer_and_secret_scrubbing_linear_time(monkeypatch: pytest.MonkeyPatch) -> None:
     import time
 
     # Dynamic RFC 2606 URLs only (avoid literal credential-shaped URLs in source).
-    basic_url = "https://" + "u" + ":" + "p" + "@example.com/api/v1?access_token=abc123#fragval"
+    basic_url = "https://" + "u" + ":" + "p" + "@example.com/api/v1?access_token=abc123#id_token=fragval"
     cleaned = abt._sanitize_diagnostic(
         "\x1b]0;multi\nline\x07\x9d8;x\x9c\x1bP1$r\x1b\\\x90dcs\x9c\x1b[31;1mboom\x1b[0m "
         + basic_url
@@ -1175,17 +1255,76 @@ def test_sanitizer_and_secret_scrubbing_linear_time() -> None:
     assert "fragval" not in cleaned
     assert "mysecretval" not in cleaned
     assert "SENSITIVE" not in cleaned
-    assert "https://<redacted>@example.com/api/v1?<redacted>#<redacted>" in cleaned
+    assert "https://<redacted>@example.com/api/v1?<redacted>#id_token=<redacted>" in cleaned
 
-    # Clean URL without userinfo/query/fragment stays intact.
-    assert abt._sanitize_diagnostic("see https://example.test/org/repo") == "see https://example.test/org/repo"
+    # Bypass probes: comma/semicolon, @+/ passwords, dotted/leading-zero ports, slash-only pw, nested URLs, bare fragment.
+    scheme = "https://"
+    probes: list[tuple[str, tuple[str, ...]]] = [
+        (scheme + "u1" + ":" + "SEC1@a.test," + scheme + "u2" + ":" + "SEC2@b.test", ("SEC1", "SEC2")),
+        (scheme + "u1" + ":" + "SEC1@a.test;" + scheme + "u2" + ":" + "SEC2@b.test", ("SEC1", "SEC2")),
+        (scheme + "clean.test," + scheme + "u2" + ":" + "SEC2@b.test", ("SEC2",)),
+        (scheme + "u" + ":" + "s/w@example.test/p", ("s/w",)),
+        (scheme + "u" + ":" + "s.com/w@example.test/p", ("s.com",)),
+        (scheme + "alice.smith" + ":" + "1234/@example.test/p", ("alice.smith", "1234")),
+        (scheme + "alice" + ":" + "080/@example.test/p", ("alice", "080")),
+        (scheme + "alice/SEC1@example.test/p", ("SEC1",)),
+        (scheme + "proxy.example/" + scheme + "u" + ":" + "SEC1/w@example.net/p", ("SEC1",)),
+        (scheme + "outer" + ":" + "SEC1@a.test/go_" + scheme + "inner" + ":" + "SEC2@b.test/p", ("SEC1", "SEC2")),
+        (scheme + "example.test/p?access_token=SEC1", ("SEC1",)),
+        (scheme + "example.test/p?token=SEC1", ("SEC1",)),
+        (scheme + "example.test/p?access%5Ftoken=SEC1", ("SEC1",)),
+        (scheme + "example.test/p?access%255Ftoken=SEC1", ("SEC1",)),
+        (scheme + "example.test/p#id_token=SEC1", ("SEC1",)),
+        (scheme + "example.test/p#access%5Ftoken=SEC1", ("SEC1",)),
+        (scheme + "example.test/p#access%255Ftoken=SEC1", ("SEC1",)),
+    ]
+    for probe, secrets in probes:
+        scrubbed = abt._sanitize_diagnostic(probe)
+        for sec in secrets:
+            assert sec not in scrubbed, f"leaked {sec!r} in {scrubbed!r} from {probe!r}"
 
-    # refuse_secret_argv and refuse_secret_body catch RFC 2606 Basic-Auth URLs including long userinfo.
+    # Preservation probes: clean URLs, fragments, non-alpha pseudo-schemes, IPv6/intranet/@handle paths.
+    for keep in (
+        "see https://example.test/org/repo",
+        "https://example.test/doc#section-2",
+        "https://[::1]:8080/@alice/repo",
+        "https://intranet:8080/@alice/repo",
+        "@alice/repo",
+        "123://a:b@example.test",
+    ):
+        assert abt._sanitize_diagnostic(keep) == keep
+    for no_cred in (
+        "https://[::1]:8080/@alice/repo",
+        "https://intranet:8080/@alice/repo",
+        "@alice/repo",
+        "123://a:b@example.test",
+    ):
+        assert abt._has_url_userinfo(no_cred) is False
+
+    # Floor patterns redact single-token Authorization header even without shared patterns.
+    with monkeypatch.context() as mp:
+        mp.setattr(abt, "_SHARED_SECRET_PATTERNS", ())
+        assert "single_secret" not in abt._sanitize_diagnostic("Authorization: single_secret")
+        assert "single_secret" not in abt._sanitize_diagnostic("Proxy-Authorization: single_secret")
+        with pytest.raises(abt.BrowserTaskError, match="secret material"):
+            abt.refuse_secret_body("Authorization: single_secret")
+
+    # ANSI probes including ESC / -> '/def'.
+    assert abt._strip_ansi_and_controls("\x1b7") == ""
+    assert abt._strip_ansi_and_controls("\x1b !b") == ""
+    assert abt._strip_ansi_and_controls("\x1b[123") == ""
+    assert abt._strip_ansi_and_controls("\x9b123") == ""
+    assert abt._strip_ansi_and_controls("\x1b[31 \x1b]0;title\x07ok") == "ok"
+    assert abt._strip_ansi_and_controls("\x1b/def") == "/def"
+
+    # refuse_secret_argv and refuse_secret_body catch RFC 2606 Basic-Auth URLs including long userinfo and slash pw.
     long_auth_url = "https://" + ("u" * 300) + ":" + ("p" * 300) + "@a.test/path"
     with pytest.raises(abt.BrowserTaskError, match="URL userinfo"):
         abt.refuse_secret_argv(["list", long_auth_url])
     with pytest.raises(abt.BrowserTaskError, match="secret material"):
         abt.refuse_secret_body(long_auth_url)
+    with pytest.raises(abt.BrowserTaskError, match="secret material"):
+        abt.refuse_secret_body(scheme + "alice/SEC1@example.test/p")
 
     # Long padded key name still detected and redacted.
     padded_key = ("a" * 160) + "_token=supersecret"
@@ -1197,12 +1336,20 @@ def test_sanitizer_and_secret_scrubbing_linear_time() -> None:
     tail_secret = ("x" * abt.MAX_SANITIZE_INPUT_CHARS) + " " + basic_url
     assert "example.com" not in abt._sanitize_diagnostic(tail_secret, max_len=1000)
 
-    # Strict O(N) runtime benchmark (< 0.1s each) on 50k adversarial inputs.
-    for payload in ("a" * 50_000, "\x1b " * 25_000, "\x1b" + (" " * 49_999), "foo_" * 12_500):
+    # Strict O(N) runtime benchmark (< 0.1s each) on adversarial inputs.
+    for payload in (
+        "a" * 50_000,
+        "a" * 66_000,
+        "\x1b " * 25_000,
+        "\x1b" + (" " * 49_999),
+        "foo_" * 12_500,
+        "https://" + ("/" * 30_000) + "@" + ("a" * 10_000),
+        "https://a/" + ("@" * 20_000),
+        "https://a.test/" + (":http://" * 5_000),
+    ):
         t0 = time.perf_counter()
         abt._sanitize_diagnostic(payload)
         assert time.perf_counter() - t0 < 0.1
         t0 = time.perf_counter()
         abt._has_url_userinfo(payload)
         assert time.perf_counter() - t0 < 0.1
-
