@@ -1,0 +1,24 @@
+[pools.frdminc]
+kind = "org"
+plan_limit = 20
+
+[pools.danjcla]
+kind = "forks"
+plan_limit = 20
+
+[sample]
+min_repo_interval_seconds = 60
+max_api_calls = 185
+min_api_remaining = 500
+initial_lookback_minutes = 60
+
+[thresholds]
+slow_minutes = 5
+significant_minutes = 10
+significant_active_hour_fraction = 0.10
+
+[sync]
+upstream = "frdminc"
+fork_owner = "danjcla"
+cadence_seconds = 300
+repos = ["djbclark-ade", "tendcf", "site-djbclark", "sudo-secretspec", "aiuse", "paseo", "fiefd"]
