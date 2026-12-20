@@ -20,6 +20,7 @@ from ade_paseo_client import (
 FIELDS = {"id", "name", "provider", "model", "modeId", "thinkingOptionId", "notes"}
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
 class ProfilesError(ValueError):
@@ -80,6 +81,8 @@ def _id_rows(rows: Any, label: str, *, require_nonempty: bool = True) -> dict[st
             raise ProfilesError(f"unexpected {label} shape")
         if require_nonempty and not ident.strip():
             raise ProfilesError(f"unexpected {label} shape")
+        if ident in result:
+            raise ProfilesError(f"duplicate {label} id")
         result[ident] = row
     return result
 
@@ -228,9 +231,18 @@ def persisted_profiles(home: Path):
 
 def reconcile(root: Path, *, apply: bool = False, home: Path | None = None) -> dict[str, Any]:
     root = _coerce_dir_path(root, "root")
-    home_arg = _coerce_dir_path(home, "home") if home is not None else None
+    if home is not None:
+        home_arg = _coerce_dir_path(home, "home")
+    elif "PASEO_HOME" in os.environ:
+        home_arg = _coerce_dir_path(os.environ["PASEO_HOME"], "home")
+    else:
+        if "HOME" in os.environ and not os.environ["HOME"].strip():
+            raise ProfilesError("invalid home path")
+        home_arg = None
     try:
-        home = resolve_paseo_home(home_arg).resolve()
+        home = _coerce_dir_path(resolve_paseo_home(home_arg).resolve(), "home")
+    except ProfilesError:
+        raise
     except (OSError, RuntimeError, ValueError) as exc:
         raise ProfilesError("cannot resolve Paseo home directory") from exc
     # Discover the target belonging to this home, not a generic ADE endpoint override.
@@ -255,7 +267,11 @@ def reconcile(root: Path, *, apply: bool = False, home: Path | None = None) -> d
         return {"action": "unchanged", **result}
 
     # Serialize ADE provisioners; the daemon patch owns atomic config persistence.
-    fd = os.open(home / ".ade-agent-profiles.lock", os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_CLOEXEC, 0o600)
+    fd = os.open(
+        home / ".ade-agent-profiles.lock",
+        os.O_CREAT | os.O_RDWR | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK,
+        0o600,
+    )
     fd_owned = True
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):

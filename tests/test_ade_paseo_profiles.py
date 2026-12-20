@@ -328,9 +328,19 @@ def test_live_profiles_and_rpc_response_shape_validation(daemon, tmp_path):
             profiles.provision(ROOT, apply=True, home=tmp_path)
 
 
-def test_lockfile_rejects_symlink_fifo_and_enforces_0600_mode(daemon, tmp_path):
+def test_lockfile_rejects_symlink_fifo_and_enforces_0600_mode(daemon, monkeypatch, tmp_path):
     import os
     import stat
+
+    seen_flags: list[int] = []
+    real_open = os.open
+
+    def spy_open(path, flags, *args, **kwargs):
+        if Path(path).name == ".ade-agent-profiles.lock":
+            seen_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(profiles.os, "open", spy_open)
 
     sym_home = tmp_path / "sym"
     sym_home.mkdir()
@@ -344,6 +354,8 @@ def test_lockfile_rejects_symlink_fifo_and_enforces_0600_mode(daemon, tmp_path):
     with pytest.raises(profiles.ProfilesError, match="failed"):
         profiles.provision(ROOT, apply=True, home=sym_home)
     assert not daemon.patches
+    if profiles._O_NONBLOCK:
+        assert seen_flags and (seen_flags[-1] & profiles._O_NONBLOCK)
 
     if hasattr(os, "mkfifo"):
         fifo_home = tmp_path / "fifo"
@@ -356,6 +368,8 @@ def test_lockfile_rejects_symlink_fifo_and_enforces_0600_mode(daemon, tmp_path):
         with pytest.raises(profiles.ProfilesError, match="not a regular file"):
             profiles.provision(ROOT, apply=True, home=fifo_home)
         assert not daemon.patches
+        if profiles._O_NONBLOCK:
+            assert seen_flags[-1] & profiles._O_NONBLOCK
 
     ok_home = tmp_path / "ok"
     ok_home.mkdir()
@@ -369,6 +383,71 @@ def test_lockfile_rejects_symlink_fifo_and_enforces_0600_mode(daemon, tmp_path):
     result = profiles.provision(ROOT, apply=True, home=ok_home)
     assert result["action"] == "applied"
     assert stat.S_IMODE(lock_file.lstat().st_mode) == 0o600
+    if profiles._O_NONBLOCK:
+        assert seen_flags[-1] & profiles._O_NONBLOCK
+
+
+def test_reconcile_default_home_validates_env_and_resolved_path(daemon, monkeypatch, tmp_path):
+    called = False
+
+    def fail_client(**_kwargs):
+        nonlocal called
+        called = True
+        return daemon
+
+    monkeypatch.setattr(profiles, "PaseoClient", fail_client)
+
+    monkeypatch.delenv("PASEO_HOME", raising=False)
+    for bad_home_env in ["", "   "]:
+        monkeypatch.setenv("HOME", bad_home_env)
+        with pytest.raises(profiles.ProfilesError, match="invalid home path"):
+            profiles.reconcile(ROOT, home=None)
+    assert not called
+
+    for bad_paseo_home in ["", "   ", " ~/x", "bad\x1bdir", "~/x"]:
+        monkeypatch.setenv("HOME", "   ")
+        monkeypatch.setenv("PASEO_HOME", bad_paseo_home)
+        with pytest.raises(profiles.ProfilesError, match="invalid home path"):
+            profiles.reconcile(ROOT, home=None)
+    assert not called
+
+    valid_home = tmp_path / "paseo"
+    valid_home.mkdir()
+    daemon.path = valid_home / "config.json"
+    daemon.save()
+    monkeypatch.setenv("HOME", "   ")
+    monkeypatch.setenv("PASEO_HOME", str(valid_home))
+    seen_homes: list[Path] = []
+
+    def ok_client(**kwargs):
+        seen_homes.append(kwargs["paseo_home"])
+        return daemon
+
+    monkeypatch.setattr(profiles, "PaseoClient", ok_client)
+    preview = profiles.reconcile(ROOT, home=None)
+    assert preview["action"] == "preview"
+    assert seen_homes == [valid_home.resolve()]
+
+    # Also validate the resolved path even if resolve_paseo_home returns control chars.
+    monkeypatch.delenv("PASEO_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(profiles, "resolve_paseo_home", lambda _home=None: Path("bad\x1bresolved"))
+    with pytest.raises(profiles.ProfilesError, match="invalid home path"):
+        profiles.reconcile(ROOT, home=None)
+
+
+def test_id_rows_rejects_duplicate_ids():
+    with pytest.raises(profiles.ProfilesError, match="duplicate providers id"):
+        profiles._id_rows(
+            [{"id": "codex", "enabled": True}, {"id": "codex", "enabled": False}],
+            "providers",
+        )
+    with pytest.raises(profiles.ProfilesError, match="duplicate models id"):
+        profiles._id_rows([{"id": "m1"}, {"id": "m1"}], "models")
+    with pytest.raises(profiles.ProfilesError, match="duplicate thinkingOptions id"):
+        profiles._id_rows([{"id": "high"}, {"id": "high"}], "thinkingOptions", require_nonempty=False)
+    with pytest.raises(profiles.ProfilesError, match="duplicate modes id"):
+        profiles._id_rows([{"id": "full-access"}, {"id": "full-access"}], "modes", require_nonempty=False)
 
 
 def test_path_coercion_rejects_invalid_and_unexpanded_paths(monkeypatch):
