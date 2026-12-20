@@ -46,7 +46,24 @@ SEGMENT = re.compile(
     r"(?:\S*python[\d.]*\s+(?:-\S+\s+)*(?:-m\s+)?)?"
     r"(?:\S*/)?" + TEST_WORD + r"(?=\s|$)"
 )
-SAFE = re.compile(r"(?:^|\s)(?:--version|-V|--help|-h|--collect-only|--co)(?:\s|$)")
+SAFE_FLAGS = frozenset({"--version", "-V", "--help", "-h", "--collect-only", "--co"})
+FILTER_VALUE_FLAGS = frozenset({"-k", "-m"})
+PYTHON_RE = re.compile(r"^python[\d.]*\Z")
+PYTHON_VALUE_FLAGS = frozenset({"-W", "-X"})
+SINGLE_TEST_WORD_RE = re.compile(
+    r"^(?:pytest|py\.test|tox|nox|run_tests\w*\.py|xcodebuild|swift-(?:test|build))\Z"
+)
+UV_VALUE_FLAGS = frozenset({
+    "-p", "--python", "--with", "--with-editable", "--with-requirements",
+    "--group", "--extra", "--package", "--project", "--directory",
+    "--env-file", "--index", "--default-index", "--index-url",
+    "--extra-index-url", "--find-links", "--no-binary", "--only-binary",
+    "--refresh-package", "--reinstall-package", "--upgrade-package",
+    "--resolution", "--prerelease", "--fork-strategy", "--exclude-newer",
+    "--cache-dir", "--config-file", "--color", "--link-mode",
+    "--python-platform", "--script",
+})
+MAX_ENV_S_EXPANSIONS = 8
 ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SHELL_KW = frozenset({"if", "elif", "while", "until", "then", "do", "else", "!", "{"})
 PRE_WRAPPERS = frozenset({"env", "time", "nice", "nohup", "command", "exec", "timeout", "gtimeout", "caffeinate", "rtk"})
@@ -179,6 +196,7 @@ def _strip_wrappers(tokens: list[str]) -> tuple[bool, list[str]]:
     Returns `(wrapped_by_valid_bgrun, remaining_tokens)`.
     """
     args = list(tokens)
+    env_s_expansions = 0
     while args:
         head = args[0]
         if head in SHELL_KW or ASSIGN_RE.match(head):
@@ -192,17 +210,44 @@ def _strip_wrappers(tokens: list[str]) -> tuple[bool, list[str]]:
             if base == "command" and args and args[0] in ("-v", "-V"):
                 return True, []
             if base == "rtk":
+                saw_end = False
                 while args and args[0].startswith("-"):
-                    args.pop(0)
-                if args and args[0] in RTK_RUNNERS:
+                    opt = args.pop(0)
+                    if opt == "--":
+                        saw_end = True
+                        break
+                if not saw_end and args and args[0] in RTK_RUNNERS:
                     args.pop(0)
                     while args and args[0].startswith("-"):
                         opt = args.pop(0)
+                        if opt == "--":
+                            break
                         if opt in ("-c", "--command", "--shell") and args:
                             args.pop(0)
+                continue
             val_flags = WRAPPER_VALUE_FLAGS.get(base, frozenset())
             while args and args[0].startswith("-"):
                 opt = args.pop(0)
+                if opt == "--":
+                    break
+                if base == "env":
+                    payload: str | None = None
+                    if opt in ("-S", "--split-string"):
+                        payload = args.pop(0) if args else ""
+                    elif opt.startswith("--split-string="):
+                        payload = opt.split("=", 1)[1]
+                    elif opt.startswith("-S") and len(opt) > 2:
+                        payload = opt[2:]
+                    if payload is not None:
+                        if env_s_expansions >= MAX_ENV_S_EXPANSIONS:
+                            break
+                        env_s_expansions += 1
+                        try:
+                            expanded = shlex.split(payload)
+                        except ValueError:
+                            expanded = payload.split()
+                        args[:0] = expanded
+                        continue
                 if opt in val_flags and args:
                     args.pop(0)
             if base in ("timeout", "gtimeout") and args:
@@ -217,6 +262,83 @@ def _strip_wrappers(tokens: list[str]) -> tuple[bool, list[str]]:
     return False, args
 
 
+def _has_safe_flag(rest: list[str]) -> bool:
+    """Return True iff `rest` has a safe standalone flag outside filter values and before `--`."""
+    i = 0
+    n = len(rest)
+    in_cmd = False
+    while i < n:
+        tok = rest[i]
+        if tok == "--":
+            return False
+        if not in_cmd:
+            if ASSIGN_RE.match(tok):
+                i += 1
+                continue
+            base = os.path.basename(tok)
+            if base in ("uv", "uvx"):
+                i += 1
+                if i < n and rest[i] == "run":
+                    i += 1
+                while i < n and rest[i].startswith("-"):
+                    opt = rest[i]
+                    if opt == "--":
+                        return False
+                    if opt in UV_VALUE_FLAGS:
+                        i += 2
+                        continue
+                    if opt in SAFE_FLAGS:
+                        return True
+                    i += 1
+                continue
+            if PYTHON_RE.match(base):
+                i += 1
+                while i < n and rest[i].startswith("-"):
+                    opt = rest[i]
+                    if opt == "--":
+                        return False
+                    if opt in ("--version", "-V", "--help", "-h"):
+                        return True
+                    if opt == "-c":
+                        return False
+                    if opt in PYTHON_VALUE_FLAGS:
+                        i += 2
+                        continue
+                    if opt == "-m":
+                        i += 1
+                        if i < n and SINGLE_TEST_WORD_RE.match(os.path.basename(rest[i])):
+                            in_cmd = True
+                            i += 1
+                        break
+                    i += 1
+                continue
+            if base == "swift":
+                i += 1
+                while i < n and rest[i].startswith("-"):
+                    opt = rest[i]
+                    if opt == "--":
+                        return False
+                    if opt in ("--version", "-V", "--help", "-h"):
+                        return True
+                    i += 1
+                if i < n and rest[i] in ("test", "build", "run"):
+                    in_cmd = True
+                    i += 1
+                continue
+            if SINGLE_TEST_WORD_RE.match(base):
+                in_cmd = True
+                i += 1
+                continue
+            return False
+        if tok in FILTER_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok in SAFE_FLAGS:
+            return True
+        i += 1
+    return False
+
+
 def should_deny(cmd: str) -> bool:
     """Return True iff `cmd` runs a test/swift/xcodebuild command outside an accepted bgrun path."""
     plain = _strip_heredocs(cmd)
@@ -225,7 +347,7 @@ def should_deny(cmd: str) -> bool:
         if wrapped or not rest:
             continue
         joined = " ".join(shlex.quote(t) if any(ch.isspace() for ch in t) else t for t in rest)
-        if SAFE.search(joined):
+        if _has_safe_flag(rest):
             continue
         if SEGMENT.match(joined):
             return True

@@ -85,3 +85,94 @@ def test_deny_message_names_only_the_stable_bgrun_entry_point():
     assert "~/.local/bin/bgrun" in reason
     assert "site-private" not in reason
     assert "legacy" not in reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'pytest -k "foo -h bar"',
+        'pytest -k "foo --collect-only bar"',
+        'pytest -k "not --collect-only"',
+        "pytest -k -h",
+        "pytest -k --collect-only",
+        "pytest tests/t.py -- -h",
+        'pytest -m "foo -h"',
+        "pytest -m -h",
+        "python3 -m pytest -k -h",
+        'python3 -m pytest -m "not --collect-only"',
+        'uv run pytest -k "foo -h bar"',
+        "swift test -- -h",
+    ],
+)
+def test_quoted_value_and_post_dd_safe_flag_bypasses_denied(command: str) -> None:
+    result = _run_gate(command)
+    assert result.stdout, f"expected deny for {command!r}"
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest --help",
+        "pytest -h",
+        "pytest --collect-only",
+        "pytest --co",
+        "pytest --version",
+        "pytest -V",
+        "python3 -m pytest --help",
+        "python3 -W ignore -m pytest --help",
+        "uv run pytest --collect-only",
+        "uv run --with foo pytest --collect-only",
+        "uv run --with pytest python3 -m pytest --help",
+        "pytest -q --collect-only tests/t.py",
+        "python3 --version",
+        "swift test --help",
+        'env -S "pytest --help"',
+    ],
+)
+def test_genuine_safe_flags_allowed(command: str) -> None:
+    result = _run_gate(command)
+    assert not result.stdout, (command, result.stdout)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'env -S "pytest -q tests/t.py"',
+        "env -Spytest tests/t.py",
+        'env --split-string="pytest -q tests/t.py"',
+        'env --split-string "pytest -q tests/t.py"',
+        "env -- pytest tests/t.py",
+        "rtk -- pytest tests/t.py",
+        'env -S "-i FOO=bar pytest -q tests/t.py"',
+        'env -S "pytest -k -h"',
+        "env -S \"pytest 'unclosed\"",
+        "env -S \"env -S 'pytest -q tests/t.py'\"",
+        'env -S "-S" pytest tests/t.py',
+        'env -S "" pytest tests/t.py',
+    ],
+)
+def test_env_split_string_and_double_dash_denied(command: str) -> None:
+    result = _run_gate(command)
+    assert result.stdout, f"expected deny for {command!r}"
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'env -S "~/.local/bin/bgrun pytest -q tests/t.py"',
+        'env --split-string="~/.local/bin/bgrun pytest -q tests/t.py"',
+        "env -- ~/.local/bin/bgrun pytest tests/t.py",
+        'env -S ""',
+        'env -S "   "',
+        "env -S",
+        "env -S \"'unclosed\"",
+        'env -S "-S foo"',
+        'env -S "-S -S -S -S -S -S -S -S -S -S"',
+        'env -- -S "pytest tests/t.py"',
+    ],
+)
+def test_env_split_string_bgrun_and_degenerate_allowed(command: str) -> None:
+    result = _run_gate(command)
+    assert not result.stdout, (command, result.stdout)
