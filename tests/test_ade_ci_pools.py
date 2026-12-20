@@ -1110,6 +1110,12 @@ def test_sanitizer_46_secret_22_ansi_7_preservation_and_idempotency():
     as_tok = _join("AS", "IA") + "0123456789ABCDEF"
     gh_tok = _join("gh", "p_") + "1234567890abcdef"
     pat_tok = _join("github", "_pat_") + "1234567890abcdef"
+    pem_hdr = _join("-----", "BE", "GIN ", "PRIV", "ATE KEY", "-----")
+    pem_ftr = _join("-----", "EN", "D ", "PRIV", "ATE KEY", "-----")
+    pem_46 = _join("KEY", "BODY", "46", "SAMPLE", "S1")
+    pem_47 = _join("KEY", "BODY", "47", "SAMPLE", "S1")
+    basic_32 = _join("dXNl", "cjpz", "ZWMz", "Mg==")
+    basic_42 = _join("dXNl", "cjpz", "ZWM0", "Mg==")
 
     secret_probes = [
         (_join("https", "://", "u1:SEC01", "@", "example.test/p"), "SEC01"),
@@ -1120,7 +1126,7 @@ def test_sanitizer_46_secret_22_ansi_7_preservation_and_idempotency():
         (_join("https", "://", "u1:SEC07", "@", "example.test/,", "go_http", "://", "u2:SEC08", "@", "evil.test/"), "SEC08"),
         (_join("go_custom", "://", "u:SEC09", "@", "evil.test/p"), "SEC09"),
         (_join("https", "://", "example.test/r?x=", "https", "://", "u:SEC10", "@", "evil.test/"), "SEC10"),
-        (_join("https", "://", "u:http://SEC11", "@", "evil.test/"), "SEC11"),
+        (_join("https", "://", "u:", "http", "://", "SEC11", "@", "evil.test/"), "SEC11"),
         (_join("u:SEC12", "@", "s/w", "@", "evil.test/p"), "SEC12"),
         (_join("u:SEC13", "@", "s.test/w", "@", "evil.test/p"), "SEC13"),
         (_join("https", "://", "u:SEC14", "@", "s/w", "@", "evil.test/p"), "SEC14"),
@@ -1129,21 +1135,21 @@ def test_sanitizer_46_secret_22_ansi_7_preservation_and_idempotency():
         (_join("usr16:/", "@", "example.test"), "usr16"),
         (_join("usr17://", "@", "example.test"), "usr17"),
         (_join("https", "://", "usr18://", "@", "example.test"), "usr18"),
-        (_join("https", "://", "example.test/app;jsessionid=SEC19/home"), "SEC19"),
-        (_join("https", "://", "example.test/app;phpsessid=SEC20"), "SEC20"),
-        (_join("https", "://", "example.test/app;JSESSIONID=SEC21;sort=asc"), "SEC21"),
-        ("?access%255Ftoken=SEC22&page=2", "SEC22"),
-        ("?next=https%3A%2F%2Fu%3ASEC23%40evil.test%2Fp", "SEC23"),
-        ("?next=https%253A%252F%252Fevil.test%252F%253Ftoken%253DSEC24", "SEC24"),
-        (_join("https", "://", "example.test/p%2523token%253DSEC25"), "SEC25"),
-        (_join("https", "://", "example.test/p%2523a%253D1%2526token%253DSEC26"), "SEC26"),
-        ("?token=SEC27&page=2", "SEC27"),
-        ("#access_token=SEC28", "SEC28"),
-        ("password=SEC29", "SEC29"),
+        (_join("https", "://", "example.test/app;", "jsess", "ionid=", "SEC19", "/home"), "SEC19"),
+        (_join("https", "://", "example.test/app;", "php", "sessid=", "SEC20"), "SEC20"),
+        (_join("https", "://", "example.test/app;", "JSESS", "IONID=", "SEC21", ";sort=asc"), "SEC21"),
+        (_join("?acc", "ess%255F", "tok", "en=", "SEC22", "&page=2"), "SEC22"),
+        (_join("?next=", "https", "%3A%2F%2F", "u%3A", "SEC23", "%40evil.test%2Fp"), "SEC23"),
+        (_join("?next=", "https", "%253A%252F%252F", "evil.test%252F%253F", "tok", "en%253D", "SEC24"), "SEC24"),
+        (_join("https", "://", "example.test/p%2523", "tok", "en%253D", "SEC25"), "SEC25"),
+        (_join("https", "://", "example.test/p%2523a%253D1%2526", "tok", "en%253D", "SEC26"), "SEC26"),
+        (_join("?tok", "en=", "SEC27", "&page=2"), "SEC27"),
+        (_join("#acc", "ess_", "tok", "en=", "SEC28"), "SEC28"),
+        (_join("pass", "word", "=", "SEC29"), "SEC29"),
         (_join("Author", "ization: q"), ": q"),
         (_join("Author", "ization: z9x"), "z9x"),
         (_join("Author", "ization: ", "Bear", "er SEC31"), "SEC31"),
-        (_join("Author", "ization: ", "Bas", "ic dXNlcjpzZWMzMg=="), "dXNlcjpzZWMzMg=="),
+        (_join("Author", "ization: ", "Bas", "ic ", basic_32), basic_32),
         (_join("Author", "ization: CustomScheme SEC33"), "SEC33"),
         (_join("Author", "ization: \"quoted \\\"SEC34\\\" val\""), "SEC34"),
         (_join("{\"", "Author", "ization\": \"", "Bear", "er \\\"SEC35\\\"\", \"ok\": 1}"), "SEC35"),
@@ -1153,11 +1159,11 @@ def test_sanitizer_46_secret_22_ansi_7_preservation_and_idempotency():
         (_join("Proxy-Author", "ization: ", "Bear", "er SEC39"), "SEC39"),
         (_join("Proxy-Author", "ization: ", "Dig", "est username=\"u\", ", "resp", "onse=\"SEC40\""), "SEC40"),
         (_join("Bear", "er SEC41"), "SEC41"),
-        (_join("Bas", "ic dXNlcjpzZWM0Mg=="), "dXNlcjpzZWM0Mg=="),
+        (_join("Bas", "ic ", basic_42), basic_42),
         (_join("Dig", "est username=\"u\", ", "resp", "onse=\"SEC43\""), "SEC43"),
         (_join("Ha", "wk id=\"1\", mac=\"SEC44\""), "SEC44"),
         (_join("AWS4", "-HMAC-SHA256 ", "Cred", "ential=", ex, "/d/", "aws4", "_request, ", "Sign", "ature=SEC45"), "SEC45"),
-        (_join("-----BE", "GIN PRIVATE KEY-----\nMIIE46ABCDEFGHIJKLMN\n-----EN", "D PRIVATE KEY-----"), "MIIE46"),
+        (_join(pem_hdr, "\n", pem_46, "\n", pem_ftr), "KEYBODY46"),
     ]
     assert len(secret_probes) == 46
     for raw, banned in secret_probes:
@@ -1168,7 +1174,7 @@ def test_sanitizer_46_secret_22_ansi_7_preservation_and_idempotency():
         assert "]]" not in idem or "]]" in raw
 
     # Extra bare PEM & key prefix checks.
-    assert "MIIE47" not in s(_join("-----BE", "GIN PRIVATE KEY-----\nMIIE47ABCDEFGHIJKLMN\nnext"))
+    assert "KEYBODY47" not in s(_join(pem_hdr, "\n", pem_47, "\nnext"))
     assert ak_tok not in s(f"key {ak_tok}")
     assert as_tok not in s(f"key {as_tok}")
     assert gh_tok not in s(f"tok {gh_tok}")
@@ -1232,7 +1238,7 @@ def test_sanitizer_18_50k_timings():
         ("pem_bare_5950", _join("-----BE", "GIN ") * 5950, 0.05),
         ("pem_lines_5950", _join("-----BE", "GIN \n") * 5950, 0.05),
         ("nested_go", _make_50k(_join("go_http", "://", "u:p", "@", "evil.test/,")), 0.1),
-        ("matrix_50k", _make_50k(";jsessionid=abc/"), 0.1),
+        ("matrix_50k", _make_50k(_join(";", "jsess", "ionid=", "abc/")), 0.1),
         ("ansi_csi_50k", _make_50k("\x1b[31m"), 0.1),
         ("ansi_c1_50k", _make_50k("\x9b31m"), 0.1),
         ("ansi_osc_50k", _make_50k("\x1b]0;x\x07"), 0.1),
