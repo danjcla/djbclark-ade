@@ -2096,3 +2096,31 @@ grow_alert = 2000       # a rise of this many tokens in any row (or the total) s
 # loading the global instructions a second time. A little headroom over the 10k default.
 [context_budget.budget."~"]
 memory = 12000
+
+[[install.jobs]]
+name = "ade-ci-pools-sample"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-ci-pools-sample"
+plist = "config/launchd/com.djbclark.ade-ci-pools-sample.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-ci-pools sample"
+set = ["__STATE__={home}/.local/state/djbclark-ade/ade-ci-pools-sample-job"]
+platforms = ["linux"]
+notes = "vps-hub only. Lead enables after reviewing the live read-only sample and dry-run sync. See docs/ci-pools.md."
+
+[[install.jobs]]
+name = "ade-ci-pools-sync"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-ci-pools-sync"
+plist = "config/launchd/com.djbclark.ade-ci-pools-sync.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-ci-pools sync-forks --apply"
+set = ["__STATE__={home}/.local/state/djbclark-ade/ade-ci-pools-sync-job"]
+platforms = ["linux"]
+notes = "vps-hub only. Lead enables after reviewing the live read-only sample and dry-run sync. See docs/ci-pools.md."

@@ -1,0 +1,16 @@
+#!/usr/bin/env -S python3 -I
+"""Sample GitHub Actions pools and fast-forward CI forks."""
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ade_ci_pools import main  # noqa: E402
+
+if __name__ == "__main__":
+    # Git invokes this only as a credential prompt helper for the local push.
+    if len(sys.argv) == 2 and "ADE_CI_PUSH_TOKEN" in os.environ:
+        print(os.environ["ADE_CI_PUSH_TOKEN"] if sys.argv[1].startswith("Password") else
+              os.environ["ADE_CI_PUSH_USER"])
+    else:
+        sys.exit(main())

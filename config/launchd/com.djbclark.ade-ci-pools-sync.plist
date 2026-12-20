@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- vps-hub, opt-in. See docs/ci-pools.md. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.djbclark.ade-ci-pools-sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__ADE__/bin/ade-job-run</string><string>--lock-dir</string><string>__ADMISSION__</string><string>com.djbclark.ade-ci-pools-sync</string><string>--</string>
+    <string>__ADE__/bin/ade-ci-pools</string>
+    <string>sync-forks</string>
+    <string>--apply</string>
+  </array>
+  <key>StartInterval</key><integer>300</integer>
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>__HOME__/.local/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key><string>__STATE__/run.log</string>
+  <key>StandardErrorPath</key><string>__STATE__/run.log</string>
+</dict>
+</plist>

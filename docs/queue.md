@@ -15,6 +15,8 @@ This file is generated from `docs/queue.d/` (one fragment per item, since 2026-1
 
 ## Carried
 
+178. **Route CI per run to the less loaded pool.** After [#1710](https://github.com/frdminc/djbclark-ade/pull/1710), use the observed hosted-job and queue data from [CI pools](ci-pools.md) to choose between frdminc and danjcla. Keep upstream required checks authoritative.
+
 177. **Fork CI rollout.** Provision and canary the public danjcla/djbclark-ade fork and upstream mirror setting; verify both required checks and the lead retry on real pushes before enabling broadly. Apply the pattern to tendcf, site-djbclark, sudo-secretspec, aiuse, paseo, and fiefd only with operator approval (order 11). See [fork CI offload](fork-ci-offload.md).
 
 176. **VM workload evidence** (2026-12-19): Verify non-disruptive guest-idle probes for unleased Tart, Lima and Kiri machine workloads, and a graceful local control surface for Try Omarchy. Until then opaque guests need a completed lease to be classified overdue, and the Try Omarchy GUI remains operator-controlled. See [VM reaper](vm-reaper.md).
