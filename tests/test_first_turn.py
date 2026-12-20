@@ -161,7 +161,7 @@ def test_owned_read_rejects_nul_and_bad_utf8(tmp_path):
         owned_read(str(sample) + '\x00', 1024)
     with pytest.raises(EvidenceError, match='unsafe native evidence path'):
         owned_read(os.fsencode(sample) + b'\x00', 1024)
-    with pytest.raises(UnicodeDecodeError):
+    with pytest.raises(EvidenceError, match='unsafe or malformed native evidence file'):
         owned_read(sample, 1024)
 
 
@@ -328,3 +328,55 @@ def test_input_and_handle_validation(evidence):
         stored_path.write_text(json.dumps(stored), encoding='utf-8')
         with pytest.raises(EvidenceError, match='not canonical'):
             pi_first_turn(home, record, {'Status': 'idle'})
+
+
+def test_native_handle_symlink_loop_fails_closed_without_path_leak(evidence, tmp_path):
+    home, record, _, _, _ = evidence
+    loop_a = tmp_path / 'loop_a.jsonl'
+    loop_b = tmp_path / 'loop_b.jsonl'
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    stored_path = home / 'agents/fixture-project/fixture-id.json'
+    stored = json.loads(stored_path.read_text(encoding='utf-8'))
+    stored['persistence']['nativeHandle'] = str(loop_a)
+    stored_path.write_text(json.dumps(stored), encoding='utf-8')
+    with pytest.raises(EvidenceError, match='native transcript path is not canonical') as exc_info:
+        pi_first_turn(home, record, {'Status': 'idle'})
+    assert str(tmp_path) not in str(exc_info.value)
+    assert 'loop_a' not in str(exc_info.value)
+    assert exc_info.value.__suppress_context__ is True
+    assert exc_info.value.__cause__ is None
+
+
+@pytest.mark.parametrize('huge_output', [10**400, -10**400])
+def test_huge_int_output_is_pending(evidence, huge_output):
+    home, record, _, terminal, write = evidence
+    terminal['message']['usage']['output'] = huge_output
+    write(terminal)
+    assert pi_first_turn(home, record, {'Status': 'idle'}) == {
+        'state': 'pending', 'cause': 'no-successful-terminal-output'
+    }
+
+
+def test_owned_read_invalid_utf8_raises_evidence_error(tmp_path):
+    bad = tmp_path / 'bad-utf8.json'
+    bad.write_bytes(b'\x80\x81')
+    with pytest.raises(EvidenceError, match='unsafe or malformed native evidence file') as exc_info:
+        owned_read(bad, 1024)
+    assert exc_info.value.__suppress_context__ is True
+    assert exc_info.value.__cause__ is None
+
+
+@pytest.mark.parametrize('bad_home', ['rel/home', Path('rel/home'), '   ', ' /fixture/home', '/fixture/home ', '/fixture/home\n'])
+def test_home_outer_whitespace_and_relative_rejected(evidence, bad_home):
+    home, record, _, _, _ = evidence
+    with pytest.raises(EvidenceError, match='invalid native home path'):
+        pi_first_turn(bad_home, record, {'Status': 'idle'})
+    with pytest.raises(EvidenceError, match='invalid native home path'):
+        pi_first_turn(' ' + str(home), record, {'Status': 'idle'})
+    with pytest.raises(EvidenceError, match='invalid native home path'):
+        pi_first_turn(str(home) + ' ', record, {'Status': 'idle'})
+
+
+def test_has_unsafe_chars_rejects_lone_surrogate():
+    assert ade_first_turn._has_unsafe_chars('\ud800') is True

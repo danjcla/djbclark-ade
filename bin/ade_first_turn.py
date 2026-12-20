@@ -13,7 +13,7 @@ _O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 _O_NONBLOCK = getattr(os, 'O_NONBLOCK', 0)
 _O_CLOEXEC = getattr(os, 'O_CLOEXEC', 0)
 _READ_CHUNK_BYTES = 65536
-_UNSAFE_CHAR_CATEGORIES = ('Cc', 'Cf', 'Zl', 'Zp')
+_UNSAFE_CHAR_CATEGORIES = ('Cc', 'Cf', 'Cs', 'Zl', 'Zp')
 
 class EvidenceError(RuntimeError):
     pass
@@ -93,7 +93,10 @@ def owned_read(path, limit):
             total += len(chunk)
         if total > limit:
             raise EvidenceError('oversized native evidence file')
-        return b''.join(chunks).decode('utf-8', errors='strict')
+        try:
+            return b''.join(chunks).decode('utf-8', errors='strict')
+        except UnicodeDecodeError:
+            raise EvidenceError('unsafe or malformed native evidence file') from None
     finally:
         try:
             os.close(fd)
@@ -122,7 +125,8 @@ def pi_first_turn(home, record, snapshot, *, proof=None, failure_only=False):
         if not isinstance(home, (str, Path)):
             raise EvidenceError('invalid native home path')
         home_str = os.fspath(home)
-        if not home_str or _has_unsafe_chars(home_str):
+        if (not home_str or home_str != home_str.strip()
+                or _has_unsafe_chars(home_str) or not Path(home_str).is_absolute()):
             raise EvidenceError('invalid native home path')
         cwd = record['cwd']
         if not isinstance(cwd, str) or not cwd or _has_unsafe_chars(cwd):
@@ -154,7 +158,13 @@ def pi_first_turn(home, record, snapshot, *, proof=None, failure_only=False):
         if not isinstance(native_handle, str) or not native_handle or _has_unsafe_chars(native_handle):
             raise EvidenceError('native transcript path is not canonical')
         path = Path(native_handle)
-        if not path.is_absolute() or path.suffix != '.jsonl' or path.resolve() != path:
+        if not path.is_absolute() or path.suffix != '.jsonl':
+            raise EvidenceError('native transcript path is not canonical')
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise EvidenceError('native transcript path is not canonical') from None
+        if resolved != path:
             raise EvidenceError('native transcript path is not canonical')
         rows = [_loads_strict_json(line) for line in owned_read(path, 16 * 1024 * 1024).splitlines() if line.strip()]
         header = rows[0] if rows else {}
@@ -226,10 +236,16 @@ def pi_first_turn(home, record, snapshot, *, proof=None, failure_only=False):
         msg = final['message']
         usage = msg.get('usage')
         output = usage.get('output') if isinstance(usage, dict) else None
+        output_ok = False
+        if isinstance(output, (int, float)) and not isinstance(output, bool):
+            try:
+                output_float = float(output)
+                output_ok = math.isfinite(output_float) and output > 0
+            except (OverflowError, TypeError, ValueError):
+                output_ok = False
         content = msg.get('content')
         if (msg.get('role') != 'assistant' or msg.get('stopReason') != 'stop' or
-                not isinstance(output, (int, float)) or isinstance(output, bool) or
-                not math.isfinite(output) or output <= 0 or
+                not output_ok or
                 not isinstance(content, list) or not any(isinstance(c, dict) and c.get('type') == 'text'
                     and isinstance(c.get('text'), str) and c['text'].strip() for c in content)):
             return {'state': 'pending', 'cause': 'no-successful-terminal-output'}
