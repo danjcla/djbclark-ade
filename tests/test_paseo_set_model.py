@@ -673,6 +673,17 @@ class TestNodeHalf(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertEqual(self.model_of("aaaaaaa"), "claude-opus-5-5")
 
+    def test_model_switch_requires_an_explicit_empty_pending_card_list(self):
+        target = dict(AGENTS[0], status="idle")
+        for value in (None, [{"id": "elicitation:test"}], []):
+            if value is None:
+                target.pop("pendingPermissions", None)
+            else:
+                target["pendingPermissions"] = value
+            (self.daemon / "agents.json").write_text(json.dumps([target]))
+            result = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5", "--require-idle")
+            self.assertEqual(result.returncode, 0 if value == [] else 1, result.stderr)
+
     def test_get_reports_agent_model_and_json(self):
         r = self.run_cli("get", "aaaaaaa")
         self.assertEqual(r.returncode, 0, r.stderr)

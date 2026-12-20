@@ -177,7 +177,7 @@ def cap_reset(raw: str, model: str) -> datetime | None:
     return None
 
 
-def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool) -> dict:
+def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool, allow_idle: bool = False) -> dict:
     """Evaluate an authoritative agent snapshot without examining its conversation."""
     result = {"schema_version": 1, "outcome": "unknown"}
     if not isinstance(snapshot, dict) or snapshot.get("id") != agent_id:
@@ -187,7 +187,7 @@ def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool) -> dict
         return result
     if provider != "pi":
         return dict(result, outcome="not_pi")
-    if status != "error":
+    if status != "error" and not (allow_idle and status == "idle"):
         return dict(result, outcome="no_cap")
     model = snapshot.get("model")
     if not isinstance(model, str) or not re.fullmatch(r"[^/\s]+/\S+", model):

@@ -113,6 +113,15 @@ def test_explicit_openai_api_pool_does_not_use_codex_subscription():
     api = subscription()
     api.update(pool_id="openai:openai_api", pool_family="openai_api", headroom_percent=0)
     pools = r._providers_from_available([subscription(), api], 0)
-    assert r.dispatch_service_name("pi", "openai/gpt-6-luna") == "openai:openai_api"
-    assert pools["openai:openai_api"]["remaining"] == 0
+    assert r.dispatch_service_name("pi", "openai/gpt-6-luna") == "pi"
+    assert pools["pi"]["remaining"] == 0
     assert pools["codex"]["remaining"] == 74.0
+
+
+def test_metered_openai_quota_keys_never_enter_dispatch():
+    quota = {key: {"remaining": 95, "age_s": 0} for key in ("pi", "openai:openai_api")}
+    with mock.patch.object(r, "paseo_providers", return_value=set()), \
+         mock.patch.object(r, "service_ready", return_value=False), \
+         mock.patch.object(r, "operator_disabled", return_value=set()):
+        assert {svc.name for svc in r.discover(quota)}.isdisjoint(quota)
+        assert r.route("bulk", quota=quota) is None

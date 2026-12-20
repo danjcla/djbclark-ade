@@ -77,10 +77,11 @@ latches and notifies (VI).
    the failed pool and its shared-quota siblings. `adjust` moves kinds off a pool under its floor with hysteresis
    (`:6568`, `config/ade.toml:179-187`: `restore_margin = 10`, `min_dwell_seconds = 900`). `[routing].never_route`
    (`config/ade.toml:120`) holds `hermes`, so `plan` and `--auto-route` never pick a Hermes successor.
-2. **Pi latch.** `pi_blocked_services()` (`bin/route_agent.py:914-929`) reads
-   `~/.local/state/ade/pi-defaults/blocks.json`. A malformed file blocks every Pi service (fail closed). The latch joins
-   the disabled set at `:1227`. It covers **Pi services only**, has **no expiry**, and records only reason and time
-   (`bin/pi_defaults.py:75`, fields written at `:93-94`). Clearing is an operator act (docs/pi-defaults.md C4).
+2. **Pi latch.** `pi_blocked_services()` reads the host-local
+   `~/.local/state/ade/pi-defaults/blocks.json`. A malformed file blocks Pi routes.
+   Latches key on the Pi service or its exact configured account namespace.
+   An Anthropic Console cap with a stated UTC reset expires then. Other latches
+   remain until cleared. See [Pi defaults](pi-defaults.md#c-failure-and-recovery).
 3. **PR #1678** (merged 2026-12-19 as `90777d82`) adds `classify_cap()` (`bin/pi_defaults.py:133`): an HTTP status plus JSON envelope from
    the daemon's `lastError`, matched to three rules: a 400 `invalid_request_error` whose message starts with "You have
    reached your specified API usage limits.", a 402/429 `billing_error` with cap wording, and a 402/429
@@ -362,7 +363,8 @@ fence plus launches can overrun; L4).
    checks the exact account against router quota and host-local latches, then
    sends the audit turn after verification. A confirmed cap on that turn
    permits one fallback while the sweep is running. Remote boxes whose
-   host-local quota and latches cannot be checked are reported and held.
+   host-local quota and latches cannot be checked retain ordinary audit
+   delivery and report that quota was unverified.
    The scheduled recovery pass and rung 1 remain separate.
 
 9. **Rung 1: fence, then relaunch.** Only when rung 0 does not apply, and only after slices T and 4b (VI).

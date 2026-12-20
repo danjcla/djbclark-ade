@@ -41,11 +41,13 @@ or `--non-worker` when the operator asks for that narrower sweep.
      in-scope model with fresh headroom. It verifies the new model before
      sending. If the switched turn reports a confirmed cap, the sweep latches
      the pool and tries at most one fallback.
-   - Stale or unknown readings hold the send. Registered remote endpoints
-     currently expose daemon RPC, so remote host-local quota and latches are
-     unverified. Run from the target host for its quota-aware sweep. Native
-     sessions on depleted pools are reported with the
-     [rung 1 or self-handoff path](../../docs/quota-recovery.md).
+   - Stale or unknown readings and registered remote boxes without host-local
+     quota access receive `/loose` in their current configuration. The report
+     says quota was not checked. A native session with positive quota below
+     its dispatch floor also receives `/loose` in its current configuration.
+     The sweep holds a truly depleted session when it has no allowed switch
+     or when switch verification fails. For depleted native sessions see
+     [rung 1 or self-handoff](../../docs/quota-recovery.md).
      Use `--no-quota-switch` to explicitly bypass quota checks and switching.
    - `--codex-plan-mode` leaves the leading slash invocation for eligible
      non-worker Codex tabs so a daemon-side Plan Mode plugin can own the turn.

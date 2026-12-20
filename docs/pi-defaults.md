@@ -123,11 +123,16 @@ uses the daemon's raw inspect snapshot and prints one JSON result. It exits 0
 for a classified result or no cap, 2 for invalid usage, and 3 when the agent,
 its error, or its routing service cannot be read or identified. Dry runs report
 a confirmed cap without touching the latch. The state is locked and replaced atomically with mode 0600
-at `~/.local/state/ade/pi-defaults/blocks.json`. It contains only pool, failure
-class and timestamp. Both ordinary routing and ADE Auto honor it. Malformed
-state holds Pi routes and is preserved for inspection. Blocking a service
-again keeps its original reason and timestamp. Account-qualified Pi providers
-cannot latch their whole service.
+at `~/.local/state/ade/pi-defaults/blocks.json`. Records contain the pool key,
+failure class, timestamp and an optional UTC expiry parsed from an Anthropic
+Console spend cap. Both ordinary routing and ADE Auto honor active latches.
+Malformed state holds Pi routes and is preserved for inspection. Reblocking an
+active latch keeps its original record. A new cap replaces an expired record.
+
+An account-bound session latches its exact namespace, such as
+`opencode-go-t-e` or `clinepass-dclark-us`. The unqualified
+`opencode-go/*` namespace lacks an account binding and produces an unknown
+result. `clinepass/*` is the configured primary namespace.
 
 C4. `bin/pi-default --clear-block zai` removes only that latch after the operator
 has established recovery. A fresh positive balance does not by itself clear a

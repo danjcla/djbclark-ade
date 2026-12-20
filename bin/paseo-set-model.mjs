@@ -30,7 +30,7 @@ const load = (rel) => loadFrom(DIST, rel);
 // omp model id is itself `anthropic/claude-…` and must pass through whole.
 const PROVIDERS = new Set(["claude", "codex", "opencode", "omp", "copilot", "gemini", "cursor", "pi"]);
 const USAGE =
-  "usage: paseo-set-model.mjs set <agent> <[provider/]model> [--dry-run] [--host HOST]"
+  "usage: paseo-set-model.mjs set <agent> <[provider/]model> [--dry-run] [--require-idle | --require-quiescent] [--host HOST]"
   + " | get <agent> [--json] [--host HOST]"
   + " | autoaccept <agent> [--dry-run]"
   + " | list [--host HOST]";
@@ -312,7 +312,7 @@ async function work() {
   const idleOnly = flags.includes("--require-idle");
   if (idleOnly || flags.includes("--require-quiescent")) {
     const eligible = a.status === "idle" || (!idleOnly && a.status === "error");
-    if (a.archivedAt || !eligible || a.pendingPermissions?.length) {
+    if (a.archivedAt || !eligible || !Array.isArray(a.pendingPermissions) || a.pendingPermissions.length) {
       console.error("model switch refused: agent is no longer quiescent or has a pending card");
       return 1;
     }

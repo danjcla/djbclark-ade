@@ -855,7 +855,7 @@ reload_policy()
 def pool_service(provider: str, family: str | None) -> str | None:
     """Match an explicit quota family; never credit an unrelated provider window."""
     if (provider, family) in {("pi", "codex_api"), ("openai", "openai_api"), ("codex", "codex_api")}:
-        return "openai:openai_api"
+        return "pi"  # measured OpenAI API credits, never a dispatch service
     for svc in SERVICES:
         if svc.pool == (provider, family):
             return svc.name
@@ -924,7 +924,7 @@ def pi_account_providers() -> dict[str, tuple[str, str]]:
 
 
 def pi_latch_keys() -> set[str]:
-    return {s.name for s in SERVICES if s.acp_agent == "pi"} | set(pi_account_providers())
+    return {s.name for s in SERVICES if s.acp_agent == "pi"} | set(pi_account_providers()) | {"pi"}
 
 
 def pi_latch_active(record: dict[str, Any]) -> bool:
@@ -1713,6 +1713,8 @@ def _providers_from_available(rows: list[Any], age: float | None, *, claude_acco
             _merge_pool(pools, key, entry, accounts=_folds_as_accounts(seen.setdefault(key, []), who))
             seen[key].append(who)
             account = entry["account"]
+            if key == "clinepass" and account == "djbclark":
+                account = "primary"
             if (key in PI_ACCOUNT_POOLS.values() and account and not stale
                     and row.get("requires_operator_approval") is not True):
                 readings = pi_readings.setdefault(key, {})
@@ -2530,6 +2532,29 @@ def _fold_paseo(providers: dict[str, Any], paseo: dict[str, Any]) -> None:
         QuotaSource.pools[key] = f"{QuotaSource.pools.get(key) or QuotaSource.kind}+paseo"
 
 
+def _apply_unavailable_quota(providers: dict[str, Any], unavailable: Any, age: float) -> None:
+    """Retain explicitly exhausted readings omitted from aiuse's available list."""
+    if not isinstance(unavailable, list):
+        return
+    for row in unavailable:
+        if not isinstance(row, dict) or _pct(row.get("headroom_percent")) != 0:
+            continue
+        row_age = _clean_age(row.get("age_seconds")) if "age_seconds" in row else age
+        if (row_age is None or row_age > STALE_SOFT or row.get("reading_expired") is True
+                or _reset_passed(row.get("available_at"))):
+            continue
+        provider, account = row.get("provider"), row.get("account")
+        if (row.get("pool_id") == "openai:openai_api" and row.get("pool_family") == "openai_api"
+                and provider in ("codex", "pi", "openai") and row.get("vendor") in (None, "openai")):
+            providers["pi"] = dict(providers.get("pi") or {}, remaining=0.0, age_s=row_age)
+        elif provider in PI_ACCOUNT_POOLS.values() and isinstance(account, str) and account:
+            if provider == "clinepass" and account == "djbclark":
+                account = "primary"
+            pool = providers.setdefault(provider, {})
+            readings = pool.setdefault("pi_account_readings", {})
+            readings[account] = dict(readings.get(account) or {}, remaining=0.0, age_s=row_age)
+
+
 def _apply_excluded(providers: dict[str, Any], excluded: Any, *, age: float | None = None) -> None:
     """Pools the operator ruled out (`excluded[]`) read 0% left, even with no snapshot row.
 
@@ -3103,6 +3128,7 @@ def load_snapshot(bypass_memo: bool = False) -> tuple[dict[str, Any], float | No
                                               absent_from_available=True)
             providers.update(fresh)
             if p_age is not None and p_age <= STALE_SOFT:
+                _apply_unavailable_quota(providers, payload.get("unavailable"), p_age)
                 excluded = payload.get("excluded")
                 if isinstance(excluded, list):
                     ordinary, named = _partition_claude_accounts(excluded, active, profiles)
@@ -3295,7 +3321,7 @@ def discover(quota: dict[str, Any] | None = None) -> list[Service]:
         canonical = ALIASES.get(name, name)
         if canonical in services or canonical in known_clis:
             continue                                # same account, already profiled
-        if (name == "codexbar-query-errors" or name in NEVER_ROUTE
+        if (name in {"codexbar-query-errors", "openai:openai_api"} or name in NEVER_ROUTE
                 or is_never_routed(name) or is_never_routed(canonical) or _is_named_claude_profile(name)):
             continue
         services[name] = Service(
