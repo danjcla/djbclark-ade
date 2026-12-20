@@ -527,3 +527,359 @@ def test_classify_command_memory(argv, repo_cfg, expected):
 
     config = load_fleet_config(root=BIN.parent, include_overlay=False)
     assert afe.classify_command_memory(argv, repo_cfg, config.heavy_commands) == expected
+
+
+def _make_base_request(head_sha: str, **overrides) -> dict:
+    req = {
+        "caller_host": "bigmac",
+        "repo_slug": "demo",
+        "wt_hash": "deadbeef1234",
+        "head_sha": head_sha,
+        "argv": [sys.executable, "-c", "print('ok')"],
+        "use_bgrun": False,
+        "use_caffeinate": False,
+    }
+    req.update(overrides)
+    return req
+
+
+def test_safe_home_and_expand_user_path_reject_bad_values_without_pwd(tmp_path: Path, monkeypatch) -> None:
+    import io
+    import pwd
+
+    def _forbid_pwd(*_args, **_kwargs):
+        raise AssertionError("pwd fallback must not be called")
+
+    monkeypatch.setattr(pwd, "getpwuid", _forbid_pwd)
+    monkeypatch.setattr(pwd, "getpwnam", _forbid_pwd)
+    monkeypatch.delenv("ADE_FLEET_BUILD_CACHE", raising=False)
+    monkeypatch.delenv("ADE_FLEET_OVERLAY", raising=False)
+    monkeypatch.delenv("ADE_FLEET_EXEC_PATH", raising=False)
+
+    bad_homes = [
+        None,
+        "",
+        "   ",
+        " /abs/home",
+        "/abs/home ",
+        "relative/home",
+        "/abs/home\n",
+        "/abs/home\x00x",
+        "/abs/home\u202ex",
+        "/abs/home\ud800",
+    ]
+    base_env = {k: v for k, v in os.environ.items() if k not in ("HOME", "ADE_FLEET_BUILD_CACHE", "ADE_FLEET_OVERLAY", "ADE_FLEET_EXEC_PATH")}
+    for bad in bad_homes:
+        fake_env = dict(base_env)
+        if bad is not None:
+            fake_env["HOME"] = bad
+        monkeypatch.setattr(os, "environ", fake_env)
+        with pytest.raises(afe.FleetExecError) as ei1:
+            afe.shadow_base_dir()
+        assert ei1.value.code == "INVALID_HOME"
+        with pytest.raises(afe.FleetExecError) as ei2:
+            afe.build_exec_env(tmp_path, None)
+        assert ei2.value.code == "INVALID_HOME"
+        with pytest.raises(afe.FleetExecError) as ei3:
+            afe._resolve_host_exec_path()
+        assert ei3.value.code == "INVALID_HOME"
+        with pytest.raises(afe.FleetExecError) as ei4:
+            afe.run_leased_command(
+                [sys.executable, "-c", "pass"],
+                cwd=tmp_path,
+                env={},
+                heartbeat_stream=io.StringIO(""),
+                use_bgrun=True,
+                bgrun_bin=None,
+            )
+        assert ei4.value.code == "INVALID_HOME"
+
+    monkeypatch.undo()
+    monkeypatch.setattr(pwd, "getpwuid", _forbid_pwd)
+    monkeypatch.setattr(pwd, "getpwnam", _forbid_pwd)
+
+    valid_home = tmp_path / "safe-home"
+    valid_home.mkdir()
+    monkeypatch.setenv("HOME", str(valid_home))
+    assert afe._expand_user_path("~") == valid_home
+    assert afe._expand_user_path("~/cache") == valid_home / "cache"
+    for bad_path in ["", "  ", f" {valid_home}", "~other/dir", "~//etc/passwd", "rel/path", f"{valid_home}\u202e", f"{valid_home}\x00"]:
+        with pytest.raises(afe.FleetExecError) as ei_p:
+            afe._expand_user_path(bad_path, label="test")
+        assert ei_p.value.code == "INVALID_PATH"
+
+
+def test_handle_exec_stream_rejects_symlink_and_fifo_lockfile(tmp_path: Path, monkeypatch, capsys) -> None:
+    import io
+
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("ADE_FLEET_BUILD_CACHE", str(cache))
+    shadow = afe.resolve_shadow_dir("bigmac", "demo", "deadbeef1234")
+    lock_path = shadow.parent / f"{shadow.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    req_line = json.dumps(_make_base_request("a" * 40)) + "\n"
+
+    # Symlink lockfile refused with EX_SECURITY
+    target = tmp_path / "lock-target"
+    target.write_text("", encoding="utf-8")
+    os.symlink(str(target), lock_path)
+    rc_sym = afe.handle_exec_stream(io.StringIO(req_line))
+    assert rc_sym == afe.EX_SECURITY
+    assert "UNSAFE_LOCK" in capsys.readouterr().err
+    lock_path.unlink()
+
+    # FIFO lockfile refused with EX_SECURITY without blocking
+    os.mkfifo(lock_path)
+    rc_fifo = afe.handle_exec_stream(io.StringIO(req_line))
+    assert rc_fifo == afe.EX_SECURITY
+    assert "UNSAFE_LOCK" in capsys.readouterr().err
+    lock_path.unlink()
+
+    # Symlinked lock parent directory refused with EX_SECURITY
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    shadow.parent.rmdir()
+    os.symlink(str(real_parent), shadow.parent)
+    rc_dir = afe.handle_exec_stream(io.StringIO(req_line))
+    assert rc_dir == afe.EX_SECURITY
+    shadow.parent.unlink()
+
+
+def test_handle_exec_stream_strict_json_and_lease_timeout_validation(tmp_path: Path, monkeypatch, capsys) -> None:
+    import io
+
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("ADE_FLEET_BUILD_CACHE", str(cache))
+    sha = "a" * 40
+
+    bad_json_lines = [
+        '{"caller_host":"bigmac","caller_host":"dup","repo_slug":"demo","wt_hash":"deadbeef1234","head_sha":"' + sha + '","argv":["x"]}\n',
+        '{"caller_host":"bigmac","repo_slug":"demo","wt_hash":"deadbeef1234","head_sha":"' + sha + '","argv":["x"],"lease_timeout_s":1e999}\n',
+        '{"caller_host":"bigmac","repo_slug":"demo","wt_hash":"deadbeef1234","head_sha":"' + sha + '","argv":["x"],"lease_timeout_s":NaN}\n',
+        '{"caller_host":"bigmac","repo_slug":"demo","wt_hash":"deadbeef1234","head_sha":"' + sha + '","argv":["x"],"lease_timeout_s":Infinity}\n',
+        '["not","a","dict"]\n',
+        f'{{"caller_host":"bigmac","repo_slug":"demo","wt_hash":"deadbeef1234","head_sha":"{sha}","argv":["x"],"lease_timeout_s":{10**400}}}\n',
+    ]
+    for line in bad_json_lines:
+        assert afe.handle_exec_stream(io.StringIO(line)) == 2
+        capsys.readouterr()
+
+    # Mocked RecursionError in json.loads is converted cleanly to exit code 2
+    orig_loads = json.loads
+
+    def _boom_loads(*_args, **_kwargs):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(json, "loads", _boom_loads)
+    assert afe.handle_exec_stream(io.StringIO('{"a":1}\n')) == 2
+    assert "nesting" in capsys.readouterr().err
+    monkeypatch.setattr(json, "loads", orig_loads)
+
+    # UTF-8 cap enforced in _loads_strict_json
+    with pytest.raises(ValueError, match="exceeds"):
+        afe._loads_strict_json("é" * 10, max_bytes=15)
+
+    # Invalid lease_timeout_s values rejected
+    for bad_timeout in [True, False, "10", None, 0, 0.0, -5, 86400.1, 90000]:
+        line = json.dumps(_make_base_request(sha, lease_timeout_s=bad_timeout)) + "\n"
+        assert afe.handle_exec_stream(io.StringIO(line)) == 2
+        capsys.readouterr()
+
+    for direct_bad in [True, False, float("nan"), float("inf"), float("-inf"), 10**400, 0, -1, 86400.1]:
+        with pytest.raises(afe.FleetExecError) as ei:
+            afe._validate_timeout(direct_bad, name="lease_timeout_s")
+        assert ei.value.exit_code == 2
+
+
+def test_regular_file_guards_for_untracked_manifest_overlay_and_tar(tmp_path: Path, monkeypatch) -> None:
+    import io
+    import tarfile
+
+    repo = tmp_path / "repo"
+    head_sha = _init_repo(repo)
+    secret_target = tmp_path / "outside.txt"
+    secret_target.write_text("secret", encoding="utf-8")
+
+    # build_untracked_tar_bytes refuses symlink and FIFO
+    os.symlink(str(secret_target), repo / "sym.txt")
+    with pytest.raises(afe.FleetExecError) as ei_sym:
+        afe.build_untracked_tar_bytes(repo, ["sym.txt"])
+    assert ei_sym.value.code == "UNSAFE_FILE"
+    (repo / "sym.txt").unlink()
+
+    os.mkfifo(repo / "pipe.txt")
+    with pytest.raises(afe.FleetExecError) as ei_fifo:
+        afe.build_untracked_tar_bytes(repo, ["pipe.txt"])
+    assert ei_fifo.value.code == "UNSAFE_FILE"
+    (repo / "pipe.txt").unlink()
+
+    # build_untracked_tar_bytes enforces byte cap
+    (repo / "big.txt").write_bytes(b"a" * 128)
+    with pytest.raises(afe.FleetExecError) as ei_big:
+        afe.build_untracked_tar_bytes(repo, ["big.txt"], max_file_bytes=64)
+    assert ei_big.value.code == "FILE_TOO_LARGE"
+    (repo / "big.txt").unlink()
+
+    # extract_safe_untracked_tar refuses symlink entry, symlink parent, symlink target, and oversized member/total
+    dest = tmp_path / "dest"
+    dest.mkdir()
+
+    def _make_tar(entries: list[tuple[str, int, bytes]]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, kind, payload in entries:
+                ti = tarfile.TarInfo(name=name)
+                if kind == tarfile.SYMTYPE:
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = payload.decode("utf-8")
+                    tf.addfile(ti)
+                else:
+                    ti.size = len(payload)
+                    ti.mode = 0o600
+                    tf.addfile(ti, io.BytesIO(payload))
+        return buf.getvalue()
+
+    with pytest.raises(afe.FleetExecError) as ei_tsym:
+        afe.extract_safe_untracked_tar(dest, _make_tar([("link", tarfile.SYMTYPE, b"outside")]))
+    assert ei_tsym.value.code == "UNSAFE_TAR"
+
+    outside_dir = tmp_path / "out-dir"
+    outside_dir.mkdir()
+    os.symlink(str(outside_dir), dest / "sub")
+    with pytest.raises(afe.FleetExecError) as ei_tp:
+        afe.extract_safe_untracked_tar(dest, _make_tar([("sub/file.txt", tarfile.REGTYPE, b"hi")]))
+    assert ei_tp.value.code == "UNSAFE_TAR"
+    (dest / "sub").unlink()
+
+    os.symlink(str(secret_target), dest / "existing.txt")
+    with pytest.raises(afe.FleetExecError) as ei_td:
+        afe.extract_safe_untracked_tar(dest, _make_tar([("existing.txt", tarfile.REGTYPE, b"hi")]))
+    assert ei_td.value.code == "UNSAFE_TAR"
+    (dest / "existing.txt").unlink()
+
+    with pytest.raises(afe.FleetExecError) as ei_tbig:
+        afe.extract_safe_untracked_tar(dest, _make_tar([("big.txt", tarfile.REGTYPE, b"z" * 128)]), max_file_bytes=64)
+    assert ei_tbig.value.code == "TAR_TOO_LARGE"
+
+    with pytest.raises(afe.FleetExecError) as ei_ttot:
+        afe.extract_safe_untracked_tar(
+            dest,
+            _make_tar([("a.txt", tarfile.REGTYPE, b"a" * 40), ("b.txt", tarfile.REGTYPE, b"b" * 40)]),
+            max_file_bytes=64,
+            max_total_bytes=60,
+        )
+    assert ei_ttot.value.code == "TAR_TOO_LARGE"
+
+    # sync_shadow_worktree refuses symlink and FIFO manifest, and atomically writes mode 0600 on normal sync
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("ADE_FLEET_BUILD_CACHE", str(cache))
+    bundle = subprocess.run(["git", "-C", str(repo), "bundle", "create", "-", "HEAD"], capture_output=True, check=True).stdout
+    shadow = afe.resolve_shadow_dir("bigmac", "demo", "cafe00001111")
+    afe.sync_shadow_worktree(shadow, head_sha=head_sha, bundle_bytes=bundle)
+    manifest = shadow / ".git" / "ade-synced-untracked.json"
+    assert (os.stat(manifest).st_mode & 0o777) == 0o600
+    assert json.loads(manifest.read_text(encoding="utf-8")) == []
+
+    manifest.unlink()
+    os.symlink(str(secret_target), manifest)
+    with pytest.raises(afe.FleetExecError) as ei_msym:
+        afe.sync_shadow_worktree(shadow, head_sha=head_sha, bundle_bytes=bundle)
+    assert ei_msym.value.code == "UNSAFE_MANIFEST"
+    manifest.unlink()
+
+    os.mkfifo(manifest)
+    with pytest.raises(afe.FleetExecError) as ei_mfifo:
+        afe.sync_shadow_worktree(shadow, head_sha=head_sha, bundle_bytes=bundle)
+    assert ei_mfifo.value.code == "UNSAFE_MANIFEST"
+    manifest.unlink()
+
+    # _resolve_host_exec_path refuses symlink and FIFO overlay TOML, and handles RecursionError
+    monkeypatch.delenv("ADE_FLEET_EXEC_PATH", raising=False)
+    ov_link = tmp_path / "ov-link.toml"
+    os.symlink(str(secret_target), ov_link)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(ov_link))
+    with pytest.raises(afe.FleetExecError) as ei_osym:
+        afe._resolve_host_exec_path()
+    assert ei_osym.value.code == "UNSAFE_OVERLAY"
+
+    ov_fifo = tmp_path / "ov-fifo.toml"
+    os.mkfifo(ov_fifo)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(ov_fifo))
+    with pytest.raises(afe.FleetExecError) as ei_ofifo:
+        afe._resolve_host_exec_path()
+    assert ei_ofifo.value.code == "UNSAFE_OVERLAY"
+
+    if afe.tomllib is not None:
+        ov_ok = tmp_path / "ov-ok.toml"
+        ov_ok.write_text("", encoding="utf-8")
+        monkeypatch.setenv("ADE_FLEET_OVERLAY", str(ov_ok))
+        orig_toml_loads = afe.tomllib.loads
+
+        def _boom_toml(_text):
+            raise RecursionError("deep toml")
+
+        monkeypatch.setattr(afe.tomllib, "loads", _boom_toml)
+        assert afe._resolve_host_exec_path() is None
+        monkeypatch.setattr(afe.tomllib, "loads", orig_toml_loads)
+
+
+def test_git_and_payload_subprocess_guards(tmp_path: Path, monkeypatch) -> None:
+    import io
+    import types
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    # NUL byte rejected in repo and args
+    with pytest.raises(afe.FleetExecError) as ei_repo:
+        afe._git(Path(str(repo) + "\x00bad"), ["status"])
+    assert ei_repo.value.code == "INVALID_REPO"
+
+    with pytest.raises(afe.FleetExecError) as ei_arg:
+        afe._git(repo, ["status\x00bad"])
+    assert ei_arg.value.code == "INVALID_GIT_ARGS"
+
+    # Bad timeouts rejected in _git
+    for bad_t in [True, False, 0, -1, float("nan"), float("inf"), 86400.1, 10**400]:
+        with pytest.raises(afe.FleetExecError) as ei_t:
+            afe._git(repo, ["status"], timeout=bad_t)
+        assert ei_t.value.code == "INVALID_TIMEOUT"
+
+    # Verify DEVNULL stdin, UTF-8 replace decoding, and non-int returncode guard
+    captured_kwargs = {}
+
+    def _fake_run(_cmd, **kwargs):
+        captured_kwargs.update(kwargs)
+        return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    afe._git(repo, ["status"], check=False, text=True)
+    assert captured_kwargs["stdin"] is subprocess.DEVNULL
+    assert captured_kwargs["encoding"] == "utf-8"
+    assert captured_kwargs["errors"] == "replace"
+
+    for bad_rc in [True, "0", None]:
+        monkeypatch.setattr(subprocess, "run", lambda _c, _rc=bad_rc, **_kw: types.SimpleNamespace(returncode=_rc, stdout="", stderr=""))
+        with pytest.raises(afe.FleetExecError) as ei_rc:
+            afe._git(repo, ["status"], check=False)
+        assert ei_rc.value.code == "GIT_FAILED"
+
+    def _boom_run(*_args, **_kwargs):
+        raise OSError("spawn\nfailed")
+
+    monkeypatch.setattr(subprocess, "run", _boom_run)
+    with pytest.raises(afe.FleetExecError) as ei_os:
+        afe._git(repo, ["status"], check=False)
+    assert ei_os.value.code == "GIT_FAILED"
+    assert "\n" not in str(ei_os.value)
+
+    # handle_exec_stream refuses FIFO payload file
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("ADE_FLEET_BUILD_CACHE", str(cache))
+    shadow = afe.resolve_shadow_dir("bigmac", "demo", "deadbeef5678")
+    fifo_payload = shadow.parent / "bundle.fifo"
+    fifo_payload.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(fifo_payload)
+    req = _make_base_request("a" * 40, wt_hash="deadbeef5678", bundle_file=str(fifo_payload))
+    assert afe.handle_exec_stream(io.StringIO(json.dumps(req) + "\n")) == afe.EX_SECURITY
+
