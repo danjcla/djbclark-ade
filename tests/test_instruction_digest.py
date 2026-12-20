@@ -320,6 +320,7 @@ def test_digest_extra_files_validation_and_pathlike_support(tmp_path, monkeypatc
 
 def test_digest_skips_unresolvable_home_without_scanning_literal_tilde(tmp_path, monkeypatch):
     import instruction_digest as mod
+    import pytest
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -330,13 +331,26 @@ def test_digest_skips_unresolvable_home_without_scanning_literal_tilde(tmp_path,
     tilde_dir = cwd / "~"
     tilde_dir.mkdir(parents=True)
     (tilde_dir / "AGENTS.md").write_text("decoy\n", encoding="utf-8")
+    tilde_sub = tilde_dir / "sub"
+    tilde_sub.mkdir()
+    (tilde_sub / "AGENTS.md").write_text("decoy-sub\n", encoding="utf-8")
     monkeypatch.chdir(cwd)
 
     real_expanduser = os.path.expanduser
-    monkeypatch.setattr(mod.os.path, "expanduser", lambda p: "~" if p == "~" else real_expanduser(p))
+    monkeypatch.setattr(mod.os.path, "expanduser", lambda p: p if str(p).startswith("~") else real_expanduser(p))
     d = compute_instruction_digest(repo, home=None, include_home=True)
     assert d["file_count"] == 1
     assert [(e["scope"], e["label"]) for e in d["files"]] == [("repo", "AGENTS.md")]
+
+    for tilde_home in ("~", "~/sub", "~" + os.sep + "sub"):
+        with pytest.raises(ValueError, match="cannot expand home directory"):
+            compute_instruction_digest(repo, home=tilde_home, include_home=True)
+
+    # Unexpanded ~/sub returned for home=None also skips home cleanly.
+    monkeypatch.setattr(mod.os.path, "expanduser", lambda p: "~/sub" if p == "~" else real_expanduser(p))
+    d_sub = compute_instruction_digest(repo, home=None, include_home=True)
+    assert d_sub["file_count"] == 1
+    assert [(e["scope"], e["label"]) for e in d_sub["files"]] == [("repo", "AGENTS.md")]
 
     # Raising during expanduser("~") also skips home cleanly.
     def _boom_expand(p):
@@ -409,9 +423,10 @@ def test_digest_survives_symlink_loops_and_realpath_errors(tmp_path, monkeypatch
 
     d = compute_instruction_digest(repo, home=home)
     assert [(e["scope"], e["label"]) for e in d["files"]] == [("repo", "AGENTS.md")]
-    assert any("CLAUDE.md:" in s for s in d["skipped"])
-    assert any("GEMINI.md:" in s for s in d["skipped"])
-    assert any("~/AGENTS.md:" in s for s in d["skipped"])
+    assert any("CLAUDE.md: OSError" in s for s in d["skipped"])
+    assert any("GEMINI.md: OSError" in s for s in d["skipped"])
+    assert any("~/AGENTS.md: OSError" in s for s in d["skipped"])
+    assert not any("broken link" in s for s in d["skipped"])
 
     # Also verify candidate-loop realpath OSError(ELOOP) handling directly.
     real_realpath = os.path.realpath
@@ -428,6 +443,57 @@ def test_digest_survives_symlink_loops_and_realpath_errors(tmp_path, monkeypatch
     d2 = compute_instruction_digest(repo, include_home=False)
     assert [(e["scope"], e["label"]) for e in d2["files"]] == [("repo", "AGENTS.md")]
     assert any("GEMINI.md: OSError" in s for s in d2["skipped"])
+
+
+def test_digest_stat_errors_preserve_error_type_for_candidates_and_extra_files(tmp_path, monkeypatch):
+    import errno
+    import instruction_digest as mod
+    import pytest
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "AGENTS.md").write_text("ok\n", encoding="utf-8")
+    target = repo / "GEMINI.md"
+    target.write_text("target\n", encoding="utf-8")
+    subdir = repo / "subdir"
+    subdir.mkdir()
+
+    # Directory passed in extra_files is rejected via stat.S_ISDIR.
+    with pytest.raises(ValueError, match="is a directory"):
+        compute_instruction_digest(repo, include_home=False, extra_files=[subdir])
+
+    real_stat = os.stat
+    cases = [
+        (OSError(errno.ELOOP, "too many levels of symbolic links"), "OSError"),
+        (PermissionError(errno.EACCES, "permission denied"), "PermissionError"),
+    ]
+    for exc, expected_name in cases:
+        def _fail_stat(path, *args, _exc=exc, **kwargs):
+            if os.path.basename(str(path)) == "GEMINI.md":
+                raise _exc
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(mod.os, "stat", _fail_stat)
+        d = compute_instruction_digest(repo, include_home=False)
+        assert [(e["scope"], e["label"]) for e in d["files"]] == [("repo", "AGENTS.md")]
+        assert any(f"GEMINI.md: {expected_name}" in s for s in d["skipped"])
+        assert not any("broken link" in s for s in d["skipped"])
+
+        with pytest.raises(ValueError, match=f"cannot access .*: {expected_name}"):
+            compute_instruction_digest(repo, include_home=False, extra_files=[target])
+
+    for exc in (FileNotFoundError(errno.ENOENT, "missing"), NotADirectoryError(errno.ENOTDIR, "not a dir")):
+        def _missing_stat(path, *args, _exc=exc, **kwargs):
+            if os.path.basename(str(path)) == "GEMINI.md":
+                raise _exc
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(mod.os, "stat", _missing_stat)
+        d = compute_instruction_digest(repo, include_home=False)
+        assert any("GEMINI.md: broken link" in s for s in d["skipped"])
+
+        with pytest.raises(ValueError, match="file does not exist"):
+            compute_instruction_digest(repo, include_home=False, extra_files=[target])
 
 
 def test_digest_survives_unreadable_cursor_rules_and_glob_oserror(tmp_path, monkeypatch):

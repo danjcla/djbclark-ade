@@ -121,6 +121,11 @@ def _is_instruction_filename(real_path: str) -> bool:
     return base in DEFAULT_FILES or base.endswith(".mdc")
 
 
+def _is_unexpanded_tilde(path: str) -> bool:
+    """Return True when `expanduser` left a leading `~` or `~/` unexpanded."""
+    return path == "~" or path.startswith("~/") or path.startswith("~" + os.sep)
+
+
 def compute_instruction_digest(
     root: str | os.PathLike[str],
     *,
@@ -165,21 +170,19 @@ def compute_instruction_digest(
                 expanded_raw = os.path.expanduser(raw_str)
             except (OSError, RuntimeError, ValueError) as exc:
                 raise ValueError(f"invalid extra_files entry: {exc}") from exc
-            if (
-                expanded_raw == "~"
-                or expanded_raw.startswith("~/")
-                or expanded_raw.startswith("~" + os.sep)
-            ):
+            if _is_unexpanded_tilde(expanded_raw):
                 raise ValueError(f"cannot expand home directory in path: {raw_str}")
             try:
                 expanded = os.path.abspath(expanded_raw)
-                exists = os.path.exists(expanded)
-                is_dir = os.path.isdir(expanded) if exists else False
             except (OSError, RuntimeError, ValueError) as exc:
                 raise ValueError(f"invalid extra_files entry: {exc}") from exc
-            if not exists:
-                raise ValueError(f"file does not exist: {raw_str}")
-            if is_dir:
+            try:
+                st = os.stat(expanded)
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                raise ValueError(f"file does not exist: {raw_str}") from exc
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise ValueError(f"cannot access {raw_str}: {type(exc).__name__}") from exc
+            if stat.S_ISDIR(st.st_mode):
                 raise ValueError(f"is a directory: {raw_str}")
             try:
                 rel = os.path.relpath(expanded, abs_root).replace(os.sep, "/")
@@ -193,7 +196,13 @@ def compute_instruction_digest(
             if home is not None:
                 home_str = _coerce_path_str(home, "home")
                 try:
-                    abs_home = os.path.abspath(os.path.expanduser(home_str))
+                    expanded_home = os.path.expanduser(home_str)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    raise ValueError(f"invalid home: {exc}") from exc
+                if _is_unexpanded_tilde(expanded_home):
+                    raise ValueError(f"cannot expand home directory in path: {home_str}")
+                try:
+                    abs_home = os.path.abspath(expanded_home)
                 except (OSError, RuntimeError, ValueError) as exc:
                     raise ValueError(f"invalid home: {exc}") from exc
             else:
@@ -201,7 +210,7 @@ def compute_instruction_digest(
                     raw_home = os.path.expanduser("~")
                 except (OSError, RuntimeError, ValueError):
                     raw_home = ""
-                if raw_home and raw_home != "~" and "\x00" not in raw_home:
+                if raw_home and not _is_unexpanded_tilde(raw_home) and "\x00" not in raw_home:
                     try:
                         abs_home = os.path.abspath(raw_home)
                     except (OSError, RuntimeError, ValueError):
@@ -227,16 +236,16 @@ def compute_instruction_digest(
 
     for scope, label, abs_path, base_real in candidates:
         try:
-            exists = os.path.exists(abs_path)
+            os.stat(abs_path)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            if extra_list:
+                raise ValueError(f"file does not exist: {label}") from exc
+            skipped.append(f"{label}: broken link")
+            continue
         except (OSError, RuntimeError, ValueError) as exc:
             if extra_list:
                 raise ValueError(f"cannot access {label}: {type(exc).__name__}") from exc
             skipped.append(f"{label}: {type(exc).__name__}")
-            continue
-        if not exists:
-            if extra_list:
-                raise ValueError(f"file does not exist: {label}")
-            skipped.append(f"{label}: broken link")
             continue
         try:
             real = os.path.realpath(abs_path)
