@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping
 import ctypes
+import errno
 import hashlib
 import ipaddress
 import math
@@ -56,6 +57,9 @@ _ANSI_INTRO_RE = re.compile(r'[\x1b\x90\x98\x9b\x9d\x9e\x9f]')
 _URL_END_RE = re.compile(r'[\s<>"\'(){}\x1b\x9b]')
 _JSON_OUTSIDE_RE = re.compile(r'["{}\[\],:0-9]')
 _BAD_ASCII_CTRL_RE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
+_AUTH_HEADER_RE = re.compile(
+    r'(?i)\b((?:proxy-)?authorization[ \t]*:[ \t]*)([^\r\n\s][^\r\n]*)'
+)
 _SCHEME_CHARS = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-')
 _HOST_CHARS = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-')
 _CUTBACK_BREAK_CHARS = frozenset(' \t\r\n\v\f<>"\'(){}\x1b\x9b')
@@ -200,7 +204,7 @@ def _strip_ansi(text: str) -> str:
                     i = _consume_csi(text, i + 2, n)
                 elif nxt in (']', 'P', 'X', '^', '_'):
                     i = _consume_str_seq(text, i + 2, n, allow_bel=(nxt == ']'))
-                elif 0x20 <= nxt_code <= 0x2f:
+                elif 0x20 <= nxt_code <= 0x2e:
                     j = i + 2
                     while j < n and 0x20 <= ord(text[j]) <= 0x2f:
                         j += 1
@@ -427,6 +431,18 @@ def _redact_query_span(
     return out, end, False
 
 
+def _find_slash_pw_at(seg: str, start: int, end: int, *, exclude_prev: str) -> int:
+    hi = end
+    while hi > start:
+        at = seg.rfind('@', start, hi)
+        if at == -1:
+            return -1
+        if seg[at - 1] not in exclude_prev and at + 1 < end and seg[at + 1] not in '/?#,;':
+            return at
+        hi = at
+    return -1
+
+
 def _redact_urls(text: str, *, allow_percent_decode: bool = True) -> str:
     pos = text.find('://')
     if pos == -1:
@@ -464,18 +480,29 @@ def _redact_urls(text: str, *, allow_percent_decode: bool = True) -> str:
 
         seg = text[auth_start:bound]
         first_qh = _find_first_any(seg, '?#', 0, len(seg))
-        sep = _find_first_any(seg, '/?#,;', 0, len(seg))
-        cand = seg[:sep]
         after_auth_rel = 0
-        if '@' in cand:
-            at = cand.rfind('@')
-            out.append(_REDACTED + '@')
-            after_auth_rel = at + 1
-        elif cand and not _is_valid_host_and_optional_port(cand):
-            at = seg.rfind('@', 0, first_qh)
-            if at != -1:
+        if seg.find('@', 0, first_qh) != -1:
+            sep = _find_first_any(seg, '/?#,;', 0, first_qh)
+            cand = seg[:sep]
+            if '@' in cand:
+                at = cand.rfind('@')
+                if sep < first_qh and seg[sep] in '/,;':
+                    later_at = _find_slash_pw_at(seg, sep + 1, first_qh, exclude_prev='/,;')
+                    if later_at != -1:
+                        at = later_at
                 out.append(_REDACTED + '@')
                 after_auth_rel = at + 1
+            elif cand:
+                if not _is_valid_host_and_optional_port(cand):
+                    at = seg.rfind('@', 0, first_qh)
+                    if at != -1:
+                        out.append(_REDACTED + '@')
+                        after_auth_rel = at + 1
+                elif sep < first_qh and seg[sep] == '/':
+                    later_at = _find_slash_pw_at(seg, sep + 1, first_qh, exclude_prev='/')
+                    if later_at != -1:
+                        out.append(_REDACTED + '@')
+                        after_auth_rel = later_at + 1
 
         tail_start = auth_start + after_auth_rel
         # Preserve path/host up to the first query/fragment (or '&'/';' when inside an outer query).
@@ -510,6 +537,71 @@ def _redact_urls(text: str, *, allow_percent_decode: bool = True) -> str:
     return ''.join(out)
 
 
+def _redact_bare_fragments(text: str) -> str:
+    if '#' not in text or '=' not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    cursor = 0
+    hash_pos = text.find('#', cursor)
+    while hash_pos != -1:
+        out.append(text[cursor:hash_pos + 1])
+        end_match = _URL_END_RE.search(text, hash_pos + 1)
+        frag_end = end_match.start() if end_match is not None else n
+        pos = hash_pos + 1
+        while pos < frag_end:
+            if text[pos] in ('&', ';', '#'):
+                out.append(text[pos])
+                pos += 1
+                continue
+            seg_end = _find_first_any(text, '&;#', pos, frag_end)
+            part = text[pos:seg_end]
+            eq = part.find('=')
+            if eq == -1:
+                out.append(part)
+                pos = seg_end
+                continue
+            key = part[:eq]
+            val = part[eq + 1:]
+            if _is_sensitive_query_key(key):
+                comma = val.find(',')
+                if comma != -1 and '://' in val[comma + 1:]:
+                    out.append(key + '=' + (_REDACTED if comma > 0 else '') + ',')
+                    pos += eq + 1 + comma + 1
+                    continue
+                out.append(key + '=' + (_REDACTED if val else ''))
+                pos = seg_end
+                continue
+            if '%' in val:
+                vlow = val.lower()
+                if '%3a' in vlow or '%2f' in vlow:
+                    unq = val
+                    for _ in range(3):
+                        nxt = unquote(unq)
+                        if nxt == unq:
+                            break
+                        unq = nxt
+                    if '://' in unq:
+                        redacted_unq = _redact_urls(unq, allow_percent_decode=False)
+                        if redacted_unq != unq:
+                            out.append(key + '=' + redacted_unq)
+                            pos = seg_end
+                            continue
+            out.append(part)
+            pos = seg_end
+        cursor = frag_end
+        hash_pos = text.find('#', cursor)
+    if cursor < n:
+        out.append(text[cursor:])
+    return ''.join(out)
+
+
+def _redact_auth_headers(text: str) -> str:
+    if ':' not in text or 'authorization' not in text.lower():
+        return text
+    return _AUTH_HEADER_RE.sub(lambda match: match.group(1) + _REDACTED, text)
+
+
 def _strip_residual_controls(text: str) -> str:
     if text.isascii():
         if _BAD_ASCII_CTRL_RE.search(text) is None:
@@ -524,7 +616,7 @@ def _strip_residual_controls(text: str) -> str:
 
 
 def sanitize_text(text: object) -> str:
-    """Linear-time O(N) capping, ANSI stripping, URL credential redaction, and control stripping."""
+    """Linear-time O(N) capping, ANSI stripping, URL/fragment/header redaction, and control stripping."""
     if type(text) is not str:
         raw = str(text)
     else:
@@ -532,6 +624,8 @@ def sanitize_text(text: object) -> str:
     capped = _cap_for_sanitize(raw, MAX_SANITIZE_CHARS)
     stripped = _strip_ansi(capped)
     redacted = _redact_urls(stripped)
+    redacted = _redact_bare_fragments(redacted)
+    redacted = _redact_auth_headers(redacted)
     return _strip_residual_controls(redacted)
 
 
@@ -681,19 +775,27 @@ def _open_dir_chain(
             except FileNotFoundError:
                 if not create:
                     raise ContractError('directory missing') from None
+                created = False
                 try:
                     os.mkdir(part, mode, dir_fd=cur_fd)
+                    created = True
                 except FileExistsError:
                     pass
                 except OSError as exc:
                     raise ContractError(f'cannot create directory: {sanitize_text(exc.strerror or str(exc))}') from exc
-                _sync_dir_fd(cur_fd)
+                if created:
+                    _sync_dir_fd(cur_fd)
                 try:
                     nxt = os.open(part, _DIR_FLAGS, dir_fd=cur_fd)
                 except OSError as exc:
                     raise ContractError(f'unsafe directory component: {sanitize_text(exc.strerror or str(exc))}') from exc
             except OSError as exc:
-                if sys.platform == 'darwin' and idx == 0 and part in _MACOS_OS_ALIAS_NAMES:
+                if (
+                    exc.errno == errno.ELOOP
+                    and sys.platform == 'darwin'
+                    and idx == 0
+                    and part in _MACOS_OS_ALIAS_NAMES
+                ):
                     nxt = _open_macos_root_alias(cur_fd, part, exc)
                 else:
                     raise ContractError(f'unsafe directory component: {sanitize_text(exc.strerror or str(exc))}') from exc
@@ -707,8 +809,6 @@ def _open_dir_chain(
                     smode = stat.S_IMODE(st.st_mode)
                     if (smode & 0o022) != 0 and not (bool(smode & stat.S_ISVTX) and st.st_uid == 0):
                         raise ContractError('unsafe directory permissions')
-                    if create and st.st_uid == euid:
-                        _sync_dir_fd(cur_fd)
             except BaseException:
                 os.close(nxt)
                 raise
@@ -737,12 +837,22 @@ def _open_macos_root_alias(root_fd: int, part: str, original_exc: OSError) -> in
     priv_fd = os.open('private', _DIR_FLAGS, dir_fd=root_fd)
     try:
         pst = os.fstat(priv_fd)
-        if not stat.S_ISDIR(pst.st_mode) or pst.st_uid != 0:
+        pmode = stat.S_IMODE(pst.st_mode)
+        if (
+            not stat.S_ISDIR(pst.st_mode)
+            or pst.st_uid != 0
+            or ((pmode & 0o022) != 0 and not bool(pmode & stat.S_ISVTX))
+        ):
             raise ContractError('untrusted private directory')
         nxt = os.open(part, _DIR_FLAGS, dir_fd=priv_fd)
         try:
             tst = os.fstat(nxt)
-            if not stat.S_ISDIR(tst.st_mode) or tst.st_uid != 0:
+            tmode = stat.S_IMODE(tst.st_mode)
+            if (
+                not stat.S_ISDIR(tst.st_mode)
+                or tst.st_uid != 0
+                or ((tmode & 0o022) != 0 and not bool(tmode & stat.S_ISVTX))
+            ):
                 raise ContractError('untrusted private target directory')
             return nxt
         except BaseException:

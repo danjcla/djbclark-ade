@@ -301,7 +301,7 @@ def test_sanitize_ansi_edge_cases():
         ('\x1b[123', ''),
         ('\x9b123', ''),
         ('\x1b[31 \x1b]0;title\x07ok', 'ok'),
-        ('\x1b/def', 'ef'),
+        ('\x1b/def', '/def'),
         ('\x1b]0;line1\nline2\x07ok', 'ok'),
         ('\x1b]0;line1\nline2\x1b\\ok', 'ok'),
         ('\x1bPline1\nline2\x1b\\ok', 'ok'),
@@ -337,8 +337,13 @@ def test_sanitize_url_redaction_and_preservation():
         (scheme + user + '://@example.test/repo', scheme + '[REDACTED]@example.test/repo'),
         (scheme + user + ':' + secret + '://@example.test/repo', scheme + '[REDACTED]@example.test/repo'),
         (scheme + user + ':' + secret + '/word@example.test/repo', scheme + '[REDACTED]@example.test/repo'),
+        (scheme + 'u:p@s/w@evil.test/x', scheme + '[REDACTED]@evil.test/x'),
+        (scheme + 'u:p@s.com/w@example.com/x', scheme + '[REDACTED]@example.com/x'),
+        (scheme + user + '/SEC1@evil.test/x', scheme + '[REDACTED]@evil.test/x'),
+        (scheme + 'u:p@s/w@evil.test/@alice/repo', scheme + '[REDACTED]@evil.test/@alice/repo'),
         (scheme + user + ':' + 'pa,ss' + '@example.test/repo', scheme + '[REDACTED]@example.test/repo'),
         (scheme + user + ':' + 'pa;ss' + '@example.test/repo', scheme + '[REDACTED]@example.test/repo'),
+        (scheme + 'u:p@s,w@evil.test/x', scheme + '[REDACTED]@evil.test/x'),
         (scheme + 'example.test:08080/@alice/repo', scheme + '[REDACTED]@alice/repo'),
         (scheme + 'example.test:12.34/@alice/repo', scheme + '[REDACTED]@alice/repo'),
         (scheme + '[::1]:08080/@alice/repo', scheme + '[REDACTED]@alice/repo'),
@@ -351,16 +356,34 @@ def test_sanitize_url_redaction_and_preservation():
         (scheme + 'a.test/p?access%5Ftoken=' + secret, scheme + 'a.test/p?access%5Ftoken=[REDACTED]'),
         (scheme + 'a.test/p?access%255Ftoken=' + secret, scheme + 'a.test/p?access%255Ftoken=[REDACTED]'),
         (scheme + 'a.test/p#access_token=' + secret, scheme + 'a.test/p#access_token=[REDACTED]'),
+        (scheme + 'a.test/p#section-2', scheme + 'a.test/p#section-2'),
+        ('#section-2', '#section-2'),
+        ('#id_token=' + secret, '#id_token=[REDACTED]'),
+        ('#access_token=' + secret, '#access_token=[REDACTED]'),
+        ('#access%5Ftoken=' + secret, '#access%5Ftoken=[REDACTED]'),
+        ('#access%255Ftoken=' + secret, '#access%255Ftoken=[REDACTED]'),
+        ('#ok=1&id_token=' + secret + '&page=2', '#ok=1&id_token=[REDACTED]&page=2'),
+        ('#next=https%3A%2F%2F' + user + '%2F' + secret + '%40evil.test%2Fx',
+         '#next=' + scheme + '[REDACTED]@evil.test/x'),
         (scheme + 'a.test/r?next=' + scheme + user + ':' + secret + '@example.test/x&token=' + alt,
          scheme + 'a.test/r?next=' + scheme + '[REDACTED]@example.test/x&token=[REDACTED]'),
         (scheme + 'a.test/r?next=https%3A%2F%2F' + user + '%3A' + secret + '%40example.test%2F%3Ftoken%3D' + alt,
          scheme + 'a.test/r?next=' + scheme + '[REDACTED]@example.test/?token=[REDACTED]'),
+        ('go_' + scheme + user + ':' + secret + '@example.test/x', 'go_' + scheme + '[REDACTED]@example.test/x'),
         (scheme + 'a.test/r?token=' + secret + ',' + scheme + user + ':' + alt + '@example.test/x',
          scheme + 'a.test/r?token=[REDACTED],' + scheme + '[REDACTED]@example.test/x'),
         (scheme + 'a.test/r?token=' + scheme + user + ':' + secret + '@example.test/secretpath&ok=1',
          scheme + 'a.test/r?token=[REDACTED]&ok=1'),
         (scheme + 'a.test/r?token=' + scheme + user + ':' + secret + '@example.test/s,' + scheme + user + ':' + alt + '@example.com/x',
          scheme + 'a.test/r?token=[REDACTED],' + scheme + '[REDACTED]@example.com/x'),
+        (scheme + 'a.test/p#token=' + scheme + user + ':' + secret + '@example.test/s,' + scheme + user + ':' + alt + '@example.com/x',
+         scheme + 'a.test/p#token=[REDACTED],' + scheme + '[REDACTED]@example.com/x'),
+        ('Authorization: ' + 'single_' + 'secret', 'Authorization: [REDACTED]'),
+        ('Authorization: ' + 'ab' + 'c', 'Authorization: [REDACTED]'),
+        ('Authorization: Bearer ' + 'bearer_secret_' + '123456', 'Authorization: [REDACTED]'),
+        ('Authorization: CustomScheme ' + 'csecret' + '123', 'Authorization: [REDACTED]'),
+        ('Proxy-Authorization: CustomScheme ' + 'csecret' + '123', 'Proxy-Authorization: [REDACTED]'),
+        ('proxy-authorization: ' + 'ab' + 'c\nkeep=1', 'proxy-authorization: [REDACTED]\nkeep=1'),
     ]
     for raw, expected in cases:
         assert p.sanitize_text(raw) == expected, raw
@@ -382,8 +405,12 @@ def test_sanitize_linear_benchmarks():
         ('50k esc+spaces', '\x1b' + ' ' * 50_000, 0),
         ('25k esc-space pairs', '\x1b ' * 25_000, 0),
         ('https+30k/+@+10ka', 'https://' + '/' * 30_000 + '@' + 'a' * 10_000, 40_009),
+        ('5950 BEGIN', '-----BEGIN ' * 5950, 65_450),
         ('15k scheme repeats', 'https://' + 'a://' * 15_000, None),
         ('30k commas after nested token', 'https://a.test/r?token=https://b.test/' + ',' * 30_000, None),
+        ('20k /@ repeats', 'https://a@' + '/@' * 20_000, None),
+        ('30k bare frag pairs', '#' + 'a=' * 30_000, None),
+        ('50k auth header', 'Authorization: ' + 'a' * 50_000, len('Authorization: [REDACTED]')),
     ]
     for name, value, expected_len in cases:
         start = time.perf_counter()
@@ -614,7 +641,9 @@ def test_macos_root_alias_validation(monkeypatch):
         ({'link_uid': 501}, [100010]),
         ({'link_target': 'other/var'}, [100010]),
         ({'priv_uid': 501}, [100010, 100011]),
+        ({'priv_mode': stat.S_IFDIR | 0o777}, [100010, 100011]),
         ({'target_uid': 501}, [100010, 100011, 100012]),
+        ({'target_mode': stat.S_IFDIR | 0o775}, [100010, 100011, 100012]),
     ):
         state['closed'].clear()
         backup = dict(state)
@@ -624,6 +653,33 @@ def test_macos_root_alias_validation(monkeypatch):
         assert sorted(state['closed']) == expected_closed, mutation
         state.update(backup)
         state['closed'].clear()
+
+    # Sticky root-owned target directory (e.g., /private/tmp) is accepted.
+    state['target_mode'] = stat.S_IFDIR | 0o1777
+    fd, resolved = p._open_dir_chain('/var/leaf', create=False)
+    assert fd == 100013 and str(resolved) == '/var/leaf'
+    assert sorted(state['closed']) == [100010, 100011, 100012]
+    state['target_mode'] = stat.S_IFDIR | 0o755
+    state['closed'].clear()
+
+    # Non-ELOOP errors (EACCES, ENOTDIR) must fail immediately without calling _open_macos_root_alias.
+    def fail_alias(*_args):
+        raise AssertionError('_open_macos_root_alias must not be called for non-ELOOP errors')
+
+    monkeypatch.setattr(p, '_open_macos_root_alias', fail_alias)
+    for non_loop_err in (errno.EACCES, errno.ENOTDIR):
+        def fake_open_non_loop(name, flags, dir_fd=None, _err=non_loop_err):
+            if name == '/' and dir_fd is None:
+                return 100010
+            if name == 'var' and dir_fd == 100010:
+                raise OSError(_err, 'not eloop')
+            raise OSError(errno.ENOENT, 'missing')
+
+        state['closed'].clear()
+        monkeypatch.setattr(os, 'open', fake_open_non_loop)
+        with pytest.raises(p.ContractError):
+            p._open_dir_chain('/var/leaf', create=False)
+        assert sorted(state['closed']) == [100010]
 
     # Non-zero idx alias (/sub/var) must be rejected.
     def fake_open_nested(name, flags, dir_fd=None):
@@ -635,10 +691,32 @@ def test_macos_root_alias_validation(monkeypatch):
             raise OSError(errno.ELOOP, 'symlink')
         raise OSError(errno.ENOENT, 'missing')
 
+    state['closed'].clear()
     monkeypatch.setattr(os, 'open', fake_open_nested)
     with pytest.raises(p.ContractError):
         p._open_dir_chain('/sub/var', create=False)
     assert sorted(state['closed']) == [100010, 100011]
+
+
+def test_open_dir_chain_syncs_only_on_create(tmp_path, monkeypatch):
+    import os
+    sync_calls = []
+    real_sync = p._sync_dir_fd
+
+    def spy_sync(fd):
+        sync_calls.append(fd)
+        real_sync(fd)
+
+    monkeypatch.setattr(p, '_sync_dir_fd', spy_sync)
+    target = tmp_path / 'new-dir'
+    fd, _ = p._open_dir_chain(target, create=True, mode=0o700, check_owner_perms=True, require_private_leaf=True)
+    os.close(fd)
+    assert len(sync_calls) == 1
+
+    sync_calls.clear()
+    fd, _ = p._open_dir_chain(target, create=True, mode=0o700, check_owner_perms=True, require_private_leaf=True)
+    os.close(fd)
+    assert sync_calls == []
 
 
 def test_git_subprocess_hardening(monkeypatch, tmp_path):
@@ -690,4 +768,3 @@ def test_git_subprocess_hardening(monkeypatch, tmp_path):
     monkeypatch.setattr(p, 'MAX_STDERR_BYTES', 32)
     with pytest.raises(p.ContractError, match='stderr exceeds bound'):
         p.git(tmp_path, 'cat-file', 'blob', 'a' * 40)
-
