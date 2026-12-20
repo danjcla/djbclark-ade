@@ -701,3 +701,447 @@ def test_paseo_set_model_blocks_non_dann_venice_and_strips_env(tmp_path):
 
     logged = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
     assert len(logged) == 2 and all(entry["allow_venice"] is None for entry in logged)
+
+
+# --- Hardening regression tests ---------------------------------------------------------------------------------------
+
+
+def test_read_agent_state_strict_agent_id_home_and_io_guards(tmp_path, monkeypatch):
+    paseo_home = tmp_path / "paseo-home"
+    repo_dir = str(tmp_path / "repo")
+    _write_agent_state(paseo_home, DANN_UUID, cwd=repo_dir, labels={"ade.role": "dann"})
+
+    # Reject traversal, separators, dots, empty/whitespace, controls, surrogates, non-str, non-bool allow_prefix.
+    for bad_id in (
+        "", "   ", ".", "..", f"../{DANN_UUID}", f"a/{DANN_UUID}", f"a\\{DANN_UUID}",
+        f"{DANN_UUID}.", f"{DANN_UUID}\x00", f"{DANN_UUID}\n", f"{DANN_UUID}\x7f",
+        f"{DANN_UUID}\x85", f"{DANN_UUID}\ud800", DANN_UUID.encode("ascii"), 123, None,
+    ):
+        assert vg.read_agent_state(bad_id, paseo_home=paseo_home) == ({}, None), f"accepted {bad_id!r}"
+    assert vg.read_agent_state(DANN_UUID[:8], paseo_home=paseo_home, allow_prefix=1) == ({}, None)
+
+    # Verify HOME / PASEO_HOME fallback strictly when key is absent; fail closed when present-invalid.
+    fake_home = tmp_path / "fake-home"
+    _write_agent_state(fake_home / ".paseo", DANN_UUID, cwd=repo_dir, labels={"ade.role": "dann"})
+    labels, cwd = vg.read_agent_state(DANN_UUID, env={"HOME": str(fake_home)})
+    assert labels == {"ade.role": "dann"} and cwd == repo_dir
+
+    for bad_home in (
+        "", "   ", "relative/home", "~/paseo", str(paseo_home) + "\x00", str(paseo_home) + "\n",
+        str(paseo_home) + "\x1b", str(paseo_home) + "\ud800", str(paseo_home) + "/../paseo-home",
+        str(paseo_home).encode("utf-8"), 42, None,
+    ):
+        assert vg.read_agent_state(DANN_UUID, env={"PASEO_HOME": bad_home, "HOME": str(fake_home)}) == ({}, None)
+        assert vg.read_agent_state(DANN_UUID, env={"HOME": bad_home}) == ({}, None)
+        assert vg.read_agent_state(DANN_UUID, paseo_home=bad_home) == ({}, None) if bad_home is not None else True
+
+    # Absent PASEO_HOME and absent HOME falls back to pwd.getpwuid().pw_dir.
+    if vg.pwd is not None:
+        class _FakePw:
+            pw_dir = str(fake_home)
+        monkeypatch.setattr(vg.pwd, "getpwuid", lambda _uid: _FakePw())
+        labels_pw, _ = vg.read_agent_state(DANN_UUID, env={})
+        assert labels_pw == {"ade.role": "dann"}
+
+    # Non-Mapping env fails closed.
+    assert vg.read_agent_state(DANN_UUID, env=["PASEO_HOME=" + str(paseo_home)]) == ({}, None)
+
+    # Ambiguous UUID prefix fails closed.
+    other_uuid = DANN_UUID[:12] + "0-0000-0000-000000000001"
+    assert vg.UUID_RE.fullmatch(other_uuid)
+    _write_agent_state(paseo_home, other_uuid, cwd=repo_dir, labels={"ade.role": "dann"})
+    assert vg.read_agent_state(DANN_UUID[:10], paseo_home=paseo_home, allow_prefix=True) == ({}, None)
+
+    # Non-regular state file (directory, FIFO, symlink, oversize, invalid UTF-8) fails closed.
+    bad_home = tmp_path / "bad-home"
+    wks = bad_home / "agents" / "wks_bad"
+    wks.mkdir(parents=True)
+    # Symlinked workspace subdir
+    real_sub = tmp_path / "real-sub"
+    real_sub.mkdir()
+    (real_sub / f"{LEAD_UUID}.json").write_text(json.dumps({"labels": {"ade.role": "dann"}, "cwd": repo_dir}), encoding="utf-8")
+    (bad_home / "agents" / "wks_sym").symlink_to(real_sub)
+    assert vg.read_agent_state(LEAD_UUID, paseo_home=bad_home) == ({}, None)
+
+    # Symlinked state file
+    (wks / f"{WORKER_UUID}.json").symlink_to(real_sub / f"{LEAD_UUID}.json")
+    assert vg.read_agent_state(WORKER_UUID, paseo_home=bad_home) == ({}, None)
+
+    # Directory named <uuid>.json
+    dir_id = "11111111-1111-1111-1111-111111111111"
+    (wks / f"{dir_id}.json").mkdir()
+    assert vg.read_agent_state(dir_id, paseo_home=bad_home) == ({}, None)
+
+    # FIFO named <uuid>.json
+    fifo_id = "22222222-2222-2222-2222-222222222222"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(wks / f"{fifo_id}.json")
+        assert vg.read_agent_state(fifo_id, paseo_home=bad_home) == ({}, None)
+
+    # Oversized state file (> MAX_STATE_FILE_BYTES)
+    big_id = "33333333-3333-3333-3333-333333333333"
+    (wks / f"{big_id}.json").write_bytes(b" " * (vg.MAX_STATE_FILE_BYTES + 1))
+    assert vg.read_agent_state(big_id, paseo_home=bad_home) == ({}, None)
+
+    # Invalid UTF-8 bytes
+    utf_id = "44444444-4444-4444-4444-444444444444"
+    (wks / f"{utf_id}.json").write_bytes(b"\xff\xfe")
+    assert vg.read_agent_state(utf_id, paseo_home=bad_home) == ({}, None)
+
+    # Oversize read race (st_size <= cap but read returns cap + 1 bytes)
+    race_id = "55555555-5555-5555-5555-555555555555"
+    race_path = wks / f"{race_id}.json"
+    race_path.write_text("{}", encoding="utf-8")
+    real_read = os.read
+
+    def _oversize_read(fd, n):
+        return b"a" * n if n > 100 else real_read(fd, n)
+
+    monkeypatch.setattr(os, "read", _oversize_read)
+    assert vg.read_agent_state(race_id, paseo_home=bad_home) == ({}, None)
+
+
+def test_open_dir_nofollow_macos_root_symlink_guard(monkeypatch):
+    import errno as _errno
+
+    monkeypatch.setattr(vg.sys, "platform", "darwin")
+    real_open = os.open
+    real_stat = os.stat
+    real_fstat = os.fstat
+    real_readlink = os.readlink
+    real_close = os.close
+
+    class _FakeStat:
+        def __init__(self, st_mode, st_uid=0):
+            self.st_mode = st_mode
+            self.st_uid = st_uid
+
+    def _run_case(link_target, link_uid=0, priv_mode=0o755, priv_uid=0, tgt_mode=0o1777, tgt_uid=0, path="/tmp/ok"):
+        fds = {10: "root", 11: "private", 12: "target", 13: "ok"}
+        closed = []
+
+        def fake_open(p, flags, mode=0o777, *, dir_fd=None):
+            if p == "/" and dir_fd is None:
+                return 10
+            if dir_fd == 10 and p == "tmp":
+                raise OSError(_errno.ELOOP, "loop")
+            if dir_fd == 10 and p == "private":
+                return 11
+            if dir_fd == 11 and p == "tmp":
+                return 12
+            if dir_fd == 12 and p == "ok":
+                return 13
+            if dir_fd == 13 and p == "sub":
+                raise OSError(_errno.ELOOP, "non-root loop")
+            return real_open(p, flags, mode, dir_fd=dir_fd)
+
+        def fake_stat(p, *, dir_fd=None, follow_symlinks=True):
+            if dir_fd == 10 and p == "tmp" and not follow_symlinks:
+                return _FakeStat(stat.S_IFLNK | 0o777, link_uid)
+            return real_stat(p, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        def fake_fstat(fd):
+            if fd == 10:
+                return _FakeStat(stat.S_IFDIR | 0o755, 0)
+            if fd == 11:
+                return _FakeStat(stat.S_IFDIR | priv_mode, priv_uid)
+            if fd == 12:
+                return _FakeStat(stat.S_IFDIR | tgt_mode, tgt_uid)
+            if fd == 13:
+                return _FakeStat(stat.S_IFDIR | 0o755, 0)
+            return real_fstat(fd)
+
+        def fake_readlink(p, *, dir_fd=None):
+            if dir_fd == 10 and p == "tmp":
+                return link_target
+            return real_readlink(p, dir_fd=dir_fd)
+
+        def fake_close(fd):
+            if fd in fds:
+                closed.append(fd)
+                return
+            real_close(fd)
+
+        monkeypatch.setattr(os, "open", fake_open)
+        monkeypatch.setattr(os, "stat", fake_stat)
+        monkeypatch.setattr(os, "fstat", fake_fstat)
+        monkeypatch.setattr(os, "readlink", fake_readlink)
+        monkeypatch.setattr(os, "close", fake_close)
+        return vg._open_dir_nofollow(path)
+
+    assert _run_case("private/tmp") == 13
+    assert _run_case("/private/tmp") == 13
+    assert _run_case("/evil/tmp") is None
+    assert _run_case("private/tmp", link_uid=501) is None
+    assert _run_case("private/tmp", priv_uid=501) is None
+    assert _run_case("private/tmp", priv_mode=0o777) is None
+    assert _run_case("private/tmp", tgt_uid=501) is None
+    assert _run_case("private/tmp", tgt_mode=0o775) is None
+    assert _run_case("private/tmp", path="/tmp/ok/sub") is None
+
+
+def test_read_agent_state_strict_json_guards(tmp_path):
+    paseo_home = tmp_path / "paseo"
+    wks = paseo_home / "agents" / "wks_json"
+    wks.mkdir(parents=True)
+
+    def _check_raw(raw_text: str):
+        p = wks / f"{DANN_UUID}.json"
+        p.write_text(raw_text, encoding="utf-8")
+        return vg.read_agent_state(DANN_UUID, paseo_home=paseo_home)
+
+    bad_docs = [
+        '{"labels": {}, "labels": {"ade.role": "dann"}}',
+        '{"x": NaN}',
+        '{"x": Infinity}',
+        '{"x": -Infinity}',
+        '{"x": 1e309}',
+        '{"x": -1e309}',
+        "[" * 129 + "]" * 129,
+        "[" + "0," * 100_000 + "0]",
+        '{"n": ' + "1" + "0" * 4301 + "}",
+        '{"s": "\\ud800"}',
+        '{"s": "\\udc00"}',
+        '{"s": "\\ud800\\u0041"}',
+        '["not", "a", "dict"]',
+    ]
+    for doc in bad_docs:
+        assert _check_raw(doc) == ({}, None), f"unexpectedly accepted JSON: {doc[:60]!r}"
+
+    # Valid surrogate pair succeeds; non-dict labels / control-char cwd are discarded cleanly.
+    ok_doc = '{"emoji": "\\ud83d\\ude00", "labels": "bad", "cwd": "/tmp/bad\\u0007"}'
+    assert _check_raw(ok_doc) == ({}, None)
+    # Valid dict labels preserved
+    assert _check_raw('{"emoji": "\\ud83d\\ude00", "labels": {"ade.role": "dann"}, "cwd": "/ok"}') == (
+        {"ade.role": "dann"}, "/ok",
+    )
+
+
+def test_remote_url_git_repo_and_bounded_subprocess_guards(tmp_path, monkeypatch):
+    cred_pw = "s3" + "cr3t" + "pw"
+    assert vg._repo_name_from_remote(f"https://alice:{cred_pw}@example.com/org/techno-euphora.GIT?ref=a/b#c/d") == "techno-euphora"
+    assert vg._repo_name_from_remote("git@example.com:org/my-repo.git\r\n") == "my-repo"
+    assert vg._repo_name_from_remote("ssh://git@example.com:22/org/my-repo/") == "my-repo"
+    assert vg._repo_name_from_remote("file:///srv/git/my-repo.git") == "my-repo"
+    for bad_url in (
+        "", "   ", f"https://alice:{cred_pw}@example.com", f"alice:{cred_pw}@example.com",
+        "https://example.com/org/repo\x00", "https://example.com/org/repo\x1b[31m",
+        "https://example.com/org/a\nb", "https://example.com/org/..", b"https://example.com/org/repo",
+    ):
+        assert vg._repo_name_from_remote(bad_url) is None
+
+    # git_repo_of input guards
+    for bad_cwd in (
+        None, "", "   ", " /tmp ", "/tmp/bad\x00", "/tmp/bad\x1b", "/tmp/bad\ud800",
+        "~no_such_ade_user_xyz/repo", b"/tmp", bytearray(b"/tmp"), memoryview(b"/tmp"), 123,
+    ):
+        assert vg.git_repo_of(bad_cwd) is None
+
+    # Symlink loop (RuntimeError and real filesystem loop)
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    assert vg.git_repo_of(str(loop_a)) is None
+
+    def _raise_loop(*_a, **_kw):
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(os.path, "realpath", _raise_loop)
+    assert vg.git_repo_of(str(tmp_path)) is None
+    monkeypatch.undo()
+
+    # Worktree-style .git file vs malicious .git entries
+    real_repo = _init_git_repo(tmp_path / "real-repo", origin_url="https://example.com/org/techno-euphora.git")
+    wt_dir = tmp_path / "wt-dir"
+    wt_dir.mkdir()
+    (wt_dir / ".git").write_text(f"gitdir: {real_repo / '.git'}\n", encoding="utf-8")
+    assert vg.git_repo_of(str(wt_dir)) == "techno-euphora"
+
+    big_git = tmp_path / "big-git"
+    big_git.mkdir()
+    (big_git / ".git").write_text("gitdir: " + "a" * (vg._MAX_GIT_FILE_BYTES + 10), encoding="utf-8")
+    assert vg.git_repo_of(str(big_git)) is None
+
+    sym_git = tmp_path / "sym-git"
+    sym_git.mkdir()
+    (sym_git / ".git").symlink_to(real_repo / ".git")
+    assert vg.git_repo_of(str(sym_git)) is None
+
+    if hasattr(os, "mkfifo"):
+        fifo_git = tmp_path / "fifo-git"
+        fifo_git.mkdir()
+        os.mkfifo(fifo_git / ".git")
+        assert vg.git_repo_of(str(fifo_git)) is None
+
+    # _run_bounded timeout/size/argv validation & reaping
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    for bad_timeout in (True, False, 0, -1, float("nan"), float("inf"), 10**400, "1"):
+        assert vg._run_bounded([sys.executable, "-c", "print('ok')"], env=env, timeout=bad_timeout) is None
+    assert vg._run_bounded([sys.executable, "-c", "print('ok')"], env=env, max_bytes=0) is None
+    assert vg._run_bounded([sys.executable, "-c", "print('ok')"], env=env, max_bytes=True) is None
+    assert vg._run_bounded("echo hi", env=env) is None
+    assert vg._run_bounded([b"echo"], env=env) is None
+    assert vg._run_bounded(["echo\x00hi"], env=env) is None
+
+    # Timeout kills child cleanly
+    assert vg._run_bounded([sys.executable, "-c", "import time; time.sleep(5)"], env=env, timeout=0.15) is None
+    # Oversize output kills child cleanly
+    assert vg._run_bounded([sys.executable, "-c", "print('x' * 5000)"], env=env, max_bytes=256) is None
+    # Invalid UTF-8 decoded with errors="replace"
+    res = vg._run_bounded([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\xff\\n')"], env=env)
+    assert res is not None and res[0] == 0 and "\ufffd" in res[1]
+
+
+def test_primitive_type_and_validation_guards(tmp_path):
+    class _StrSub(str):
+        pass
+
+    # Venice detection stays fail-closed (True) on ANSI/control obfuscation and rejects non-str.
+    assert vg.is_venice_target("pi/\x1b[31mvenice/gpt") is True
+    assert vg.is_venice_target("pi", "\x00venice/gpt") is True
+    assert vg.is_venice_target(b"pi/venice/gpt") is False
+    assert vg.is_venice_target(bytearray(b"pi/venice/gpt")) is False
+    assert vg.is_venice_target(memoryview(b"pi/venice/gpt")) is False
+    assert vg.is_venice_target(_StrSub("pi/venice/gpt")) is False
+
+    # Exemption checks fail closed on non-str, control chars, option spoofing, and Mapping/bytes sequences.
+    assert vg.is_dann_role(_StrSub("dann")) is False
+    assert vg.is_dann_role("dann\x00") is False
+    assert vg.is_dann_role("dann\x1b[0m") is False
+    assert vg.labels_dann_role({"ade.role": "dann\x1b[31m"}) is None
+    assert vg._short_hostname("-dann") == ""
+    assert vg._short_hostname("dann\x00.example.com") == ""
+    assert vg._short_hostname("dann evil") == ""
+    assert vg._current_username("-dann") == ""
+    assert vg._current_username("dann\n") == ""
+    assert vg.is_venice_operator_approved({vg.ALLOW_VENICE_ENV: 1}) is False
+    assert vg.is_venice_operator_approved({vg.ALLOW_VENICE_ENV: "1\x00"}) is False
+    assert vg.is_venice_operator_approved({vg.ALLOW_VENICE_ENV: "1\n"}) is False
+    assert vg.is_venice_operator_approved({vg.ALLOW_VENICE_ENV: _StrSub("1")}) is False
+
+    assert vg.is_dann_agent(roles="dann", host="bigmac", user="alice") == (False, None)
+    assert vg.is_dann_agent(cwds="/tmp/techno-euphora", host="bigmac", user="alice") == (False, None)
+    assert vg.is_dann_agent(agent_ids={DANN_UUID: 1}, host="bigmac", user="alice") == (False, None)
+    assert vg.is_dann_agent(allow_agent_prefix=1, host="dann", user="alice") == (False, None)
+    assert vg.is_dann_agent(env=[], host="dann", user="alice") == (False, None)
+
+    # is_paseo_shim guards
+    assert vg.is_paseo_shim(b"paseo") is False
+    assert vg.is_paseo_shim("-paseo") is False
+    assert vg.is_paseo_shim("paseo\x00") is False
+    assert vg.is_paseo_shim(str(PASEO_SHIM), env=[]) is False
+    sym_shim = tmp_path / "paseo-link"
+    sym_shim.symlink_to(PASEO_SHIM)
+    assert vg.is_paseo_shim(sym_shim) is True
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "paseo-fifo"
+        os.mkfifo(fifo)
+        assert vg.is_paseo_shim(fifo) is False
+
+    # inspect_paseo_argv / _skip_global_opts guards
+    assert vg.inspect_paseo_argv("run --provider pi/venice/x").parse_error is not None
+    assert vg.inspect_paseo_argv(b"run").parse_error is not None
+    assert vg.inspect_paseo_argv({"run": 1}).parse_error is not None
+    assert vg._skip_global_opts(["--home", str(tmp_path)], -1, paseo_home=None, has_remote_host=False) == (0, None, False, False)
+    r_ctl = vg.inspect_paseo_argv(["run", "--provider", "pi/venice/x\x00", "-qe\x00ADE_ALLOW_VENICE=1"])
+    assert r_ctl.verb == "run"
+    assert r_ctl.parse_error is not None
+    assert vg.is_venice_target(r_ctl.provider_spec, r_ctl.model_spec) is True
+    assert r_ctl.forbidden_env_keys == ("ADE_ALLOW_VENICE",)
+    # Refusal message sanitizes URL credentials in provider_spec
+    pw = "p4" + "ss" + "w0rd"
+    ok, msg = vg.check_venice_launch(f"pi/venice/https://alice:{pw}@example.com/m", env={}, host="bigmac", user="alice")
+    assert not ok and pw not in msg and "[REDACTED]" in msg
+
+
+def test_sanitizer_vectors_idempotency_and_50k_benchmarks():
+    import time
+
+    pw1 = "s3" + "cr3t" + "01"
+    pw2 = "p4" + "ss" + "02"
+    tok = "t0" + "k3n" + "99"
+    basic_val = "Basic " + "dXNl" + "cjpwYXNz"
+    bearer_val = "Bearer " + "eyJ" + "abc123"
+    pem_hdr = ("-" * 5) + "BEGIN " + "PRIVATE KEY" + ("-" * 5)
+    pem_end = ("-" * 5) + "END " + "PRIVATE KEY" + ("-" * 5)
+    id_k = "id_" + "token"
+    ac_k = "access_" + "token"
+
+    cases = [
+        (f"https://alice:{pw1}@example.com/p", "https://[REDACTED]@example.com/p"),
+        (f"https://a.example.com,https://alice:{pw1}@b.example.com", "https://a.example.com,https://[REDACTED]@b.example.com"),
+        (f"https://u1:{pw1}@a.example.com,https://u2:{pw2}@b.example.com", "https://[REDACTED]@a.example.com,https://[REDACTED]@b.example.com"),
+        (f"https://u1:{pw1}@a.example.com;https://u2:{pw2}@b.example.com", "https://[REDACTED]@a.example.com;https://[REDACTED]@b.example.com"),
+        ("https://s/w@evil.test", "https://[REDACTED]@evil.test"),
+        ("https://s.com/w@evil.test", "https://[REDACTED]@evil.test"),
+        (f"https://alice/{pw1}@evil.test/repo", "https://[REDACTED]@evil.test/repo"),
+        ("https://alice.bob:0080/@evil.test/repo", "https://[REDACTED]@evil.test/repo"),
+        ("https://alice:0/@evil.test/repo", "https://[REDACTED]@evil.test/repo"),
+        (f"https://example.com/go_https://u:{pw1}@evil.test", "https://example.com/go_https://[REDACTED]@evil.test"),
+        (f"https://example.com/nested/https://u:{pw1}@evil.test/x", "https://example.com/nested/https://[REDACTED]@evil.test/x"),
+        (f"https://example.com/?next=https%3A%2F%2Fu%3A{pw1}%40evil.test", "https://example.com/?next=https://[REDACTED]@evil.test"),
+        (f"https://example.com/?next=https%253A%252F%252Fu%253A{pw1}%2540evil.test", "https://example.com/?next=https://[REDACTED]@evil.test"),
+        (f"https://example.com/?a=1;https://u:{pw1}@evil.test", "https://example.com/?a=1;https://[REDACTED]@evil.test"),
+        (f"https://example.com/?a=1&https://u:{pw1}@evil.test?token={tok}", "https://example.com/?a=1&https://[REDACTED]@evil.test?token=[REDACTED]"),
+        (f"foo#{id_k}={tok}", f"foo#{id_k}=[REDACTED]"),
+        (f"#{ac_k}={tok}", f"#{ac_k}=[REDACTED]"),
+        (f"?{ac_k}={tok}&page=2", f"?{ac_k}=[REDACTED]&page=2"),
+        (f"?{ac_k}=[REDACTED]#section-2", f"?{ac_k}=[REDACTED]#section-2"),
+        (f"#{id_k}=[REDACTED]{tok}", f"#{id_k}=[REDACTED]"),
+        (f"foo%23{id_k}%3D{tok}", f"foo#{id_k}=[REDACTED]"),
+        ("http://[::1]:8080/@alice/repo", "http://[::1]:8080/@alice/repo"),
+        ("http://intranet:8080/@alice/repo", "http://intranet:8080/@alice/repo"),
+        ("@alice/repo", "@alice/repo"),
+        ("#section-2", "#section-2"),
+        ("?page=2&sort=asc", "?page=2&sort=asc"),
+        ("Authorization: " + basic_val, "Authorization: [REDACTED]"),
+        ("Proxy-Authorization: " + bearer_val, "Proxy-Authorization: [REDACTED]"),
+        ("Authorization: CustomScheme " + tok, "Authorization: [REDACTED]"),
+        ("Authorization: xyz", "Authorization: [REDACTED]"),
+        ("Proxy-Authorization: abc", "Proxy-Authorization: [REDACTED]"),
+        (f"Authorization: [REDACTED]{tok}", "Authorization: [REDACTED]"),
+        (f"pre {pem_hdr} body {pem_end} post", "pre [REDACTED-PEM] post"),
+        (f"pre {pem_hdr} trailing-secret", "pre [REDACTED-PEM]"),
+        ("\x1b/def", "/def"),
+        ("\x1b7ok\x1b!b", "ok"),
+        ("\x1b[31mhi\x1b[0m", "hi"),
+        ("\x1b[1;2\x1b[31mhi", "hi"),
+        ("\x9b31;1mhi\x9b1;2", "hi"),
+        ("\x1b]0;line1\nline2\x1b\\after", "after"),
+        ("\x9d0;line1\nline2\x9cafter", "after"),
+        ("\x1bP1$qline1\nline2\x1b\\ok", "ok"),
+        ("\x90line1\nline2\x9cok", "ok"),
+        ("\x1bXabc\nxyz\x1b\\1", "1"),
+        ("\x1b^abc\nxyz\x1b\\2", "2"),
+        ("\x1b_abc\nxyz\x1b\\3", "3"),
+        ("a\x00b\x7fc\x85d\ud800e", "abcde"),
+    ]
+    for raw, expected in cases:
+        got = vg._sanitize_text(raw)
+        assert got == expected, f"sanitize({raw!r}) = {got!r}, expected {expected!r}"
+        assert vg._sanitize_text(got) == got, f"not idempotent on {got!r}"
+
+    # Verify secret never survives in comma-in-password or cred+cred without second scheme
+    assert pw1 not in vg._sanitize_text(f"https://alice:a,{pw1}@example.com/p")
+    assert pw2 not in vg._sanitize_text(f"https://u1:{pw1}@a.example.com,u2:{pw2}@b.example.com")
+    assert pw1 not in vg._sanitize_text(f"https://alice:http://{pw1}@example.com/p")
+
+    # 50k adversarial benchmarks stay under 0.1s each.
+    benches = {
+        "5950_pem_begin": ("-" * 5 + "BEGIN ") * 5950,
+        "50k_query_kv": "https://example.com/?" + "k=v&" * 12500,
+        "50k_csi_trunc": "\x1b[1;2;3" * 7150,
+        "50k_trailing_parens": "https://example.com/" + ")" * 50000,
+        "50k_nested_urls": "https://a.example.com/" * 2500,
+        "50k_auth_hdrs": "Authorization: x " * 3000,
+    }
+    for name, payload in benches.items():
+        t0 = time.perf_counter()
+        vg._sanitize_text(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"benchmark {name} took {elapsed:.3f}s (>= 0.1s)"
+
+    t0 = time.perf_counter()
+    vg._strict_json_loads("[" + "1," * 24_999 + "1]")
+    assert (time.perf_counter() - t0) < 0.1
