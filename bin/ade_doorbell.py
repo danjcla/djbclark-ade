@@ -44,7 +44,12 @@ VALID_ORIGIN_TRANSPORTS = frozenset({"local", "cloud", "nats", "holepunch", "git
 NON_STEERABLE_PROVIDER_PREFIXES = ("antigravity", "hermes")
 DEFAULT_SENSITIVE_IDS: tuple[str, ...] = ()
 DEFAULT_SENSITIVE_PATTERNS: tuple[str, ...] = (
-    "injection", "triage", "review-pr", "pr-review", "adversary",
+    "injection",
+    r"\b(?:pr|prs|issue|issues|external|untrusted)[-_ ]triage\b",
+    r"\btriage[-_ ](?:pr|prs|issue|issues)\b",
+    "review-pr",
+    "pr-review",
+    "adversary",
 )
 MAX_SENSITIVE_PATTERNS = 64
 MAX_SENSITIVE_TITLE = 256
