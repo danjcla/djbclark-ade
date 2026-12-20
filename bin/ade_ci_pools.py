@@ -23,11 +23,17 @@ ACTIVE = {"queued", "in_progress", "waiting", "pending", "requested"}
 PAGE_SIZE = 100
 RUN_FIELDS = ("id", "status", "path", "event", "updated_at", "run_attempt", "head_branch", "created_at")
 SHA = re.compile(r"[0-9a-f]{40}")
+MIRROR_SECRET = "GITHUB_TOKEN_DANJCLA_CI_MIRROR"
+SECRET_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 NAME = re.compile(r"[a-zA-Z0-9_.-]+")
 
 
 class CommandError(Exception):
     """External command failed. Raw subprocess output can contain credentials."""
+
+
+class NotFound(CommandError):
+    pass
 
 
 class BudgetExhausted(CommandError):
@@ -57,7 +63,12 @@ class GitHub:
             raise BudgetExhausted("GitHub API call budget reached")
         self.budget -= 1
         self.calls += 1
-        return json.loads(run([self.binary, "api", "--hostname", "github.com", endpoint]).stdout)
+        result = run([self.binary, "api", "--hostname", "github.com", endpoint], codes=(0, 1))
+        if result.returncode:
+            if re.fullmatch(r"gh: [^\r\n]+ \(HTTP 404\)\s*", result.stderr):
+                raise NotFound("GitHub API returned HTTP 404")
+            raise CommandError("GitHub API request failed")
+        return json.loads(result.stdout)
 
     def check_quota(self):
         remaining = self.request("rate_limit")["resources"]["core"]["remaining"]
@@ -209,6 +220,8 @@ def record_run(workflow, active, snapshot):
 
 
 def queue_run(entry, run_id, now, workflow=None):
+    if run_id in entry.get("deleted", {}):
+        return
     if workflow is not None:
         attempt = workflow.get("run_attempt") or 1
         if workflow["status"] == "completed" and f"{run_id}/{attempt}" in entry.get("completed", {}):
@@ -216,15 +229,25 @@ def queue_run(entry, run_id, now, workflow=None):
             return
         workflow = {key: workflow.get(key) for key in RUN_FIELDS}
     pending = entry.setdefault("pending_runs", {})
-    pending.setdefault(run_id, {"queued_at": iso(now), "workflow": workflow})
+    task = pending.setdefault(run_id, {"queued_at": iso(now), "workflow": workflow})
+    previous = task["workflow"]
+    if workflow is not None and (previous is None or
+            (workflow.get("run_attempt") or 1) > (previous.get("run_attempt") or 1)):
+        task["workflow"] = workflow
 
 
-def list_runs(gh, repo, entry, now, initial, snapshot):
+def list_runs(gh, repo, entry, now, initial, overlap, rerun_lookback, snapshot):
     active = entry.setdefault("active", {})
     start = stamp(entry.get("discovered_at"))
     if start is None:
         start = (stamp(entry.get("complete_at")) or stamp(entry["first_poll_at"]) - initial) - initial
-    scan = entry.setdefault("scan", {"start": iso(start), "end": iso(min(now, start + 2 * initial)), "page": 1})
+        lower = start
+    else:
+        # Created-at listing is also how we rediscover recently completed reruns.
+        lower = start - (max(overlap, rerun_lookback) if entry.get("completed") else overlap)
+    target = iso(min(now, start + 2 * initial))
+    scan = entry.setdefault("scan", {"start": iso(lower), "end": target, "page": 1})
+    scan.setdefault("target", scan["end"])
     while True:
         params = urlencode({"created": f"{scan['start']}..{scan['end']}", "per_page": PAGE_SIZE,
                             "page": scan["page"]})
@@ -240,12 +263,17 @@ def list_runs(gh, repo, entry, now, initial, snapshot):
             continue
         rows = result["workflow_runs"]
         for workflow in rows:
-            queue_run(entry, str(workflow["id"]), now, workflow)
-            record_run(workflow, active, snapshot)
+            run_id = str(workflow["id"])
+            if run_id not in entry.get("deleted", {}):
+                queue_run(entry, run_id, now, workflow)
+                record_run(workflow, active, snapshot)
         if len(rows) < PAGE_SIZE or result["total_count"] <= scan["page"] * PAGE_SIZE:
-            entry["discovered_at"] = scan["end"]
-            del entry["scan"]
-            break
+            entry["discovered_at"] = max(entry.get("discovered_at", ""), scan["end"])
+            if scan["end"] == scan["target"]:
+                del entry["scan"]
+                break
+            scan.update(start=scan["end"], end=scan["target"], page=1)
+            continue
         scan["page"] += 1
     # Active runs can age out of the creation window before they finish.
     for run_id in active:
@@ -327,6 +355,11 @@ def sample(config, directory):
         recorded_ids = set(jobs)
         snapshots_by_repo = {}
         errors = []
+        deleted_runs = 0
+        overlap = timedelta(minutes=settings.get("discovery_overlap_minutes", 10))
+        rerun_lookback = timedelta(minutes=settings.get("rerun_lookback_minutes", 75))
+        if min(overlap, rerun_lookback) < timedelta(0):
+            raise ValueError("discovery overlap and rerun lookback must be nonnegative")
         initial = timedelta(minutes=settings["initial_lookback_minutes"])
         if initial <= timedelta(0):
             raise ValueError("initial_lookback_minutes must be positive")
@@ -341,7 +374,7 @@ def sample(config, directory):
             # Reserve exactly one run-list call per remaining repository.
             gh.floor = len(batch) - index - 1
             try:
-                list_runs(gh, repo, entry, now, initial, snapshot)
+                list_runs(gh, repo, entry, now, initial, overlap, rerun_lookback, snapshot)
             except BudgetExhausted:
                 budget_limited = True
             except CommandError as exc:
@@ -358,6 +391,11 @@ def sample(config, directory):
             cutoff = stamp(entry["first_poll_at"]) - initial
             try:
                 collect_run(gh, pool, repo, str(run_id), entry, cutoff, snapshot, jobs)
+            except NotFound:
+                entry["pending_runs"].pop(str(run_id), None)
+                entry.get("active", {}).pop(str(run_id), None)
+                entry.setdefault("deleted", {})[str(run_id)] = iso(now)
+                deleted_runs += 1
             except BudgetExhausted:
                 budget_limited = True
                 break
@@ -372,9 +410,9 @@ def sample(config, directory):
             ):
                 entry["complete_at"] = entry["discovered_at"]
                 snapshot["complete"] = entry["discovered_at"] >= entry.get("probe_target", entry["discovered_at"])
-                expiry = iso(through - 2 * initial)
-                entry["completed"] = {key: when for key, when in entry.get("completed", {}).items()
-                                      if when >= expiry}
+                expiry = iso(through - max(2 * initial, overlap, rerun_lookback))
+                for field in ("completed", "deleted"):
+                    entry[field] = {key: when for key, when in entry.get(field, {}).items() if when >= expiry}
             if snapshot["probed"] or snapshot["complete"] or snapshot["jobs"] or snapshot["runs"]:
                 snapshot["at"] = utcnow().isoformat()
                 snapshot["runs"] = list({run["id"]: run for run in snapshot["runs"]}.values())
@@ -382,14 +420,14 @@ def sample(config, directory):
         record = {"at": now.isoformat(), "api_calls": gh.calls,
                   "expected_repos": {pool: len(repos) for pool, repos in inventory.items()},
                   "rotation": len(planned) < len(candidates), "budget_limited": budget_limited,
-                  "sweep_runs": sweep_runs, "repos": snapshots, "errors": errors}
+                  "sweep_runs": sweep_runs, "repos": snapshots, "errors": errors, "deleted_runs": deleted_runs}
         samples_path = directory / "samples.jsonl"
         new_jobs = [row for key, row in jobs.items() if key not in recorded_ids]
         append_rows(jobs_path, new_jobs)
         append_rows(samples_path, [record])
         atomic_lines(cursor_path, [cursor])
     print(f"Recorded {len(new_jobs)} new jobs, {len(snapshots)}/{len(candidates)} repositories, "
-          f"{len(errors)} API errors")
+          f"{len(errors)} API errors, {deleted_runs} deleted runs")
     print(f"Repository sweep: up to {batch_size} per run, {sweep_runs} runs at normal quota; "
           f"{gh.calls} API calls" + ("; API budget limited coverage" if budget_limited else ""))
     for pool, repos in inventory.items():
@@ -542,6 +580,7 @@ def build_report(config, jobs, samples, since, now):
     suffix = f" ({', '.join(reasons)})" if reasons else ""
     verdict += f" frdminc coverage: {complete}/{expected} repositories fully sampled in the window{suffix}."
     return {"since": iso(since), "through": iso(now), "pools": pools, "thresholds": thresholds,
+            "deleted_runs": sum(row.get("deleted_runs", 0) for row in samples),
             "plan_limits": PLAN_LIMITS, "plan_limits_source": LIMITS_URL, "verdict": verdict}
 
 
@@ -580,12 +619,29 @@ def report(config, directory, days, as_json):
         for repo, item in metrics_data["repos"].items():
             if item["jobs"] or item["worst_snapshots"] or item["peak_hosted"]:
                 print_metrics(f"  {repo}", item)
+    print(f"Deleted runs skipped: {data['deleted_runs']}")
     print("GitHub standard hosted jobs")
     for plan, limit in PLAN_LIMITS.items():
         print(f"  {plan:12} {limit:3}")
     print(LIMITS_URL)
     print(f"Is frdminc capacity still a significant bottleneck? {data['verdict']}")
     return 0
+
+
+def broker_push(secret_name, args=(), *, env=None, timeout=45):
+    binary = os.environ.get("ADE_CI_POOLS_SECRETSPEC", "sudo-secretspec")
+    child_env = dict(os.environ if env is None else env)
+    child_env.pop(secret_name, None)
+    child_env.pop("ADE_CI_PUSH_TOKEN", None)
+    return run([binary, "run", "--reason", "authorize CI mirror push", "--",
+                str(ROOT / "bin/ade-ci-pools"), "--broker-push", secret_name, *args],
+               env=child_env, timeout=timeout)
+
+
+def push_environment(env, owner):
+    return {**env, "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": os.devnull,
+            "GIT_ASKPASS": str(ROOT / "bin/ade-ci-pools"), "GIT_TERMINAL_PROMPT": "0", "ADE_CI_PUSH_USER": owner}
 
 
 class GitMirror:
@@ -628,19 +684,22 @@ class GitMirror:
         result = self.git("ls-remote", "--exit-code", "--refs", url, ref, codes=(0, 2))
         return result.returncode == 2
 
-    def push(self, url, ref, sha, env, *, observed=None):
+    def push(self, url, ref, sha, env, *, secret_name=None, observed=None):
         # A deletion requires compare-and-swap against the inspected tip.
         # Ordinary updates have no lease or force and obey Git's fast-forward check.
         lease = [f"--force-with-lease={ref}:{observed}"] if observed else []
-        push_env = {**env, "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-                    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath",
-                    "GIT_CONFIG_VALUE_0": os.devnull}
+        push_env = push_environment(env, env["ADE_CI_PUSH_USER"])
         push_env.pop("GIT_CONFIG_PARAMETERS", None)
-        self.git("-c", "credential.helper=", "-c", "http.followRedirects=false",
-                 "push", "--porcelain", *lease, url, f"{sha}:{ref}", env=push_env, timeout=180)
+        args = ["-c", "credential.helper=", "-c", "http.followRedirects=false",
+                "push", "--porcelain", *lease, url, f"{sha}:{ref}"]
+        if secret_name is not None:
+            broker_push(secret_name, [env["ADE_CI_PUSH_USER"], self.binary, "-C", str(self.path), *args],
+                        env=push_env, timeout=180)
+        else:
+            self.git(*args, env=push_env, timeout=180)
 
 
-def sync_repo(mirror, upstream_url, fork_url, state, env=None):
+def sync_repo(mirror, upstream_url, fork_url, state, env=None, *, secret_name=None):
     default, upstream = mirror.fetch(upstream_url, "upstream")
     fork_default, fork = mirror.fetch(fork_url, "fork")
     previously_seen = set(state.get("upstream_refs", []))
@@ -669,7 +728,7 @@ def sync_repo(mirror, upstream_url, fork_url, state, env=None):
         action = "fast-forward" if old else "create"
         try:
             if env is not None:
-                mirror.push(fork_url, ref, new, env)
+                mirror.push(fork_url, ref, new, env, secret_name=secret_name)
                 last_synced[ref] = new
                 updates[ref.removeprefix("refs/heads/")] = new
             counts[action] += 1
@@ -693,7 +752,7 @@ def sync_repo(mirror, upstream_url, fork_url, state, env=None):
                     print(f"  skip recreated upstream ref {ref}")
                     failed = True
                     continue
-                mirror.push(fork_url, ref, "", env, observed=old)
+                mirror.push(fork_url, ref, "", env, secret_name=secret_name, observed=old)
                 last_synced.pop(ref, None)
             counts["delete"] += 1
         except CommandError as exc:
@@ -726,17 +785,31 @@ def sync_forks(config, directory, cache, apply):
         raise CommandError("invalid configured repository or account name")
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     env = None
+    secret_name = None
     state_path = directory / "sync.json"
     with lock(directory, "sync.lock"):
         state = load_json(state_path, {"repos": {}})
         started = utcnow()
         if apply:
-            gh_binary = os.environ.get("ADE_CI_POOLS_GH", "gh")
-            token = run([gh_binary, "auth", "token", "--hostname", "github.com", "--user", owner]).stdout.strip()
-            if not token:
-                raise CommandError("fork account credential unavailable")
-            env = {**os.environ, "GIT_ASKPASS": str(ROOT / "bin/ade-ci-pools"), "GIT_TERMINAL_PROMPT": "0",
-                   "ADE_CI_PUSH_TOKEN": token, "ADE_CI_PUSH_USER": owner}
+            configured_secret = settings.get("mirror_secret_name", MIRROR_SECRET)
+            if not SECRET_NAME.fullmatch(configured_secret) or configured_secret.startswith("ADE_CI_PUSH_"):
+                raise CommandError("invalid configured mirror secret name")
+            receipt = broker_push(configured_secret).stdout.strip()
+            env = {**os.environ, "ADE_CI_PUSH_USER": owner}
+            env.pop("ADE_CI_PUSH_TOKEN", None)
+            env.pop(configured_secret, None)
+            if receipt == "available":
+                secret_name = configured_secret
+                print(f"Push credential: broker {secret_name}")
+            elif receipt == "missing":
+                gh_binary = os.environ.get("ADE_CI_POOLS_GH", "gh")
+                token = run([gh_binary, "auth", "token", "--hostname", "github.com", "--user", owner]).stdout.strip()
+                if not token:
+                    raise CommandError("fork account credential unavailable")
+                env["ADE_CI_PUSH_TOKEN"] = token
+                print(f"Push credential: gh login for {owner} (broker name {configured_secret} absent)")
+            else:
+                raise CommandError("unexpected mirror credential receipt")
         failed = False
         first = state.get("first")
         recording_first = apply and first is None
@@ -752,7 +825,7 @@ def sync_forks(config, directory, cache, apply):
                 mirror = GitMirror(cache_mode / f"{name}.git", filtered=not apply)
                 repo_state = state["repos"].setdefault(name, {})
                 error, updates = sync_repo(mirror, f"https://github.com/{upstream}.git",
-                                           f"https://github.com/{fork}.git", repo_state, env)
+                                           f"https://github.com/{fork}.git", repo_state, env, secret_name=secret_name)
                 failed |= error
                 if apply:
                     if recording_first:

@@ -159,6 +159,8 @@ def binaries(tmp_path, monkeypatch):
         elif "push" in args:
             assert os.environ["ADE_CI_PUSH_TOKEN"] == {FAKE_TOKEN!r}
             assert os.environ["ADE_CI_PUSH_USER"] == "danjcla"
+            assert "GITHUB_TOKEN_DANJCLA_CI_MIRROR" not in os.environ
+            assert "TEST_CI_UNRELATED_SECRET" not in os.environ
             assert os.environ["GIT_CONFIG_GLOBAL"] == os.devnull
             assert os.environ["GIT_CONFIG_NOSYSTEM"] == "1"
             assert os.environ["GIT_CONFIG_KEY_0"] == "core.hooksPath"
@@ -169,6 +171,24 @@ def binaries(tmp_path, monkeypatch):
                 assert "--force-with-lease=refs/heads/deleted:" + {CHA!r} in args
                 raise SystemExit(1)
     """)
+    broker = fake_binary(tmp_path, "sudo-secretspec", f"""
+        import json, os, sys
+        args = sys.argv[1:]
+        with open({str(log)!r}, "a") as out:
+            print(json.dumps(args), file=out)
+        assert args[:4] == ["run", "--reason", "authorize CI mirror push", "--"]
+        assert args[5] == "--broker-push"
+        assert args[6] not in os.environ
+        assert "ADE_CI_PUSH_TOKEN" not in os.environ
+        mode = os.environ.get("TEST_CI_BROKER", "missing")
+        if mode == "denied":
+            raise SystemExit(2)
+        if mode == "present":
+            os.environ[args[6]] = {FAKE_TOKEN!r}
+            os.environ["TEST_CI_UNRELATED_SECRET"] = "unused synthetic fixture"
+        os.execv(args[4], args[4:])
+    """)
+    monkeypatch.setenv("ADE_CI_POOLS_SECRETSPEC", str(broker))
     monkeypatch.setenv("ADE_CI_POOLS_GH", str(gh))
     monkeypatch.setenv("ADE_CI_POOLS_GIT", str(git))
     return log
@@ -241,6 +261,26 @@ def test_sync_edge_cases(binaries, sync_command, monkeypatch, scenario, message,
         assert repeat.returncode == (0 if scenario == "ahead" else 1)
 
 
+@pytest.mark.parametrize("mode", ["present", "denied"])
+def test_mirror_broker_preferred_and_errors_fail_closed(binaries, sync_command, monkeypatch, mode):
+    command, state, _ = sync_command
+    monkeypatch.setenv("TEST_CI_BROKER", mode)
+    monkeypatch.setenv("GITHUB_TOKEN_DANJCLA_CI_MIRROR", "stale fixture value")
+    result = subprocess.run([*command, "--apply"], capture_output=True, text=True, check=False)
+    calls = [json.loads(line) for line in binaries.read_text().splitlines()]
+    assert not any(args[:2] == ["auth", "token"] for args in calls)
+    assert FAKE_TOKEN not in result.stdout + result.stderr + binaries.read_text() + (state / "sync.json").read_text()
+    if mode == "present":
+        assert result.returncode == 1  # Existing diverged fixture.
+        assert "Push credential: broker GITHUB_TOKEN_DANJCLA_CI_MIRROR" in result.stdout
+        assert any("push" in args for args in calls)
+        assert not result.stderr
+    else:
+        assert result.returncode == 3
+        assert "sudo-secretspec exited 2" in result.stderr
+        assert not any("push" in args for args in calls)
+
+
 def test_password_helper():
     env = {**os.environ, "ADE_CI_PUSH_TOKEN": FAKE_TOKEN, "ADE_CI_PUSH_USER": "danjcla"}
     for kind, expected in (("Username", "danjcla"), ("Password", FAKE_TOKEN), ("Other", None)):
@@ -256,7 +296,7 @@ def test_budget_reserves_probes_and_rotation_converges(tmp_path, monkeypatch, ca
     monkeypatch.setattr(pools, "discover", lambda *args: {"frdminc": repos})
     calls = []
 
-    def respond(argv):
+    def respond(argv, **kwargs):
         endpoint = argv[-1].split("?")[0]
         calls.append(endpoint)
         if endpoint == "rate_limit":
@@ -301,7 +341,7 @@ def test_job_page_resumes_after_partial_sample(tmp_path, monkeypatch):
     monkeypatch.setattr(pools, "utcnow", lambda: now)
     pages = []
 
-    def respond(argv):
+    def respond(argv, **kwargs):
         endpoint = argv[-1]
         if endpoint == "rate_limit":
             data = {"resources": {"core": {"remaining": 5000}}}
@@ -348,7 +388,7 @@ def test_sustained_busy_repos_catch_up_under_api_budget(tmp_path, monkeypatch):
                               "created_at": pools.iso(created), "updated_at": pools.iso(created)})
         runs[repo] = list(reversed(repo_runs))
 
-    def respond(argv):
+    def respond(argv, **kwargs):
         endpoint = urlsplit(argv[-1])
         args = parse_qs(endpoint.query)
         if endpoint.path == "rate_limit":
@@ -388,6 +428,77 @@ def test_sustained_busy_repos_catch_up_under_api_budget(tmp_path, monkeypatch):
     jobs = {row["id"] for row in pools.read_rows(tmp_path / "jobs.jsonl")}
     assert {run_id for run_id, created in by_id.items() if origin <= created < end} <= jobs
     assert max(row["api_calls"] for row in pools.read_rows(tmp_path / "samples.jsonl")) <= 60
+
+
+def test_discovery_recovers_late_run_and_rerun_after_window_closed(tmp_path, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    origin = pools.stamp(NOW)
+    now = origin
+    repo = "frdminc/demo"
+    prior = {**workflow(), "status": "completed", "created_at": pools.iso(origin - pools.timedelta(minutes=25))}
+    late = {**prior, "id": 6, "created_at": pools.iso(origin - pools.timedelta(minutes=5))}
+    fetched = []
+
+    def respond(argv, **kwargs):
+        endpoint = urlsplit(argv[-1])
+        if endpoint.path == "rate_limit":
+            data = {"resources": {"core": {"remaining": 5000}}}
+        elif endpoint.path.endswith("/jobs"):
+            run_id, attempt = map(int, endpoint.path.split("/")[-4:-1:2])
+            fetched.append((run_id, attempt))
+            data = {"total_count": 1, "jobs": [{**raw_job(), "id": 10 * run_id + attempt}]}
+        else:
+            start, end = map(pools.stamp, parse_qs(endpoint.query)["created"][0].split(".."))
+            visible = [prior] if now == origin else [{**prior, "run_attempt": 2}, late]
+            rows = [row for row in visible if start <= pools.stamp(row["created_at"]) <= end]
+            data = {"total_count": len(rows), "workflow_runs": rows}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data))
+
+    monkeypatch.setattr(pools, "discover", lambda *args: {"frdminc": [repo]})
+    monkeypatch.setattr(pools, "utcnow", lambda: now)
+    monkeypatch.setattr(pools, "run", respond)
+    for _ in range(3):
+        assert pools.sample(CONFIG, tmp_path) == 0
+        now += pools.timedelta(minutes=5)
+    assert fetched == [(4, 1), (4, 2), (6, 1)]
+    assert {row["id"] for row in pools.read_rows(tmp_path / "jobs.jsonl")} == {41, 42, 61}
+
+
+@pytest.mark.parametrize("status", [404, 403])
+def test_pending_run_http_errors(tmp_path, monkeypatch, status):
+    repo = "frdminc/demo"
+    now = pools.stamp(NOW)
+    failed = False
+
+    def respond(argv, **kwargs):
+        endpoint = argv[-1].split("?")[0]
+        if endpoint == "rate_limit":
+            data = {"resources": {"core": {"remaining": 5000}}}
+        elif endpoint.endswith("/jobs") and failed:
+            return subprocess.CompletedProcess(argv, 1, "", f"gh: Request failed (HTTP {status})\n")
+        else:
+            data = {"total_count": 1, "workflow_runs": [workflow()]}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data))
+
+    monkeypatch.setattr(pools, "discover", lambda *args: {"frdminc": [repo]})
+    monkeypatch.setattr(pools, "utcnow", lambda: now)
+    monkeypatch.setattr(pools, "run", respond)
+    config = {**CONFIG, "sample": {**CONFIG["sample"], "max_api_calls": 2}}
+    assert pools.sample(config, tmp_path) == 0
+    now += pools.timedelta(minutes=5)
+    failed = True
+    config["sample"]["max_api_calls"] = 3
+    assert pools.sample(config, tmp_path) == int(status != 404)
+    record = pools.read_rows(tmp_path / "samples.jsonl")[-1]
+    entry = pools.load_json(tmp_path / "sample-cursor.json", {})["repos"][repo]
+    assert record["deleted_runs"] == int(status == 404)
+    assert bool(record["errors"]) == bool(entry["pending_runs"]) == (status != 404)
+    assert bool(entry.get("complete_at")) == (status == 404)
+    if status == 404:
+        now += pools.timedelta(minutes=5)
+        assert pools.sample(config, tmp_path) == 0
+        assert pools.read_rows(tmp_path / "samples.jsonl")[-1]["deleted_runs"] == 0
 
 
 def test_opt_in_schedule_matches_config():

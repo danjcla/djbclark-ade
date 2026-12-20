@@ -12,6 +12,8 @@ max_api_calls = 60
 repos_per_sample = 20
 min_api_remaining = 500
 initial_lookback_minutes = 60
+discovery_overlap_minutes = 10
+rerun_lookback_minutes = 75
 
 [thresholds]
 slow_minutes = 5
@@ -21,5 +23,6 @@ significant_active_hour_fraction = 0.10
 [sync]
 upstream = "frdminc"
 fork_owner = "danjcla"
+mirror_secret_name = "GITHUB_TOKEN_DANJCLA_CI_MIRROR"
 cadence_seconds = 300
 repos = ["djbclark-ade", "tendcf", "site-djbclark", "sudo-secretspec", "aiuse", "paseo", "fiefd"]

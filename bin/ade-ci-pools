@@ -5,10 +5,33 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ade_ci_pools import main  # noqa: E402
+from ade_ci_pools import main, push_environment  # noqa: E402
+
+def broker_child(secret_name, args):
+    token = os.environ.get(secret_name)
+    if not args:
+        if token == "":
+            return 1
+        print("available" if token is not None else "missing")
+        return 0
+    if not token:
+        return 1
+    owner, *command = args
+    # The broker can inject other names. Pass only ordinary execution settings
+    # and the selected credential to Git and its askpass subprocess.
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "XDG_RUNTIME_DIR") if key in os.environ}
+    env = push_environment(env, owner)
+    env["ADE_CI_PUSH_TOKEN"] = token
+    try:
+        os.execvpe(command[0], command, env)
+    except OSError:
+        return 1
+
 
 if __name__ == "__main__":
     # Git invokes this only as a credential prompt helper for the local push.
+    if len(sys.argv) >= 3 and sys.argv[1] == "--broker-push":
+        sys.exit(broker_child(sys.argv[2], sys.argv[3:]))
     if len(sys.argv) == 2 and "ADE_CI_PUSH_TOKEN" in os.environ:
         prompt = sys.argv[1]
         if prompt.startswith("Password for 'https://"):

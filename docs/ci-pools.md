@@ -22,12 +22,22 @@ sweep length.
 
 Run-list queries use fixed time windows, split when necessary to stay below
 GitHub's 1,000-result cap. The discovery cursor advances page by page and
-moves to the end of the window as soon as its run IDs are queued. Job detail
-then advances independently, persisting its next attempt and page when the
-call budget runs out. An older rerun first started outside the creation window
-can be missed. Repository discovery problems, API errors, and low quota can
-delay coverage. In-flight data is a series of observations made throughout a
-batch.
+moves to the end of the window as soon as its run IDs are queued. Subsequent
+windows look back 10 minutes by default to pick up late-visible runs. For
+repositories with completed runs, the default 75-minute rerun lookback also
+revisits prior runs by creation time. The larger lookback allows a rerun at
++30 minutes to be seen on the next 40-minute sweep under normal quota.
+Both settings are configurable. Reruns outside the lookback can still be
+missed. A higher attempt is queued even when the previous attempt was
+completed. Job detail advances independently, with resume at the next
+attempt and page after the call budget runs out. The repository and job ID
+key deduplicates results across overlapping windows.
+
+A pending detail request that returns HTTP 404 is dropped and counted in
+`deleted_runs`. Stale listings of that run are ignored within the lookback.
+Other API failures stay retryable and are reported. Repository discovery problems,
+API errors, and low quota can delay coverage. In-flight data is a series of
+observations made throughout a batch.
 
 Budget truncation is an expected partial result and exits 0 when there are
 no API errors. The sampler persists the `budget_limited` flag. API failures
@@ -73,13 +83,19 @@ or a lease. A concurrent fork advance causes the delete to fail instead of
 deleting the unseen tip. Branches already absent upstream when the job first
 runs lack deletion evidence and are retained.
 
-Apply obtains the danjcla credential via `gh auth token --user danjcla`.
-The Git password helper receives it through the push environment. Pushes
-disable system and global Git configuration, hooks, inherited credential helpers,
-and HTTP redirects. The active
-GitHub CLI account stays as it was. Verify the danjcla credential has Workflows
-write before enabling apply, since updating refs containing workflow changes
-may require it.
+Apply prefers the fine-grained mirror credential named by
+`sync.mirror_secret_name` (default `GITHUB_TOKEN_DANJCLA_CI_MIRROR`).
+`sudo-secretspec run --reason ... --` injects the value into the push helper.
+The helper passes the selected credential as `ADE_CI_PUSH_TOKEN` to Git and
+its password helper using the child environment. The configured token covers
+the seven mirrors and needs Contents and Workflows write plus Metadata read.
+
+Only when the broker successfully starts the helper and the configured name
+is absent does apply fall back to `gh auth token --user danjcla`.
+The fallback login needs the scope to update workflow files. Broker refusal,
+execution failure, and empty values fail closed. Apply prints which source it
+used without printing either credential. Pushes disable system and global Git
+configuration, hooks, inherited credential helpers, and HTTP redirects.
 
 Mirrored branches can run workflows as danjcla in the fork. Keep the forks
 secret-free. Treat fork results as advisory unless the upstream `ADE_FORK_CI`
