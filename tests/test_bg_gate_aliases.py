@@ -1,6 +1,7 @@
 """Stage 0 dual-read wrapper paths and lookalike rejections for claude/hooks/bg_test_gate.py."""
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
@@ -124,6 +125,14 @@ def test_quoted_value_and_post_dd_safe_flag_bypasses_denied(command: str) -> Non
         "uv run pytest --collect-only",
         "uv run --with foo pytest --collect-only",
         "uv run --with pytest python3 -m pytest --help",
+        "uv run -p 3.12 python3 -m pytest --help",
+        "uv run --with foo -- pytest --help",
+        "python3 --version pytest",
+        "python3 -V -m pytest",
+        "uv run --help pytest",
+        "python3 -W ignore -m http.server",
+        "uv run --with foo python3 -m http.server",
+        "python3 -c \"print('pytest')\"",
         "pytest -q --collect-only tests/t.py",
         "python3 --version",
         "swift test --help",
@@ -150,6 +159,13 @@ def test_genuine_safe_flags_allowed(command: str) -> None:
         "env -S \"env -S 'pytest -q tests/t.py'\"",
         'env -S "-S" pytest tests/t.py',
         'env -S "" pytest tests/t.py',
+        "env -S '-S -S -S -S -S -S -S -S pytest'",
+        "env -S '-S -S -S -S -S -S -S -S -S -S' pytest",
+        'env -S "-S -S -S -S -S -S -S -S" -Spytest',
+        'env -iS"pytest tests/t.py"',
+        'env -vS"pytest tests/t.py"',
+        "env -u FOO -iSpytest",
+        'env -iS "pytest tests/t.py"',
     ],
 )
 def test_env_split_string_and_double_dash_denied(command: str) -> None:
@@ -161,7 +177,46 @@ def test_env_split_string_and_double_dash_denied(command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
+        "python3 -W ignore -m pytest",
+        "uv run --with foo pytest",
+        "uv run -p 3.12 python3 -m pytest",
+        "uv run --with foo -- pytest",
+        "python3 -W ignore -m pytest -k --help",
+        "uv run --with foo pytest -k --help",
+        "uv run -p 3.12 python3 -m pytest -k --help",
+        "uv run --with foo -- pytest -k --help",
+        "uv run --with --help pytest",
+        "uv run --with foo -- pytest -- -h",
+    ],
+)
+def test_flag_value_commands_and_safe_flag_traps_denied(command: str) -> None:
+    result = _run_gate(command)
+    assert result.stdout, f"expected deny for {command!r}"
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_excessive_nested_env_s_fails_closed_quickly() -> None:
+    """Excessive/self-referential env -S chains terminate quickly and fail closed."""
+    nested = "echo ok"
+    for _ in range(10):
+        nested = f"env -S {shlex.quote(nested)}"
+    result = subprocess.run(
+        [sys.executable, str(GATE)],
+        input=json.dumps({"tool_name": "Bash", "tool_input": {"command": nested}}),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert result.stdout, f"expected fail-closed deny for {nested!r}"
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         'env -S "~/.local/bin/bgrun pytest -q tests/t.py"',
+        'env -vS"~/.local/bin/bgrun pytest tests/t.py"',
         'env --split-string="~/.local/bin/bgrun pytest -q tests/t.py"',
         "env -- ~/.local/bin/bgrun pytest tests/t.py",
         'env -S ""',
@@ -170,6 +225,7 @@ def test_env_split_string_and_double_dash_denied(command: str) -> None:
         "env -S \"'unclosed\"",
         'env -S "-S foo"',
         'env -S "-S -S -S -S -S -S -S -S -S -S"',
+        'env -uS "pytest tests/t.py"',
         'env -- -S "pytest tests/t.py"',
     ],
 )
