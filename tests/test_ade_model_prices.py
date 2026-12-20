@@ -582,3 +582,264 @@ def test_cli_refresh_show_lookup_and_exit_codes(tmp_path: Path, monkeypatch: pyt
     link.symlink_to(cache_path)
     assert mp.main(["show", "--cache", str(link)]) == 1
     assert mp.main(["lookup", "anthropic", "claude-opus-5-5", "--cache", str(link)]) == 1
+
+
+@pytest.mark.parametrize(
+    "bad_val",
+    [True, False, -1, -0.01, math.nan, math.inf, -math.inf, "1.0"],
+)
+def test_price_row_merge_price_jump_and_load_cache_reject_invalid_numbers(
+    tmp_path: Path, bad_val: object
+):
+    for kwargs in (
+        {"input": bad_val, "output": 1.0},
+        {"input": 1.0, "output": bad_val},
+        {"input": 1.0, "output": 2.0, "cache_read": bad_val},
+        {"input": 1.0, "output": 2.0, "cache_write": bad_val},
+    ):
+        with pytest.raises(ValueError):
+            mp.PriceRow(provider="p", model="m", **kwargs)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        mp._price_jump(2.0, bad_val, 5.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        mp._price_jump(bad_val, 2.0, 5.0)  # type: ignore[arg-type]
+
+    # Even if PriceRow.__post_init__ is bypassed via object.__new__, merge and save_cache reject it.
+    bypassed = object.__new__(mp.PriceRow)
+    object.__setattr__(bypassed, "provider", "p")
+    object.__setattr__(bypassed, "model", "m")
+    object.__setattr__(bypassed, "input", bad_val)
+    object.__setattr__(bypassed, "output", 2.0)
+    object.__setattr__(bypassed, "cache_read", None)
+    object.__setattr__(bypassed, "cache_write", None)
+    object.__setattr__(bypassed, "source", "s")
+    object.__setattr__(bypassed, "fetched_at", "")
+
+    valid_cached = {"p/m": _sample_row("p", "m", 2.0, 5.0)}
+    with pytest.raises(ValueError):
+        mp.merge({"p/m": bypassed}, valid_cached, max_ratio=5.0)
+    with pytest.raises(ValueError):
+        mp.merge({"p/uncached": bypassed}, {}, max_ratio=5.0)
+    with pytest.raises(ValueError):
+        mp.save_cache(tmp_path / "bypassed.json", {"p/m": bypassed})
+
+    # load_cache rejects rows containing bool, negative, NaN, or Infinity in required or optional fields.
+    if isinstance(bad_val, float) and math.isnan(bad_val):
+        val_literal = "NaN"
+    elif bad_val == math.inf:
+        val_literal = "Infinity"
+    elif bad_val == -math.inf:
+        val_literal = "-Infinity"
+    else:
+        val_literal = json.dumps(bad_val)
+
+    cache_json = (
+        '{"schema": 1, "fetched_at": {}, "rows": {'
+        f'"p/bad_in": {{"provider": "p", "model": "bad_in", "input": {val_literal}, "output": 1.0}},'
+        f'"p/bad_cr": {{"provider": "p", "model": "bad_cr", "input": 1.0, "output": 2.0, "cache_read": {val_literal}}},'
+        '"p/ok": {"provider": "p", "model": "ok", "input": 1.0, "output": 2.0}'
+        "}}"
+    )
+    cpath = tmp_path / "invalid_nums.json"
+    cpath.write_text(cache_json, encoding="utf-8")
+    loaded = mp.load_cache(cpath)
+    assert list(loaded.rows) == ["p/ok"]
+
+
+def test_refresh_cache_treats_zero_row_payload_as_source_failure(tmp_path: Path):
+    # 1. Cold start where both sources return 0 valid rows: exit 1, do not create empty cache.
+    cold_cache = tmp_path / "cold.json"
+    code_cold, rep_cold = mp.refresh_cache(
+        cold_cache,
+        opener=lambda req, timeout=10: FakeResponse(b'{"error": "upstream maintenance"}'),
+    )
+    assert code_cold == mp.EXIT_PARTIAL
+    assert rep_cold["saved"] is False
+    assert rep_cold["total_rows"] == 0
+    assert set(rep_cold["failed_sources"]) == {mp.SOURCE_MODELS_DEV, mp.SOURCE_OPENROUTER}
+    assert not cold_cache.exists()
+
+    # 2. Warm cache where OpenRouter returns 0 rows ({"data": []}) preserves cached OpenRouter rows & timestamp.
+    warm_cache = tmp_path / "warm.json"
+    t0 = "2026-12-18T00:00:00+00:00"
+    mp.save_cache(
+        warm_cache,
+        {
+            "anthropic/claude-opus-5-5": _sample_row("anthropic", "claude-opus-5-5", 4.0, 20.0, fetched_at=t0),
+            "openrouter/deepseek/flash": _sample_row(
+                "openrouter",
+                "deepseek/flash",
+                0.019,
+                0.095,
+                source=mp.SOURCE_OPENROUTER,
+                fetched_at=t0,
+            ),
+        },
+        fetched_at={mp.SOURCE_MODELS_DEV: t0, mp.SOURCE_OPENROUTER: t0},
+    )
+
+    md_ok = {
+        "anthropic": {"models": {"claude-opus-5-5": {"cost": {"input": 4.0, "output": 20.0}}}},
+        "openrouter": {"models": {"deepseek/flash": {"cost": {"input": 0.034, "output": 0.6}}}},
+    }
+
+    def or_empty_opener(req, timeout=10):
+        if "models.dev" in req.full_url:
+            return FakeResponse(json.dumps(md_ok).encode())
+        return FakeResponse(b'{"data": []}')
+
+    code_or, rep_or = mp.refresh_cache(warm_cache, opener=or_empty_opener)
+    assert code_or == mp.EXIT_PARTIAL
+    assert mp.SOURCE_OPENROUTER in rep_or["failed_sources"]
+    assert mp.SOURCE_OPENROUTER not in rep_or["sources"]
+    loaded_or = mp.load_cache(warm_cache)
+    assert loaded_or.rows["openrouter/deepseek/flash"].output == 0.095
+    assert loaded_or.rows["openrouter/deepseek/flash"].source == mp.SOURCE_OPENROUTER
+    assert loaded_or.fetched_at[mp.SOURCE_OPENROUTER] == t0
+
+    # 3. Warm cache where models.dev returns {} preserves cached models.dev rows & timestamp.
+    or_ok = {
+        "data": [
+            {
+                "id": "deepseek/flash",
+                "pricing": {"prompt": "0.000000019", "completion": "0.000000095"},
+            }
+        ]
+    }
+    md_prev_ts = loaded_or.fetched_at[mp.SOURCE_MODELS_DEV]
+
+    def md_empty_opener(req, timeout=10):
+        if "models.dev" in req.full_url:
+            return FakeResponse(b"{}")
+        return FakeResponse(json.dumps(or_ok).encode())
+
+    code_md, rep_md = mp.refresh_cache(warm_cache, opener=md_empty_opener)
+    assert code_md == mp.EXIT_PARTIAL
+    assert mp.SOURCE_MODELS_DEV in rep_md["failed_sources"]
+    loaded_md = mp.load_cache(warm_cache)
+    assert "anthropic/claude-opus-5-5" in loaded_md.rows
+    assert loaded_md.fetched_at[mp.SOURCE_MODELS_DEV] == md_prev_ts
+
+
+def test_fetch_default_opener_rejects_non_https_redirects():
+    import http.server
+    import socket
+    import threading
+    import urllib.request
+
+    # Unit-verify handler permits https:// targets and blocks http://, ftp://, file://, hostless.
+    handler = mp._HttpsOnlyRedirectHandler()
+    orig_req = urllib.request.Request("https://models.dev/api.json")
+    redir_ok = handler.redirect_request(orig_req, None, 302, "Found", {}, "https://cdn.models.dev/api.json")
+    assert redir_ok is not None and redir_ok.full_url == "https://cdn.models.dev/api.json"
+
+    for bad_target in (
+        "http://cdn.models.dev/api.json",
+        "ftp://127.0.0.1:21/api.json",
+        "file:///etc/passwd",
+        "https:///missing-host",
+    ):
+        with pytest.raises(mp.PriceFetchError, match="non-https"):
+            handler.redirect_request(orig_req, None, 302, "Found", {}, bad_target)
+
+    # End-to-end loopback redirect test: HTTP 302 -> ftp://127.0.0.1:<port>/x.json must never connect to FTP!
+    ftp_hits: list[object] = []
+    ftp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ftp_sock.bind(("127.0.0.1", 0))
+    ftp_sock.listen(1)
+    ftp_port = ftp_sock.getsockname()[1]
+
+    def ftp_trap() -> None:
+        ftp_sock.settimeout(1.5)
+        try:
+            conn, addr = ftp_sock.accept()
+            ftp_hits.append(addr)
+            conn.close()
+        except OSError:
+            pass
+
+    t_ftp = threading.Thread(target=ftp_trap, daemon=True)
+    t_ftp.start()
+
+    target_holder = [f"ftp://127.0.0.1:{ftp_port}/x.json"]
+
+    class RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", target_holder[0])
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), RedirectHandler)
+    try:
+        t_http1 = threading.Thread(target=httpd.handle_request, daemon=True)
+        t_http1.start()
+        with pytest.raises(mp.PriceFetchError, match="non-https"):
+            mp.fetch(f"http://127.0.0.1:{httpd.server_address[1]}/api.json", timeout=2.0)
+        t_http1.join(timeout=2.0)
+        assert ftp_hits == []
+
+        # Redirect to http:// is also rejected.
+        target_holder[0] = f"http://127.0.0.1:{httpd.server_address[1]}/other.json"
+        t_http2 = threading.Thread(target=httpd.handle_request, daemon=True)
+        t_http2.start()
+        with pytest.raises(mp.PriceFetchError, match="non-https"):
+            mp.fetch(f"http://127.0.0.1:{httpd.server_address[1]}/api.json", timeout=2.0)
+        t_http2.join(timeout=2.0)
+    finally:
+        httpd.server_close()
+        ftp_sock.close()
+
+
+def test_load_cache_fifo_nonblocking_and_save_cache_symlink_parent_and_fchmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+
+    # 1. FIFO at cache_path does not block load_cache (O_NONBLOCK) and save_cache refuses to overwrite it.
+    fifo = tmp_path / "prices.fifo"
+    os.mkfifo(fifo)
+    assert mp.load_cache(fifo).rows == {}
+    rows = {"anthropic/claude-opus-5-5": _sample_row()}
+    with pytest.raises(ValueError, match="non-regular"):
+        mp.save_cache(fifo, rows)
+
+    # 2. Symlinked parent directory (direct or nested) is refused without writing into victim dir.
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    os.chmod(victim, 0o777)
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(victim)
+
+    for bad_dest in (sym_dir / "model-prices.json", sym_dir / "nested" / "model-prices.json"):
+        with pytest.raises(ValueError, match="symlinked parent"):
+            mp.save_cache(bad_dest, rows)
+    assert list(victim.iterdir()) == []
+
+    # 3. save_cache uses os.fchmod(fd, 0o600) rather than path-based os.chmod(tmp_name, 0o600),
+    # and tightens default_cache_path().parent to 0700 even if it pre-existed with 0755.
+    xdg_root = tmp_path / "xdg"
+    default_dir = xdg_root / "djbclark-ade"
+    default_dir.mkdir(parents=True)
+    os.chmod(default_dir, 0o755)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_root))
+    def_cache = mp.default_cache_path()
+
+    real_chmod = os.chmod
+    chmod_targets: list[Path] = []
+
+    def checked_chmod(p: str | os.PathLike[str], mode: int) -> None:
+        target = Path(p)
+        assert not target.name.startswith("."), f"unexpected path-based chmod on temp file: {target}"
+        chmod_targets.append(target)
+        real_chmod(p, mode)
+
+    monkeypatch.setattr(mp.os, "chmod", checked_chmod)
+    mp.save_cache(def_cache, rows)
+    assert stat.S_IMODE(def_cache.stat().st_mode) == 0o600
+    assert stat.S_IMODE(default_dir.stat().st_mode) == 0o700
+    assert def_cache in {def_cache} and default_dir in chmod_targets
+

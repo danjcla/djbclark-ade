@@ -79,6 +79,31 @@ class PriceRow:
     source: str = ""
     fetched_at: str = ""
 
+    def __post_init__(self) -> None:
+        if not _is_non_empty_str(self.provider) or not _is_non_empty_str(self.model):
+            raise ValueError(
+                f"PriceRow provider and model must be non-empty strings, got {self.provider!r}/{self.model!r}"
+            )
+        if not isinstance(self.source, str) or not isinstance(self.fetched_at, str):
+            raise ValueError("PriceRow source and fetched_at must be strings")
+        for field_name in ("input", "output"):
+            raw_val = getattr(self, field_name)
+            parsed = _parse_usd_per_million(raw_val)
+            if parsed is None:
+                raise ValueError(
+                    f"PriceRow.{field_name} must be a finite non-negative number (not bool), got {raw_val!r}"
+                )
+            object.__setattr__(self, field_name, parsed)
+        for field_name in ("cache_read", "cache_write"):
+            raw_val = getattr(self, field_name)
+            if raw_val is not None:
+                parsed_opt = _parse_usd_per_million(raw_val)
+                if parsed_opt is None:
+                    raise ValueError(
+                        f"PriceRow.{field_name} must be None or a finite non-negative number (not bool), got {raw_val!r}"
+                    )
+                object.__setattr__(self, field_name, parsed_opt)
+
     @property
     def key(self) -> str:
         return f"{self.provider}/{self.model}"
@@ -109,8 +134,20 @@ class PriceRow:
         out = _parse_usd_per_million(raw.get("output"))
         if inp is None or out is None:
             return None
-        cache_read = _parse_optional_usd_per_million(raw.get("cache_read"))
-        cache_write = _parse_optional_usd_per_million(raw.get("cache_write"))
+        raw_cr = raw.get("cache_read")
+        if raw_cr is None:
+            cache_read = None
+        else:
+            cache_read = _parse_usd_per_million(raw_cr)
+            if cache_read is None:
+                return None
+        raw_cw = raw.get("cache_write")
+        if raw_cw is None:
+            cache_write = None
+        else:
+            cache_write = _parse_usd_per_million(raw_cw)
+            if cache_write is None:
+                return None
         source = raw.get("source", "")
         fetched_at = raw.get("fetched_at", "")
         if not isinstance(source, str) or not isinstance(fetched_at, str):
@@ -161,13 +198,28 @@ def _parse_usd_per_million(value: Any) -> float | None:
     fval = float(value)
     if not math.isfinite(fval) or fval < 0.0:
         return None
-    return fval
+    return 0.0 if fval == 0.0 else fval
 
 
 def _parse_optional_usd_per_million(value: Any) -> float | None:
     if value is None:
         return None
     return _parse_usd_per_million(value)
+
+
+def _validate_price_row(row: Any) -> None:
+    if not isinstance(row, PriceRow):
+        raise ValueError(f"expected PriceRow, got {row!r}")
+    if not _is_non_empty_str(row.provider) or not _is_non_empty_str(row.model):
+        raise ValueError(f"invalid PriceRow key fields: {row!r}")
+    if not isinstance(row.source, str) or not isinstance(row.fetched_at, str):
+        raise ValueError(f"invalid PriceRow metadata fields: {row!r}")
+    if _parse_usd_per_million(row.input) is None or _parse_usd_per_million(row.output) is None:
+        raise ValueError(f"PriceRow input/output must be finite non-negative numbers: {row!r}")
+    if row.cache_read is not None and _parse_usd_per_million(row.cache_read) is None:
+        raise ValueError(f"PriceRow cache_read must be None or finite non-negative number: {row!r}")
+    if row.cache_write is not None and _parse_usd_per_million(row.cache_write) is None:
+        raise ValueError(f"PriceRow cache_write must be None or finite non-negative number: {row!r}")
 
 
 def _parse_per_token_to_per_million(value: Any) -> float | None:
@@ -196,7 +248,7 @@ def _parse_per_token_to_per_million(value: Any) -> float | None:
         return None
     if not math.isfinite(per_million) or per_million < 0.0:
         return None
-    return per_million
+    return 0.0 if per_million == 0.0 else per_million
 
 
 def _record_stats(
@@ -336,14 +388,25 @@ def _price_jump(
     new_val: float,
     max_ratio: float,
 ) -> tuple[bool, float | None, str | None]:
-    if old_val == new_val:
+    old_clean = _parse_usd_per_million(old_val)
+    new_clean = _parse_usd_per_million(new_val)
+    if old_clean is None or new_clean is None:
+        raise ValueError(
+            f"prices must be finite non-negative numbers (not bool), got old={old_val!r}, new={new_val!r}"
+        )
+    if isinstance(max_ratio, bool) or not isinstance(max_ratio, (int, float)):
+        raise ValueError(f"max_ratio must be a finite number >= 1.0, got {max_ratio!r}")
+    limit = float(max_ratio)
+    if not math.isfinite(limit) or limit < 1.0:
+        raise ValueError(f"max_ratio must be a finite number >= 1.0, got {max_ratio!r}")
+    if old_clean == new_clean:
         return False, 1.0, None
-    if old_val == 0.0:
+    if old_clean == 0.0:
         return True, None, "zero_to_nonzero"
-    if new_val == 0.0:
+    if new_clean == 0.0:
         return True, None, "nonzero_to_zero"
-    ratio = (new_val / old_val) if new_val >= old_val else (old_val / new_val)
-    if not math.isfinite(ratio) or ratio > max_ratio:
+    ratio = (new_clean / old_clean) if new_clean >= old_clean else (old_clean / new_clean)
+    if not math.isfinite(ratio) or ratio > limit:
         return True, ratio if math.isfinite(ratio) else None, "ratio_exceeded"
     return False, ratio, None
 
@@ -366,6 +429,11 @@ def merge(
     limit = float(max_ratio)
     if not math.isfinite(limit) or limit < 1.0:
         raise ValueError(f"max_ratio must be a finite number >= 1.0, got {max_ratio!r}")
+
+    for cached_row in cache.values():
+        _validate_price_row(cached_row)
+    for incoming_row in new.values():
+        _validate_price_row(incoming_row)
 
     merged: dict[str, PriceRow] = dict(cache)
     rejected: list[dict[str, Any]] = []
@@ -412,14 +480,15 @@ def merge(
 def load_cache(path: str | os.PathLike[str]) -> PriceCache:
     """Load the pricing cache from JSON; return an empty PriceCache on any error.
 
-    Refuses symlinks via both an explicit symlink check and ``O_NOFOLLOW``, and
-    never raises on missing, unreadable, oversized, or wrong-schema files.
+    Refuses symlinks via both an explicit symlink check and ``O_NOFOLLOW``, opens
+    with ``O_NONBLOCK`` so FIFOs never block, and never raises on missing,
+    unreadable, oversized, or wrong-schema files.
     """
     cache_path = Path(path)
-    if cache_path.is_symlink():
+    if cache_path.is_symlink() or cache_path.parent.is_symlink():
         return PriceCache()
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(cache_path), flags)
     except OSError:
@@ -483,20 +552,56 @@ def _derive_fetched_at(rows: dict[str, PriceRow]) -> dict[str, str]:
     return by_source
 
 
+def _check_safe_cache_target(cache_path: Path) -> None:
+    try:
+        st = os.lstat(cache_path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"refusing to write symlinked cache path: {cache_path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"refusing to overwrite non-regular cache path: {cache_path}")
+
+
+def _ensure_safe_parent_dir(parent: Path) -> None:
+    if parent.is_symlink():
+        raise ValueError(f"refusing to write under symlinked parent directory: {parent}")
+    probe = parent
+    while not probe.exists() and not probe.is_symlink():
+        next_probe = probe.parent
+        if next_probe == probe:
+            break
+        probe = next_probe
+    if probe.is_symlink():
+        raise ValueError(f"refusing to write under symlinked parent directory: {probe}")
+
+    created_parent = not parent.exists()
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st_parent = os.lstat(parent)
+    if stat.S_ISLNK(st_parent.st_mode):
+        raise ValueError(f"refusing to write under symlinked parent directory: {parent}")
+    if not stat.S_ISDIR(st_parent.st_mode):
+        raise ValueError(f"cache parent path is not a directory: {parent}")
+    if created_parent or parent == default_cache_path().parent:
+        os.chmod(parent, 0o700)
+
+
 def save_cache(
     path: str | os.PathLike[str],
     rows: dict[str, PriceRow],
     *,
     fetched_at: dict[str, str] | None = None,
 ) -> None:
-    """Atomically write the pricing cache (mode 0600), refusing symlinked paths."""
-    cache_path = Path(path)
-    if cache_path.is_symlink():
-        raise ValueError(f"refusing to write symlinked cache path: {cache_path}")
-    if cache_path.exists() and not cache_path.is_file():
-        raise ValueError(f"refusing to overwrite non-regular cache path: {cache_path}")
+    """Atomically write the pricing cache (mode 0600), refusing symlinked paths or parents."""
+    for row in rows.values():
+        _validate_price_row(row)
 
-    cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    cache_path = Path(path)
+    _check_safe_cache_target(cache_path)
+    parent = cache_path.parent
+    _ensure_safe_parent_dir(parent)
+    _check_safe_cache_target(cache_path)
+
     source_times = dict(fetched_at) if fetched_at is not None else _derive_fetched_at(rows)
     payload = {
         "schema": SCHEMA_VERSION,
@@ -507,18 +612,24 @@ def save_cache(
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{cache_path.name}.",
-        dir=str(cache_path.parent),
+        dir=str(parent),
     )
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
             handle.write(encoded)
             handle.flush()
+            os.fchmod(handle.fileno(), 0o600)
             os.fsync(handle.fileno())
-        os.chmod(tmp_name, 0o600)
-        if cache_path.is_symlink():
-            raise ValueError(f"refusing to replace symlinked cache path: {cache_path}")
+        _check_safe_cache_target(cache_path)
         os.replace(tmp_name, cache_path)
     except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_name)
         except OSError:
@@ -607,6 +718,24 @@ def _get_response_status(resp: Any) -> int | None:
     return None
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP 30x redirects to any non-https:// target URL."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        parsed = urllib.parse.urlsplit(newurl)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise PriceFetchError(f"refusing redirect to non-https URL: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch(
     url: str,
     *,
@@ -638,7 +767,7 @@ def fetch(
         },
     )
     if opener is None:
-        open_fn: Callable[..., Any] = urllib.request.urlopen
+        open_fn: Callable[..., Any] = urllib.request.build_opener(_HttpsOnlyRedirectHandler()).open
     elif hasattr(opener, "open"):
         open_fn = opener.open
     else:
@@ -722,6 +851,11 @@ def refresh_cache(
             continue
         stats: dict[str, int] = {}
         parsed_rows = parser(payload, fetched_at=ts, stats=stats)
+        if not parsed_rows:
+            failed_sources[source_name] = (
+                f"parsed 0 valid rows (malformed={stats.get('malformed', 0)}, total={stats.get('total', 0)})"
+            )
+            continue
         source_stats[source_name] = {**stats, "fetched_at": ts}
         fetched_at_map[source_name] = ts
         if source_name == SOURCE_MODELS_DEV:
@@ -735,6 +869,7 @@ def refresh_cache(
             "sources": source_stats,
             "failed_sources": failed_sources,
             "saved": False,
+            "save_error": None,
             "total_rows": len(existing.rows),
             "rejected": [],
         }
@@ -851,7 +986,7 @@ def main(argv: list[str] | None = None) -> int:
         return exit_code
 
     if args.command == "show":
-        if cache_path.is_symlink():
+        if cache_path.is_symlink() or cache_path.parent.is_symlink():
             print(f"warning: refusing symlinked cache path: {cache_path}", file=sys.stderr)
             return EXIT_PARTIAL
         cache = load_cache(cache_path)
@@ -867,7 +1002,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_OK
 
     if args.command == "lookup":
-        if cache_path.is_symlink():
+        if cache_path.is_symlink() or cache_path.parent.is_symlink():
             print(f"warning: refusing symlinked cache path: {cache_path}", file=sys.stderr)
             return EXIT_PARTIAL
         cache = load_cache(cache_path)
