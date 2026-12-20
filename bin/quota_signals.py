@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tomllib
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,7 +27,7 @@ _O_CLOEXEC = getattr(os, 'O_CLOEXEC', 0)
 
 
 def _has_control_chars(value):
-    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    return any(unicodedata.category(ch) in ('Cc', 'Cf', 'Zl', 'Zp') for ch in value)
 
 
 def _validate_cli_path(path):
@@ -45,7 +46,12 @@ def _validate_cli_path(path):
 
 
 def _read_regular_bytes(path, max_bytes):
-    raw_path = os.fspath(path)
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError('invalid size limit')
+    try:
+        raw_path = os.fspath(path)
+    except TypeError as exc:
+        raise ValueError('invalid path type') from exc
     if isinstance(raw_path, bytes):
         if b'\x00' in raw_path:
             raise ValueError('path contains NUL byte')
@@ -53,7 +59,7 @@ def _read_regular_bytes(path, max_bytes):
         if '\x00' in raw_path:
             raise ValueError('path contains NUL byte')
     else:
-        raise TypeError('invalid path type')
+        raise ValueError('invalid path type')
     flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
     fd = os.open(raw_path, flags)
     try:
@@ -75,7 +81,10 @@ def _read_regular_bytes(path, max_bytes):
             chunks.append(chunk)
         return b''.join(chunks)
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _read_regular_text(path, max_bytes):
@@ -136,9 +145,13 @@ def stamp(value):
 def number(value, maximum=None):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or value < 0 or (maximum is not None and value > maximum):
+    try:
+        as_float = float(value)
+        if not math.isfinite(as_float) or value < 0 or (maximum is not None and value > maximum):
+            return None
+    except (OverflowError, TypeError, ValueError):
         return None
-    return float(value)
+    return as_float
 
 
 def fresh(value, now, cfg):
@@ -189,8 +202,9 @@ def collect(path, argv, cfg):
     try:
         if path:
             return _loads_strict_json(_read_regular_text(path, MAX_JSON_BYTES))
-        if (not isinstance(argv, (list, tuple)) or not argv or not argv[0]
-                or not all(isinstance(arg, str) and '\x00' not in arg for arg in argv)):
+        if (not isinstance(argv, (list, tuple)) or not argv
+                or not all(isinstance(arg, str) and '\x00' not in arg for arg in argv)
+                or not argv[0] or argv[0].startswith('-')):
             return None
         timeout = number(cfg.get('command_timeout_seconds'), MAX_TIMEOUT_SECONDS) if isinstance(cfg, dict) else None
         if timeout is None or timeout <= 0:
@@ -202,7 +216,7 @@ def collect(path, argv, cfg):
         allowed_rcs = (0, 3) if argv[0] == 'aiuse' else (0,)
         if type(proc.returncode) is not int or proc.returncode not in allowed_rcs:
             return None
-        if not isinstance(proc.stdout, str) or len(proc.stdout) > MAX_JSON_BYTES:
+        if not isinstance(proc.stdout, str) or len(proc.stdout.encode('utf-8', errors='replace')) > MAX_JSON_BYTES:
             return None
         return _loads_strict_json(proc.stdout)
     except (OSError, ValueError, TypeError, OverflowError, subprocess.SubprocessError, RecursionError):
@@ -260,8 +274,9 @@ def signal(pool, rows, paseo, now, wave_start, cfg):
         result['reason'] = 'missing_or_ambiguous_pool'
         return result
     row = candidates[0]
-    collected = stamp(row.get('collected_at'))
-    result['collected_at'] = row.get('collected_at')
+    raw_collected = row.get('collected_at')
+    collected = stamp(raw_collected)
+    result['collected_at'] = raw_collected if raw_collected is None or isinstance(raw_collected, str) else None
     try:
         stale_or_pre_wave = (not fresh(row.get('collected_at'), now, cfg)
                              or row.get('stale') is True
@@ -422,7 +437,7 @@ def main(argv=None):
         print(json.dumps(evaluate(aiuse, paseo, now, start, cfg), allow_nan=False))
     except KeyboardInterrupt:
         return 130
-    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
         print(f'quota-signals: invalid configuration ({type(exc).__name__})', file=sys.stderr)
         return 2
     return 0

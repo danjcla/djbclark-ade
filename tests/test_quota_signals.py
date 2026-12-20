@@ -547,3 +547,183 @@ def test_cli_keyboard_interrupt_returns_130(monkeypatch):
 
     monkeypatch.setattr(qs, 'load_config', interrupt)
     assert qs.main(['--wave-start', START.isoformat(), '--now', NOW.isoformat()]) == 130
+
+
+def test_huge_ints_fail_closed_without_overflow_error(tmp_path, inputs, monkeypatch, capsys):
+    assert qs.number(10**400) is None
+    assert qs.number(-10**400) is None
+    assert qs.number(10**400, 100) is None
+
+    huge_toml = '1' + '0' * 349
+    for field in ('max_age_seconds', 'command_timeout_seconds'):
+        cfg_text = (
+            f'max_age_seconds = {huge_toml if field == "max_age_seconds" else 1500}\n'
+            f'command_timeout_seconds = {huge_toml if field == "command_timeout_seconds" else 60}\n'
+            'conserve_deficit_percent = 5\n'
+            'surplus_min_percent = 20\n'
+            'surplus_horizon_hours = 24\n'
+            '[[pools]]\nprovider = "codex"\n'
+        )
+        cfg_path = tmp_path / f'huge-{field}.toml'
+        cfg_path.write_text(cfg_text, encoding='utf-8')
+        with pytest.raises(ValueError):
+            qs.load_config(cfg_path)
+        rc = qs.main([
+            '--config', str(cfg_path),
+            '--wave-start', START.isoformat(),
+            '--now', NOW.isoformat(),
+        ])
+        assert rc == 2
+        capsys.readouterr()
+
+    huge_int = int(huge_toml)
+    for field in ('headroom_percent', 'remaining_percent', 'window_minutes', 'pace_ratio'):
+        aiuse = copy.deepcopy(inputs[0])
+        if field == 'headroom_percent':
+            aiuse['available'][0][field] = huge_int
+        else:
+            aiuse['available'][0]['windows'][0][field] = huge_int
+        aiuse_path = tmp_path / f'huge-aiuse-{field}.json'
+        aiuse_path.write_text(json.dumps(aiuse), encoding='utf-8')
+        paseo_path = tmp_path / 'paseo-ok.json'
+        paseo_path.write_text(json.dumps(inputs[1]), encoding='utf-8')
+        rc = qs.main([
+            '--aiuse-json', str(aiuse_path),
+            '--paseo-json', str(paseo_path),
+            '--wave-start', START.isoformat(),
+            '--now', NOW.isoformat(),
+        ])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        codex = next(p for p in payload['pools'] if p['pool'] == 'codex/default')
+        if field in ('headroom_percent', 'remaining_percent'):
+            assert not codex['routable']
+        else:
+            assert codex['routable'] and not codex['surplus'] and not codex['conserve']
+            assert codex['reason'] == 'pace_unavailable_or_early'
+
+    for field in ('remainingPct', 'usedPct'):
+        paseo = copy.deepcopy(inputs[1])
+        win = paseo[0]['report']['windows'][0]
+        win.pop('remainingPct', None)
+        win.pop('usedPct', None)
+        win[field] = huge_int
+        aiuse_path = tmp_path / 'aiuse-ok.json'
+        aiuse_path.write_text(json.dumps(inputs[0]), encoding='utf-8')
+        paseo_path = tmp_path / f'huge-paseo-{field}.json'
+        paseo_path.write_text(json.dumps(paseo), encoding='utf-8')
+        rc = qs.main([
+            '--aiuse-json', str(aiuse_path),
+            '--paseo-json', str(paseo_path),
+            '--wave-start', START.isoformat(),
+            '--now', NOW.isoformat(),
+        ])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        codex = next(p for p in payload['pools'] if p['pool'] == 'codex/default')
+        assert codex['remaining_percent'] == 40
+
+    def overflow(_path):
+        raise OverflowError('boom')
+
+    monkeypatch.setattr(qs, 'load_config', overflow)
+    assert qs.main(['--wave-start', START.isoformat(), '--now', NOW.isoformat()]) == 2
+    assert 'OverflowError' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('bad_char', ['\x85', '\u202e', '\u2028', '\u2029'])
+def test_has_control_chars_rejects_unicode_controls_and_separators(tmp_path, bad_char):
+    assert qs._has_control_chars(bad_char)
+    with pytest.raises(ValueError):
+        qs._validate_cli_path(f'a{bad_char}b')
+    assert qs.stamp(f'2026-11-12T12:00:00Z{bad_char}') is None
+    cfg_path = tmp_path / 'ctrl.toml'
+    cfg_path.write_text(
+        f'{_VALID_CONFIG_HEAD}[[pools]]\nprovider = "codex{bad_char}"\n',
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError):
+        qs.load_config(cfg_path)
+
+
+def test_collect_checks_utf8_byte_length_and_rejects_leading_hyphen_argv0(inputs, monkeypatch):
+    class FakeProc:
+        returncode = 0
+        stdout = '{"a":"éé"}'  # 10 chars, 12 UTF-8 bytes
+        stderr = ''
+
+    monkeypatch.setattr(qs, 'MAX_JSON_BYTES', 10)
+    monkeypatch.setattr(qs.subprocess, 'run', lambda *args, **kwargs: FakeProc())
+    assert qs.collect(None, ['aiuse', '--available', '--json'], inputs[2]) is None
+
+    FakeProc.stdout = '{"a":"xy"}'  # 10 chars, 10 UTF-8 bytes
+    assert qs.collect(None, ['aiuse', '--available', '--json'], inputs[2]) == {'a': 'xy'}
+
+    called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError('subprocess.run should not be called')
+
+    monkeypatch.setattr(qs.subprocess, 'run', fail_if_called)
+    assert qs.collect(None, ['-aiuse', '--available'], inputs[2]) is None
+    assert not called
+
+
+def test_read_regular_bytes_validates_inputs_and_guards_close(tmp_path, monkeypatch):
+    with pytest.raises(ValueError):
+        qs._read_regular_bytes(None, 10)
+
+    sample = tmp_path / 'sample.txt'
+    sample.write_bytes(b'hello')
+
+    real_os = qs.os
+    opened = False
+
+    class OpenTrackingOs:
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+        def open(self, *args, **kwargs):
+            nonlocal opened
+            opened = True
+            return real_os.open(*args, **kwargs)
+
+    monkeypatch.setattr(qs, 'os', OpenTrackingOs())
+    with pytest.raises(ValueError):
+        qs._read_regular_bytes(sample, -1)
+    assert not opened
+    with pytest.raises(ValueError):
+        qs._read_regular_bytes(sample, True)
+    assert not opened
+
+    class CloseBoomOs:
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+        def close(self, fd):
+            real_os.close(fd)
+            raise OSError('close boom')
+
+    monkeypatch.setattr(qs, 'os', CloseBoomOs())
+    assert qs._read_regular_bytes(sample, 10) == b'hello'
+
+    class FstatAndCloseBoomOs(CloseBoomOs):
+        def fstat(self, _fd):
+            raise RuntimeError('primary error')
+
+    monkeypatch.setattr(qs, 'os', FstatAndCloseBoomOs())
+    with pytest.raises(RuntimeError, match='primary error'):
+        qs._read_regular_bytes(sample, 10)
+
+
+def test_signal_nan_collected_at_is_strict_json_safe(inputs):
+    inputs[0]['available'][0]['collected_at'] = float('nan')
+    output = qs.evaluate(inputs[0], inputs[1], NOW, START, inputs[2])
+    encoded = json.dumps(output, allow_nan=False)
+    decoded = json.loads(encoded)
+    codex = next(p for p in decoded['pools'] if p['pool'] == 'codex/default')
+    assert codex['collected_at'] is None
+    assert not codex['routable']
+    assert codex['reason'] == 'stale_or_pre_wave_reading'
