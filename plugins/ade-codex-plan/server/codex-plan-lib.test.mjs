@@ -167,6 +167,30 @@ test("queued examples and notifications do not enable Plan Mode", async () => {
   }
 });
 
+test("a soft-steer offer leaves the running turn alone and idle dispatch asks for Plan Mode", async () => {
+  const server = makeServer();
+  const state = { active: new Set(), pendingContinue: new Map() };
+  registerAdeCodexPlanServer(server, { state, log: () => {} });
+  const agent = { id: "a1", provider: "codex", status: "running", options: {}, metadata: {} };
+  const { paseo, calls } = makeFakePaseo(agent);
+  const hook = server.hooks.get("agent.prompt.before");
+  const prompt = [
+    markedMessage("Ordinary message", "one"),
+    markedMessage("/loose backlog", "two"),
+  ].join("\n\n");
+  const request = { agentId: "a1", provider: "codex", prompt };
+
+  assert.equal(await hook({ request: { ...request, activeTurnBehavior: "steer" } }, { paseo }), undefined);
+  assert.deepEqual(calls, [{ op: "refresh" }]);
+  assert.equal(state.active.has(agent.id), false);
+  assert.deepEqual(agent.metadata, {});
+
+  agent.status = "idle";
+  const result = await hook({ request: { ...request, activeTurnBehavior: "queue" } }, { paseo });
+  assert.deepEqual(result.options, { plan_mode: true });
+  assert.equal(agent.metadata[META_COMMAND], "loose");
+});
+
 test("ade_codex_exit_plan_mode disables plan_mode and auto-continues once on turn.after", async () => {
   const server = makeServer();
   const state = { active: new Set(["a2"]), pendingContinue: new Map() };

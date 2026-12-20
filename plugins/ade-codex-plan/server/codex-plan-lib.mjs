@@ -174,6 +174,12 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
         if (handle && typeof handle.refresh === "function") {
           snap = (await handle.refresh().catch(() => null))?.agent ?? null;
         }
+        // A soft steer may carry the very same batch as an idle dispatch.
+        // Only turn/start can negotiate Codex's collaboration mode. Let the
+        // native skill admission keep an ineligible steer queued without
+        // changing the options or ownership of its preceding turn.
+        if (request.activeTurnBehavior === "steer" && snap?.status !== "idle") return;
+
         const alreadyPlan =
           request.options?.plan_mode === true || isPlanModeEnabled(snap);
         if (alreadyPlan) return;
