@@ -362,13 +362,22 @@ fence plus launches can overrun; L4).
    `set` works on an agent in `error` **and** that the queued message starts a turn there. If `set` refuses, exits 4,
    the message does not start a turn, or no same-provider pool passes, the pass goes to rung 1. Rung 0 honours
    `~/CLAUDE.md` item 9 (resume before relaunch).
-   The `loose-all-quota-switch` slice applies the in-place switch and readback
-   to eligible idle Pi sessions during an explicit `/loose-all` sweep. It
-   checks the exact account against router quota and host-local latches, then
-   sends the audit turn after verification. A confirmed cap on that turn
-   permits one fallback while the sweep is running. Remote boxes whose
-   host-local quota and latches cannot be checked retain ordinary audit
-   delivery and report that quota was unverified.
+   An explicit `/loose-all` applies the in-place switch and readback to eligible
+   idle Pi sessions on the coordinator and registered boxes. It checks each
+   exact account against the coordinator's fresh merged router quota. It checks
+   local, target-host, and fleet confirmed-failure latches. If fleet state is
+   unavailable, the remote action needs a target-local latch read over the
+   configured fleet SSH alias. Missing or stale quota, an unverified latch
+   check, or an unverified model switch holds the send.
+
+   Confirmed Pi caps write host-local state and merge into
+   `ade.fleet.v1.quota.latches`. The fleet merge preserves the longer active
+   latch, and an Anthropic Console reset stated in UTC supplies its expiry.
+   A cap without a stated reset requires explicit clearing. Clear the host-local
+   copies before removing that fleet entry with the coordination state CAS.
+   An enrolled host can publish pre-existing latches by running its own sweep.
+   The sweep lists closed depleted sessions and leaves them closed. It permits
+   one recovery attempt if a delivered audit turn hits a newly confirmed cap.
    The scheduled recovery pass and rung 1 remain separate.
 
 9. **Rung 1: fence, then relaunch.** Only when rung 0 does not apply, and only after slices T and 4b (VI).

@@ -24,6 +24,10 @@ def reading(left):
 
 @pytest.fixture(autouse=True)
 def isolate(monkeypatch, tmp_path):
+    def offline(*_args, **_kwargs):
+        raise defaults.ade_coord.CoordinationError("BROKER_UNAVAILABLE")
+
+    monkeypatch.setattr(defaults.ade_coord, "call", offline)
     monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(tmp_path / "blocks.json"))
     monkeypatch.setattr(router, "AIUSE_CONFIG", tmp_path / "no-config.toml")
     monkeypatch.setattr(router, "paseo_providers", lambda: {"pi", "claude", "codex", "cursor"})
@@ -388,3 +392,38 @@ def test_invalid_cap_ttl_warns_without_activating_latch(monkeypatch, caplog):
     assert defaults.agent_cap('402 {"error":{"type":"billing_error","message":"Out of credits"}}',
                               "cursor/example", None, use_observation_time=True) == (None, None)
     assert "routing.pi_last_error.latch_ttl_seconds must be an integer" in caplog.text
+
+
+def test_confirmed_cap_publishes_exact_account_and_expiry_with_cas_retry(monkeypatch):
+    namespace = "opencode-go-dclark"
+    model = f"{namespace}/example"
+    another = {"reason": "quota", "at": "2026-12-20T14:00:00+00:00"}
+    state = {"key": defaults.FLEET_LATCH_KEY, "seq": 0, "record": None}
+    conflict = True
+
+    def fake_coord(command, request):
+        nonlocal conflict
+        assert request["key"] == defaults.FLEET_LATCH_KEY
+        if command == "fleet state get":
+            return state.copy()
+        assert command == "fleet state cas"
+        assert request["expected_seq"] == state["seq"]
+        if conflict:
+            conflict = False
+            state.update(seq=1, record={"schema_version": 1, "blocked": {namespace: another}})
+            raise defaults.ade_coord.FleetConflict(state.copy())
+        state.update(seq=2, record=request["record"])
+        return state.copy()
+
+    monkeypatch.setattr(defaults.ade_coord, "call", fake_coord)
+    snapshot = {"id": "worker", "provider": "pi", "status": "error",
+                "model": ANTHROPIC_MODEL, "lastError": SPEND_CAP}
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)["fleet_published"]
+    seq, records = defaults.fleet_latch_records()
+    assert seq == 2
+    assert records[namespace] == another
+    assert records["anthropic"]["until"] == "2027-01-01T00:00:00+00:00"
+    assert defaults.latch_from_snapshot(snapshot | {
+        "model": model, "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}',
+    }, "worker", dry_run=False)["service"] == namespace
+    assert defaults.fleet_latch_records() == (seq, records)

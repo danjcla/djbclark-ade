@@ -632,9 +632,9 @@ compatibility bound, not a software version pin or permission to upgrade/restart
 
 ## Disjoint fleet streams and daemon-only runtime IPC (`ade.fleet.v1.*`)
 
-Fleet health beacons, manual interactive-host state, and the shared frontier reservation
-ledger live on two dedicated streams under the disjoint `ade.fleet.v1.*` namespace so they
-never enter `ADE_COORD_V1` (`ade.v1.>`):
+Fleet health beacons, interactive-host state, frontier reservations, and confirmed
+quota latches use dedicated streams in the `ade.fleet.v1.*` namespace. The core
+coordination stream `ADE_COORD_V1` covers `ade.v1.>`.
 
 - `ADE_FLEET_HEALTH_V1`: subjects `ade.fleet.v1.health.>`, `retention: "limits"`, `discard: "old"`,
   `max_msgs_per_subject: 1`, `max_age: 5m`, `max_bytes: 4 MiB` (beacons capped at `32 KiB`).
@@ -643,16 +643,26 @@ never enter `ADE_COORD_V1` (`ade.v1.>`):
   `max_bytes: 4 MiB` (each state payload capped at `24 KiB`, so `2 * 64 * 24 KiB = 3 MiB < 4 MiB`
   and one key's history can never evict another key's latest record).
 
+- `ADE_FLEET_QUOTA_V1` stores `ade.fleet.v1.quota.latches` with limits
+  retention, eight revisions, a 4 MiB limit, and no stream TTL. Each revision
+  holds schema version 1 and a `blocked` map keyed by Pi pool or account
+  namespace. The map contains the failure class, observation time, and
+  optional UTC expiry. It carries no transcripts or error text. The existing
+  `fleet state get` and `fleet state cas` commands read and merge the map using
+  the key `quota.latches`. Provision the new stream with the existing explicit
+  `broker provision-fleet` command during rollout. It leaves the subjects of
+  existing streams as configured.
+
 Commands (`bin/ade-coord` accepts two-word admin commands and three-word fleet runtime commands):
 
 | Command | Transport | Request JSON | Result / Failure Contract |
 | --- | --- | --- | --- |
 | `broker provision-fleet` | Direct audited CLI only (refused on `coord.sock`) | `{"confirm": "ADE_FLEET_V1"}` | Creates missing fleet streams or validates existing specs (`{"streams": [...], "implicit": false}`). Rejects any other `confirm` with `INVALID`. |
-| `fleet doctor` | `coord.sock` or audited CLI (read-only) | `{}` | Validates both streams and rejects unsafe routing/mirrors (`{"streams": [...]}` or `FLEET_NOT_PROVISIONED` / `UNSUPPORTED`). |
+| `fleet doctor` | `coord.sock` or audited CLI (read-only) | `{}` | Validates the fleet streams and rejects unsafe routing/mirrors (`{"streams": [...]}` or `FLEET_NOT_PROVISIONED` / `UNSUPPORTED`). |
 | `fleet health publish` | Persistent `coord.sock` only (never spawns `sudo-secretspec`) | `{"host": "<host>", "beacon": {...}, "generation": N}` | Publishes to `ade.fleet.v1.health.<host>` and updates `fleet_beacons.json` (`0600`); returns `{"ok": true, "host", "seq"}`. |
 | `fleet health list` | Persistent `coord.sock` only | `{"generation": N}` | Reads latest per-host beacons, updates `fleet_beacons.json` (`0600`), and returns `{"beacons": {...}, "updated_at"}`. |
-| `fleet state get` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger", "generation": N}` | Reads authoritative latest record via `last_by_subj`, updates `fleet_interactive_cache.json` (`0600`) for `interactive`, and returns `{"key", "seq", "record"}` (`seq: 0, record: null` if absent). |
-| `fleet state cas` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger", "expected_seq": N, "record": {...}, "generation": N}` | Publishes with JetStream `expect.lastSubjectSequence`; returns `{"key", "seq", "record"}` on success or rejects with `CAS_CONFLICT` carrying `current: {"seq", "record"}`. |
+| `fleet state get` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger"\|"quota.latches", "generation": N}` | Reads authoritative latest record via `last_by_subj`, updates `fleet_interactive_cache.json` (`0600`) for `interactive`, and returns `{"key", "seq", "record"}` (`seq: 0, record: null` if absent). |
+| `fleet state cas` | Persistent `coord.sock` only | `{"key": "interactive"\|"frontier.ledger"\|"quota.latches", "expected_seq": N, "record": {...}, "generation": N}` | Publishes with JetStream `expect.lastSubjectSequence`; returns `{"key", "seq", "record"}` on success or rejects with `CAS_CONFLICT` carrying `current: {"seq", "record"}`. |
 
 All fleet runtime commands validate `generation` without loading the role registry, reject
 credential-shaped keys/values, and fail closed with `DAEMON_UNAVAILABLE` / `BROKER_UNAVAILABLE`

@@ -82,6 +82,10 @@ def isolate(monkeypatch, tmp_path):
     monkeypatch.setenv("ADE_COORD_ENROLLMENT_MARKER", str(tmp_path / "no-enrollment"))
     monkeypatch.setenv("ADE_SELF_SESSION_STATE", str(tmp_path))
     monkeypatch.setenv("PASEO_HOME", str(tmp_path))
+    def no_live_client(**_kwargs):
+        pytest.fail("unexpected Paseo connection in fake test")
+
+    monkeypatch.setattr(tell, "PaseoClient", no_live_client)
     monkeypatch.setattr(tell, "process_table", lambda: {})
     monkeypatch.setattr(tell, "process_agent", lambda pid: "")
     monkeypatch.setattr(tell, "process_cwds", lambda pids: {})
@@ -1575,31 +1579,35 @@ def test_fleet_idle_sweep_keeps_host_boundaries_and_staggers_each_box(monkeypatc
         return {"label": label, "serverId": server_id, "targetDescription": endpoint,
                 "enabled": True, "status": status}
 
-    def fake_cli(*argv, env, allow_status_handshake=False):
-        if argv == ("host", "ls"):
-            return [host("remote", "remote-daemon", remote_endpoint),
-                    host("remote-alias", "remote-daemon", remote_endpoint),
-                    host("renamed", "dann-daemon", "wss://dann.example.test:7263"),
-                    host("offline", "offline-daemon", "wss://offline.example.test:7263", "offline")]
-        assert argv[:2] == ("--host", remote_endpoint)
-        command = argv[2:]
-        if command == ("daemon", "status"):
-            assert allow_status_handshake
-            return {"serverId": "remote-daemon", "connectedDaemon": "reachable"}
-        if command == ("ls", "-g", "--background"):
-            return remote
-        if command == ("workspace", "ls"):
-            return [{"workspaceId": WORKSPACE, "name": "Remote Window"}]
-        if command == ("permit", "ls"):
-            return []
-        if command[:2] == ("agent", "inspect"):
-            return {"Id": command[2], "Archived": False, "ArchivedAt": None, "PendingPermissions": [],
-                    "Status": "closed" if command[2] == became_closed else "idle"}
-        if command[:2] == ("agent", "logs"):
-            return {"agentId": command[2], "items": remote_ack[command[2]]}
-        raise AssertionError(command)
+    def hosts(_env):
+        return [host("remote", "remote-daemon", remote_endpoint),
+                host("remote-alias", "remote-daemon", remote_endpoint),
+                host("renamed", "dann-daemon", "wss://dann.example.test:7263"),
+                host("offline", "offline-daemon", "wss://offline.example.test:7263", "offline")]
 
-    monkeypatch.setattr(tell, "paseo_json", fake_cli)
+    class Routed:
+        def fetch_agents(self, **_kwargs):
+            return remote
+
+        def fetch_workspaces(self, **_kwargs):
+            return [{"workspaceId": WORKSPACE, "name": "Remote Window"}]
+
+        def list_pending_permissions(self):
+            return []
+
+        def fetch_agent(self, ident):
+            match = next(agent for agent in remote if agent["id"] == ident)
+            return match | ({"status": "closed"} if ident == became_closed else {})
+
+        def iter_agent_timeline_pages(self, ident, **_kwargs):
+            yield remote_ack.get(ident, []), None, None
+
+    monkeypatch.setattr(tell, "connected_idle_hosts", hosts)
+    @tell.contextmanager
+    def connect(_client):
+        yield Routed()
+
+    monkeypatch.setattr(tell.RemoteIdleClient, "connect", connect)
     monkeypatch.setattr(tell, "local_host_name", lambda: "bigmac")
     sent = []
     def fake_send(client, target, prompt, _env):
@@ -1643,6 +1651,10 @@ def test_fleet_unavailable_box_is_visible_without_preventing_local_preview(monke
                      "status": "online", "targetDescription": "wss://remote.example.test:7263"}]
         raise tell.DaemonError("unreachable")
     monkeypatch.setattr(tell, "paseo_json", cli)
+    def unavailable(_client):
+        raise tell.DaemonError("unreachable")
+
+    monkeypatch.setattr(tell.RemoteIdleClient, "verify_server", unavailable)
     monkeypatch.setattr(tell, "local_host_name", lambda: "bigmac")
     sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "--no-quota-switch", "/loose")))
     sweep.refresh()
@@ -1663,7 +1675,7 @@ def test_remote_queue_uses_registered_endpoint_and_never_falls_back(monkeypatch)
         raise tell.subprocess.TimeoutExpired(argv, kwargs["timeout"])
     monkeypatch.setattr(tell.subprocess, "run", fail_ambiguous)
     assert tell.queue_message(client, REMOTE, "sweep prompt", env) == "send outcome unknown (timeout)"
-    assert calls == [(["paseo", "--host", endpoint, "send", "--no-wait", "--json", "--behavior", "queue",
+    assert calls == [(["paseo", "send", "--server", "remote-daemon", "--no-wait", "--json", "--behavior", "queue",
                        REMOTE, "--prompt", "sweep prompt"], env)]
 
 
@@ -1672,24 +1684,40 @@ def test_remote_endpoint_reassignment_fails_closed_before_inventory_and_before_s
     endpoint = "wss://remote.example.test:7263"
     observed = "wrong-daemon"
     reads = []
-    def cli(*argv, env, allow_status_handshake=False):
-        reads.append(argv)
-        assert argv[:2] == ("--host", endpoint)
-        if argv[2:] == ("daemon", "status"):
-            assert allow_status_handshake
-            return {"connectedDaemon": "reachable", "serverId": observed}
-        if argv[2:] == ("ls", "-g", "--background"):
-            return [row(REMOTE, "idle")]
-        return []
+    class Routed:
+        @property
+        def server_info(self):
+            return {"serverId": observed}
 
-    monkeypatch.setattr(tell, "paseo_json", cli)
+        def fetch_agents(self, **_kwargs):
+            reads.append("inventory")
+            return [row(REMOTE, "idle")]
+
+        def fetch_workspaces(self, **_kwargs):
+            return []
+
+        def list_pending_permissions(self):
+            return []
+
+    class Local:
+        @tell.contextmanager
+        def routed(self, server):
+            assert server == "remote-daemon"
+            reads.append("verify")
+            yield Routed()
+
+    @tell.contextmanager
+    def websocket():
+        yield Local()
+
+    monkeypatch.setattr(tell, "PaseoClient", lambda **kw: SimpleNamespace(websocket=websocket))
     monkeypatch.setattr(tell, "queue_message", lambda *_args: pytest.fail("sent to mismatched box"))
     args = tell.parse_args(["idle", "/loose"])
     remote = tell.RemoteIdleClient("remote-daemon", endpoint, {})
     m = tell.Monitor(args, remote, CALLER, server="remote-daemon")
     with pytest.raises(tell.DaemonError, match="registered server ID"):
         m.refresh()
-    assert [argv[2:] for argv in reads] == [("daemon", "status")]
+    assert reads == ["verify"]
 
     observed = "remote-daemon"
     m.refresh()
@@ -2354,7 +2382,8 @@ def test_cap_after_switch_latches_and_tries_one_fallback(quota_sweep):
 def test_remote_latch_unverified_and_readback_mismatch_hold_send(quota_sweep, monkeypatch):
     session, client, _, events = quota_sweep
     session.remote = True
-    assert session.quota_prepare(LEAD, client.agents[LEAD]) == (True, None)
+    client.local_latch_records = lambda: None
+    assert session.quota_prepare(LEAD, client.agents[LEAD]) == (False, None)
     assert session.quota_checks[LEAD]["reason"] == "host-quota-latch-unverified"
     session.remote = False
 
@@ -2545,3 +2574,116 @@ def test_clinepass_primary_label_applies_to_sweep_only(shipped_sweep_account_lab
     info = r._bound_pi_account(r.BY_NAME["clinepass"], "bulk", pools["clinepass"],
                                min_headroom=15, repo="techno-euphora")
     assert "pi_account_block" in info
+
+@pytest.mark.parametrize("second_timeout", [False, True])
+def test_registered_verify_retries_only_one_timeout(monkeypatch, second_timeout):
+    calls, delays = [], []
+    client = tell.RemoteIdleClient("remote-daemon", "wss://remote.example.test", {})
+
+    @tell.contextmanager
+    def connect():
+        calls.append("verify")
+        if len(calls) == 1 or second_timeout:
+            raise tell.DaemonError("daemon WebSocket timed out")
+        yield
+
+    monkeypatch.setattr(client, "connect", connect)
+    monkeypatch.setattr(tell.time, "sleep", delays.append)
+    if second_timeout:
+        with pytest.raises(tell.DaemonError, match="timed out after two attempts"):
+            client.verify_server()
+    else:
+        client.verify_server()
+    assert calls == ["verify", "verify"]
+    assert delays == [0.25]
+
+
+def test_password_managed_model_helper_uses_child_environment(monkeypatch):
+    client = tell.RemoteIdleClient("remote-daemon", "wss://bigmac.greyhound-sidemirror.ts.net:7263",
+                                   {"PASEO_PASSWORD": "fake-local-only"})
+    mode = tell.Monitor(tell.parse_args(["idle", "$loose"]), client, CALLER, server=client.server)
+    fake_password = "fake-bigmac-daemon-credential"
+    calls = []
+
+    def secret(name, *, reason):
+        assert name == "PASEO_BIGMAC_DAEMON_PASSWORD"
+        assert reason
+        return fake_password.encode()
+
+    def verify(*argv, env, allow_status_handshake):
+        assert argv == ("--host", client.endpoint, "daemon", "status")
+        assert allow_status_handshake
+        assert env["PASEO_PASSWORD"] == fake_password
+        return {"serverId": client.server, "connectedDaemon": "reachable"}
+
+    def run(argv, *, env, **_kwargs):
+        assert fake_password not in " ".join(argv)
+        assert env["PASEO_PASSWORD"] == fake_password
+        calls.append(argv[1:])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(tell, "ss_get_secret_bytes", secret)
+    monkeypatch.setattr(tell, "paseo_json", verify)
+    monkeypatch.setattr(tell.subprocess, "run", run)
+    mode.model_command("set", LEAD, CURSOR, "--require-idle")
+    mode.model_command("get", LEAD, "--json")
+    assert calls == [["set", LEAD, CURSOR, "--require-idle", "--host", client.endpoint],
+                     ["get", LEAD, "--json", "--host", client.endpoint]]
+    assert client.env["PASEO_PASSWORD"] == "fake-local-only"
+
+
+@pytest.mark.parametrize("fleet_up,target_up,stale,expected", [
+    (True, False, False, "exhausted"),
+    (False, True, False, "exhausted"),
+    (False, False, False, "host-quota-latch-unverified"),
+    (True, False, True, "quota-unknown"),
+])
+def test_remote_quota_switch_uses_fleet_latch_or_authenticated_fallback(
+        quota_sweep, monkeypatch, fleet_up, target_up, stale, expected):
+    session, client, quota, events = quota_sweep
+    session.remote = True
+    client.verify_server = lambda: None
+    client.agents[LEAD]["model"] = "opencode-go-dclark/hy4-flash"
+    quota["go"] = {"pi_account_readings": {
+        "dclark": {"remaining": 0, "age_s": 1},
+        "t-e": {"remaining": 90, "age_s": 1},
+    }}
+    blocked = {"anthropic": {"reason": "billing", "at": "2026-12-20T00:00:00+00:00"}}
+
+    def fleet():
+        if not fleet_up:
+            raise tell.ade_coord.CoordinationError("BROKER_UNAVAILABLE")
+        return 1, blocked
+
+    monkeypatch.setattr(tell.pi_defaults, "fleet_latch_records", fleet)
+    client.local_latch_records = lambda: blocked if target_up else None
+    if stale:
+        quota["go"]["pi_account_readings"]["dclark"]["age_s"] = tell.router.STALE_SOFT + 1
+    session.refresh()
+    session.deliver()
+    assert session.quota_checks[LEAD]["reason"] == expected
+    if expected == "exhausted":
+        assert events == [("set", LEAD, CURSOR, "--require-idle"), ("get", LEAD, "--json"), ("send", LEAD)]
+        assert session.quota_switches[0]["readback_ok"]
+    else:
+        assert events == []
+
+
+def test_remote_local_latch_fallback_is_bound_to_server_identity(monkeypatch):
+    client = tell.RemoteIdleClient("remote-daemon", "wss://remote.example.test", {},
+                                   fleet_host=SimpleNamespace(ssh_alias="remote-alias"))
+    observed = "remote-daemon"
+    blocked = {"anthropic": {"reason": "billing", "at": "2026-12-20T00:00:00+00:00"}}
+
+    def run(argv, **kwargs):
+        assert argv[:2] == ["ssh", "-o"]
+        assert ["--", "remote-alias"] == argv[-3:-1]
+        assert "--list-local-blocks" in argv[-1]
+        assert kwargs["timeout"] == 6
+        return SimpleNamespace(returncode=0, stdout=observed + "\n" + json.dumps(
+            {"schema_version": 1, "blocked": blocked}))
+
+    monkeypatch.setattr(tell.subprocess, "run", run)
+    assert client.local_latch_records() == blocked
+    observed = "other-daemon"
+    assert client.local_latch_records() is None
