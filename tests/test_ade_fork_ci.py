@@ -249,6 +249,9 @@ def test_regexes_reject_trailing_newline():
     ("artifact_name", "qualified\x00-3-1"),
     ("artifact_name", "qualified\u202e-3-1"),
     ("artifact_name", "qualified\u2029-3-1"),
+    ("artifact_name", " qualified-pilot-3-1"),
+    ("artifact_name", "\tqualified-pilot-3-1"),
+    ("artifact_name", "qualified-pilot-3-1 "),
     ("workflow_ref", "main\u200b"),
     ("workflow_ref", "main\x7f"),
     ("workflow_ref", "main\ud800"),
@@ -488,18 +491,32 @@ def test_open_archive_dir_macos_alias_gate(tmp_path, monkeypatch):
     # Verify non-darwin refuses symlinked /var alias; darwin allows only root-owned private/* alias.
     real_open = os.open
     real_lstat = os.lstat
+    real_fstat = os.fstat
     real_readlink = os.readlink
     private_dir = tmp_path / "private" / "var"
     private_dir.mkdir(parents=True)
 
     calls = []
+    tracked_fds = {}
+    closed_fds = []
+    real_close = os.close
+
     def fake_open(path, flags, *args, **kwargs):
         calls.append((path, flags, kwargs.get("dir_fd")))
         if path == "/" and kwargs.get("dir_fd") is None:
             return real_open(tmp_path, flags)
         if path == "var" and len(calls) == 2:
             raise OSError(40, "too many levels of symbolic links")
-        return real_open(path, flags, *args, **kwargs)
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == "private":
+            tracked_fds[fd] = "private"
+        elif path == "var" and kwargs.get("dir_fd") in tracked_fds:
+            tracked_fds[fd] = "var"
+        return fd
+
+    def fake_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
 
     def fake_lstat(path, dir_fd=None):
         if path == "var":
@@ -511,14 +528,43 @@ def test_open_archive_dir_macos_alias_gate(tmp_path, monkeypatch):
             return "private/var"
         return real_readlink(path, dir_fd=dir_fd)
 
+    def make_fake_fstat(priv_uid=0, priv_mode=stat.S_IFDIR | 0o755, nxt_uid=0, nxt_mode=stat.S_IFDIR | 0o755):
+        def _fake_fstat(fd):
+            role = tracked_fds.get(fd)
+            if role == "private":
+                return SimpleNamespace(st_mode=priv_mode, st_uid=priv_uid)
+            if role == "var":
+                return SimpleNamespace(st_mode=nxt_mode, st_uid=nxt_uid)
+            return real_fstat(fd)
+        return _fake_fstat
+
     monkeypatch.setattr(module.os, "open", fake_open)
+    monkeypatch.setattr(module.os, "close", fake_close)
     monkeypatch.setattr(module.os, "lstat", fake_lstat)
+    monkeypatch.setattr(module.os, "fstat", make_fake_fstat())
     monkeypatch.setattr(module.os, "readlink", fake_readlink)
     monkeypatch.setattr(module.sys, "platform", "darwin")
     fd = module._open_archive_dir(Path("/var"))
     os.close(fd)
 
+    # Non-root or non-directory priv_fd / nxt rejected and closed even on darwin.
+    for kwargs in (
+        {"priv_uid": 501},
+        {"priv_mode": stat.S_IFREG | 0o644},
+        {"nxt_uid": 501},
+        {"nxt_mode": stat.S_IFREG | 0o644},
+    ):
+        calls.clear()
+        tracked_fds.clear()
+        closed_fds.clear()
+        monkeypatch.setattr(module.os, "fstat", make_fake_fstat(**kwargs))
+        with pytest.raises(OSError):
+            module._open_archive_dir(Path("/var"))
+        for tracked_fd in tracked_fds:
+            assert tracked_fd in closed_fds
+
     # Non-root symlink owner rejected even on darwin.
+    monkeypatch.setattr(module.os, "fstat", make_fake_fstat())
     monkeypatch.setattr(
         module.os, "lstat",
         lambda path, dir_fd=None: SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=501)
@@ -571,3 +617,116 @@ def test_base_exception_cleans_temp_file_and_fifo_rejected(tmp_path):
     assert "u:p/w" not in evaluator._last_error
     assert "https://***@example.com/r" in evaluator._last_error
     assert "\x1b" not in evaluator._last_error
+
+
+def test_sanitize_error_text_linear_time():
+    import ade_fork_ci as module
+    import time
+
+    for payload in (
+        "a" * 50_000,
+        "a" * 65_536,
+        ("a" * 100 + "://") * 500,
+        "https://" + "/" * 30_000 + "@" + "a" * 10_000,
+        "\x1b" + " " * 50_000,
+        "\x1b" * 20_000 + " " * 20_000,
+        "\x1bP" * 20_000,
+        "?" + "a=1&" * 10_000,
+    ):
+        start = time.perf_counter()
+        module._sanitize_error_text(payload)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 0.1, f"slow sanitization ({elapsed:.4f}s) for payload len={len(payload)}"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("foo_https://u:p@ex.com/", "foo_https://***@ex.com/"),
+    ("https://u:p@a.test/x,https://u:p@b.test/y", "https://***@a.test/x,https://***@b.test/y"),
+    ("https://u:p@a.test/x;https://u:p@b.test/y", "https://***@a.test/x;https://***@b.test/y"),
+    ("https://a.test/x,https://u:p@b.test/y", "https://a.test/x,https://***@b.test/y"),
+    ("https://a.test/x;https://u:p@b.test/y", "https://a.test/x;https://***@b.test/y"),
+    ("https://u:p@s/w@evil.com/x", "https://***@evil.com/x"),
+    ("https://u:p@s.com/w@evil.com/x", "https://***@evil.com/x"),
+    ("https://alice.smith:1234/@evil.com/path", "https://***@evil.com/path"),
+    ("https://alice:1234/@evil.com/path", "https://***@evil.com/path"),
+    ("https://alice:1234/@localhost/path", "https://***@localhost/path"),
+    ("https://alice:1234/@[::1]/path", "https://***@[::1]/path"),
+    ("[https://alice:1234/@[::1]]", "[https://***@[::1]]"),
+    ("https://alice:00001/@evil.com/path", "https://***@evil.com/path"),
+    ("https://user:080/@evil.com/path", "https://***@evil.com/path"),
+    ("https://alice/secret@evil.com/x", "https://***@evil.com/x"),
+    ("https://user:pa/ss@my_host.internal/x", "https://***@my_host.internal/x"),
+    ("https://user:p`s@example.com/x", "https://***@example.com/x"),
+    ("https://u:p,q@evil.com/x", "https://***@evil.com/x"),
+    ("https://u:p;q@evil.com/x", "https://***@evil.com/x"),
+    ("https://example.com/proxy/https://u:p/w@evil.com/x", "https://example.com/proxy/https://***@evil.com/x"),
+    ("https://u:p@example.com/@alice/repo", "https://***@example.com/@alice/repo"),
+    ("https://example.com/@alice/repo", "https://example.com/@alice/repo"),
+    ("https://[::1]:8080/@alice/repo", "https://[::1]:8080/@alice/repo"),
+    ("https://[2001:db8::1]:8080/@alice/repo", "https://[2001:db8::1]:8080/@alice/repo"),
+    ("https://intranet:8080/@alice/repo", "https://intranet:8080/@alice/repo"),
+    ("https://example.com:8443/@alice/pkg", "https://example.com:8443/@alice/pkg"),
+    ("https://github.com/@djbclark/repo", "https://github.com/@djbclark/repo"),
+    ("https://example.com/x?access_token=S1&ok=1", "https://example.com/x?access_token=***&ok=1"),
+    ("https://example.com/x?token=S2", "https://example.com/x?token=***"),
+    ("https://example.com/x?api_key=S3&password=S4", "https://example.com/x?api_key=***&password=***"),
+    ("https://example.com/x?secret=S5&sig=S6", "https://example.com/x?secret=***&sig=***"),
+    ("https://example.com/x?X-Amz-Signature=S7#access_token=S8", "https://example.com/x?X-Amz-Signature=***#access_token=***"),
+    ("https://example.com/x?next=https://u:p@b.test/y&sig=S9", "https://example.com/x?next=https://***@b.test/y&sig=***"),
+    ("https://example.com/x?access%5Ftoken=S10", "https://example.com/x?access%5Ftoken=***"),
+    ("https://example.com/x?token=S11,https://u:p@b.test/y", "https://example.com/x?token=***,https://***@b.test/y"),
+    ("https://example.com/p?page=1&email=a@b.com&token_count=5", "https://example.com/p?page=1&email=a@b.com&token_count=5"),
+])
+def test_sanitize_error_text_url_and_query_cases(raw, expected):
+    import ade_fork_ci as module
+    assert module._sanitize_error_text(raw) == expected
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("\x1b7", ""),
+    ("\x1b8", ""),
+    ("abc\x1b/def", "abc/def"),
+    ("\x1b !b", ""),
+    ("\x1b/A", ""),
+    ("\x1b(B", ""),
+    ("\x1bhello", "hello"),
+    ("\x1b[123", ""),
+    ("\x9b123", ""),
+    ("\x1bPfoo bar", ""),
+    ("\x90foo bar", ""),
+    ("\x1bPfoo\nreal", "real"),
+    ("\x90foo\nreal", "real"),
+    ("\x1bXfoo\nreal", "real"),
+    ("\x1b^foo\nreal", "real"),
+    ("\x1b_foo\nreal", "real"),
+    ("\x98foo\nreal", "real"),
+    ("\x9efoo\nreal", "real"),
+    ("\x9ffoo\nreal", "real"),
+    ("\x1bP1;2|line1\nline2\x1b\\ok", "ok"),
+])
+def test_sanitize_error_text_ansi_edge_cases(raw, expected):
+    import ade_fork_ci as module
+    assert module._sanitize_error_text(raw) == expected
+
+
+def test_parse_json_strict_prescans_before_loads(monkeypatch):
+    import ade_fork_ci as module
+
+    def fail_loads(*args, **kwargs):
+        raise AssertionError("json.loads must not be called when pre-scan rejects")
+
+    monkeypatch.setattr(module.json, "loads", fail_loads)
+    for payload in (
+        "[]," * (module.MAX_JSON_NODES + 1),
+        "[" + "[]," * module.MAX_JSON_NODES + "[]]",
+        "[" * 65 + "]" * 65,
+        "{" * 65 + "}" * 65,
+        "," * 100,
+    ):
+        with pytest.raises(ContractError, match="^github_evidence_unavailable$"):
+            module._parse_json_strict(payload)
+
+    monkeypatch.undo()
+    assert module._parse_json_strict('{"s": "a\\\\\\"[{,:\\"b", "n": 1}') == {"s": 'a\\"[{,:"b', "n": 1}
+    assert len(module._parse_json_strict("[" + ",".join(["0"] * (module.MAX_JSON_NODES - 1)) + "]")) == module.MAX_JSON_NODES - 1
+    assert isinstance(module._parse_json_strict("[" * 64 + "]" * 64), list)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -20,6 +21,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from ade_fork_release import ContractError, Receipt
 
@@ -57,16 +59,81 @@ _READ_REG_FLAGS = (
     | getattr(os, "O_NONBLOCK", 0)
     | getattr(os, "O_CLOEXEC", 0)
 )
-_ANSI_ESCAPE_RE = re.compile(
-    r"\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)"
-    r"|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\Z)"
-    r"|\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\|\x9c|\Z)"
-    r"|[\x90\x98\x9e\x9f][^\x1b\x9c]*(?:\x1b\\|\x9c|\Z)"
-    r"|\x1b\[[0-?]*[ -/]*(?:[@-~]|\Z)"
-    r"|\x9b[0-?]*[ -/]*(?:[@-~]|\Z)"
-    r"|\x1b(?:[@-Z\\-_]|[\x21-\x2f]+[@-~])?"
+_SCHEME_BODY_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
+_HOST_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+_IPV6_CHARS = frozenset("0123456789abcdefABCDEF:.")
+_URL_STOP_CHARS = frozenset("\"'<>?#")
+_QUERY_STOP_CHARS = frozenset("\"'<>")
+_QUERY_DELIM_RE = re.compile(r"[?&#;]")
+_QUERY_START_RE = re.compile(r"[?#]")
+_JSON_STRUCT_RE = re.compile(r'[{}\[\],:"]')
+_SECRET_QUERY_KEYS = frozenset({
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "oauth_token",
+    "session_token",
+    "csrf_token",
+    "bearer_token",
+    "private_token",
+    "client_token",
+    "api_token",
+    "security_token",
+    "token",
+    "jwt",
+    "api_key",
+    "apikey",
+    "x_api_key",
+    "private_key",
+    "client_key",
+    "auth_key",
+    "access_key",
+    "secret_key",
+    "signing_key",
+    "subscription_key",
+    "master_key",
+    "key",
+    "password",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "secret",
+    "client_secret",
+    "api_secret",
+    "webhook_secret",
+    "shared_secret",
+    "session_secret",
+    "app_secret",
+    "consumer_secret",
+    "private_secret",
+    "sig",
+    "signature",
+    "x_amz_signature",
+    "x_amz_security_token",
+    "x_amz_credential",
+    "x_goog_signature",
+    "x_goog_credential",
+    "authorization",
+    "auth",
+    "credential",
+    "credentials",
+    "session_id",
+    "sessionid",
+    "code_verifier",
+})
+_SECRET_QUERY_SUFFIXES = (
+    "_token",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_api_key",
+    "_apikey",
+    "_access_key",
+    "_private_key",
+    "_secret_key",
+    "_signature",
 )
-_URL_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s?#\"'<>]+)")
 
 
 def _has_surrogate(value: str) -> bool:
@@ -93,27 +160,337 @@ def _validate_timeout(timeout: Any) -> float:
     return value
 
 
-def _redact_url_match(match: re.Match[str]) -> str:
-    scheme, rest = match.group(1), match.group(2)
-    at = rest.find("@")
-    if at <= 0:
-        return match.group(0)
-    userinfo = rest[:at]
-    if "/" not in userinfo:
-        return f"{scheme}***@{rest[at + 1:]}"
-    first_segment, _, _ = userinfo.partition("/")
-    if ":" in first_segment:
-        host, _, after_colon = first_segment.partition(":")
-        is_port_and_user_path = (
-            after_colon.isascii()
-            and after_colon.isdigit()
-            and 1 <= len(after_colon) <= 5
-            and userinfo.endswith("/")
-            and ("." in host or host == "localhost")
-        )
-        if not is_port_and_user_path:
-            return f"{scheme}***@{rest[at + 1:]}"
-    return match.group(0)
+def _strip_ansi(text: str) -> str:
+    """Strip ANSI/ECMA-48 escape sequences in guaranteed O(n) time."""
+    if "\x1b" not in text and "\x90" not in text and "\x98" not in text and "\x9b" not in text and "\x9d" not in text and "\x9e" not in text and "\x9f" not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    i = 0
+    # Cached terminator search positions keep repeated string escapes O(n) total.
+    cached_bel = -2
+    cached_st_esc = -2
+    cached_st_c1 = -2
+
+    def _find_terminator(start: int, *, allow_bel: bool) -> int:
+        nonlocal cached_bel, cached_st_esc, cached_st_c1
+        best = -1
+        best_end = -1
+        if allow_bel:
+            if cached_bel != -1 and cached_bel < start:
+                cached_bel = text.find("\x07", start)
+            if cached_bel != -1:
+                best = cached_bel
+                best_end = cached_bel + 1
+        if cached_st_esc != -1 and cached_st_esc < start:
+            cached_st_esc = text.find("\x1b\\", start)
+        if cached_st_esc != -1 and (best == -1 or cached_st_esc < best):
+            best = cached_st_esc
+            best_end = cached_st_esc + 2
+        if cached_st_c1 != -1 and cached_st_c1 < start:
+            cached_st_c1 = text.find("\x9c", start)
+        if cached_st_c1 != -1 and (best == -1 or cached_st_c1 < best):
+            best = cached_st_c1
+            best_end = cached_st_c1 + 1
+        return best_end
+
+    def _skip_unterminated(start: int) -> int:
+        nl = text.find("\n", start)
+        cr = text.find("\r", start)
+        if nl == -1 and cr == -1:
+            return n
+        if nl == -1:
+            return cr
+        if cr == -1:
+            return nl
+        return nl if nl < cr else cr
+
+    while i < n:
+        ch = text[i]
+        if ch == "\x1b":
+            if i + 1 >= n:
+                break
+            nxt = text[i + 1]
+            code = ord(nxt)
+            if nxt == "[":
+                j = i + 2
+                while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                    j += 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+            elif nxt == "]":
+                end = _find_terminator(i + 2, allow_bel=True)
+                i = end if end != -1 else _skip_unterminated(i + 2)
+            elif nxt in ("P", "X", "^", "_"):
+                end = _find_terminator(i + 2, allow_bel=False)
+                i = end if end != -1 else _skip_unterminated(i + 2)
+            elif 0x30 <= code <= 0x5F:
+                i += 2
+            elif 0x20 <= code <= 0x2F:
+                j = i + 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x30 <= ord(text[j]) <= 0x7E:
+                    # Avoid dropping 'd' from a literal path after a stray ESC like "\x1b/def".
+                    if text[i + 1 : j] == "/" and "a" <= text[j] <= "z":
+                        i += 1
+                    else:
+                        i = j + 1
+                else:
+                    i = j
+            else:
+                i += 1
+        elif ch == "\x9b":
+            j = i + 1
+            while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                j += 1
+            while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                j += 1
+            if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                j += 1
+            i = j
+        elif ch == "\x9d":
+            end = _find_terminator(i + 1, allow_bel=True)
+            i = end if end != -1 else _skip_unterminated(i + 1)
+        elif ch in ("\x90", "\x98", "\x9e", "\x9f"):
+            end = _find_terminator(i + 1, allow_bel=False)
+            i = end if end != -1 else _skip_unterminated(i + 1)
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _is_canonical_port(port_text: str) -> bool:
+    return (
+        bool(port_text)
+        and port_text.isascii()
+        and port_text.isdigit()
+        and not port_text.startswith("0")
+        and len(port_text) <= 5
+        and 1 <= int(port_text) <= 65535
+    )
+
+
+def _is_valid_ipv6_literal(host: str) -> bool:
+    if not (host.startswith("[") and host.endswith("]")):
+        return False
+    inner = host[1:-1]
+    if not inner or len(inner) > 64 or any(ch not in _IPV6_CHARS for ch in inner):
+        return False
+    try:
+        ipaddress.IPv6Address(inner)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_valid_host_name(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    trimmed = host[:-1] if host.endswith(".") and len(host) > 1 else host
+    labels = trimmed.split(".")
+    for label in labels:
+        if not label or len(label) > 63:
+            return False
+        if label.startswith("-") or label.endswith("-"):
+            return False
+        if any(ch not in _HOST_LABEL_CHARS for ch in label):
+            return False
+    return True
+
+
+def _split_host_and_port(host_port: str) -> tuple[str, bool, bool]:
+    if host_port.startswith("["):
+        close = host_port.find("]")
+        if close == -1:
+            return "", False, False
+        host = host_port[: close + 1]
+        if not _is_valid_ipv6_literal(host):
+            return "", False, False
+        after = host_port[close + 1 :]
+        if not after:
+            return host, False, True
+        if after.startswith(":"):
+            port_ok = _is_canonical_port(after[1:])
+            return host, port_ok, port_ok
+        return "", False, False
+    if ":" in host_port:
+        host, _, port = host_port.partition(":")
+        if ":" in port:
+            return "", False, False
+        port_ok = _is_canonical_port(port)
+        return host, port_ok, port_ok and _is_valid_host_name(host)
+    return host_port, False, _is_valid_host_name(host_port)
+
+
+def _is_qualified_host(host: str) -> bool:
+    return host.startswith("[") or host.lower() == "localhost" or "." in host
+
+
+def _looks_like_host_after_at(rest_after_at: str) -> bool:
+    seg = rest_after_at.split("/", 1)[0]
+    if seg.startswith("[") and (close := seg.find("]")) != -1:
+        seg = seg[: close + 1] + seg[close + 1 :].rstrip(",;)]}")
+    else:
+        seg = seg.rstrip(",;)]}")
+    if not seg:
+        return False
+    host, has_port, is_valid = _split_host_and_port(seg)
+    return is_valid and (_is_qualified_host(host) or has_port)
+
+
+def _redact_url_body(body: str) -> str:
+    first_at = body.find("@")
+    if first_at < 0:
+        return body
+    last_at = body.rfind("@")
+    if first_at == 0:
+        if last_at == 0:
+            return body
+        return f"***@{body[last_at + 1:]}"
+    if first_at == last_at:
+        userinfo = body[:first_at]
+        rest = body[first_at + 1 :]
+        if "/" not in userinfo or not userinfo.endswith("/"):
+            return f"***@{rest}"
+        prefix = userinfo[:-1]
+        if "/" in prefix:
+            return f"***@{rest}"
+        host, has_port, is_valid = _split_host_and_port(prefix)
+        if is_valid and (_is_qualified_host(host) or has_port) and not _looks_like_host_after_at(rest):
+            return body
+        return f"***@{rest}"
+    # Multiple '@' characters: preserve host/@user only for simple userinfo@host/@user.
+    userinfo1 = body[:first_at]
+    rest1 = body[first_at + 1 :]
+    if "/" not in userinfo1:
+        first_seg, slash, tail = rest1.partition("/")
+        if slash == "/" and tail.startswith("@"):
+            after_second_at = tail[1:]
+            host, has_port, is_valid = _split_host_and_port(first_seg)
+            if (
+                is_valid
+                and (_is_qualified_host(host) or has_port)
+                and "@" not in after_second_at
+                and not _looks_like_host_after_at(after_second_at)
+            ):
+                return f"***@{rest1}"
+    return f"***@{body[last_at + 1:]}"
+
+
+def _scrub_url_credentials(text: str) -> str:
+    """Redact URL authority credentials in guaranteed O(n) time."""
+    if "://" not in text:
+        return text
+    seps: list[tuple[int, int]] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        sep = text.find("://", pos)
+        if sep == -1:
+            break
+        floor = seps[-1][1] + 3 if seps else 0
+        s = sep
+        while s > floor and text[s - 1] in _SCHEME_BODY_CHARS:
+            s -= 1
+        while s < sep and not ("A" <= text[s] <= "Z" or "a" <= text[s] <= "z"):
+            s += 1
+        if s < sep:
+            seps.append((s, sep))
+        pos = sep + 3
+    if not seps:
+        return text
+    out: list[str] = []
+    cursor = 0
+    for idx, (_scheme_start, sep) in enumerate(seps):
+        body_start = sep + 3
+        limit = seps[idx + 1][0] if idx + 1 < len(seps) else n
+        body_end = body_start
+        while body_end < limit:
+            ch = text[body_end]
+            if ch in _URL_STOP_CHARS or ch.isspace():
+                break
+            body_end += 1
+        out.append(text[cursor:body_start])
+        out.append(_redact_url_body(text[body_start:body_end]))
+        cursor = body_end
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _is_secret_query_key(key: str) -> bool:
+    norm = unquote(key) if "%" in key else key
+    norm = norm.lower().replace("-", "_")
+    return norm in _SECRET_QUERY_KEYS or norm.endswith(_SECRET_QUERY_SUFFIXES)
+
+
+def _redact_query_value(val: str) -> str:
+    if not val:
+        return val
+    sep = val.find("://")
+    if sep != -1:
+        s = sep
+        while s > 0 and val[s - 1] in _SCHEME_BODY_CHARS:
+            s -= 1
+        while s < sep and not ("A" <= val[s] <= "Z" or "a" <= val[s] <= "z"):
+            s += 1
+        if s > 0 and s < sep and val[s - 1] == ",":
+            prefix = val[: s - 1]
+            return (f"***{val[s - 1:]}" if prefix else val)
+    return "***"
+
+
+def _scrub_secret_query_params(text: str) -> str:
+    """Redact secret query/fragment parameter values in linear time."""
+    if ("?" not in text and "#" not in text) or "=" not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    cursor = 0
+    while cursor < n:
+        match = _QUERY_START_RE.search(text, cursor)
+        if match is None:
+            out.append(text[cursor:])
+            break
+        start = match.start()
+        out.append(text[cursor:start])
+        end = start + 1
+        while end < n:
+            ch = text[end]
+            if ch in _QUERY_STOP_CHARS or ch.isspace():
+                break
+            end += 1
+        segment = text[start:end]
+        pos = 0
+        seg_len = len(segment)
+        while pos < seg_len:
+            delim = _QUERY_DELIM_RE.search(segment, pos)
+            if delim is None:
+                part = segment[pos:]
+                out.append(part)
+                pos = seg_len
+                break
+            out.append(segment[pos : delim.end()])
+            next_delim = _QUERY_DELIM_RE.search(segment, delim.end())
+            part_end = next_delim.start() if next_delim is not None else seg_len
+            part = segment[delim.end() : part_end]
+            if "=" in part:
+                key, eq, val = part.partition("=")
+                if _is_secret_query_key(key):
+                    out.append(key)
+                    out.append(eq)
+                    out.append(_redact_query_value(val))
+                else:
+                    out.append(part)
+            else:
+                out.append(part)
+            pos = part_end
+        cursor = end
+    return "".join(out)
 
 
 def _sanitize_error_text(value: Any, *, max_chars: int = MAX_ERROR_CHARS) -> str:
@@ -125,7 +502,7 @@ def _sanitize_error_text(value: Any, *, max_chars: int = MAX_ERROR_CHARS) -> str
         return ""
     if len(text) > MAX_ERROR_SCAN_CHARS:
         text = text[:MAX_ERROR_SCAN_CHARS]
-    text = _ANSI_ESCAPE_RE.sub("", text)
+    text = _strip_ansi(text)
     cleaned_chars: list[str] = []
     for ch in text:
         if ch in ("\r", "\n", "\t"):
@@ -135,10 +512,82 @@ def _sanitize_error_text(value: Any, *, max_chars: int = MAX_ERROR_CHARS) -> str
         else:
             cleaned_chars.append(ch)
     cleaned = "".join(cleaned_chars)
-    cleaned = _URL_RE.sub(_redact_url_match, cleaned).strip()
+    cleaned = _scrub_url_credentials(cleaned)
+    cleaned = _scrub_secret_query_params(cleaned).strip()
     if len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars]
     return cleaned
+
+
+def _prescan_json_bounds(raw: str, *, max_depth: int, max_nodes: int) -> None:
+    """Reject excessive JSON nesting or node counts before json.loads allocates."""
+    n = len(raw)
+    nodes = 0
+    stack: list[bool] = []  # True for object, False for array.
+    expect_val = True
+    pos = 0
+    last_pos = 0
+    while pos < n:
+        match = _JSON_STRUCT_RE.search(raw, pos)
+        if match is None:
+            break
+        idx = match.start()
+        ch = match.group(0)
+        if ch == '"':
+            if expect_val:
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ContractError("github_evidence_unavailable")
+                expect_val = False
+            end = raw.find('"', idx + 1)
+            while end != -1:
+                bs = end - 1
+                while bs > idx and raw[bs] == "\\":
+                    bs -= 1
+                if (end - 1 - bs) % 2 == 0:
+                    break
+                end = raw.find('"', end + 1)
+            if end == -1:
+                raise ContractError("github_evidence_unavailable")
+            pos = end + 1
+            last_pos = pos
+            continue
+        if ch in ("{", "["):
+            is_obj = ch == "{"
+            stack.append(is_obj)
+            if len(stack) > max_depth:
+                raise ContractError("github_evidence_unavailable")
+            nodes += 1
+            if nodes > max_nodes:
+                raise ContractError("github_evidence_unavailable")
+            expect_val = not is_obj
+        elif ch == ":":
+            if not stack or not stack[-1]:
+                raise ContractError("github_evidence_unavailable")
+            expect_val = True
+        elif ch == ",":
+            if not stack:
+                raise ContractError("github_evidence_unavailable")
+            if expect_val and raw[last_pos:idx].strip():
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ContractError("github_evidence_unavailable")
+            expect_val = not stack[-1]
+        else:  # "}" or "]"
+            if not stack or stack.pop() != (ch == "}"):
+                raise ContractError("github_evidence_unavailable")
+            if expect_val and raw[last_pos:idx].strip():
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ContractError("github_evidence_unavailable")
+            expect_val = False
+        pos = idx + 1
+        last_pos = pos
+    if stack:
+        raise ContractError("github_evidence_unavailable")
+    if nodes == 0 and raw.strip():
+        if max_nodes < 1:
+            raise ContractError("github_evidence_unavailable")
 
 
 def _parse_json_strict(
@@ -158,6 +607,8 @@ def _parse_json_strict(
         raise ContractError("github_evidence_unavailable") from None
     if len(encoded) > max_bytes:
         raise ContractError("github_metadata_too_large")
+
+    _prescan_json_bounds(raw, max_depth=max_depth, max_nodes=max_nodes)
 
     container_count = 0
 
@@ -270,7 +721,17 @@ def _open_archive_dir(archive_dir: Path) -> int:
                         raise
                     priv_fd = os.open("private", _DIR_OPEN_FLAGS, dir_fd=cur_fd)
                     try:
+                        priv_st = os.fstat(priv_fd)
+                        if not stat.S_ISDIR(priv_st.st_mode) or priv_st.st_uid != 0:
+                            raise OSError("unsafe macOS alias target parent")
                         nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=priv_fd)
+                        try:
+                            nxt_st = os.fstat(nxt)
+                            if not stat.S_ISDIR(nxt_st.st_mode) or nxt_st.st_uid != 0:
+                                raise OSError("unsafe macOS alias target")
+                        except BaseException:
+                            _safe_close(nxt)
+                            raise
                     finally:
                         _safe_close(priv_fd)
                 else:
@@ -350,7 +811,8 @@ class Evaluation:
             raise ContractError("expected jobs must be unique nonempty names")
         if (
             type(self.artifact_name) is not str
-            or not self.artifact_name.strip()
+            or not self.artifact_name
+            or self.artifact_name != self.artifact_name.strip()
             or _has_forbidden_chars(self.artifact_name)
             or not self.artifact_name.endswith(f"-{self.run_id}-{self.run_attempt}")
         ):
