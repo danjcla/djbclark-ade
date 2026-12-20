@@ -27,7 +27,10 @@ Follows strict Unix `run-parts` + systemd `*.d` drop-in conventions:
   and log file (`~/.local/state/djbclark-ade/tool-updates/<unit>.log`).
   A failed or timed-out unit does not stop later units; the runner exits `1` if any unit failed.
 - **Structured stdout markers:** `UPDATED <detail>`, `WOULD_UPDATE <detail>`,
-  `SKIPPED <detail>`, `WARNING <detail>`, `FAILED <detail>`.
+  `SKIPPED <detail>`, `WARNING <detail>`, `FAILED <detail>`, `FAILED_ONCE <cause>`.
+  For a unit that exits 3 with only `FAILED_ONCE` errors, `--notify` records each cause
+  after a successful ping and skips repeat notices in the same updater state directory.
+  The unit still appears as failed in subsequent runs.
 
 ## Built-in drop-in units
 
@@ -40,7 +43,21 @@ Follows strict Unix `run-parts` + systemd `*.d` drop-in conventions:
 | `50-codex` | Standalone native Codex CLI, local Paseo model catalog, and `codex plugin marketplace upgrade` | Runs the standalone installer only for `~/.codex/packages/standalone/` and fails closed on CLI and marketplace updates if `config/forks.toml` is missing. Uses `paseo provider diagnostic codex --json` after installation and to retry pending catalog refreshes. |
 | `55-codex-doc-budget` | Raises `project_doc_max_bytes` in `$CODEX_HOME/config.toml` to the instruction-size target (raise-only; [codex-doc-budget.md](codex-doc-budget.md)) | Edits only that one top-level key, atomically, with a `tomllib` check and a backup; skips a host without `~/.codex`, fails on malformed TOML without writing, leaves a limit of `0` (project docs off) alone. |
 | `60-other-agent-clis` | `@deepseek-ai/dsh` (+ native binding repair + `~/.dsh/profiles/*`), `macroscope` (`MACROSCOPE_REQUIRE_CHECKSUM=1`, requires install state), `chrome-use` (+ ff-only pull if non-fork), `venicecode` | Explicitly skips `~/.hermes/hermes-agent` fork, fails closed on unreadable `chrome-use` `origin` remote, and skips any `djbclark/*`/`frdminc/*` remote. |
-| `65-secretspec-skills` | Refreshes the `secretspec` and `sudo-secretspec` skills after package upgrades | Skips when `sudo-secretspec` is unavailable. Uses [skill-everywhere](skill-everywhere.md) link ownership rules and honors the updater's dry-run mode. |
+| `65-secretspec-skills` | Refreshes the `secretspec` and `sudo-secretspec` skills after package upgrades | Skips when the broker is unavailable and warns when the skills are missing. Uses the [skill-everywhere](skill-everywhere.md) ownership ledger, reports changes, and honors dry-run. A foreign destination is a failure with one notice per distinct conflict. |
+
+## Disable the secretspec skill refresh
+
+Mask `65-secretspec-skills` before intentionally removing both skills. With the
+default override directory, run:
+
+```sh
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/ade/updates.d"
+ln -s /dev/null "${XDG_CONFIG_HOME:-$HOME/.config}/ade/updates.d/65-secretspec-skills"
+skill-everywhere --remove secretspec sudo-secretspec
+```
+
+Remove that mask symlink to enable the daily refresh again. For a custom override
+directory, put the symlink in the directory the updater uses.
 
 ## Shared fork guard (`bin/ade_fork_guard.py`)
 

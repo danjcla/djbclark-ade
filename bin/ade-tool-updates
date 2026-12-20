@@ -20,6 +20,9 @@ matching `^[A-Za-z0-9][A-Za-z0-9_-]*$` — no extensions, dotfiles, or `~` backu
       SKIPPED <detail>
       WARNING <detail>
       FAILED <detail>
+      FAILED_ONCE <distinct cause>
+  - Exit 3 with FAILED_ONCE markers keeps the unit failed but limits --notify
+    to one successful notification per cause in this updater state directory.
   - Non-zero exit or timeout is isolated: recorded as a failure without stopping
     later units, and causes `ade-tool-updates` to exit 1 after finishing all units.
 """
@@ -28,6 +31,7 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -56,6 +60,7 @@ MARKER_PREFIXES = (
     ("SKIPPED ", "skipped"),
     ("WARNING ", "warnings"),
     ("FAILED ", "failed"),
+    ("FAILED_ONCE ", "failed_once"),
 )
 
 
@@ -79,6 +84,7 @@ class UnitResult:
     skipped: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    failed_once: list[str] = field(default_factory=list)
     error: str | None = None
 
 
@@ -225,6 +231,7 @@ def parse_markers(stdout: str) -> dict[str, list[str]]:
         "skipped": [],
         "warnings": [],
         "failed": [],
+        "failed_once": [],
     }
     for line in stdout.splitlines():
         for prefix, bucket in MARKER_PREFIXES:
@@ -346,14 +353,36 @@ def run_unit(
         skipped=markers["skipped"],
         warnings=markers["warnings"],
         failed=markers["failed"],
+        failed_once=markers["failed_once"],
         error=error,
     )
 
 
-def maybe_notify(results: list[UnitResult], *, dry_run: bool, notify_updates: bool) -> None:
+def maybe_notify(
+    results: list[UnitResult], *, state_dir: Path, dry_run: bool, notify_updates: bool
+) -> None:
     if dry_run:
         return
-    failed_units = [r.name for r in results if r.status in ("failed", "timeout")]
+
+    failed_units: list[str] = []
+    new_receipts: set[Path] = set()
+    for result in results:
+        if result.status not in ("failed", "timeout"):
+            continue
+        if result.exit_code == 3 and result.failed_once and not result.failed:
+            # Include the unit name so different drop-ins cannot share a receipt.
+            receipts = {
+                state_dir / "notified-failures" / hashlib.sha256(
+                    f"{result.name}\0{cause}".encode()
+                ).hexdigest()
+                for cause in result.failed_once
+            }
+            unseen = {receipt for receipt in receipts if not receipt.is_file()}
+            if not unseen:
+                continue
+            new_receipts.update(unseen)
+        failed_units.append(result.name)
+
     updated_items = [f"{r.name}: {item}" for r in results for item in r.updated]
     if not failed_units and not (notify_updates and updated_items):
         return
@@ -371,7 +400,7 @@ def maybe_notify(results: list[UnitResult], *, dry_run: bool, notify_updates: bo
         parts.append(f"updated {len(updated_items)} item(s)")
     msg = f"djbclark-ade: ade-tool-updates {'; '.join(parts)}"
     try:
-        subprocess.run(
+        sent = subprocess.run(
             [str(ping_bin), msg],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -379,6 +408,10 @@ def maybe_notify(results: list[UnitResult], *, dry_run: bool, notify_updates: bo
             timeout=30,
             check=False,
         )
+        if sent.returncode == 0:
+            for receipt in new_receipts:
+                receipt.parent.mkdir(mode=0o700, exist_ok=True)
+                receipt.touch()
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -488,15 +521,15 @@ def main(argv: list[str] | None = None) -> int:
                     timeout=args.timeout,
                 )
             )
+        if args.notify:
+            # Serialize notification receipts with other invocations of this updater.
+            maybe_notify(results, state_dir=state_dir, dry_run=args.dry_run, notify_updates=args.notify_updates)
     finally:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         finally:
             lock_fh.close()
         release_host_update_lock(host_fd)
-
-    if args.notify:
-        maybe_notify(results, dry_run=args.dry_run, notify_updates=args.notify_updates)
 
     failed_count = sum(1 for r in results if r.status in ("failed", "timeout"))
     summary = {
@@ -535,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"    WOULD_UPDATE {item}")
             for item in r.warnings:
                 print(f"    WARNING {item}")
-            for item in r.failed:
+            for item in [*r.failed, *r.failed_once]:
                 print(f"    FAILED {item}")
 
     return 0 if failed_count == 0 else 1
