@@ -12,25 +12,29 @@ configured danjcla forks. It polls up to 20 least-recently-probed repositories p
 invocation, at most once per minute per repository, with a cap of 60 REST calls
 and a 500-call core quota reserve. At five-minute intervals, this caps sample
 traffic at 720 calls per hour. A repository with no recent workflows or pending
-active runs costs one run-list request. Each batch reserves one run-list request
-per selected repository before spending any of its allowance on job details.
-A stable inventory of 150 repositories takes eight normal-quota invocations to
-probe once. The sample prints the current sweep length.
+active runs costs one run-list request. Discovery reserves exactly one run-list
+request per remaining repository in the current batch. Run-list pagination
+may use any calls above that reserve. After discovery, the sampler shares the
+remaining calls across the oldest pending job detail, including repositories
+outside the current rotation. A stable inventory of 150 repositories takes
+eight normal-quota invocations to probe once. The sample prints the current
+sweep length.
 
-API pages contain at most 100 records. Each repository starts with a one-hour
-completion lookback, then advances its watermark after a complete read. The run
-query overlaps the watermark. For a busy repository the sampler resumes job
-details after its last processed run, and continues to poll previously observed
-active runs after they age out. An older rerun first started outside the creation
-window can be missed. Repository discovery problems, API errors, and low quota
-can delay coverage. A repository probe can succeed before all job details are
-collected. In-flight data is a series of observations made throughout a batch.
+Run-list queries use fixed time windows, split when necessary to stay below
+GitHub's 1,000-result cap. The discovery cursor advances page by page and
+moves to the end of the window as soon as its run IDs are queued. Job detail
+then advances independently, persisting its next attempt and page when the
+call budget runs out. An older rerun first started outside the creation window
+can be missed. Repository discovery problems, API errors, and low quota can
+delay coverage. In-flight data is a series of observations made throughout a
+batch.
 
-A planned rotation exits 0 when its batch completes. Budget-truncated samples
-exit 4 and persist the `budget_limited` flag. API failures exit 1 unless the
-budget also truncated the sample. The report verdict gives the count of fully
-sampled frdminc repositories across the report window and names coverage limits.
-The JSON coverage also gives the count of distinct repos with any observation.
+Budget truncation is an expected partial result and exits 0 when there are
+no API errors. The sampler persists the `budget_limited` flag. API failures
+exit 1, including when a budget limit was also reached. The report verdict
+gives the count of fully sampled frdminc repositories across the report
+window and names coverage limits. The JSON coverage also gives the count of
+distinct repos with any observation.
 
 The sampler captures queued and in-progress runs and jobs, including other active states
 such as approval waits. Completed job records contain repository, workflow path, event,

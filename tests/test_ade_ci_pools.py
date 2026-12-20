@@ -272,23 +272,122 @@ def test_budget_reserves_probes_and_rotation_converges(tmp_path, monkeypatch, ca
     now = pools.stamp(NOW)
     monkeypatch.setattr(pools, "utcnow", lambda: now)
     config = {**CONFIG, "sample": {**CONFIG["sample"], "max_api_calls": 3, "repos_per_sample": 2}}
-    assert pools.sample(config, tmp_path) == 4
+    assert pools.sample(config, tmp_path) == 0
     assert "3 runs at normal quota" in capsys.readouterr().out
+    samples = pools.read_rows(tmp_path / "samples.jsonl")
+    assert samples[0]["budget_limited"]
+    data = pools.build_report(config, [], samples, pools.stamp(CREATED), now)
+    assert "1/6 repositories" in data["verdict"]
+    assert "1 budget-limited samples" in data["verdict"]
+    config["sample"]["max_api_calls"] = 4
     for _ in range(2):
         now += pools.timedelta(minutes=5)
         assert pools.sample(config, tmp_path) == 0
-    assert len(set(calls) - {"rate_limit"}) == 6
+    assert len({call for call in calls if call.endswith("/runs")}) == 6
     samples = pools.read_rows(tmp_path / "samples.jsonl")
-    assert [sample["api_calls"] for sample in samples] == [3, 3, 3]
-    assert samples[0]["budget_limited"]
+    assert [sample["api_calls"] for sample in samples] == [3, 4, 3]
     # Preserve both records even when older writers used the same second.
     samples[1]["at"] = samples[0]["at"]
     data = pools.build_report(config, [], samples, pools.stamp(CREATED), now)
     coverage = data["pools"]["frdminc"]["coverage"]
     assert coverage["observed_repos"] == 6
-    assert coverage["complete_repos"] == 5
-    assert "5/6 repositories" in data["verdict"]
-    assert "1 budget-limited samples" in data["verdict"]
+    assert coverage["complete_repos"] == 6
+
+
+def test_job_page_resumes_after_partial_sample(tmp_path, monkeypatch):
+    repo = "frdminc/demo"
+    monkeypatch.setattr(pools, "discover", lambda *args: {"frdminc": [repo]})
+    now = pools.stamp(NOW)
+    monkeypatch.setattr(pools, "utcnow", lambda: now)
+    pages = []
+
+    def respond(argv):
+        endpoint = argv[-1]
+        if endpoint == "rate_limit":
+            data = {"resources": {"core": {"remaining": 5000}}}
+        elif "/jobs?" in endpoint:
+            page = int(endpoint.rsplit("=", 1)[-1])
+            pages.append(page)
+            rows = range(1, 101) if page == 1 else [101]
+            data = {"total_count": 101, "jobs": [{**raw_job(), "id": row} for row in rows]}
+        else:
+            data = {"total_count": 1, "workflow_runs": [{**workflow(), "status": "completed"}]}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data))
+
+    monkeypatch.setattr(pools, "run", respond)
+    config = {**CONFIG, "sample": {**CONFIG["sample"], "max_api_calls": 3}}
+    assert pools.sample(config, tmp_path) == 0
+    now += pools.timedelta(minutes=5)
+    assert pools.sample(config, tmp_path) == 0
+    assert pages == [1, 2]
+    assert len(pools.read_rows(tmp_path / "jobs.jsonl")) == 101
+    first, second = pools.read_rows(tmp_path / "samples.jsonl")
+    assert first["budget_limited"]
+    assert second["repos"][0]["complete"]
+
+
+def test_sustained_busy_repos_catch_up_under_api_budget(tmp_path, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    origin = pools.stamp(NOW)
+    now = origin
+    end = origin + pools.timedelta(hours=10)
+    inventory = {pool: [f"{pool}/repo-{index:03}" for index in range(size)]
+                 for pool, size in (("frdminc", 150), ("danjcla", 7))}
+    rates = dict(zip(inventory["frdminc"][::20], (84, 36, 29, 18), strict=False))
+    rates[inventory["danjcla"][0]] = 27
+    runs = {}
+    by_id = {}
+    for repo, rate in rates.items():
+        repo_runs = []
+        for index in range(-2 * rate, 10 * rate):
+            created = origin + pools.timedelta(seconds=index * 3600 // rate)
+            run_id = len(by_id) + 1
+            by_id[run_id] = created
+            repo_runs.append({**workflow(), "id": run_id, "status": "completed",
+                              "created_at": pools.iso(created), "updated_at": pools.iso(created)})
+        runs[repo] = list(reversed(repo_runs))
+
+    def respond(argv):
+        endpoint = urlsplit(argv[-1])
+        args = parse_qs(endpoint.query)
+        if endpoint.path == "rate_limit":
+            data = {"resources": {"core": {"remaining": 5000}}}
+        elif endpoint.path.endswith("/jobs"):
+            run_id = int(endpoint.path.split("/")[-4])
+            created = by_id[run_id]
+            data = {"total_count": 1, "jobs": [{**raw_job(), "id": run_id,
+                    "created_at": pools.iso(created), "started_at": pools.iso(created),
+                    "completed_at": pools.iso(created)}]}
+        else:
+            repo = "/".join(endpoint.path.split("/")[1:3])
+            lower, upper = map(pools.stamp, args["created"][0].split(".."))
+            rows = [row for row in runs.get(repo, [])
+                    if lower <= pools.stamp(row["created_at"]) <= min(now, upper)]
+            offset = (int(args["page"][0]) - 1) * 100
+            data = {"total_count": len(rows), "workflow_runs": rows[offset:offset + 100]}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data))
+
+    monkeypatch.setattr(pools, "discover", lambda *args: inventory)
+    monkeypatch.setattr(pools, "run", respond)
+    monkeypatch.setattr(pools, "utcnow", lambda: now)
+    for _ in range(120):
+        assert pools.sample(CONFIG, tmp_path) == 0
+        now += pools.timedelta(minutes=5)
+    cursor = pools.load_json(tmp_path / "sample-cursor.json", {})
+    busy = inventory["frdminc"][0]
+    assert pools.stamp(cursor["repos"][busy]["complete_at"]) >= end - pools.timedelta(minutes=50)
+    # Allow one sweep of normal observation lag, then demand all mature jobs.
+    jobs = {row["id"] for row in pools.read_rows(tmp_path / "jobs.jsonl")}
+    mature = {row["id"] for rows in runs.values() for row in rows
+              if origin <= pools.stamp(row["created_at"]) < end - pools.timedelta(minutes=50)}
+    assert mature <= jobs
+    for _ in range(10):
+        assert pools.sample(CONFIG, tmp_path) == 0
+        now += pools.timedelta(minutes=5)
+    jobs = {row["id"] for row in pools.read_rows(tmp_path / "jobs.jsonl")}
+    assert {run_id for run_id, created in by_id.items() if origin <= created < end} <= jobs
+    assert max(row["api_calls"] for row in pools.read_rows(tmp_path / "samples.jsonl")) <= 60
 
 
 def test_opt_in_schedule_matches_config():
