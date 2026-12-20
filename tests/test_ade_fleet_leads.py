@@ -843,3 +843,113 @@ def test_cas_lead_strict_validation_and_malformed_epoch_or_fence() -> None:
         fence = afl.lookup_lead_send_fence(a1, [s_xf.records["demo"][1]], now_ms=t0)
         assert fence is not None and fence["action"] == "defer_transferring" and fence["fence_expired"] is False
 
+
+def test_transfer_helpers_validate_predecessor_and_owner_agent_id() -> None:
+    """begin_lead_transfer and rollback_lead_transfer fail closed on invalid predecessor_agent_id or empty owner."""
+    t0 = 1_700_000_000_000
+    a1 = "11111111-1111-4111-8111-111111111111"
+
+    s_active = _MockLeadStore()
+    s_active.records["demo"] = (1, {
+        "repo": "demo", "epoch": 1, "state": "active", "owner": {}, "candidate": None, "predecessor": None,
+    })
+    s_xfer = _MockLeadStore()
+    s_xfer.records["demo"] = (1, {
+        "repo": "demo", "epoch": 1, "state": "transferring", "owner": {},
+        "candidate": {"host": "h2", "server_id": "s2", "attempt_id": "xf", "fence_deadline_ms": t0},
+        "predecessor": None,
+    })
+
+    for bad_pred in (None, "", "   ", f"{a1}\u202e"):
+        with pytest.raises(afl.FleetLeadError):
+            afl.begin_lead_transfer(
+                s_active, "demo", predecessor_agent_id=bad_pred,  # type: ignore[arg-type]
+                target_host="h2", target_server_id="s2", attempt_id="xf", now_ms=t0,
+            )
+        with pytest.raises(afl.FleetLeadError):
+            afl.rollback_lead_transfer(
+                s_xfer, "demo", predecessor_agent_id=bad_pred, now_ms=t0 + 1,  # type: ignore[arg-type]
+            )
+
+    assert afl.begin_lead_transfer(
+        s_active, "demo", predecessor_agent_id=a1,
+        target_host="h2", target_server_id="s2", attempt_id="xf", now_ms=t0,
+    )["status"] == "refused"
+    assert afl.rollback_lead_transfer(
+        s_xfer, "demo", predecessor_agent_id=a1, now_ms=t0 + 1,
+    )["status"] == "refused"
+
+
+def test_read_bounded_regular_file_and_loads_strict_json_edge_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_read_bounded_regular_file rejects bool max_bytes and non-path values; _loads_strict_json wraps RecursionError."""
+    sample = tmp_path / "sample.txt"
+    sample.write_bytes(b"hello")
+    assert afl._read_bounded_regular_file(sample, 5) == b"hello"
+
+    for bad_max in (True, False, -1, "5"):
+        with pytest.raises(ValueError, match="max_bytes"):
+            afl._read_bounded_regular_file(sample, bad_max)  # type: ignore[arg-type]
+    for bad_path in (None, 123, b"bytes-path"):
+        with pytest.raises(ValueError, match="invalid path"):
+            afl._read_bounded_regular_file(bad_path, 5)  # type: ignore[arg-type]
+
+    def _recurse(*_a: Any, **_kw: Any) -> Any:
+        raise RecursionError("max depth")
+
+    monkeypatch.setattr(json, "loads", _recurse)
+    with pytest.raises(ValueError, match="recursion depth exceeded"):
+        afl._loads_strict_json("{}")
+
+
+def test_preflight_rejects_and_sanitizes_ctrl_or_bidi_in_paths_and_blockers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """repo_dir/claims_dir reject bidi chars and interpolated blocker strings strip Cc/Cf/Zl/Zp chars."""
+    lead_id = "11111111-1111-4111-8111-111111111111"
+    repo = _init_git_repo_with_remote(tmp_path)
+    claims_dir = tmp_path / "claims"
+    reports_dir = tmp_path / "reports"
+    claims_dir.mkdir()
+    reports_dir.mkdir()
+
+    # repo_dir with bidi char fails closed without invoking fleet config error text containing \u202e.
+    res_repo = afl.check_cross_host_handoff_preflight(
+        f"{repo}\u202e", lead_id=lead_id, claims_dir=claims_dir, reports_dir=reports_dir,
+        labels={"ade.lead_mode": "headless"},
+    )
+    assert res_repo == {"ok": False, "blockers": ["repo_missing"]}
+
+    # claims_dir with bidi char fails closed cleanly.
+    res_cdir = afl.check_cross_host_handoff_preflight(
+        repo, lead_id=lead_id, claims_dir=f"{claims_dir}\u202e",  # type: ignore[arg-type]
+        reports_dir=reports_dir, labels={"ade.lead_mode": "headless"},
+    )
+    assert res_cdir["ok"] is False and "claims_unreadable" in res_cdir["blockers"]
+    assert all("\u202e" not in b for b in res_cdir["blockers"])
+
+    # Interpolated FleetConfigError message strips bidi/control characters.
+    def _bad_cfg(_repo_dir: Path | str) -> dict[str, Any]:
+        raise afl.fleet_cfg.FleetConfigError("bad\u202e\nconfig")
+
+    monkeypatch.setattr(afl.fleet_cfg, "load_repo_fleet_config", _bad_cfg)
+    ok_opt, why_opt = afl.is_headless_lead_eligible({"ade.lead_mode": "headless"}, repo_dir=repo)
+    assert ok_opt is False and why_opt == "invalid_repo_fleet_config:badconfig"
+    monkeypatch.undo()
+
+    # Interpolated claim and report filenames strip bidi characters in blockers.
+    (claims_dir / "bad\u202eclaim.json").write_text("{not-json", encoding="utf-8")
+    lead_rdir = reports_dir / lead_id
+    lead_rdir.mkdir()
+    (lead_rdir / "w\u202e1.done").write_text("DONE\n", encoding="utf-8")
+    (lead_rdir / "w\u202e2.md").write_text("STATUS: working\n", encoding="utf-8")
+    res_names = afl.check_cross_host_handoff_preflight(
+        repo, lead_id=lead_id, claims_dir=claims_dir, reports_dir=reports_dir,
+        labels={"ade.lead_mode": "headless"},
+    )
+    assert res_names["ok"] is False
+    assert "claims_unreadable:badclaim.json" in res_names["blockers"]
+    assert "unacked_worker_done:w1.done" in res_names["blockers"]
+    assert "in_flight_worker:w2.md" in res_names["blockers"]
+    assert all("\u202e" not in b for b in res_names["blockers"])

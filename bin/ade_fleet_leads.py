@@ -49,6 +49,10 @@ def _has_ctrl_or_bidi(text: str) -> bool:
     return any(ch == "\x00" or unicodedata.category(ch) in _FORBIDDEN_CHAR_CATEGORIES for ch in text)
 
 
+def _strip_ctrl_or_bidi(text: str) -> str:
+    return "".join(ch for ch in text if ch != "\x00" and unicodedata.category(ch) not in _FORBIDDEN_CHAR_CATEGORIES)
+
+
 def _strict_nonempty_str(val: Any, label: str) -> str:
     if not isinstance(val, str) or not val or val != val.strip() or _has_ctrl_or_bidi(val):
         raise FleetLeadError(f"invalid {label}: {val!r}")
@@ -98,10 +102,13 @@ def _safe_home() -> Path | None:
 
 
 def _read_bounded_regular_file(path: Path, max_bytes: int, *, truncate: bool = False) -> bytes:
-    if max_bytes < 0:
-        raise ValueError("max_bytes must be non-negative")
-    path_s = str(path)
-    if not path_s or "\x00" in path_s:
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative int")
+    try:
+        path_s = os.fspath(path)
+    except TypeError as exc:
+        raise ValueError("invalid path") from exc
+    if not isinstance(path_s, str) or not path_s or "\x00" in path_s:
         raise ValueError("invalid path")
     fd = os.open(path_s, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
     try:
@@ -147,12 +154,15 @@ def _loads_strict_json(text: str) -> Any:
             raise ValueError(f"non-finite JSON float: {token!r}")
         return val
 
-    return json.loads(
-        text,
-        object_pairs_hook=_no_dup_pairs,
-        parse_constant=_reject_constant,
-        parse_float=_strict_float,
-    )
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_no_dup_pairs,
+            parse_constant=_reject_constant,
+            parse_float=_strict_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("invalid JSON: recursion depth exceeded") from exc
 
 
 def validate_repo_slug(repo: str) -> str:
@@ -180,7 +190,7 @@ def is_headless_lead_eligible(
             if str(rcfg.get("lead_host") or "auto") == "local":
                 return False, "repo_pinned_local"
         except fleet_cfg.FleetConfigError as exc:
-            return False, f"invalid_repo_fleet_config:{exc}"
+            return False, f"invalid_repo_fleet_config:{_strip_ctrl_or_bidi(str(exc))}"
     return True, "eligible"
 
 
@@ -569,7 +579,7 @@ def check_cross_host_handoff_preflight(
         blockers.append("repo_missing")
         return {"ok": False, "blockers": blockers}
     repo_s = str(repo_dir)
-    if not repo_s or "\x00" in repo_s:
+    if not repo_s or "\x00" in repo_s or _has_ctrl_or_bidi(repo_s):
         blockers.append("repo_missing")
         return {"ok": False, "blockers": blockers}
     repo = Path(repo_s)
@@ -659,7 +669,7 @@ def check_cross_host_handoff_preflight(
         claims_dir_path: Path | None = None
         if isinstance(claims_dir, (str, Path)):
             claims_dir_s = str(claims_dir)
-            if claims_dir_s and "\x00" not in claims_dir_s:
+            if claims_dir_s and "\x00" not in claims_dir_s and not _has_ctrl_or_bidi(claims_dir_s):
                 claims_dir_path = Path(claims_dir_s)
         if claims_dir_path is None:
             blockers.append("claims_unreadable")
@@ -680,10 +690,10 @@ def check_cross_host_handoff_preflight(
                         raw_bytes = _read_bounded_regular_file(entry, MAX_CLAIM_BYTES, truncate=False)
                         raw = _loads_strict_json(raw_bytes.decode("utf-8"))
                     except (OSError, ValueError, RecursionError):
-                        blockers.append(f"claims_unreadable:{entry.name}")
+                        blockers.append(f"claims_unreadable:{_strip_ctrl_or_bidi(entry.name)}")
                         break
                     if not isinstance(raw, dict):
-                        blockers.append(f"claims_unreadable:{entry.name}")
+                        blockers.append(f"claims_unreadable:{_strip_ctrl_or_bidi(entry.name)}")
                         break
                     doc = _claims._sanitize(raw, entry.stem)
                     if _claims.claim_state_active(doc):
@@ -694,7 +704,7 @@ def check_cross_host_handoff_preflight(
             isinstance(val, str) and val == lead_id
             for val in (owner.get("agent"), owner.get("record"), owner.get("session"), doc.get("lead"))
         ):
-            blockers.append(f"active_local_claim:{doc.get('id') or 'unknown'}")
+            blockers.append(f"active_local_claim:{_strip_ctrl_or_bidi(str(doc.get('id') or 'unknown'))}")
             break
 
     # 6. In-flight workers (`STATUS: working` or `.done` missing `.done.ack`) under reports_dir/<lead_id>/
@@ -742,19 +752,19 @@ def check_cross_host_handoff_preflight(
                 except OSError:
                     ack_ok = False
                 if not ack_ok:
-                    blockers.append(f"unacked_worker_done:{done_file.name}")
+                    blockers.append(f"unacked_worker_done:{_strip_ctrl_or_bidi(done_file.name)}")
                     break
             for rep_file in rep_files:
                 try:
                     raw_head = _read_bounded_regular_file(rep_file, MAX_REPORT_HEAD_BYTES, truncate=True)
                     head = raw_head.decode("utf-8", errors="replace")
                 except (OSError, ValueError):
-                    blockers.append(f"reports_unreadable:{rep_file.name}")
+                    blockers.append(f"reports_unreadable:{_strip_ctrl_or_bidi(rep_file.name)}")
                     break
                 lines = head.splitlines()
                 first_line = lines[0].strip() if lines else ""
                 if first_line == "STATUS: working":
-                    blockers.append(f"in_flight_worker:{rep_file.name}")
+                    blockers.append(f"in_flight_worker:{_strip_ctrl_or_bidi(rep_file.name)}")
                     break
 
     return {"ok": len(blockers) == 0, "blockers": blockers}
@@ -773,6 +783,7 @@ def begin_lead_transfer(
 ) -> dict[str, Any]:
     """Step 1: fence predecessor `P` by CAS `active(E, owner=P) -> transferring(E, candidate={target, deadline})`."""
     validate_repo_slug(repo)
+    predecessor_agent_id = _strict_nonempty_str(predecessor_agent_id, "predecessor_agent_id")
     target_host = _strict_nonempty_str(target_host, "target_host")
     target_server_id = _strict_nonempty_str(target_server_id, "target_server_id")
     attempt_id = _strict_nonempty_str(attempt_id, "attempt_id")
@@ -784,7 +795,8 @@ def begin_lead_transfer(
     if not isinstance(rec, dict) or rec.get("state") != "active":
         return {"status": "refused", "error": "lead is not in active state"}
     owner = rec.get("owner")
-    if not isinstance(owner, dict) or owner.get("agent_id") != predecessor_agent_id:
+    owner_agent_id = owner.get("agent_id") if isinstance(owner, dict) else None
+    if not isinstance(owner_agent_id, str) or not owner_agent_id or owner_agent_id != predecessor_agent_id:
         return {"status": "refused", "error": "caller is not the active lead owner"}
 
     epoch = _record_nonneg_int(rec.get("epoch"), default=None)
@@ -884,6 +896,7 @@ def rollback_lead_transfer(
     """Step 3 rollback: after `fence_deadline_ms` elapses, `P` recovers ONLY by CAS-bumping `epoch` to `E+1`,
     permanently fencing any late successor `S`."""
     validate_repo_slug(repo)
+    predecessor_agent_id = _strict_nonempty_str(predecessor_agent_id, "predecessor_agent_id")
     t_ms = int(time.time() * 1000) if now_ms is None else _strict_nonneg_int(now_ms, "now_ms")
     seq, rec, err = client.get_lead(repo)
     if err is not None:
@@ -892,7 +905,8 @@ def rollback_lead_transfer(
         return {"status": "not_transferring", "state": rec.get("state") if isinstance(rec, dict) else None}
     owner = rec.get("owner")
     cand = rec.get("candidate") if isinstance(rec.get("candidate"), dict) else None
-    if not isinstance(owner, dict) or owner.get("agent_id") != predecessor_agent_id:
+    owner_agent_id = owner.get("agent_id") if isinstance(owner, dict) else None
+    if not isinstance(owner_agent_id, str) or not owner_agent_id or owner_agent_id != predecessor_agent_id:
         return {"status": "refused", "error": "caller is not transferring owner"}
     fence_dl = _record_nonneg_int(cand.get("fence_deadline_ms"), default=None) if cand is not None else None
     if fence_dl is None:
