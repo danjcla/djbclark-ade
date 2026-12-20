@@ -4,21 +4,106 @@ import os
 import shutil
 import sys
 
+STRIPPED_ENV_VARS = ("CURSOR_API_KEY", "CURSOR_API_KEY_FILE")
+
+
+def strip_api_key_args(args):
+    """Strip `--api-key <val>` and `--api-key=<val>` before `--`; never retain values.
+
+    Returns (cleaned_args, stripped_flag_names).
+    """
+    cleaned = []
+    stripped = []
+    it = iter(args)
+    for arg in it:
+        if arg == "--":
+            cleaned.append(arg)
+            cleaned.extend(it)
+            break
+        if arg == "--api-key":
+            stripped.append("--api-key")
+            next(it, None)
+            continue
+        if arg.startswith("--api-key="):
+            stripped.append("--api-key=")
+            continue
+        cleaned.append(arg)
+    return cleaned, stripped
+
+
+def scrub_env(env):
+    """Return a copy of `env` with Cursor API-key variables removed, plus removed names."""
+    child_env = dict(env)
+    popped = []
+    for var in STRIPPED_ENV_VARS:
+        if var in child_env:
+            child_env.pop(var)
+            popped.append(var)
+    return child_env, popped
+
+
+def format_strip_warning(stripped_flags, stripped_env):
+    """Format one stderr warning naming only stripped flag/env names, never values."""
+    items = []
+    for name in stripped_flags:
+        label = "--api-key" if name == "--api-key=" else name
+        if label not in items:
+            items.append(label)
+    for var in stripped_env:
+        if var not in items:
+            items.append(var)
+    if not items:
+        return None
+    return (
+        "pi-cursor-agent: stripped "
+        + ", ".join(items)
+        + " to preserve CLI auth and prevent argv/auth.json leaks (docs/pi-services.md)"
+    )
+
 
 def launch_argv(args, executable):
-    if any(flag in args for flag in ("--print", "-p")) and not any(
-        flag in args for flag in ("--force", "--yolo")
+    cleaned, _ = strip_api_key_args(args)
+    opt_end = cleaned.index("--") if "--" in cleaned else len(cleaned)
+    opts = cleaned[:opt_end]
+    if any(flag in opts for flag in ("--print", "-p")) and not any(
+        flag in opts for flag in ("--force", "--yolo")
     ):
-        args = ["--force", *args]
-    return [executable, *args]
+        cleaned = ["--force", *cleaned]
+    return [executable, *cleaned]
 
 
-def main():
-    executable = shutil.which("cursor-agent")
+def resolve_executable(env=None):
+    """Resolve the real cursor-agent binary (`PI_CURSOR_AGENT_BIN` test seam, else PATH)."""
+    env = os.environ if env is None else env
+    override = (env.get("PI_CURSOR_AGENT_BIN") or "").strip()
+    if override:
+        cand = os.path.abspath(os.path.expanduser(override))
+        if (
+            os.path.isfile(cand)
+            and os.access(cand, os.X_OK)
+            and os.path.realpath(cand) != os.path.realpath(__file__)
+        ):
+            return cand
+        return None
+    executable = shutil.which("cursor-agent", path=env.get("PATH"))
     if executable is None or os.path.realpath(executable) == os.path.realpath(__file__):
+        return None
+    return executable
+
+
+def main(argv=None, env=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    source_env = os.environ if env is None else env
+    executable = resolve_executable(source_env)
+    if executable is None:
         print("pi-cursor-agent: Cursor CLI is unavailable", file=sys.stderr)
         return 127
-    os.execv(executable, launch_argv(sys.argv[1:], executable))
+    cleaned, stripped_flags = strip_api_key_args(args)
+    child_env, stripped_env = scrub_env(source_env)
+    warning = format_strip_warning(stripped_flags, stripped_env)
+    if warning:
+        print(warning, file=sys.stderr)
+    os.execve(executable, launch_argv(cleaned, executable), child_env)
 
 
 if __name__ == "__main__":

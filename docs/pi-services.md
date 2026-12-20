@@ -15,9 +15,18 @@ Set `CURSOR_AGENT_PATH` in the Pi runtime environment to the absolute path of
 `bin/pi-cursor-agent`. The launcher adds Cursor's documented `--force` only
 for print-mode requests, retaining explicit denials, model selection,
 workspace, and cached CLI authentication. Catalog/login commands are unchanged.
-Do not inject `CURSOR_API_KEY` into this bridge: its upstream catalog code
-puts that environment value in command arguments. Use the retained CLI login.
-Normal `cursor-agent` must be on PATH; no binary or version path is pinned.
+Do not inject `CURSOR_API_KEY` into this bridge or put `CURSOR_API_KEY` in
+Paseo's `agents.providers.pi.env`: upstream `pi-cursor-provider` forwards it
+via `--api-key` in command arguments (exposing the key in process listings) and
+`cursor-agent` persists an `apiKey` record into `~/.config/cursor/auth.json`
+that causes `cursor-agent acp` to wipe `auth.json` to `{"signedOut": true}`.
+As a defense-in-depth guard (2026-12-20), `bin/pi-cursor-agent` strips
+`--api-key <val>` / `--api-key=<val>` from forwarded argv and pops
+`CURSOR_API_KEY` and `CURSOR_API_KEY_FILE` from the child environment before
+exec, printing one stderr warning naming only the stripped flag/variable names
+(never values). Use the retained OAuth CLI login (`NO_OPEN_BROWSER=1 agent login`
+on headless Linux). Normal `cursor-agent` must be on PATH; no binary or version
+path is pinned.
 
 ## Grok subscription through Pi and the vendor ACP client
 
