@@ -46,7 +46,16 @@ churn can no longer break skill loading):
 - sudo-secretspec skills (since 2026-11-29): `~/src/sudo-secretspec/skills/<name>/`, our
   `frdminc/sudo-secretspec` repo's unified `secretspec` skill (`skills/secretspec/`, including its
   `references/` and `scripts/`) and `/sudo-secretspec` managed-mode compatibility entry
-  (`skills/sudo-secretspec/`) (`SKILL_EVERYWHERE_SECRETSPEC` overrides it) — resolves after public,
+  (`skills/sudo-secretspec/`). With `SKILL_EVERYWHERE_SECRETSPEC` unset and the checkout's
+  skill directory absent, the installer resolves the `sudo-secretspec` executable to its real
+  path and uses `<prefix>/share/sudo-secretspec/skills/` when it contains
+  `sudo-secretspec/SKILL.md`. This works for versioned package paths such as the Nix store
+  and Homebrew's Cellar. Discovery trusts the first `sudo-secretspec` on `PATH` as it trusts
+  the user-writable source checkout. The daily ADE tool updater repairs package links on hosts
+  where it runs. Run `skill-everywhere secretspec sudo-secretspec` for immediate repair after an
+  upgrade. `--check --all` names the fallback when used and exits 1 if the executable is
+  installed but the selected root lacks `sudo-secretspec/SKILL.md`. An explicit
+  `SKILL_EVERYWHERE_SECRETSPEC` disables the fallback. This root resolves after public,
   private, site and handqa, and before `chrome-use`. Both complete skill directories are symlinked
   directly so relative references (`../secretspec/SKILL.md`, `references/broker.md`,
   `references/collect.md`) resolve cleanly (and Grok Bot `ade-*` rendered copies rewrite sibling

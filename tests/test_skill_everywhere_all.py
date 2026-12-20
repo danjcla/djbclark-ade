@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "skill-everywhere"
+REPO = Path(__file__).resolve().parents[1]
+SCRIPT = REPO / "bin" / "skill-everywhere"
+UPDATE_UNIT = REPO / "libexec" / "ade-updates.d" / "65-secretspec-skills"
 
 
 @pytest.fixture
@@ -31,7 +33,8 @@ def catalog(tmp_path):
     codex.write_text("#!/bin/sh\nexit 0\n")
     codex.chmod(0o755)
     env = dict(os.environ, HOME=str(home), CODEX_HOME=str(home / ".codex"),
-               BASH_ENV="/dev/null", SKILL_EVERYWHERE_ADE=str(public),
+               BASH_ENV="/dev/null", XDG_STATE_HOME=str(tmp_path / "state"),
+               SKILL_EVERYWHERE_ADE=str(public),
                SKILL_EVERYWHERE_PRIVATE=str(private), SKILL_EVERYWHERE_SITE=str(site),
                SKILL_EVERYWHERE_HANDQA=str(handqa),
                SKILL_EVERYWHERE_SECRETSPEC=str(secretspec),
@@ -39,6 +42,7 @@ def catalog(tmp_path):
                SKILL_EVERYWHERE_ONLY="codex",
                SKILL_EVERYWHERE_BIN_DIR=str(bindir))
     env.pop("ENV", None)
+    env.pop("SKILL_EVERYWHERE_STATE_FILE", None)
     paseo_skill(home)  # a live client always has the Paseo-synced copy
     return home, public, private, env
 
@@ -249,6 +253,127 @@ def test_site_root_defaults_to_the_site_public_checkout(catalog):
     moved = skill(site, "report")
     assert run(catalog, "--all").returncode == 0
     assert (home / ".agents/skills/report").readlink() == moved
+
+
+@pytest.fixture
+def packaged_secretspec(catalog, tmp_path):
+    env = catalog[3]
+    del env["SKILL_EVERYWHERE_SECRETSPEC"]
+    env["SKILL_EVERYWHERE_STATE_FILE"] = str(tmp_path / "managed-links.tsv")
+    return Path(env["SKILL_EVERYWHERE_BIN_DIR"]) / "sudo-secretspec"
+
+
+def make_secretspec_package(prefix, *, include_compat=True):
+    binary = prefix / "bin" / "sudo-secretspec"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\nexit 99\n")
+    binary.chmod(0o755)
+    root = prefix / "share" / "sudo-secretspec" / "skills"
+    root.mkdir(parents=True)
+    skill(root, "secretspec")
+    if include_compat:
+        skill(root, "sudo-secretspec")
+    return binary, root
+
+
+def test_secretspec_package_fallback(catalog, tmp_path, packaged_secretspec):
+    home = catalog[0]
+    binary, root = make_secretspec_package(tmp_path / "store" / "one-sudo-secretspec")
+    packaged_secretspec.symlink_to(binary)
+    applied = run(catalog, "--all")
+    assert applied.returncode == 0, applied.stderr + applied.stdout
+    assert (home / ".agents/skills/secretspec").readlink() == root / "secretspec"
+    assert (home / ".agents/skills/sudo-secretspec").readlink() == root / "sudo-secretspec"
+    checked = run(catalog, "--check", "--all")
+    assert checked.returncode == 0, checked.stderr + checked.stdout
+    assert checked.stderr.count("warning: skill root ") == 1
+    assert f"checking installed skills from {root}" in checked.stderr
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_secretspec_configured_root_beats_package(catalog, tmp_path, packaged_secretspec, override):
+    home, _, _, env = catalog
+    binary, _ = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    checkout = home / "src/sudo-secretspec/skills"
+    root = checkout
+    if override:
+        root = tmp_path / "override"
+        root.mkdir()
+        skill(root, "sudo-secretspec")
+        env["SKILL_EVERYWHERE_SECRETSPEC"] = str(root)
+        assert not checkout.exists()
+    else:
+        checkout.mkdir(parents=True)
+        skill(checkout, "sudo-secretspec")
+    applied = run(catalog, "--all")
+    assert applied.returncode == 0, applied.stderr + applied.stdout
+    assert (home / ".agents/skills/sudo-secretspec").readlink() == root / "sudo-secretspec"
+    assert not (home / ".agents/skills/secretspec").is_symlink()
+
+
+@pytest.mark.parametrize("remove_old", [False, True])
+def test_secretspec_package_upgrade_repoints_links(catalog, tmp_path, packaged_secretspec, remove_old):
+    home = catalog[0]
+    old = tmp_path / "store" / "one-sudo-secretspec"
+    binary, root = make_secretspec_package(old)
+    packaged_secretspec.symlink_to(binary)
+    assert run(catalog, "--all").returncode == 0
+    links = home / ".agents/skills"
+    assert (links / "sudo-secretspec").readlink() == root / "sudo-secretspec"
+    new_binary, new_root = make_secretspec_package(tmp_path / "store" / "two-sudo-secretspec")
+    packaged_secretspec.unlink()
+    packaged_secretspec.symlink_to(new_binary)
+    if remove_old:
+        shutil.rmtree(old)
+    assert run(catalog, "--check", "--all").returncode == 1
+    update_env = dict(catalog[3], ADE_ROOT=str(REPO), ADE_DRY_RUN="1")
+    preview = subprocess.run([str(UPDATE_UNIT)], env=update_env, capture_output=True, text=True, timeout=30)
+    assert preview.returncode == 0 and "would relink" in preview.stdout, preview.stderr + preview.stdout
+    assert (links / "sudo-secretspec").readlink() == root / "sudo-secretspec"
+    update_env["ADE_DRY_RUN"] = "0"
+    applied = subprocess.run([str(UPDATE_UNIT)], env=update_env, capture_output=True, text=True, timeout=30)
+    assert applied.returncode == 0, applied.stderr + applied.stdout
+    for name in ("secretspec", "sudo-secretspec"):
+        assert (links / name).readlink() == new_root / name
+    assert run(catalog, "--check", "--all").returncode == 0
+
+
+def test_broad_secretspec_override_does_not_record_an_ade_link(catalog, tmp_path):
+    home, public, _, env = catalog
+    source = skill(public, "secretspec")
+    env["SKILL_EVERYWHERE_SECRETSPEC"] = str(tmp_path)
+    assert run(catalog, "secretspec").returncode == 0
+    assert (home / ".agents/skills/secretspec").readlink() == source
+    ledger = Path(env["XDG_STATE_HOME"]) / "skill-everywhere/managed-links.tsv"
+    assert not ledger.exists() or "secretspec" not in ledger.read_text()
+
+
+def test_secretspec_package_without_binary_is_skipped(catalog, tmp_path, packaged_secretspec):
+    home, public, _, _ = catalog
+    make_secretspec_package(tmp_path / "package")
+    skill(public, "steps")
+    assert run(catalog, "--all").returncode == 0
+    checked = run(catalog, "--check", "--all")
+    assert checked.returncode == 0, checked.stderr + checked.stdout
+    assert checked.stderr.count("warning: skill root ") == 1
+    assert "checking installed skills" not in checked.stderr
+    assert not (home / ".agents/skills/sudo-secretspec").is_symlink()
+
+
+def test_check_fails_when_installed_secretspec_package_lacks_compat_skill(catalog, tmp_path, packaged_secretspec):
+    _, public, _, _ = catalog
+    binary, _ = make_secretspec_package(tmp_path / "package", include_compat=False)
+    packaged_secretspec.symlink_to(binary)
+    checked = run(catalog, "--check", "--all")
+    assert checked.returncode == 1
+    skill(public, "steps")
+    assert run(catalog, "--all").returncode == 0
+    checked = run(catalog, "--check", "--all")
+    assert checked.returncode == 1
+    assert "sudo-secretspec is installed but its SKILL.md is missing" in checked.stderr
+    assert "packaged skill is missing at" in checked.stderr
+    assert "checking installed skills" not in checked.stderr
 
 
 def test_check_all_warns_once_for_each_absent_root(catalog, tmp_path):
