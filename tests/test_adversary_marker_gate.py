@@ -1141,3 +1141,136 @@ def test_52_graphql_existing_unescaped_quote_denial_is_not_weakened(live):
     query = _gql_mutation(placeholder.replace('"', '\\"'))
     assert run("gh api graphql -f query=" + q(query), cwd=live)
 
+
+# ---- security review regressions (1.1 - 1.6) -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cmd_kind", [
+    "f_eq", "F_eq_file", "if_sep", "if_glued", "if_eq", "iif_sep",
+    "iF_file", "iF_glued_file", "iF_eq_file", "iX_if", "rest_if", "rest_iF_file", "unparseable_if",
+])
+def test_52_pflag_eq_and_clustered_short_flags_are_denied(live, cmd_kind):
+    query = _gql_mutation(_gql_escape(APPROVE, hyphen=True, brace=True))
+    (live / "q.graphql").write_text(query)
+    cmds = {
+        "f_eq": "gh api graphql -f=query=" + q(query),
+        "F_eq_file": "gh api graphql -F=query=@q.graphql",
+        "if_sep": "gh api graphql -if query=" + q(query),
+        "if_glued": "gh api graphql -ifquery=" + q(query),
+        "if_eq": "gh api graphql -if=query=" + q(query),
+        "iif_sep": "gh api graphql -iif query=" + q(query),
+        "iF_file": "gh api graphql -iF query=@q.graphql",
+        "iF_glued_file": "gh api graphql -iFquery=@q.graphql",
+        "iF_eq_file": "gh api graphql -iF=query=@q.graphql",
+        "iX_if": "gh api -iX POST graphql -if query=" + q(query),
+        "rest_if": "gh api repos/o/r/issues/1/comments -if body=" + q(APPROVE),
+        "rest_iF_file": "gh api repos/o/r/issues/1/comments -iF body=@live.md",
+        "unparseable_if": "gh api graphql -if query=" + q(query) + " && echo it's",
+    }
+    assert run(cmds[cmd_kind], cwd=live), cmd_kind
+
+
+def test_52_pflag_clustered_collect_argv_and_benign_cases(live):
+    query = _gql_mutation(_gql_escape(APPROVE, hyphen=True))
+    (live / "q.graphql").write_text(query)
+    assert gate.judge("", str(live), gate._checker, argv=["gh", "api", "graphql", "-if", "query=" + query])
+    assert gate.judge("", str(live), gate._checker, argv=["gh", "api", "graphql", "-iF", "query=@q.graphql"])
+    assert gate.judge("", str(live), gate._checker, argv=["gh", "api", "-iX", "POST", "graphql", "-f=query=" + query])
+    # `-Xf` passes `"f"` to `-X` (`--method`), not `-f`; fenced `-if`/`-f=` bodies still pass.
+    assert run("gh api repos/o/r/pulls/5 -Xf", cwd=live) is None
+    assert run("gh api repos/o/r/issues/1/comments -if body=" + q(FENCED), cwd=live) is None
+    assert run("gh api repos/o/r/issues/1/comments -f=body=" + q(FENCED), cwd=live) is None
+
+
+def test_52_graphql_ruby_block_string_differentials_are_denied(live):
+    esc = _gql_escape(APPROVE, hyphen=True)
+    # 1.2a: graphql-ruby closes block string on `\"""""` (and `\""""` / `\\"""`) and executes following mutation.
+    for opener in ('"""desc\\""""" ', '"""desc\\"""" ', '"""desc\\\\""" '):
+        desync_q = opener + _gql_mutation(esc) + ' # """'
+        assert run("gh api graphql -f query=" + q(desync_q), cwd=live), opener
+    # Valid `\"""` inside a block string with a BLOCK marker still passes.
+    ok_blk = 'mutation{addComment(input:{subjectId:"X",body:"""Example \\"""quoted\\"""\n' + BLOCK + '\n"""}){clientMutationId}}'
+    assert run("gh api graphql -f query=" + q(ok_blk), cwd=live) is None
+
+    # 1.2b: graphql-ruby preserves leading `\t` (`\t~~~` is 4-col indent, not a CommonMark fence in adversary_marker).
+    assert gate._block_string_value("\n\t~~~\n\tfoo\n") == "\t~~~\n\tfoo"
+    pad = ("# " + "p" * 80 + "\n") * 1000
+    tab_q = pad + 'mutation{addComment(input:{subjectId:"X",body:"""\n\t~~~\n\t' + APPROVE + '\n\t~~~\n"""}){clientMutationId}}'
+    assert len(tab_q) > gate.MAX_TEXT
+    (live / "tab.graphql").write_text(tab_q)
+    assert run("gh api graphql -F query=@tab.graphql", cwd=live)
+    # Spec-vs-ruby converse differential (`lines[0]` opens fence, tab-indented `lines[1]` closes it only if `\t` stripped).
+    spec_diff_q = pad + 'mutation{addComment(input:{subjectId:"X",body:"""~~~\n\t~~~\n\t' + APPROVE + '\n"""}){clientMutationId}}'
+    (live / "spec_diff.graphql").write_text(spec_diff_q)
+    assert run("gh api graphql -F query=@spec_diff.graphql", cwd=live)
+    # Space-indented fenced block string still passes.
+    space_ok = pad + 'mutation{addComment(input:{subjectId:"X",body:"""\n    ~~~\n    ' + APPROVE + '\n    ~~~\n"""}){clientMutationId}}'
+    (live / "space_ok.graphql").write_text(space_ok)
+    assert run("gh api graphql -F query=@space_ok.graphql", cwd=live) is None
+
+
+def test_51d_52_braced_unicode_and_backslash_collapse_in_mentions_approve_decoded(live):
+    assert gate.mentions_approve(r"\u{41}PPROVE")
+    assert gate.mentions_approve(r"\u{00000041}PPROVE")
+    assert not gate.mentions_approve(r"\u{110000}")
+    assert not gate.mentions_approve(r"\u{D800}")
+    assert gate.mentions_approve_decoded(r"A\\\u00750050PROVE")
+    assert gate.mentions_approve_decoded(r"A\\u{50}PROVE")
+    # Malformed syntax (raw newline / unclosed block string) BEFORE braced `\u{41}PPROVE` must fail closed.
+    braced_m = _gql_escape(APPROVE, hyphen=True, brace=True)
+    newline_first = _gql_mutation("line1\n" + braced_m)
+    assert run("gh api graphql -f query=" + q(newline_first), cwd=live)
+    unclosed_blk_first = '"""unclosed ' + _gql_mutation(braced_m)
+    assert run("gh api graphql -f query=" + q(unclosed_blk_first), cwd=live)
+    # Broken marker JSON and near-miss marker spelling with multi-round `A\\\u00750050PROVE` are denied.
+    multi_approve = r"A\\\u00750050PROVE"
+    broken_marker = "<" + "!-- " + VERDICT_NAME + ':v1 {"verdict":"' + multi_approve + '",} -->'
+    near_miss = "<" + "!-- " + VERDICT_NAME + " " + multi_approve + " -->"
+    assert run("gh pr comment 1 --body " + q(broken_marker), cwd=live)
+    assert run("gh pr comment 1 --body " + q(near_miss), cwd=live)
+
+
+def test_52_filtered_json_pipe_propagates_raw_to_leaves_and_graphql_queries(live):
+    esc = _gql_escape(APPROVE, hyphen=True)
+    fenced_gql = json.dumps({"query": _gql_mutation("~~~\\n" + esc + "\\n~~~")})
+    fenced_rest = json.dumps({"body": "~~~\n" + APPROVE + "\n~~~"}).replace("<", "\\u003c")
+    (live / "fenced_gql.json").write_text(fenced_gql)
+    (live / "fenced_rest.json").write_text(fenced_rest)
+    # Filtered JSON pipes (`raw=True`) must ignore pre-filter fences on decoded leaves and GraphQL strings.
+    assert run("sed s/~~~/x/g fenced_gql.json | gh api graphql --input -", cwd=live)
+    assert run("sed s/~~~/x/g fenced_rest.json | gh api repos/o/r/issues/1/comments --input -", cwd=live)
+    # Plain `cat` JSON pipes (`raw=False`) still respect fences.
+    assert run("cat fenced_gql.json | gh api graphql --input -", cwd=live) is None
+    assert run("cat fenced_rest.json | gh api repos/o/r/issues/1/comments --input -", cwd=live) is None
+
+
+def test_52_loose_regex_100kb_adversarial_string_under_50ms():
+    import time
+    adv = "gh " + "-'gh " * 20000
+    assert len(adv) >= 100000
+    t0 = time.perf_counter()
+    assert not gate.GH_API_LOOSE.search(adv)
+    assert not gate.GH_TEXT_LOOSE.search(adv)
+    assert (time.perf_counter() - t0) < 0.050
+    t1 = time.perf_counter()
+    assert gate.judge(adv, "/", gate._checker) == ""
+    assert (time.perf_counter() - t1) < 0.050
+
+
+def test_52_graphql_url_fragment_and_dev_fd_stdin_targets_are_denied(live):
+    query = _gql_mutation(_gql_escape(APPROVE, hyphen=True))
+    (live / "q.graphql").write_text(query)
+    (live / "q.json").write_text(json.dumps({"query": query}))
+    assert run("gh api https://api.github.com/graphql#frag --input q.json", cwd=live)
+    assert run("gh api 'graphql?foo=1#frag' --input q.json", cwd=live)
+    for target in ("@/dev/stdin", "@/dev/fd/0", "@/proc/self/fd/0"):
+        assert run("cat q.graphql | gh api graphql -F query=" + target, cwd=live), target
+        assert gate.judge("", str(live), gate._checker,
+                          argv=["gh", "api", "graphql", "-F", "query=" + target],
+                          stdin_path=str(live / "q.graphql")), target
+    # Fragment `#graphql` on a REST path must NOT trigger GraphQL string decoding on REST prose.
+    escaped_prose = 'Docs show "' + _gql_escape(APPROVE) + '"'
+    (live / "rest.json").write_text(json.dumps({"body": escaped_prose}))
+    assert run("gh api 'repos/o/r/issues/1/comments#graphql' --input rest.json", cwd=live) is None
+
+

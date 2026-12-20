@@ -81,6 +81,7 @@ MAX_FORCED = 400            # operand files / stdin texts read outside the byte 
 MAX_FORCED_BYTES = 2000000
 MAX_STARTS = 100
 PUNCT = ";&|()<>`\n"
+PUNCT_SET = frozenset(PUNCT)
 WORD_BREAK = set(" \t\r\n;&|(")
 HEREDOC = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 VERDICT_WORD = re.compile(r"adversary[-_ ]?verdict", re.IGNORECASE)
@@ -88,11 +89,23 @@ APPROVE_WORD = re.compile(r"approve", re.IGNORECASE)
 EXPANDED_MARKER = re.compile(r"<!--\s*adversary[-_ ]?verdict[^>\n]{0,400}[$`]", re.IGNORECASE)
 VERDICT_VALUE = re.compile(r"""verdict\\?["']?\s*:\s*\\?["']?([^,}"'\s\\]*)""", re.IGNORECASE)   # quotes optional: the shell may eat them
 MARKER_NAME = re.compile(r"adversary[-_ ]?verdict\s*:?\s*v?\d*", re.IGNORECASE)
-FLAG_PREFIX = re.compile(r"(?:--(?:body|comment)=|-[bF]|-[fF][A-Za-z_]*=)(?=```|~~~)")   # glued before a fence: not part of the body
+API_VALUE_FLAGS = frozenset({
+    "-X", "--method", "-f", "--raw-field", "-F", "--field", "-H", "--header",
+    "--input", "-q", "--jq", "-t", "--template", "-p", "--preview", "--hostname", "--cache",
+})
+API_FIELD_FLAGS = frozenset({"-f", "-F", "--field", "--raw-field"})
+API_BODY_FLAGS = API_FIELD_FLAGS | {"--input"}
+API_SHORT_VALUES = "FXHfqtp"
+_API_BOOL_CHARS = "".join(c for c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" if c not in API_SHORT_VALUES)
+FLAG_PREFIX = re.compile(
+    rf"(?:--(?:body|comment)=|-[bF]=?|-[{_API_BOOL_CHARS}]{{0,16}}[fF]=?[A-Za-z_][\w-]*="
+    r"|--(?:field|raw-field)=[A-Za-z_][\w-]*=)(?=```|~~~)"
+)   # glued before a fence: not part of the body
 KEY_PREFIX = re.compile(r"[A-Za-z_][\w-]*=(?=```|~~~)")
 PLAIN_FEEDERS = {"cat", "echo", "printf"}
 ENV_REF = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
-U_ESCAPE = re.compile(r"\\u[0-9a-fA-F]{4}")
+U_ESCAPE = re.compile(r"\\u(?:\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4}))")
+STEP_ESCAPE = re.compile(r"\\\\|\\u(?:\{([0-9a-fA-F]+)\}|([0-9a-fA-F]{4}))")
 GQL_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 GQL_HEX4 = re.compile(r"[0-9A-Fa-f]{4}")
 GQL_HEX_VAR = re.compile(r"\{([0-9A-Fa-f]+)\}")
@@ -116,12 +129,12 @@ PRE_VERB_SWITCHES = {"-h", "--help"}
 # Short flags that are switches for one verb although another verb gives them a value (`pr merge -m` is --merge, `pr review -r`
 # is --request-changes): the same table as the gh shim's VERB_SWITCHES, for the verbs whose bodies this gate reads.
 VERB_SWITCHES = {("pr", "review"): frozenset({"-a", "-c", "-r"}), ("pr", "merge"): frozenset({"-m", "-r", "-s", "-d"})}
-API_BODY_FLAG = re.compile(r"-[fF]|--field|--raw-field|--input")
+API_BODY_FLAG = re.compile(rf"^(?:-[{_API_BOOL_CHARS}]{{0,16}}[fF]|--(?:field|raw-field|input)(?:$|=))")
 # the loose forms (a script's argv list, an unparseable command): `gh` then a group and a verb, quotes and commas between
-GH_TEXT_LOOSE = re.compile(r"""(?<![\w.-])gh['",\s]+(?:-\S+\s+)*(?:pr|issue)['",\s]+(?:-\S+\s+)*"""
+GH_TEXT_LOOSE = re.compile(r"""(?<![\w.-])(?<!-')(?<!-")gh['",\s]++(?:-\S++\s++){0,6}+(?:pr|issue)['",\s]++(?:-\S++\s++){0,6}+"""
                            r"""(?:create|new|edit|comment|review|close|reopen|merge|revert)(?![\w-])""")
-GH_API_LOOSE = re.compile(r"""(?<![\w.-])gh['",\s]+(?:-\S+\s+)*api(?![\w-])""")
-API_FLAG_LOOSE = re.compile(r"""(?<![\w-])(?:-[fF]|--field|--raw-field|--input)""")
+GH_API_LOOSE = re.compile(r"""(?<![\w.-])(?<!-')(?<!-")gh['",\s]++(?:-\S++\s++){0,6}+api(?![\w-])""")
+API_FLAG_LOOSE = re.compile(rf"""(?<![\w-])(?:-[{_API_BOOL_CHARS}]{{0,16}}[fF]|--(?:field|raw-field|input)(?![\w-]))""")
 
 
 def deny(reason: str) -> None:
@@ -141,25 +154,44 @@ def _checker():
 # ---- live marker -----------------------------------------------------------------------------------------------
 
 
+def _is_unicode_scalar(value: int) -> bool:
+    return value <= 0xD7FF or 0xE000 <= value <= 0x10FFFF
+
+
+def _decode_u_match(m: re.Match) -> str:
+    digits = (m.group(1) or m.group(2)).lstrip("0") or "0"
+    val = int(digits, 16) if len(digits) <= 6 else -1
+    return chr(val) if 0 <= val and _is_unicode_scalar(val) else "\ufffd"
+
+
+def _decode_step_match(m: re.Match) -> str:
+    if m.group(0) == "\\\\":
+        return "\\"
+    return _decode_u_match(m)
+
+
 def mentions_approve(text: str) -> bool:
-    """`approve` in the text, or in the text with its `\\uXXXX` escapes decoded: the checker reads a marker's JSON, so
+    """`approve` in the text, or in the text with its `\\uXXXX` / `\\u{...}` escapes decoded: the checker reads a marker's JSON, so
     `"verdict":"\\u0041PPROVE"` is APPROVE to it (am-02, adversary round 1 M2)."""
     if APPROVE_WORD.search(text):
         return True
-    return bool(U_ESCAPE.search(text) and APPROVE_WORD.search(U_ESCAPE.sub(lambda m: chr(int(m.group()[2:], 16)), text)))
+    return bool(U_ESCAPE.search(text) and APPROVE_WORD.search(U_ESCAPE.sub(_decode_u_match, text)))
 
 
 def mentions_approve_decoded(text: str) -> bool:
-    """`mentions_approve` after decoding `\\uXXXX` escapes to a fixed point (at most 8 rounds): a JSON payload's string is decoded by
-    GitHub and then the marker's own JSON is decoded by the checker, so `\\u005cu0041PPROVE` is APPROVE (cq-45c, adversary r2 M1)."""
+    """`mentions_approve` after decoding `\\\\` and `\\uXXXX` / `\\u{...}` escapes left-to-right to a fixed point (at most 8 rounds):
+    a JSON/GraphQL payload's string is decoded by GitHub and then the marker's own JSON is decoded by the checker, so
+    `\\u005cu0041PPROVE`, `A\\\\\\u00750050PROVE`, and `\\u{41}PPROVE` are APPROVE (cq-45c, adversary r2 M1, Carried 51d/52)."""
     for _ in range(8):
         if mentions_approve(text):
             return True
-        decoded = U_ESCAPE.sub(lambda m: chr(int(m.group()[2:], 16)), text)
+        if "\\" not in text:
+            return False
+        decoded = STEP_ESCAPE.sub(_decode_step_match, text)
         if decoded == text:
             return False
         text = decoded
-    return False
+    return mentions_approve(text)
 
 
 def live_approve(text: str, am, raw: bool = False) -> str:
@@ -178,7 +210,7 @@ def live_approve(text: str, am, raw: bool = False) -> str:
         try:
             doc = json.loads(body, object_pairs_hook=am._strict_object)
         except ValueError:
-            if mentions_approve(body):
+            if mentions_approve_decoded(body):
                 return "an `adversary-verdict:v1` marker that does not parse as JSON and mentions APPROVE"
             continue
         if not isinstance(doc, dict):
@@ -191,20 +223,21 @@ def live_approve(text: str, am, raw: bool = False) -> str:
         if m.start() in valid or any(js <= m.start() < je for _s, js, je in spans):
             continue
         nxt = stripped.find("<!--", m.end())
-        if mentions_approve(stripped[m.start():len(stripped) if nxt == -1 else nxt]):
+        if mentions_approve_decoded(stripped[m.start():len(stripped) if nxt == -1 else nxt]):
             return "a near-miss `adversary-verdict` marker spelling that mentions APPROVE"
     return ""
 
 
-def _block_string_value(raw: str) -> str:
-    """GraphQL September 2025 spec section 2.10.4 `BlockStringValue(rawValue)`."""
+def _block_string_value(raw: str, *, ws: str = " ") -> str:
+    """BlockStringValue(rawValue), defaulting to space-only common-indent stripping (`ws=" "`) to match GitHub's `graphql-ruby`
+    (`BlockString.trim_whitespace` preserves leading `\\t`, where `adversary_marker._strip_code` expands `\\t` to 4 columns)."""
     lines = re.split(r"\r\n|\r|\n", raw)
     common = None
     for line in lines[1:]:
-        indent = len(line) - len(line.lstrip(" \t"))
-        if indent < len(line) and (common is None or indent < common):
+        indent = len(line) - len(line.lstrip(ws))
+        if len(line.lstrip(" \t")) > 0 and (common is None or indent < common):
             common = indent
-    if common is not None:
+    if common:
         lines = [lines[0]] + [line[common:] for line in lines[1:]]
     while lines and not lines[0].strip(" \t"):
         lines.pop(0)
@@ -213,18 +246,17 @@ def _block_string_value(raw: str) -> str:
     return "\n".join(lines)
 
 
-def _is_unicode_scalar(value: int) -> bool:
-    return value <= 0xD7FF or 0xE000 <= value <= 0x10FFFF
-
-
-def _graphql_strings(text: str) -> tuple[list[str], bool]:
-    """Extract and decode GraphQL StringValue tokens (quoted and block strings) per https://spec.graphql.org/September2025/ §2.10.4.
+def _graphql_strings(text: str, *, _alt: bool = False) -> tuple[list[str], bool]:
+    '''Extract and decode GraphQL StringValue tokens (quoted and block strings) per https://spec.graphql.org/September2025/ §2.10.4
+    and GitHub's `graphql-ruby` block-string lexer differentials.
 
     Returns `(decoded_strings, uncertain)`. `uncertain` is True on malformed syntax (unclosed string, raw line terminator
-    in a quoted string, invalid escape, unpaired surrogate, or out-of-range Unicode scalar); partial text is still decoded
-    so callers fail closed when APPROVE appears (Carried 52)."""
+    in a quoted string, invalid escape, unpaired surrogate, out-of-range Unicode scalar, or ambiguous `\\"""` + extra quote
+    block-string boundaries where `graphql-ruby` closes early); partial text is still decoded so callers fail closed when
+    APPROVE appears (Carried 52).'''
     out: list[str] = []
     uncertain = False
+    alt_pos: int | None = None
     i, n = 0, len(text)
     while i < n:
         ch = text[i]
@@ -243,9 +275,33 @@ def _graphql_strings(text: str) -> tuple[list[str], bool]:
             closed = False
             while i < n:
                 if text.startswith('\\"""', i):
+                    trailing_bs = 0
+                    k = len(buf) - 1
+                    while k >= 0 and buf[k] == "\\":
+                        trailing_bs += 1
+                        k -= 1
+                    extra_q = 0
+                    while i + 4 + extra_q < n and text[i + 4 + extra_q] == '"':
+                        extra_q += 1
+                    if trailing_bs % 2 == 1 or extra_q not in (0, 3):
+                        uncertain = True
+                        if alt_pos is None:
+                            if trailing_bs % 2 == 1 and extra_q == 0:
+                                alt_pos = i + 4
+                            elif extra_q in (1, 2):
+                                alt_pos = i + 4 + extra_q
+                            else:
+                                alt_pos = i + 4 + min(extra_q, 2)
                     buf.append('"""')
                     i += 4
                 elif text.startswith('"""', i):
+                    if i + 3 < n and text[i + 3] == '"':
+                        uncertain = True
+                        if alt_pos is None:
+                            extra_q = 0
+                            while i + 3 + extra_q < n and text[i + 3 + extra_q] == '"':
+                                extra_q += 1
+                            alt_pos = i + 3 + extra_q
                     closed = True
                     i += 3
                     break
@@ -254,7 +310,13 @@ def _graphql_strings(text: str) -> tuple[list[str], bool]:
                     i += 1
             if not closed:
                 uncertain = True
-            out.append(_block_string_value("".join(buf)))
+            raw_blk = "".join(buf)
+            ruby_val = _block_string_value(raw_blk, ws=" ")
+            out.append(ruby_val)
+            if "\t" in raw_blk:
+                spec_val = _block_string_value(raw_blk, ws=" \t")
+                if spec_val != ruby_val:
+                    out.append(spec_val)
             continue
         i += 1
         buf = []
@@ -331,6 +393,9 @@ def _graphql_strings(text: str) -> tuple[list[str], bool]:
         if not closed:
             uncertain = True
         out.append("".join(buf))
+    if not _alt and alt_pos is not None and alt_pos < n:
+        alt_out, _ = _graphql_strings(text[alt_pos:], _alt=True)
+        out.extend(alt_out)
     return out, uncertain
 
 
@@ -340,6 +405,8 @@ def _graphql_strings(text: str) -> tuple[list[str], bool]:
 def split_heredocs(command: str):
     """(command without heredoc bodies, [(heredoc body, the command text before its `<<`, delimiter quoted)]); bodies are scanned as their own text, so a fence at the start
     of a body line is a fence (the raw command's `--body '```` is not at a line start and would read as live)."""
+    if "<<" not in command:
+        return command, []
     out, bodies, end, cur, head, quoted = [], [], None, [], "", False
     for line in command.split("\n"):
         if end is not None:
@@ -375,10 +442,10 @@ def tokenize(text: str):
             pass
     out = []
     for piece in re.split(r"([;&|()`\n]+)", text.replace("\\\n", " ")):
-        if piece and set(piece) <= set(PUNCT):
+        if piece and piece[0] in PUNCT_SET and set(piece) <= PUNCT_SET:
             out.append(piece)
         else:
-            out.extend(w.strip("'\"") for w in piece.split() if w.strip("'\""))
+            out.extend(s for w in piece.split() if (s := w.strip("'\"")))
     return out, False
 
 
@@ -422,7 +489,7 @@ def split_pipelines(tokens, cwd: str, expand=None):
             pipes.append(pipe)
             pipe = Pipeline()
     for tok in tokens:
-        if tok and set(tok) <= set(PUNCT):
+        if tok and tok[0] in PUNCT_SET and set(tok) <= PUNCT_SET:
             if set(tok) <= set("<>") and not tok.startswith("<("):
                 redirect = "stdin" if tok == "<" else "here" if tok == "<<<" else "skip"
                 continue
@@ -454,18 +521,57 @@ def split_pipelines(tokens, cwd: str, expand=None):
     return pipes
 
 
+def _api_flag(arg: str) -> tuple[str, str | None] | None:
+    """Parse a `gh api` option token under Go `spf13/pflag` rules.
+
+    Returns `(canonical_flag, inline_value_or_None)` when `arg` invokes a value-taking `gh api` flag
+    (`inline_value_or_None is None` means the value is the next argv word), else `None`."""
+    if arg.startswith("--"):
+        if "=" in arg:
+            name, val = arg.split("=", 1)
+            return (name, val) if name in API_VALUE_FLAGS else None
+        return (arg, None) if arg in API_VALUE_FLAGS else None
+    if len(arg) > 1 and arg[0] == "-":
+        j = 1
+        while j < len(arg):
+            ch = arg[j]
+            if not ch.isalnum():
+                return None
+            short = "-" + ch
+            if short in API_VALUE_FLAGS:
+                if j + 1 < len(arg):
+                    return (short, arg[j + 2:] if arg[j + 1] == "=" else arg[j + 1:])
+                return (short, None)
+            if j + 1 < len(arg) and arg[j + 1] == "=":
+                return None
+            j += 1
+    return None
+
+
+def _is_stdin_target(path: str) -> bool:
+    if path in ("", "-"):
+        return True
+    if path.startswith("/"):
+        return ("/" + os.path.normpath(path).lstrip("/")) in ("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0")
+    return False
+
+
+ROOT_PRE_VERB_SWITCHES = PRE_VERB_SWITCHES | {"--version"}
+
+
 def gh_invocation(words):
     """(group, verb, args after gh, index of gh) when the segment runs gh (behind wrappers and assignments), else None."""
     i = 0
-    while i < len(words) and (ASSIGN.match(words[i]) or words[i] in RESERVED):
+    while i < len(words) and (("=" in words[i] and ASSIGN.match(words[i])) or words[i] in RESERVED):
         i += 1
     if i >= len(words):
         return None
-    if os.path.basename(words[i]) != "gh":
-        if os.path.basename(words[i]) not in WRAPPERS:
+    first_base = words[i].rsplit("/", 1)[-1]
+    if first_base != "gh":
+        if first_base not in WRAPPERS:
             return None
         for j in range(i, min(len(words), i + 40)):
-            if os.path.basename(words[j]) == "gh":
+            if words[j].rsplit("/", 1)[-1] == "gh":
                 i = j
                 break
         else:
@@ -480,12 +586,17 @@ def gh_invocation(words):
             break                                    # cobra ends its group/verb search at `--`: gh then runs no verb
         elif a.startswith("-"):
             if pre_verb:
-                switches = PRE_VERB_SWITCHES | ({"--version"} if not pos else set())
+                switches = ROOT_PRE_VERB_SWITCHES if not pos else PRE_VERB_SWITCHES
                 skip = a not in switches and "=" not in a and (a.startswith("--") or len(a) == 2)
+            elif pos and pos[0] == "api":
+                af = _api_flag(a)
+                skip = af is not None and af[1] is None
             else:
                 skip = a in GH_VALUE_FLAGS
         elif a or not pre_verb:
             pos.append(a)
+            if len(pos) == 2:
+                break
     return (pos[0] if pos else "", pos[1] if len(pos) > 1 else "", args, i)
 
 
@@ -504,7 +615,7 @@ def has_dynamic_verb(args) -> bool:
     for idx, a in enumerate(args):
         pre_verb = not pos or (len(pos) == 1 and pos[0] != "api")
         if skip:
-            if pre_verb and has_shell_expansion(a):
+            if pre_verb and ("$" in a or "`" in a):
                 return True
             skip = False
         elif a == "--" and pre_verb:
@@ -513,14 +624,17 @@ def has_dynamic_verb(args) -> bool:
             break
         elif a.startswith("-"):
             if pre_verb:
-                if has_shell_expansion(a):
+                if "$" in a or "`" in a:
                     return True
-                switches = PRE_VERB_SWITCHES | ({"--version"} if not pos else set())
+                switches = ROOT_PRE_VERB_SWITCHES if not pos else PRE_VERB_SWITCHES
                 skip = a not in switches and "=" not in a and (a.startswith("--") or len(a) == 2)
+            elif pos and pos[0] == "api":
+                af = _api_flag(a)
+                skip = af is not None and af[1] is None
             else:
                 skip = a in GH_VALUE_FLAGS
         elif a or not pre_verb:
-            if has_shell_expansion(a) and len(pos) < 2:
+            if ("$" in a or "`" in a) and len(pos) < 2:
                 return True
             pos.append(a)
             if len(pos) == 2:
@@ -544,17 +658,28 @@ def operand_files(group: str, args, *, dynamic: bool = False):
     out = []
     for i, a in enumerate(args):
         nxt = args[i + 1] if i + 1 < len(args) else ""
+        af = _api_flag(a) if (group == "api" or dynamic) else None
         if a in ("--body-file", "-T", "--template", "--input") or (pr_or_issue and a == "-F"):
             out.append(nxt)
         elif a.startswith(("--body-file=", "--template=", "--input=")):
             out.append(a.split("=", 1)[1])
         elif pr_or_issue and re.match(r"-[FT].", a):
-            out.append(a[2:])
+            out.append(a[3:] if a[2] == "=" else a[2:])
+        elif af is not None and af[0] == "--input":
+            out.append(nxt if af[1] is None else af[1])
         if "=@" in a:
             out.append(a.split("=@", 1)[1])
-        elif a in ("-F", "-f", "--field", "--raw-field") and "=@" in nxt:
+        elif (
+            a in ("-F", "-f", "--field", "--raw-field")
+            or (af is not None and af[1] is None and af[0] in API_FIELD_FLAGS)
+        ) and "=@" in nxt:
             out.append(nxt.split("=@", 1)[1])
-    return [o for o in out if o and o != "-"]
+    return [o for o in out if o and not _is_stdin_target(o)]
+
+
+def _is_graphql_endpoint(token: str) -> bool:
+    path = token.split("#", 1)[0].split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1].lower()
+    return path == "graphql" or has_shell_expansion(token)
 
 
 def _graphql_query_info(group: str, args):
@@ -563,37 +688,49 @@ def _graphql_query_info(group: str, args):
         return set(), [], False, False, False
     q_indices, q_files = set(), []
     q_stdin = q_dyn = is_gql = False
-    skip = False
-    val_flags = GH_VALUE_FLAGS | {"--preview"}
-    i = 0
-    while i < len(args):
+    seen_api = False
+    i, n = 0, len(args)
+    while i < n:
         a = args[i]
-        nxt = args[i + 1] if i + 1 < len(args) else ""
-        if skip:
-            skip = False
-            i += 1
+        if not seen_api:
+            if a.startswith("-"):
+                switches = PRE_VERB_SWITCHES | {"--version"}
+                i += 2 if (a not in switches and "=" not in a and (a.startswith("--") or len(a) == 2)) else 1
+            else:
+                if a == "api":
+                    seen_api = True
+                i += 1
             continue
+        if a == "--":
+            for rest in args[i + 1:]:
+                if _is_graphql_endpoint(rest):
+                    is_gql = True
+            break
         raw_pair = None
         pair_idx = None
-        if a in ("-f", "-F", "--field", "--raw-field") and i + 1 < len(args):
-            raw_pair, pair_idx = nxt, i + 1
-            skip = True
-        elif re.match(r"^-[fF].+=", a):
-            raw_pair, pair_idx = a[2:], i
-        elif a.startswith(("--field=", "--raw-field=")):
-            raw_pair, pair_idx = a.split("=", 1)[1], i
+        af = _api_flag(a)
+        if af is not None:
+            flag, val = af
+            if val is None:
+                if flag in API_FIELD_FLAGS and i + 1 < n:
+                    raw_pair, pair_idx = args[i + 1], i + 1
+                i += 2
+            else:
+                if flag in API_FIELD_FLAGS:
+                    raw_pair, pair_idx = val, i
+                i += 1
         elif a.startswith("-"):
-            skip = a in val_flags and "=" not in a
+            i += 1
         else:
-            path = a.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1].lower()
-            if path == "graphql" or has_shell_expansion(a):
+            if _is_graphql_endpoint(a):
                 is_gql = True
+            i += 1
         if raw_pair is not None and raw_pair.startswith("query="):
             is_gql = True
             val = raw_pair[len("query="):]
             if val.startswith("@"):
                 target = val[1:]
-                if target in ("", "-", "/dev/stdin"):
+                if _is_stdin_target(target):
                     q_stdin = True
                 else:
                     q_files.append(target)
@@ -603,7 +740,6 @@ def _graphql_query_info(group: str, args):
                 q_indices.add(pair_idx)
                 if has_shell_expansion(val):
                     q_dyn = True
-        i += 1
     return q_indices, q_files, q_stdin, q_dyn, is_gql
 
 
@@ -676,9 +812,9 @@ class Scan:
                         for v in node:
                             leaves(v, depth + 1)
                 leaves(json.loads(full))
-                self._add_leaves(strings, self.texts)
+                self._add_leaves(strings, target_list)
                 for q in queries:
-                    self._add_graphql(q, self.texts)
+                    self._add_graphql(q, target_list)
             except ValueError:
                 pass
             except RecursionError:             # nested past the parser's limit: no leaf can be read, so an APPROVE anywhere in the
@@ -705,8 +841,17 @@ class Scan:
             self.add(text, **kw)
 
 
+def _has_loose_api(text: str) -> bool:
+    return "api" in text and bool(GH_API_LOOSE.search(text))
+
+
+def _is_loose_graphql(text: str) -> bool:
+    return ("graphql" in text.lower() or "query=" in text) and _has_loose_api(text)
+
+
 def loose_write(text: str) -> bool:
-    return bool(GH_TEXT_LOOSE.search(text) or (GH_API_LOOSE.search(text) and API_FLAG_LOOSE.search(text)))
+    has_text = ("pr" in text or "issue" in text) and bool(GH_TEXT_LOOSE.search(text))
+    return has_text or (_has_loose_api(text) and bool(API_FLAG_LOOSE.search(text)))
 
 
 def substitutions(word: str):
@@ -951,10 +1096,21 @@ def prefix_stripped(words, group: str = "", verb: str = ""):
     value_flags = GH_VALUE_FLAGS - VERB_SWITCHES.get((group, verb), frozenset())
     out, prev = [], ""
     for w in words:
-        if prev in ("-f", "-F", "--field", "--raw-field"):
+        prev_af = _api_flag(prev) if group == "api" else None
+        prev_is_field = (
+            (prev_af is not None and prev_af[1] is None and prev_af[0] in API_FIELD_FLAGS)
+            if group == "api"
+            else prev in API_FIELD_FLAGS
+        )
+        prev_takes_val = (
+            (prev_af is not None and prev_af[1] is None)
+            if group == "api"
+            else prev in value_flags
+        )
+        if prev_is_field:
             m = KEY_PREFIX.match(w)
         else:                                  # a value of a flag (`--body "-b```..."`) is the body itself
-            m = FLAG_PREFIX.match(w) if w.startswith("-") and prev not in value_flags else None
+            m = FLAG_PREFIX.match(w) if w.startswith("-") and not prev_takes_val else None
         out.append(w[m.end():] if m else w)
         prev = w
     return out
@@ -977,12 +1133,15 @@ def shell_head(head: str) -> bool:
 def collect(command: str, cwd: str, scan: Scan, depth: int = 0) -> None:
     cleaned, bodies = split_heredocs(command)
     tokens, parsed = tokenize(cleaned)
-    tokens = merge_substitutions(tokens)
-    words_all = [t for t in tokens if t and not set(t) <= set(PUNCT)]
-    for w in words_all:
-        if ASSIGN.match(w):
-            scan.env[w.split("=", 1)[0]] = w.split("=", 1)[1]
-    is_gql_raw = bool(GH_API_LOOSE.search(command) and ("graphql" in command.lower() or "query=" in command))
+    has_sub_chars = "$" in cleaned or "`" in cleaned
+    if has_sub_chars:
+        tokens = merge_substitutions(tokens)
+    words_all = [t for t in tokens if t and not (t[0] in PUNCT_SET and set(t) <= PUNCT_SET)]
+    if "=" in cleaned:
+        for w in words_all:
+            if "=" in w and ASSIGN.match(w):
+                scan.env[w.split("=", 1)[0]] = w.split("=", 1)[1]
+    is_gql_raw = _is_loose_graphql(command) if not parsed else False
     raw_added = False
     if not parsed and loose_write(command):
         scan.write = True                      # unparseable: fail closed, scan the raw command too
@@ -993,7 +1152,7 @@ def collect(command: str, cwd: str, scan: Scan, depth: int = 0) -> None:
     for body, head, _quoted in bodies:
         if loose_write(body):                  # a script heredoc that names a gh write is one
             scan.write = True
-            body_gql = bool(GH_API_LOOSE.search(body) and ("graphql" in body.lower() or "query=" in body))
+            body_gql = _is_loose_graphql(body)
             if body_gql:
                 scan.graphql_json = True
             scan.add(body, graphql=body_gql)
@@ -1005,7 +1164,7 @@ def collect(command: str, cwd: str, scan: Scan, depth: int = 0) -> None:
         for seg in pipe.segments:
             if seg["cwd"] not in cwds:
                 cwds.append(seg["cwd"])
-    active_subs = shell_substitutions(cleaned)
+    active_subs = shell_substitutions(cleaned) if has_sub_chars else []
     own = Counter()                            # the write's own argument words, counted: a second identical word is another word
     seen_sub_reads = set()
     q_dyn_cmd = False
@@ -1045,13 +1204,13 @@ def collect(command: str, cwd: str, scan: Scan, depth: int = 0) -> None:
         gh = [(seg, g, write, _graphql_query_info(g[0], g[2]) if write else None)
               for seg in pipe.segments
               for g in (gh_invocation(seg["words"]),)
-              for write in (bool(g and is_write(g[0], g[1], g[2], shell=True)),)]
+              for write in (bool(g and is_write(g[0], g[1], g[2], shell=has_sub_chars)),)]
         writes = [info for _seg, _g, write, info in gh if write]
         for seg in pipe.segments:              # code-bearing strings are collected again
             words = seg["words"]
             for k, w in enumerate(words):
                 code = None
-                if os.path.basename(w) in SHELLS:
+                if w.rsplit("/", 1)[-1] in SHELLS:
                     for x in range(k + 1, len(words)):
                         if SHELL_C.match(words[x]):
                             code = words[x + 1:x + 2]
