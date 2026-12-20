@@ -7,9 +7,16 @@ clicks anything. The only things it ever writes are its own dedup state (`--noti
 one batched notice to the standing watcher (or `hermes-ping`).
 
 Finding kinds (one per queued item, stable key = host + agent id + item id):
-  held-idle     item held=true, agent not running. ALERT: under the "never press up-arrow" policy (Paseo Fork 15+, operator
-                ruling 2026-12-18) such an item always auto-drains, so any one is a bug; --grace (default 0 s) only widens the
-                window for a daemon you know is old (60 reproduces the pre-Fork-15 behaviour)
+  held-idle     item held=true, agent not running or compacting, paseo ls status idle. ALERT: under the "never press
+                up-arrow" policy (Paseo Fork 15+, operator ruling 2026-12-18) an idle agent always auto-drains, so any one
+                is a bug; --grace (default 0 s) only widens the window for a daemon you know is old (60 reproduces the
+                pre-Fork-15 behaviour). No other status uses this kind.
+  held-closed   same shape, status closed. warn: a closed agent does not drain until it is reopened, so this is expected,
+                not an up-arrow. Notified once per item under the same dedup and --renotify-after rules.
+  held-error    status error. warn: the item stays held until the error is cleared. Not an up-arrow, so not an ALERT.
+  held-initializing  status initializing. warn: still starting; a held item is expected until the agent is idle.
+  held-other    any other non-busy status (missing, unknown, or running while the queue says the turn is not running).
+                warn, and the notice names the status. Never called held-idle.
   stuck-idle    item not held, agent idle with no pending permission, older than --stuck-after (default 120 s)
   aged-running  agent running (or compacting), item older than its delivery-class budget
                 (class 0 30 s, 1 120 s, 2 300 s, 3 or none 1800 s)
@@ -178,7 +185,7 @@ class Finding:
 
     @property
     def severity(self) -> str:
-        """`alert` for held-idle (always a bug under the up-arrow-zero policy), `warn` for the other kinds."""
+        """`alert` only for held-idle (an idle agent must auto-drain). Every other kind, including held-closed, is `warn`."""
         return "alert" if self.kind == "held-idle" else "warn"
 
     @property
@@ -220,9 +227,23 @@ def host_args(host: str) -> list[str]:
     return [] if host == LOCAL else ["--host", host]
 
 
+# Held items on a non-busy agent, by `paseo ls` status. Only `idle` is the up-arrow ALERT.
+# The set of real statuses matches bin/pi_defaults.py: initializing, idle, running, error, closed.
+# `running` is busy when the queue agrees, so it is not in this map; a disagreement is held-other.
+HELD_KIND_BY_STATUS = {
+    "idle": "held-idle",
+    "closed": "held-closed",
+    "error": "held-error",
+    "initializing": "held-initializing",
+}
+
 ADVICE = {
     "stuck-dispatching": "dispatch did not complete",
     "held-idle": "ALERT: a held item on an idle agent must auto-drain on Fork 15+ (needs a human up-arrow click only on an older daemon)",
+    "held-closed": "the target is closed and needs reopening before it will drain; this is not an up-arrow",
+    "held-error": "the target status is error and the item stays held until that is cleared; this is not an up-arrow",
+    "held-initializing": "the target is still initializing and has not reached idle, so a held item is expected; this is not an up-arrow",
+    "held-other": "the target status is not idle, so a held item here is not an up-arrow",
     "stuck-idle": "drain did not happen while the agent is idle",
     "aged-running": "waiting longer than its delivery-class budget",
 }
@@ -237,9 +258,14 @@ def _perm_count(raw: object) -> Optional[int]:
     return None
 
 
-def classify_item(item: dict, readiness: Optional[dict], ls_running: bool, now: float, th: Thresholds
+def classify_item(item: dict, readiness: Optional[dict], agent_status: str, now: float, th: Thresholds
                   ) -> tuple[Optional[str], float, Optional[int], Optional[str]]:
-    """Return (kind, age_s, delivery_class, age_from) for one queue item. Pure."""
+    """Return (kind, age_s, delivery_class, age_from) for one queue item. Pure.
+
+    `agent_status` is the stripped `paseo ls` status. A held item on a non-busy agent is classified by that
+    word: only `idle` is `held-idle`. `closed`, `error` and `initializing` are their own warn kinds; anything
+    else is `held-other`.
+    """
     state = item.get("state")
     age_from = None
     started = None
@@ -265,14 +291,16 @@ def classify_item(item: dict, readiness: Optional[dict], ls_running: bool, now: 
         busy = running or bool(readiness.get("isCompacting"))
         perms = _perm_count(readiness.get("pendingPermissionsCount"))
     else:
-        running = ls_running
-        busy = ls_running
+        running = agent_status == "running"
+        busy = running
         perms = 0
     held = bool(item.get("held"))
     if busy:
         return ("aged-running" if age > th.budget(cls) else None), age, cls, age_from
     if held:
-        return ("held-idle" if (th.grace_s <= 0 or age > th.grace_s) else None), age, cls, age_from
+        if th.grace_s > 0 and age <= th.grace_s:
+            return None, age, cls, age_from
+        return HELD_KIND_BY_STATUS.get(agent_status, "held-other"), age, cls, age_from
     if perms == 0 and age > th.stuck_after_s:
         return "stuck-idle", age, cls, age_from
     return None, age, cls, age_from
@@ -284,13 +312,14 @@ def make_findings(host: str, agent: dict, queue: dict, now: float, th: Threshold
     if not isinstance(items, list):
         return [], 0
     readiness = queue.get("readiness") if isinstance(queue.get("readiness"), dict) else None
-    ls_running = agent.get("status") == "running"
+    raw_status = agent.get("status")
+    agent_status = raw_status.strip() if isinstance(raw_status, str) else ""
     agent_id = safe_id(agent.get("id") or queue.get("agentId"))
     out: list[Finding] = []
     items = [item for item in items if isinstance(item, dict)]
     depth = len(items)
     for position, item in enumerate(items, start=1):
-        kind, age, cls, age_from = classify_item(item, readiness, ls_running, now, th)
+        kind, age, cls, age_from = classify_item(item, readiness, agent_status, now, th)
         if kind is None:
             continue
         sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
@@ -304,6 +333,9 @@ def make_findings(host: str, agent: dict, queue: dict, now: float, th: Threshold
                 "is_compacting": bool(readiness.get("isCompacting")),
             }
         advice = ADVICE[kind]
+        if kind == "held-other":
+            shown = clean(agent_status, 32) or "missing"
+            advice = f"the target status is {shown}, not idle, so a held item here is not an up-arrow"
         if age_from == "enqueued":
             advice = "in dispatching state. Age counted from enqueue may include queue wait"
         text = item.get("text")
@@ -699,7 +731,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="per-item cooldown in seconds: the same item notifies at most once per this long, whatever its kind "
                         "(default 3600; 0 = off)")
     p.add_argument("--dry-run", action="store_true", help="write nothing and send nothing; print what --notify would do")
-    p.add_argument("--grace", type=float, default=DEFAULT_GRACE_S, help="held-idle grace in seconds (default 0: any held item on an idle agent is an ALERT)")
+    p.add_argument("--grace", type=float, default=DEFAULT_GRACE_S,
+                   help="seconds a held item on a non-busy agent may sit before it is reported (default 0). "
+                        "Only paseo status idle is the held-idle ALERT; closed, error, initializing and any other status are warn kinds")
     p.add_argument("--stuck-after", type=float, default=DEFAULT_STUCK_AFTER_S, help="stuck-idle age in seconds (default 120)")
     p.add_argument("--dispatching-after", type=float, default=DEFAULT_DISPATCHING_AFTER_S,
                    help="stuck-dispatching age in seconds (default 120)")

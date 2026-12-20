@@ -21,6 +21,8 @@ ade-uparrow-smoke run --host NAME [--peer-host URL --self-url URL] [--quick] [--
 |---|---|
 | 0 | case `c` ran and every case that ran was delivered with no click, and the final `ade-queue-age` scan shows 0 `held-idle` and 0 `stuck-idle` |
 | 1 | case `c` was skipped, a case was not delivered, a case failed to set up, or the scan found a `held-idle` or `stuck-idle` item |
+
+`held-closed`, `held-error`, `held-initializing` and `held-other` are not counted. A closed or errored agent is not an up-arrow failure ([queue-age.md](queue-age.md)).
 | 2 | usage error (nothing started) |
 | 3 | fail closed: the daemon is unreadable (`paseo daemon status --json`) or the scratch agent could not start |
 

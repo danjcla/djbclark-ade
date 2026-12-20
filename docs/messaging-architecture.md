@@ -137,7 +137,7 @@ cross-owner resurrection, and changing trust anchors or enrollment.
    ADE injects no origin. Until the host is listed, a sourceless send queued before a Stop stays held for the GUI up-arrow,
    and `ade-queue-age` reports it as `held-idle`. The operator's own typed text drains after a Stop once the fork drops the human-item Stop-hold
    (operator `/steps` 2026-12-18, "everything auto-drains"). Nothing here is live until Fork 15 is on a host: per host, `bin/ade-uparrow-smoke`
-   ([uparrow-smoke.md](uparrow-smoke.md)) is the gate, and `ade-queue-age` alerts on any `held-idle` item ([queue-age.md](queue-age.md)).
+   ([uparrow-smoke.md](uparrow-smoke.md)) is the gate, and `ade-queue-age` alerts on any `held-idle` item ([queue-age.md](queue-age.md)). A held item whose target is `closed`, `error` or `initializing` is a separate warn kind, not that alert.
 4. Track upstream changes and keep the fork picks until the released behavior
    passes queue, Stop-held peer auto-drain, Codex `Compact` recovery,
    pending-card, and acknowledgment regression checks.

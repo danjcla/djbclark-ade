@@ -33,12 +33,20 @@ At most one finding per queue item, with the stable key `host|agentId|itemId`, a
 
 | Kind | Rule | Meaning |
 |---|---|---|
-| `held-idle` | `held=true`, agent not running or compacting, any age (`--grace` defaults to 0 since 2026-12-18) | **ALERT** (severity `alert`; every other kind is `warn`): on Fork 15+ nothing waits for an up-arrow click, so this is a bug there; on an older daemon it needs the click or a new prompt (pass `--grace 60` to keep the old latency) |
+| `held-idle` | `held=true`, agent not running or compacting, `paseo ls` status `idle`, age above `--grace` (default 0 since 2026-12-18) | **ALERT** (severity `alert`): on Fork 15+ an idle agent auto-drains, so this is a bug there; on an older daemon it needs the click or a new prompt (pass `--grace 60` to keep the old latency). This is the only alert kind |
+| `held-closed` | same, status `closed` | **warn**: a closed agent does not drain until it is reopened. The notice says the target is closed and needs reopening, and that this is not an up-arrow. Notified once per item under the same dedup and `--renotify-after` rules |
+| `held-error` | same, status `error` | **warn**: the agent is in error and will not drain until that is cleared. Not an up-arrow. Warn, so a quota or crash error is not mistaken for the up-arrow alert |
+| `held-initializing` | same, status `initializing` | **warn**: the agent has not reached idle yet, so a held item is expected. Not an up-arrow |
+| `held-other` | same, any other status (missing, unknown, or `running` while the queue says the turn is not running) | **warn**: never labeled idle. The notice names the cleaned status |
 | `stuck-idle` | not held, agent idle, no pending permission, item older than `--stuck-after` (120 s) | the idle drain did not happen |
 | `stuck-dispatching` | `state=dispatching`, age exceeds `--dispatching-after` (120 s), regardless of whether the agent is running | dispatch started and has yet to complete |
 | `aged-running` | agent running or compacting, item older than its delivery-class budget | class 0: 30 s, 1: 120 s, 2: 300 s, class 3 or none: 1800 s (flags above) |
 
-The other three kinds apply when `state` is absent or `queued`. Comparisons are strictly greater-than, so an item exactly at a threshold is not reported (`held-idle` with the default grace of 0 reports any held item on an idle agent; `--grace N` restores the threshold). Each finding and the JSON carry `severity`; `--notify` text and the `hermes-ping` line start with `ALERT ` for a `held-idle` item. "Agent not running for more than the grace" is
+The status word is the agent's `paseo ls` status, stripped. The known words are `initializing`, `idle`, `running`, `error` and `closed` (the same set `bin/pi_defaults.py` accepts). Queue readiness still decides busy versus not: a running or compacting agent stays on the `aged-running` budget even when `ls` says `closed`. With no readiness object, `ls` status `running` is busy and anything else is not. `--grace` applies to every held non-busy kind, not only `held-idle`.
+
+`ade-uparrow-smoke` counts only `held-idle` and `stuck-idle`. The warn kinds above do not fail that gate. `ade-selfeval` does not read these kinds.
+
+The kinds other than `stuck-dispatching` apply when `state` is absent or `queued`. Comparisons are strictly greater-than, so an item exactly at a threshold is not reported (`held-idle` with the default grace of 0 reports any held item on an idle agent; `--grace N` restores the threshold for every held non-busy kind). Each finding and the JSON carry `severity`; `--notify` text and the `hermes-ping` line start with `ALERT ` only for a `held-idle` item. "Agent not running for more than the grace" is
 approximated by the item's age because the queue payload carries no idle-since time. Context printed with each finding:
 `steerBlockedReason`, `pendingPermissionsCount`, the sender kind (an item with `sender.kind=user` is what a `paseo send` without
 `PASEO_AGENT_ID` makes, for example from a launchd script; the 2026-12-17 smoke test showed these stay held after a Stop until a human clicks),

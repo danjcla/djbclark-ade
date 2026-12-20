@@ -131,6 +131,47 @@ def test_held_idle_is_an_alert_with_no_grace():
     assert doc["thresholds"]["graceS"] == 0.0
 
 
+@pytest.mark.parametrize("status,kind,snippet", [
+    ("idle", "held-idle", "ALERT: a held item on an idle agent"),
+    ("closed", "held-closed", "closed and needs reopening"),
+    (" closed ", "held-closed", "closed and needs reopening"),
+    ("error", "held-error", "status is error"),
+    ("initializing", "held-initializing", "still initializing"),
+    ("not-a-status", "held-other", "the target status is not-a-status"),
+    ("", "held-other", "the target status is missing"),
+])
+def test_held_kind_follows_target_status(status, kind, snippet):
+    """Issue #1764: a held item follows the target's paseo ls status. Only idle is the up-arrow ALERT."""
+    f = Fake({"local": world([item(age=5, held=True, sender="user")], readiness(), status=status)})
+    code, doc = kinds(f)
+    assert code == 1
+    x = doc["findings"][0]
+    assert x["kind"] == kind
+    assert snippet in x["advice"]
+    if kind == "held-idle":
+        assert x["severity"] == "alert"
+    else:
+        assert x["severity"] == "warn"
+        assert "not an up-arrow" in x["advice"]
+        assert not x["advice"].startswith("ALERT")
+
+
+def test_grace_suppresses_a_young_held_closed_item():
+    f = Fake({"local": world([item(age=30, held=True)], readiness(), status="closed")})
+    assert kinds(f, "--grace", "60")[0] == 0
+    assert kinds(f, "--grace", "10")[1]["findings"][0]["kind"] == "held-closed"
+
+
+def test_closed_without_readiness_still_follows_ls_status():
+    f = Fake({"local": world([item(age=5, held=True)], None, status="closed")})
+    assert kinds(f)[1]["findings"][0]["kind"] == "held-closed"
+
+
+def test_closed_agent_that_is_running_is_not_held_closed():
+    f = Fake({"local": world([item(age=10, held=True, cls=1)], readiness(running=True), status="closed")})
+    assert kinds(f)[0] == 0
+
+
 def test_other_kinds_are_warnings_not_alerts():
     f = Fake({"local": world([item(age=900)], readiness())})
     assert kinds(f)[1]["findings"][0]["severity"] == "warn"
@@ -147,6 +188,21 @@ def test_alert_wording_reaches_the_notices():
                       delivery_class=3, sender_kind="user", held=True, preview="p", advice=qa.ADVICE["held-idle"], context={})
     assert "- ALERT [held-idle]" in qa.notice_text([held])
     assert "ALERT queue-age" in qa.hermes_line([held])
+
+
+def test_held_closed_notifies_once_and_does_not_say_alert(tmp_path):
+    f = Fake({"local": world([item(age=5, held=True)], readiness(), status="closed")}, load_watch=WATCHER)
+    st = tmp_path / "seen.json"
+    run_main(f, "--notify", state=st)
+    run_main(f, "--notify", state=st, now=NOW + 300)
+    assert len(f.sends()) == 1
+    text = f.sends()[0][8]
+    assert "[held-closed]" in text and "needs reopening" in text and "not an up-arrow" in text
+    assert "ALERT" not in text
+    closed = qa.Finding(kind="held-closed", host="local", agent_id="a1", agent_name="n", item_id="i1", seq=1,
+                         age_s=5.0, delivery_class=None, sender_kind="agent_message", held=True, preview="p",
+                         advice=qa.ADVICE["held-closed"], context={})
+    assert "ALERT" not in qa.hermes_line([closed]) and "held-closed" in qa.hermes_line([closed])
 
 
 def test_grace_flag_overrides():
