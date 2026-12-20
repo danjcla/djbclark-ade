@@ -7,10 +7,19 @@ import sys
 
 import pytest
 
-spec = importlib.util.spec_from_file_location('ade_fork_release', Path(__file__).resolve().parents[1] / 'bin/ade_fork_release.py')
-m = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = m
-spec.loader.exec_module(m)
+_RELEASE_PATH = (Path(__file__).resolve().parents[1] / 'bin/ade_fork_release.py').resolve()
+_existing = sys.modules.get('ade_fork_release')
+if (
+    _existing is not None
+    and getattr(_existing, '__file__', None) is not None
+    and Path(_existing.__file__).resolve() == _RELEASE_PATH
+):
+    m = _existing
+else:
+    spec = importlib.util.spec_from_file_location('ade_fork_release', _RELEASE_PATH)
+    m = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = m
+    spec.loader.exec_module(m)
 RULE = 'e' * 64
 
 
@@ -1547,3 +1556,148 @@ def test_scrubber_linear_time_benchmarks():
         m._sanitize_text(data)
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.5, (len(data), elapsed)
+
+
+def test_cross_module_receipt_accepted_and_spoofs_rejected(deployment, evidence):
+    from dataclasses import dataclass
+    import hashlib as _hashlib
+    from types import SimpleNamespace
+
+    j, f = deployment
+    artifact, policy, bindings, results = evidence
+    valid_bytes = m.canonical({'bindings': bindings, 'results': results})
+    valid_sha = _hashlib.sha256(valid_bytes).hexdigest()
+
+    # Load a separate module instance under the same name without replacing sys.modules.
+    saved = sys.modules.get('ade_fork_release')
+    other_spec = importlib.util.spec_from_file_location('ade_fork_release', _RELEASE_PATH)
+    other = importlib.util.module_from_spec(other_spec)
+    other_spec.loader.exec_module(other)
+    assert sys.modules.get('ade_fork_release') is saved
+    assert other.Receipt is not m.Receipt
+
+    other_receipt = other.make_receipt(bindings, policy, results)
+    own_receipt = m.make_receipt(bindings, policy, results)
+    m.validate(other_receipt, bindings, policy, artifact=artifact)
+    other.validate(own_receipt, bindings, policy, artifact=artifact)
+    res = j.deploy(
+        other_receipt, bindings, policy, artifact, f.adapter,
+        previous='old', generation=0, migration='binary_only', rule_digest=RULE,
+    )
+    assert res.status == 'runtime_verified'
+
+    # Different module name is rejected.
+    alt_spec = importlib.util.spec_from_file_location('ade_fork_release_alt', _RELEASE_PATH)
+    alt = importlib.util.module_from_spec(alt_spec)
+    alt_spec.loader.exec_module(alt)
+    alt_receipt = alt.make_receipt(bindings, policy, results)
+
+    class SubReceipt(m.Receipt):
+        pass
+
+    class SameNameSub(m.Receipt):
+        pass
+
+    SameNameSub.__name__ = 'Receipt'
+    SameNameSub.__qualname__ = 'Receipt'
+    SameNameSub.__module__ = 'ade_fork_release'
+
+    class PlainSpoof:
+        def __init__(self, encoded):
+            self.encoded = encoded
+
+        @property
+        def sha256(self):
+            return _hashlib.sha256(self.encoded).hexdigest()
+
+    PlainSpoof.__name__ = 'Receipt'
+    PlainSpoof.__qualname__ = 'Receipt'
+    PlainSpoof.__module__ = 'ade_fork_release'
+
+    @dataclass
+    class MutableSpoof:
+        encoded: bytes
+
+        @property
+        def sha256(self):
+            return _hashlib.sha256(self.encoded).hexdigest()
+
+    MutableSpoof.__name__ = 'Receipt'
+    MutableSpoof.__qualname__ = 'Receipt'
+    MutableSpoof.__module__ = 'ade_fork_release'
+
+    @dataclass(frozen=True)
+    class ExtraFieldSpoof:
+        encoded: bytes
+        extra: int = 0
+
+        @property
+        def sha256(self):
+            return _hashlib.sha256(self.encoded).hexdigest()
+
+    ExtraFieldSpoof.__name__ = 'Receipt'
+    ExtraFieldSpoof.__qualname__ = 'Receipt'
+    ExtraFieldSpoof.__module__ = 'ade_fork_release'
+
+    @dataclass(frozen=True)
+    class FrozenSpoof:
+        encoded: bytes
+
+        @property
+        def sha256(self):
+            return _hashlib.sha256(self.encoded).hexdigest()
+
+    FrozenSpoof.__name__ = 'Receipt'
+    FrozenSpoof.__qualname__ = 'Receipt'
+    FrozenSpoof.__module__ = 'ade_fork_release'
+    FrozenSpoof.sha256.fget.__module__ = 'ade_fork_release'
+    FrozenSpoof.sha256.fget.__qualname__ = 'Receipt.sha256'
+
+    class Meta(type):
+        pass
+
+    @dataclass(frozen=True)
+    class MetaSpoof(metaclass=Meta):
+        encoded: bytes
+
+        @property
+        def sha256(self):
+            return _hashlib.sha256(self.encoded).hexdigest()
+
+    MetaSpoof.__name__ = 'Receipt'
+    MetaSpoof.__qualname__ = 'Receipt'
+    MetaSpoof.__module__ = 'ade_fork_release'
+
+    tampered_own = m.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_own, 'encoded', bytearray(valid_bytes))
+    tampered_own_sub = m.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_own_sub, 'encoded', _BytesSub(valid_bytes))
+    tampered_own_none = m.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_own_none, 'encoded', None)
+    tampered_other = other.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_other, 'encoded', bytearray(valid_bytes))
+    tampered_other_sub = other.make_receipt(bindings, policy, results)
+    object.__setattr__(tampered_other_sub, 'encoded', _BytesSub(valid_bytes))
+
+    for bad in (
+        alt_receipt,
+        SubReceipt(valid_bytes),
+        SameNameSub(valid_bytes),
+        PlainSpoof(valid_bytes),
+        MutableSpoof(valid_bytes),
+        ExtraFieldSpoof(valid_bytes),
+        FrozenSpoof(valid_bytes),
+        MetaSpoof(valid_bytes),
+        {'encoded': valid_bytes},
+        valid_bytes,
+        valid_bytes.decode('utf-8'),
+        None,
+        SimpleNamespace(encoded=valid_bytes, sha256=valid_sha),
+        tampered_own,
+        tampered_own_sub,
+        tampered_own_none,
+        tampered_other,
+        tampered_other_sub,
+    ):
+        with pytest.raises(m.ContractError, match='receipt required'):
+            m.validate(bad, bindings, policy, artifact=artifact)

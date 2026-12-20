@@ -679,19 +679,64 @@ def make_receipt(bindings: dict, policy: dict, results: dict) -> Receipt:
     return Receipt(canonical({'bindings': bindings, 'results': results}))
 
 
+def _is_receipt(value: object) -> bool:
+    if type(value) is Receipt:
+        try:
+            return type(object.__getattribute__(value, 'encoded')) is bytes
+        except AttributeError:
+            return False
+    cls = type(value)
+    if (
+        type(cls) is not type
+        or cls.__name__ != 'Receipt'
+        or cls.__module__ != __name__
+        or getattr(cls, '__qualname__', None) != 'Receipt'
+        or cls.__bases__ != (object,)
+    ):
+        return False
+    fields = cls.__dict__.get('__dataclass_fields__')
+    params = cls.__dict__.get('__dataclass_params__')
+    sha_prop = cls.__dict__.get('sha256')
+    if (
+        type(fields) is not dict
+        or tuple(fields) != ('encoded',)
+        or getattr(params, 'frozen', False) is not True
+        or type(sha_prop) is not property
+        or sha_prop.fget is None
+        or sha_prop.fset is not None
+        or sha_prop.fdel is not None
+        or getattr(sha_prop.fget, '__module__', None) != __name__
+        or getattr(sha_prop.fget, '__qualname__', None) != 'Receipt.sha256'
+    ):
+        return False
+    other_code = getattr(sha_prop.fget, '__code__', None)
+    own_code = getattr(Receipt.sha256.fget, '__code__', None)
+    if (
+        other_code is None
+        or own_code is None
+        or os.path.realpath(other_code.co_filename) != os.path.realpath(own_code.co_filename)
+    ):
+        return False
+    try:
+        return type(object.__getattribute__(value, 'encoded')) is bytes
+    except AttributeError:
+        return False
+
+
 def validate(receipt: Receipt, expected: dict, policy: dict, *,
              artifact: bytes | None = None, artifact_digest: str | None = None) -> None:
     """Pure exact binding check. Caller must separately authenticate CI evidence."""
-    if type(receipt) is not Receipt:
+    if not _is_receipt(receipt):
         raise ContractError('receipt required')
+    encoded = object.__getattribute__(receipt, 'encoded')
     _expected(expected, policy)
-    if len(receipt.encoded) > _MAX_RECEIPT_BYTES:
+    if len(encoded) > _MAX_RECEIPT_BYTES:
         raise ContractError('JSON exceeds maximum size')
     try:
-        record = parse(receipt.encoded.decode('utf-8'))
+        record = parse(encoded.decode('utf-8'))
     except UnicodeError as e:
         raise ContractError('invalid receipt UTF-8') from e
-    if canonical(record) != receipt.encoded or type(record) is not dict or set(record) != {'bindings', 'results'}:
+    if canonical(record) != encoded or type(record) is not dict or set(record) != {'bindings', 'results'}:
         raise ContractError('noncanonical receipt')
     if canonical(record['bindings']) != canonical(expected):
         raise ContractError('binding mismatch')
@@ -1307,7 +1352,7 @@ class Journal:
         validate(receipt, expected, policy, artifact=artifact)
         if type(policy.get('compatibility_group')) is not str or policy.get('compatibility_group') != self.group:
             raise ContractError('incompatible candidate group')
-        target = receipt.sha256
+        target = hashlib.sha256(object.__getattribute__(receipt, 'encoded')).hexdigest()
         if dry_run:
             if type(generation) is not int or generation < 0:
                 raise ContractError('invalid generation')
