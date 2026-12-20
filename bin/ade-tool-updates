@@ -366,6 +366,7 @@ def maybe_notify(
 
     failed_units: list[str] = []
     new_receipts: set[Path] = set()
+    live_receipts: set[Path] = set()
     for result in results:
         if result.status not in ("failed", "timeout"):
             continue
@@ -377,11 +378,25 @@ def maybe_notify(
                 ).hexdigest()
                 for cause in result.failed_once
             }
-            unseen = {receipt for receipt in receipts if not receipt.is_file()}
+            live_receipts.update(receipts)
+            try:
+                unseen = {receipt for receipt in receipts if not receipt.is_file()}
+            except OSError:
+                unseen = set(receipts)
             if not unseen:
                 continue
             new_receipts.update(unseen)
         failed_units.append(result.name)
+
+    # Prune receipts for causes absent from this run, so a fixed cause that recurs is notified again.
+    try:
+        rdir = state_dir / "notified-failures"
+        if rdir.is_dir():
+            for old in rdir.iterdir():
+                if old not in live_receipts:
+                    old.unlink(missing_ok=True)
+    except OSError:
+        pass
 
     updated_items = [f"{r.name}: {item}" for r in results for item in r.updated]
     if not failed_units and not (notify_updates and updated_items):

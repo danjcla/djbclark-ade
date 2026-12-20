@@ -463,6 +463,47 @@ def test_secretspec_updater_scopes_links_and_notifies_once_per_conflict(
     assert collision.is_dir() and not collision.is_symlink()
 
 
+def test_secretspec_refresh_relinks_dangling_default_checkout_link(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    home = catalog[0]
+    binary, root = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    links = home / ".agents/skills"
+    old_checkout = home / "src/sudo-secretspec/skills"
+    assert not old_checkout.exists()
+    (links / "secretspec").symlink_to(old_checkout / "secretspec")
+    result = run_secretspec_updater(secretspec_updater, tmp_path)
+    assert result.returncode == 0, result.stderr + result.stdout
+    unit = json.loads(result.stdout)["units"][0]
+    assert unit["status"] == "ok" and not unit["failed_once"]
+    for name in ("secretspec", "sudo-secretspec"):
+        assert (links / name).readlink() == root / name
+
+
+def test_secretspec_notice_receipts_pruned_when_cause_clears(
+    catalog, tmp_path, packaged_secretspec, secretspec_updater,
+):
+    home = catalog[0]
+    binary, _ = make_secretspec_package(tmp_path / "package")
+    packaged_secretspec.symlink_to(binary)
+    ping = tmp_path / "hermes-ping"
+    ping_log = tmp_path / "notices"
+    ping.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$PING_LOG"\n')
+    ping.chmod(0o755)
+    secretspec_updater.update(ADE_TOOL_UPDATES_PING=str(ping), PING_LOG=str(ping_log))
+    collision = home / ".agents/skills/secretspec"
+    for _ in range(2):  # first run notifies; fix; recurrence must notify again
+        collision.unlink(missing_ok=True)
+        collision.symlink_to(tmp_path / "missing-user-skill")
+        for _ in range(2):
+            assert run_secretspec_updater(secretspec_updater, tmp_path, "--notify").returncode == 1
+        collision.unlink()
+        ok = run_secretspec_updater(secretspec_updater, tmp_path, "--notify")
+        assert ok.returncode == 0, ok.stderr + ok.stdout
+    assert len(ping_log.read_text().splitlines()) == 2
+
+
 def test_mask_preserves_intentional_secretspec_removal(
     catalog, tmp_path, packaged_secretspec, secretspec_updater,
 ):

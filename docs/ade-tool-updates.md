@@ -31,6 +31,9 @@ Follows strict Unix `run-parts` + systemd `*.d` drop-in conventions:
   For a unit that exits 3 with only `FAILED_ONCE` errors, `--notify` records each cause
   after a successful ping and skips repeat notices in the same updater state directory.
   The unit still appears as failed in subsequent runs.
+  Each run prunes the receipts of causes absent from that run, so a cause that is fixed
+  and later recurs is notified again (no TTL). An unreadable receipt directory is treated as
+  "not yet notified" and never aborts the run.
 
 ## Built-in drop-in units
 
