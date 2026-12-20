@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -967,3 +968,98 @@ def test_real_ruff_reports_how_many_files_the_excludes_leave(tmp_path, real_ruff
     (repo / "sub" / "ruff.toml").write_text("exclude = ['*']\n")
     assert _lint(["--repo", str(repo)]) == core.CLEAN
     assert "python: 0 of 4 file(s) checked, clean" in capfd.readouterr().err
+
+
+# --- signal handling --------------------------------------------------------------------------------
+
+@pytest.mark.skipif(not (hasattr(signal, "SIGTERM") and hasattr(signal, "SIGHUP")), reason="needs SIGTERM and SIGHUP")
+def test_terminate_on_signals_preserves_ignored_sighup():
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_hup = signal.getsignal(signal.SIGHUP)
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        core.terminate_on_signals()
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+        term_handler = signal.getsignal(signal.SIGTERM)
+        assert callable(term_handler)
+        with pytest.raises(core.Terminated) as stopped:
+            term_handler(signal.SIGTERM, None)
+        assert stopped.value.signum == signal.SIGTERM
+    finally:
+        if prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
+        if prev_hup is not None:
+            signal.signal(signal.SIGHUP, prev_hup)
+
+
+@pytest.mark.skipif(not (hasattr(signal, "SIGTERM") and hasattr(signal, "SIGHUP")), reason="needs SIGTERM and SIGHUP")
+def test_terminate_on_signals_handles_default_sighup():
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_hup = signal.getsignal(signal.SIGHUP)
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        core.terminate_on_signals()
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            handler = signal.getsignal(sig)
+            assert callable(handler)
+            with pytest.raises(core.Terminated) as stopped:
+                handler(sig, None)
+            assert stopped.value.signum == sig
+    finally:
+        if prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
+        if prev_hup is not None:
+            signal.signal(signal.SIGHUP, prev_hup)
+
+
+@pytest.mark.skipif(os.name != "posix" or not hasattr(signal, "SIGHUP"), reason="needs POSIX SIGHUP")
+@pytest.mark.parametrize("ignore_hup", [True, False], ids=["sig_ign", "sig_dfl"])
+def test_terminate_on_signals_real_sighup_in_subprocess(ignore_hup):
+    initial = "signal.SIG_IGN" if ignore_hup else "signal.SIG_DFL"
+    script = (
+        "import signal, sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'lib')!r})\n"
+        "from ade_lint import core\n"
+        f"signal.signal(signal.SIGHUP, {initial})\n"
+        "core.terminate_on_signals()\n"
+        "try:\n"
+        "    print('ready', flush=True)\n"
+        "    sys.stdin.readline()\n"
+        "except core.Terminated as stop:\n"
+        "    print(f'terminated:{stop.signum}', flush=True)\n"
+        "    sys.exit(128 + stop.signum)\n"
+        "print('survived', flush=True)\n"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        try:
+            assert proc.stdout is not None and proc.stdin is not None
+            ready = proc.stdout.readline()
+            if ready != b"ready\n":
+                proc.kill()
+                _, err = proc.communicate(timeout=5)
+                pytest.fail(f"child did not become ready: {ready!r}; stderr={err!r}")
+            os.kill(proc.pid, signal.SIGHUP)
+            if ignore_hup:
+                out, err = proc.communicate(input=b"go\n", timeout=10)
+            else:
+                proc.wait(timeout=10)
+                assert proc.stderr is not None
+                out = proc.stdout.read()
+                err = proc.stderr.read()
+        finally:
+            proc.kill()
+    if ignore_hup:
+        assert proc.returncode == 0, f"expected exit 0, got {proc.returncode}; out={out!r} stderr={err!r}"
+        assert out == b"survived\n"
+    else:
+        assert proc.returncode == 128 + signal.SIGHUP, (
+            f"expected exit {128 + signal.SIGHUP}, got {proc.returncode}; out={out!r} stderr={err!r}"
+        )
+        assert out == f"terminated:{signal.SIGHUP}\n".encode()
