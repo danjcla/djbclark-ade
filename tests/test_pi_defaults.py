@@ -285,6 +285,9 @@ def test_classify_worker_cap(raw, reason):
       "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 0, "latched"),
     ({"model": "opencode-go-dclark/example",
       "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 0, "latched"),
+    ({"updatedAt": None, "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'},
+     0, "latched"),
+    ({"lastError": SPEND_CAP.replace("2027-01-01", "2000-01-01")}, 0, "expired_cap"),
     ({"lastError": None, "tool_output": SPEND_CAP}, 3, "unknown"),
     ({"lastError": "429", "prompt": SPEND_CAP}, 0, "no_cap"),
     ({"id": "different"}, 3, "unknown"),
@@ -363,10 +366,25 @@ def test_snapshot_cap_expires_without_relatched_timestamp(monkeypatch, tmp_path)
     assert json.loads(saved)["blocked"]["cursor"]["until"] == (start + timedelta(seconds=37)).isoformat()
 
     Clock.current = start + timedelta(seconds=37)
-    assert call(snapshot, "worker", dry_run=False, allow_idle=True)["outcome"] == "no_cap"
+    assert call(snapshot, "worker", dry_run=False, allow_idle=True)["outcome"] == "expired_cap"
     assert path.read_text() == saved
     path.unlink()
-    assert call(snapshot, "worker", dry_run=False, allow_idle=True)["outcome"] == "no_cap"
+    assert call(snapshot, "worker", dry_run=False, allow_idle=True)["outcome"] == "expired_cap"
     assert not path.exists()
     snapshot["updatedAt"] = Clock.current.isoformat()
     assert call(snapshot, "worker", dry_run=False, allow_idle=True)["outcome"] == "latched"
+
+
+
+def test_idle_cap_without_timestamp_has_no_inspection_time_fallback():
+    snapshot = {"id": "worker", "provider": "pi", "status": "idle", "model": "cursor/example",
+                "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}
+    assert defaults.latch_from_snapshot(snapshot, "worker", dry_run=True, allow_idle=True)["outcome"] == "no_cap"
+
+
+def test_invalid_cap_ttl_warns_without_activating_latch(monkeypatch, caplog):
+    policy = dict(router.POLICY["routing"], pi_last_error={"latch_ttl_seconds": -1})
+    monkeypatch.setitem(router.POLICY, "routing", policy)
+    assert defaults.agent_cap('402 {"error":{"type":"billing_error","message":"Out of credits"}}',
+                              "cursor/example", None, use_observation_time=True) == (None, None)
+    assert "routing.pi_last_error.latch_ttl_seconds must be an integer" in caplog.text

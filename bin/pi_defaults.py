@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -177,26 +178,35 @@ def cap_reset(raw: str, model: str) -> datetime | None:
     return None
 
 
-def agent_cap(raw: object, model: str, updated_at: object) -> tuple[str | None, datetime | None]:
-    """A cap and its fixed expiry, or an expired/unusable observation."""
+def agent_cap(
+    raw: object, model: str, updated_at: object, *, use_observation_time: bool = False,
+) -> tuple[str | None, datetime | None]:
+    """Return the active cap and expiry, or just the expiry for an expired cap."""
     reason = classify_cap(raw, model)
     if reason is None:
         return None, None
+    now = datetime.now(timezone.utc)
     until = cap_reset(raw, model)
     if until is None:
         config = (router.POLICY.get("routing") or {}).get("pi_last_error") or {}
         seconds = config.get("latch_ttl_seconds", 3600)
-        if type(seconds) is not int or not 1 <= seconds <= 86400 or not isinstance(updated_at, str):
+        if type(seconds) is not int or not 1 <= seconds <= 86400:
+            logging.getLogger(__name__).warning("routing.pi_last_error.latch_ttl_seconds must be an integer from 1 to 86400")
             return None, None
         try:
-            observed = datetime.fromisoformat(updated_at)
+            if updated_at is None and use_observation_time:
+                observed = now
+            elif isinstance(updated_at, str):
+                observed = datetime.fromisoformat(updated_at)
+            else:
+                return None, None
             if observed.tzinfo is None:
                 return None, None
             until = observed + timedelta(seconds=seconds)
         except (ValueError, OverflowError):
             return None, None
-    if until <= datetime.now(timezone.utc):
-        return None, None
+    if until <= now:
+        return None, until
     return reason, until
 
 
@@ -226,9 +236,10 @@ def latch_from_snapshot(snapshot: dict, agent_id: str, *, dry_run: bool, allow_i
     raw = snapshot.get("lastError")
     if not isinstance(raw, str) or not raw:
         return result
-    reason, until = agent_cap(raw, model, snapshot.get("updatedAt"))
+    reason, until = agent_cap(raw, model, snapshot.get("updatedAt"),
+                              use_observation_time=status == "error" and not allow_idle)
     if reason is None:
-        return dict(result, outcome="no_cap")
+        return dict(result, outcome="expired_cap" if until is not None else "no_cap")
     if not dry_run:
         update_block(service, reason, until=until)
     return dict(result, outcome="would_latch" if dry_run else "latched", service=service, reason=reason)

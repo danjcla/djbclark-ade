@@ -127,7 +127,10 @@ at `~/.local/state/ade/pi-defaults/blocks.json`. Records contain the pool key,
 failure class, timestamp and an expiry for daemon-error evidence. The reset
 time stated by the provider wins. Without a stated reset, the expiry is the
 snapshot's `updatedAt` plus `[routing.pi_last_error].latch_ttl_seconds`
-(default one hour). An expired observation cannot renew its own latch. Manual
+(default one hour). A current error inspected by the dispatch detector or
+`--latch-from-agent` uses inspection time if the daemon omitted `updatedAt`.
+An idle snapshot needs a timestamp when the provider gives no reset time.
+Expired observations return `expired_cap` without renewing the latch. Manual
 blocks and legacy records without an expiry remain active until cleared.
 Both ordinary routing and ADE Auto honor active latches.
 Malformed state holds Pi routes and is preserved for inspection. Reblocking an

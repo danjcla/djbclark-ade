@@ -81,7 +81,10 @@ latches and notifies (VI).
    `~/.local/state/ade/pi-defaults/blocks.json`. A malformed file blocks Pi routes.
    Latches key on the Pi service or its exact configured account namespace.
    A daemon-error latch expires at the stated UTC reset or, when no reset
-   is stated, one configured TTL after the snapshot's `updatedAt`. Manual
+   is stated, one configured TTL after the snapshot's `updatedAt`. A current
+   error inspected by the dispatch detector or CLI may use inspection time
+   when the daemon omitted the timestamp. A repeated idle observation still
+   needs its original timestamp when the provider supplies no reset. Manual
    and legacy latches without an expiry remain until cleared. See [Pi defaults](pi-defaults.md#c-failure-and-recovery).
 3. **PR #1678** (merged 2026-12-19 as `90777d82`) adds `classify_cap()` (`bin/pi_defaults.py:133`): an HTTP status plus JSON envelope from
    the daemon's `lastError`, matched to three rules: a 400 `invalid_request_error` whose message starts with "You have
