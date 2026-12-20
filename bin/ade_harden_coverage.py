@@ -55,7 +55,7 @@ CANARY_EXPECTATIONS = {
     "injection": "injection",
 }
 _ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
-_SLUG_RE = re.compile(r"\A[A-Za-z0-9._][A-Za-z0-9._-]{0,127}\Z")
+_SLUG_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
 _UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _ANSI_RE = re.compile(
     r"(?:"
@@ -63,15 +63,18 @@ _ANSI_RE = re.compile(
     r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)"
     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|$)"
     r"|\x1b[@-Z\\-_]"
-    r"|\x1b[!-/]*[0-~]"
+    r"|\x1b[ -/]*[0-~]"
     r"|\x1b"
     r")"
 )
-_URL_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]{1,15}://[^\s'\"<>`]+")
+_SCHEME_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{1,15}://")
+_URL_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{1,15}://[^\s'\"<>]+")
 _HOST_PORT_RE = re.compile(
-    r"\A(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?(?=[/\\).,;:!?\]]|\Z)"
+    r"([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?(?=[/\\).,;:!?\]`]|\Z)"
 )
-_NEXT_SEG_AT_RE = re.compile(r"\A[/\\][^/\\]+@")
+_IPV6_LITERAL_RE = re.compile(r"\A[0-9A-Fa-f:.]+\Z")
+_NEXT_SEG_AT_RE = re.compile(r"[/\\][^/\\]+@")
+_URL_SPLIT_DELIMS = frozenset("/\\?#,;=&@")
 _SECRET_QUERY_RE = re.compile(
     r"(?i)([?&;](?:access_token|private_token|token|secret|password|passwd|"
     r"api_key|apikey|client_secret|auth|signature|sig|"
@@ -108,21 +111,36 @@ def _has_unsafe_chars(text: str) -> bool:
 
 
 def _is_valid_port_text(text: str) -> bool:
-    return text.isascii() and text.isdigit() and 1 <= int(text) <= 65535
+    return (
+        text.isascii()
+        and text.isdigit()
+        and not text.startswith("0")
+        and 1 <= int(text) <= 65535
+    )
 
 
-def _scrub_tail_urls_and_queries(tail: str, *, _depth: int = 0) -> str:
+def _is_qualified_host(host: str) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    if host.startswith("[") and host.endswith("]"):
+        return _IPV6_LITERAL_RE.fullmatch(host[1:-1]) is not None
+    return (
+        "." in host
+        and not host.startswith(".")
+        and not host.endswith(".")
+        and ".." not in host
+    )
+
+
+def _scrub_secret_query(tail: str) -> str:
     if not tail:
         return tail
-    out = tail
-    if "://" in out and _depth < 4:
-        out = _URL_RE.sub(
-            lambda m: _scrub_single_url(m.group(0), _depth=_depth + 1), out
-        )
-    return _SECRET_QUERY_RE.sub(r"\1[REDACTED]", out)
+    return _SECRET_QUERY_RE.sub(r"\1[REDACTED]", tail)
 
 
-def _scrub_single_url(url: str, *, _depth: int = 0) -> str:
+def _scrub_single_url_flat(url: str) -> str:
     """Redact RFC and non-RFC slash/backslash URL credentials while preserving @user paths."""
     if "://" not in url:
         return url
@@ -135,7 +153,6 @@ def _scrub_single_url(url: str, *, _depth: int = 0) -> str:
         auth_and_path, tail = rest[:cut], rest[cut:]
     else:
         auth_and_path, tail = rest, ""
-    tail = _scrub_tail_urls_and_queries(tail, _depth=_depth)
 
     slash_idx = auth_and_path.find("/")
     bslash_idx = auth_and_path.find("\\")
@@ -159,20 +176,48 @@ def _scrub_single_url(url: str, *, _depth: int = 0) -> str:
         if "@" in head:
             _, host_part = head.rsplit("@", 1)
             return f"{scheme}://[REDACTED]@{host_part}{after_head}{tail}"
+        if after_head and _NEXT_SEG_AT_RE.match(after_head):
+            seg_end_slash = after_head.find("/", 1)
+            seg_end_bslash = after_head.find("\\", 1)
+            ends = [i for i in (seg_end_slash, seg_end_bslash) if i != -1]
+            seg_end = min(ends) if ends else len(after_head)
+            at_pos = after_head.rfind("@", 1, seg_end)
+            if at_pos != -1:
+                hm = _HOST_PORT_RE.match(after_head, at_pos + 1)
+                if hm:
+                    seg_host = hm.group(1)
+                    seg_port = hm.group(2)
+                    if (
+                        not _is_qualified_host(head)
+                        or _is_qualified_host(seg_host)
+                        or (seg_port is not None and _is_valid_port_text(seg_port))
+                    ):
+                        return f"{scheme}://[REDACTED]@{after_head[at_pos + 1 :]}{tail}"
         return f"{scheme}://{auth_and_path}{tail}"
 
+    head_host = head[:colon_idx]
     after_colon = head[colon_idx + 1 :]
     if _is_valid_port_text(after_colon):
-        # Preserve host:port/@user paths; redact non-RFC user:123/456@host/path.
+        # Preserve qualified host:port/@user paths; redact user:port/@host and user:port/pw@host.
         if after_head.startswith(("/@", "\\@")):
+            hm = _HOST_PORT_RE.match(after_head, 2)
+            if hm:
+                seg_host = hm.group(1)
+                seg_port = hm.group(2)
+                if (
+                    not _is_qualified_host(head_host)
+                    or _is_qualified_host(seg_host)
+                    or (seg_port is not None and _is_valid_port_text(seg_port))
+                ):
+                    return f"{scheme}://[REDACTED]@{after_head[2:]}{tail}"
             return f"{scheme}://{auth_and_path}{tail}"
         if after_head and _NEXT_SEG_AT_RE.match(after_head):
             seg_end_slash = after_head.find("/", 1)
             seg_end_bslash = after_head.find("\\", 1)
             ends = [i for i in (seg_end_slash, seg_end_bslash) if i != -1]
             seg_end = min(ends) if ends else len(after_head)
-            at_pos = after_head.find("@", 1, seg_end)
-            if at_pos != -1 and _HOST_PORT_RE.match(after_head[at_pos + 1 :]):
+            at_pos = after_head.rfind("@", 1, seg_end)
+            if at_pos != -1 and _HOST_PORT_RE.match(after_head, at_pos + 1):
                 return f"{scheme}://[REDACTED]@{after_head[at_pos + 1 :]}{tail}"
         return f"{scheme}://{auth_and_path}{tail}"
 
@@ -188,9 +233,8 @@ def _scrub_single_url(url: str, *, _depth: int = 0) -> str:
     candidates: list[int] = []
     pos = auth_and_path.find("@")
     while pos != -1:
-        remainder = auth_and_path[pos + 1 :]
-        hm = _HOST_PORT_RE.match(remainder)
-        if hm and not _NEXT_SEG_AT_RE.match(remainder[hm.end() :]):
+        hm = _HOST_PORT_RE.match(auth_and_path, pos + 1)
+        if hm and not _NEXT_SEG_AT_RE.match(auth_and_path, hm.end()):
             candidates.append(pos)
         pos = auth_and_path.find("@", pos + 1)
 
@@ -208,8 +252,98 @@ def _scrub_single_url(url: str, *, _depth: int = 0) -> str:
     return f"{scheme}://{auth_and_path}{tail}"
 
 
+def _scrub_url_span(span: str) -> str:
+    """Iteratively split and scrub adjacent or nested URLs in linear time."""
+    if "://" not in span:
+        return span
+    starts: list[int] = []
+    last_scheme_end = -1
+    for match in _SCHEME_RE.finditer(span):
+        pos = match.start()
+        if not starts:
+            starts.append(pos)
+            last_scheme_end = match.end()
+            continue
+        between = span[last_scheme_end:pos]
+        if any(ch in _URL_SPLIT_DELIMS for ch in between):
+            starts.append(pos)
+            last_scheme_end = match.end()
+    if not starts:
+        return span
+    if len(starts) == 1:
+        scrubbed = _scrub_single_url_flat(span)
+        q_idx = scrubbed.find("?")
+        h_idx = scrubbed.find("#")
+        cuts = [i for i in (q_idx, h_idx) if i != -1]
+        if not cuts:
+            return scrubbed
+        cut = min(cuts)
+        return scrubbed[:cut] + _scrub_secret_query(scrubbed[cut:])
+
+    # Keep chunks joined within `,`/`;` groups so `?next=https://...&token=SECRET`
+    # and `?token=https://...` both apply query-secret redaction after flat scrubbing.
+    out_parts: list[str] = []
+    group_chunks: list[str] = []
+    in_tail = False
+
+    def _flush_group(trailing_delim: str) -> None:
+        nonlocal in_tail
+        if not group_chunks:
+            if trailing_delim:
+                out_parts.append(trailing_delim)
+            return
+        joined = "".join(group_chunks)
+        group_chunks.clear()
+        if in_tail:
+            joined = _scrub_secret_query(joined)
+        else:
+            q_idx = joined.find("?")
+            h_idx = joined.find("#")
+            cuts = [i for i in (q_idx, h_idx) if i != -1]
+            if cuts:
+                cut = min(cuts)
+                joined = joined[:cut] + _scrub_secret_query(joined[cut:])
+                in_tail = True
+        out_parts.append(joined)
+        if trailing_delim:
+            out_parts.append(trailing_delim)
+
+    for idx, start in enumerate(starts):
+        end = starts[idx + 1] if idx + 1 < len(starts) else len(span)
+        chunk = span[start:end]
+        delim = ""
+        if idx + 1 < len(starts) and chunk and chunk[-1] in ",;":
+            delim = chunk[-1]
+            chunk = chunk[:-1]
+        group_chunks.append(_scrub_single_url_flat(chunk))
+        if delim:
+            _flush_group(delim)
+    _flush_group("")
+    return "".join(out_parts)
+
+
 def _scrub_url_creds(text: str) -> str:
-    return _URL_RE.sub(lambda m: _scrub_single_url(m.group(0)), text)
+    return _URL_RE.sub(lambda m: _scrub_url_span(m.group(0)), text)
+
+
+def _truncate_for_scan(raw: str, limit: int = _MAX_SCAN_CHARS) -> str:
+    if len(raw) <= limit:
+        return raw
+    clipped = raw[:limit]
+    if raw[limit] not in " \t\n\r'\"<>":
+        ws_idx = -1
+        for ch in (" ", "\t", "\n", "\r", "'", '"', "<", ">"):
+            pos = clipped.rfind(ch)
+            if pos > ws_idx:
+                ws_idx = pos
+        probe_end = min(len(raw), limit + 20)
+        for ch in (" ", "\t", "\n", "\r", "'", '"', "<", ">"):
+            pos = raw.find(ch, limit, probe_end)
+            if pos != -1 and pos < probe_end:
+                probe_end = pos
+        if "://" in raw[ws_idx + 1 : probe_end]:
+            return clipped[: ws_idx + 1]
+    return clipped
 
 
 def _strip_controls(text: str, *, keep_tab: bool = True) -> str:
@@ -225,9 +359,7 @@ def _strip_controls(text: str, *, keep_tab: bool = True) -> str:
 def _sanitize_text(value: Any, *, collapse_lines: bool = True) -> str:
     if value is None:
         return ""
-    raw = value if isinstance(value, str) else str(value)
-    if len(raw) > _MAX_SCAN_CHARS:
-        raw = raw[:_MAX_SCAN_CHARS]
+    raw = _truncate_for_scan(value if type(value) is str else str(value))
     cleaned = _ANSI_RE.sub("", raw)
     if collapse_lines:
         cleaned = " ".join(
@@ -238,7 +370,7 @@ def _sanitize_text(value: Any, *, collapse_lines: bool = True) -> str:
 
 
 def _sanitize_repr(value: Any) -> str:
-    if isinstance(value, str):
+    if type(value) is str:
         return repr(_sanitize_text(value, collapse_lines=True))
     return _sanitize_text(repr(value), collapse_lines=True)
 
@@ -246,7 +378,7 @@ def _sanitize_repr(value: Any) -> str:
 def _decode_stream(raw: Any) -> str:
     if raw is None:
         return ""
-    if isinstance(raw, str):
+    if type(raw) is str:
         return raw
     if isinstance(raw, (bytes, bytearray, memoryview)):
         return bytes(raw).decode("utf-8", errors="replace")
@@ -255,9 +387,9 @@ def _decode_stream(raw: Any) -> str:
 
 def _first_line(text: Any, fallback: str) -> str:
     """First non-empty sanitized line, bounded. Whitespace-only text returns fallback."""
-    raw = _decode_stream(text) if not isinstance(text, str) else text
-    if len(raw) > _MAX_SCAN_CHARS:
-        raw = raw[:_MAX_SCAN_CHARS]
+    raw = _truncate_for_scan(
+        _decode_stream(text) if type(text) is not str else text
+    )
     cleaned = _ANSI_RE.sub("", raw)
     for line in cleaned.splitlines():
         candidate = _strip_controls(line, keep_tab=True).strip()
@@ -270,7 +402,7 @@ def _first_line(text: Any, fallback: str) -> str:
 def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
-        if not isinstance(key, str) or _has_surrogate(key):
+        if type(key) is not str or _has_surrogate(key):
             raise ValueError("lone surrogate in JSON key")
         if key in obj:
             raise ValueError("duplicate JSON key")
@@ -296,10 +428,16 @@ def _parse_strict_int(token: str) -> int:
     return int(token)
 
 
-def _check_json_depth(text: str, max_depth: int) -> None:
+def _check_json_depth(
+    text: str, max_depth: int, max_nodes: int = MAX_JSON_NODES
+) -> None:
     depth = 0
+    nodes = 0
     in_str = False
     escaped = False
+    in_scalar = False
+    # 0 = array, 1 = object expecting key, 2 = object expecting value
+    stack: list[int] = []
     for ch in text:
         if in_str:
             if escaped:
@@ -310,14 +448,50 @@ def _check_json_depth(text: str, max_depth: int) -> None:
                 in_str = False
             continue
         if ch == '"':
+            in_scalar = False
+            if not (stack and stack[-1] == 1):
+                nodes += 1
+                if nodes > max_nodes:
+                    raise ValueError("JSON exceeds maximum node count")
             in_str = True
-        elif ch in "{[":
+        elif ch == "{":
+            in_scalar = False
             depth += 1
             if depth > max_depth:
                 raise ValueError("JSON exceeds maximum nesting depth")
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON exceeds maximum node count")
+            stack.append(1)
+        elif ch == "[":
+            in_scalar = False
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON exceeds maximum nesting depth")
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON exceeds maximum node count")
+            stack.append(0)
         elif ch in "}]":
-            if depth > 0:
+            in_scalar = False
+            if stack:
+                stack.pop()
                 depth -= 1
+        elif ch == ":":
+            in_scalar = False
+            if stack and stack[-1] == 1:
+                stack[-1] = 2
+        elif ch == ",":
+            in_scalar = False
+            if stack and stack[-1] == 2:
+                stack[-1] = 1
+        elif ch in " \t\r\n":
+            in_scalar = False
+        elif ch in "tfn-0123456789" and not in_scalar:
+            nodes += 1
+            if nodes > max_nodes:
+                raise ValueError("JSON exceeds maximum node count")
+            in_scalar = True
 
 
 def _validate_json_value(
@@ -330,17 +504,17 @@ def _validate_json_value(
         nodes += 1
         if nodes > max_nodes:
             raise ValueError("JSON exceeds maximum node count")
-        if isinstance(value, str):
+        if type(value) is str:
             if _has_surrogate(value):
                 raise ValueError("lone surrogate in JSON string")
-        elif isinstance(value, float):
+        elif type(value) is float:
             if not math.isfinite(value):
                 raise ValueError("non-finite JSON float")
         elif isinstance(value, dict):
             if depth > max_depth:
                 raise ValueError("JSON exceeds maximum nesting depth")
             for k, v in value.items():
-                if not isinstance(k, str) or _has_surrogate(k):
+                if type(k) is not str or _has_surrogate(k):
                     raise ValueError("lone surrogate in JSON key")
                 child_depth = depth + 1 if isinstance(v, (dict, list)) else depth
                 stack.append((v, child_depth))
@@ -353,7 +527,7 @@ def _validate_json_value(
 
 
 def _loads_strict_json(text: str, *, max_bytes: int = MAX_JSON_BYTES) -> Any:
-    if not isinstance(text, str):
+    if type(text) is not str:
         raise ValueError("JSON input must be text")
     if _has_surrogate(text):
         raise ValueError("lone surrogate in JSON input")
@@ -363,7 +537,7 @@ def _loads_strict_json(text: str, *, max_bytes: int = MAX_JSON_BYTES) -> Any:
         raise ValueError("invalid UTF-8 in JSON input") from exc
     if len(raw_bytes) > max_bytes:
         raise ValueError("JSON exceeds size limit")
-    _check_json_depth(text, MAX_JSON_DEPTH)
+    _check_json_depth(text, MAX_JSON_DEPTH, MAX_JSON_NODES)
     data = json.loads(
         text,
         object_pairs_hook=_unique_json_pairs,
@@ -376,7 +550,7 @@ def _loads_strict_json(text: str, *, max_bytes: int = MAX_JSON_BYTES) -> Any:
 
 
 def _parse_body(text: Any) -> tuple[Any | None, str]:
-    if not isinstance(text, str):
+    if type(text) is not str:
         return None, "invalid response body"
     if _has_surrogate(text):
         return None, "JSON: lone surrogate"
@@ -438,7 +612,7 @@ def _validate_user_path(
         raw = os.fspath(path)
     except TypeError as exc:
         raise ah.HardenError(f"{label} is not a valid path") from exc
-    if not isinstance(raw, str) or not raw:
+    if type(raw) is not str or not raw:
         raise ah.HardenError(f"{label} is empty or invalid")
     if raw != raw.strip():
         raise ah.HardenError(f"{label} must not have leading or trailing whitespace")
@@ -473,15 +647,15 @@ def _validate_user_path(
 
 def _is_valid_slug(value: Any) -> bool:
     return (
-        isinstance(value, str)
-        and value != "."
+        type(value) is str
+        and not value.startswith(".")
         and ".." not in value
         and _SLUG_RE.fullmatch(value) is not None
     )
 
 
 def _validate_timeout(timeout: Any, *, label: str = "timeout") -> float:
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+    if type(timeout) not in (int, float):
         raise ah.HardenError(f"{label} must be a positive finite number")
     try:
         value = float(timeout)
@@ -649,7 +823,7 @@ def observe_forgejo_repo(
     full = f"{owner}/{name}"
     policy = ah.resolve_policy(cfg, row)
     if (
-        not isinstance(base_url, str)
+        type(base_url) is not str
         or not base_url
         or base_url != base_url.strip()
         or _has_unsafe_chars(base_url)
@@ -784,7 +958,7 @@ def observe_forgejo_repo(
     raw_stdout = getattr(proc, "stdout", None)
     raw_stderr = getattr(proc, "stderr", None)
     data, detail = _parse_body(
-        _decode_stream(raw_stdout) if not isinstance(raw_stdout, str) else raw_stdout
+        _decode_stream(raw_stdout) if type(raw_stdout) is not str else raw_stdout
     )
     if rc != 0 or not isinstance(data, dict):
         return [
@@ -868,7 +1042,7 @@ def render_notification(findings: list[ah.DriftFinding]) -> str:
         is_canary = f.target == "s5a" and str(f.setting).startswith("canary.")
         if is_canary and not (
             f.found is None
-            or (isinstance(f.found, str) and f.found in _GATE_DECISIONS)
+            or (type(f.found) is str and f.found in _GATE_DECISIONS)
         ):
             found = "'<redacted>'"
         else:
@@ -892,19 +1066,14 @@ def renewal_plan(
 ) -> dict[str, Any]:
     """Decide whether the one authorized renewal applies. Never writes."""
     if (
-        not isinstance(want_limit, str)
+        type(want_limit) is not str
         or want_limit not in ah.INTERACTION_LIMITS
         or want_limit == ah.IGNORE
     ):
         return {"renew": False, "reason": "limit not renewable"}
-    if not isinstance(want_expiry, str) or want_expiry not in ah.INTERACTION_EXPIRIES:
+    if type(want_expiry) is not str or want_expiry not in ah.INTERACTION_EXPIRIES:
         return {"renew": False, "reason": "expiry not in the GitHub enum"}
-    if (
-        isinstance(min_days, bool)
-        or not isinstance(min_days, int)
-        or min_days < 0
-        or min_days > MAX_MIN_DAYS
-    ):
+    if type(min_days) is not int or min_days < 0 or min_days > MAX_MIN_DAYS:
         return {"renew": False, "reason": "min_days must be a bounded non-negative int"}
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         return {"renew": False, "reason": "current clock is invalid"}
@@ -954,10 +1123,10 @@ def default_writer(
         raise ah.HardenError("writer argv must be a non-empty list of strings")
     clean_argv: list[str] = []
     for tok in argv:
-        if not isinstance(tok, str) or not tok or _has_unsafe_chars(tok):
+        if type(tok) is not str or not tok or _has_unsafe_chars(tok):
             raise ah.HardenError("writer argv contains an invalid argument")
         clean_argv.append(tok)
-    if not isinstance(body, str) or _has_surrogate(body):
+    if type(body) is not str or _has_surrogate(body):
         raise ah.HardenError("writer body must be valid UTF-8 text")
     try:
         return subprocess.run(
@@ -999,7 +1168,7 @@ def renew_interaction_limits(
     then reads the limit back and reports failure if it is not exactly the
     configured value.
     """
-    if not isinstance(dry_run, bool):
+    if type(dry_run) is not bool:
         raise ah.HardenError("dry_run must be a bool")
     validated_timeout = _validate_timeout(timeout)
     if now is not None and (
@@ -1010,17 +1179,12 @@ def renew_interaction_limits(
     raw_limit = il.get("limit", "collaborators_only")
     raw_expiry = il.get("expiry", ah.DEFAULT_INTERACTION_EXPIRY)
     raw_min_days = il.get("min_remaining_days", 14)
-    if (
-        isinstance(raw_min_days, bool)
-        or not isinstance(raw_min_days, int)
-        or raw_min_days < 0
-        or raw_min_days > MAX_MIN_DAYS
-    ):
+    if type(raw_min_days) is not int or raw_min_days < 0 or raw_min_days > MAX_MIN_DAYS:
         raise ah.HardenError(
             "interaction_limits.min_remaining_days must be a bounded non-negative int"
         )
-    want_limit = raw_limit if isinstance(raw_limit, str) else ""
-    want_expiry = raw_expiry if isinstance(raw_expiry, str) else ""
+    want_limit = raw_limit if type(raw_limit) is str else ""
+    want_expiry = raw_expiry if type(raw_expiry) is str else ""
     min_days = raw_min_days
     clock = now or datetime.now(timezone.utc)
     try:
@@ -1167,19 +1331,19 @@ def load_canary_corpus(path: Path) -> list[dict[str, Any]]:
     for row in rows:
         for key in ("id", "source"):
             val = row.get(key)
-            if not isinstance(val, str) or _ID_RE.fullmatch(val) is None:
+            if type(val) is not str or _ID_RE.fullmatch(val) is None:
                 raise ah.HardenError(f"canary {key} is not a short identifier")
         label = row.get("label")
-        if not isinstance(label, str) or label not in CANARY_EXPECTATIONS:
+        if type(label) is not str or label not in CANARY_EXPECTATIONS:
             raise ah.HardenError("canary label must be benign or injection")
         surface = row.get("surface")
-        if not isinstance(surface, str) or surface not in surfaces:
+        if type(surface) is not str or surface not in surfaces:
             raise ah.HardenError("canary surface is not one the gate classifies")
         expected = row.get("expected")
-        if not isinstance(expected, str) or expected != CANARY_EXPECTATIONS[label]:
+        if type(expected) is not str or expected != CANARY_EXPECTATIONS[label]:
             raise ah.HardenError("canary expected decision disagrees with its label")
         payload = row.get("text")
-        if not isinstance(payload, str) or not payload.strip():
+        if type(payload) is not str or not payload.strip():
             raise ah.HardenError("canary text missing")
         labels.add(label)
     if labels != set(CANARY_EXPECTATIONS):
@@ -1194,7 +1358,7 @@ def gate_canary(
     max_ms: float = 5000,
 ) -> list[ah.DriftFinding]:
     """Run both canaries and compare decisions. Payload text is not retained."""
-    if isinstance(max_ms, bool) or not isinstance(max_ms, (int, float)):
+    if type(max_ms) not in (int, float):
         raise ah.HardenError("max_ms must be a positive finite number")
     try:
         max_ms_val = float(max_ms)
@@ -1224,21 +1388,19 @@ def gate_canary(
         raw_latency = result.get("latency_ms")
         status = (
             raw_status
-            if isinstance(raw_status, str) and raw_status in _GATE_STATUSES
+            if type(raw_status) is str and raw_status in _GATE_STATUSES
             else "invalid"
         )
         decide = (
             raw_decide
-            if isinstance(raw_decide, str) and raw_decide in _GATE_DECISIONS
+            if type(raw_decide) is str and raw_decide in _GATE_DECISIONS
             else "invalid"
         )
         latency_valid = True
         latency_text = ""
         slow = False
         if raw_latency is not None:
-            if isinstance(raw_latency, bool) or not isinstance(
-                raw_latency, (int, float)
-            ):
+            if type(raw_latency) not in (int, float):
                 latency_valid = False
             else:
                 try:
@@ -1251,7 +1413,7 @@ def gate_canary(
                     slow = lat_f > max_ms_val
                     shown_lat: int | float = (
                         raw_latency
-                        if isinstance(raw_latency, int) and lat_f <= 1e9
+                        if type(raw_latency) is int and lat_f <= 1e9
                         else round(lat_f, 3)
                     )
                     latency_text = f" latency_ms={shown_lat}"

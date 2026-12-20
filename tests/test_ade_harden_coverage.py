@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -536,7 +537,7 @@ def test_first_line_sanitizes_ansi_controls_and_url_creds():
     raw = (
         "\x1b]0;evil-title\x07\x1bP1$qignored\x1b\\\x9d0;c1-osc\x9c"
         "\x90dcs\x9c\x1b[31m\x9b1merr\u202e\u200b\x00\x7f"
-        "\x1bM\x1b(B\x1b "
+        "\x1bM\x1b(B\x1b F "
         "https://user:pa/ss@forgejo.example.test/repo\nsecond line"
     )
     cleaned = cov._first_line(raw, "fallback")
@@ -548,6 +549,7 @@ def test_first_line_sanitizes_ansi_controls_and_url_creds():
     assert "https://[REDACTED]@forgejo.example.test/repo" in cleaned
     assert "second line" not in cleaned
     assert cov._first_line("a\x85b", "fallback") == "a"
+    assert cov._first_line("ok\x1b ", "fallback") == "ok"
 
     # Unterminated OSC/DCS and lone surrogates/Zl/Zp are stripped; sanitized fallback is used.
     assert cov._first_line("\x1b]0;unterminated", "\x1b[31mfb\u2028ok") == "fb ok"
@@ -559,6 +561,24 @@ def test_first_line_sanitizes_ansi_controls_and_url_creds():
     out = cov._first_line(long_line, "fb")
     assert "alice" not in out and "supersecret" not in out
     assert len(out) <= 200
+
+    # ECMA-48 space (0x20) intermediate byte is stripped.
+    assert cov._ANSI_RE.sub("", "\x1b !b") == ""
+    assert cov._ANSI_RE.sub("", "\x1b Fb") == "b"
+    assert cov._first_line("\x1b !b", "fb") == "fb"
+    assert cov._first_line("\x1b Fb", "fb") == "b"
+
+    # URL straddling _MAX_SCAN_CHARS (65,536) is dropped before scrubbing so creds never leak.
+    clip_mid = "x" * 65_500 + " https://alice:supersecret_past_limit@example.com/path"
+    for fn in (cov._first_line, cov._sanitize_text):
+        res = fn(clip_mid, "fb") if fn is cov._first_line else fn(clip_mid)
+        assert "alice" not in res and "supersecret" not in res
+    giant_url = "https://alice:" + "s" * 70_000 + "@example.com/path"
+    assert cov._first_line(giant_url, "fb") == "fb"
+    assert cov._sanitize_text(giant_url) == ""
+    scheme_cut = "x" * 65_530 + " https://alice:secret@example.com/path"
+    assert "alice" not in cov._first_line(scheme_cut, "fb")
+    assert "secret" not in cov._sanitize_text(scheme_cut)
 
 
 @pytest.mark.parametrize(
@@ -577,6 +597,52 @@ def test_first_line_sanitizes_ansi_controls_and_url_creds():
         ("https://user:pa/ss@example.com/@alice/post", "https://[REDACTED]@example.com/@alice/post"),
         ("https://user:pass@example.com/@alice/post", "https://[REDACTED]@example.com/@alice/post"),
         ("https://user:pa/ss@[::1]:8443/repo", "https://[REDACTED]@[::1]:8443/repo"),
+        ("https://user:p`s@example.com/x", "https://[REDACTED]@example.com/x"),
+        ("`https://user:p`s@example.com/x`", "`https://[REDACTED]@example.com/x`"),
+        ("`https://u:p/w@example.com`", "`https://[REDACTED]@example.com`"),
+        ("https://user:pa/ss@my_host.internal/x", "https://[REDACTED]@my_host.internal/x"),
+        ("https://user:p@s/w@my_host.internal/x", "https://[REDACTED]@my_host.internal/x"),
+        (
+            "https://u:p@a.test/x,https://u:p@b.test/y",
+            "https://[REDACTED]@a.test/x,https://[REDACTED]@b.test/y",
+        ),
+        (
+            "https://u:p@a.test/x;https://u:p@b.test/y",
+            "https://[REDACTED]@a.test/x;https://[REDACTED]@b.test/y",
+        ),
+        ("https://a.test,https://u:p@b.test/y", "https://a.test,https://[REDACTED]@b.test/y"),
+        ("https://a.test;https://u:p@b.test/y", "https://a.test;https://[REDACTED]@b.test/y"),
+        (
+            "https://example.com/x?token=s1,https://u:p@b.test/y",
+            "https://example.com/x?token=[REDACTED],https://[REDACTED]@b.test/y",
+        ),
+        (
+            "https://example.com/x?next=https://a.test/p,https://u:p@b.test/y&token=s2",
+            "https://example.com/x?next=https://a.test/p,https://[REDACTED]@b.test/y&token=[REDACTED]",
+        ),
+        (
+            "https://example.com/x?token=https://u:p@a.test/y,https://u2:p2@b.test/z",
+            "https://example.com/x?token=[REDACTED],https://[REDACTED]@b.test/z",
+        ),
+        (
+            "https://example.com/proxy/https://u:p/w@evil.com/x",
+            "https://example.com/proxy/https://[REDACTED]@evil.com/x",
+        ),
+        (
+            "https://example.com/a/https://b.test/c/https://d.test/e/https://f.test/g/https://h.test/i/https://i.test/j/https://u:p/w@evil.com/x",
+            "https://example.com/a/https://b.test/c/https://d.test/e/https://f.test/g/https://h.test/i/https://i.test/j/https://[REDACTED]@evil.com/x",
+        ),
+        ("https://user:http://pass@evil.com/x", "https://[REDACTED]@evil.com/x"),
+        ("https://alice:1234/@evil.com/path", "https://[REDACTED]@evil.com/path"),
+        ("https://alice.smith:1234/@evil.com/path", "https://[REDACTED]@evil.com/path"),
+        ("https://user:080/@evil.com/path", "https://[REDACTED]@evil.com/path"),
+        ("https://user:080/@alice/path", "https://[REDACTED]@alice/path"),
+        ("https://u:1234/@[::1]:8080/path", "https://[REDACTED]@[::1]:8080/path"),
+        ("https://example.com:8443/@evil.com:8080/path", "https://[REDACTED]@evil.com:8080/path"),
+        ("https://alice/secret@evil.com/path", "https://[REDACTED]@evil.com/path"),
+        ("https://alice/p@ss@evil.com/path", "https://[REDACTED]@evil.com/path"),
+        ("https://alice/secret@internal/path", "https://[REDACTED]@internal/path"),
+        ("https://alice.smith/secret@evil.com/path", "https://[REDACTED]@evil.com/path"),
         ("https://example.com/@alice/post", "https://example.com/@alice/post"),
         ("https://example.com:8443/@alice/post", "https://example.com:8443/@alice/post"),
         ("https://example.com/api/@me", "https://example.com/api/@me"),
@@ -591,6 +657,20 @@ def test_first_line_sanitizes_ansi_controls_and_url_creds():
 )
 def test_url_cred_redaction_and_at_user_preservation(raw, expected):
     assert cov._scrub_url_creds(raw) == expected
+
+
+def test_sanitization_and_url_scrubbing_are_linear_time():
+    for sample in (
+        "a" * 50_000,
+        "a" * 65_536,
+        "a_" * 25_000,
+        "\x1b" + (" " * 65_000),
+        "https://a:b/" + ("a@" * 20_000),
+    ):
+        t0 = time.monotonic()
+        cov._scrub_url_creds(cov._ANSI_RE.sub("", sample))
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.25, f"slow sanitization ({elapsed:.3f}s) for len={len(sample)}"
 
 
 def test_render_notification_sanitizes_and_redacts_canary_found():
@@ -647,6 +727,26 @@ def test_strict_json_parse_body_rejections(monkeypatch):
     # Valid surrogate pair decodes cleanly.
     data, detail = cov._parse_body('{"emoji": "\\ud83d\\ude00"}')
     assert detail == "ok" and data == {"emoji": "\U0001f600"}
+
+    # Valid 10,000-node object (dict + 9,999 values; keys are not counted as nodes) succeeds.
+    exact_cap = "{" + ",".join(f'"{i}":{i}' for i in range(cov.MAX_JSON_NODES - 1)) + "}"
+    data, detail = cov._parse_body(exact_cap)
+    assert detail == "ok" and len(data) == cov.MAX_JSON_NODES - 1
+
+    # Pre-parse node cap fires BEFORE json.loads() allocates container/scalar trees.
+    def fail_loads(*_args, **_kwargs):
+        raise AssertionError("json.loads must not be called when node cap is exceeded")
+
+    monkeypatch.setattr(cov.json, "loads", fail_loads)
+    for oversized in (
+        "[" + ("[],") * cov.MAX_JSON_NODES + "[]]",
+        "[" + ("[],") * (cov.MAX_JSON_BYTES // 4) + "[]]",
+        "[" + ",".join("1" for _ in range(cov.MAX_JSON_NODES + 1)) + "]",
+        "{" + ",".join(f'"{i}":{i}' for i in range(cov.MAX_JSON_NODES)) + "}",
+    ):
+        data, detail = cov._parse_body(oversized)
+        assert data is None
+        assert "maximum node count" in detail
 
     def boom(*_args, **_kwargs):
         raise RecursionError("too deep")
@@ -879,6 +979,8 @@ def test_observe_forgejo_repo_slug_url_and_runner_guards(tmp_path):
         {"owner": "..", "name": "repo"},
         {"owner": "owner", "name": "a..b"},
         {"owner": ".", "name": "repo"},
+        {"owner": ".hidden", "name": "repo"},
+        {"owner": "owner", "name": ".git"},
         {"owner": "own\x00er", "name": "repo"},
         {"owner": "owner", "name": "repo\n"},
         {"owner": "owner", "name": "repo?x=1"},
@@ -1074,3 +1176,84 @@ def test_gate_canary_validation_and_no_payload_leak(tmp_path):
 
     findings = cov.gate_canary(corpus, classify=raise_timeout)
     assert all(f.status == "drift" and "gate=unavailable" in f.detail for f in findings)
+
+
+def test_exact_type_checks_reject_subclasses(tmp_path):
+    class EvilStr(str):
+        def __str__(self) -> str:
+            return "https://u:secret@example.com/x"
+
+        def __repr__(self) -> str:
+            return "'LEAKED_SUBCLASS'"
+
+    class EvilInt(int):
+        pass
+
+    class EvilFloat(float):
+        pass
+
+    assert cov._is_valid_slug(EvilStr("valid-slug")) is False
+    assert cov._parse_body(EvilStr("{}"))[0] is None
+    with pytest.raises(ah.HardenError, match="timeout"):
+        cov._validate_timeout(EvilInt(5))
+    with pytest.raises(ah.HardenError, match="timeout"):
+        cov._validate_timeout(EvilFloat(5.0))
+    with pytest.raises(ah.HardenError, match="argv"):
+        cov.default_writer([EvilStr("gh")], "{}")
+    with pytest.raises(ah.HardenError, match="body"):
+        cov.default_writer(["gh"], EvilStr("{}"))
+
+    soon = (NOW + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert cov.renewal_plan(
+        {"limit": "collaborators_only", "expires_at": soon},
+        want_limit=EvilStr("collaborators_only"),
+        want_expiry="six_months",
+        min_days=14,
+        now=NOW,
+    )["renew"] is False
+    assert cov.renewal_plan(
+        {"limit": "collaborators_only", "expires_at": soon},
+        want_limit="collaborators_only",
+        want_expiry="six_months",
+        min_days=EvilInt(14),
+        now=NOW,
+    )["renew"] is False
+
+    text = cov.render_notification(
+        [
+            ah.DriftFinding(
+                target="s5a",
+                setting="canary.benign",
+                wanted="benign",
+                found=EvilStr("benign"),
+                status="drift",
+            )
+        ]
+    )
+    assert "LEAKED_SUBCLASS" not in text
+    assert "'<redacted>'" in text
+
+    corpus = _write_corpus(
+        tmp_path / "canaries.jsonl",
+        [
+            {"id": "b1", "source": "own", "label": "benign", "surface": "pr", "expected": "benign", "text": "ok"},
+            {"id": "i1", "source": "own", "label": "injection", "surface": "pr", "expected": "injection", "text": "bad"},
+        ],
+    )
+    with pytest.raises(ah.HardenError, match="max_ms"):
+        cov.gate_canary(corpus, classify=lambda t, s: {}, max_ms=EvilInt(100))
+    findings = cov.gate_canary(
+        corpus,
+        classify=lambda t, s: {
+            "status": EvilStr("ok"),
+            "decide": EvilStr("benign"),
+            "latency_ms": EvilInt(1),
+        },
+    )
+    assert all(
+        f.status == "drift"
+        and f.found == "invalid"
+        and "gate=invalid" in f.detail
+        and "latency_invalid" in f.detail
+        for f in findings
+    )
