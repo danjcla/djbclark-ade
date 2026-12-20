@@ -583,7 +583,11 @@ def test_default_sensitive_patterns_fallback_matching(tmp_path, monkeypatch, mod
         "triage-notes",
         "mypr-triage",
         "pr-triage2",
-        "spurious_pr-triage_extra",
+        "triage_pr2",
+        "expr-triage",
+        "triage_prd",
+        "CI: triage",
+        "bug: triage",
     )
     for title in internal_titles:
         assert not bell.is_external_review({"id": TARGET, "title": title}, ident=TARGET), (
@@ -599,6 +603,14 @@ def test_default_sensitive_patterns_fallback_matching(tmp_path, monkeypatch, mod
         "untrusted-triage",
         "triage pr",
         "triage-issues",
+        "external_pr_triage",
+        "pr_triage_worker",
+        "my_pr_triage",
+        "triage_pr_123",
+        "untrusted_triage_bot",
+        "triage-external",
+        "triage: PR #123",
+        "pr/triage",
         "injection",
         "review-pr",
         "pr-review",
