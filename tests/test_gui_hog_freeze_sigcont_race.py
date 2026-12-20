@@ -429,3 +429,183 @@ def test_real_subprocess_tight_freeze_rollback_and_immediate_thaw_stress(tmp_pat
                     os.kill(p, sig)
                 except OSError:
                     pass
+
+
+def _make_deep_world(tmp_path, delay_polls=3, *, cont_cancels_pending=True):
+    """3-level tree: root 5000 -> parent helper 5001 -> grandchild helper 5002 (F4 thaw order: [5002, 5001, 5000])."""
+    w = _make_world(tmp_path, delay_polls=delay_polls, cont_cancels_pending=cont_cancels_pending)
+    w.ops.procs[5002]["ppid"] = 5001
+    return w
+
+
+def test_partial_thaw_budget_deferral_preserves_children_first_f4_retry_order(tmp_path):
+    """[1.1]: budget exhaustion mid-settle with >=2 pending non-root members must not invert F4 retry order."""
+    w = _make_deep_world(tmp_path, delay_polls=20, cont_cancels_pending=False)
+    entry = w.freeze(minutes=1)
+    assert [m["pid"] for m in entry["members"]] == [5001, 5002]
+
+    # Put deepest child 5002 into in-flight SIGSTOP ('R' for 20 polls) so budget expires on 5002,
+    # deferring all three [5002, 5001, 5000] into pending.
+    w.ops.procs[5002]["state"] = "R"
+    w.ops.pending_stops[5002] = 20
+    w.ops.sent.clear()
+
+    first = gf.thaw_due(w.state, ops=w.ops, now=T0 + 61, budget_s=0.003)
+    assert first["resumed"] == [] and first["deferred"] == 1
+    saved = w.entries()
+    assert len(saved) == 1 and saved[0]["state"] == "thawing"
+    assert saved[0]["root"]["pid"] == 5000
+    assert [m["pid"] for m in saved[0]["members"]] == [5001, 5002]
+
+    second = gf.thaw_due(w.state, ops=w.ops, now=T0 + 62, budget_s=5.0)
+    assert second["resumed"] == [entry["id"]] and second["deferred"] == 0
+    w.ops.flush_pending_stops()
+    assert w.entries() == []
+    assert [p for p, s in w.ops.sent if s == signal.SIGCONT] == [5002, 5001, 5000]
+
+
+def test_oserror_mid_wait_stopped_defers_and_preserves_children_first_f4_retry_order(tmp_path):
+    """[1.1] & [1.3]: OSError('ps timed out') on poll >= 2 inside _wait_stopped keeps entry thawing and retries in F4 order."""
+    w = _make_deep_world(tmp_path, delay_polls=6, cont_cancels_pending=False)
+    entry = w.freeze(minutes=1)
+
+    w.ops.procs[5002]["state"] = "R"
+    w.ops.pending_stops[5002] = 6
+    w.ops.sent.clear()
+    polls_5002 = [0]
+
+    def timeout_mid_settle(pids):
+        if 5002 in pids:
+            polls_5002[0] += 1
+            if polls_5002[0] >= 2:
+                raise OSError("ps timed out")
+        elif 5001 in pids or 5000 in pids:
+            raise OSError("ps timed out")
+
+    w.ops.on_info = timeout_mid_settle
+    first = gf.thaw_due(w.state, ops=w.ops, now=T0 + 61, budget_s=5.0)
+    assert polls_5002[0] == 2
+    assert first["resumed"] == [] and first["deferred"] == 1
+    assert w.ops.sent == []
+    saved = w.entries()
+    assert len(saved) == 1 and saved[0]["state"] == "thawing"
+    assert saved[0]["root"]["pid"] == 5000
+    assert [m["pid"] for m in saved[0]["members"]] == [5001, 5002]
+
+    w.ops.on_info = None
+    second = gf.thaw_due(w.state, ops=w.ops, now=T0 + 62, budget_s=5.0)
+    assert second["resumed"] == [entry["id"]] and second["deferred"] == 0
+    w.ops.flush_pending_stops()
+    assert w.entries() == []
+    assert [p for p, s in w.ops.sent if s == signal.SIGCONT] == [5002, 5001, 5000]
+
+
+def test_entry_wide_cont_settle_horizon_bounds_30_externally_resumed_members(tmp_path, monkeypatch):
+    """[1.2]: 30 externally-resumed processes share a single _CONT_SETTLE_S horizon instead of waiting 30 * _CONT_SETTLE_S."""
+    monkeypatch.setattr(gf, "_CONT_SETTLE_S", 0.05, raising=False)
+    w = _make_world(tmp_path, delay_polls=0)
+    for pid in range(5003, 5030):
+        w.ops.procs[pid] = _proc(5000, w.helper, pid=pid, state="R")
+    entry = w.freeze(minutes=1)
+    for pid in range(5000, 5030):
+        w.ops.procs[pid]["state"] = "S"
+    w.ops.sent.clear()
+
+    sleeps = []
+    real_sleep = time.sleep
+
+    def track_sleep(dt):
+        sleeps.append(dt)
+        real_sleep(dt)
+
+    monkeypatch.setattr(gf.time, "sleep", track_sleep)
+    t_start = time.monotonic()
+    res = gf.thaw_due(w.state, ops=w.ops, now=T0 + 61, budget_s=5.0)
+    elapsed = time.monotonic() - t_start
+
+    assert res["resumed"] == [entry["id"]] and res["deferred"] == 0
+    assert w.entries() == []
+    assert w.ops.sent == []
+    # Serial per-PID waiting would sleep >= 30 * 0.05 = 1.50s; entry-wide settle sleeps ~0.05s total.
+    assert sum(sleeps) < 0.12
+    assert elapsed < 0.4
+
+
+def test_entry_wide_cont_settle_still_resumes_later_inflight_member_that_lands_during_settle(tmp_path, monkeypatch):
+    """[1.2]: if an earlier member is externally resumed ('S') and consumes the entry-wide settle window while the root's
+    in-flight SIGSTOP lands during that window, the root still transitions to 'T' and receives SIGCONT."""
+    monkeypatch.setattr(gf, "_CONT_SETTLE_S", 0.04, raising=False)
+    w = _make_world(tmp_path, delay_polls=0, cont_cancels_pending=False)
+    entry = w.freeze(minutes=1)
+    # 5002 was externally resumed ('S'); 5000 has an in-flight SIGSTOP that lands once time advances into the settle window.
+    w.ops.procs[5002]["state"] = "S"
+    w.ops.procs[5000]["state"] = "R"
+    w.ops.sent.clear()
+    land_at = time.monotonic() + 0.015
+
+    def land_root_during_entry_settle(_pids):
+        if time.monotonic() >= land_at and w.ops.procs[5000]["state"] == "R":
+            w.ops.procs[5000]["state"] = "T"
+
+    w.ops.on_info = land_root_during_entry_settle
+    done, left = gf.thaw_all(w.state, ops=w.ops, now=T0 + 61)
+    assert done == [entry["id"]] and left == []
+    assert w.ops.sent_to(5002) == []
+    assert w.ops.sent_to(5001) == [signal.SIGCONT]
+    assert w.ops.sent_to(5000) == [signal.SIGCONT]
+    assert all(w.ops.procs[p]["state"] == "S" for p in (5000, 5001, 5002))
+
+
+def test_wait_stopped_uses_20ms_step_floor_when_proc_self_is_absent(tmp_path, monkeypatch):
+    """[1.2]: without /proc/self (macOS), _wait_stopped polls at >= 0.02s step floor to bound /bin/ps forks."""
+    w = _make_world(tmp_path, delay_polls=0)
+    orig_isdir = os.path.isdir
+    monkeypatch.setattr(gf.os.path, "isdir", lambda p: False if p == "/proc/self" else orig_isdir(p))
+
+    clock = [1000.0]
+    sleeps = []
+    info_calls = [0]
+    orig_info = w.ops.info
+
+    def count_info(pids):
+        info_calls[0] += 1
+        return orig_info(pids)
+
+    w.ops.info = count_info
+    monkeypatch.setattr(gf.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(gf.time, "sleep", lambda dt: (sleeps.append(dt), clock.__setitem__(0, clock[0] + dt)))
+
+    rec = {"pid": 5000, "start": "start-5000", "uid": ME, "exe": str(w.exe)}
+    inf, why, cut_short = gf._wait_stopped(
+        w.ops,
+        rec,
+        0.10,
+        inf={"start": "start-5000", "uid": ME, "state": "R", "exe": str(w.exe)},
+    )
+    assert why is None and cut_short is False and inf["state"] == "R"
+    assert sleeps and all(s >= 0.02 - 1e-9 for s in sleeps[:-1])
+    assert info_calls[0] <= 6
+
+
+def test_terminated_inside_kill_after_sigstop_delivery_still_forces_rollback_sigcont(tmp_path, monkeypatch):
+    """[1.3]: if Terminated arrives inside kill(pid, SIGSTOP) right after kernel delivery (while signalled[pid] is False),
+    rollback still forces SIGCONT even if the target has not yet reached state 'T'."""
+    monkeypatch.setattr(gf, "_STOP_SETTLE_S", 0.01, raising=False)
+    monkeypatch.setattr(gf, "_CONT_SETTLE_S", 0.01, raising=False)
+    w = _make_world(tmp_path, delay_polls=10_000, cont_cancels_pending=True)
+    orig_kill = w.ops.kill
+
+    def kill_then_sigterm(pid, sig):
+        ok = orig_kill(pid, sig)
+        if sig == signal.SIGSTOP and pid == 5000:
+            raise gf.Terminated("terminated right after os.kill(SIGSTOP)")
+        return ok
+
+    w.ops.kill = kill_then_sigterm
+    with pytest.raises(gf.Refusal) as exc:
+        w.freeze(minutes=5)
+    assert exc.value.code == gf.REFUSED
+    w.ops.flush_pending_stops()
+    assert w.entries() == []
+    assert w.ops.procs[5000]["state"] != "T"
+    assert w.ops.sent_to(5000) == [signal.SIGSTOP, signal.SIGCONT]

@@ -544,7 +544,7 @@ _CONT_SETTLE_S = 0.2    # bounded wait before SIGCONT declares "not-stopped", in
 _SETTLE_MAX_POLLS = 250
 
 
-def _wait_stopped(ops, rec, settle_s, *, inf=None, deadline=None):
+def _wait_stopped(ops, rec, settle_s, *, inf=None, deadline=None, peer_pids=()):
     """Poll `ops.info` up to `settle_s` for `rec` to reach state T while still matching (pid, start, uid).
     When `inf` is None (right after SIGSTOP), checks once before sleeping; when `inf` is given (before SIGCONT), sleeps first.
     Returns (inf, why, cut_short): `why` is a mismatch string or None; `cut_short` is True when `deadline` expired before `settle_s`."""
@@ -554,7 +554,10 @@ def _wait_stopped(ops, rec, settle_s, *, inf=None, deadline=None):
         why = mismatch(rec, inf, ops.my_uid, need_exe=False)
         if why or is_stopped(inf):
             return inf, why, False
-    step = 0.001
+    peers = [p for p in peer_pids if p != rec["pid"]]
+    has_proc = os.path.isdir("/proc/self")
+    step = 0.001 if has_proc else 0.02
+    max_step = 0.005 if has_proc else 0.02
     for _ in range(_SETTLE_MAX_POLLS):
         now_m = time.monotonic()
         if now_m >= end:
@@ -563,15 +566,18 @@ def _wait_stopped(ops, rec, settle_s, *, inf=None, deadline=None):
             return inf, None, True
         limit = end if deadline is None else min(end, deadline)
         time.sleep(min(step, max(0.0, limit - now_m)))
-        step = min(step * 2, 0.005)
-        inf = ops.info([rec["pid"]]).get(rec["pid"])
+        step = min(step * 2, max_step)
+        infos = ops.info([rec["pid"], *peers])
+        if peers:
+            peers = [p for p in peers if p in infos and not is_stopped(infos[p])]
+        inf = infos.get(rec["pid"])
         why = mismatch(rec, inf, ops.my_uid, need_exe=False)
         if why or is_stopped(inf):
             return inf, why, False
     return inf, None, False
 
 
-def _signal_one(ops, rec, sig, *, signalled=None, force_cont=False, settle_s=None, deadline=None):
+def _signal_one(ops, rec, sig, *, signalled=None, force_cont=False, settle_s=None, deadline=None, peer_pids=()):
     """The one place a signal is sent: re-read the identity, require all four fields to match (F3) and, for SIGCONT, state T. Returns
     "sent", "gone", "start"/"uid"/"exe" (a mismatch: no signal), "not-stopped" / "budget-exhausted" (SIGCONT only) or "already-stopped" (SIGSTOP only).
     SIGCONT needs pid, start time, uid and state T (or `force_cont` when rolling back a SIGSTOP this process just sent) but not the executable
@@ -583,7 +589,7 @@ def _signal_one(ops, rec, sig, *, signalled=None, force_cont=False, settle_s=Non
     if sig == signal.SIGCONT and not is_stopped(inf):
         wait_s = _CONT_SETTLE_S if settle_s is None else settle_s
         if wait_s > 0:
-            inf, why, cut_short = _wait_stopped(ops, rec, wait_s, inf=inf, deadline=deadline)
+            inf, why, cut_short = _wait_stopped(ops, rec, wait_s, inf=inf, deadline=deadline, peer_pids=peer_pids)
             if why:
                 return why
             if cut_short:
@@ -632,21 +638,25 @@ def _resume(dfd, entries, entry, ops, by, now, deadline=None, *, signalled=None)
     except OSError as e:   # a full or read-only disk must never block a SIGCONT: the (identity-checked) signals go first, the record is retried after
         notes.append(f"state not written: {e.strerror or e}")
     order = list(reversed(entry["members"])) + [entry["root"]]
+    # Any in-flight kernel SIGSTOP on a stored entry was sent before frozen.lock was acquired here, so one
+    # entry-wide settle horizon (clamped by `deadline` inside `_wait_stopped`) covers the whole tree.
+    cont_settle_end = (time.monotonic() + _CONT_SETTLE_S) if signalled is None else None
     for i, rec in enumerate(order):
         if deadline is not None and time.monotonic() > deadline:
             pending.extend(order[i:])
             notes.append("budget exhausted")
             break
+        peers = ()
         if signalled is None:
-            force_cont, wait_s = False, None
-        elif signalled.get(rec["pid"]) is True:
-            force_cont, wait_s = True, _STOP_SETTLE_S
+            force_cont = False
+            wait_s = max(0.0, cont_settle_end - time.monotonic())
+            peers = [r["pid"] for r in order[i + 1:]]
         elif rec["pid"] in signalled:
-            force_cont, wait_s = False, _CONT_SETTLE_S
+            force_cont, wait_s = True, _STOP_SETTLE_S
         else:
             force_cont, wait_s = False, 0.0
         try:
-            res = _signal_one(ops, rec, signal.SIGCONT, force_cont=force_cont, settle_s=wait_s, deadline=deadline)
+            res = _signal_one(ops, rec, signal.SIGCONT, force_cont=force_cont, settle_s=wait_s, deadline=deadline, peer_pids=peers)
         except OSError as e:
             pending.append(rec)
             res = f"error: {e.strerror or e}"
@@ -661,8 +671,8 @@ def _resume(dfd, entries, entry, ops, by, now, deadline=None, *, signalled=None)
             event(dfd, "not-stopped", by, now=now, entry=entry["id"], pid=rec["pid"], note="something else resumed it")
         elif res in ("start", "uid", "exe", "gone"):
             event(dfd, "drop", by, now=now, entry=entry["id"], pid=rec["pid"], why=res)
-    if pending:   # keep only what is unfinished; the last pending record takes the root's place (order: children first stays true)
-        entry["root"], entry["members"] = pending[-1], pending[:-1]
+    if pending:   # keep only what is unfinished; `members` stores parents-first so the next `reversed(entry["members"])` retries children first (F4)
+        entry["root"], entry["members"] = pending[-1], list(reversed(pending[:-1]))
         try:
             save_entries(dfd, entries)
         except OSError:
