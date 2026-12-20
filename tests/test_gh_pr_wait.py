@@ -241,13 +241,17 @@ FAKE_GH_SCRIPT = textwrap.dedent(
         if isinstance(resp, dict) and resp.get("sleep"):
             time.sleep(float(resp["sleep"]))
         if isinstance(resp, dict) and resp.get("error"):
-            print(resp["error"], file=sys.stderr)
-            raise SystemExit(int(resp.get("rc", 1)))
+            rc = int(resp.get("rc", 1))
+            print(resp["error"], file=sys.stderr, flush=True)
+            log({"op": "workflow_runs_done", "call": call_no, "rc": rc, "status": "error"})
+            raise SystemExit(rc)
         if isinstance(resp, dict) and "raw_stdout" in resp:
             sys.stdout.write(str(resp["raw_stdout"]))
             sys.stdout.flush()
+            log({"op": "workflow_runs_done", "call": call_no, "rc": 0, "status": "raw"})
             raise SystemExit(0)
-        print(json.dumps(resp))
+        print(json.dumps(resp), flush=True)
+        log({"op": "workflow_runs_done", "call": call_no, "rc": 0, "status": "ok"})
         raise SystemExit(0)
 
     if argv[:1] == ["api"] and "graphql" in argv:
@@ -2276,7 +2280,10 @@ def test_1270_e2e_ambiguous_metadata_never_passes(tmp_path):
     assert res_e["last_observed_check_state"] == "unknown"
     assert res_e["resumable"] is False
     assert res_e["run_url"] is None
-    assert any(e["op"] == "workflow_runs" for e in read_log(log_e))
+    assert any(
+        e["op"] == "workflow_runs_done" and e["status"] == "ok" and e["rc"] == 0
+        for e in read_log(log_e)
+    )
 
     # (b) Malformed rollup -> unknown_metadata
     bad_pr = pr_state(head=sha)
@@ -2324,7 +2331,10 @@ def test_1270_e2e_ambiguous_metadata_never_passes(tmp_path):
     assert res_err["classification"] == "unknown_metadata"
     assert res_err["resumable"] is False
     assert res_err["run_url"] is None
-    assert any(e["op"] == "workflow_runs" for e in read_log(log_err))
+    assert any(
+        e["op"] == "workflow_runs_done" and e["status"] == "error" and e["rc"] == 1
+        for e in read_log(log_err)
+    )
 
 
 def test_1270_e2e_empty_rollup_preserves_workflow_on_deadline_error(tmp_path):
