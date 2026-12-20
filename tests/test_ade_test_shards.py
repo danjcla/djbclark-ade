@@ -401,7 +401,7 @@ def test_parse_collected_handles_warnings_and_complex_parametrized_ids() -> None
             "./tests/test_ade_agent_mode.py::test_space[a b]",
             "  /tmp/tests/test_foo.py:12: DeprecationWarning: foo::bar",
             "tests/test_foo.py:12: UserWarning: something::else",
-            "ERROR collecting tests/test_bad.py",
+            "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
             "<Module tests/test_foo.py>",
             "= warnings summary =",
             "3 tests collected in 0.12s",
@@ -594,3 +594,192 @@ def test_exit_2_on_non_utf8_empty_and_bad_usage(tmp_path: Path) -> None:
     for args in cases:
         res = _run(*args)
         assert res.returncode == 2, f"expected exit 2 for {args}, got {res.returncode}: {res.stderr}"
+
+
+@pytest.mark.parametrize(
+    "banner",
+    [
+        "==================================== ERRORS ====================================",
+        "____________________ ERROR collecting tests/test_broken.py _____________________",
+        "!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!",
+        "ERROR collecting tests/test_broken.py",
+        "ERROR tests/test_broken.py - ImportError: boom",
+        "ERROR: file or directory not found: tests/missing.py",
+        "1 test collected, 1 error in 0.05s",
+        "========================= 1 error in 0.05s =========================",
+    ],
+)
+def test_parse_collected_fails_closed_on_collection_error_banners(tmp_path: Path, banner: str) -> None:
+    errored = f"tests/test_ok.py::test_1\n{banner}\n"
+    with pytest.raises(ats.InputError):
+        ats.parse_collected(errored, "--collected")
+
+    cfile = _write(tmp_path / "errored.txt", errored)
+    dfile = _write(tmp_path / "d.json", '{"tests/test_ok.py": 1.0}\n')
+    res = _run("plan", "--collected", str(cfile), "--durations", str(dfile), "--shards", "1")
+    assert res.returncode == 2
+
+
+def test_verify_enforces_contiguous_indices_and_per_shard_membership(tmp_path: Path) -> None:
+    canon = ["tests/test_serial.py::test_s", "tests/test_par.py::test_p"]
+    canon_file = _write(tmp_path / "canon.txt", "\n".join(canon) + "\n")
+
+    # 1. Non-contiguous / out-of-order shard indices fail closed (exit 2 via CLI, False via API).
+    for bad_indices in ([0, 5], [1, 0]):
+        bad_manifest_json = json.dumps(
+            {
+                "version": 1,
+                "shards": [
+                    {"index": bad_indices[0], "files": ["tests/test_serial.py"], "weight": 1.0},
+                    {"index": bad_indices[1], "files": ["tests/test_par.py"], "weight": 1.0},
+                ],
+            }
+        )
+        with pytest.raises(ats.InputError):
+            ats._parse_manifest(bad_manifest_json, "--manifest")
+        ok_raw, probs_raw = ats.verify_shards(
+            [
+                {"index": bad_indices[0], "files": ["tests/test_serial.py"]},
+                {"index": bad_indices[1], "files": ["tests/test_par.py"]},
+            ],
+            canon,
+            [["tests/test_serial.py::test_s"], ["tests/test_par.py::test_p"]],
+        )
+        assert ok_raw is False
+        assert any("contiguous 0..1" in p for p in probs_raw)
+
+        bad_m_path = _write(tmp_path / f"bad_m_{bad_indices[0]}_{bad_indices[1]}.json", bad_manifest_json)
+        s0 = _write(tmp_path / "s0.txt", "tests/test_serial.py::test_s\n")
+        s1 = _write(tmp_path / "s1.txt", "tests/test_par.py::test_p\n")
+        res_bad_m = _run(
+            "verify",
+            "--manifest",
+            str(bad_m_path),
+            "--collected",
+            str(canon_file),
+            "--collected-shard",
+            str(s0),
+            str(s1),
+        )
+        assert res_bad_m.returncode == 2
+
+    # 2. Serial-file misplacement: shard 0 collects 0 tests while shard 1 runs both serial + parallel!
+    valid_m = _write(
+        tmp_path / "valid_m.json",
+        json.dumps(
+            {
+                "version": 1,
+                "shards": [
+                    {"index": 0, "files": ["tests/test_serial.py"], "weight": 1.0},
+                    {"index": 1, "files": ["tests/test_par.py"], "weight": 1.0},
+                ],
+            }
+        ),
+    )
+    empty_s0 = _write(tmp_path / "empty_s0.txt", "no tests collected in 0.01s\n")
+    both_s1 = _write(tmp_path / "both_s1.txt", "\n".join(canon) + "\n")
+    misplaced_res = _run(
+        "verify",
+        "--manifest",
+        str(valid_m),
+        "--collected",
+        str(canon_file),
+        "--collected-shard",
+        str(empty_s0),
+        str(both_s1),
+    )
+    assert misplaced_res.returncode == 1
+    assert "shard 0 missing assigned manifest files: 1" in misplaced_res.stderr
+    assert "shard 1 collected node IDs outside its manifest files: 1" in misplaced_res.stderr
+
+    # 3. Swapped shard collections also fail verification (exit 1).
+    s0_ok = _write(tmp_path / "s0_ok.txt", "tests/test_serial.py::test_s\n")
+    s1_ok = _write(tmp_path / "s1_ok.txt", "tests/test_par.py::test_p\n")
+    swapped_res = _run(
+        "verify",
+        "--manifest",
+        str(valid_m),
+        "--collected",
+        str(canon_file),
+        "--collected-shard",
+        str(s1_ok),
+        str(s0_ok),
+    )
+    assert swapped_res.returncode == 1
+    assert "shard 0 collected node IDs outside its manifest files" in swapped_res.stderr
+    assert "shard 1 collected node IDs outside its manifest files" in swapped_res.stderr
+
+
+def test_junit_cdata_comments_module_skips_and_bounded_read(tmp_path: Path) -> None:
+    xml_ok = """<?xml version="1.0" encoding="utf-8"?>
+<!-- comment mentioning <!DOCTYPE html> and <!ENTITY foo "bar"> -->
+<testsuite name="pytest">
+  <testcase classname="tests.test_a" name="test_html" time="1.25">
+    <system-out><![CDATA[<!DOCTYPE html><html></html>]]></system-out>
+  </testcase>
+  <testcase classname="" name="tests.test_skip" time="0.001">
+    <skipped message="module-level skip" />
+  </testcase>
+  <testcase classname="" file="tests/test_b.py" name="tests.test_b" time="0.75">
+    <skipped message="module-level skip with file" />
+  </testcase>
+  <testcase classname="" name="" time="0.001">
+    <skipped message="anonymous collector skip" />
+  </testcase>
+</testsuite>
+"""
+    durs = ats.parse_durations(xml_ok, "--durations", ["tests/test_a.py", "tests/test_b.py"])
+    assert durs["tests/test_a.py"] == ats.Decimal("1.25")
+    assert durs["tests/test_b.py"] == ats.Decimal("0.75")
+
+    # Real DTD after comment is still rejected.
+    with pytest.raises(ats.InputError):
+        ats.parse_durations(
+            '<!-- comment --><!DOCTYPE testsuite [<!ENTITY x "y">]><testsuite/>',
+            "--durations",
+            ["tests/test_a.py"],
+        )
+
+    # Bounded _read_utf8 rejects files exceeding max_bytes.
+    big = _write(tmp_path / "big.txt", "a" * 128)
+    assert ats._read_utf8(str(big), "--collected", max_bytes=128) == "a" * 128
+    with pytest.raises(ats.InputError, match="exceeds maximum size"):
+        ats._read_utf8(str(big), "--collected", max_bytes=127)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "..",
+        "../escape.py",
+        "tests/../../escape.py",
+        "tests/../test_a.py",
+        "/etc/passwd.py",
+        "\\abs\\test_a.py",
+        "C:\\repo\\tests\\test_a.py",
+        "-s.py",
+        "./-s.py",
+        "--collect-only.py",
+        "tests/-s.py",
+    ],
+)
+def test_normalize_rel_path_rejects_traversal_absolute_and_leading_dash(
+    tmp_path: Path, bad_path: str
+) -> None:
+    with pytest.raises(ats.InputError):
+        ats.normalize_rel_path(bad_path, source="test")
+
+    if ":" not in bad_path and not bad_path.startswith("--"):
+        cfile = _write(tmp_path / "bad_c.txt", f"{bad_path}::test_1\n")
+        res = _run("plan", "--collected", str(cfile), "--force-full")
+        assert res.returncode == 2
+
+
+def test_json_durations_rejects_duplicate_normalized_node_ids() -> None:
+    with pytest.raises(ats.InputError, match="duplicate normalized node ID"):
+        ats.parse_durations(
+            json.dumps({"./tests/test_a.py::test_1": 1.0, "tests/test_a.py::test_1": 2.0}),
+            "--durations",
+            ["tests/test_a.py"],
+        )
+

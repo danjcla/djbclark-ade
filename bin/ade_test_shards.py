@@ -43,36 +43,51 @@ EXIT_FAIL = 1
 EXIT_USAGE = 2
 MANIFEST_VERSION = 1
 MAX_REPORTED_IDS = 20
+MAX_INPUT_BYTES = 64 * 1024 * 1024
 
 _SKIP_PREFIXES = (
     "=",
-    "-",
+    "-- ",
+    "---",
     "*",
     "<",
     "no tests collected",
     "collected ",
-    "ERROR ",
     "FAILED ",
     "PASSED ",
     "SKIPPED ",
     "XFAIL ",
     "XPASS ",
 )
+_XML_COMMENT_OR_CDATA_RE = re.compile(r"<!\[CDATA\[.*?\]\]>|<!--.*?-->", re.DOTALL)
 _XML_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _SUMMARY_RE = re.compile(r"^\d+(?:/\d+)?\s+tests?\s+collected\b")
+_COLLECTION_ERROR_STRIPPED_RES = (
+    re.compile(r"^=+\s*ERRORS\s*=+$"),
+    re.compile(r"^_+\s*ERROR collecting\b"),
+    re.compile(r"^!+\s*Interrupted:"),
+    re.compile(r"^ERROR(?:\s+collecting\b|\s+\S+\.py\b|:)"),
+    re.compile(r"^(?:=+\s*)?(?:\d+(?:/\d+)?\s+tests?\s+collected,\s+|no\s+tests\s+collected,\s+)\d+\s+errors?\b"),
+    re.compile(r"^=+\s*[^=]*\b\d+\s+errors?\s+in\s+[0-9.]+s\b[^=]*=+$"),
+)
 
 
 class InputError(ValueError):
     """Raised on usage errors or unreadable/malformed input (maps to exit 2)."""
 
 
-def _read_utf8(path_str: str, label: str) -> str:
-    """Read a text file strictly as UTF-8, raising InputError on failure."""
+def _read_utf8(path_str: str, label: str, *, max_bytes: int = MAX_INPUT_BYTES) -> str:
+    """Read a bounded text file strictly as UTF-8, raising InputError on failure."""
+    if max_bytes < 1:
+        raise InputError(f"{label}: max_bytes must be positive, got {max_bytes}")
     path = Path(path_str)
     try:
-        data = path.read_bytes()
+        with path.open("rb") as handle:
+            data = handle.read(max_bytes + 1)
     except OSError as exc:
         raise InputError(f"{label} ({path_str}): cannot read file: {exc}") from exc
+    if len(data) > max_bytes:
+        raise InputError(f"{label} ({path_str}): file exceeds maximum size ({max_bytes} bytes)")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -80,13 +95,19 @@ def _read_utf8(path_str: str, label: str) -> str:
 
 
 def normalize_rel_path(raw: str, *, source: str = "input") -> str:
-    """Normalize a slash-delimited test path without silently erasing errors."""
+    """Normalize a repo-relative slash-delimited test path, failing closed on unsafe paths."""
     cleaned = raw.strip().replace("\\", "/")
     if not cleaned or "\x00" in cleaned:
         raise InputError(f"{source}: invalid empty or NUL-containing path {raw!r}")
+    if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha()):
+        raise InputError(f"{source}: absolute path is not allowed: {raw!r}")
+    if ".." in cleaned.split("/"):
+        raise InputError(f"{source}: parent directory traversal ('..') is not allowed: {raw!r}")
     norm = posixpath.normpath(cleaned)
-    if norm in ("", "."):
+    if norm in ("", ".", "..") or norm.startswith(("/", "../")):
         raise InputError(f"{source}: invalid path {raw!r}")
+    if norm.startswith("-") or posixpath.basename(norm).startswith("-"):
+        raise InputError(f"{source}: leading '-' in path or filename is not allowed: {raw!r}")
     return norm
 
 
@@ -102,6 +123,8 @@ def _is_node_id_line(line: str) -> bool:
     """Return True if a line from `pytest --collect-only -q` is a test node ID."""
     if not line or line[0].isspace():
         return False
+    if line.startswith(("ERROR ", "ERROR:")):
+        return False
     if line.startswith(_SKIP_PREFIXES) or _SUMMARY_RE.match(line):
         return False
     if "::" not in line:
@@ -112,21 +135,34 @@ def _is_node_id_line(line: str) -> bool:
     return file_part.endswith(".py")
 
 
+def _is_collection_error_line(raw_line: str) -> bool:
+    """Return True if a `pytest --collect-only -q` line indicates a collection error or interruption."""
+    line = raw_line.rstrip("\r")
+    if not line:
+        return False
+    if not line[0].isspace() and line.startswith(("ERROR ", "ERROR:")):
+        return True
+    stripped = line.strip()
+    return any(pattern.search(stripped) for pattern in _COLLECTION_ERROR_STRIPPED_RES)
+
+
 def parse_collected(text: str, source: str, *, allow_empty: bool = False) -> list[str]:
     """Parse `pytest --collect-only -q` output into normalized node IDs.
 
     Preserves order and duplicates so `verify` can detect intra-shard as well
-    as cross-shard duplicates.
+    as cross-shard duplicates. Fails closed on pytest collection errors or interruptions.
     """
     if not text.strip():
         raise InputError(f"{source}: collected input is empty")
     node_ids: list[str] = []
     for raw_line in text.splitlines():
-        if not _is_node_id_line(raw_line):
+        if _is_node_id_line(raw_line):
+            file_part, rest = raw_line.split("::", 1)
+            norm_file = normalize_rel_path(file_part, source=source)
+            node_ids.append(f"{norm_file}::{rest}")
             continue
-        file_part, rest = raw_line.split("::", 1)
-        norm_file = normalize_rel_path(file_part, source=source)
-        node_ids.append(f"{norm_file}::{rest}")
+        if _is_collection_error_line(raw_line):
+            raise InputError(f"{source}: pytest collection error/interruption detected: {raw_line.strip()}")
     if not node_ids and not allow_empty:
         raise InputError(f"{source}: no pytest node IDs found")
     return node_ids
@@ -162,6 +198,7 @@ def _parse_json_durations(text: str, source: str) -> dict[str, Decimal]:
 
     file_entries: dict[str, Decimal] = {}
     node_totals: dict[str, Decimal] = {}
+    seen_nodes: set[str] = set()
     for key, value in data.items():
         if not isinstance(key, str) or not key.strip():
             raise InputError(f"{source}: duration key must be a non-empty string, got {key!r}")
@@ -171,7 +208,12 @@ def _parse_json_durations(text: str, source: str) -> dict[str, Decimal]:
             raise InputError(f"{source}: duration for {key!r} must be finite and >= 0, got {value!r}")
         dur = Decimal(str(value))
         if "::" in key:
+            _, rest = key.split("::", 1)
             fpath = node_file(key, source=source)
+            norm_node = f"{fpath}::{rest}"
+            if norm_node in seen_nodes:
+                raise InputError(f"{source}: duplicate normalized node ID {norm_node!r}")
+            seen_nodes.add(norm_node)
             node_totals[fpath] = node_totals.get(fpath, Decimal(0)) + dur
         else:
             fpath = normalize_rel_path(key, source=source)
@@ -188,21 +230,12 @@ def _parse_json_durations(text: str, source: str) -> dict[str, Decimal]:
     return {**file_entries, **node_totals}
 
 
-def _resolve_junit_file(
-    elem: ET.Element,
+def _resolve_junit_class_or_module(
+    classname: str,
     source: str,
     module_to_file: dict[str, str],
     collected_modules: list[tuple[str, str]],
 ) -> str:
-    """Map a JUnit `<testcase>` element to a test file path."""
-    file_attr = elem.attrib.get("file", "").strip()
-    if file_attr:
-        return normalize_rel_path(file_attr, source=source)
-
-    classname = elem.attrib.get("classname", "").strip()
-    if not classname:
-        raise InputError(f"{source}: JUnit testcase missing 'classname' and 'file' attributes")
-
     if classname.endswith(".py") or "/" in classname:
         raw = classname if classname.endswith(".py") else f"{classname}.py"
         return normalize_rel_path(raw, source=source)
@@ -226,16 +259,59 @@ def _resolve_junit_file(
     return normalize_rel_path("/".join(parts) + ".py", source=source)
 
 
+def _resolve_junit_file(
+    elem: ET.Element,
+    source: str,
+    module_to_file: dict[str, str],
+    collected_modules: list[tuple[str, str]],
+) -> str | None:
+    """Map a JUnit `<testcase>` element to a test file path (or None for skipped module collectors)."""
+    file_attr = elem.attrib.get("file", "").strip()
+    if file_attr:
+        return normalize_rel_path(file_attr, source=source)
+
+    classname = elem.attrib.get("classname", "").strip()
+    if not classname:
+        has_skipped = any(_local_tag(child.tag) == "skipped" for child in elem)
+        name_attr = elem.attrib.get("name", "").strip()
+        if has_skipped:
+            if not name_attr:
+                return None
+            try:
+                return _resolve_junit_class_or_module(
+                    name_attr, source, module_to_file, collected_modules
+                )
+            except InputError:
+                return None
+        if "classname" in elem.attrib and name_attr:
+            return _resolve_junit_class_or_module(
+                name_attr, source, module_to_file, collected_modules
+            )
+        raise InputError(f"{source}: JUnit testcase missing 'classname' and 'file' attributes")
+
+    return _resolve_junit_class_or_module(classname, source, module_to_file, collected_modules)
+
+
 def _parse_junit_durations(
     text: str,
     source: str,
     collected_files: Sequence[str],
 ) -> dict[str, Decimal]:
     """Parse JUnit XML testcase times aggregated per test file."""
-    if _XML_DTD_RE.search(text):
+    scrubbed = _XML_COMMENT_OR_CDATA_RE.sub("", text)
+    if _XML_DTD_RE.search(scrubbed):
         raise InputError(f"{source}: XML DOCTYPE/ENTITY declarations are not allowed")
+    xml_parser = ET.XMLParser()
+    expat_parser = getattr(xml_parser, "parser", None)
+    if expat_parser is not None:
+        def _reject_dtd(*_args: Any) -> None:
+            raise InputError(f"{source}: XML DOCTYPE/ENTITY declarations are not allowed")
+
+        expat_parser.StartDoctypeDeclHandler = _reject_dtd
+        expat_parser.EntityDeclHandler = _reject_dtd
     try:
-        root = ET.fromstring(text)
+        xml_parser.feed(text)
+        root = xml_parser.close()
     except ET.ParseError as exc:
         raise InputError(f"{source}: invalid JUnit XML: {exc}") from exc
 
@@ -270,6 +346,8 @@ def _parse_junit_durations(
                 f"{source}: JUnit testcase time must be finite and >= 0, got {time_attr!r}"
             )
         fpath = _resolve_junit_file(elem, source, module_to_file, collected_modules)
+        if fpath is None:
+            continue
         totals[fpath] = totals.get(fpath, Decimal(0)) + dur
     return totals
 
@@ -444,6 +522,12 @@ def _parse_manifest(text: str, source: str) -> list[dict[str, Any]]:
         if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
             raise InputError(f"{source}: shard {idx} has invalid weight {weight!r}")
         parsed.append({"index": idx, "files": norm_files, "weight": weight})
+    expected_indices = list(range(len(parsed)))
+    actual_indices = [s["index"] for s in parsed]
+    if actual_indices != expected_indices:
+        raise InputError(
+            f"{source}: manifest shard indices must be contiguous 0..{len(parsed) - 1}, got {actual_indices}"
+        )
     return parsed
 
 
@@ -452,8 +536,18 @@ def verify_shards(
     canonical_ids: Sequence[str],
     shard_collections: Sequence[Sequence[str]],
 ) -> tuple[bool, list[str]]:
-    """Verify manifest file coverage and exact node-ID match across shard collections."""
+    """Verify manifest file coverage, contiguous 0..N-1 indices, and per-shard node-ID membership."""
     problems: list[str] = []
+
+    expected_indices = list(range(len(manifest_shards)))
+    actual_indices = [s.get("index") for s in manifest_shards]
+    if (
+        any(isinstance(idx, bool) or not isinstance(idx, int) for idx in actual_indices)
+        or actual_indices != expected_indices
+    ):
+        problems.append(
+            f"manifest shard indices must be contiguous 0..{len(manifest_shards) - 1}, got {actual_indices!r}"
+        )
 
     if len(shard_collections) != len(manifest_shards):
         problems.append(
@@ -469,7 +563,11 @@ def verify_shards(
         )
 
     canonical_files = {node_file(nid, source="collected") for nid in canonical_counter}
-    manifest_file_counter = Counter(f for shard in manifest_shards for f in shard["files"])
+    manifest_file_counter = Counter(
+        normalize_rel_path(f, source="manifest")
+        for shard in manifest_shards
+        for f in shard["files"]
+    )
     manifest_files = set(manifest_file_counter)
 
     missing_files = sorted(canonical_files - manifest_files)
@@ -485,6 +583,33 @@ def verify_shards(
         problems.append(
             _format_capped("test files duplicated in manifest", dup_manifest_files, counts=dict(manifest_file_counter))
         )
+
+    for pos in range(min(len(manifest_shards), len(shard_collections))):
+        shard = manifest_shards[pos]
+        items = shard_collections[pos]
+        shard_idx = shard.get("index", pos)
+        expected_files = {
+            normalize_rel_path(f, source=f"manifest shard {shard_idx}") for f in shard["files"]
+        }
+        actual_files: set[str] = set()
+        misplaced: set[str] = set()
+        for nid in items:
+            fpath = node_file(nid, source=f"shard {shard_idx}")
+            actual_files.add(fpath)
+            if fpath not in expected_files:
+                misplaced.add(nid)
+        if misplaced:
+            problems.append(
+                _format_capped(
+                    f"shard {shard_idx} collected node IDs outside its manifest files",
+                    sorted(misplaced),
+                )
+            )
+        missing_assigned = sorted((expected_files & canonical_files) - actual_files)
+        if missing_assigned:
+            problems.append(
+                _format_capped(f"shard {shard_idx} missing assigned manifest files", missing_assigned)
+            )
 
     shard_counter: Counter[str] = Counter()
     for items in shard_collections:
