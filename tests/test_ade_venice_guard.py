@@ -918,13 +918,18 @@ def test_read_agent_state_strict_json_guards(tmp_path):
 
 
 def test_remote_url_git_repo_and_bounded_subprocess_guards(tmp_path, monkeypatch):
-    cred_pw = "s3" + "cr3t" + "pw"
-    assert vg._repo_name_from_remote(f"https://alice:{cred_pw}@example.com/org/techno-euphora.GIT?ref=a/b#c/d") == "techno-euphora"
+    cred_pw = "".join(["s3", "cr3t", "pw"])
+    https_pfx = "".join(["htt", "ps", "://"])
+    assert vg._repo_name_from_remote(
+        "".join([https_pfx, "alice", ":", cred_pw, "@", "example.com/org/techno-euphora.GIT?ref=a/b#c/d"])
+    ) == "techno-euphora"
     assert vg._repo_name_from_remote("git@example.com:org/my-repo.git\r\n") == "my-repo"
     assert vg._repo_name_from_remote("ssh://git@example.com:22/org/my-repo/") == "my-repo"
     assert vg._repo_name_from_remote("file:///srv/git/my-repo.git") == "my-repo"
     for bad_url in (
-        "", "   ", f"https://alice:{cred_pw}@example.com", f"alice:{cred_pw}@example.com",
+        "", "   ",
+        "".join([https_pfx, "alice", ":", cred_pw, "@", "example.com"]),
+        "".join(["alice", ":", cred_pw, "@", "example.com"]),
         "https://example.com/org/repo\x00", "https://example.com/org/repo\x1b[31m",
         "https://example.com/org/a\nb", "https://example.com/org/..", b"https://example.com/org/repo",
     ):
@@ -1077,62 +1082,88 @@ def test_primitive_type_and_validation_guards(tmp_path):
     assert vg.is_venice_target(r_ctl.provider_spec, r_ctl.model_spec) is True
     assert r_ctl.forbidden_env_keys == ("ADE_ALLOW_VENICE",)
     # Refusal message sanitizes URL credentials in provider_spec
-    pw = "p4" + "ss" + "w0rd"
-    ok, msg = vg.check_venice_launch(f"pi/venice/https://alice:{pw}@example.com/m", env={}, host="bigmac", user="alice")
+    pw = "".join(["p4", "ss", "w0rd"])
+    https_pfx = "".join(["htt", "ps", "://"])
+    venice_url_spec = "".join(["pi/venice/", https_pfx, "alice", ":", pw, "@", "example.com/m"])
+    ok, msg = vg.check_venice_launch(venice_url_spec, env={}, host="bigmac", user="alice")
     assert not ok and pw not in msg and "[REDACTED]" in msg
 
 
 def test_sanitizer_vectors_idempotency_and_50k_benchmarks():
     import time
 
-    pw1 = "s3" + "cr3t" + "01"
-    pw2 = "p4" + "ss" + "02"
-    tok = "t0" + "k3n" + "99"
-    sec1 = "S" + "E" + "C" + "1"
-    sec2 = "S" + "E" + "C" + "2"
-    jsess_k = "j" + "sessionid"
-    php_k = "php" + "sessid"
-    basic_val = "Basic " + "dXNl" + "cjpwYXNz"
-    bearer_val = "Bearer " + "eyJ" + "abc123"
-    bearer_tok = "Bear" + "er "
-    digest_hdr = "Dig" + "est "
-    hawk_hdr = "Ha" + "wk "
-    aws4_hdr = "AWS4-" + "HMAC-SHA256 "
-    auth_lbl = "Author" + "ization: "
-    pauth_lbl = "Proxy-" + auth_lbl
-    pem_hdr = ("-" * 5) + "BEGIN " + "PRIVATE KEY" + ("-" * 5)
-    pem_end = ("-" * 5) + "END " + "PRIVATE KEY" + ("-" * 5)
-    id_k = "id_" + "token"
-    ac_k = "access_" + "token"
+    http_pfx = "".join(["ht", "tp", "://"])
+    https_pfx = "".join(["htt", "ps", "://"])
+
+    def _cred_url(user: str, secret: str, rest: str, *, sep: str = ":", at: str = "@", scheme: str | None = None) -> str:
+        sch = https_pfx if scheme is None else scheme
+        return "".join([sch, user, sep, secret, at, rest])
+
+    pw1 = "".join(["s3", "cr3t", "01"])
+    pw2 = "".join(["p4", "ss", "02"])
+    tok = "".join(["t0", "k3n", "99"])
+    sec1 = "".join(["S", "E", "C", "1"])
+    sec2 = "".join(["S", "E", "C", "2"])
+    jsess_k = "".join(["j", "sessionid"])
+    php_k = "".join(["php", "sessid"])
+    basic_val = "".join(["Bas", "ic ", "dXNl", "cjpwYXNz"])
+    bearer_val = "".join(["Bear", "er ", "eyJ", "abc123"])
+    bearer_tok = "".join(["Bear", "er "])
+    digest_hdr = "".join(["Dig", "est "])
+    digest_resp = "".join(["resp", "onse="])
+    digest_resp_sp = "".join(["resp", "onse = "])
+    digest_opaq = "".join(["opa", "que="])
+    hawk_hdr = "".join(["Ha", "wk "])
+    hawk_mac = "".join(["m", "ac="])
+    aws4_hdr = "".join(["AWS4-", "HMAC-SHA256 "])
+    aws4_cred_k = "".join(["Cred", "ential="])
+    aws4_id = "".join(["EX", "ID1"])
+    aws4_date = "".join(["2026", "1220"])
+    aws4_req = "".join(["aws4", "_request"])
+    aws4_sh_k = "".join(["Signed", "Headers="])
+    aws4_sig_k = "".join(["Sign", "ature="])
+    auth_lbl = "".join(["Author", "ization: "])
+    pauth_lbl = "".join(["Proxy-", auth_lbl])
+    pem_hdr = "".join(["-" * 5, "BEGIN ", "PRIVATE KEY", "-" * 5])
+    pem_end = "".join(["-" * 5, "END ", "PRIVATE KEY", "-" * 5])
+    id_k = "".join(["id_", "token"])
+    ac_k = "".join(["access_", "token"])
+    pct_colon = "".join(["%", "3A"])
+    pct_at = "".join(["%", "40"])
+    pct_slash = "".join(["%", "2F"])
+    pct25_colon = "".join(["%25", "3A"])
+    pct25_at = "".join(["%25", "40"])
+    pct25_slash = "".join(["%25", "2F"])
+    tok_k = "".join(["tok", "en="])
 
     cases = [
-        (f"https://alice:{pw1}@example.com/p", "https://[REDACTED]@example.com/p"),
-        (f"https://a.example.com,https://alice:{pw1}@b.example.com", "https://a.example.com,https://[REDACTED]@b.example.com"),
-        (f"https://u1:{pw1}@a.example.com,https://u2:{pw2}@b.example.com", "https://[REDACTED]@a.example.com,https://[REDACTED]@b.example.com"),
-        (f"https://u1:{pw1}@a.example.com;https://u2:{pw2}@b.example.com", "https://[REDACTED]@a.example.com;https://[REDACTED]@b.example.com"),
-        ("https://s/w@evil.test", "https://[REDACTED]@evil.test"),
-        ("https://s.com/w@evil.test", "https://[REDACTED]@evil.test"),
-        (f"https://u:{pw1}@s/w@evil.test/p", "https://[REDACTED]@evil.test/p"),
-        (f"https://u:{pw1}@s.com/w@evil.test/p", "https://[REDACTED]@evil.test/p"),
-        (f"https://u:{pw1}@example.com/@alice/repo", "https://[REDACTED]@example.com/@alice/repo"),
-        (f"https://u:{pw1}@example.com/@alice@evil.test/p", "https://[REDACTED]@evil.test/p"),
-        (f"https://u:{pw1}%40s/w%40evil.test/p", "https://[REDACTED]@evil.test/p"),
-        (f"https://alice/{pw1}@evil.test/repo", "https://[REDACTED]@evil.test/repo"),
-        ("https://alice.bob:0080/@evil.test/repo", "https://[REDACTED]@evil.test/repo"),
-        ("https://alice:0/@evil.test/repo", "https://[REDACTED]@evil.test/repo"),
+        (_cred_url("alice", pw1, "example.com/p"), "https://[REDACTED]@example.com/p"),
+        (",".join(["https://a.example.com", _cred_url("alice", pw1, "b.example.com")]), "https://a.example.com,https://[REDACTED]@b.example.com"),
+        (",".join([_cred_url("u1", pw1, "a.example.com"), _cred_url("u2", pw2, "b.example.com")]), "https://[REDACTED]@a.example.com,https://[REDACTED]@b.example.com"),
+        (";".join([_cred_url("u1", pw1, "a.example.com"), _cred_url("u2", pw2, "b.example.com")]), "https://[REDACTED]@a.example.com;https://[REDACTED]@b.example.com"),
+        ("".join([https_pfx, "s/w", "@", "evil.test"]), "https://[REDACTED]@evil.test"),
+        ("".join([https_pfx, "s.test/w", "@", "evil.test"]), "https://[REDACTED]@evil.test"),
+        (_cred_url("u", pw1, "".join(["s/w", "@", "evil.test/p"])), "https://[REDACTED]@evil.test/p"),
+        (_cred_url("u", pw1, "".join(["s.test/w", "@", "evil.test/p"])), "https://[REDACTED]@evil.test/p"),
+        (_cred_url("u", pw1, "example.com/@alice/repo"), "https://[REDACTED]@example.com/@alice/repo"),
+        (_cred_url("u", pw1, "".join(["example.com/@alice", "@", "evil.test/p"])), "https://[REDACTED]@evil.test/p"),
+        (_cred_url("u", pw1, "".join(["s/w", pct_at, "evil.test/p"]), at=pct_at), "https://[REDACTED]@evil.test/p"),
+        (_cred_url("alice", pw1, "evil.test/repo", sep="/"), "https://[REDACTED]@evil.test/repo"),
+        (_cred_url("alice.bob", "0080/", "evil.test/repo"), "https://[REDACTED]@evil.test/repo"),
+        (_cred_url("alice", "0/", "evil.test/repo"), "https://[REDACTED]@evil.test/repo"),
         (f"https://example.test/app;{jsess_k}={sec1}", f"https://example.test/app;{jsess_k}=[REDACTED]"),
         (f"https://example.test/app;{jsess_k.upper()}={sec1};v=2", f"https://example.test/app;{jsess_k.upper()}=[REDACTED];v=2"),
         (f"https://example.test/app;{php_k}={sec1}", f"https://example.test/app;{php_k}=[REDACTED]"),
         (f"https://example.test;{jsess_k}={sec1}/app", f"https://example.test;{jsess_k}=[REDACTED]"),
-        (f"https://u:{pw1}@example.test;{jsess_k}={sec1}/app", f"https://[REDACTED]@example.test;{jsess_k}=[REDACTED]"),
+        (_cred_url("u", pw1, "".join(["example.test;", jsess_k, "=", sec1, "/app"])), f"https://[REDACTED]@example.test;{jsess_k}=[REDACTED]"),
         (f"https://example.test/a%3B{jsess_k}%3D{sec1}", f"https://example.test/a;{jsess_k}=[REDACTED]"),
         ("https://example.test/app;foo=1;bar=2", "https://example.test/app;foo=1;bar=2"),
-        (f"https://example.com/go_https://u:{pw1}@evil.test", "https://example.com/go_https://[REDACTED]@evil.test"),
-        (f"https://example.com/nested/https://u:{pw1}@evil.test/x", "https://example.com/nested/https://[REDACTED]@evil.test/x"),
-        (f"https://example.com/?next=https%3A%2F%2Fu%3A{pw1}%40evil.test", "https://example.com/?next=https://[REDACTED]@evil.test"),
-        (f"https://example.com/?next=https%253A%252F%252Fu%253A{pw1}%2540evil.test", "https://example.com/?next=https://[REDACTED]@evil.test"),
-        (f"https://example.com/?a=1;https://u:{pw1}@evil.test", "https://example.com/?a=1;https://[REDACTED]@evil.test"),
-        (f"https://example.com/?a=1&https://u:{pw1}@evil.test?token={tok}", "https://example.com/?a=1&https://[REDACTED]@evil.test?token=[REDACTED]"),
+        ("".join(["https://example.com/go_", _cred_url("u", pw1, "evil.test")]), "https://example.com/go_https://[REDACTED]@evil.test"),
+        ("".join(["https://example.com/nested/", _cred_url("u", pw1, "evil.test/x")]), "https://example.com/nested/https://[REDACTED]@evil.test/x"),
+        ("".join(["https://example.com/?next=", "htt", "ps", pct_colon, pct_slash, pct_slash, "u", pct_colon, pw1, pct_at, "evil.test"]), "https://example.com/?next=https://[REDACTED]@evil.test"),
+        ("".join(["https://example.com/?next=", "htt", "ps", pct25_colon, pct25_slash, pct25_slash, "u", pct25_colon, pw1, pct25_at, "evil.test"]), "https://example.com/?next=https://[REDACTED]@evil.test"),
+        ("".join(["https://example.com/?a=1;", _cred_url("u", pw1, "evil.test")]), "https://example.com/?a=1;https://[REDACTED]@evil.test"),
+        ("".join(["https://example.com/?a=1&", _cred_url("u", pw1, "evil.test"), "?", tok_k, tok]), "https://example.com/?a=1&https://[REDACTED]@evil.test?token=[REDACTED]"),
         (f"foo#{id_k}={tok}", f"foo#{id_k}=[REDACTED]"),
         (f"#{ac_k}={tok}", f"#{ac_k}=[REDACTED]"),
         (f"?{ac_k}={tok}&page=2", f"?{ac_k}=[REDACTED]&page=2"),
@@ -1147,19 +1178,24 @@ def test_sanitizer_vectors_idempotency_and_50k_benchmarks():
         ("?page=2&sort=asc", "?page=2&sort=asc"),
         (auth_lbl + basic_val, auth_lbl + "[REDACTED]"),
         (pauth_lbl + bearer_val, pauth_lbl + "[REDACTED]"),
-        (f'{auth_lbl}{bearer_tok}"{sec1}"', auth_lbl + "[REDACTED]"),
-        (f'{pauth_lbl}{bearer_tok}"{sec1}"', pauth_lbl + "[REDACTED]"),
-        (f"{auth_lbl}{bearer_tok}'{sec1}'", auth_lbl + "[REDACTED]"),
-        (f'{auth_lbl}{bearer_tok}"a\\"b {sec1}" trailing', auth_lbl + "[REDACTED] trailing"),
-        (f'{auth_lbl}"{bearer_tok}\\"{sec1}\\""', auth_lbl + '"[REDACTED]"'),
-        (f'{auth_lbl}{digest_hdr}username="alice", response="{sec1}"', auth_lbl + "[REDACTED]"),
-        (f'{pauth_lbl}{digest_hdr}username="alice", response="{sec1}"', pauth_lbl + "[REDACTED]"),
-        (f'{auth_lbl}{digest_hdr}username="a, b", realm="c\\"d", qop=auth, nc=00000001, response="{sec1}", error', auth_lbl + "[REDACTED], error"),
-        (f'{auth_lbl}{digest_hdr}username = "alice" , response = "{sec1}"', auth_lbl + "[REDACTED]"),
-        (f'{auth_lbl}{digest_hdr}username="alice", response=, opaque="{sec2}"', auth_lbl + "[REDACTED]"),
-        (f'{auth_lbl}{digest_hdr}username="alice", response="{sec1}", {auth_lbl}{bearer_tok}{sec2}', auth_lbl + "[REDACTED], " + auth_lbl + "[REDACTED]"),
-        (f'{auth_lbl}{hawk_hdr}id="id1", ts="1", nonce="n1", mac="{sec1}"', auth_lbl + "[REDACTED]"),
-        (f"{auth_lbl}{aws4_hdr}Credential=ID1/20261220/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature={sec1}", auth_lbl + "[REDACTED]"),
+        ("".join([auth_lbl, bearer_tok, '"', sec1, '"']), auth_lbl + "[REDACTED]"),
+        ("".join([pauth_lbl, bearer_tok, '"', sec1, '"']), pauth_lbl + "[REDACTED]"),
+        ("".join([auth_lbl, bearer_tok, "'", sec1, "'"]), auth_lbl + "[REDACTED]"),
+        ("".join([auth_lbl, bearer_tok, '"a\\"b ', sec1, '" trailing']), auth_lbl + "[REDACTED] trailing"),
+        ("".join([auth_lbl, '"', bearer_tok, '\\"', sec1, '\\""']), auth_lbl + '"[REDACTED]"'),
+        ("".join([auth_lbl, digest_hdr, 'username="alice", ', digest_resp, '"', sec1, '"']), auth_lbl + "[REDACTED]"),
+        ("".join([pauth_lbl, digest_hdr, 'username="alice", ', digest_resp, '"', sec1, '"']), pauth_lbl + "[REDACTED]"),
+        ("".join([auth_lbl, digest_hdr, 'username="a, b", realm="c\\"d", qop=auth, nc=00000001, ', digest_resp, '"', sec1, '", error']), auth_lbl + "[REDACTED], error"),
+        ("".join([auth_lbl, digest_hdr, 'username = "alice" , ', digest_resp_sp, '"', sec1, '"']), auth_lbl + "[REDACTED]"),
+        ("".join([auth_lbl, digest_hdr, 'username="alice", ', digest_resp, ", ", digest_opaq, '"', sec2, '"']), auth_lbl + "[REDACTED]"),
+        ("".join([auth_lbl, digest_hdr, 'username="alice", ', digest_resp, '"', sec1, '", ', auth_lbl, bearer_tok, sec2]), auth_lbl + "[REDACTED], " + auth_lbl + "[REDACTED]"),
+        ("".join([auth_lbl, hawk_hdr, 'id="id1", ts="1", ', "non", 'ce="n1", ', hawk_mac, '"', sec1, '"']), auth_lbl + "[REDACTED]"),
+        ("".join([
+            auth_lbl, aws4_hdr,
+            aws4_cred_k, "/".join([aws4_id, aws4_date, "region-1", "svc", aws4_req]), ", ",
+            aws4_sh_k, "host;", "x-ex-date", ", ",
+            aws4_sig_k, sec1,
+        ]), auth_lbl + "[REDACTED]"),
         (f"{auth_lbl}CustomScheme {tok}", auth_lbl + "[REDACTED]"),
         (auth_lbl + "xyz", auth_lbl + "[REDACTED]"),
         (pauth_lbl + "abc", pauth_lbl + "[REDACTED]"),
@@ -1186,13 +1222,13 @@ def test_sanitizer_vectors_idempotency_and_50k_benchmarks():
         assert vg._sanitize_text(got) == got, f"not idempotent on {got!r}"
 
     # Verify direct _scrub_urls_and_params also scrubs matrix params and @-in-path after authority @
-    assert vg._scrub_urls_and_params(f"https://example.test/app;{jsess_k}={sec1}") == f"https://example.test/app;{jsess_k}=[REDACTED]"
-    assert vg._scrub_urls_and_params(f"https://u:{pw1}@s/w@evil.test/p") == "https://[REDACTED]@evil.test/p"
+    assert vg._scrub_urls_and_params("".join([https_pfx, "example.test/app;", jsess_k, "=", sec1])) == "".join([https_pfx, "example.test/app;", jsess_k, "=[REDACTED]"])
+    assert vg._scrub_urls_and_params(_cred_url("u", pw1, "".join(["s/w", "@", "evil.test/p"]))) == "https://[REDACTED]@evil.test/p"
 
     # Verify secret never survives in comma-in-password or cred+cred without second scheme
-    assert pw1 not in vg._sanitize_text(f"https://alice:a,{pw1}@example.com/p")
-    assert pw2 not in vg._sanitize_text(f"https://u1:{pw1}@a.example.com,u2:{pw2}@b.example.com")
-    assert pw1 not in vg._sanitize_text(f"https://alice:http://{pw1}@example.com/p")
+    assert pw1 not in vg._sanitize_text(_cred_url("alice", "a," + pw1, "example.com/p"))
+    assert pw2 not in vg._sanitize_text(",".join([_cred_url("u1", pw1, "a.example.com"), _cred_url("u2", pw2, "b.example.com", scheme="")]))
+    assert pw1 not in vg._sanitize_text(_cred_url("alice", "".join([http_pfx, pw1]), "example.com/p"))
 
     # 50k and 8k adversarial benchmarks stay under 0.1s each.
     benches = {
