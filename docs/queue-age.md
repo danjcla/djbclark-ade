@@ -119,7 +119,7 @@ Scheduled (2026-12-17, operator `/steps`) by the job `com.djbclark.ade-queue-age
 `ade-job-run`. The job has no host filter: `ade-sched reconcile --yes` installs it on **every Mac and Linux host that runs reconcile from this
 repo** (a launchd agent on a Mac, a systemd user timer on Linux, NixOS included), and each host watches only its own local daemon. A host with
 no registered watcher falls back to `hermes-ping` for every new batch. The job log (`run.log`) is in `~/.local/state/djbclark-ade/queue-age-job/`,
-apart from the tool's own 0700 state directory `queue-age/`. Exit 1 (findings) is normal: a systemd unit reads `failed` after such a run (see
+apart from the tool's own 0700 state directory `queue-age/`. Exit 1 (findings) is normal. The job's `SuccessExitStatus` of 1 makes the systemd unit successful and the cron wrapper exit 0; exit 2 and 3 still fail. Launchd records the real exit code and does not mark the job failed (see
 scheduling.md). The send guard shim needs python3: the job hands it this interpreter's directory, `/run/current-system/sw/bin` and an absolute
 `ADE_PYTHON`, and if the guard cannot run (the shim file is missing from the checkout or from `--paseo-guard BIN`, no python3, or no `bin/ade-paseo-guard`) the notice goes to `hermes-ping`, never through an
 unguarded `paseo send` (unless `--paseo-guard ''` was given).

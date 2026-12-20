@@ -64,7 +64,7 @@ idle, so a lead host also sets `[sampling] idle_interval` and `active_interval` 
 
 `com.djbclark.ade-queue-age` (2026-12-17, Mac and Linux, operator `/steps`) runs `bin/ade-queue-age --notify` every 300 s
 through `ade-job-run`: it tells the registered watcher once about each new aged or held peer message on this host (else
-hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 means findings, not a failure; the exit codes are unchanged, so a systemd user unit shows `failed` (and journals `Failed with result 'exit-code'`) after every run that has findings, which is expected: nothing pages on a failed `--user` unit and the timer keeps firing. The job log is in `~/.local/state/djbclark-ade/queue-age-job/run.log`, apart from the tool's own 0700 state directory `queue-age/`. Installed on every Mac and Linux host that runs reconcile, by
+hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 means findings, not a failure. The plist sets `SuccessExitStatus` to 1, so the systemd unit stays successful and cron's wrapper exits 0; exit 2 and 3 still fail the unit. Launchd keeps the program's real exit code and does not mark an interval job failed (below). The job log is in `~/.local/state/djbclark-ade/queue-age-job/run.log`, apart from the tool's own 0700 state directory `queue-age/`. Installed on every Mac and Linux host that runs reconcile, by
 `ade-sched reconcile --yes` from `config/ade.toml [install.jobs]`; `--origin queue-age` is added once a fork build with
 `frdminc/paseo#35` runs.
 
@@ -489,8 +489,21 @@ value is never filled again. Any `__NAME__` or `@NAME@` left afterwards is **exi
 XML comments are stripped before parsing: no plist here now (acp-dispatch-reap's, rumination-watch's and zcode-key-auth's had one; all three were deleted 2026-11-06)
 would have `--` inside a comment, which XML forbids and Python's parser rejects while launchd accepts it.
 
-**ade-sched's own plist key.** `KillMode` (`control-group`, `mixed`, `process`, `none`) sets systemd's KillMode; launchd
+**ade-sched's own plist keys.** `KillMode` (`control-group`, `mixed`, `process`, `none`) sets systemd's KillMode; launchd
 has no such key, and ade-sched leaves it out of the launchd copy. The API takes `kill_mode=` too.
+
+`SuccessExitStatus` (one integer, or a non-empty array of integers, each 0..255, no repeats) lists exit codes that
+mean success in addition to 0. Checked-in jobs set it where the tool's own docs define that code as findings or another
+normal non-failure: `com.djbclark.ade-fleet-doctor` and `com.djbclark.ade-queue-age` use 1 for findings;
+`com.djbclark.ade-vm-reaper` uses 1 for a successful stop. systemd renders `SuccessExitStatus=` on the service (0 is
+omitted; it is already success), so the unit result is success while `ExecMainStatus` stays the real code. cron wraps
+the program in `/bin/sh -c` so those codes exit 0. The wrapper is the command `flock -n` runs, so a busy lock still
+exits 1. launchd: Apple's `launchd.plist(5)` has no such key. `KeepAlive`'s `SuccessfulExit` only decides whether a
+kept-alive job restarts. A `StartInterval` or calendar job stays loaded and runs again on its schedule; `launchctl`
+records `last exit code` and does not put the job in a failed state the way systemd does. ade-sched therefore drops
+the key from the launchd copy and does not rewrite the program, so that last exit code stays the program's. A code
+that is not listed (the doctor's exit 2, queue-age's 2 and 3, the reaper's 2 and 3) still fails the systemd unit and
+stays non-zero on cron.
 
 ## Detection (`--backend auto`)
 
@@ -543,6 +556,7 @@ prints the state.
 | `StandardOutPath` / `StandardErrorPath` | `StandardOutput=append:P` / `StandardError=append:P` (systemd 240+; 236-239 `file:`, which truncates; older: the journal, with a note); the parent dir is created | `>>P 2>&1`, or separate redirects; a missing one goes to `/dev/null` |
 | `Nice`, `LowPriorityIO`, `ProcessType=Background` | `Nice=` (Background without Nice: 10), `IOSchedulingClass=idle` | ignored, with a note |
 | (oneshot defaults) | `KillMode=process` (launchd leaves setsid-detached workers alive: bin/deadline's sweep starts them), `TimeoutStartSec=max(3 x StartInterval, 300 s)`; a calendar job: max(its shortest gap, capped at a day, 300 s) | — |
+| `SuccessExitStatus` (ade-sched key; dropped from the launchd copy) | `SuccessExitStatus=` for every code other than 0 | `/bin/sh -c` exits 0 for those codes; a busy `flock -n` stays 1 |
 | any other key | kept in the launchd copy; a note on systemd and cron | |
 
 Refused with exit 2 on every backend: a newline, CR or NUL in any argument, environment value, working directory or log

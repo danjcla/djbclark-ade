@@ -393,6 +393,76 @@ def test_kill_mode_defaults_to_process_for_a_oneshot():
     assert "KillMode" not in S.render_launchd(job(KillMode="process"))
 
 
+def _cron_command_line(block: str) -> str:
+    for line in block.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        return line.split(" ", 5)[5]
+    raise AssertionError(block)
+
+
+def test_success_exit_status_absent_leaves_every_backend_unchanged():
+    assert "SuccessExitStatus" not in S.render_systemd(job())[0]["t.job.service"]
+    assert "/bin/sh -c" not in S.render_cron(job(), home="/h")[0]
+    assert S.render_launchd(job(SuccessExitStatus=[1])) == S.render_launchd(job())
+
+
+def test_success_exit_status_systemd_cron_and_launchd():
+    j = job(SuccessExitStatus=[0, 1, 2])
+    svc = S.render_systemd(j)[0]["t.job.service"]
+    assert "SuccessExitStatus=1 2\n" in svc
+    assert "SuccessExitStatus=0" not in svc
+    assert "SuccessExitStatus" not in S.render_launchd(j)
+    rendered = S.render(j, "launchd", env={"HOME": "/h", "USER": "tester",
+                                           "ADE_SCHED_LAUNCH_AGENTS": "/tmp/agents-unused"})
+    assert rendered.notes and "not applied on launchd" in rendered.notes[0]
+    block, notes = S.render_cron(j, home="/h", flock="/usr/bin/flock")
+    assert any("SuccessExitStatus 1 2 is success on cron" in n for n in notes)
+    cmd = _cron_command_line(block)
+    assert cmd.index("flock") < cmd.index("/bin/sh")
+    assert '[ "$rc" -eq 1 ]' in cmd and '[ "$rc" -eq 2 ]' in cmd
+    bare = job(SuccessExitStatus=1)
+    assert "SuccessExitStatus=1\n" in S.render_systemd(bare)[0]["t.job.service"]
+    assert S.render(job(), "launchd", env={"HOME": "/h", "USER": "tester",
+                                            "ADE_SCHED_LAUNCH_AGENTS": "/tmp/agents-unused"}).notes == []
+
+
+def test_cron_wrapper_exits_zero_only_for_declared_codes():
+    def run(codes, status):
+        j = job(SuccessExitStatus=codes, ProgramArguments=["/bin/sh", "-c", f"exit {status}"])
+        cmd = _cron_command_line(S.render_cron(j, home="/h", flock=None)[0])
+        return subprocess.run(cmd, shell=True, executable="/bin/sh").returncode
+
+    assert run([1], 1) == 0
+    assert run([1], 0) == 0
+    assert run([1], 2) == 2
+    plain = _cron_command_line(S.render_cron(job(ProgramArguments=["/bin/sh", "-c", "exit 1"]), home="/h", flock=None)[0])
+    assert "/bin/sh -c" not in plain.split(" ", 1)[0] or "exit 1" in plain
+    assert subprocess.run(plain, shell=True, executable="/bin/sh").returncode == 1
+
+
+@pytest.mark.parametrize("bad", [True, [], [True], [-1], [256], ["1"], [1, 1], 1.5, None])
+def test_success_exit_status_rejects_bad_values(bad):
+    # from_dict, not job(): job() drops a None value before parsing.
+    d = {"Label": "t.job", "ProgramArguments": ["/bin/true"], "StartInterval": 300, "SuccessExitStatus": bad}
+    with pytest.raises(S.SchedError) as e:
+        S.Job.from_dict(d, ade="/")
+    assert e.value.code == 2
+
+
+@pytest.mark.parametrize("name", ["com.djbclark.ade-fleet-doctor", "com.djbclark.ade-queue-age",
+                                   "com.djbclark.ade-vm-reaper"])
+def test_findings_jobs_declare_exit_1_success(name, tmp_path):
+    j = S.Job.from_plist(REPO / "config/launchd" / f"{name}.plist", SUBST, ade=tmp_path)
+    assert j.success_exit_status == (1,)
+    svc = S.render_systemd(j)[0][f"{name}.service"]
+    assert "SuccessExitStatus=1\n" in svc
+    assert "SuccessExitStatus" not in S.render_launchd(j)
+    block, notes = S.render_cron(j, home="/h", flock=None)
+    assert '[ "$rc" -eq 1 ]' in block and '[ "$rc" -eq 2 ]' not in block
+    assert any("success on cron" in n for n in notes)
+
+
 def test_kill_mode_process_keeps_detached_children_on_the_deadline_plist(tmp_path):
     j = S.Job.from_plist(REPO / "config/launchd/com.djbclark.deadline-sweep.plist", {"__STATE__": "/s"}, ade=tmp_path)
     assert j.effective_kill_mode == "process"
