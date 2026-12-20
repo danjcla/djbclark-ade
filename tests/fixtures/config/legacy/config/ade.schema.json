@@ -34,6 +34,17 @@
       "type": "object",
       "description": "Projected from legacy config/routing.toml [hermes]."
     },
+    "messaging": {
+      "type": "object",
+      "description": "Per-daemon compatibility policy for ADE message senders.",
+      "properties": {
+        "system_origin_hosts": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        }
+      },
+      "additionalProperties": false
+    },
     "lead_launch": {
       "type": "object",
       "description": "How `ade-lead-of ensure` launches a repo lead as a top-level Paseo agent (operator 2026-12-13): provider, model, thinking, mode. Not a slice route: [routing].never_route keeps hermes out of workers.",

@@ -93,6 +93,29 @@ def rewrite_host_flag(args: list[str], endpoint: str | None) -> list[str]:
     return out
 
 
+def without_origin_flags(args: list[str]) -> list[str]:
+    """Strip send origin options while preserving prompt operands and the positional tail."""
+    import archived_send_gate as gate  # noqa: PLC0415
+
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            out.extend(args[i:])
+            break
+        if arg == "--origin":
+            i += 2 if i + 1 < len(args) and not args[i + 1].startswith("--") else 1
+            continue
+        if arg.startswith("--origin="):
+            i += 1
+            continue
+        end = i + (2 if arg in gate.VALUE_FLAGS or arg in {"--host", "--home", "--server"} or gate._takes_value(arg) else 1)
+        out.extend(args[i:end])
+        i = end
+    return out
+
+
 def is_shim(path) -> bool:
     """True for any copy of the shim (marker in its first lines, through symlinks), wherever it lives."""
     try:
@@ -372,35 +395,41 @@ def run(argv: list[str], env=None) -> int:
     if env is os.environ:
         os.environ.pop("ADE_ALLOW_VENICE", None)
         os.environ.pop("ADE_ALLOW_PEER_PERMIT", None)
-    # Fork 15+ system send origin (docs/uparrow-smoke.md, operator ruling 2026-12-18 "never press up-arrow"): a send with no sending
-    # agent, no explicit origin and no PASEO_SEND_ORIGIN gets the label `ade:cli` when the daemon says it takes one, so it queues,
-    # is never Stop-held and drains on idle. Any doubt (old daemon, probe failure) leaves the send exactly as it was. Never fatal.
-    # A send that already carries PASEO_SEND_ORIGIN (every migrated ADE sender) takes the same guarded path, so a daemon rolled back
-    # under a warm cache costs a retry, not a send. A resume of an archived agent never carries one: the preset is dropped.
+    # Evaluate the final route, including any rewrite made by the send guard.
     origin_env = None
     drop_origin = False
+    preset = bool(env.get("PASEO_SEND_ORIGIN"))
+    unmarked_args = without_origin_flags(args)
+    explicit = unmarked_args != args
     try:
-        if "--origin" not in args and not (env.get("PASEO_AGENT_ID") or "").strip():
-            o_idx, o_host = send_target_and_host(args)
-            if o_idx is not None:
-                import ade_send_origin as sorigin  # noqa: PLC0415
+        import archived_send_gate as gate  # noqa: PLC0415
 
-                preset = bool((env.get(sorigin.ENV_VAR) or "").strip())
-                if skip_origin:
-                    drop_origin = preset
-                    if preset:
-                        print(f"ade-paseo-guard: resuming an archived agent: dropping {sorigin.ENV_VAR} (a system origin never un-archives).",
-                              file=sys.stderr)
-                elif prompt_from_stream(args):
-                    pass  # a pipe or process substitution is read once: a retry could not resend it, so the send is never marked here
-                elif preset:
-                    origin_env = dict(env)
-                else:
-                    o_env = sorigin.origin_env("ade:cli", dict(env), paseo=real, host_args=["--host", o_host] if o_host else [])
-                    if o_env.get(sorigin.ENV_VAR):
-                        origin_env = o_env
-    except Exception:  # noqa: BLE001 - detection never breaks a send
+        route = gate.parse_paseo_command(args, shell=False)
+        if route.kind == "send" and route.verb_index is not None:
+            import ade_send_origin as sorigin  # noqa: PLC0415
+            o_env = dict(env)
+            if clear_host:
+                o_env.pop("PASEO_HOST", None)
+            hargs = ["--host", route.host] if route.host is not None else []
+            known_route = not route.alternate_home and route.server_id is None
+            if (explicit or preset) and (
+                skip_origin or not known_route or o_env.get(sorigin.ADE_SEND_ORIGIN_OFF) or not sorigin.clients_compatible(hargs, o_env)
+            ):
+                args = unmarked_args
+                drop_origin = preset
+                why = "resuming an archived agent" if skip_origin else "target host is not approved for system origins"
+                print(f"ade-paseo-guard: {why}; dropping PASEO_SEND_ORIGIN/--origin.", file=sys.stderr)
+            elif (known_route and not skip_origin and not explicit and (preset or route.target_index is not None)
+                  and not o_env.get("PASEO_AGENT_ID") and not prompt_from_stream(args)):
+                origin_env = o_env if preset else sorigin.origin_env("ade:cli", o_env, paseo=real, host_args=hargs)
+                if not origin_env.get(sorigin.ENV_VAR):
+                    origin_env = None
+    except Exception:  # noqa: BLE001 - continue without an origin if its approval cannot be checked
         origin_env = None
+        if explicit or preset:
+            args = unmarked_args
+            drop_origin = preset
+            print("ade-paseo-guard: system origin check failed; dropping PASEO_SEND_ORIGIN/--origin.", file=sys.stderr)
     sys.stdout.flush()
     sys.stderr.flush()
     try:

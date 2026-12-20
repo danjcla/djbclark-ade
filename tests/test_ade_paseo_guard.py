@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -1022,91 +1023,178 @@ def test_the_helper_never_puts_a_non_id_redirect_target_into_paseos_argv(sw, mon
 
 # --- Fork 15+ system send origin (docs/uparrow-smoke.md, 2026-12-18) -------------------------------------------------------
 
+@pytest.fixture(scope="module")
+def approved_shim(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("origin-policy")
+    agent_bin = checkout_copy(tmp_path, "checkout")
+    top = agent_bin.parents[1]
+    (top / "bin").unlink()
+    ignore_cache = shutil.ignore_patterns("__pycache__")
+    shutil.copytree(ROOT / "bin", top / "bin", ignore=ignore_cache)
+    shutil.copytree(ROOT / "claude" / "hooks", top / "claude" / "hooks", ignore=ignore_cache)
+    config = top / "config" / "ade.toml"
+    config.parent.mkdir()
+    host = socket.gethostname().split(".", 1)[0].lower()
+    config.write_text(f"[messaging]\nsystem_origin_hosts = {json.dumps([host])}")
+    return agent_bin / "paseo"
+
+
+@pytest.fixture
+def origin_sw(sw, approved_shim):
+    run = sw.run
+    sw.env.pop("PASEO_HOST", None)
+
+    def run_with_policy(*args, approved=True, **kwargs):
+        return run(*args, shim=approved_shim if approved else SHIM, **kwargs)
+
+    sw.run = run_with_policy
+    return sw
+
+
 def _send_origin_seen(sw):
     """The PASEO_SEND_ORIGIN each recorded real `send` call ran with."""
     recs = [json.loads(x) for x in sw.log.read_text().splitlines()]
     return [r["origin"] for r in recs if "send" in r["argv"] and r["argv"][:2] != ["agent", "inspect"]]
 
 
-def test_a_sourceless_send_gets_the_ade_cli_origin_when_the_daemon_takes_one(sw):
-    sw.live(**{A: False})
-    p = sw.run("send", "--json", "--no-wait", "--", A, "hello")
+def test_a_sourceless_send_gets_the_ade_cli_origin_when_the_daemon_takes_one(origin_sw):
+    origin_sw.live(**{A: False})
+    p = origin_sw.run("send", "--json", "--no-wait", "--", A, "hello")
     assert p.returncode == 0
-    assert _send_origin_seen(sw) == ["ade:cli"]
+    assert _send_origin_seen(origin_sw) == ["ade:cli"]
 
 
-def test_an_old_daemon_leaves_a_sourceless_send_exactly_as_it_was(sw):
-    sw.live(**{A: False})
-    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_ORIGIN_FEATURE": "0"})
+def test_a_daemon_with_the_feature_and_legacy_override_stays_unmarked_when_unapproved(origin_sw):
+    origin_sw.live(**{A: False})
+    p = origin_sw.run("send", "--json", "--no-wait", "--", A, "hello", approved=False, env={"ADE_SYSTEM_ORIGIN": "on"})
     assert p.returncode == 0
-    assert _send_origin_seen(sw) == [None]
+    assert _send_origin_seen(origin_sw) == [None]
+    assert ["daemon", "status", "--json"] not in origin_sw.calls()
 
 
-def test_a_send_from_an_agent_or_with_its_own_origin_is_not_relabelled(sw):
-    sw.live(**{A: False})
-    sw.run("send", "--json", "--no-wait", "--", A, "hello", env={guard.SENDER_ENV: B})
-    sw.run("send", "--origin", "mine", "--json", "--no-wait", "--", A, "hello")
-    sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"PASEO_SEND_ORIGIN": "ade:chosen"})
-    assert _send_origin_seen(sw) == [None, None, "ade:chosen"]
+def test_an_old_daemon_leaves_a_sourceless_send_exactly_as_it_was(origin_sw):
+    origin_sw.live(**{A: False})
+    p = origin_sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_ORIGIN_FEATURE": "0"})
+    assert p.returncode == 0
+    assert _send_origin_seen(origin_sw) == [None]
 
 
-def test_a_non_send_never_probes_the_daemon_for_an_origin(sw):
-    sw.live(**{A: False})
-    sw.run("ls", "--json")
-    assert sw.calls() == [["ls", "--json"]]
+def test_a_send_from_an_agent_or_with_its_own_origin_is_not_relabelled(origin_sw):
+    origin_sw.live(**{A: False})
+    origin_sw.run("send", "--json", "--no-wait", "--", A, "hello", env={guard.SENDER_ENV: B})
+    origin_sw.run("send", "--origin", "mine", "--json", "--no-wait", "--", A, "hello")
+    origin_sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"PASEO_SEND_ORIGIN": "ade:chosen"})
+    assert _send_origin_seen(origin_sw) == [None, None, "ade:chosen"]
 
 
-def test_a_marked_send_that_the_daemon_refuses_is_sent_again_unmarked_and_the_cache_is_dropped(sw):
-    sw.live(**{A: False})
-    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_ORIGIN_REJECT": "1"})
+@pytest.mark.parametrize("allowed", ["on", "off"])
+@pytest.mark.parametrize("flags, preset", [
+    ([], "ade:caller"),
+    (["--origin", "ade:explicit"], None),
+    (["--origin=ade:explicit"], "ade:caller"),
+])
+def test_caller_supplied_origins_require_client_approval(origin_sw, allowed, flags, preset):
+    env = {}
+    if preset:
+        env["PASEO_SEND_ORIGIN"] = preset
+    p = origin_sw.run("send", *flags, "--json", "--no-wait", "--", A, "--origin=literal-prompt", approved=allowed == "on", env=env)
     assert p.returncode == 0, p.stderr
-    assert _send_origin_seen(sw) == ["ade:cli", None]  # marked, refused ("with a system origin"), then unmarked
+    approved = allowed == "on"
+    assert origin_sw.sends() == [["send", *(flags if approved else []), "--json", "--no-wait", "--", A, "--origin=literal-prompt"]]
+    assert _send_origin_seen(origin_sw) == [preset if approved else None]
+    assert p.stderr.count("target host is not approved for system origins") == (0 if approved else 1)
+
+
+@pytest.mark.parametrize("flags", [["--origin", "ade:early"], ["--origin=ade:early"]])
+def test_origin_before_send_is_stripped_if_the_host_is_unapproved(origin_sw, flags):
+    p = origin_sw.run(*flags, "send", "--", A, "hello", approved=False)
+    assert p.returncode == 0, p.stderr
+    assert origin_sw.sends() == [["send", "--", A, "hello"]]
+    assert p.stderr.count("target host is not approved for system origins") == 1
+
+
+def test_system_origin_check_exception_strips_explicit_and_environment_origins(origin_sw, monkeypatch, capsys):
+    import ade_send_origin
+
+    def broken_check(*args):
+        raise RuntimeError("config check failed")
+
+    seen = []
+    mod = load_helper()
+    monkeypatch.setattr(guard, "guard", lambda target, **kw: guard.Decision(guard.PASS, target, "live"))
+    monkeypatch.setattr(ade_send_origin, "clients_compatible", broken_check)
+    monkeypatch.setattr(os, "execve", lambda real, argv, env: seen.append((argv, env)))
+    mod.run(["--origin", "ade:explicit", "send", "--", A, "hello"],
+            env={**origin_sw.env, "PASEO_SEND_ORIGIN": "ade:caller"})
+    [(argv, env)] = seen
+    assert argv[1:] == ["send", "--", A, "hello"]
+    assert "PASEO_SEND_ORIGIN" not in env
+    assert capsys.readouterr().err.count("system origin check failed") == 1
+
+
+def test_an_origin_shaped_prompt_operand_is_preserved(origin_sw):
+    p = origin_sw.run("send", "--prompt", "--origin=literal-prompt", "--", A, approved=False)
+    assert p.returncode == 0, p.stderr
+    assert origin_sw.sends() == [["send", "--prompt", "--origin=literal-prompt", "--", A]]
+
+
+def test_a_non_send_never_probes_the_daemon_for_an_origin(origin_sw):
+    origin_sw.live(**{A: False})
+    origin_sw.run("ls", "--json")
+    assert origin_sw.calls() == [["ls", "--json"]]
+
+
+def test_a_marked_send_that_the_daemon_refuses_is_sent_again_unmarked_and_the_cache_is_dropped(origin_sw):
+    origin_sw.live(**{A: False})
+    p = origin_sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_ORIGIN_REJECT": "1"})
+    assert p.returncode == 0, p.stderr
+    assert _send_origin_seen(origin_sw) == ["ade:cli", None]  # marked, refused ("with a system origin"), then unmarked
     assert "Update the Paseo host" not in p.stderr and "sending again without one" in p.stderr
-    state = Path(sw.env["ADE_STATE_DIR"]) / "send-origin" / "capability.json"
+    state = Path(origin_sw.env["ADE_STATE_DIR"]) / "send-origin" / "capability.json"
     assert not state.exists()
 
 
-def test_another_failure_of_a_marked_send_is_passed_through_not_retried(sw):
-    sw.live(**{A: False})
-    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_RC": "7"})
+def test_another_failure_of_a_marked_send_is_passed_through_not_retried(origin_sw):
+    origin_sw.live(**{A: False})
+    p = origin_sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_RC": "7"})
     assert p.returncode == 7
-    assert _send_origin_seen(sw) == ["ade:cli"]
+    assert _send_origin_seen(origin_sw) == ["ade:cli"]
 
 
-def test_a_send_that_resumes_an_archived_agent_is_never_marked(sw):
-    sw.live(**{A: True})  # archived
-    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={guard.ALLOW_ENV: A})
+def test_a_send_that_resumes_an_archived_agent_is_never_marked(origin_sw):
+    origin_sw.live(**{A: True})  # archived
+    p = origin_sw.run("send", "--json", "--no-wait", "--", A, "hello", env={guard.ALLOW_ENV: A})
     assert p.returncode == 0, p.stderr
-    assert _send_origin_seen(sw) == [None]
+    assert _send_origin_seen(origin_sw) == [None]
 
 
-def test_a_preset_origin_is_retried_unmarked_too(sw):
+def test_a_preset_origin_is_retried_unmarked_too(origin_sw):
     """Round 2 L1: every migrated sender carries PASEO_SEND_ORIGIN already; a rolled-back daemon must not cost it a send."""
-    sw.live(**{A: False})
-    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"PASEO_SEND_ORIGIN": "ade:tool", "FAKE_ORIGIN_REJECT": "1"})
+    origin_sw.live(**{A: False})
+    p = origin_sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"PASEO_SEND_ORIGIN": "ade:tool", "FAKE_ORIGIN_REJECT": "1"})
     assert p.returncode == 0, p.stderr
-    assert _send_origin_seen(sw) == ["ade:tool", None]
+    assert _send_origin_seen(origin_sw) == ["ade:tool", None]
 
 
-def test_an_archived_resume_drops_a_preset_origin(sw):
+def test_an_archived_resume_drops_a_preset_origin(origin_sw):
     """Round 2 L2: a system origin never un-archives, so a preset one must not ride along on a resume."""
-    sw.live(**{A: True})
-    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={guard.ALLOW_ENV: A, "PASEO_SEND_ORIGIN": "ade:tool"})
+    origin_sw.live(**{A: True})
+    p = origin_sw.run("send", "--json", "--no-wait", "--", A, "hello", env={guard.ALLOW_ENV: A, "PASEO_SEND_ORIGIN": "ade:tool"})
     assert p.returncode == 0, p.stderr
-    assert _send_origin_seen(sw) == [None]
+    assert _send_origin_seen(origin_sw) == [None]
     assert "dropping PASEO_SEND_ORIGIN" in p.stderr
 
 
-def test_a_marked_send_killed_by_a_signal_exits_as_a_shell_shows_it(sw):
-    sw.live(**{A: False})
-    p = sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_SELF_KILL": "1"})
+def test_a_marked_send_killed_by_a_signal_exits_as_a_shell_shows_it(origin_sw):
+    origin_sw.live(**{A: False})
+    p = origin_sw.run("send", "--json", "--no-wait", "--", A, "hello", env={"FAKE_SELF_KILL": "1"})
     assert p.returncode == 143  # 128 + SIGTERM, not a negative code wrapped to 241
 
 
-def test_a_prompt_read_from_a_stream_is_never_marked(sw):
-    sw.live(**{A: False})
-    sw.run("send", "--json", "--no-wait", "--prompt-file", "/dev/null", "--", A)
-    assert _send_origin_seen(sw) == [None]
+def test_a_prompt_read_from_a_stream_is_never_marked(origin_sw):
+    origin_sw.live(**{A: False})
+    origin_sw.run("send", "--json", "--no-wait", "--prompt-file", "/dev/null", "--", A)
+    assert _send_origin_seen(origin_sw) == [None]
 
 
 def _load_shim_module():

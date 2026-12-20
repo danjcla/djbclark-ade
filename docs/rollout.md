@@ -5,6 +5,25 @@ Created 2026-12-05 (operator request relayed by the Paseo fork-10 lead). The gen
 project. The lessons behind every rule are in
 [skills/rollout/references/lessons.md](../skills/rollout/references/lessons.md).
 
+## Fork 15 client compatibility
+
+Upgrade or verify every desktop, mobile, and web client that connects to a
+host's Paseo daemon before any Fork 15 rollout that can emit
+`sender.kind="system"`. Confirm each client's queue validator accepts that
+sender kind. Keep the host off `[messaging].system_origin_hosts` in
+`config/ade.toml` until the check passes. This allowlist gates ADE's
+injection of an origin. The ADE shim separately filters caller-supplied origins
+on unapproved sends routed through it. Keep producers that send explicit
+origins directly to Paseo disabled until client compatibility is verified. Run
+the per-host smoke after enabling the host. A skipped case `c` fails the rollout
+check. See [the smoke test and host selectors](uparrow-smoke.md).
+
+On 2026-12-19, synthetic queue frames confirmed that Fork 13 R5
+(`0e08c30960a671de3b342f531558a1850dc20d92`) rejects `sender.kind="system"` in
+the queue snapshot, catch-up delta, live update, and withdraw response. Fork main
+(`5f9ba116f7f973048fc841cbbd0cc38c892c2e3e`) accepts those frames. Legacy sender
+controls passed on both commits.
+
 ## A. Where the file lives
 
 One canonical name: **`.ade/rollout.toml`** at the root of the project's own repository, on the revision being
