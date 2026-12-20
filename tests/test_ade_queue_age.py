@@ -133,15 +133,21 @@ def test_held_idle_is_an_alert_with_no_grace():
 
 @pytest.mark.parametrize("status,kind,snippet", [
     ("idle", "held-idle", "ALERT: a held item on an idle agent"),
+    ("Idle", "held-idle", "ALERT: a held item on an idle agent"),
     ("closed", "held-closed", "closed and needs reopening"),
     (" closed ", "held-closed", "closed and needs reopening"),
     ("error", "held-error", "status is error"),
-    ("initializing", "held-initializing", "still initializing"),
+    # Readiness is present and not busy, so a stale initializing word is the up-arrow alert.
+    ("initializing", "held-idle", "ALERT: a held item on an idle agent"),
     ("not-a-status", "held-other", "the target status is not-a-status"),
     ("", "held-other", "the target status is missing"),
 ])
 def test_held_kind_follows_target_status(status, kind, snippet):
-    """Issue #1764: a held item follows the target's paseo ls status. Only idle is the up-arrow ALERT."""
+    """Issue #1764: a held item follows the target's paseo ls status, stripped and lowercased.
+
+    With readiness present and not busy, idle and a stale initializing word are the up-arrow ALERT.
+    closed and error stay warn. A missing or unknown word is held-other.
+    """
     f = Fake({"local": world([item(age=5, held=True, sender="user")], readiness(), status=status)})
     code, doc = kinds(f)
     assert code == 1
@@ -170,6 +176,31 @@ def test_closed_without_readiness_still_follows_ls_status():
 def test_closed_agent_that_is_running_is_not_held_closed():
     f = Fake({"local": world([item(age=10, held=True, cls=1)], readiness(running=True), status="closed")})
     assert kinds(f)[0] == 0
+
+
+def test_stale_ls_running_with_idle_readiness_is_held_idle():
+    """A `paseo ls` word of running is older than the queue read. Readiness that says not busy wins."""
+    f = Fake({"local": world([item(age=5, held=True)], readiness(), status="running")})
+    code, doc = kinds(f)
+    assert code == 1
+    x = doc["findings"][0]
+    assert x["kind"] == "held-idle"
+    assert x["severity"] == "alert"
+    assert x["advice"].startswith("ALERT: a held item on an idle agent")
+
+
+def test_capitalized_idle_is_held_idle():
+    f = Fake({"local": world([item(age=5, held=True)], readiness(), status="Idle")})
+    x = kinds(f)[1]["findings"][0]
+    assert x["kind"] == "held-idle" and x["severity"] == "alert"
+
+
+def test_initializing_without_readiness_stays_held_initializing():
+    f = Fake({"local": world([item(age=5, held=True)], None, status="initializing")})
+    x = kinds(f)[1]["findings"][0]
+    assert x["kind"] == "held-initializing"
+    assert x["severity"] == "warn"
+    assert "still initializing" in x["advice"]
 
 
 def test_other_kinds_are_warnings_not_alerts():
@@ -570,7 +601,8 @@ def test_kind_change_within_the_cooldown_is_held_back(tmp_path):
     code, out, _ = run_main(f, "--notify", state=st, now=NOW + 300)
     assert code == 1 and len(f.sends()) == 1 and "notified" not in out
     saved = json.loads(st.read_text())
-    assert set(saved["notified"]) == {"local|a1|i1"} and saved["notified"]["local|a1|i1"] == "2026-12-17T16:00:00Z"
+    assert set(saved["notified"]) == {"local|a1|i1"}
+    assert saved["notified"]["local|a1|i1"] == {"at": "2026-12-17T16:00:00Z", "severity": "alert"}
     assert saved["seen"] == {}  # the flip is deferred, not marked seen: it is reported when the cooldown ends
 
 
@@ -585,7 +617,22 @@ def test_deferred_kind_change_is_notified_once_the_cooldown_ends(tmp_path):
     assert len(f.sends()) == 2 and "[stuck-idle]" in f.sends()[1][8]
     run_main(f, "--notify", state=st, now=NOW + 3900)
     assert len(f.sends()) == 2  # same kind, same item: the plain dedup still holds
-    assert json.loads(st.read_text())["notified"]["local|a1|i1"] == "2026-12-17T17:00:00Z"
+    assert json.loads(st.read_text())["notified"]["local|a1|i1"] == {
+        "at": "2026-12-17T17:00:00Z", "severity": "warn"}
+
+
+def test_warn_then_alert_is_sent_during_the_cooldown(tmp_path):
+    """A higher severity than the one last sent for that item goes out at once."""
+    f = Fake({"local": world([item(iid="i1", age=5, held=True)], readiness(), status="closed")}, load_watch=WATCHER)
+    st = tmp_path / "seen.json"
+    run_main(f, "--notify", state=st)
+    assert len(f.sends()) == 1
+    assert "[held-closed]" in f.sends()[0][8] and "ALERT" not in f.sends()[0][8]
+    f.hosts["local"] = world([item(iid="i1", age=5, held=True)], readiness(), status="idle")
+    run_main(f, "--notify", state=st, now=NOW + 300)
+    assert len(f.sends()) == 2
+    assert "ALERT [held-idle]" in f.sends()[1][8]
+    assert json.loads(st.read_text())["notified"]["local|a1|i1"]["severity"] == "alert"
 
 
 def test_flapping_item_notifies_at_most_once_per_cooldown(tmp_path):

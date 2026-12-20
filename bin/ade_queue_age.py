@@ -7,20 +7,23 @@ clicks anything. The only things it ever writes are its own dedup state (`--noti
 one batched notice to the standing watcher (or `hermes-ping`).
 
 Finding kinds (one per queued item, stable key = host + agent id + item id):
-  held-idle     item held=true, agent not running or compacting, paseo ls status idle. ALERT: under the "never press
-                up-arrow" policy (Paseo Fork 15+, operator ruling 2026-12-18) an idle agent always auto-drains, so any one
-                is a bug; --grace (default 0 s) only widens the window for a daemon you know is old (60 reproduces the
-                pre-Fork-15 behaviour). No other status uses this kind.
+  held-idle     item held=true, agent not running or compacting, and the paseo ls status is idle, or the queue
+                readiness is present and says not busy while ls still says running or initializing (that word can be
+                older than the queue read). ALERT: under the "never press up-arrow" policy (Paseo Fork 15+, operator
+                ruling 2026-12-18) an idle agent always auto-drains, so any one is a bug; --grace (default 0 s) only
+                widens the window for a daemon you know is old (60 reproduces the pre-Fork-15 behaviour).
   held-closed   same shape, status closed. warn: a closed agent does not drain until it is reopened, so this is expected,
                 not an up-arrow. Notified once per item under the same dedup and --renotify-after rules.
   held-error    status error. warn: the item stays held until the error is cleared. Not an up-arrow, so not an ALERT.
-  held-initializing  status initializing. warn: still starting; a held item is expected until the agent is idle.
-  held-other    any other non-busy status (missing, unknown, or running while the queue says the turn is not running).
-                warn, and the notice names the status. Never called held-idle.
+  held-initializing  status initializing and the queue has no readiness object. warn: still starting. When readiness
+                is present and says not busy, a stale initializing word is held-idle instead.
+  held-other    a non-busy status that is missing or unknown. warn, and the notice names the cleaned status.
+                Never used for running or initializing when readiness says the agent is not busy.
   stuck-idle    item not held, agent idle with no pending permission, older than --stuck-after (default 120 s)
   aged-running  agent running (or compacting), item older than its delivery-class budget
                 (class 0 30 s, 1 120 s, 2 300 s, 3 or none 1800 s)
-`--notify` notifies the same item at most once per --renotify-after (default 3600 s), whatever its kind.
+`--notify` notifies the same item at most once per --renotify-after (default 3600 s), whatever its kind,
+except that a higher severity than the one last sent for that item (warn becoming alert) is sent at once.
 
 Exit 0 no findings, 1 findings, 2 usage or runtime error (any uncaught exception too), 3 no host reachable.
 
@@ -227,9 +230,10 @@ def host_args(host: str) -> list[str]:
     return [] if host == LOCAL else ["--host", host]
 
 
-# Held items on a non-busy agent, by `paseo ls` status. Only `idle` is the up-arrow ALERT.
+# Held items on a non-busy agent, by `paseo ls` status. Only `idle` is the up-arrow ALERT in this map.
 # The set of real statuses matches bin/pi_defaults.py: initializing, idle, running, error, closed.
-# `running` is busy when the queue agrees, so it is not in this map; a disagreement is held-other.
+# `running` is busy when the queue agrees. When readiness is present and says not busy, a stale
+# `running` or `initializing` word is held-idle instead of this map (the list is older than the queue read).
 HELD_KIND_BY_STATUS = {
     "idle": "held-idle",
     "closed": "held-closed",
@@ -262,9 +266,11 @@ def classify_item(item: dict, readiness: Optional[dict], agent_status: str, now:
                   ) -> tuple[Optional[str], float, Optional[int], Optional[str]]:
     """Return (kind, age_s, delivery_class, age_from) for one queue item. Pure.
 
-    `agent_status` is the stripped `paseo ls` status. A held item on a non-busy agent is classified by that
-    word: only `idle` is `held-idle`. `closed`, `error` and `initializing` are their own warn kinds; anything
-    else is `held-other`.
+    `agent_status` is the stripped, lowercased `paseo ls` status. A held item on a non-busy agent is classified
+    by that word. When `readiness` is present and says the agent is not busy, `running` and `initializing` are
+    `held-idle`: the list snapshot can be stale, and readiness wins. Otherwise only `idle` is `held-idle`.
+    `closed`, `error` and (with no readiness) `initializing` keep their warn kinds. A missing or unknown word
+    is `held-other`.
     """
     state = item.get("state")
     age_from = None
@@ -300,6 +306,10 @@ def classify_item(item: dict, readiness: Optional[dict], agent_status: str, now:
     if held:
         if th.grace_s > 0 and age <= th.grace_s:
             return None, age, cls, age_from
+        # Readiness is the queue read, which is newer than the one `paseo ls` snapshot. A stale
+        # `running` or `initializing` must not hide the up-arrow alert as held-other or held-initializing.
+        if readiness is not None and agent_status in ("running", "initializing"):
+            return "held-idle", age, cls, age_from
         return HELD_KIND_BY_STATUS.get(agent_status, "held-other"), age, cls, age_from
     if perms == 0 and age > th.stuck_after_s:
         return "stuck-idle", age, cls, age_from
@@ -313,7 +323,7 @@ def make_findings(host: str, agent: dict, queue: dict, now: float, th: Threshold
         return [], 0
     readiness = queue.get("readiness") if isinstance(queue.get("readiness"), dict) else None
     raw_status = agent.get("status")
-    agent_status = raw_status.strip() if isinstance(raw_status, str) else ""
+    agent_status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
     agent_id = safe_id(agent.get("id") or queue.get("agentId"))
     out: list[Finding] = []
     items = [item for item in items if isinstance(item, dict)]
@@ -407,8 +417,9 @@ def _one_line(text: str, limit: int = 120) -> str:
 # ---------------------------------------------------------------- dedup state
 
 def load_state(path: Path) -> tuple[dict, dict, bool]:
-    """Return ({dedup_key: first_seen_iso}, {item_key: last_notified_iso}, ok). A missing file is fine; a corrupt one is
-    ok=False and reads empty. A file without `notified` (written before the cooldown existed) reads an empty cooldown map."""
+    """Return ({dedup_key: first_seen_iso}, {item_key: cooldown entry}, ok). A missing file is fine; a corrupt one is
+    ok=False and reads empty. A file without `notified` (written before the cooldown existed) reads an empty cooldown map.
+    A cooldown entry is {"at", "severity"} or, from an older file, a bare ISO timestamp."""
     try:
         raw = path.read_text()
     except FileNotFoundError:
@@ -483,6 +494,24 @@ def update_seen(seen: dict, findings: list[Finding], reports: list[HostReport], 
     return nxt, new
 
 
+def _notified_parts(value: object) -> tuple[Optional[str], Optional[str]]:
+    """(iso timestamp, severity) of one cooldown entry.
+
+    A current entry is {"at": iso, "severity": "warn"|"alert"}. A file written before severity was stored
+    holds a bare ISO string: it keeps the cooldown and has no severity to compare, so it cannot escalate.
+    """
+    if isinstance(value, str):
+        return value, None
+    if isinstance(value, dict):
+        at = value.get("at")
+        sev = value.get("severity")
+        return (at if isinstance(at, str) else None, sev if sev in ("warn", "alert") else None)
+    return None, None
+
+
+_SEVERITY_RANK = {"warn": 0, "alert": 1}
+
+
 def apply_cooldown(new: list[Finding], nxt: dict, notified: dict, now_iso: str, renotify_after_s: float
                    ) -> tuple[list[Finding], list[Finding], dict]:
     """Per-item cooldown: the same item (host|agent|item, whatever its kind) is notified at most once per `renotify_after_s`.
@@ -490,13 +519,16 @@ def apply_cooldown(new: list[Finding], nxt: dict, notified: dict, now_iso: str, 
     `new` are the findings `update_seen` called new. Returns (to_send, held_back, nxt): a held-back finding is dropped from
     `nxt` again, so it is not marked seen: when the cooldown ends it is new again and is notified if it still exists, which
     means a kind flip that persists is reported late, never lost. A self notice is never notified, so it never waits.
-    `renotify_after_s` 0 turns the cooldown off."""
+    A finding whose severity is higher than the severity last sent for that item is not held back: a warn that becomes
+    an alert goes out at once. `renotify_after_s` 0 turns the cooldown off."""
     now = parse_ts(now_iso)
     to_send: list[Finding] = []
     held: list[Finding] = []
     for f in new:
-        last = parse_ts(notified.get(f.key))
-        if (not f.self_notice and renotify_after_s > 0 and now is not None and last is not None
+        last_at, last_sev = _notified_parts(notified.get(f.key))
+        last = parse_ts(last_at)
+        escalated = last_sev is not None and _SEVERITY_RANK[f.severity] > _SEVERITY_RANK[last_sev]
+        if (not escalated and not f.self_notice and renotify_after_s > 0 and now is not None and last is not None
                 and 0 <= now - last < renotify_after_s):
             held.append(f)
         else:
@@ -508,11 +540,18 @@ def apply_cooldown(new: list[Finding], nxt: dict, notified: dict, now_iso: str, 
 
 
 def update_notified(notified: dict, sent: list[Finding], now_iso: str) -> dict:
-    """The cooldown map after a send: stamps the items just notified and drops entries older than STALE_KEY_DAYS."""
-    out = {k: v for k, v in notified.items() if not _stale(v, now_iso)}
+    """The cooldown map after a send: stamps the items just notified and drops entries older than STALE_KEY_DAYS.
+
+    Each stamp is {"at": iso, "severity": "warn"|"alert"} so a later scan can tell a warn from an alert.
+    """
+    out = {}
+    for k, v in notified.items():
+        at, _sev = _notified_parts(v)
+        if not _stale(at, now_iso):
+            out[k] = v
     for f in sent:
         if not f.self_notice:
-            out[f.key] = now_iso
+            out[f.key] = {"at": now_iso, "severity": f.severity}
     return out
 
 
