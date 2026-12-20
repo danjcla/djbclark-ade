@@ -35,6 +35,9 @@ from ade_send_origin import origin_env_for_argv
 import ade_lead_succession as succession
 import ade_send_guard
 import ade_ws_names as ws_names
+from ade_venice_guard import check_venice_launch, is_dann_agent
+import pi_defaults
+import route_agent as router
 from ade_paseo_client import DaemonError, PaseoClient, resolve_paseo_home, snapshot_to_inspect_dict
 from paseo_identity import PaseoIdentityAmbiguousError, resolve_paseo_agent_id
 
@@ -1818,6 +1821,103 @@ def transfer_rebind(args, client, caller):
     return result
 
 
+LOOSE_COMMAND = re.compile(r"^[/\$]loose(?=\s|$)", re.IGNORECASE)
+QUOTA_KIND = "bulk"
+
+
+def quota_pool(provider, model):
+    provider_part, _, summary_model = (provider or "").partition("/")
+    provider, model = provider_part, model or summary_model
+    namespace = model.partition("/")[0].lower()
+    if provider in {"pi", "opencode"} and namespace in router.pi_account_providers():
+        service, account = router.pi_account_providers()[namespace]
+        return service, account, namespace
+    service = router.dispatch_service_name(provider, model)
+    if service in router.PI_ACCOUNT_POOLS or (provider == "opencode" and service == "opencode-go"):
+        return "", None, ""
+    return service, None, service
+
+
+def sweep_model(info):
+    model = snapshot_to_inspect_dict(info)["Model"] or ""
+    if model == "-":
+        model = (info.get("provider") or "").partition("/")[2]
+    return model if isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/+@-]*", model) else ""
+
+
+def quota_reason(provider, model, quota, latches, *, repo=None, error=None):
+    service, account, key = quota_pool(provider, model)
+    if not key:
+        return "quota-unknown"
+    if service in latches or key in latches:
+        return "latched"
+    if reason := pi_defaults.classify_cap(error, model):
+        return reason
+    info = quota.get(service) or quota.get(router.PI_ACCOUNT_POOLS.get(service)) or {}
+    if account is not None:
+        info = (info.get("pi_account_readings") or {}).get(account, {})
+    age = router._clean_age(info.get("age_s"))
+    left = router._pct(info.get("remaining"))
+    if age is None or age > router.STALE_SOFT or left is None:
+        return "quota-unknown"
+    if left == 0:
+        return "exhausted"
+    if service.startswith("claude") and "fable" in model.lower():
+        cap = router._pct((info.get("sublimits") or {}).get("fable"))
+        cap_age = router._clean_age((info.get("sublimit_ages") or {}).get("fable"))
+        if cap is None or cap_age is None or cap_age > router.STALE_SOFT:
+            return "quota-unknown"
+        left = min(left, cap)
+        if left == 0:
+            return "exhausted"
+    if router.plenty_remaining(info) is None:
+        return "quota-unknown"
+    scope = router.REPO_SCOPED.get(service)
+    floor = max(15.0, info.get("floor_percent") or 0, scope.min_headroom if scope else 0)
+    svc = router.BY_NAME.get(service)
+    if left < floor or (svc and not router.pool_fits(
+            svc, QUOTA_KIND, dict(info, remaining=left), min_headroom=floor, repo=repo)):
+        return "below-floor"
+    return "healthy"
+
+
+def choose_sweep_model(model, catalog, quota, latches, repo, role):
+    _, _, current = quota_pool("pi", model)
+    blocked = latches | {current}
+    available = {candidate for candidate in catalog
+                 if isinstance(candidate, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/+@-]*", candidate)
+                 and "/" in candidate
+                 and not candidate.lower().startswith(("openai/", "antigravity/"))
+                 and check_venice_launch("pi", candidate)[0]
+                 and quota_reason("pi", candidate, quota, blocked, repo=repo) == "healthy"}
+    unaccepted = router.pi_unaccepted_services(role=role)
+    disabled = router.operator_disabled()
+    service, account, _ = quota_pool("pi", model)
+    if account is not None and service not in unaccepted | disabled:
+        same = []
+        for candidate in sorted(available):
+            other, other_account, _ = quota_pool("pi", candidate)
+            if (other != service or other_account == account
+                    or candidate.partition("/")[2] != model.partition("/")[2]):
+                continue
+            info = quota.get(service) or quota.get(router.PI_ACCOUNT_POOLS[service]) or {}
+            reading = info["pi_account_readings"][other_account]
+            if (not reading.get("requires_operator_approval")
+                    and not router.candidate_block(router.BY_NAME[service], {service: reading}, repo,
+                                                 pi_unaccepted=unaccepted, role=role)):
+                same.append((reading["remaining"], candidate))
+        if same:
+            return max(same)[1]
+    result = pi_defaults.choose(QUOTA_KIND, sorted(available), quota=quota, excluded=latches,
+                                repo=repo, scope_repo=repo, role=role)
+    return result.get("model_id")
+
+
+def agent_error_digest(info):
+    error = info.get("lastError")
+    return message_digest(error) if isinstance(error, str) else None
+
+
 class Monitor:
     def __init__(self, args, client, caller, *, clock=time.monotonic, sleep=time.sleep, server=None):
         self.args = args
@@ -1838,6 +1938,135 @@ class Monitor:
         self.assignments = {}
         self.skipped = {}
         self._seeded = False
+
+        self.quota_checks = {}
+        self.quota_switches = []
+        self.closed_depleted = {}
+        self.switched_deliveries = {}
+
+    def quota_enabled(self):
+        return (getattr(self.args, "idle_only", False)
+                and not getattr(self.args, "no_quota_switch", False)
+                and LOOSE_COMMAND.match(self.args.message or ""))
+
+    def host_quota(self):
+        # The remote endpoint provides daemon RPC only. Its account quota and
+        # latch file cannot be inferred from this machine's readings.
+        return {} if self.remote else router.load_snapshot(bypass_memo=True)[0]
+
+    def model_command(self, *args):
+        argv = [str(Path(__file__).with_name("paseo-set-model")), *args]
+        if self.remote:
+            argv.extend(("--host", self.client.endpoint))
+        return subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=15, check=False)
+
+    def quota_prepare(self, target, info, *, dry_run=False, failed=None):
+        labels = _row_labels(info)
+        cwd = info.get("cwd")
+        if is_dann_agent(labels=labels, cwds=(cwd,) if not self.remote else (),
+                         host="?" if self.remote else None)[0]:
+            self.quota_checks[target] = {"id": target, "reason": "Dann runs its own sweeps"}
+            return False, None
+        model, provider = sweep_model(info), info.get("provider", "")
+        repo = router.repo_of(cwd) if not self.remote and cwd else None
+        role = "techno-euphora-lead" if repo == "techno-euphora" else labels.get("ade.role")
+        quota = self.host_quota()
+        latches = set() if self.remote else router.pi_blocked_services()
+        reason = ("host-quota-latch-unverified" if self.remote else
+                  quota_reason(provider, model, quota, latches, repo=repo, error=info.get("lastError")))
+        check = {"id": target, "pool": quota_pool(provider, model)[2], "reason": reason}
+        self.quota_checks[target] = check
+        if reason == "healthy" and failed is None:
+            return True, None
+        if reason in {"quota-unknown", "host-quota-latch-unverified"}:
+            return False, None
+        if provider != "pi":
+            check["outcome"] = "native-provider: see docs/quota-recovery.md rung 1 or self-handoff"
+            return False, None
+        try:
+            catalog = [row.get("id") for row in self.client.list_models("pi") if isinstance(row, dict)]
+            replacement = choose_sweep_model(model, catalog, quota, latches | {failed} if failed else latches, repo, role)
+        except (DaemonError, OSError, ValueError):
+            replacement = None
+        if not replacement:
+            check["outcome"] = "no eligible replacement"
+            return False, None
+        if dry_run:
+            check["planned_model"] = replacement
+            return False, None
+        fresh, _, _ = self._final_eligibility_check(
+            target, self.args.non_worker, allow_error=failed is not None)
+        if (fresh is None or fresh.get("provider") != provider or sweep_model(fresh) != model
+                or quota_reason("pi", replacement, quota, router.pi_blocked_services(), repo=repo) != "healthy"):
+            check["outcome"] = "eligibility changed before switch"
+            return False, None
+        event = {"id": target, "host": local_host_name(), "from": model,
+                 "to": replacement, "reason": reason, "readback_ok": False}
+        self.quota_switches.append(event)
+        try:
+            result = self.model_command("set", target, replacement,
+                                        "--require-quiescent" if failed else "--require-idle")
+            readback = self.model_command("get", target, "--json")
+            view = json.loads(readback.stdout) if readback.returncode == 0 else {}
+            event["readback_ok"] = (isinstance(view, dict) and view.get("id") == target
+                                    and view.get("provider") == "pi" and view.get("model") == replacement
+                                    and view.get("archived") is False)
+            if result.returncode == 0 and event["readback_ok"]:
+                return True, replacement
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        check["outcome"] = "switch failed or readback did not match"
+        return False, None
+
+    def retry_quota_cap(self, delivery):
+        record = self.switched_deliveries.get(delivery.message_id)
+        if record is None or self.remote:
+            return
+        model, retry, prior_error = record
+        target = delivery.target
+        if self.snapshot.status(target) != "error":
+            return
+        info, _, _ = self._final_eligibility_check(target, self.args.non_worker, allow_error=True)
+        if (info is None or sweep_model(info) != model
+                or agent_error_digest(info) == prior_error):
+            return
+        try:
+            outcome = pi_defaults.latch_from_snapshot(info, target, dry_run=False)
+        except (OSError, ValueError):
+            self.quota_checks[target]["outcome"] = "confirmed cap but latch write failed"
+            del self.switched_deliveries[delivery.message_id]
+            return
+        if outcome["outcome"] != "latched":
+            return
+        del self.switched_deliveries[delivery.message_id]
+        delivery.status = "quota-cap"
+        if retry:
+            self.quota_checks[target]["outcome"] = "fallback also capped and latched"
+            return
+        ready, replacement = self.quota_prepare(target, info, failed=outcome["service"])
+        if not ready:
+            return
+        fresh, _, _ = self._final_eligibility_check(target, self.args.non_worker, allow_error=True)
+        if fresh is None or sweep_model(fresh) != replacement:
+            return
+        message_id = str(uuid.uuid4())
+        prompt = self.prompt(delivery.covered, message_id)
+        status = queue_message(self.client, target, prompt, self.env)
+        self.deliveries.append(Delivery(target, delivery.covered, message_id, status))
+        if status in {"queued", "sent", "completed"}:
+            self.switched_deliveries[message_id] = (replacement, True, agent_error_digest(fresh))
+
+    def inspect_closed_quota(self, target, row, quota):
+        if self.remote or broadcast_exclusion_reason(target, row, self.assignments, self.args.non_worker):
+            return
+        model = sweep_model(row)
+        reason = quota_reason(row.get("provider", ""), model, quota, router.pi_blocked_services(),
+                              error=row.get("lastError"))
+        if reason not in {"healthy", "quota-unknown"}:
+            self.closed_depleted[target] = {
+                "agent": self.snapshot.describe(target),
+                "pool": quota_pool(row.get("provider", ""), model)[2], "reason": reason,
+            }
 
     def _mode_name(self):
         return "quiet" if self.args.quiet else ("idle" if getattr(self.args, "idle_only", False) else "broadcast")
@@ -1951,6 +2180,11 @@ class Monitor:
                         for ident in delivery.covered:
                             if ident != caller and (not scoped or ident in scope):
                                 self.required.add(ident)
+                closed = {ident for ident in scope if ident != caller and self.snapshot.status(ident) == "closed"}
+                if closed and self.quota_enabled() and not self.remote:
+                    quota = self.host_quota()
+                    for ident in sorted(closed):
+                        self.inspect_closed_quota(ident, self.snapshot.agents[ident], quota)
                 for ident in sorted(scope):
                     if ident == caller or ident not in self.snapshot.agents:
                         continue
@@ -2070,7 +2304,7 @@ class Monitor:
         else:
             self.groups.pop(target, None)
 
-    def _final_eligibility_check(self, target, non_worker, *, allow_running=False):
+    def _final_eligibility_check(self, target, non_worker, *, allow_running=False, allow_error=False):
         """Run fresh send-guard, inspect, worker, and permission checks before mutating/sending."""
         try:
             location = {"remote_host": self.client.endpoint} if self.remote else {}
@@ -2090,6 +2324,8 @@ class Monitor:
             if reason:
                 return None, reason, fresh_status
             allowed_statuses = {"idle", "running"} if allow_running else {"idle"}
+            if allow_error:
+                allowed_statuses.add("error")
             if (agent_id(info.get("id")) != target or not local_row(info, self.server)
                     or info.get("archivedAt") is not None or fresh_status not in allowed_statuses
                     or info.get("pendingPermissions") != []
@@ -2102,9 +2338,13 @@ class Monitor:
             return None, "Paseo or ownership data unavailable during final send check", None
 
     def deliver(self):
-        for delivery in self.deliveries:
-            if delivery.status != "acknowledged" and self.check_ack(delivery):
+        for delivery in list(self.deliveries):
+            if delivery.status in {"acknowledged", "quota-cap"}:
+                continue
+            if self.check_ack(delivery):
                 delivery.status = "acknowledged"
+            elif self.quota_enabled():
+                self.retry_quota_cap(delivery)
 
         acknowledged = self.acknowledged()
         attempted = defaultdict(set)
@@ -2142,6 +2382,18 @@ class Monitor:
                 else:
                     self.blocked[target] = fail_reason
                 continue
+            replacement = None
+            if self.quota_enabled():
+                before = sweep_model(info)
+                ready, replacement = self.quota_prepare(target, info)
+                if not ready:
+                    self._skip_waiting(target, waiting, self.quota_checks[target]["reason"])
+                    continue
+                info, fail_reason, fresh_status = self._final_eligibility_check(target, non_worker)
+                if info is None or sweep_model(info) != (replacement or before):
+                    self._skip_waiting(target, waiting, fail_reason or "model changed before send",
+                                       status_override=fresh_status)
+                    continue
             plan_mode_status = ""
             provider_value = info.get("provider") or self.snapshot.agents.get(target, {}).get("provider")
             plan_codex = getattr(self.args, "codex_plan_mode", False) and is_codex_provider(provider_value)
@@ -2153,6 +2405,8 @@ class Monitor:
             prompt = self.prompt(waiting, message_id, plan_mode=plan_mode_status == "plugin-requested")
             status = queue_message(self.client, target, prompt, self.env)
             self.deliveries.append(Delivery(target, waiting | {target}, message_id, status, plan_mode_status))
+            if replacement and status in {"queued", "sent", "completed"}:
+                self.switched_deliveries[message_id] = (replacement, False, agent_error_digest(info))
             sent_in_pass += 1
 
     def prompt(self, workers, message_id, *, plan_mode=False):
@@ -2225,6 +2479,15 @@ class Monitor:
         }
         if self.args.message is not None:
             payload["message_sha256"] = message_digest(self.args.message)
+        if self.quota_enabled():
+            if kind == "plan":
+                for target in sorted(self.groups):
+                    info, _, _ = self._final_eligibility_check(target, self.args.non_worker)
+                    if info is not None:
+                        self.quota_prepare(target, info, dry_run=True)
+            payload["quota_checks"] = list(self.quota_checks.values())
+            payload["quota_switches"] = self.quota_switches
+            payload["closed_depleted"] = list(self.closed_depleted.values())
         if self.skipped or getattr(self.args, "idle_only", False) or getattr(self.args, "non_worker", False):
             payload["skipped"] = [self.skipped[ident] for ident in sorted(self.skipped)]
         if self.args.lead:
@@ -2248,6 +2511,9 @@ class Monitor:
                 info = self.client.inspect_agent(ident)
             except DaemonError:
                 info = {"error": "Paseo inspect unavailable"}
+            if self.quota_enabled() and ident in self.quota_checks:
+                return {"agent": self.snapshot.describe(ident),
+                        "quota_check": self.quota_checks[ident]}
             try:
                 activity = self.client.get_agent_activity(ident, limit=5)
             except DaemonError:
@@ -2405,6 +2671,8 @@ class FleetIdleSweep:
             combined["message_sha256"] = message_digest(self.args.message)
         keys = ("running", "local_tui_processes_without_paseo_id", "caller_owned",
                 "plan", "acknowledged", "pending", "deliveries", "skipped")
+        if any(m.quota_enabled() for _, m in self.monitors.values()):
+            keys += ("quota_checks", "quota_switches", "closed_depleted")
         if diagnose:
             keys += ("diagnostics",)
         for key in keys:
@@ -2516,6 +2784,8 @@ def parse_args(argv):
             command.set_defaults(quiet=True, message=None, direct=False, idle_only=False, non_worker=False, delay=0.0, codex_plan_mode=False)
             command.add_argument("positional_reason", nargs="?")
         elif name == "idle":
+            command.add_argument("--no-quota-switch", action="store_true",
+                                 help="bypass the /loose quota check and model switching")
             command.set_defaults(quiet=False, reason=None, direct=True, idle_only=True, non_worker=False)
             command.add_argument("positional_message", nargs="?")
             command.add_argument("--message")

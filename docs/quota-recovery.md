@@ -223,6 +223,12 @@ or corroborated quota classes may latch or re-route. Suspected ones notify.
    that the Claude Code workspace may return 429 for the same limit. Source: `lastError` on the Paseo snapshot.
    Confirmed. #1678 matches the first wording only (its `startswith` misses the workspace variant); slice 1 matches
    both on the fixed phrase "API usage limits" inside a 400 `invalid_request_error` or 429 envelope.
+   On 2026-12-20 at 14:15:26 UTC, aiuse showed 74.73% remaining for
+   `anthropic:claude_api` while Anthropic returned HTTP 400 with this
+   signature and a reset of 2027-01-01 at 00:00 UTC. The existing vps-hub
+   latch took precedence over displayed headroom. The Pi latch stores the
+   parsed UTC expiry when the response states one.
+
 2. **Anthropic tier cap.** HTTP 429 `rate_limit_error` naming `enforced_spend_limit_reached`. Class `spend-cap`,
    `until` 00:00 UTC on the first of next month. Without that name a 429 `rate_limit_error` is `rate-limit`.
 3. **Anthropic credits.** HTTP **400 `invalid_request_error`**, "Your credit balance is too low to access the
@@ -351,6 +357,14 @@ fence plus launches can overrun; L4).
    `set` works on an agent in `error` **and** that the queued message starts a turn there. If `set` refuses, exits 4,
    the message does not start a turn, or no same-provider pool passes, the pass goes to rung 1. Rung 0 honours
    `~/CLAUDE.md` item 9 (resume before relaunch).
+   The `loose-all-quota-switch` slice applies the in-place switch and readback
+   to eligible idle Pi sessions during an explicit `/loose-all` sweep. It
+   checks the exact account against router quota and host-local latches, then
+   sends the audit turn after verification. A confirmed cap on that turn
+   permits one fallback while the sweep is running. Remote boxes whose
+   host-local quota and latches cannot be checked are reported and held.
+   The scheduled recovery pass and rung 1 remain separate.
+
 9. **Rung 1: fence, then relaunch.** Only when rung 0 does not apply, and only after slices T and 4b (VI).
    1. Re-read the snapshot: still `error` or `closed`, no pending card, archived false. Re-run the arbitration. No
       agent carries `ade.recovery_episode=<episode>` (the successor label, step 9.9).

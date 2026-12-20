@@ -667,6 +667,12 @@ class TestNodeHalf(unittest.TestCase):
         self.assertIn("set: claude-opus-5-5 -> claude-sonnet-5-5", r.stdout)
         self.assertEqual(self.model_of("aaaaaaa"), "claude-sonnet-5-5")
 
+    def test_quota_switch_flags_refuse_a_running_agent(self):
+        for flag in ("--require-idle", "--require-quiescent"):
+            r = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5", flag)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertEqual(self.model_of("aaaaaaa"), "claude-opus-5-5")
+
     def test_get_reports_agent_model_and_json(self):
         r = self.run_cli("get", "aaaaaaa")
         self.assertEqual(r.returncode, 0, r.stderr)

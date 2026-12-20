@@ -854,6 +854,8 @@ reload_policy()
 
 def pool_service(provider: str, family: str | None) -> str | None:
     """Match an explicit quota family; never credit an unrelated provider window."""
+    if (provider, family) in {("pi", "codex_api"), ("openai", "openai_api"), ("codex", "codex_api")}:
+        return "openai:openai_api"
     for svc in SERVICES:
         if svc.pool == (provider, family):
             return svc.name
@@ -898,6 +900,8 @@ def reported_pool_family(provider: str, row: dict[str, Any], parent: dict[str, A
             return None
         source = parent
     pool_id, vendor = source.get("pool_id"), source.get("vendor")
+    if pool_id == "openai:openai_api" and vendor == "openai" and family in (None, "openai_api"):
+        return "codex_api"
     if pool_id == "openai:codex":
         return "default" if vendor == "openai" and family in (None, "default") else None
     if family == "default" and pool_id is not None:
@@ -911,8 +915,28 @@ def pi_block_state_path() -> Path:
                 "~/.local/state/ade/pi-defaults/blocks.json").expanduser()
 
 
+def pi_account_providers() -> dict[str, tuple[str, str]]:
+    """Physical Pi namespace to (router service, measured account)."""
+    return {namespace: (service, account)
+            for service, accounts in ((POLICY.get("routing") or {}).get("account_providers") or {}).items()
+            if service in PI_ACCOUNT_POOLS
+            for account, namespace in accounts.items()}
+
+
+def pi_latch_keys() -> set[str]:
+    return {s.name for s in SERVICES if s.acp_agent == "pi"} | set(pi_account_providers())
+
+
+def pi_latch_active(record: dict[str, Any]) -> bool:
+    try:
+        until = datetime.fromisoformat(record["until"])
+        return until > datetime.now(UTC)
+    except (KeyError, TypeError, ValueError):
+        return True  # indefinite legacy latch or unusable expiry
+
+
 def pi_blocked_services() -> set[str]:
-    pi_services = {s.name for s in SERVICES if s.acp_agent == "pi"}
+    pi_services = pi_latch_keys()
     try:
         data = json.loads(pi_block_state_path().read_text())
     except FileNotFoundError:
@@ -925,7 +949,7 @@ def pi_blocked_services() -> set[str]:
                    or v.get("reason") not in ("quota", "billing")
                    for k, v in data["blocked"].items())):
         return pi_services
-    return set(data["blocked"])
+    return {key for key, record in data["blocked"].items() if pi_latch_active(record)}
 
 
 def pi_acceptance_path() -> Path:
@@ -2506,7 +2530,7 @@ def _fold_paseo(providers: dict[str, Any], paseo: dict[str, Any]) -> None:
         QuotaSource.pools[key] = f"{QuotaSource.pools.get(key) or QuotaSource.kind}+paseo"
 
 
-def _apply_excluded(providers: dict[str, Any], excluded: Any) -> None:
+def _apply_excluded(providers: dict[str, Any], excluded: Any, *, age: float | None = None) -> None:
     """Pools the operator ruled out (`excluded[]`) read 0% left, even with no snapshot row.
 
     Same conditions as the absent-pool rule (the caller applies it only for a valid, fresh
@@ -2525,6 +2549,22 @@ def _apply_excluded(providers: dict[str, Any], excluded: Any) -> None:
         if key is None:
             continue
         prior = providers.get(key) or {"windows": {}, "sublimits": {}, "remaining": None}
+        account_map = (POLICY.get("routing") or {}).get("account_providers") or {}
+        account_service = next((service for service, pool in PI_ACCOUNT_POOLS.items() if pool == key), None)
+        account = row.get("account")
+        if (account_service and isinstance(account, str) and account
+                and account_map.get(account_service)):
+            if account in account_map[account_service]:
+                row_age = _clean_age(row.get("age_seconds"))
+                if row_age is None:
+                    row_age = age
+                if (row_age is not None and row_age <= STALE_SOFT
+                        and row.get("reading_expired") is not True
+                        and not _reset_passed(row.get("available_at"))):
+                    readings = dict(prior.get("pi_account_readings") or {})
+                    readings[account] = dict(readings.get(account) or {}, remaining=0.0, age_s=row_age)
+                    providers[key] = dict(prior, pi_account_readings=readings)
+            continue  # An account-specific exclusion never drains neighboring accounts.
         entry = dict(prior, excluded=True, reason=row.get("reason"))
         if family in SUBLIMIT_FAMILIES and key == name:
             entry["sublimits"] = _merge_caps(prior.get("sublimits"), {family: 0.0})
@@ -3066,7 +3106,7 @@ def load_snapshot(bypass_memo: bool = False) -> tuple[dict[str, Any], float | No
                 excluded = payload.get("excluded")
                 if isinstance(excluded, list):
                     ordinary, named = _partition_claude_accounts(excluded, active, profiles)
-                    _apply_excluded(providers, ordinary)
+                    _apply_excluded(providers, ordinary, age=p_age)
                     for service, rows in named.items():
                         alias = {"claude": providers[service]} if service in providers else {}
                         _apply_excluded(alias, rows)
@@ -4065,9 +4105,10 @@ def _bound_pi_account(svc: Service, kind: str, info: dict[str, Any], *,
     floor = max(min_headroom, scope.min_headroom if scope else 0)
     candidates = []
     shortfalls = []
+    blocked = pi_blocked_services()
     for account, reading in (info.get("pi_account_readings") or {}).items():
         provider = providers.get(account)
-        if not isinstance(provider, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", provider):
+        if not isinstance(provider, str) or provider in blocked or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", provider):
             continue
         if provider == PI_ACCOUNT_POOLS[svc.name] and account != "primary":
             continue

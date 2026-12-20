@@ -78,7 +78,7 @@ function parseArgv(raw) {
   if (cmd !== "set" && cmd !== "get" && cmd !== "list" && cmd !== "autoaccept") return null;
   const flags = rest.filter((x) => x.startsWith("-"));
   const pos = rest.filter((x) => !x.startsWith("-"));
-  if (cmd === "set" && (pos.length !== 2 || flags.some((f) => f !== "--dry-run"))) return null;
+  if (cmd === "set" && (pos.length !== 2 || flags.some((f) => !["--dry-run", "--require-idle", "--require-quiescent"].includes(f)))) return null;
   if (cmd === "get" && (pos.length !== 1 || flags.some((f) => f !== "--json"))) return null;
   if (cmd === "autoaccept" && (host !== undefined || pos.length !== 1 || flags.some((f) => f !== "--dry-run"))) return null;
   if (cmd === "list" && (pos.length !== 0 || flags.length !== 0)) return null;
@@ -309,6 +309,14 @@ async function work() {
   const got = await client.fetchAgent({ agentId: id });
   if (!got) { console.error(`no agent ${id}`); return 3; }
   const a = got.agent;
+  const idleOnly = flags.includes("--require-idle");
+  if (idleOnly || flags.includes("--require-quiescent")) {
+    const eligible = a.status === "idle" || (!idleOnly && a.status === "error");
+    if (a.archivedAt || !eligible || a.pendingPermissions?.length) {
+      console.error("model switch refused: agent is no longer quiescent or has a pending card");
+      return 1;
+    }
+  }
   let model = requested;
   const slash = requested.indexOf("/");
   if (slash > 0) {

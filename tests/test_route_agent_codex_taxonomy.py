@@ -107,3 +107,12 @@ def test_conflicting_parent_family_is_closed_in_available_and_snapshot_paths():
     for parse in (r._providers_from_available, r._providers_from_accounts):
         pools = parse([row], 0)
         assert pools.get("codex", {}).get("remaining") is None
+
+
+def test_explicit_openai_api_pool_does_not_use_codex_subscription():
+    api = subscription()
+    api.update(pool_id="openai:openai_api", pool_family="openai_api", headroom_percent=0)
+    pools = r._providers_from_available([subscription(), api], 0)
+    assert r.dispatch_service_name("pi", "openai/gpt-6-luna") == "openai:openai_api"
+    assert pools["openai:openai_api"]["remaining"] == 0
+    assert pools["codex"]["remaining"] == 74.0

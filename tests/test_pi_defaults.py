@@ -281,9 +281,9 @@ def test_classify_worker_cap(raw, reason):
     ({"model": "unmapped/example"}, 3, "unknown"),
     ({"model": "ade/auto"}, 3, "unknown"),
     ({"model": "clinepass-t-e/example",
-      "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 3, "unknown"),
+      "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 0, "latched"),
     ({"model": "opencode-go-dclark/example",
-      "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 3, "unknown"),
+      "lastError": '402 {"error":{"type":"billing_error","message":"Out of credits"}}'}, 0, "latched"),
     ({"lastError": None, "tool_output": SPEND_CAP}, 3, "unknown"),
     ({"lastError": "429", "prompt": SPEND_CAP}, 0, "no_cap"),
     ({"id": "different"}, 3, "unknown"),
@@ -309,7 +309,10 @@ def test_latch_cli(monkeypatch, capsys, tmp_path, overrides, rc, outcome):
     assert result["outcome"] == outcome
     if outcome == "would_latch":
         assert (result["service"], result["reason"]) == ("anthropic", "billing")
-    assert not list(tmp_path.iterdir())
+    if outcome == "latched":
+        assert defaults.router.pi_blocked_services() == {snapshot["model"].partition("/")[0]}
+    else:
+        assert not list(tmp_path.iterdir())
 
 
 def test_latch_preserves_first_record_and_timestamp():
@@ -321,7 +324,7 @@ def test_latch_preserves_first_record_and_timestamp():
     assert router.pi_blocked_services() == {"anthropic"}
 
 
-@pytest.mark.parametrize(("namespace", "service"), [("clinepass", "clinepass"), ("opencode-go", "go")])
+@pytest.mark.parametrize(("namespace", "service"), [("clinepass", "clinepass"), ("opencode-go-dclark", "opencode-go-dclark")])
 def test_primary_pi_account_maps_to_its_service(namespace, service):
     model = f"{namespace}/example"
     snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": model,
