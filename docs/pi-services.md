@@ -21,12 +21,21 @@ via `--api-key` in command arguments (exposing the key in process listings) and
 `cursor-agent` persists an `apiKey` record into `~/.config/cursor/auth.json`
 that causes `cursor-agent acp` to wipe `auth.json` to `{"signedOut": true}`.
 As a defense-in-depth guard (2026-12-20), `bin/pi-cursor-agent` strips
-`--api-key <val>` / `--api-key=<val>` from forwarded argv and pops
-`CURSOR_API_KEY` and `CURSOR_API_KEY_FILE` from the child environment before
-exec, printing one stderr warning naming only the stripped flag/variable names
-(never values). Use the retained OAuth CLI login (`NO_OPEN_BROWSER=1 agent login`
-on headless Linux). Normal `cursor-agent` must be on PATH; no binary or version
-path is pinned.
+`--api-key`, `--api-key-file`, and `--auth-token` (both `--flag <val>` and
+`--flag=<val>` forms, before `--`) from forwarded argv and removes all
+Cursor/Grok-Build credential environment variables (`CURSOR_*` and
+`GROK_BUILD_*` `API_KEY`, `API_KEY_FILE`, `AUTH_TOKEN`, `AUTH_TOKEN_FILE`,
+`SERVICE_ACCOUNT_KEY`, matched case-insensitively like the binary) from the
+child environment before exec, printing one stderr warning naming only the
+stripped flag/variable names (never values). This stops credentials from
+reaching `cursor-agent` or overwriting `~/.config/cursor/auth.json` and narrows
+argv exposure to the wrapper's startup window; the real fix is to keep
+`CURSOR_API_KEY` out of `agents.providers.pi.env` and remove `--api-key`
+forwarding in `frdminc/pi-cursor-provider`. Use the retained OAuth CLI login
+(`NO_OPEN_BROWSER=1 agent login` on headless Linux). Normal `cursor-agent` must
+be on PATH; no binary or version path is pinned (`PI_CURSOR_AGENT_BIN` is a
+test-only override that fails closed with exit 127 when invalid, not an
+operator interface).
 
 ## Grok subscription through Pi and the vendor ACP client
 

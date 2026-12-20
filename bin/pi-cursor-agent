@@ -4,11 +4,30 @@ import os
 import shutil
 import sys
 
-STRIPPED_ENV_VARS = ("CURSOR_API_KEY", "CURSOR_API_KEY_FILE")
+# Matches cursor-agent's credential-env.js / product-env.js set (case-insensitive).
+STRIPPED_ENV_VARS_UPPER = frozenset({
+    "CURSOR_API_KEY",
+    "CURSOR_API_KEY_FILE",
+    "CURSOR_AUTH_TOKEN",
+    "CURSOR_AUTH_TOKEN_FILE",
+    "CURSOR_SERVICE_ACCOUNT_KEY",
+    "GROK_BUILD_API_KEY",
+    "GROK_BUILD_API_KEY_FILE",
+    "GROK_BUILD_AUTH_TOKEN",
+    "GROK_BUILD_AUTH_TOKEN_FILE",
+    "GROK_BUILD_SERVICE_ACCOUNT_KEY",
+})
+
+STRIPPED_VALUE_FLAGS = (
+    "--api-key",
+    "--api-key-file",
+    "--auth-token",
+)
 
 
 def strip_api_key_args(args):
-    """Strip `--api-key <val>` and `--api-key=<val>` before `--`; never retain values.
+    """Strip credential flags (`--api-key`, `--api-key-file`, `--auth-token`, in both
+    `--flag <val>` and `--flag=<val>` forms) before `--`; never retain values.
 
     Returns (cleaned_args, stripped_flag_names).
     """
@@ -20,49 +39,49 @@ def strip_api_key_args(args):
             cleaned.append(arg)
             cleaned.extend(it)
             break
-        if arg == "--api-key":
-            stripped.append("--api-key")
+        if arg in STRIPPED_VALUE_FLAGS:
+            stripped.append(arg)
             next(it, None)
             continue
-        if arg.startswith("--api-key="):
-            stripped.append("--api-key=")
+        matched_eq = next((flag for flag in STRIPPED_VALUE_FLAGS if arg.startswith(flag + "=")), None)
+        if matched_eq is not None:
+            stripped.append(matched_eq)
             continue
         cleaned.append(arg)
     return cleaned, stripped
 
 
 def scrub_env(env):
-    """Return a copy of `env` with Cursor API-key variables removed, plus removed names."""
-    child_env = dict(env)
+    """Return a copy of `env` with Cursor/Grok-Build credential variables removed
+    case-insensitively, plus the removed variable names (sorted)."""
+    child_env = {}
     popped = []
-    for var in STRIPPED_ENV_VARS:
-        if var in child_env:
-            child_env.pop(var)
-            popped.append(var)
+    for key, value in env.items():
+        if key.upper() in STRIPPED_ENV_VARS_UPPER:
+            popped.append(key)
+        else:
+            child_env[key] = value
+    popped.sort()
     return child_env, popped
 
 
 def format_strip_warning(stripped_flags, stripped_env):
     """Format one stderr warning naming only stripped flag/env names, never values."""
     items = []
-    for name in stripped_flags:
-        label = "--api-key" if name == "--api-key=" else name
+    for label in (*stripped_flags, *stripped_env):
         if label not in items:
             items.append(label)
-    for var in stripped_env:
-        if var not in items:
-            items.append(var)
     if not items:
         return None
     return (
         "pi-cursor-agent: stripped "
         + ", ".join(items)
-        + " to preserve CLI auth and prevent argv/auth.json leaks (docs/pi-services.md)"
+        + " so credentials do not reach cursor-agent or overwrite auth.json; "
+        "remove them from Pi env and upstream pi-cursor-provider (docs/pi-services.md)"
     )
 
 
-def launch_argv(args, executable):
-    cleaned, _ = strip_api_key_args(args)
+def _with_print_force(cleaned, executable):
     opt_end = cleaned.index("--") if "--" in cleaned else len(cleaned)
     opts = cleaned[:opt_end]
     if any(flag in opts for flag in ("--print", "-p")) and not any(
@@ -72,8 +91,13 @@ def launch_argv(args, executable):
     return [executable, *cleaned]
 
 
+def launch_argv(args, executable):
+    cleaned, _ = strip_api_key_args(args)
+    return _with_print_force(cleaned, executable)
+
+
 def resolve_executable(env=None):
-    """Resolve the real cursor-agent binary (`PI_CURSOR_AGENT_BIN` test seam, else PATH)."""
+    """Resolve the real cursor-agent binary (test-only `PI_CURSOR_AGENT_BIN`, else PATH)."""
     env = os.environ if env is None else env
     override = (env.get("PI_CURSOR_AGENT_BIN") or "").strip()
     if override:
@@ -103,7 +127,7 @@ def main(argv=None, env=None):
     warning = format_strip_warning(stripped_flags, stripped_env)
     if warning:
         print(warning, file=sys.stderr)
-    os.execve(executable, launch_argv(cleaned, executable), child_env)
+    os.execve(executable, _with_print_force(cleaned, executable), child_env)
 
 
 if __name__ == "__main__":
