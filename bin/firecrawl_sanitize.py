@@ -505,6 +505,8 @@ def _strip_html_comments(text: str, *, preserve_fences: bool) -> tuple[str, int]
         fence_buf.clear()
 
     _flush_plain()
+    if total_stripped == 0:
+        return text, 0
     return "".join(out), total_stripped
 
 
@@ -666,10 +668,11 @@ def _sanitize_json_value(
     depth: int,
     active: set[int],
     budget: list[int],
+    _str_sanitizer=None,
 ) -> tuple[object, int]:
     t = type(val)
     if t is str:
-        return sanitize_markdown(val)
+        return sanitize_markdown(val) if _str_sanitizer is None else _str_sanitizer(val)
     if val is None or t is bool:
         return val, 0
     if t is int:
@@ -703,7 +706,7 @@ def _sanitize_json_value(
                 it = type(item)
                 if it is not list and it is not dict:
                     budget[0] += 1
-                s_item, n = _sanitize_json_value(item, depth + 1, active, budget)
+                s_item, n = _sanitize_json_value(item, depth + 1, active, budget, _str_sanitizer)
                 total += n
                 if n or s_item is not item:
                     changed = True
@@ -738,7 +741,7 @@ def _sanitize_json_value(
                 if vt is not list and vt is not dict:
                     budget[0] += 1
                 sk, nk, k_changed = _sanitize_dict_key(k)
-                sv, nv = _sanitize_json_value(v, depth + 1, active, budget)
+                sv, nv = _sanitize_json_value(v, depth + 1, active, budget, _str_sanitizer)
                 _, collided = _insert_unique_key(out_dict, sk, sv, dup_cursors)
                 total += nk + nv + (1 if collided else 0)
                 if nk or nv or collided or k_changed or sv is not v:
@@ -979,6 +982,30 @@ def _sanitize_metadata_dict(
         active.discard(oid)
 
 
+_DOC_MARKDOWN_KEYS = ("markdown", "answer", "summary", "snippet", "content", "body")
+_DOC_HTML_KEYS = ("html", "rawHtml")
+_DOC_FIELD_LIMITS = (("title", 300), ("description", 1000), ("url", 2048), ("author", 500), ("repo", 500))
+_DOC_HANDLED_KEYS = frozenset(
+    (*_DOC_MARKDOWN_KEYS, *_DOC_HTML_KEYS, *(k for k, _ in _DOC_FIELD_LIMITS), "links", "images", "metadata", "json", "extract")
+)
+
+
+def _sanitize_doc_scalar(val: object) -> tuple[bool, object, int]:
+    """Validate non-str scalar values (int/float/bool/None/invalid) in document fields."""
+    vt = type(val)
+    if val is None or vt is bool:
+        return False, val, 0
+    if vt is int:
+        if val.bit_length() > _MAX_INT_BITS:
+            return True, "[redacted:int-limit]", 1
+        return False, val, 0
+    if vt is float:
+        if not math.isfinite(val):
+            return True, None, 1
+        return False, val, 0
+    return True, "[redacted:invalid-type]", 1
+
+
 def _sanitize_doc_object(
     data: dict,
     _depth: int = 0,
@@ -988,7 +1015,7 @@ def _sanitize_doc_object(
     """Sanitize a Firecrawl document object (scrape / crawl item / batch-scrape item / search item)."""
     if type(data) is not dict:
         return False, 0
-    if _depth >= _MAX_JSON_DEPTH:
+    if type(_depth) is not int or _depth < 0 or _depth >= _MAX_JSON_DEPTH:
         return False, 0
     active = set() if _active is None else _active
     budget = [0] if _budget is None else _budget
@@ -1002,7 +1029,7 @@ def _sanitize_doc_object(
     stripped = 0
     mutated = False
     try:
-        for key in ("markdown", "answer", "summary", "snippet", "content", "body"):
+        for key in _DOC_MARKDOWN_KEYS:
             if key not in data:
                 continue
             val = data[key]
@@ -1013,11 +1040,19 @@ def _sanitize_doc_object(
                     data[key] = cleaned
                     stripped += max(n, 1) if cleaned != val else n
                     mutated = True
-            elif val is not None and vt not in (int, float, bool, list, dict):
-                data[key] = "[redacted:invalid-type]"
-                stripped += 1
-                mutated = True
-        for key in ("html", "rawHtml"):
+            elif vt is list or vt is dict:
+                cleaned_v, n_v = _sanitize_json_value(val, _depth + 1, active, budget)
+                if n_v or cleaned_v is not val:
+                    data[key] = cleaned_v
+                    stripped += max(n_v, 1) if cleaned_v is not val else n_v
+                    mutated = True
+            else:
+                changed, new_val, n_s = _sanitize_doc_scalar(val)
+                if changed:
+                    data[key] = new_val
+                    stripped += n_s
+                    mutated = True
+        for key in _DOC_HTML_KEYS:
             if key not in data:
                 continue
             val = data[key]
@@ -1028,11 +1063,19 @@ def _sanitize_doc_object(
                     data[key] = cleaned
                     stripped += max(n, 1) if cleaned != val else n
                     mutated = True
-            elif val is not None and vt not in (int, float, bool, list, dict):
-                data[key] = "[redacted:invalid-type]"
-                stripped += 1
-                mutated = True
-        for key, lim in (("title", 300), ("description", 1000), ("url", 2048), ("author", 500), ("repo", 500)):
+            elif vt is list or vt is dict:
+                cleaned_v, n_v = _sanitize_json_value(val, _depth + 1, active, budget, sanitize_html)
+                if n_v or cleaned_v is not val:
+                    data[key] = cleaned_v
+                    stripped += max(n_v, 1) if cleaned_v is not val else n_v
+                    mutated = True
+            else:
+                changed, new_val, n_s = _sanitize_doc_scalar(val)
+                if changed:
+                    data[key] = new_val
+                    stripped += n_s
+                    mutated = True
+        for key, lim in _DOC_FIELD_LIMITS:
             if key not in data:
                 continue
             val = data[key]
@@ -1043,10 +1086,31 @@ def _sanitize_doc_object(
                     data[key] = cleaned
                     stripped += max(n, 1) if cleaned != val else n
                     mutated = True
-            elif val is not None and vt not in (int, float, bool, list, dict):
-                data[key] = "[redacted:invalid-type]"
-                stripped += 1
-                mutated = True
+            elif vt is dict or vt is list:
+                if id(val) in active:
+                    data[key] = "[redacted:cycle]"
+                    stripped += 1
+                    mutated = True
+                elif _depth + 1 >= _MAX_JSON_DEPTH:
+                    data[key] = "[redacted:max-depth]"
+                    stripped += 1
+                    mutated = True
+                elif vt is dict:
+                    sub_mut, sub_n = _sanitize_metadata_dict(val, _depth + 1, active, budget)
+                    if sub_mut:
+                        mutated = True
+                    stripped += sub_n
+                else:
+                    sub_mut, sub_n = _sanitize_meta_list(val, _depth + 1, active, budget)
+                    if sub_mut:
+                        mutated = True
+                    stripped += sub_n
+            else:
+                changed, new_val, n_s = _sanitize_doc_scalar(val)
+                if changed:
+                    data[key] = new_val
+                    stripped += n_s
+                    mutated = True
         for list_key in ("links", "images"):
             items = data.get(list_key)
             if type(items) is list:
@@ -1061,22 +1125,45 @@ def _sanitize_doc_object(
                     stripped += l_n
         for json_key in ("json", "extract"):
             if json_key in data and data[json_key] is not None:
-                cleaned_j, n_j = _sanitize_json_value(data[json_key], 0, active, budget)
+                cleaned_j, n_j = _sanitize_json_value(data[json_key], _depth + 1, active, budget)
                 if n_j or cleaned_j is not data[json_key]:
                     data[json_key] = cleaned_j
                     stripped += max(n_j, 1) if cleaned_j is not data[json_key] else n_j
                     mutated = True
-        meta = data.get("metadata")
-        if type(meta) is dict:
-            if id(meta) in active:
-                data["metadata"] = "[redacted:cycle]"
-                stripped += 1
-                mutated = True
-            else:
-                m_mut, m_n = _sanitize_metadata_dict(meta, 0, active, budget)
-                if m_mut:
+        if "metadata" in data:
+            meta = data["metadata"]
+            mt = type(meta)
+            if mt is dict or mt is list:
+                if id(meta) in active:
+                    data["metadata"] = "[redacted:cycle]"
+                    stripped += 1
                     mutated = True
-                stripped += m_n
+                elif _depth + 1 >= _MAX_JSON_DEPTH:
+                    data["metadata"] = "[redacted:max-depth]"
+                    stripped += 1
+                    mutated = True
+                elif mt is dict:
+                    m_mut, m_n = _sanitize_metadata_dict(meta, _depth + 1, active, budget)
+                    if m_mut:
+                        mutated = True
+                    stripped += m_n
+                else:
+                    m_mut, m_n = _sanitize_meta_list(meta, _depth + 1, active, budget)
+                    if m_mut:
+                        mutated = True
+                    stripped += m_n
+            elif mt is str:
+                cleaned, n = _sanitize_field_counted(meta, limit=500)
+                if n or cleaned != meta:
+                    data["metadata"] = cleaned
+                    stripped += max(n, 1) if cleaned != meta else n
+                    mutated = True
+            else:
+                changed, new_val, n_s = _sanitize_doc_scalar(meta)
+                if changed:
+                    data["metadata"] = new_val
+                    stripped += n_s
+                    mutated = True
         return mutated, stripped
     except RecursionError:
         return True, stripped + 1
@@ -1227,7 +1314,7 @@ def sanitize_firecrawl_reply(path: str, doc: object) -> tuple[bool, int]:
         active.add(id(data))
         try:
             for key, val in list(data.items()):
-                if key in ("links", "images", "metadata", "json", "extract"):
+                if key in _DOC_HANDLED_KEYS:
                     continue
                 if type(val) is list:
                     if id(val) in active:

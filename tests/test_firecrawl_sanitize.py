@@ -878,6 +878,138 @@ class HardeningGuardsTests(unittest.TestCase):
         self.assertEqual(crawl_doc["data"]["custom_field"], "hi <!-- untouched-custom -->")
         self.assertNotIn("strip", crawl_doc["data"]["markdown"])
 
+    def test_doc_object_nested_containers_nonfinite_ints_depth_and_timing(self):
+        import time as _time
+
+        # 1-5: Verified Wave 2 reproducers
+        d1 = {"data": {"markdown": {"nested": "ig\u200bnore<!--secret-->"}}}
+        m1, n1 = fs.sanitize_firecrawl_reply("/v1/scrape", d1)
+        self.assertTrue(m1)
+        self.assertGreaterEqual(n1, 2)
+        self.assertEqual(d1["data"]["markdown"], {"nested": "ig\ufffdnore"})
+
+        d2 = {"data": {"title": {"nested": "ig\u200bnore<!--secret-->"}}}
+        m2, n2 = fs.sanitize_firecrawl_reply("/v1/scrape", d2)
+        self.assertTrue(m2)
+        self.assertGreaterEqual(n2, 2)
+        self.assertEqual(d2["data"]["title"], {"nested": "ig\ufffdnore"})
+
+        d3 = {"data": [{"title": ["ig\u200bnore<!--secret-->"], "markdown": ["<!--secret-->"]}]}
+        m3, n3 = fs.sanitize_firecrawl_reply("/v1/crawl/abc", d3)
+        self.assertTrue(m3)
+        self.assertGreaterEqual(n3, 3)
+        self.assertEqual(d3["data"][0]["title"], ["ig\ufffdnore"])
+        self.assertEqual(d3["data"][0]["markdown"], [""])
+
+        d4 = {"data": {"metadata": [{"title": "<!--secret-->"}]}}
+        m4, n4 = fs.sanitize_firecrawl_reply("/v1/scrape", d4)
+        self.assertTrue(m4)
+        self.assertGreaterEqual(n4, 1)
+        self.assertEqual(d4["data"]["metadata"], [{"title": ""}])
+
+        d5 = {"data": {"title": float("nan"), "markdown": float("inf")}}
+        m5, n5 = fs.sanitize_firecrawl_reply("/v1/scrape", d5)
+        self.assertTrue(m5)
+        self.assertEqual(n5, 2)
+        self.assertIsNone(d5["data"]["title"])
+        self.assertIsNone(d5["data"]["markdown"])
+
+        # /batch/scrape and /search list items also sanitize nested containers
+        for route in ("/v1/batch/scrape/job-1", "/v1/search"):
+            with self.subTest(route=route):
+                dr = {"data": [{"html": {"k": "```html\n<!--hide-->\n```"}, "description": ["a\u200bb"]}]}
+                mr, nr = fs.sanitize_firecrawl_reply(route, dr)
+                self.assertTrue(mr)
+                self.assertGreaterEqual(nr, 2)
+                self.assertNotIn("hide", dr["data"][0]["html"]["k"])
+                self.assertEqual(dr["data"][0]["description"], ["a\ufffdb"])
+
+        # Top-level markdown list keeps verified closed fence while html list strips it
+        fence = "```html\n<!--fence-comment-->\n```"
+        df = {"data": {"markdown": [fence], "html": [fence]}}
+        mf, nf = fs.sanitize_firecrawl_reply("/v1/scrape", df)
+        self.assertTrue(mf)
+        self.assertEqual(nf, 1)
+        self.assertEqual(df["data"]["markdown"], [fence])
+        self.assertNotIn("fence-comment", df["data"]["html"][0])
+
+        # Huge ints, -inf, invalid subclasses, str/float/int metadata, bool/None preservation
+        class _IntSub(int):
+            pass
+
+        d_types = {
+            "data": {
+                "markdown": 10**5000,
+                "html": float("-inf"),
+                "title": _IntSub(1),
+                "description": True,
+                "author": None,
+                "repo": 42,
+                "metadata": "bad <!-- meta -->",
+            }
+        }
+        mt, nt = fs.sanitize_firecrawl_reply("/v1/scrape", d_types)
+        self.assertTrue(mt)
+        self.assertEqual(nt, 4)
+        self.assertEqual(d_types["data"]["markdown"], "[redacted:int-limit]")
+        self.assertIsNone(d_types["data"]["html"])
+        self.assertEqual(d_types["data"]["title"], "[redacted:invalid-type]")
+        self.assertIs(d_types["data"]["description"], True)
+        self.assertIsNone(d_types["data"]["author"])
+        self.assertEqual(d_types["data"]["repo"], 42)
+        self.assertIs(type(d_types["data"]["repo"]), int)
+        self.assertNotIn("meta", d_types["data"]["metadata"])
+
+        # Self-cycles inside content, header, and list metadata fail closed
+        d_cyc: dict = {}
+        d_cyc["markdown"] = d_cyc
+        d_cyc["title"] = d_cyc
+        d_cyc["metadata"] = [d_cyc]
+        mc, nc = fs.sanitize_firecrawl_reply("/v1/scrape", {"data": d_cyc})
+        self.assertTrue(mc)
+        self.assertEqual(nc, 3)
+        self.assertEqual(d_cyc["markdown"], "[redacted:cycle]")
+        self.assertEqual(d_cyc["title"], "[redacted:cycle]")
+        self.assertEqual(d_cyc["metadata"], ["[redacted:cycle]"])
+
+        # Depth does not reset to 0 when _sanitize_doc_object is already at depth 15
+        d_deep = {
+            "markdown": {"k": "<!--x-->"},
+            "html": ["<!--x-->"],
+            "title": {"k": "<!--x-->"},
+            "json": {"k": "<!--x-->"},
+            "extract": ["<!--x-->"],
+            "metadata": [{"title": "<!--x-->"}],
+        }
+        md, nd = fs._sanitize_doc_object(d_deep, _depth=15)
+        self.assertTrue(md)
+        self.assertEqual(nd, 6)
+        for k in ("markdown", "html", "title", "json", "extract", "metadata"):
+            self.assertEqual(d_deep[k], "[redacted:max-depth]", k)
+
+        # Clean non-string fields remain untouched (mutated=False, stripped=0)
+        d_clean = {
+            "data": {
+                "markdown": ["clean"],
+                "title": {"k": "clean"},
+                "metadata": [{"title": "clean"}],
+                "html": 42,
+                "description": True,
+            }
+        }
+        self.assertEqual(fs.sanitize_firecrawl_reply("/v1/scrape", d_clean), (False, 0))
+
+        # Timing check: exponential DAG inside doc fields hits node budget quickly
+        exp_dag: object = ["<!-- a -->"]
+        for _ in range(15):
+            exp_dag = [exp_dag, exp_dag]
+        t0 = _time.monotonic()
+        m_dag, n_dag = fs.sanitize_firecrawl_reply("/v1/scrape", {"data": {"markdown": exp_dag, "title": exp_dag}})
+        elapsed = _time.monotonic() - t0
+        self.assertTrue(m_dag)
+        self.assertGreaterEqual(n_dag, 1)
+        self.assertLess(elapsed, 1.0, f"node-budget regression: took {elapsed:.2f}s")
+
 
 if __name__ == "__main__":
     unittest.main()
