@@ -1310,6 +1310,28 @@ def test_journal_write_fchmod_before_fsync_and_cleanup(tmp_path, evidence, monke
     assert j.path.exists()
 
 
+def test_open_dir_nofollow_mkdir_fsync_errno_tolerance(tmp_path, monkeypatch):
+    import errno
+    import os
+
+    for code in (errno.EINVAL, errno.EROFS, errno.ENOTSUP):
+        def _unsupported(_fd, _code=code):
+            raise OSError(_code, os.strerror(_code))
+
+        monkeypatch.setattr(os, 'fsync', _unsupported)
+        fd = m._open_dir_nofollow(tmp_path / f'dir-{code}', create=True)
+        os.close(fd)
+        assert (tmp_path / f'dir-{code}').is_dir()
+
+    def _io_err(_fd):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, 'fsync', _io_err)
+    with pytest.raises(OSError) as excinfo:
+        m._open_dir_nofollow(tmp_path / 'dir-eio', create=True)
+    assert excinfo.value.errno == errno.EIO
+
+
 def test_macos_root_alias_guard(monkeypatch):
     import errno
     import os
@@ -1477,6 +1499,13 @@ def test_sanitize_urls_auth_pem_ansi_and_controls():
         '\x9fline1\nline2\x9c',
     ):
         assert m._sanitize_text('a' + seq + 'b') == 'ab'
+    assert m._sanitize_text('\x1b[123') == ''
+    assert m._sanitize_text('\x9b123') == ''
+    assert m._sanitize_text('\x1b[') == ''
+    assert m._sanitize_text('\x9b') == ''
+    assert m._sanitize_text('\x1b[31\x1b]0;title\x07ok') == 'ok'
+    assert m._sanitize_text('\x9b31\x1b]0;title\x07ok') == 'ok'
+    assert m._sanitize_text('\x1b[31\x01ok') == 'ok'
     assert m._sanitize_text('a\x00\x07\x08\x7f\x80\x85\x97b') == 'ab'
     assert m._sanitize_text('100% ok') == '100% ok'
     assert m._sanitize_text('bad%20input') == 'bad%20input'

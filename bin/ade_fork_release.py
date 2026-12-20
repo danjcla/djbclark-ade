@@ -134,7 +134,7 @@ def _strip_ansi_and_controls(text: str) -> str:
                     if k < n and 0x40 <= ord(text[k]) <= 0x7E:
                         pos = k + 1
                     else:
-                        pos = j + 1
+                        pos = k
                     continue
                 if 0x20 <= n_ord <= 0x2E:
                     k = j + 2
@@ -164,7 +164,7 @@ def _strip_ansi_and_controls(text: str) -> str:
             if k < n and 0x40 <= ord(text[k]) <= 0x7E:
                 pos = k + 1
             else:
-                pos = j + 1
+                pos = k
         elif ch == '\r':
             if j + 1 < n and text[j + 1] == '\n':
                 out.append('\n')
@@ -863,7 +863,11 @@ def _open_dir_nofollow(directory: Path, *, create: bool = False) -> int:
                 except FileExistsError:
                     pass
                 else:
-                    os.fsync(cur_fd)
+                    try:
+                        os.fsync(cur_fd)
+                    except OSError as exc:
+                        if exc.errno not in (errno.EINVAL, errno.EROFS, errno.ENOTSUP):
+                            raise
                 next_fd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur_fd)
             except OSError as exc:
                 if (
