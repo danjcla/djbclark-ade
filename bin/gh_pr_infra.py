@@ -80,6 +80,7 @@ _IGNORED_FSYNC_ERRNOS = frozenset(
 _LINK_FALLBACK_ERRNOS = frozenset(
     (errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.ENOSYS)
 )
+_MACOS_ROOT_SYMLINKS = ("var", "tmp", "etc")
 
 _JSON_SCAN_RE = re.compile(
     r'"(?:[^"\\]|\\.)*"'
@@ -699,14 +700,20 @@ def _find_url_token_end(text, start):
     """Find the end of a URL authority+path span starting immediately after `://`."""
     n = len(text)
     k = start
-    if k < n and text[k] == "[":
-        br = k + 1
-        while br < n and text[br] != "]" and text[br] not in _URL_STOP_CHARS and text[br] != "/":
-            br += 1
-        if br < n and text[br] == "]":
-            k = br + 1
+    seen_slash = False
+    allow_bracket = True
     while k < n:
         ch = text[k]
+        if ch == "[" and not seen_slash and allow_bracket and (k == start or text[k - 1] == "@"):
+            br = k + 1
+            while br < n and text[br] != "]" and text[br] not in _URL_STOP_CHARS and text[br] != "/":
+                br += 1
+            if br < n and text[br] == "]":
+                k = br + 1
+                continue
+            allow_bracket = False
+        if ch == "/":
+            seen_slash = True
         if ch in _URL_STOP_CHARS:
             break
         if ch == ":" and k + 2 < n and text[k + 1] == "/" and text[k + 2] == "/":
@@ -721,13 +728,35 @@ def _find_url_token_end(text, start):
     return k
 
 
+def _find_first_seg_at_end(first_slash, rest, *, check_pct):
+    """Return redaction end inside `rest`'s first segment when a non-slash `@` follows text."""
+    second_slash = rest.find("/", 1)
+    seg = rest if second_slash == -1 else rest[:second_slash]
+    if check_pct and "%" in seg:
+        dec_seg = _unquote_multi(seg)
+        if dec_seg != seg and dec_seg.rfind("@") > 1:
+            pct_at = seg.rfind("%40")
+            raw_at = seg.rfind("@")
+            if dec_seg.count("@") == seg.count("@") + seg.count("%40"):
+                if pct_at > 1 and pct_at > raw_at:
+                    return first_slash + pct_at + 3
+                if raw_at > 1 and raw_at > pct_at:
+                    return first_slash + raw_at + 1
+            return first_slash + len(seg)
+    at_in_rest = seg.rfind("@")
+    if at_in_rest > 1:
+        return first_slash + at_in_rest + 1
+    return None
+
+
 def _find_authority_redaction_end(span, *, _check_pct=True):
     """Return index inside `span` up to which credentials must be redacted, or None when clean.
 
     Handles RFC 3986 userinfo, multiple `@`, non-port values after `:` (empty, `0`, leading zero,
     dotted, out-of-range, slash-only passwords such as `usr:/@` and `usr://@`), `@` preceded by
-    non-empty path text (`s/w@host` and `s.com/w@host`), and pct-encoded authority credentials,
-    while preserving clean `[::1]:8080/@alice/repo`, `intranet:8080/@alice/repo`, and `/@alice/repo`.
+    non-empty path text (`s/w@host` and `s.com/w@host`, including when authority also contains `@`),
+    and pct-encoded authority credentials, while preserving clean `[::1]:8080/@alice/repo`,
+    `intranet:8080/@alice/repo`, and `/@alice/repo`.
     """
     if not span:
         return None
@@ -740,8 +769,12 @@ def _find_authority_redaction_end(span, *, _check_pct=True):
     auth = span if first_slash == -1 else span[:first_slash]
     rest = "" if first_slash == -1 else span[first_slash:]
 
-    # Case 1: `@` inside authority (before first `/`).
+    # Case 1: `@` inside authority (before first `/`); still check first path segment for `@`.
     if "@" in auth:
+        if rest:
+            rest_end = _find_first_seg_at_end(first_slash, rest, check_pct=_check_pct)
+            if rest_end is not None:
+                return rest_end
         return auth.rfind("@") + 1
 
     # Case 2: `:` in authority outside IPv6 brackets.
@@ -762,11 +795,9 @@ def _find_authority_redaction_end(span, *, _check_pct=True):
 
     # Case 3: No `:` in auth, but `@` appears after non-empty first segment text (`s/w@host`, `s.com/w@host`).
     if rest:
-        at_in_rest = rest.find("@")
-        if at_in_rest > 1:
-            second_slash = rest.find("/", 1)
-            if second_slash == -1 or at_in_rest < second_slash:
-                return first_slash + at_in_rest + 1
+        rest_end = _find_first_seg_at_end(first_slash, rest, check_pct=_check_pct)
+        if rest_end is not None:
+            return rest_end
 
     # Case 4: Percent-encoded credentials inside `auth` or first segment (single pass, no deep recursion).
     if _check_pct and "%" in span:
@@ -1194,58 +1225,44 @@ def _check_dir_stat(st, *, require_owner=False):
 
 
 def _open_macos_root_symlink(cur_fd, comp, dir_flags):
-    """Open and verify a macOS top-level system symlink (e.g. /var -> /private/var) on both fds."""
-    link_fd = None
+    """Open and verify an allowlisted macOS top-level symlink strictly with O_NOFOLLOW."""
+    if comp not in _MACOS_ROOT_SYMLINKS:
+        raise OSError(errno.ELOOP, "untrusted root symlink")
+    strict_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+    private_fd = None
     target_fd = None
     try:
         lst = os.lstat(comp, dir_fd=cur_fd)
         if not stat.S_ISLNK(lst.st_mode) or lst.st_uid != 0:
             raise OSError(errno.ELOOP, "untrusted root symlink")
         target = os.readlink(comp, dir_fd=cur_fd)
-        if not target or _CTL_OR_SURROGATE_RE.search(target) is not None or ".." in target.split("/"):
+        if target not in (f"private/{comp}", f"/private/{comp}"):
             raise OSError(errno.ELOOP, "untrusted root symlink target")
-        follow_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_DIRECTORY", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        link_fd = os.open(comp, follow_flags, dir_fd=cur_fd)
-        st_link = os.fstat(link_fd)
+        private_fd = os.open("private", strict_flags, dir_fd=cur_fd)
+        st_priv = os.fstat(private_fd)
         if (
-            not stat.S_ISDIR(st_link.st_mode)
-            or st_link.st_uid != 0
-            or ((st_link.st_mode & 0o022) != 0 and not (st_link.st_mode & stat.S_ISVTX))
+            not stat.S_ISDIR(st_priv.st_mode)
+            or st_priv.st_uid != 0
+            or (st_priv.st_mode & 0o022) != 0
         ):
-            raise OSError(errno.ELOOP, "insecure root symlink directory")
-        target_parts = [p for p in target.split("/") if p not in ("", ".")]
-        if not target_parts:
-            raise OSError(errno.ELOOP, "empty root symlink target")
-        target_fd = os.open("/", dir_flags)
-        for t_part in target_parts:
-            nxt = os.open(t_part, dir_flags, dir_fd=target_fd)
-            os.close(target_fd)
-            target_fd = nxt
-            st_t = os.fstat(target_fd)
-            if (
-                not stat.S_ISDIR(st_t.st_mode)
-                or st_t.st_uid != 0
-                or ((st_t.st_mode & 0o022) != 0 and not (st_t.st_mode & stat.S_ISVTX))
-            ):
-                raise OSError(errno.ELOOP, "insecure root symlink component")
-        st_target = os.fstat(target_fd)
-        if (st_target.st_dev, st_target.st_ino) != (st_link.st_dev, st_link.st_ino):
-            raise OSError(errno.ELOOP, "root symlink target mismatch")
-        os.close(link_fd)
-        link_fd = None
+            raise OSError(errno.ELOOP, "insecure root symlink component")
+        target_fd = os.open(comp, strict_flags, dir_fd=private_fd)
+        st_t = os.fstat(target_fd)
+        t_mode = stat.S_IMODE(st_t.st_mode)
+        if (
+            not stat.S_ISDIR(st_t.st_mode)
+            or st_t.st_uid != 0
+            or ((t_mode & 0o022) != 0 and not (comp == "tmp" and t_mode == 0o1777))
+        ):
+            raise OSError(errno.ELOOP, "insecure root symlink component")
         result_fd = target_fd
         target_fd = None
         return result_fd
     finally:
-        if link_fd is not None:
-            os.close(link_fd)
         if target_fd is not None:
             os.close(target_fd)
+        if private_fd is not None:
+            os.close(private_fd)
 
 
 def _open_marker_dir(base_dir, *, create=False):

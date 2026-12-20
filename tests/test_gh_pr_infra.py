@@ -866,8 +866,20 @@ def test_macos_root_symlink_guard(monkeypatch):
     real_fstat = os.fstat
     real_readlink = os.readlink
     real_close = os.close
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
 
-    state = {"target_mode": 0o40755, "link_uid": 0, "target_uid": 0, "target_ino": 222}
+    state = {
+        "comp": "var",
+        "target": "private/var",
+        "link_mode": stat.S_IFLNK | 0o755,
+        "link_uid": 0,
+        "priv_mode": 0o40755,
+        "priv_uid": 0,
+        "target_mode": 0o40755,
+        "target_uid": 0,
+    }
+    open_fds = set()
+    open_calls = []
 
     class _FakeStat:
         def __init__(self, mode, uid, dev=1, ino=222):
@@ -877,44 +889,53 @@ def test_macos_root_symlink_guard(monkeypatch):
             self.st_ino = ino
 
     def fake_open(path, flags, mode=0o777, dir_fd=None):
+        open_calls.append((path, flags, dir_fd))
+        if nofollow:
+            assert flags & nofollow, f"O_NOFOLLOW cleared for {path!r}"
         if path == "/":
+            open_fds.add(100)
             return 100
-        if path == "var" and dir_fd == 100:
-            if flags & getattr(os, "O_NOFOLLOW", 0):
-                raise OSError(errno.ELOOP, "symlink")
-            return 101
+        if path == state["comp"] and dir_fd == 100:
+            raise OSError(errno.ELOOP, "symlink")
+        if path == "opt" and dir_fd == 100:
+            raise OSError(errno.ELOOP, "symlink")
         if path == "private" and dir_fd == 100:
+            open_fds.add(102)
             return 102
-        if path == "var" and dir_fd == 102:
+        if path == state["comp"] and dir_fd == 102:
+            open_fds.add(103)
             return 103
         if path == "x" and dir_fd == 103:
             raise OSError(errno.ELOOP, "non-root symlink")
         if path == "infra-rerun":
+            open_fds.add(104)
             return 104
         return real_open(path, flags, mode, dir_fd=dir_fd)
 
     def fake_lstat(path, dir_fd=None):
-        if path == "var" and dir_fd == 100:
-            return _FakeStat(stat.S_IFLNK | 0o755, state["link_uid"], 1, 200)
+        if path in ("var", "tmp", "etc", "opt") and dir_fd == 100:
+            return _FakeStat(state["link_mode"], state["link_uid"], 1, 200)
         return real_lstat(path, dir_fd=dir_fd)
 
     def fake_fstat(fd):
-        if fd in (100, 102, 104):
-            uid = os.geteuid() if fd == 104 else 0
-            return _FakeStat(0o40755 if fd != 104 else 0o40700, uid, 1, fd)
-        if fd == 101:
-            return _FakeStat(state["target_mode"], state["target_uid"], 1, 222)
+        if fd == 100:
+            return _FakeStat(0o40755, 0, 1, 100)
+        if fd == 102:
+            return _FakeStat(state["priv_mode"], state["priv_uid"], 1, 102)
         if fd == 103:
-            return _FakeStat(state["target_mode"], state["target_uid"], 1, state["target_ino"])
+            return _FakeStat(state["target_mode"], state["target_uid"], 1, 103)
+        if fd == 104:
+            return _FakeStat(0o40700, os.geteuid(), 1, 104)
         return real_fstat(fd)
 
     def fake_readlink(path, dir_fd=None):
-        if path == "var" and dir_fd == 100:
-            return "private/var"
+        if path in ("var", "tmp", "etc", "opt") and dir_fd == 100:
+            return state["target"]
         return real_readlink(path, dir_fd=dir_fd)
 
     def fake_close(fd):
-        if fd in (100, 101, 102, 103, 104):
+        if fd in (100, 102, 103, 104):
+            open_fds.discard(fd)
             return None
         return real_close(fd)
 
@@ -924,25 +945,115 @@ def test_macos_root_symlink_guard(monkeypatch):
     monkeypatch.setattr(os, "readlink", fake_readlink)
     monkeypatch.setattr(os, "close", fake_close)
 
-    assert infra._open_marker_dir(Path("/var"), create=False) == 104
+    # Allowlisted comps and both relative/absolute private/<comp> targets succeed without clearing O_NOFOLLOW.
+    for comp, target, mode in (
+        ("var", "private/var", 0o40755),
+        ("var", "/private/var", 0o40755),
+        ("etc", "private/etc", 0o40755),
+        ("etc", "/private/etc", 0o40755),
+        ("tmp", "private/tmp", 0o41777),
+        ("tmp", "/private/tmp", 0o41777),
+        ("tmp", "private/tmp", 0o40755),
+    ):
+        state.update(
+            comp=comp, target=target, link_mode=stat.S_IFLNK | 0o755, link_uid=0,
+            priv_mode=0o40755, priv_uid=0, target_mode=mode, target_uid=0,
+        )
+        open_fds.clear()
+        assert infra._open_marker_dir(Path(f"/{comp}"), create=False) == 104
+        assert open_fds == {104}
+        os.close(104)
 
-    state["target_mode"] = 0o40777
+    # Direct call enforces O_NOFOLLOW even if caller omits it.
+    state.update(comp="var", target="private/var", target_mode=0o40755)
+    open_fds.clear()
+    assert infra._open_macos_root_symlink(100, "var", os.O_RDONLY) == 103
+    assert open_fds == {103}
+    os.close(103)
+
+    # Non-allowlisted comp rejected.
+    state.update(comp="opt", target="private/opt")
+    open_fds.clear()
+    with pytest.raises(OSError):
+        infra._open_marker_dir(Path("/opt"), create=False)
+    assert open_fds == set()
+
+    # Non-allowlisted symlink targets rejected.
+    for bad_target in (
+        "",
+        "/",
+        "/var",
+        "private/tmp",
+        "/private/other",
+        "private/var/sub",
+        "private/../private/var",
+    ):
+        state.update(comp="var", target=bad_target)
+        open_fds.clear()
+        with pytest.raises(OSError):
+            infra._open_marker_dir(Path("/var"), create=False)
+        assert open_fds == set()
+
+    # Non-symlink and non-root symlink owner rejected.
+    state.update(comp="var", target="private/var", link_mode=0o40755, link_uid=0)
+    with pytest.raises(OSError):
+        infra._open_marker_dir(Path("/var"), create=False)
+    state.update(link_mode=stat.S_IFLNK | 0o755, link_uid=1000)
     with pytest.raises(OSError):
         infra._open_marker_dir(Path("/var"), create=False)
 
-    state["target_mode"] = 0o40755
-    state["link_uid"] = 1000
-    with pytest.raises(OSError):
-        infra._open_marker_dir(Path("/var"), create=False)
+    # Insecure private directory owner, type, or write bits (including sticky) rejected.
+    for bad_priv_mode, bad_priv_uid in (
+        (0o40755, 1000),
+        (0o100644, 0),
+        (0o40777, 0),
+        (0o40775, 0),
+        (0o41777, 0),
+    ):
+        state.update(comp="var", target="private/var", link_uid=0, priv_mode=bad_priv_mode, priv_uid=bad_priv_uid)
+        open_fds.clear()
+        with pytest.raises(OSError):
+            infra._open_marker_dir(Path("/var"), create=False)
+        assert open_fds == set()
 
-    state["link_uid"] = 0
-    state["target_ino"] = 999
-    with pytest.raises(OSError):
-        infra._open_marker_dir(Path("/var"), create=False)
+    # Sticky 0o1777 and group/world write bits rejected on private/var and private/etc.
+    state.update(priv_mode=0o40755, priv_uid=0)
+    for comp in ("var", "etc"):
+        for bad_mode, bad_uid in (
+            (0o40755, 1000),
+            (0o40777, 0),
+            (0o40775, 0),
+            (0o41777, 0),
+            (0o100644, 0),
+        ):
+            state.update(comp=comp, target=f"private/{comp}", target_mode=bad_mode, target_uid=bad_uid)
+            open_fds.clear()
+            with pytest.raises(OSError):
+                infra._open_marker_dir(Path(f"/{comp}"), create=False)
+            assert open_fds == set()
 
-    state["target_ino"] = 222
+    # private/tmp rejects non-0o1777 writable modes, setuid/setgid+sticky, and non-root owner.
+    for bad_mode, bad_uid in (
+        (0o41777, 1000),
+        (0o40777, 0),
+        (0o40775, 0),
+        (0o41775, 0),
+        (0o41757, 0),
+        (0o43777, 0),
+    ):
+        state.update(comp="tmp", target="private/tmp", target_mode=bad_mode, target_uid=bad_uid)
+        open_fds.clear()
+        with pytest.raises(OSError):
+            infra._open_marker_dir(Path("/tmp"), create=False)
+        assert open_fds == set()
+
+    # Nested symlink under /var still fails closed.
+    state.update(comp="var", target="private/var", target_mode=0o40755, target_uid=0)
+    open_fds.clear()
     with pytest.raises(OSError):
         infra._open_marker_dir(Path("/var/x"), create=False)
+    assert open_fds == set()
+    assert open_calls
 
 
 def test_sanitize_same_repo_url_and_workflow_run_url_hardening():
@@ -1065,6 +1176,25 @@ def test_converged_sanitizer_redacts_secrets_and_preserves_safe_text():
     ):
         assert leaked not in infra.sanitize_log_text(url_vec)
 
+    # Post-slash `@` inside first path segment when authority also contains `@`.
+    evil_host = "evil.test"
+    for vec, expected in (
+        ("".join([sch, user, ":", pw, "@", "s/w", "@", evil_host, "/p"]), "".join([sch, "[REDACTED]@", evil_host, "/p"])),
+        ("".join([sch, user, ":", pw, "@", "s.com/w", "@", evil_host, "/p"]), "".join([sch, "[REDACTED]@", evil_host, "/p"])),
+        ("".join([sch, user, "@", "s/w", "@", evil_host, "/p"]), "".join([sch, "[REDACTED]@", evil_host, "/p"])),
+        ("".join([sch, user, "@", "s.com/w", "@", evil_host, "/p"]), "".join([sch, "[REDACTED]@", evil_host, "/p"])),
+        ("".join([sch, user, ":", pw, "@", "s/w@x@", evil_host, "/p"]), "".join([sch, "[REDACTED]@", evil_host, "/p"])),
+        ("".join([sch, user, ":", pw, "@", "s/w%40", evil_host, "/p"]), "".join([sch, "[REDACTED]@", evil_host, "/p"])),
+        ("".join([sch, user, ":", pw, "@", "s/w%2540", evil_host, "/p"]), "".join([sch, "[REDACTED]/p"])),
+        ("".join([sch, user, ":", pw, "@", "s/w@", evil_host, ":8080/@alice/repo"]), "".join([sch, "[REDACTED]@", evil_host, ":8080/@alice/repo"])),
+        ("".join([sch, user, "@", "[::1]:8080/w@", evil_host, "/p"]), "".join([sch, "[REDACTED]@", evil_host, "/p"])),
+        ("".join([sch, user, ":", pw, "@", "[::1]@", evil_host, "/p"]), "".join([sch, "[REDACTED]@", evil_host, "/p"])),
+        ("".join([sch, user, ":", pw, "@", host, "/@alice/repo"]), "".join([sch, "[REDACTED]@", host, "/@alice/repo"])),
+        ("".join([sch, user, ":", pw, "@", "[::1]:8080/@alice/repo"]), "".join([sch, "[REDACTED]@[::1]:8080/@alice/repo"])),
+        ("".join([sch, user, ":", pw, "@", "intranet:8080/@alice/repo"]), "".join([sch, "[REDACTED]@intranet:8080/@alice/repo"])),
+    ):
+        assert infra.sanitize_log_text(vec) == expected
+
     # Authorization / Proxy-Authorization headers.
     aws_kw = "AWS4-" + "HMAC-SHA256"
     sig_kw = "Sign" + "ature="
@@ -1119,6 +1249,7 @@ def test_sanitizer_50k_adversarial_benchmarks_are_linear():
         f"{ah}: " + "a" * 50000,
         f"{ah}: a, b=c," * 2000,
         "[::1]:8080/@alice/repo " * 2200,
+        "".join([cred_prefix, "s/", "%25" * 16000, "X"]),
     ):
         t0 = time.perf_counter()
         infra.sanitize_log_text(payload)
