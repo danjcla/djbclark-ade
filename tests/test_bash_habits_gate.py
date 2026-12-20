@@ -3,9 +3,11 @@ status read as the command's are denied; `sudo -n` without `-k` gets a warning. 
 2026-10-18 slips plus the forms this machine's agents use every day, which must keep passing."""
 import atexit
 import json
+import math
 import os
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -64,26 +66,85 @@ def within_cpu(limit, work, attempts=3):
 UNBUDGETED = 300      # seconds: only ends a hung scan; the budget tests below cover the hook's real wall-clock budget
 
 
-def run_linear(limit, command):
+def _default_wall_timeout(limit):
+    return min(float(UNBUDGETED + 30), max(30.0, float(limit) * 6.0))
+
+
+def run_linear(limit, command, *, wall_timeout=None):
     """`run`, held to `limit` CPU seconds by `within_cpu`, with the hook's wall-clock budget raised out of the way: under load
-    the 20 s default ends a linear scan early, and a scan cut short would also read as cheap, so a budget deny always fails."""
+    the 20 s default ends a linear scan early, and a scan cut short would also read as cheap, so a budget deny always fails.
+    `wall_timeout` bounds a scan that blocks without consuming CPU so it fails promptly instead of waiting UNBUDGETED + 30 s."""
+    if wall_timeout is None:
+        timeout = _default_wall_timeout(limit)
+    else:
+        if isinstance(wall_timeout, bool) or not isinstance(wall_timeout, (int, float)):
+            raise ValueError(f"wall_timeout must be a positive finite number, got {wall_timeout!r}")
+        timeout = float(wall_timeout)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError(f"wall_timeout must be a positive finite number, got {wall_timeout!r}")
     driver = ("import importlib.util\n"
               f"spec = importlib.util.spec_from_file_location('bhg_linear', {str(HOOK)!r})\n"
               "mod = importlib.util.module_from_spec(spec)\n"
               "spec.loader.exec_module(mod)\n"
               f"mod.BUDGET_MAX = {UNBUDGETED}\n"
               "mod.main()\n")
+    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+    env = dict(os.environ, BASH_HABITS_GATE_BUDGET=str(UNBUDGETED))
 
     def once():
-        r = subprocess.run([sys.executable, "-c", driver], capture_output=True, text=True, timeout=UNBUDGETED + 30,
-                           input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}),
-                           env=dict(os.environ, BASH_HABITS_GATE_BUDGET=str(UNBUDGETED)))
-        assert r.returncode == 0, r.stderr
-        out = json.loads(r.stdout)["hookSpecificOutput"] if r.stdout.strip() else None
+        with subprocess.Popen(
+            [sys.executable, "-c", driver],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=(os.name == "posix"),
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(input=payload, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.kill()
+                proc.communicate()
+                raise AssertionError(
+                    f"exceeded {timeout:g}s wall-clock backstop (CPU limit {limit:g}s)"
+                ) from exc
+            assert proc.returncode == 0, stderr
+        out = json.loads(stdout)["hookSpecificOutput"] if stdout.strip() else None
         assert not out or "time budget" not in out.get("permissionDecisionReason", ""), out
         return out
 
     return within_cpu(limit, once)
+
+
+def test_run_linear_fails_promptly_on_wall_timeout(tmp_path, monkeypatch):
+    """Carried 141: a scan that blocks without burning CPU must hit the wall-clock backstop instead of waiting UNBUDGETED + 30 s."""
+    sleeping_hook = tmp_path / "sleeping_hook.py"
+    sleeping_hook.write_text("import time\nBUDGET_MAX = 45.0\ndef main():\n    time.sleep(60)\n")
+    monkeypatch.setattr(sys.modules[__name__], "HOOK", sleeping_hook)
+    started = time.monotonic()
+    with pytest.raises(AssertionError, match=r"0\.3s wall-clock backstop \(CPU limit 5s\)"):
+        run_linear(5, "echo hi", wall_timeout=0.3)
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), float("-inf"), True, False, "1"])
+def test_run_linear_rejects_invalid_wall_timeout(value):
+    with pytest.raises(ValueError, match="wall_timeout"):
+        run_linear(5, "echo hi", wall_timeout=value)
+
+
+def test_run_linear_default_wall_timeout_bounds():
+    assert _default_wall_timeout(1.5) == 30.0
+    assert _default_wall_timeout(5) == 30.0
+    assert _default_wall_timeout(12) == 72.0
+    assert _default_wall_timeout(100) == float(UNBUDGETED + 30)
 
 
 @pytest.fixture
