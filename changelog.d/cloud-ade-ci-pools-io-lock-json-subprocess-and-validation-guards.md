@@ -6,4 +6,4 @@
   environment/timeout/HTTPS/API-endpoint validation, bounded process-group
   `Popen` execution, linear-time regex checks, strict `\n` line splitting, exact
   primitive type checks, and an O(N) idempotent ANSI/control/secret diagnostic
-  sanitizer (#PR)
+  sanitizer (#1830)
