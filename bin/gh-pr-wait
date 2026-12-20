@@ -467,12 +467,12 @@ def _boot_id() -> str:
 
 def proc_start_token(pid: int) -> str | None:
     """Portable live process identity (start time token), or None if absent/zombie."""
-    if pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     stat_path = Path(f"/proc/{pid}/stat")
     if stat_path.exists():
         try:
-            rest = stat_path.read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+            rest = stat_path.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
             if rest[0] == "Z":
                 return None
             return f"{_boot_id()}:{rest[19]}"
@@ -484,6 +484,9 @@ def proc_start_token(pid: int) -> str | None:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
             timeout=5.0,
             check=False,
         )
@@ -501,7 +504,7 @@ def proc_start_token(pid: int) -> str | None:
 
 
 def pid_matches(pid: Any, token: Any) -> bool:
-    if not isinstance(pid, int) or pid <= 0 or not isinstance(token, str) or not token:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not isinstance(token, str) or not token:
         return False
     cur = proc_start_token(pid)
     return cur is not None and cur == token
@@ -1435,7 +1438,7 @@ def _ensure_safe_state_dir(base_dir: Path) -> tuple[bool, str | None]:
 
 def _read_regular_file_nofollow(path: Path, *, max_bytes: int) -> tuple[bytes | None, str | None, bool]:
     """Read a regular file without following symlinks. Returns (data, error, existed)."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(path), flags)
     except FileNotFoundError:
@@ -1542,7 +1545,7 @@ class PRLock:
         ok_dir, dir_err = _ensure_safe_state_dir(self.base_dir)
         if not ok_dir:
             return None, dir_err
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(str(self.guard_path), flags, 0o600)
         except OSError as exc:
@@ -1865,7 +1868,12 @@ def _check_base_drift(
     if pr_state_name(pr_data) != "OPEN":
         ev_state.drift_due = False
         return False
-    if ev_state.last_drift_check_mono == 0.0 and dec_done and ev_state.baseline_base_sha is None:
+    if (
+        ev_state.last_drift_check_mono == 0.0
+        and dec_done
+        and ev_state.baseline_base_sha is None
+        and not ev_state.persist_baseline
+    ):
         ev_state.drift_due = False
         return False
     now = time.monotonic()
@@ -2822,7 +2830,7 @@ class SubscriptionCoord:
             lstart = w.get("listener_start")
             if phase != "running":
                 uncertain = True
-            elif not isinstance(lpid, int) or lpid <= 0 or not isinstance(lstart, str) or not lstart:
+            elif isinstance(lpid, bool) or not isinstance(lpid, int) or lpid <= 0 or not isinstance(lstart, str) or not lstart:
                 uncertain = True
             elif pid_matches(lpid, lstart):
                 uncertain = True
@@ -3643,7 +3651,10 @@ def _run_event_stream(
                             _record_baseline_snapshot(
                                 ev_state, snap, pr_lock=pr_lock, emit_event_fn=emit_event_fn, log_fn=log_fn
                             )
-                            if ev_state.base_drift_enabled and ev_state.drift_due:
+                            if ev_state.base_drift_enabled and (
+                                ev_state.drift_due
+                                or (ev_state.persist_baseline and ev_state.baseline_base_sha is None)
+                            ):
                                 _check_base_drift(
                                     pr_ref,
                                     snap,
@@ -3683,15 +3694,20 @@ def _run_event_stream(
                 pr_data, fetch_err, rl = fetch_pr_state(pr_ref, for_mode, timeout=t_read)
                 ev_state.last_read_mono = time.monotonic()
                 next_safety = ev_state.last_read_mono + safety_interval
-                if fetch_err is not None:
-                    log_fn(f"warning: {fetch_err}")
-                    if rl:
-                        base_b = min_poll_interval()
-                        ev_state.rate_backoff_s = min(
-                            300.0, max(base_b, ev_state.rate_backoff_s * 2 if ev_state.rate_backoff_s else base_b)
+                if fetch_err is not None or pr_data is None:
+                    if ev_state.base_drift_enabled and ev_state.drift_due:
+                        ev_state.last_drift_check_mono = max(
+                            ev_state.last_drift_check_mono, ev_state.last_read_mono
                         )
-                        log_fn(f"rate limit hit; backing off {ev_state.rate_backoff_s:g}s")
-                elif pr_data is not None:
+                    if fetch_err is not None:
+                        log_fn(f"warning: {fetch_err}")
+                        if rl:
+                            base_b = min_poll_interval()
+                            ev_state.rate_backoff_s = min(
+                                300.0, max(base_b, ev_state.rate_backoff_s * 2 if ev_state.rate_backoff_s else base_b)
+                            )
+                            log_fn(f"rate limit hit; backing off {ev_state.rate_backoff_s:g}s")
+                else:
                     prev_pr = last_pr
                     last_pr = pr_data
                     dec, eff_pr, runs_rl = _evaluate_with_workflow_runs(
@@ -3710,17 +3726,22 @@ def _run_event_stream(
                         ev_state, eff_pr, pr_lock=pr_lock, emit_event_fn=emit_event_fn, log_fn=log_fn
                     )
                     drift_rl = False
-                    if ev_state.base_drift_enabled and ev_state.drift_due and not runs_rl:
-                        drift_rl = _check_base_drift(
-                            pr_ref,
-                            eff_pr,
-                            ev_state,
-                            deadline_mono=deadline_mono,
-                            dec_done=dec.done,
-                            pr_lock=pr_lock,
-                            emit_event_fn=emit_event_fn,
-                            log_fn=log_fn,
-                        )
+                    if ev_state.base_drift_enabled and ev_state.drift_due:
+                        if not runs_rl:
+                            drift_rl = _check_base_drift(
+                                pr_ref,
+                                eff_pr,
+                                ev_state,
+                                deadline_mono=deadline_mono,
+                                dec_done=dec.done,
+                                pr_lock=pr_lock,
+                                emit_event_fn=emit_event_fn,
+                                log_fn=log_fn,
+                            )
+                        else:
+                            ev_state.last_drift_check_mono = max(
+                                ev_state.last_drift_check_mono, ev_state.last_read_mono
+                            )
                     if dec.done:
                         return _finish(dec.ok, dec.exit_code, dec.reason)
                     if runs_rl or drift_rl:

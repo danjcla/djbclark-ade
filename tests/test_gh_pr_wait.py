@@ -558,7 +558,7 @@ def test_concurrent_delete_on_exit_waiters_only_last_deletes(tmp_path):
             pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
         ],
         "listen_actions": [
-            {"after_pr_views": 1, "delay_s": 0.4, "kind": "event", "event": {"id": "ev_a", "type": "com.github.pull_request.check_suite.status.changed.v1"}},
+            {"after_pr_views": 1, "delay_s": 1.0, "kind": "event", "event": {"id": "ev_a", "type": "com.github.pull_request.check_suite.status.changed.v1"}},
         ],
     }
     cfg_b = {
@@ -569,7 +569,7 @@ def test_concurrent_delete_on_exit_waiters_only_last_deletes(tmp_path):
             pr_state(checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]),
         ],
         "listen_actions": [
-            {"after_pr_views": 1, "delay_s": 0.9, "kind": "event", "event": {"id": "ev_b", "type": "com.github.pull_request.check_suite.status.changed.v1"}},
+            {"after_pr_views": 1, "delay_s": 1.8, "kind": "event", "event": {"id": "ev_b", "type": "com.github.pull_request.check_suite.status.changed.v1"}},
         ],
     }
     env_a, log_a = make_env(tmp_path / "a", cfg_a, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.02"}, state_dir=shared_state)
@@ -2836,7 +2836,7 @@ def test_170_baseline_replay_after_restart_and_offline_base_drift(tmp_path):
     }
     env_r1, _ = make_env(tmp_path / "r1", cfg_r1, state_dir=sdir, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     res_r1 = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "review", "--persist-baseline", "--fallback-interval", "0.05", "--timeout", "0.25s", "--no-deadline", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "review", "--persist-baseline", "--fallback-interval", "0.05", "--timeout", "0.75s", "--no-deadline", "--json"],
         env_r1,
     )
     assert res_r1.returncode == 8, res_r1.stderr
@@ -2861,7 +2861,7 @@ def test_170_baseline_replay_after_restart_and_offline_base_drift(tmp_path):
 
     # Run 3 restarts with same R1 -> no duplicate replay (waits until timeout).
     res_r3 = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "review", "--persist-baseline", "--fallback-interval", "0.05", "--timeout", "0.25s", "--no-deadline", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "review", "--persist-baseline", "--fallback-interval", "0.05", "--timeout", "0.75s", "--no-deadline", "--json"],
         env_r2,
     )
     assert res_r3.returncode == 8, res_r3.stderr
@@ -2880,7 +2880,7 @@ def test_170_baseline_replay_after_restart_and_offline_base_drift(tmp_path):
     }
     env_a1, _ = make_env(tmp_path / "a1", cfg_a1, state_dir=sdir2, extra_env={"GH_PR_WAIT_TEST_MIN_INTERVAL": "0.05"})
     res_a1 = run_wait(
-        ["https://github.com/djbclark/demo/pull/42", "--for", "any", "--base-drift", "--persist-baseline", "--fallback-interval", "0.05", "--timeout", "0.25s", "--no-deadline", "--json"],
+        ["https://github.com/djbclark/demo/pull/42", "--for", "any", "--base-drift", "--persist-baseline", "--fallback-interval", "0.05", "--timeout", "0.75s", "--no-deadline", "--json"],
         env_a1,
     )
     assert res_a1.returncode == 8, res_a1.stderr
@@ -2926,5 +2926,260 @@ def test_170_supervised_argv_forwards_opt_in_flags():
     assert "--persist-baseline" in argv_on
 
 
+def test_170_base_drift_failed_reread_respects_60s_quota_floor(tmp_path, monkeypatch):
+    """Non-rate-limit fetch_pr_state errors while drift_due is True must never retry faster than >=60s."""
+    import select as real_select
+    import types
+
+    mod = load_module()
+    monkeypatch.setenv("GH_PR_WAIT_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("GH_PR_WAIT_TEST_MIN_INTERVAL", raising=False)
+    monkeypatch.setattr(mod, "_apply_checks_status", lambda *_a, **_k: None)
+
+    now = [1000.0]
+    r_out, w_out = os.pipe()
+    r_err, w_err = os.pipe()
+    os.write(w_err, b"Listening for events.\n")
+    os.write(w_out, b'{"id":"e1","type":"com.github.pull_request.merge_conflict.v1","data":{}}\n')
+
+    def fake_select(rl, _wl, _xl, t=0.0):
+        r, _, _ = real_select.select(rl, [], [], 0.0)
+        if r:
+            return r, [], []
+        now[0] += max(0.0, t)
+        return [], [], []
+
+    monkeypatch.setattr(
+        mod,
+        "time",
+        types.SimpleNamespace(
+            monotonic=lambda: now[0],
+            sleep=lambda s: now.__setitem__(0, now[0] + max(0.0, s)),
+        ),
+    )
+    monkeypatch.setattr(mod, "select", types.SimpleNamespace(select=fake_select))
+    monkeypatch.setattr(
+        mod,
+        "_acquire_subscription",
+        lambda pr_ref, want, sess, *_a, **_k: (setattr(sess, "sub_id", "sub_1") or (True, None)),
+    )
+
+    class FakeProc:
+        pid = os.getpid()
+        stdout = os.fdopen(r_out, "rb", buffering=0)
+        stderr = os.fdopen(r_err, "rb", buffering=0)
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *_a, **_k: FakeProc())
+    calls: list[float] = []
+
+    def fake_fetch(pr_ref, _for_mode, *, timeout=30.0):
+        calls.append(round(now[0] - 1000.0, 1))
+        if len(calls) == 1:
+            return (
+                {
+                    "url": pr_ref.url,
+                    "state": "OPEN",
+                    "headRefOid": "a" * 40,
+                    "mergeable": "MERGEABLE",
+                    "statusCheckRollup": [
+                        {"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS", "conclusion": ""}
+                    ],
+                },
+                None,
+                False,
+            )
+        return None, "gh pr view failed: HTTP 502 Bad Gateway", False
+
+    monkeypatch.setattr(mod, "fetch_pr_state", fake_fetch)
+    monkeypatch.setattr(
+        mod,
+        "fetch_pr_base_and_files",
+        lambda *_a, **_k: ("main", "b" * 40, [{"path": "x.py"}], False, None, False),
+    )
+
+    try:
+        pr = mod.PRRef("https://github.com/o/r/pull/1", "github.com", "o", "r", 1)
+        mod._run_event_stream(
+            pr,
+            for_mode="checks",
+            ev_state=mod.EvalState(
+                for_mode="checks",
+                base_drift_enabled=True,
+                auto_rerun=False,
+                cancel_superseded=False,
+            ),
+            deadline_mono=1190.0,
+            safety_interval=300.0,
+            attach_timeout=20.0,
+            delete_on_exit=False,
+            cancel=mod.CancelState(),
+            log_fn=lambda *_: None,
+        )
+    finally:
+        os.close(w_out)
+        os.close(w_err)
+
+    assert calls == [0.0, 2.0, 62.0, 122.0, 182.0]
+    for prev, cur in zip(calls[1:-1], calls[2:], strict=True):
+        assert cur - prev >= 60.0
 
 
+def test_170_persist_baseline_populates_initial_base_sha_when_immediately_done(tmp_path):
+    """Initial --base-drift --persist-baseline run exiting immediately (dec_done=True) still persists base_sha."""
+    sdir = tmp_path / "state"
+    b0 = "a" * 40
+    b1 = "b" * 40
+    cfg1 = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(
+                checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+            )
+        ],
+        "pr_base_files_views": [_base_files_resp(b0, [{"path": "bin/gh-pr-wait"}])],
+    }
+    env1, _ = make_env(tmp_path / "run1", cfg1, state_dir=sdir)
+    r1 = run_wait(
+        [
+            "https://github.com/djbclark/demo/pull/42",
+            "--for", "checks",
+            "--base-drift",
+            "--persist-baseline",
+            "--no-deadline",
+            "--json",
+        ],
+        env1,
+    )
+    assert r1.returncode == 0, r1.stderr
+    baseline_files = list(sdir.glob("pr-*.baseline.json"))
+    assert len(baseline_files) == 1
+    persisted = json.loads(baseline_files[0].read_text(encoding="utf-8"))
+    assert persisted["base_sha"] == b0
+
+    # Offline base-branch drift to b1 touching bin/gh-pr-wait is detected on the next immediate-done run.
+    cfg2 = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(
+                checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+            )
+        ],
+        "pr_base_files_views": [_base_files_resp(b1, [{"path": "bin/gh-pr-wait"}])],
+        "compare_seq": [{"status": "ahead", "files": [{"filename": "bin/gh-pr-wait"}]}],
+    }
+    env2, _ = make_env(tmp_path / "run2", cfg2, state_dir=sdir)
+    r2 = run_wait(
+        [
+            "https://github.com/djbclark/demo/pull/42",
+            "--for", "checks",
+            "--base-drift",
+            "--persist-baseline",
+            "--no-deadline",
+            "--json",
+        ],
+        env2,
+    )
+    assert r2.returncode == 0, r2.stderr
+    out2 = json.loads(r2.stdout)
+    assert len(out2["base_drift_events"]) == 1
+    assert out2["base_drift_events"][0]["previous_base_sha"] == b0
+    assert out2["base_drift_events"][0]["base_sha"] == b1
+    assert out2["base_drift_events"][0]["overlap"] == ["bin/gh-pr-wait"]
+
+
+def test_170_read_regular_file_nofollow_rejects_fifo_without_blocking(tmp_path, monkeypatch):
+    """_read_regular_file_nofollow and --persist-baseline reject named pipes (FIFOs) immediately without blocking."""
+    mod = load_module()
+    sdir = tmp_path / "state"
+    sdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(sdir, 0o700)
+    monkeypatch.setenv("GH_PR_WAIT_STATE_DIR", str(sdir))
+
+    fifo = tmp_path / "test.fifo"
+    os.mkfifo(fifo)
+    data, err, existed = mod._read_regular_file_nofollow(fifo, max_bytes=1024)
+    assert data is None
+    assert existed is True
+    assert err is not None and "non-regular file" in err
+
+    pr_ref = mod.PRRef("https://github.com/djbclark/demo/pull/42", "github.com", "djbclark", "demo", 42)
+    lock = mod.PRLock(pr_ref, "checks")
+    os.mkfifo(lock.lock_path)
+    cfg = {
+        "create_error": {"stderr": "HTTP 403 Forbidden", "rc": 1},
+        "pr_views": [
+            pr_state(
+                checks=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+            )
+        ],
+    }
+    env, _ = make_env(tmp_path / "fifo_lock", cfg, state_dir=sdir)
+    r_lock = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--persist-baseline", "--timeout", "2s", "--no-deadline", "--json"],
+        env,
+    )
+    assert r_lock.returncode == 1
+    assert json.loads(r_lock.stdout)["reason"] == "unsafe_state_file"
+    lock.lock_path.unlink()
+
+    os.mkfifo(lock.baseline_path)
+    r_base = run_wait(
+        ["https://github.com/djbclark/demo/pull/42", "--persist-baseline", "--timeout", "2s", "--no-deadline", "--json"],
+        env,
+    )
+    assert r_base.returncode == 1
+    assert json.loads(r_base.stdout)["reason"] == "unsafe_state_file"
+
+
+def test_170_proc_start_token_and_pid_matches_hardening(tmp_path, monkeypatch):
+    """proc_start_token handles non-UTF-8 comm and TZ differences; pid_matches rejects bool PIDs."""
+    mod = load_module()
+    live_tok = mod.proc_start_token(os.getpid())
+    assert live_tok is not None
+
+    # 1. Reject bool PIDs (isinstance(True, int) is True in Python).
+    assert mod.proc_start_token(True) is None  # type: ignore[arg-type]
+    assert mod.proc_start_token(False) is None  # type: ignore[arg-type]
+    assert mod.pid_matches(True, live_tok) is False
+    assert mod.pid_matches(False, live_tok) is False
+    pid1_tok = mod.proc_start_token(1)
+    if pid1_tok is not None:
+        assert mod.pid_matches(True, pid1_tok) is False
+
+    # 2. Non-UTF-8 bytes in /proc/<pid>/stat (comm) do not raise UnicodeDecodeError.
+    bad_stat = tmp_path / "stat"
+    bad_stat.write_bytes(b"42 (bad\xffcomm)y) S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0\n")
+    orig_path = mod.Path
+    monkeypatch.setattr(
+        mod,
+        "Path",
+        lambda s: bad_stat if s == "/proc/999999/stat" else orig_path(s),
+    )
+    tok = mod.proc_start_token(999999)
+    assert tok is not None and tok.endswith(":12345")
+
+    # 3. macOS/BSD ps fallback produces identical tokens regardless of caller TZ / LC_ALL.
+    monkeypatch.setattr(
+        mod,
+        "Path",
+        lambda s: orig_path("/nonexistent_proc_stat") if str(s).startswith("/proc/") else orig_path(s),
+    )
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("LC_ALL", "C")
+    t_utc = mod.proc_start_token(os.getpid())
+    monkeypatch.setenv("TZ", "America/New_York")
+    t_ny = mod.proc_start_token(os.getpid())
+    assert t_utc is not None
+    assert t_utc == t_ny
