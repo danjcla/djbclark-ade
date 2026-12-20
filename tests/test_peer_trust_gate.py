@@ -221,8 +221,8 @@ def test_shipped_config_lists_the_default_patterns(box):
     assert section["ids"] == []
     assert section["title_patterns"] == [
         "injection",
-        r"\b(?:pr|prs|issue|issues|external|untrusted)[-_ ]triage\b",
-        r"\btriage[-_ ](?:pr|prs|issue|issues)\b",
+        r"(?<![A-Za-z0-9])(?:pr|prs|issue|issues|external|untrusted)[-_:/ ]+triage(?![A-Za-z0-9])",
+        r"(?<![A-Za-z0-9])triage[-_:/ ]+(?:pr|prs|issue|issues|external|untrusted)(?![A-Za-z0-9])",
         "review-pr",
         "pr-review",
         "adversary",
@@ -512,6 +512,11 @@ def test_ordinary_titles_stay_trusted_even_with_review_in_them(box, title):
     "triage-issue", "triage issues", "triage_issues",
     "external-triage", "external triage",
     "untrusted-triage", "Untrusted-Triage lead",
+    "external_pr_triage", "pr_triage_worker", "my_pr_triage",
+    "triage_pr_123", "triage_pr_worker", "untrusted_triage_bot", "issue_triage_worker",
+    "triage-external", "triage external", "triage-untrusted", "triage untrusted",
+    "triage external PR", "triage: PR #123", "triage: issue #45",
+    "PR: triage", "pr/triage", "triage/pr",
 ])
 def test_external_artifact_triage_titles_are_sensitive(box, monkeypatch, use_fallback, title):
     if use_fallback:
@@ -524,7 +529,11 @@ def test_external_artifact_triage_titles_are_sensitive(box, monkeypatch, use_fal
 @pytest.mark.parametrize("title", [
     "triage", "CI failure triage", "CI failure triage worker",
     "flake triage", "bug triage", "bug triage worker",
-    "retry-triage", "triage-local", "triage-process", "expr-triage", "re-triage",
+    "CI: triage", "bug: triage",
+    "retry-triage", "triage-local", "triage-process", "triage_process",
+    "expr-triage", "re-triage", "sprint_triage", "triage_prd",
+    "mypr-triage", "pr-triage2", "triage_pr2",
+    "triage-internal", "build_triage_worker",
 ])
 def test_ordinary_triage_titles_stay_trusted_without_label(box, monkeypatch, use_fallback, title):
     if use_fallback:

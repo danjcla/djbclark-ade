@@ -88,8 +88,8 @@ SAFE_SERVER = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 DEFAULT_SENSITIVE_IDS = ()
 DEFAULT_SENSITIVE_PATTERNS = (
     "injection",
-    r"\b(?:pr|prs|issue|issues|external|untrusted)[-_ ]triage\b",
-    r"\btriage[-_ ](?:pr|prs|issue|issues)\b",
+    r"(?<![A-Za-z0-9])(?:pr|prs|issue|issues|external|untrusted)[-_:/ ]+triage(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])triage[-_:/ ]+(?:pr|prs|issue|issues|external|untrusted)(?![A-Za-z0-9])",
     "review-pr",
     "pr-review",
     "adversary",
