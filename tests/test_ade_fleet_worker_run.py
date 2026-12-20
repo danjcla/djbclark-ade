@@ -1373,3 +1373,263 @@ def test_admit_remote_launch_remote_and_archive_validation_and_scrubbing(tmp_pat
     assert lrc == 0 and lout is not None
     assert ("spawned", ("22222222-2222-4222-8222-222222222222", None)) in lease_events
     assert ("released", "lw-9") in lease_events
+
+
+def test_wave2_url_query_fragment_ansi_and_perf_guards() -> None:
+    import time
+
+    scheme_h = "https://"
+    scheme_p = "http://"
+    sec1 = "SEC" + "1_val"
+    sec2 = "SEC" + "2_val"
+
+    # Comma- and semicolon-adjacent cred+cred and clean+cred pairs.
+    for sep in (",", ";"):
+        pair = f"{scheme_h}u1:{sec1}@example.com/a{sep}{scheme_h}u2:{sec2}@example.org/b"
+        cleaned_pair = fwr._scrub_text(pair)
+        assert sec1 not in cleaned_pair and sec2 not in cleaned_pair
+        assert f"[REDACTED]@example.com/a{sep}{scheme_h}[REDACTED]@example.org/b" in cleaned_pair
+
+        clean_then_cred = f"{scheme_h}example.com/clean{sep}{scheme_p}u2:{sec2}@example.org/b"
+        cleaned_cc = fwr._scrub_text(clean_then_cred)
+        assert sec2 not in cleaned_cc
+        assert f"{scheme_h}example.com/clean{sep}{scheme_p}[REDACTED]@example.org/b" in cleaned_cc
+
+    # @+/ passwords, dotted+port, leading-zero port, slash-only password, nested path URLs, go_ nested URLs.
+    cases = [
+        (f"{scheme_h}alice:s/w@example.com/repo", ("s/w",)),
+        (f"{scheme_h}alice:s.com/w@example.com/repo", ("s.com/w",)),
+        (f"{scheme_h}alice.smith:1234/@example.com/repo", ("alice.smith", "1234")),
+        (f"{scheme_h}alice:080/@example.com/repo", ("080",)),
+        (f"{scheme_h}alice/{sec1}@example.com/repo", (sec1,)),
+        (f"{scheme_h}proxy.example.test/{scheme_h}u:{sec1}/w@target.example.com/p", (sec1,)),
+        (f"{scheme_h}outer:{sec1}@proxy.example.test/go_{scheme_h}inner:{sec2}@dest.example.com/p", (sec1, sec2)),
+        (f"{scheme_h}example.com/cb?access_token={sec1}", (sec1,)),
+        (f"{scheme_h}example.com/cb?token={sec1}", (sec1,)),
+        (f"{scheme_h}example.com/cb?access%5Ftoken={sec1}", (sec1,)),
+        (f"{scheme_h}example.com/cb?access%255Ftoken={sec1}", (sec1,)),
+        (f"{scheme_h}example.com/cb#id_token={sec1}", (sec1,)),
+        (f"{scheme_h}example.com/cb#access%255Ftoken={sec1}", (sec1,)),
+        (f"{scheme_h}example.com/cb#/oauth?id_token={sec1}", (sec1,)),
+        (f"{scheme_h}example.com/login?next={scheme_h}u:{sec1}@dest.example.com/p&access%255Ftoken={sec2}", (sec1, sec2)),
+    ]
+    for raw, secrets in cases:
+        out = fwr._scrub_text(raw)
+        for sec in secrets:
+            assert sec not in out, f"{sec!r} leaked from {raw!r} -> {out!r}"
+
+    # Truncated tail URL without @/?/# is redacted defensively.
+    trunc_raw = f"{scheme_h}alice:" + ("x" * (fwr._MAX_SCRUB_INPUT_CHARS + 50))
+    trunc_out = fwr._scrub_text(trunc_raw)
+    assert trunc_out.startswith(f"{scheme_h}[REDACTED]") and trunc_out.endswith("...[truncated]")
+
+    # Preservation checks (IPv6/@user, intranet:port/@user, bare @user/repo, clean fragment).
+    for preserved in (
+        f"{scheme_h}[::1]:8080/@alice/repo",
+        f"{scheme_p}intranet:8080/@alice/repo",
+        "@alice/repo",
+        f"{scheme_h}example.com/docs#section-2",
+    ):
+        assert fwr._scrub_text(preserved) == preserved
+
+    # ANSI edge cases including ESC /def -> '/def' and multiline OSC/DCS/SOS/PM/APC + C1.
+    assert fwr._strip_ansi_linear("\x1b/def") == "/def"
+    assert fwr._strip_ansi_linear("\x1b7") == ""
+    assert fwr._strip_ansi_linear("\x1b !b") == ""
+    assert fwr._strip_ansi_linear("\x1b[123") == ""
+    assert fwr._strip_ansi_linear("\x9b123") == ""
+    assert fwr._strip_ansi_linear("\x1b[31 \x1b]0;title\x07ok") == "ok"
+    for opener in ("\x1b]", "\x1bP", "\x1bX", "\x1b^", "\x1b_"):
+        assert fwr._strip_ansi_linear(f"{opener}l1\nl2\x1b\\ok") == "ok"
+    for opener in ("\x90", "\x98", "\x9d", "\x9e", "\x9f"):
+        assert fwr._strip_ansi_linear(f"{opener}l1\nl2\x9cok") == "ok"
+        assert "l2" not in fwr._strip_ansi_linear(f"{opener}l1\nl2\x1b\\ok")
+
+    # Benchmark matrix (< 0.1s each).
+    for sample in (
+        "a" * 50_000,
+        "a" * 66_000,
+        "\x1b " * 25_000,
+        scheme_h + ("/" * 30_000) + "@" + ("a" * 10_000),
+    ):
+        t0 = time.perf_counter()
+        _ = fwr._scrub_text(sample)
+        assert (time.perf_counter() - t0) < 0.1
+
+
+def test_wave2_timeout_overflow_and_exact_type_and_rc_checks(tmp_path: Path, monkeypatch) -> None:
+    class IntSub(int):
+        pass
+
+    class FloatSub(float):
+        pass
+
+    class StrSub(str):
+        pass
+
+    # Huge int timeout raises ValueError (not OverflowError) directly and via _git.
+    with pytest.raises(ValueError, match="timeout"):
+        fwr._validate_timeout(10**400)
+    with pytest.raises(ValueError, match="timeout"):
+        fwr._git(".", ["status"], timeout=10**400)
+
+    # Exact type(...) is rejects subclasses of int, float, str, dict, list.
+    for bad_to in (IntSub(5), FloatSub(5.0)):
+        with pytest.raises(ValueError, match="timeout"):
+            fwr._validate_timeout(bad_to)
+    with pytest.raises(ValueError, match="mode"):
+        fwr._atomic_write_json(tmp_path / "m.json", {"ok": True}, mode=IntSub(0o600))
+    with pytest.raises(RuntimeError, match="unsupported value type"):
+        fwr._atomic_write_json(tmp_path / "s.json", {"n": IntSub(1)})
+    with pytest.raises(ValueError, match="HOME"):
+        fwr._validated_home({"HOME": StrSub(str(tmp_path))})
+    with pytest.raises(ValueError, match="limit"):
+        fwr._scrub_text("hello", limit=IntSub(3))
+    with pytest.raises(ValueError, match="limit"):
+        fwr._scrub_text("hello", limit=True)
+
+    # _admit_remote rejects bool False and float 0.0 returncodes.
+    for bad_rc in (False, 0.0):
+        monkeypatch.setattr(
+            fwr,
+            "_ssh_run",
+            lambda *_a, _rc=bad_rc, **_kw: subprocess.CompletedProcess([], _rc, stdout=b'{"ok": true, "reservation": "r1"}', stderr=b""),
+        )
+        rc, res_id, err = fwr._admit_remote("vps-hub")
+        assert rc == 1 and res_id is None and "non-integer" in err
+
+    # archive_window_remote rejects bool False and float 0.0 returncodes.
+    overlay = tmp_path / "fleet.toml"
+    _write_fleet_overlay(overlay)
+    monkeypatch.setenv("ADE_FLEET_OVERLAY", str(overlay))
+    for bad_rc in (False, 0.0):
+        monkeypatch.setattr(
+            fwr,
+            "_ssh_run",
+            lambda *_a, _rc=bad_rc, **_kw: subprocess.CompletedProcess([], _rc, stdout=b"{}", stderr=b""),
+        )
+        with pytest.raises(RuntimeError, match="non-integer"):
+            fwr.archive_window_remote(
+                target_host="vps-hub",
+                lead="11111111-1111-4111-8111-111111111111",
+                window_middle=None,
+                repo="demo-repo",
+                placement="worker",
+                idle_handled=False,
+                dry_run=True,
+            )
+
+
+def test_wave2_prescan_json_toml_and_push_time_stack_guard(tmp_path: Path, monkeypatch) -> None:
+    # Pre-parse JSON bounds block [], * 100,005, excess depth, and >4300-digit ints BEFORE json.loads().
+    def fail_json_loads(*_a, **_kw):
+        raise AssertionError("json.loads must not be called when prescan rejects payload")
+
+    monkeypatch.setattr(fwr.json, "loads", fail_json_loads)
+    for payload in (
+        "[]," * 100_005,
+        "[" * 40 + "]" * 40,
+        '{"n": ' + ("9" * 4301) + "}",
+    ):
+        with pytest.raises(ValueError):
+            fwr._parse_json_strict(payload, label="pre", max_bytes=1_000_000)
+
+    # Push-time stack guard in _validate_parsed_tree rejects before appending past max_nodes.
+    with pytest.raises(ValueError, match="nodes"):
+        fwr._validate_parsed_tree([1, 2, 3, 4], max_depth=4, max_nodes=4, label="tree")
+    fwr._validate_parsed_tree([1, 2, 3], max_depth=4, max_nodes=4, label="tree")
+
+    # Pre-parse TOML bounds block excessive nodes, depth, and integer digits BEFORE tomllib.loads().
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+        import tomli as tomllib
+
+    def fail_toml_loads(*_a, **_kw):
+        raise AssertionError("tomllib.loads must not be called when TOML prescan rejects payload")
+
+    monkeypatch.setattr(tomllib, "loads", fail_toml_loads)
+    for bad_toml in (
+        "arr = [" + ",".join("1" for _ in range(10_005)) + "]\n",
+        "x = " + ("[" * 40) + ("]" * 40) + "\n",
+        ".".join("a" for _ in range(40)) + " = 1\n",
+        "n = " + ("9" * 4301) + "\n",
+    ):
+        bad_path = tmp_path / "bad.toml"
+        bad_path.write_text(bad_toml, encoding="utf-8")
+        os.chmod(bad_path, 0o600)
+        monkeypatch.setenv("ADE_FLEET_OVERLAY", str(bad_path))
+        assert fwr._load_fleet_toml_fallback() == {"hosts": {}}
+
+
+def test_wave2_open_dir_fstat_guard_mkdir_fsync_and_fchmod_before_fsync(tmp_path: Path, monkeypatch) -> None:
+    # _open_dir_nofollow closes nxt if os.fstat(nxt) fails and calls os.fsync(cur_fd) after os.mkdir.
+    events: list[tuple[str, int]] = []
+    real_open = os.open
+    real_mkdir = os.mkdir
+    real_fstat = os.fstat
+    real_fsync = os.fsync
+    real_close = os.close
+
+    target_dir = tmp_path / "created_sub"
+
+    def spy_mkdir(path, mode=0o777, *, dir_fd=None):
+        events.append(("mkdir", 0 if dir_fd is None else dir_fd))
+        return real_mkdir(path, mode, dir_fd=dir_fd)
+
+    def spy_fsync(fd: int):
+        events.append(("fsync", fd))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(fwr.os, "mkdir", spy_mkdir)
+    monkeypatch.setattr(fwr.os, "fsync", spy_fsync)
+    opened_fd = fwr._open_dir_nofollow(target_dir, create=True, mode=0o700)
+    assert opened_fd is not None
+    real_close(opened_fd)
+    assert [e[0] for e in events] == ["mkdir", "fsync"]
+
+    closed_fds: list[int] = []
+    victim_fd_box: list[int] = []
+
+    def spy_open(path, flags, mode=0o777, *, dir_fd=None):
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if path == "created_sub":
+            victim_fd_box.append(fd)
+        return fd
+
+    def boom_fstat(fd: int):
+        if victim_fd_box and fd == victim_fd_box[0]:
+            raise OSError("fstat boom")
+        return real_fstat(fd)
+
+    def spy_close(fd: int):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(fwr.os, "open", spy_open)
+    monkeypatch.setattr(fwr.os, "fstat", boom_fstat)
+    monkeypatch.setattr(fwr.os, "close", spy_close)
+    with pytest.raises(OSError, match="fstat boom"):
+        fwr._open_dir_nofollow(target_dir, create=False)
+    assert victim_fd_box and victim_fd_box[0] in closed_fds
+
+    # _atomic_write_json calls os.fchmod BEFORE os.fsync.
+    monkeypatch.setattr(fwr.os, "open", real_open)
+    monkeypatch.setattr(fwr.os, "fstat", real_fstat)
+    monkeypatch.setattr(fwr.os, "close", real_close)
+    order: list[str] = []
+    real_fchmod = os.fchmod
+
+    def track_fchmod(fd: int, mode: int):
+        order.append("fchmod")
+        return real_fchmod(fd, mode)
+
+    def track_fsync(fd: int):
+        order.append("fsync")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(fwr.os, "fchmod", track_fchmod)
+    monkeypatch.setattr(fwr.os, "fsync", track_fsync)
+    out_file = tmp_path / "ordered.json"
+    fwr._atomic_write_json(out_file, {"ok": True}, mode=0o600)
+    assert order.index("fchmod") < order.index("fsync")
