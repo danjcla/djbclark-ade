@@ -35,6 +35,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -359,7 +360,7 @@ def run_unit(
 
 
 def maybe_notify(
-    results: list[UnitResult], *, state_dir: Path, dry_run: bool, notify_updates: bool
+    results: list[UnitResult], *, state_dir: Path, dry_run: bool, notify_updates: bool, filtered: bool = False
 ) -> None:
     if dry_run:
         return
@@ -388,15 +389,33 @@ def maybe_notify(
             new_receipts.update(unseen)
         failed_units.append(result.name)
 
-    # Prune receipts for causes absent from this run, so a fixed cause that recurs is notified again.
+    # Prune receipts for causes absent from this run, so a fixed cause that recurs is notified again. Only on a
+    # full, trustworthy run: any filtered-out unit, timeout or hard failure keeps every receipt.
+    full_run = not filtered and all(
+        r.status in ("ok", "masked")
+        or (r.status == "failed" and r.exit_code == 3 and r.failed_once and not r.failed)
+        for r in results
+    )
+    rdir = state_dir / "notified-failures"
     try:
-        rdir = state_dir / "notified-failures"
-        if rdir.is_dir():
-            for old in rdir.iterdir():
-                if old not in live_receipts:
-                    old.unlink(missing_ok=True)
+        prune = full_run and not rdir.is_symlink() and stat.S_ISDIR(rdir.lstat().st_mode)
     except OSError:
-        pass
+        prune = False
+    if prune:
+        try:
+            entries = list(rdir.iterdir())
+        except OSError:
+            entries = []
+        for old in entries:
+            try:
+                if (
+                    old not in live_receipts
+                    and re.fullmatch(r"[0-9a-f]{64}", old.name)
+                    and stat.S_ISREG(old.lstat().st_mode)
+                ):
+                    old.unlink()
+            except OSError:
+                continue
 
     updated_items = [f"{r.name}: {item}" for r in results for item in r.updated]
     if not failed_units and not (notify_updates and updated_items):
@@ -538,7 +557,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         if args.notify:
             # Serialize notification receipts with other invocations of this updater.
-            maybe_notify(results, state_dir=state_dir, dry_run=args.dry_run, notify_updates=args.notify_updates)
+            maybe_notify(results, state_dir=state_dir, dry_run=args.dry_run, notify_updates=args.notify_updates,
+                         filtered=bool(only_set or skip_set))
     finally:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
