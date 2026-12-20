@@ -27,6 +27,12 @@ LABEL = "com.djbclark.load-watch"
 ISSUE = "https://github.com/frdminc/djbclark-ade/issues/1412"
 RELEASE = "https://api.github.com/repos/frdminc/sudo-secretspec/releases/latest"
 CORE_PROVIDERS = {"antigravity", "claude", "claude-mit", "codex", "pi"}
+COORD_REQUIRED_PACKAGES = (
+    "@nats-io/jetstream",
+    "@nats-io/nats-core",
+    "@nats-io/obj",
+    "@nats-io/transport-node",
+)
 REQUIRED_COMMITS = {
     1410: "5642f233b22542fd5e1afd4fa85fb19d1a23b7c1",
     1420: "d80d8db66cab1e22a327ff50e2b158a1bab3d50a",
@@ -90,6 +96,86 @@ def coord_config(home):
     enrolled = isinstance(enrolled_config, str) and Path(enrolled_config).is_absolute()
     config = os.environ.get("ADE_COORD_CONFIG") or enrolled_config
     return enrolled, read_json(Path(config)) if isinstance(config, str) and Path(config).is_absolute() else {}
+
+
+def paseo_home_dir(home):
+    raw = os.environ.get("PASEO_HOME")
+    if not raw:
+        return home / ".paseo"
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return home / raw[2:]
+    path = Path(raw)
+    return path if path.is_absolute() else None
+
+
+def configured_coord_runtime_root(home):
+    """Resolve the runtime root for the configured ade-coord Paseo plugin without reading secrets."""
+    paseo_home = paseo_home_dir(home)
+    if paseo_home is None:
+        return None
+    config_file = paseo_home / "config.json"
+    try:
+        meta = config_file.lstat()
+        if (stat.S_ISLNK(meta.st_mode) or not stat.S_ISREG(meta.st_mode)
+                or meta.st_size > 1024 * 1024 or meta.st_mode & 0o022
+                or meta.st_uid not in (0, os.geteuid())):
+            return None
+    except OSError:
+        return None
+    data = read_json(config_file)
+    if data.get("pluginsEnabled") is False:
+        return None
+    plugins = data.get("plugins")
+    if not isinstance(plugins, dict):
+        return None
+    entry = plugins.get("ade-coord")
+    if not isinstance(entry, dict) or entry.get("enabled", True) is False:
+        return None
+    raw_path = entry.get("path")
+    if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
+        return None
+    try:
+        plugin = Path(raw_path).resolve(strict=True)
+        root = plugin.parent.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if plugin != root / "plugins" / "ade-coord":
+        return None
+    return root
+
+
+def missing_coord_packages(root):
+    node_modules = root / "lib" / "ade-coord" / "node_modules"
+    return [
+        pkg for pkg in COORD_REQUIRED_PACKAGES
+        if not (node_modules / pkg / "package.json").is_file()
+    ]
+
+
+def check_coord_deps(add, home):
+    root = configured_coord_runtime_root(home)
+    if root is None:
+        return False
+    missing = missing_coord_packages(root)
+    if not missing:
+        return False
+    node_modules = root / "lib" / "ade-coord" / "node_modules"
+    if not node_modules.is_dir():
+        detail = f"Configured ade-coord runtime ({root}) lacks lib/ade-coord/node_modules"
+    else:
+        detail = f"Configured ade-coord runtime ({root}) is missing runtime packages: {', '.join(missing)}"
+    add(
+        "coord_deps_missing",
+        "operator",
+        detail,
+        "Install the ade-coord-runtime CI artifact with bin/ade-coord-install, reconcile the ade-coord "
+        "plugin to ~/.local/share/djbclark-ade/coord/current/plugins/ade-coord with "
+        "bin/ade-paseo-plugins reconcile, and reload ade-coord; do not run npm install in a shared checkout",
+        len(missing),
+    )
+    return True
 
 
 def credential_boundary(config):
@@ -397,10 +483,12 @@ def scan(config, hosts, local, home, now):
                 if not enrolled:
                     add("coord_unenrolled", "operator", "CoordDaemon enrollment marker is missing or invalid",
                         "Enroll this host using the approved ade-coord provisioning workflow")
+                deps_missing = check_coord_deps(add, home)
                 sock = state.resolve_coord_sock(home=home)
                 if sock is None or not sock.is_socket():
-                    add("coord_sock_absent", "operator", "CoordDaemon Unix socket is missing",
-                        "Verify ade-coord enrollment and enable its Paseo plugin with operator approval")
+                    if not deps_missing:
+                        add("coord_sock_absent", "operator", "CoordDaemon Unix socket is missing",
+                            "Verify ade-coord enrollment and enable its Paseo plugin with operator approval")
                 elif not client.daemon_available():
                     add("coord_daemon_unresponsive", "operator", "CoordDaemon failed its local socket probe",
                         "Inspect CoordDaemon logs and restart the daemon with operator approval")
