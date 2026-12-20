@@ -96,6 +96,7 @@ def tools(tmp_path, monkeypatch):
     those two names); git is looked up for real. `Tools.remove(name)` makes a tool not installed."""
     for name in core.GIT_LOCATION_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)  # keep stdout checks hermetic in CI unless a test opts in
     d = tmp_path / "tools"
     log = tmp_path / "tools.log"
     _script(d / "swiftc", FAKE_SWIFTC)
@@ -377,6 +378,7 @@ def test_real_swiftlint_knows_every_rule_of_the_default_config():
 def real(tmp_path, monkeypatch):
     for name in core.GIT_LOCATION_VARS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     tool_dir = tmp_path / "realtools"
     tool_dir.mkdir()
     for name, found in (("swiftc", REAL_SWIFTC), ("swiftlint", REAL_SWIFTLINT)):
