@@ -435,7 +435,7 @@ def _fake_repo(tmp_path: Path, py_src: str | None, js_src: str | None) -> Path:
     return root
 
 
-def test_real_repo_tables_register_claude_mit_only():
+def test_real_repo_tables_register_claude_mit():
     assert A.ade_yolo_provider_registered("claude-mit") is True
     assert A.ade_yolo_provider_registered("claude-unregistered") is False
     assert A.ade_yolo_provider_registered("") is False
@@ -484,6 +484,12 @@ export const YOLO_BY_PROVIDER = {
   'claude-single': { modeId: "bypassPermissions" }
 };
 const laterRegex = /["']/g;
+const laterTemplate = `value=${JSON.stringify({ x: 1 })}`;
+const laterRegexWithDecl = /export const YOLO_BY_PROVIDER = { regexfake: {} };/;
+function scoped() {
+  const YOLO_BY_PROVIDER = { scopedfake: {} };
+  return /["']/g;
+}
 """
     root1 = _fake_repo(tmp_path / "r1", py_assign, js_src)
     assert A.ade_yolo_provider_registered("claude", repo_root=root1) is True
@@ -493,9 +499,46 @@ const laterRegex = /["']/g;
     assert A.ade_yolo_provider_registered("decoy", repo_root=root1) is False
     assert A.ade_yolo_provider_registered("strfake", repo_root=root1) is False
     assert A.ade_yolo_provider_registered("ghost", repo_root=root1) is False
+    assert A.ade_yolo_provider_registered("regexfake", repo_root=root1) is False
+    assert A.ade_yolo_provider_registered("scopedfake", repo_root=root1) is False
 
     root2 = _fake_repo(tmp_path / "r2", py_ann, js_src)
     assert A.ade_yolo_provider_registered("claude-single", repo_root=root2) is True
+
+
+@pytest.mark.parametrize("js_src", [
+    'export const YOLO_BY_PROVIDER = { claude: { re: /}, "fake": {/ } };\n',
+    'export const YOLO_BY_PROVIDER = { claude: { re: /}}/ }, "claude-alt": {} };\n',
+    'export const YOLO_BY_PROVIDER = { claude: { n: 4 / 2 } };\n',
+])
+def test_js_object_keys_rejects_unquoted_slash_in_property_value(tmp_path, js_src):
+    py_src = 'YOLO_MODE_BY_PROVIDER = {"claude": "bypassPermissions", "fake": "bypassPermissions", "claude-alt": "bypassPermissions"}\n'
+    root = _fake_repo(tmp_path, py_src, js_src)
+    js_path = root / "plugins" / "ade-yolo" / "server" / "yolo-lib.mjs"
+    assert A._js_object_keys(js_path, "YOLO_BY_PROVIDER") is None
+    assert A.ade_yolo_provider_registered("claude", repo_root=root) is False
+    assert A.ade_yolo_provider_registered("fake", repo_root=root) is False
+    assert A.ade_yolo_provider_registered("claude-alt", repo_root=root) is False
+
+
+@pytest.mark.parametrize("js_src", [
+    'export const YOLO_BY_PROVIDER = { claude: {} };\nexport const YOLO_BY_PROVIDER = { "claude-alt": {} };\n',
+    'export const YOLO_BY_PROVIDER = { claude: {} };\nconst YOLO_BY_PROVIDER = { "claude-alt": {} };\n',
+    'const YOLO_BY_PROVIDER = { claude: {} };\nconst YOLO_BY_PROVIDER = { claude: {} };\n',
+    (
+        'export const YOLO_BY_PROVIDER = { claude: {} };\n'
+        'const msg = `${a}/${b}`;\n'
+        'const laterRegex = /["\']/g;\n'
+        'export const YOLO_BY_PROVIDER = { "claude-alt": {} };\n'
+    ),
+])
+def test_js_object_keys_rejects_duplicate_declarations(tmp_path, js_src):
+    py_src = 'YOLO_MODE_BY_PROVIDER = {"claude": "bypassPermissions", "claude-alt": "bypassPermissions"}\n'
+    root = _fake_repo(tmp_path, py_src, js_src)
+    js_path = root / "plugins" / "ade-yolo" / "server" / "yolo-lib.mjs"
+    assert A._js_object_keys(js_path, "YOLO_BY_PROVIDER") is None
+    assert A.ade_yolo_provider_registered("claude", repo_root=root) is False
+    assert A.ade_yolo_provider_registered("claude-alt", repo_root=root) is False
 
 
 @pytest.mark.parametrize("py_src,js_src", [
