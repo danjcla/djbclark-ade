@@ -1219,6 +1219,34 @@ command = "herdr server (if still running)"
 platforms = ["mac"]
 notes = "AGENTS.md: never touch herdr config; inventory records so doctor reports without unloading."
 
+[[install.jobs]]
+name = "ade-ci-pools-sample"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-ci-pools-sample"
+plist = "config/launchd/com.djbclark.ade-ci-pools-sample.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-ci-pools sample"
+set = ["__STATE__={home}/.local/state/djbclark-ade/ade-ci-pools-sample-job"]
+platforms = ["linux"]
+notes = "vps-hub only. Lead enables after reviewing the live read-only sample and dry-run sync. See docs/ci-pools.md."
+
+[[install.jobs]]
+name = "ade-ci-pools-sync"
+kind = "ade-sched"
+owner = "djbclark-ade"
+class = "optional"
+chosen = false
+label = "com.djbclark.ade-ci-pools-sync"
+plist = "config/launchd/com.djbclark.ade-ci-pools-sync.plist"
+schedule = "StartInterval 300"
+command = "bin/ade-ci-pools sync-forks --apply"
+set = ["__STATE__={home}/.local/state/djbclark-ade/ade-ci-pools-sync-job"]
+platforms = ["linux"]
+notes = "vps-hub only. Lead enables after reviewing the live read-only sample and dry-run sync. See docs/ci-pools.md."
+
 # --- install.retired_jobs (slim-down C7–C16, C18–C19; doctor checks absence) ---
 
 [[install.retired_jobs]]
