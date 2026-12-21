@@ -68,6 +68,8 @@ paseo plugin install /absolute/path/to/djbclark-ade/plugins/ade-yolo
 paseo plugin ls --json  # verify enabled/running on the intended daemon
 ```
 
+When installed from the canonical `djbclark-ade` checkout, `bin/ade-update` automatically reloads `ade-yolo` (`disable` then `enable`) whenever an update touches `plugins/ade-yolo/`, and `bin/ade-install doctor` flags stale or left-disabled checkout installs (a manual `disable && enable` outside `ade-update` does not update daemon `startedAt`, so its staleness warning clears on the next `ade-update` reload or daemon restart).
+
 ## Install impact (read before installing; snapshot 2026-11-12)
 
 Installing no longer refuses any pre-existing agent because of its saved mode, missing evidence,
