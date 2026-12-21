@@ -30,10 +30,8 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import socket
-import stat
 import subprocess
 import sys
 import tomllib
@@ -870,7 +868,6 @@ def run_ensure_leads_scan(
 
         status = _agent_status(row)
         box = _box_for_agent(row, ws_by_key=ws_by_key, reg_windows=reg_windows, is_local=is_loc)
-        labels = _extract_labels(row)
         is_worker = lead_of._is_worker_row(row) or box == "WORKER"
         is_other = box == "OTHER"
 
