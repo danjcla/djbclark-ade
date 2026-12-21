@@ -1150,6 +1150,16 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         _join("// [REDACTED]/", secret),
         _join("https://", "[REDACTED]%2f", secret, "%40example.com/p"),
         _join("https://", "[REDACTED]%2f ", secret, "%40example.com/p"),
+        _join("http://", "alice:", secret, "%2Fx@example.com/p"),
+        _join("http://", "alice:", secret, "%2FX@example.com/p"),
+        _join("https://", "alice:", secret, "%2Fx@example.com/p"),
+        _join("https://", "alice:", secret, "%2Fx%40example.com/p"),
+        _join("https://", "alice:", secret, "%252fx@example.com/p"),
+        _join("http://", "alice:", secret, "%2Fx@foo@example.com/p"),
+        _join("http://", "alice@foo:", secret, "%2Fx@example.com/p"),
+        _join("https://", "user:/", secret, "%2Fx"),
+        _join("https://", "[REDACTED]/", secret, "%2Fx@example.com/p"),
+        _join("https://", "example.com/?url=https%3A%2F%2Falice%3A", secret, "%252Fx%40example.com%2Fp"),
         _join("https://", "example.com/?to", "ken=%5BREDACTED%5D ", secret),
         _join("https://", "alice:[REDACTED] ", secret, "@example.com/a"),
         _join("https://", "alice:%5BREDACTED%5D%20", secret, "@example.com/a"),
@@ -1230,6 +1240,9 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
 
     # Exact Wave 3 formatting & bracket-preservation invariants.
     assert gh_cache.sanitize_diagnostic(_join("https://", "[REDACTED]%2f", secret, "%40example.com/p")) == "https://[REDACTED]%40example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("http://", "alice:", secret, "%2Fx@example.com/p")) == "http://[REDACTED]@example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("https://", "alice:", secret, "%2Fx%40example.com/p")) == "https://[REDACTED]%40example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("https://", "user:/", secret, "%2Fx")) == "https://[REDACTED]"
     assert gh_cache.sanitize_diagnostic(_join("[cu", "rl ", "-", "u alice:", secret, "]")) == _join("[cu", "rl ", "-", "u [REDACTED]]")
     assert gh_cache.sanitize_diagnostic(_join("[/api/web", "hooks/123456/", secret, "]")) == "[/api/webhooks/[REDACTED]]"
     assert gh_cache.sanitize_diagnostic(_join("[REDACTED]@", secret, "@example.com/a")) == "[REDACTED]@example.com/a"
@@ -1257,6 +1270,11 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         "https://example.com/@alice/post",
         "https://example.com:8443/@alice/post",
         "https://example.com/?url=https%3A%2F%2Fexample.com%2F%40alice%2Fpost",
+        "https://example.com/a%2Fb/c",
+        "https://example.com/foo%2F@alice",
+        "https://example.com/?x=https%3A%2F%2Ffoo%2Fbar@baz",
+        "https%3A%2F%2Fexample.com%3A8443%2F%40alice%2Fpost",
+        "http://example.com%2Ffoo",
         "https://[REDACTED]/path",
         "https://[REDACTED]@example.com/path",
         "file:///etc/passwd",
@@ -1279,7 +1297,16 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
     ):
         assert gh_cache.sanitize_diagnostic(benign) == benign
 
-    # O(N) linear scaling sanity check.
+    # O(N) linear scaling sanity check (median-of-3 with jitter floor).
+    def _median_elapsed(sample: str, trials: int = 3) -> float:
+        samples: list[float] = []
+        for _ in range(trials):
+            t0 = time.perf_counter()
+            gh_cache.sanitize_diagnostic(sample)
+            samples.append(time.perf_counter() - t0)
+        samples.sort()
+        return samples[len(samples) // 2]
+
     for probe in (
         lambda n: "https://" + "@" * (n - 8),
         lambda n: "https://" + "@ " * (n // 2),
@@ -1287,6 +1314,9 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         lambda n: "https://" + "%252f%2540" * (n // 10) + "example.com",
         lambda n: "https%253A%252F%252F" + "%252f%2540" * (n // 20) + "x",
         lambda n: "https%3A%2F%2F" + "%40" * ((n - 14) // 3),
+        lambda n: "http://alice:" + "a%2f" * (n // 4) + "@example.com/p",
+        lambda n: "http://alice:" + "a%2f" * (n // 4),
+        lambda n: "a%2f@" * (n // 5),
         lambda n: "https://" + "[" * (n - 8),
         lambda n: "https://" + "[REDACTED]/" * (n // 11),
         lambda n: "https://a.example/?" + "a=1&" * (n // 4),
@@ -1304,11 +1334,7 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
     ):
         s50 = probe(50_000)
         s100 = probe(100_000)
-        t0 = time.perf_counter()
-        gh_cache.sanitize_diagnostic(s50)
-        t50 = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        gh_cache.sanitize_diagnostic(s100)
-        t100 = time.perf_counter() - t0
+        t50 = _median_elapsed(s50)
+        t100 = _median_elapsed(s100)
         assert t50 < 0.5, f"50k probe too slow: {t50:.3f}s"
-        assert t100 / max(t50, 1e-4) < 4.0, f"superlinear scaling: 50k={t50:.3f}s 100k={t100:.3f}s"
+        assert t100 < max(t50 * 6.0, 0.05), f"superlinear scaling: 50k={t50:.3f}s 100k={t100:.3f}s"

@@ -674,13 +674,13 @@ def _match_auth_stop(text: str, pos: int, enc_level: int) -> bool:
         return True
     if ch == "%":
         low = text[pos:pos + 5].lower()
-        if enc_level == 0 and low.startswith(("%2f", "%3f", "%23", "%26", "%3b", "%20")):
+        if enc_level == 0 and low.startswith(("%3f", "%23", "%26", "%3b", "%20")):
             return True
         if enc_level == 1 and low.startswith(("%2f", "%3f", "%23", "%26", "%3b", "%20", "%22", "%27")):
             return True
         if enc_level == 2 and low in ("%252f", "%253f", "%2523", "%2526", "%253b", "%2520", "%2522", "%2527"):
             return True
-        if enc_level == 0 and low in ("%252f", "%253f", "%2523", "%2526"):
+        if enc_level == 0 and low in ("%253f", "%2523", "%2526"):
             return True
     return False
 
@@ -803,7 +803,7 @@ def _consume_token_end(text: str, pos: int, n: int, enc_level: int, has_pct: boo
             break
         if has_pct and ch == "%":
             low = low_text[scan:scan + 5]
-            if enc_level == 0 and (low.startswith(("%2f", "%3f", "%23", "%26", "%3b", "%20", "%40")) or low in ("%252f", "%253f", "%2523", "%2526", "%2540")):
+            if enc_level == 0 and (low.startswith(("%3f", "%23", "%26", "%3b", "%20", "%40")) or low in ("%253f", "%2523", "%2526", "%2540")):
                 break
             if enc_level == 1 and low.startswith(("%2f", "%3f", "%23", "%26", "%3b", "%20", "%22", "%27", "%40")):
                 break
@@ -999,6 +999,11 @@ def _redact_uri_userinfo(text: str) -> str:
                                 bare_end = tok_e
                         scan += sl_len
                         prev_kind = "slash"
+                        continue
+                    if enc_level == 0:
+                        # RFC 3986 permits pct-encoded slashes in userinfo; only raw `/` ends authority.
+                        scan += sl_len
+                        prev_kind = "other"
                         continue
                     break
                 low = low_text[scan:scan + 5]
