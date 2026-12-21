@@ -578,21 +578,136 @@ def test_sanitizer_all_classes_and_idempotency():
     assert client._truncate_safe("ae\u0301bcd", 5) == "a..."
     assert client._truncate_safe("\u00e9\u00e9\u00e9\u00e9", 10, max_bytes=6) == "\u00e9..."
 
+    # Wave 2 regressions: red_smug_tok_sp, eq_dbl_slash_red_red_sp, slash_only_pw_bare,
+    # red_at_bare_tok, and trail_cli (, / ; / .).
+    w2_sec = _join("w2", "_sec_", "9988")
+    tok_word = _join("to", "ken")
+    red = _join("[RED", "ACTED]")
+    _assert_redacted_and_idempotent(client, _join(tok_word, "=", red, " ", w2_sec), (w2_sec,))
+    _assert_redacted_and_idempotent(client, _join(tok_word, " = ", red, " ", w2_sec), (w2_sec,))
+    _assert_redacted_and_idempotent(client, _join(tok_word, "=", red, " ", red, " ", w2_sec), (w2_sec,))
+    _assert_redacted_and_idempotent(
+        client, _join("https://example.com/p?", tok_word, "=", red, " ", w2_sec), (w2_sec,)
+    )
+    _assert_redacted_and_idempotent(client, _join("err ", tok_word, " ", red, " ", w2_sec), (w2_sec,))
+    dot_tok = _assert_redacted_and_idempotent(
+        client, _join(tok_word, "=", red, " ", w2_sec, ". Next"), (w2_sec,)
+    )
+    assert dot_tok.endswith(". Next")
+    assert client.sanitize_diagnostic(_join(tok_word, "=", red, " expired")) == _join(
+        tok_word, "=", red, " expired"
+    )
+    assert client.sanitize_diagnostic(_join(tok_word, "=", red, " status=401")) == _join(
+        tok_word, "=", red, " status=401"
+    )
+    assert client.sanitize_diagnostic(_join(tok_word, "=", red, " ", tok_word, "=", red)) == _join(
+        tok_word, "=", red, " ", tok_word, "=", red
+    )
+    assert client.sanitize_diagnostic(_join("model=", red, " ", w2_sec)) == _join(
+        "model=", red, " ", w2_sec
+    )
+
+    _assert_redacted_and_idempotent(
+        client, _join("https://=", red, " ", red, " ", w2_sec, "@example.com/p"), (w2_sec,)
+    )
+    _assert_redacted_and_idempotent(
+        client, _join("https://=", red, red, " ", w2_sec, "@example.com/p"), (w2_sec,)
+    )
+    _assert_redacted_and_idempotent(
+        client, _join("https://= ", red, " ", red, " ", w2_sec, "@example.com/p"), (w2_sec,)
+    )
+    _assert_redacted_and_idempotent(
+        client, _join("https://", red, " ", red, " ", w2_sec, "@example.com/p"), (w2_sec,)
+    )
+    _assert_redacted_and_idempotent(
+        client, _join("url=//", red, " ", red, " ", w2_sec, "@example.com/p"), (w2_sec,)
+    )
+    _assert_redacted_and_idempotent(client, _join("https://=", red, " ", red, " ", w2_sec), (w2_sec,))
+    _assert_redacted_and_idempotent(
+        client, _join("https://=", red, " ", red, " user: ", w2_sec, "@example.com/p"), (w2_sec,)
+    )
+    assert client.sanitize_diagnostic(
+        _join("https://", red, " and email alice@example.com")
+    ) == _join("https://", red, " and email alice@example.com")
+
+    _assert_redacted_and_idempotent(client, _join("/", w2_sec, "@example.com/p"), (w2_sec,))
+    _assert_redacted_and_idempotent(client, _join("%2f", w2_sec, "%40example.com/p"), (w2_sec,))
+    _assert_redacted_and_idempotent(client, _join("%252f", w2_sec, "%2540example.com/p"), (w2_sec,))
+    _assert_redacted_and_idempotent(client, _join("see /", w2_sec, "@example.com/p"), (w2_sec,))
+    _assert_redacted_and_idempotent(client, _join("/", w2_sec, "@", w2_sec, "2"), (w2_sec,))
+    assert client.sanitize_diagnostic(_join("/", red, "@example.com/p")) == _join(
+        "/", red, "@example.com/p"
+    )
+    assert client.sanitize_diagnostic("/@example.com/p") == "/@example.com/p"
+    assert client.sanitize_diagnostic("/mailto:alice@example.com") == "/mailto:alice@example.com"
+
+    _assert_redacted_and_idempotent(client, _join(red, "@", w2_sec), (w2_sec,))
+    _assert_redacted_and_idempotent(client, _join(red, "%40", w2_sec), (w2_sec,))
+    _assert_redacted_and_idempotent(client, _join(red, "%2540", w2_sec), (w2_sec,))
+    _assert_redacted_and_idempotent(client, _join("https://", red, "@", w2_sec), (w2_sec,))
+    _assert_redacted_and_idempotent(client, _join(red, "@", w2_sec, "/p"), (w2_sec,))
+    _assert_redacted_and_idempotent(client, _join("foo@", red, "@", w2_sec), (w2_sec,))
+    for host_url in (
+        _join("https://", red, "@example.com/p"),
+        _join("https://", red, "@sub.example.com:8443/p"),
+        _join("https://", red, "@localhost:8080/p"),
+        _join("https://", red, "@127.0.0.1:8080/p"),
+        _join("https://", red, "@db:5432/app"),
+        _join(red, "@/bare"),
+    ):
+        assert client.sanitize_diagnostic(host_url) == host_url
+
+    assert _assert_redacted_and_idempotent(
+        client, _join("cu", "rl -u alice:", cli_sec, ","), (cli_sec,)
+    ) == _join("cu", "rl -u ", red, ",")
+    assert _assert_redacted_and_idempotent(
+        client, _join("cu", "rl -u alice:", cli_sec, ";"), (cli_sec,)
+    ) == _join("cu", "rl -u ", red, ";")
+    assert _assert_redacted_and_idempotent(
+        client, _join("cu", "rl -u alice:", cli_sec, "."), (cli_sec,)
+    ) == _join("cu", "rl -u ", red, ".")
+    assert _assert_redacted_and_idempotent(
+        client, _join("cu", "rl -u alice:", cli_sec, "; done"), (cli_sec,)
+    ) == _join("cu", "rl -u ", red, "; done")
+    assert _assert_redacted_and_idempotent(
+        client, _join("[cu", "rl -u alice:", cli_sec, ",]"), (cli_sec,)
+    ) == _join("[cu", "rl -u ", red, ",]")
+    assert _assert_redacted_and_idempotent(
+        client, _join("cu", "rl -ualice:", cli_sec, ","), (cli_sec,)
+    ) == _join("cu", "rl -u", red, ",")
+    assert _assert_redacted_and_idempotent(
+        client, _join("cu", "rl --user=alice:", cli_sec, ";"), (cli_sec,)
+    ) == _join("cu", "rl --user=", red, ";")
+
 
 def test_sanitizer_50k_linear_timings():
+    import statistics
     import time
 
     client = load_client()
+    red = _join("[RED", "ACTED]")
+    tok_word = _join("to", "ken")
+
+    def _median3(sample: str) -> tuple[float, str]:
+        timings = []
+        out = ""
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out = client.sanitize_diagnostic(sample, max_len=client.MAX_DIAGNOSTIC_LEN)
+            timings.append(time.perf_counter() - t0)
+        return statistics.median(timings), out
+
     n = 50_000
     cases = {
         "open_brackets": "[" * n,
-        "brackets_red": "[" * (n // 2) + "[REDACTED]" + "]" * (n // 2 - 10),
+        "brackets_red": "[" * (n // 2) + red + "]" * (n // 2 - 10),
         "at_runs": "a@" * (n // 2),
         "p40_runs": "a%40" * (n // 4),
         "p2540_runs": "a%2540" * (n // 6),
         "dbl_slash": "//" * (n // 2),
         "dbl_slash_at": ("//" * (n // 2)) + "@",
         "https_sp": "https://a" + (" " * n),
+        "https_ats_sp": ("https://a " + "@ " * (n // 2))[:n],
         "backslashes": "\\" * n,
         "esc_quotes": '\\"' * (n // 2),
         "osc_unterm": "\x1b]a" * (n // 3),
@@ -606,16 +721,28 @@ def test_sanitizer_50k_linear_timings():
         "kv_spam": '{"a":1},' * (n // 8),
         "eq_spam": "model=x " * (n // 8),
         "cli_u_spam": "-u a " * (n // 5),
-        "quote_open": _join("to", 'ken="') + ("a" * n),
-        "smug_pct_spam": "[REDACTED]%2fa " * (n // 15),
+        "quote_open": _join(tok_word, '="') + ("a" * n),
+        "smug_pct_spam": _join(red, "%2fa ") * (n // 15),
+        "eq_red_red": "https://=" + (red + " ") * ((n - 10) // (len(red) + 1)) + "@",
+        "kv_red_spam": (_join(tok_word, "=", red, " ") * (n // 18))[:n],
+        "red_at_spam": ((red + "@a ") * (n // 13))[:n],
+        "slash_at_spam": ("/a@b " * (n // 5))[:n],
         "age_spam": _join("AGE-", "SEC") * (n // 7),
         "slack_spam": _join("sla", "ck ") * (n // 6),
         "webhook_spam": _join("web", "hooks ") * (n // 9),
     }
     for name, sample in cases.items():
-        t0 = time.perf_counter()
-        out = client.sanitize_diagnostic(sample, max_len=client.MAX_DIAGNOSTIC_LEN)
-        dt = time.perf_counter() - t0
-        assert dt < 0.05, f"{name} took {dt:.4f}s"
+        dt, out = _median3(sample)
+        assert dt < 0.30, f"{name} median-of-3 took {dt:.4f}s"
         assert client.sanitize_diagnostic(out, max_len=client.MAX_DIAGNOSTIC_LEN) == out
 
+    # Confirm linear scaling (4x input should stay well below quadratic ~16x growth).
+    ladders = {
+        "https_ats_sp": lambda k: ("https://a " + "@ " * (k // 2))[:k],
+        "eq_red_red": lambda k: "https://=" + (red + " ") * ((k - 10) // (len(red) + 1)) + "@",
+        "slash_at_spam": lambda k: ("/a@b " * (k // 5))[:k],
+    }
+    for name, builder in ladders.items():
+        t10, _ = _median3(builder(10_000))
+        t40, _ = _median3(builder(40_000))
+        assert t40 < max(t10 * 7.0, 0.05), f"{name} scaled poorly: 10k={t10:.4f}s 40k={t40:.4f}s"

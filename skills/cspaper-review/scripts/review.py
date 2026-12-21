@@ -479,8 +479,22 @@ _SMUGGLED_SLASH_RE = re.compile(
     _join(
         r"(?i)(//[ \t]*=?[ \t]*)(\[+",
         _RED_WORD,
-        r"\]+)(?:[ \t]+|/|%2f|%252f)([^\s\"'<>;,\]}\[()&?#]+?)(?=\.(?:\s|$)|[\s\"'<>;,\]}\[()&?#]|$)",
+        r"\]+)((?:(?:[ \t]|/|%2f|%252f)*\[+",
+        _RED_WORD,
+        r"\]+)*)(?:[ \t]+|/|%2f|%252f)([^\s\"'<>;,\]}\[()&?#]+?)(?=\.(?:\s|$)|[\s\"'<>;,\]}\[()&?#]|$)",
     )
+)
+_SMUGGLED_KV_PREFIX_RE = re.compile(
+    _join(r"(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,80})([ \t]*=[ \t]*)(\[+", _RED_WORD, r"\]+)")
+)
+_SMUGGLED_SEP_RE = re.compile(r"(?:[ \t]|%20|/|%2f|%252f)+", re.IGNORECASE)
+_SMUGGLED_RED_TOK_RE = re.compile(_join(r"(?i)\[+", _RED_WORD, r"\]+"))
+_SMUGGLED_TOK_RE = re.compile(r"[^\s\"'<>;,\]}\[()&?#]+")
+_HOST_LIKE_RE = re.compile(
+    r"(?i)^(?:localhost(?::\d{1,5})?"
+    r"|\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?"
+    r"|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{1,5})?"
+    r"|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?:\d{1,5})$"
 )
 
 _CLI_U_EQ_RE = re.compile(
@@ -805,7 +819,7 @@ _PROSE_TOK_RE = re.compile(
         r"phrase",
         r")(?:([ \t]+(?:is|was|equals))[ \t]+|[ \t]+))([\"']?)(\[",
         _RED_WORD,
-        r"\](?:(?:%2f|%252f|/)[^\s\"',;)\]]+)?|[^\s\"',;)]+)\3",
+        r"\](?:(?:%2f|%252f|/|[ \t]+)[^\s\"',;)\]]+)?|[^\s\"',;)]+)\3",
     )
 )
 
@@ -1050,6 +1064,11 @@ def _split_trailing_delim(text: str, start: int, end: int, val: str) -> tuple[st
                 pos -= 1
                 suffix_parts.append("]")
                 continue
+        if cur.endswith("...") and len(cur) > 3 and (pos == len(text) or text[pos] in " \t\r\n"):
+            cur = cur[:-3]
+            pos -= 3
+            suffix_parts.append("...")
+            continue
         if cur.endswith(".") and len(cur) > 1 and (pos == len(text) or text[pos] in " \t\r\n"):
             cur = cur[:-1]
             pos -= 1
@@ -1288,6 +1307,11 @@ def _scan_authority_end(low: str, start: int) -> int:
     spaces_used = 0
     colons_seen = 0
     saw_token_before_sp = False
+    after_eq = False
+    after_colon = False
+    after_at = False
+    eq_red_here = False
+    red_count = 0
     auth_stop = _AUTH_STOP_CHARS
     red_low = _REDACT.lower()
     red_len = len(red_low)
@@ -1297,12 +1321,25 @@ def _scan_authority_end(low: str, start: int) -> int:
             return n
         pos = m.start()
         if pos > i:
-            if colons_seen == 0 and ":" in low[i:pos]:
+            seg = low[i:pos]
+            if colons_seen == 0 and ":" in seg:
                 colons_seen = 1
+            after_eq = seg[-1] == "="
+            after_colon = seg[-1] == ":"
+            after_at = seg[-1] == "@"
+            if seg != "=":
+                eq_red_here = False
+                red_count = 0
             saw_token_before_sp = True
             i = pos
         ch = low[i]
         if ch == "[" and low.startswith(red_low, i):
+            if after_eq:
+                eq_red_here = True
+            red_count += 1
+            after_eq = False
+            after_colon = False
+            after_at = False
             i += red_len
             saw_token_before_sp = True
             continue
@@ -1311,15 +1348,39 @@ def _scan_authority_end(low: str, start: int) -> int:
         j = i
         while j < n and low[j] in " \t" and (j - i) < _MAX_SP_AT_GAP:
             j += 1
-        if j >= n or low[j] in auth_stop or low[j] in " \t":
+        if j >= n or low[j] in " \t":
+            break
+        if (after_eq or eq_red_here or red_count >= 1) and (
+            (low[j] == "[" and low.startswith(red_low, j))
+            or (low[j] == "=" and low.startswith("=" + red_low, j))
+        ):
+            if after_eq or low[j] == "=":
+                eq_red_here = True
+            after_eq = False
+            after_colon = False
+            after_at = False
+            i = j
+            continue
+        if low[j] in auth_stop:
             break
         if spaces_used >= 2:
             break
         k = j
         saw_colon_after = False
+        skipped_colon_sp = False
         while k < n:
             ck = low[k]
-            if ck in auth_stop or ck in " \t":
+            if ck in auth_stop:
+                break
+            if ck in " \t":
+                if saw_colon_after and not skipped_colon_sp and low[k - 1] == ":":
+                    skipped_colon_sp = True
+                    sp_end = k
+                    while sp_end < n and low[sp_end] in " \t" and (sp_end - k) < _MAX_SP_AT_GAP:
+                        sp_end += 1
+                    if sp_end < n and low[sp_end] not in auth_stop and low[sp_end] not in " \t":
+                        k = sp_end
+                        continue
                 break
             if ck == ":":
                 saw_colon_after = True
@@ -1335,15 +1396,26 @@ def _scan_authority_end(low: str, start: int) -> int:
             not saw_token_before_sp
             or colons_seen > 0
             or saw_colon_after
-            or low[start:i].endswith(":")
-            or low[start:i].endswith("=" + red_low)
-            or (low[k] == "@" and j == k)
+            or after_colon
+            or eq_red_here
+            or red_count >= 2
+            or (low[k] == "@" and j == k and not after_at)
         ):
             spaces_used += 1
+            eq_red_here = False
+            red_count = 0
+            after_eq = False
+            after_colon = False
+            after_at = False
             i = j
             continue
-        if spaces_used == 1 and saw_colon_after:
+        if spaces_used == 1 and (saw_colon_after or after_colon):
             spaces_used += 1
+            eq_red_here = False
+            red_count = 0
+            after_eq = False
+            after_colon = False
+            after_at = False
             i = j
             continue
         break
@@ -1529,8 +1601,18 @@ def _redact_bare_userinfo(text: str) -> str:
             scan += 1
         start = nxt
         if start == last_at and start >= red_len and text[start - red_len : start] == red:
-            floor = last_at + last_len
-            pos = floor
+            after_start = last_at + last_len
+            if after_start < scan:
+                raw_after = text[after_start:scan]
+                clean_after = (
+                    _split_trailing_delim(text, after_start, scan, raw_after)[0]
+                    if raw_after[-1] in ".]"
+                    else raw_after
+                )
+                if clean_after and not _is_already_redacted(clean_after) and not _is_host_like(clean_after):
+                    replacements.append((after_start, after_start + len(clean_after)))
+            floor = scan
+            pos = scan
             continue
         while start > floor:
             if text[start - 1] == "]" and start - red_len >= floor and text[start - red_len : start] == red:
@@ -1540,21 +1622,48 @@ def _redact_bare_userinfo(text: str) -> str:
                 start -= 1
                 continue
             break
-        if start < last_at and text[start] == "/" and start + 1 < last_at and text[start + 1] == ":":
-            start += 1
+        slash_len = 0
+        if start < last_at:
+            ch_start = text[start]
+            if ch_start == "/":
+                slash_len = 1
+            elif ch_start == "%":
+                if low.startswith("%2f", start):
+                    slash_len = 3
+                elif low.startswith("%252f", start):
+                    slash_len = 5
+            if slash_len > 0 and start + slash_len < last_at:
+                start += slash_len
+            else:
+                slash_len = 0
         if start < last_at:
             seg = text[start:last_at]
             if seg != red and not (has_any_colon and low.startswith("mailto:", start)):
                 should_redact = (
                     multi_at
+                    or slash_len > 0
                     or (has_any_colon and _has_colon_marker(low[start:last_at]))
                     or (has_dbl_slash and start >= 2 and text[start - 2 : start] == "//")
                     or (has_at_slash and _has_slash_after(low, last_at + last_len) and "." not in seg)
                 )
                 if should_redact:
                     replacements.append((start, last_at))
-        floor = last_at + last_len
-        pos = floor
+                    after_start = last_at + last_len
+                    if after_start < scan:
+                        raw_after = text[after_start:scan]
+                        clean_after = (
+                            _split_trailing_delim(text, after_start, scan, raw_after)[0]
+                            if raw_after[-1] in ".]"
+                            else raw_after
+                        )
+                        if (
+                            clean_after
+                            and not _is_already_redacted(clean_after)
+                            and not _is_host_like(clean_after)
+                        ):
+                            replacements.append((after_start, after_start + len(clean_after)))
+        floor = scan
+        pos = scan
     if not replacements:
         return text
     out: list[str] = []
@@ -1565,6 +1674,79 @@ def _redact_bare_userinfo(text: str) -> str:
         out.append(text[emit:start])
         out.append(red)
         emit = end
+    out.append(text[emit:])
+    return "".join(out)
+
+
+def _is_host_like(value: str) -> bool:
+    if not value or len(value) > 253:
+        return False
+    if "." not in value and ":" not in value and value.lower() != "localhost":
+        return False
+    return _HOST_LIKE_RE.fullmatch(value) is not None
+
+
+def _redact_smuggled_kv_tail(text: str) -> str:
+    """Linear O(N) redactor for sensitive key=[REDACTED] followed by smuggled tail tokens."""
+    pos = 0
+    emit = 0
+    out: list[str] = []
+    is_sens = _is_sensitive_key
+    red = _REDACT
+    n = len(text)
+    while True:
+        match = _SMUGGLED_KV_PREFIX_RE.search(text, pos)
+        if match is None:
+            break
+        if not is_sens(match.group(1)):
+            pos = match.end()
+            continue
+        cur = match.end()
+        end_cut = -1
+        while True:
+            sep_m = _SMUGGLED_SEP_RE.match(text, cur)
+            if sep_m is None:
+                break
+            sep_text = sep_m.group(0)
+            is_slash = "/" in sep_text or "%2f" in sep_text.lower()
+            next_pos = sep_m.end()
+            red_m = _SMUGGLED_RED_TOK_RE.match(text, next_pos)
+            if red_m is not None:
+                end_cut = red_m.end()
+                cur = end_cut
+                continue
+            tok_m = _SMUGGLED_TOK_RE.match(text, next_pos)
+            if tok_m is None:
+                break
+            raw_tok = tok_m.group(0)
+            clean_tok, _trail = (
+                _split_trailing_delim(text, tok_m.start(), tok_m.end(), raw_tok)
+                if raw_tok[-1] in ".]"
+                else (raw_tok, "")
+            )
+            if not clean_tok:
+                break
+            if "=" in clean_tok.rstrip("=") or (
+                clean_tok.endswith("=") and tok_m.end() < n and text[tok_m.end()] in "[\"'{"
+            ):
+                break
+            if not is_slash:
+                if clean_tok.startswith("--") or clean_tok.lower() in _PROSE_STOP_WORDS:
+                    break
+                if len(clean_tok) < 3 and not any("0" <= ch <= "9" for ch in clean_tok):
+                    break
+            end_cut = tok_m.start() + len(clean_tok)
+            cur = tok_m.end()
+            break
+        if end_cut != -1:
+            out.append(text[emit : match.start(3)])
+            out.append(red)
+            emit = end_cut
+            pos = max(cur, end_cut)
+        else:
+            pos = match.end()
+    if emit == 0:
+        return text
     out.append(text[emit:])
     return "".join(out)
 
@@ -1740,6 +1922,16 @@ def _sub_cli_u(match: re.Match[str]) -> str:
     clean_val, trail = _split_trailing_delim(
         match.string, match.start(val_grp), match.end(val_grp), val
     )
+    cli_extra: list[str] = []
+    while len(clean_val) > 1 and clean_val[-1] in (",", ";"):
+        cli_extra.append(clean_val[-1])
+        clean_val = clean_val[:-1]
+    if cli_extra:
+        cli_extra.reverse()
+        clean_val, inner_trail = _split_trailing_delim(
+            match.string, match.start(val_grp), match.start(val_grp) + len(clean_val), clean_val
+        )
+        trail = inner_trail + "".join(cli_extra) + trail
     if not clean_val or _is_already_redacted(clean_val) or clean_val.startswith(_REDACT + "@"):
         return match.group(0)
     return f"{flag}{sep}{_REDACT}{trail}"
@@ -1779,7 +1971,21 @@ def _sub_prose_tok(match: re.Match[str]) -> str:
         clean_val, trail = _split_trailing_delim(match.string, match.start(4), match.end(4), val)
     if _is_already_redacted(clean_val) or clean_val.lower() in _PROSE_STOP_WORDS:
         return match.group(0)
-    if has_copula or quote_ch:
+    if clean_val.startswith(_REDACT):
+        rest = clean_val[len(_REDACT) :]
+        if rest and rest[0] in " \t":
+            tail = rest.lstrip(" \t")
+            if not tail or tail.lower() in _PROSE_STOP_WORDS or tail.startswith("--"):
+                return match.group(0)
+            if "=" in tail.rstrip("=") or (
+                tail.endswith("=")
+                and match.end(4) < len(match.string)
+                and match.string[match.end(4)] in "[\"'{"
+            ):
+                return match.group(0)
+            if len(tail) < 3 and not any("0" <= ch <= "9" for ch in tail):
+                return match.group(0)
+    elif has_copula or quote_ch:
         if len(clean_val) < 3:
             return match.group(0)
     elif not _looks_like_token_value(clean_val):
@@ -1788,10 +1994,14 @@ def _sub_prose_tok(match: re.Match[str]) -> str:
 
 
 def _sub_smuggled_slash(match: re.Match[str]) -> str:
+    prefix, _first_red, extra_reds, tail = match.groups()
+    if tail in (".", "..", "..."):
+        return match.group(0)
     start = match.start()
     if start > 0 and match.string[start - 1] == ":":
-        return match.group(0)
-    return f"{match.group(1)}{_REDACT}"
+        if ("=" not in prefix and not extra_reds) or tail.lower() in _PROSE_STOP_WORDS:
+            return match.group(0)
+    return f"{prefix}{_REDACT}"
 
 
 def _collapse_redacted_brackets(text: str) -> str:
@@ -1967,6 +2177,8 @@ def sanitize_diagnostic(text: object, max_len: int = MAX_DIAGNOSTIC_LEN) -> str:
                 ),
                 s,
             )
+        if "=" in s:
+            s = _redact_smuggled_kv_tail(s)
         if "//" in s:
             s = _SMUGGLED_SLASH_RE.sub(_sub_smuggled_slash, s)
         low = s.lower()
