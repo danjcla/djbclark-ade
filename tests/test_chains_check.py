@@ -792,6 +792,20 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
         (_join("tok", "en=//[REDACTED] ", pass_val), pass_val),
         (_join("tok", "en=//[REDACTED]  ", pass_val), pass_val),
         (_join("tok", "en=//[REDACTED]", pass_val), pass_val),
+        (_join("tok", "en=// [REDACTED] ", pass_val), pass_val),
+        (_join("tok", "en=//  [REDACTED]  ", pass_val), pass_val),
+        (_join("tok", "en=// [REDACTED]", pass_val), pass_val),
+        (_join("tok", "en=%2F%2F%20[REDACTED]%20", pass_val), pass_val),
+        (_join("tok", "en=%2F%2F [REDACTED] ", pass_val), pass_val),
+        (_join("tok", "en=%252F%252F [REDACTED] ", pass_val), pass_val),
+        (_join("tok", "en=\\/\\/ [REDACTED] ", pass_val), pass_val),
+        (_join("tok", "en=// %5BREDACTED%5D ", pass_val), pass_val),
+        (_join("tok", "en=// [[REDACTED]] ", pass_val), pass_val),
+        (_join("tok", "en=// [[REDACTED] ", pass_val), pass_val),
+        (_join("tok", "en=[REDACTED] [REDACTED] ", pass_val), pass_val),
+        (_join("tok", "en=[redacted] ", pass_val), pass_val),
+        (_join("https://example.com/?tok", "en=// [REDACTED] ", pass_val, "&x=1"), pass_val),
+        (_join("https://example.com/cb;jsession", "id=// [REDACTED] ", pass_val, "?a=1"), pass_val),
         (_join("https://", pass_val, ":/@example.com/a"), pass_val),
         (_join("https://alice:/", pass_val, "@example.com/a"), pass_val),
         (_join("https:///", pass_val, "@example.com/a"), pass_val),
@@ -853,11 +867,37 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
     assert "provider: ok" in s(_join("api_key: |\n  ", pass_val, "\nprovider: ok\n"))
     assert "provider: ok" in s(_join("auth:\n  api_", "token: ", pass_val, "\n  provider: ok"))
     assert s("[[REDACTED]]") == "[REDACTED]"
-    assert s(_join("tok", "en=[[REDACTED]]", pass_val)) == "token=[REDACTED]"
-    assert s(_join("tok", "en=//[REDACTED] ", pass_val)) == "token=[REDACTED]"
-    assert s(_join("https://alice@/", pass_val, "@example.com/a")) == "https://[REDACTED]@example.com/a"
-    assert s(_join("[REDACTED]:", pass_val, "@example.com")) == "[REDACTED]@example.com"
-    assert s(_join("https://example.com/cb;jsessionid=", pass_val, "?a=1")) == "https://example.com/cb;jsessionid=[REDACTED]?a=1"
+    exact_cases: list[tuple[str, str]] = [
+        (_join("tok", "en=[[REDACTED]]", pass_val), _join("tok", "en=[REDACTED]")),
+        (_join("tok", "en=//[REDACTED] ", pass_val), _join("tok", "en=[REDACTED]")),
+        (_join("tok", "en=// [REDACTED] ", pass_val), _join("tok", "en=[REDACTED]")),
+        (_join("tok", "en=%2F%2F%20[REDACTED]%20", pass_val), _join("tok", "en=[REDACTED]")),
+        (_join("tok", "en=%2F%2F [REDACTED] ", pass_val), _join("tok", "en=[REDACTED]")),
+        (_join("tok", "en=// %5BREDACTED%5D ", pass_val), _join("tok", "en=[REDACTED]")),
+        (_join("tok", "en=// [[REDACTED] ", pass_val), _join("tok", "en=[REDACTED]")),
+        (_join("tok", "en=[REDACTED] [REDACTED] ", pass_val), _join("tok", "en=[REDACTED]")),
+        (_join("tok", "en=//[REDACTED] ", "ok"), _join("tok", "en=[REDACTED] ", "ok")),
+        (_join("tok", "en=// [REDACTED] ", "ok"), _join("tok", "en=[REDACTED] ", "ok")),
+        (_join("tok", "en=[REDACTED] ", "[REDACTED]"), _join("tok", "en=[REDACTED] ", "[REDACTED]")),
+        (_join("[tok", "en=// [REDACTED] ", pass_val, "]"), _join("[tok", "en=[REDACTED]]")),
+        (_join("[tok", "en=[REDACTED] ", "[REDACTED]]"), _join("[tok", "en=[REDACTED] ", "[REDACTED]]")),
+        (
+            _join("https://example.com/?tok", "en=// [REDACTED] ", pass_val, "&x=1"),
+            _join("https://example.com/?tok", "en=[REDACTED]&x=1"),
+        ),
+        (
+            _join("https://example.com/cb;jsession", "id=// [REDACTED] ", pass_val, "?a=1"),
+            _join("https://example.com/cb;jsession", "id=[REDACTED]?a=1"),
+        ),
+        (_join("https://alice@/", pass_val, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("[REDACTED]:", pass_val, "@example.com"), "[REDACTED]@example.com"),
+        (_join("https://example.com/cb;jsessionid=", pass_val, "?a=1"), "https://example.com/cb;jsessionid=[REDACTED]?a=1"),
+    ]
+    for raw, expected in exact_cases:
+        once = s(raw)
+        twice = s(once)
+        assert once == expected, f"unexpected output for {raw!r}: {once!r} != {expected!r}"
+        assert once == twice, f"not idempotent for {raw!r}: {once!r} != {twice!r}"
 
 
 def test_sanitizer_preserves_benign_strings():
@@ -878,11 +918,16 @@ def test_sanitizer_preserves_benign_strings():
         "[REDACTED]",
         '["[REDACTED]"]',
         "// [REDACTED]",
+        "url=//[REDACTED]",
+        "url=// [REDACTED]",
+        "url=//[REDACTED] ok",
         "Digest sha256:abcdef0123456789",
         "error using Bearer [REDACTED] for call",
         "got Basic [REDACTED] failure",
         "token=[REDACTED] for call",
         "token=[REDACTED] status=ok",
+        _join("tok", "en=[REDACTED] ", "ok"),
+        _join("tok", "en=[REDACTED] ", "[REDACTED]"),
         "https://[REDACTED]/clean/path",
         "https://[REDACTED]@example.com/a",
         "file:///etc/hosts",
@@ -918,6 +963,8 @@ def test_sanitizer_linear_time_probes():
         "paren_dbl_slash_4k": _join("(//" * 4_000, "a@b"),
         "eq_dbl_open_50k": _join("k=", "[" * 50_000, "REDACTED]]"),
         "50k_red_smug": _join("https://[REDACTED] " * 2_500, "@"),
+        "50k_tok_dbl_slash_sp": _join("tok", "en=//", " " * 50_000, "ok"),
+        "50k_tok_red_decoy": _join("tok", "en=[REDACTED] ", "[REDACTED] " * 4_000, "ok"),
         "nested_uri_bomb": _join("https://a.example/?u=" * 500, "https://", _join("u", ":", "p"), "@b.example/"),
         "nested_uri_repeat": _join("https://" * 1_000, _join("u", ":", "p"), "@b.example/"),
         "nested_uri_pct": _join("https%3A%2F%2F" * 1_000, "u%3Ap%40b.example"),

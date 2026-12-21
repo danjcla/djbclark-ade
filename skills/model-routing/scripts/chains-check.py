@@ -1164,9 +1164,7 @@ def _is_smuggled_tail_token(tok: str) -> bool:
     return any(c.isalnum() for c in tok)
 
 
-def _is_redacted_prefixed_param_val(val_low: str) -> bool:
-    if not val_low:
-        return False
+def _strip_leading_slash_tokens(val_low: str) -> str:
     cur = val_low
     for _ in range(2):
         if cur.startswith("//"):
@@ -1187,22 +1185,49 @@ def _is_redacted_prefixed_param_val(val_low: str) -> bool:
             cur = cur[3:]
         else:
             break
+    return cur
+
+
+def _is_redacted_prefixed_param_val(val_low: str) -> bool:
+    if not val_low:
+        return False
+    cur = _strip_leading_slash_tokens(val_low)
     return cur.startswith(_REDACTED_MARKERS_LOW) or val_low.endswith(_REDACTED_MARKERS_LOW)
+
+
+def _is_slash_prefix_param_val(val_low: str) -> bool:
+    if not val_low:
+        return False
+    if val_low.endswith(("//", "\\/\\/", "%2f%2f", "%252f%252f")):
+        return True
+    return _strip_leading_slash_tokens(val_low) == ""
 
 
 def _consume_smuggled_tail(text: str, low: str, end: int, *, stop_chars: str, check_param_pct: bool) -> int:
     """Linearly consume horizontal-whitespace-separated smuggled secret tail tokens (idempotent)."""
     n = len(text)
     cur = end
-    while cur < n and text[cur] in " \t":
-        ws_end = cur
+    scan = end
+    while scan < n and text[scan] in " \t":
+        ws_end = scan
         while ws_end < n and text[ws_end] in " \t":
             ws_end += 1
         if ws_end < n and (_looks_like_nested_scheme(low, ws_end) or low.startswith("mailto:", ws_end)):
             break
         tok_end = ws_end
+        open_brackets = 0
         while tok_end < n:
             ch = text[tok_end]
+            if ch == "[":
+                open_brackets += 1
+                tok_end += 1
+                continue
+            if ch == "]":
+                if open_brackets > 0:
+                    open_brackets -= 1
+                    tok_end += 1
+                    continue
+                break
             if ch in stop_chars:
                 break
             if ch == "\\" and tok_end + 1 < n and text[tok_end + 1] in ('"', "'", "n", "r"):
@@ -1211,9 +1236,13 @@ def _consume_smuggled_tail(text: str, low: str, end: int, *, stop_chars: str, ch
                 break
             tok_end += 1
         tok = text[ws_end:tok_end]
+        if tok.lower() in _REDACTED_MARKERS_LOW:
+            scan = tok_end
+            continue
         if not _is_smuggled_tail_token(tok):
             break
         cur = tok_end
+        scan = tok_end
     return cur
 
 
@@ -1416,6 +1445,30 @@ def _match_param_end_pct(low: str, pos: int) -> int:
     return 0
 
 
+def _scan_unquoted_param_val(
+    text: str, low: str, start: int, *, is_matrix: bool, has_pct: bool
+) -> int:
+    n = len(text)
+    end_v = start
+    while end_v < n:
+        ch = text[end_v]
+        if ch == "]":
+            if end_v >= start + len(_REDACTED) - 1 and low[end_v - len(_REDACTED) + 1 : end_v + 1] == "[redacted]":
+                end_v += 1
+                continue
+            break
+        if ch in "&;# \t\n\r\"')}>,":
+            break
+        if is_matrix and ch == "?":
+            break
+        if ch == "\\" and end_v + 1 < n and text[end_v + 1] in ('"', "'", "n", "r"):
+            break
+        if has_pct and ch == "%" and _match_param_end_pct(low, end_v):
+            break
+        end_v += 1
+    return end_v
+
+
 def _redact_params(text: str) -> str:
     """Single-pass O(N) redactor for query, matrix, fragment, and bare secret params."""
     low = text.lower()
@@ -1516,27 +1569,29 @@ def _redact_params(text: str) -> str:
             pos = end_v
             continue
 
-        end_v = v_start
-        while end_v < n:
-            ch = text[end_v]
-            if ch == "]":
-                if end_v >= v_start + len(_REDACTED) - 1 and text[end_v - len(_REDACTED) + 1 : end_v + 1] == _REDACTED:
-                    end_v += 1
-                    continue
-                break
-            if ch in "&;# \t\n\r\"')}>,":
-                break
-            if is_matrix and ch == "?":
-                break
-            if ch == "\\" and end_v + 1 < n and text[end_v + 1] in ('"', "'", "n", "r"):
-                break
-            if has_pct and ch == "%" and _match_param_end_pct(low, end_v):
-                break
-            end_v += 1
+        end_v = _scan_unquoted_param_val(text, low, v_start, is_matrix=is_matrix, has_pct=has_pct)
         if end_v == v_start:
             pos = v_start
             continue
-        if _is_redacted_prefixed_param_val(low[v_start:end_v]):
+        val_low = low[v_start:end_v]
+        is_red_prefixed = _is_redacted_prefixed_param_val(val_low)
+        if not is_red_prefixed and end_v < n and text[end_v] in " \t" and _is_slash_prefix_param_val(val_low):
+            ws = end_v
+            while ws < n and text[ws] in " \t":
+                ws += 1
+            marker_start = ws
+            mlen = _match_redacted_marker(low, ws)
+            if mlen == 0 and ws < n and text[ws] == "[":
+                ws2 = ws
+                while ws2 < n and text[ws2] == "[":
+                    ws2 += 1
+                if ws2 > ws:
+                    marker_start = ws2 - 1
+                    mlen = _match_redacted_marker(low, marker_start)
+            if mlen > 0:
+                end_v = _scan_unquoted_param_val(text, low, marker_start + mlen, is_matrix=is_matrix, has_pct=has_pct)
+                is_red_prefixed = True
+        if is_red_prefixed:
             tail_stops = "&;#? \t\n\r\"')]}>," if is_matrix else "&;# \t\n\r\"')]}>,"
             end_v = _consume_smuggled_tail(text, low, end_v, stop_chars=tail_stops, check_param_pct=has_pct)
         if text[v_start:end_v] == _REDACTED:
@@ -1608,7 +1663,7 @@ def _redact_dbl_slash_redacted_tail(text: str) -> str:
             if has_pct and ch == "%" and low.startswith(_DBL_SLASH_END_PCT, end):
                 break
             end += 1
-        end = _consume_smuggled_tail(text, low, end, stop_chars=" \t\n\r/&;#\"')]}>,", check_param_pct=has_pct)
+        end = _consume_smuggled_tail(text, low, end, stop_chars=" \t\n\r/?&;#\"')]}>,", check_param_pct=has_pct)
         if end > marker_end:
             out.append(text[emit_from:marker_end])
             emit_from = end
@@ -2037,8 +2092,8 @@ def _sanitize_diagnostic(text: Any) -> str:
     cleaned = _redact_header_and_secret_lines(cleaned)
     cleaned = _redact_inline_json_and_escaped_headers(cleaned)
     cleaned = _redact_uri_authorities(cleaned)
-    cleaned = _redact_params(cleaned)
     cleaned = _redact_dbl_slash_redacted_tail(cleaned)
+    cleaned = _redact_params(cleaned)
     cleaned = _redact_bare_userpass_at(cleaned)
     cleaned = _redact_standalone_auth(cleaned)
     cleaned = _redact_cli_flags(cleaned)
