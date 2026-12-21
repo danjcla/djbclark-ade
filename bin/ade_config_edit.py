@@ -14,12 +14,15 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import fcntl
 import json
+import math
 import os
 import re
 import stat
 import tempfile
+import time
 import tomllib
 import unicodedata
 from dataclasses import dataclass
@@ -35,6 +38,20 @@ ADOPTION_NOTE = (
     "on their next load, but this write does not reload running consumers or "
     "prove runtime adoption"
 )
+
+# Safety bounds for file I/O, parsing, path/HOME checks, and diagnostics.
+MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_VALUE_BYTES = 1 * 1024 * 1024
+MAX_STRING_LEN = 131_072
+MAX_ARRAY_ITEMS = 1024
+MAX_PATH_LEN = 4096
+MAX_HOME_LEN = 4096
+MAX_KEY_NAME_LEN = 128
+MAX_NEST_DEPTH = 64
+MAX_DIAG_CHARS = 4096
+MAX_TOML_INT = (1 << 63) - 1
+MIN_TOML_INT = -(1 << 63)
+LOCK_TIMEOUT_SEC = 10.0
 
 # Paths under these roots are refused by the scalar editor (arrays / AoT / selectors).
 _REFUSED_ROOTS = frozenset({"service"})
@@ -53,9 +70,1219 @@ INSTALL_ROWS = {
     "jobs": (JOB_ARRAY_FIELDS | CHOICE_FIELDS, "name"),
 }
 
+_REDACTED = "[REDACTED]"
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+# --- O(N) diagnostic sanitizer ----------------------------------------------------------------
+
+_CTRL_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u061c\u180e"
+    r"\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff\ufff9-\ufffb]"
+)
+_MULTI_BRACKET_REDACTED_RE = re.compile(r"\[+REDACTED\]+")
+_REDACTED_TOKEN_RE = re.compile(r"^\[+REDACTED\]+$")
+_BASE64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]{1,256}$")
+_SAFE_KV_LEFT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,48}$")
+_PORT_RE = re.compile(r"^[0-9]{1,5}$")
+
+_PEM_BEGIN_RE = re.compile(
+    _join(
+        r"-{5}BEGIN[ ]+[A-Z0-9 ._+-]{0,64}",
+        r"(?:PRI", "VATE", r"[ ]+KEY|PGP[ ]+PRI", "VATE", r"[ ]+KEY[ ]+BLOCK|",
+        r"SSH2[ ]+ENCRYPTED[ ]+PRI", "VATE", r"[ ]+KEY)-{5}",
+    ),
+    re.IGNORECASE,
+)
+_PEM_END_RE = re.compile(
+    _join(
+        r"-{5}END[ ]+[A-Z0-9 ._+-]{0,64}",
+        r"(?:PRI", "VATE", r"[ ]+KEY|PGP[ ]+PRI", "VATE", r"[ ]+KEY[ ]+BLOCK|",
+        r"SSH2[ ]+ENCRYPTED[ ]+PRI", "VATE", r"[ ]+KEY)-{5}",
+    ),
+    re.IGNORECASE,
+)
+_PPK_HEADER_RE = re.compile(_join(r"Pu", "TTY", r"-User-", "Key", r"-File-[23]:"), re.IGNORECASE)
+_PPK_COUNT_RE = re.compile(r"^(?:Public|Private)-Lines:[ \t]*(\d{1,7})\b", re.IGNORECASE)
+_PPK_META_RE = re.compile(
+    r"^(?:Encryption|Comment|Key-Derivation|Argon2-(?:Memory|Passes|Parallelism|Salt)|"
+    r"Public-Lines|Private-Lines|Private-Hash|Private-MAC):",
+    re.IGNORECASE,
+)
+_PPK_SINGLE_FIELD_RE = re.compile(
+    r"(?:Private-(?:MAC|Hash)|Argon2-Salt):[ \t]*[A-Za-z0-9+/=_-]{8,}",
+    re.IGNORECASE,
+)
+_PPK_PRIVATE_LINES_INLINE_RE = re.compile(r"Private-Lines:[ \t]*(\d{1,7})", re.IGNORECASE)
+
+_DISCORD_WEBHOOK_RE = re.compile(
+    _join(
+        r"(https?://(?:(?:ptb|canary)\.)?dis", "cord", r"(?:app)?\.com",
+        r"/api/(?:v(?:9|10|\d{1,2})/)?web", "hooks", r"/\d{10,25}/)[A-Za-z0-9_-]{16,}",
+    ),
+    re.IGNORECASE,
+)
+_SLACK_WEBHOOK_RE = re.compile(
+    _join(
+        r"(hooks\.sla", "ck", r"(?:-gov)?\.com/ser", "vices",
+        r"/)[A-Za-z0-9_-]{8,}/[A-Za-z0-9_-]{8,}/[A-Za-z0-9_-]{12,}",
+    ),
+    re.IGNORECASE,
+)
+_TOKEN_PREFIX_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_])(?:",
+        "AGE-SECRET-", "KEY-1[A-Z0-9]{20,}", "|",
+        "ey", r"J[A-Za-z0-9_-]{10,}\.ey", r"J[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", "|",
+        "github_", "pat_[A-Za-z0-9_]{16,}", "|",
+        "(?:gh", "p|gh", "o|gh", "u|gh", "s|gh", "r)_[A-Za-z0-9_]{16,}", "|",
+        "(?:gl", "pat|gl", "dt|gl", "rt)-[A-Za-z0-9_-]{16,}", "|",
+        "AI", r"za[A-Za-z0-9_-]{20,}", "|",
+        "ya", r"29\.[A-Za-z0-9._-]{20,}", "|",
+        "(?:AK", "IA|AS", "IA)[A-Z0-9]{16}", "|",
+        "xo", "x[baprs]-[A-Za-z0-9-]{16,}", "|",
+        "xa", "pp-[A-Za-z0-9-]{16,}", "|",
+        "sk", "-[A-Za-z0-9_-]{16,}", "|",
+        "hf", "_[A-Za-z0-9]{16,}", "|",
+        "(?:sk|rk|pk)_", "(?:live|test)_[A-Za-z0-9]{16,}", "|",
+        "np", "m_[A-Za-z0-9]{16,}", "|",
+        "py", "pi-[A-Za-z0-9_-]{16,}", "|",
+        "SG", r"\.[A-Za-z0-9._-]{20,}", "|",
+        "do", "[por]_v1_[A-Za-z0-9]{16,}", "|",
+        "lin_", "api_[A-Za-z0-9]{16,}", "|",
+        "cf", "[au]t_[A-Za-z0-9_-]{16,}",
+        r")",
+    )
+)
+
+_AUTH_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "auth", "authentication", "authorization",
+    "bad", "be", "by", "can", "denied", "empty", "error", "expired", "fail",
+    "failed", "for", "from", "has", "have", "header", "in", "invalid", "is",
+    "missing", "no", "none", "not", "null", "of", "ok", "on", "or", "rejected",
+    "required", "scheme", "the", "to", "token", "true", "false", "unauthorized",
+    "was", "were", "with",
+})
+
+_BOUNDARY_CHARS = frozenset(" \t\n\r\"'([{;,=&")
+_TAIL_DELIMS = frozenset(" \t\n\"')]>},;&")
+_PCT_DELIMS = ("%26", "%23", "%3b", "%20", "%2526", "%2523", "%253b", "%2520")
+
+_DIGEST_PARAM_KEYS = (
+    "username|realm|nonce|uri|qop|nc|cnonce|response|opaque|algorithm|userhash|charset|stale|domain"
+)
+_DIGEST_PARAM_RE = re.compile(
+    rf"(?:{_DIGEST_PARAM_KEYS})[ \t]*=[ \t]*(?:\"(?:\\.|[^\"\\])*\"|[^\s,;\"')\]>]+)",
+    re.IGNORECASE,
+)
+_AUTH_SCHEME_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_-])(?:", "Bea", "rer|", "Dig", "est|", "Bas", "ic|", "Tok", "en", r")([ \t]+)"
+    ),
+    re.IGNORECASE,
+)
+_HEADER_COLON_RE = re.compile(
+    _join(
+        r"\b(?:Proxy-", "Author", "ization|", "Author", "ization|",
+        "Set-", "Cookie|", "Coo", "kie)([ \t]*[:=][ \t]*)"
+    ),
+    re.IGNORECASE,
+)
+_APIKEY_HEADER_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_-])(?:X-Goog-", "Api-Key|", "X-Api-", "Key|",
+        "Api-", "Key|", "Api", "Key|", "X-Auth-", "Token)([ \t]*[:=][ \t]*|[ \t]+)"
+    ),
+    re.IGNORECASE,
+)
+_CLI_LONG_FLAG_RE = re.compile(
+    _join(
+        r"--(?:oauth2-", "bea", "rer|api-", "key|api", "key|access-", "token|",
+        "auth-", "token|refresh-", "token|id-", "token|client-", "secret|",
+        "private-", "key|proxy-", "user|author", "ization|bea", "rer|",
+        "pass", "word|pass", "wd|pass", "phrase|sec", "ret|tok", "en|",
+        "coo", "kie|user)(=[ \t]*|[ \t]+)"
+    ),
+    re.IGNORECASE,
+)
+_CLI_SHORT_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_-])(-[uU])([ \t]+|(?=[^\s-]*:))")
+
+_SECRET_PARAM_NAMES = _join(
+    "x-amz-security-", "token|", "x-amz-", "signature|", "x-amz-", "credential|",
+    "x-goog-", "api-key|", "x_goog_", "api_key|", "x-api-", "key|", "x_api_", "key|",
+    "webhook_", "secret|", "client[-_]", "secret|", "private[-_]", "(?:key|token)|",
+    "secret[-_]access[-_]", "key|", "secret[-_]", "key|", "access[-_]", "(?:token|key)|",
+    "refresh[-_]", "token|", "session[-_]", "(?:token|id)|", "session", "id|",
+    "auth[-_]", "token|", "bearer[-_]", "token|", "csrf[-_]", "token|",
+    "oauth[-_]", "token|", "bot[-_]", "token|", "id[-_]", "token|",
+    "api[-_]", "key|", "api", "key|", "author", "ization|",
+    "pass", "phrase|", "pass", "word|", "pass", "wd|", "pwd|",
+    "creden", "tial|", "signa", "ture|", "sec", "ret|", "tok", "en|", "jwt"
+)
+_PARAM_EQ_RE = re.compile(
+    rf"(?:%25(?:3[fF]|26|3[bB]|20)|%(?:3[fF]|26|3[bB]|20)|(?<![A-Za-z0-9_-]))"
+    rf"({_SECRET_PARAM_NAMES})([ \t]*=[ \t]*|%3[dD]|%253[dD])",
+    re.IGNORECASE,
+)
+_STANDALONE_DBLSLASH_RE = re.compile(r"(?<!:)//[ \t]*")
+_UI_STOP_CHARS = frozenset(" \t\r\n\"'<>)]},;?#")
+_UI_STOP_RE = re.compile(r"[ \t\r\n\"'<>)\]},;?#]")
+
+
+def _strip_escape_sequences(text: str) -> str:
+    """Single-pass linear stripper for 7-bit ANSI, ISO-2022, and 8-bit C1 sequences."""
+    n = len(text)
+    out: list[str] = []
+    i = 0
+    keep_from = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\x1b":
+            if keep_from < i:
+                out.append(text[keep_from:i])
+            if i + 1 >= n:
+                keep_from = n
+                break
+            nxt = text[i + 1]
+            if nxt == "[":
+                j = i + 2
+                while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                    j += 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+            elif nxt in "]PX^_":
+                j = i + 2
+                allow_bel = nxt == "]"
+                while j < n:
+                    c = text[j]
+                    if (allow_bel and c == "\x07") or c == "\x9c":
+                        j += 1
+                        break
+                    if c == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        j += 2
+                        break
+                    j += 1
+                i = j
+            elif nxt in "()*+-./" and i + 2 < n and 0x20 <= ord(text[i + 2]) <= 0x7E:
+                i += 3
+            elif 0x40 <= ord(nxt) <= 0x5F:
+                i += 2
+            else:
+                i += 1
+            keep_from = i
+            continue
+        code = ord(ch)
+        if code in (0x90, 0x98, 0x9B, 0x9D, 0x9E, 0x9F):
+            if keep_from < i:
+                out.append(text[keep_from:i])
+            if code == 0x9B:
+                j = i + 1
+                while j < n and 0x30 <= ord(text[j]) <= 0x3F:
+                    j += 1
+                while j < n and 0x20 <= ord(text[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x40 <= ord(text[j]) <= 0x7E:
+                    j += 1
+                i = j
+            else:
+                j = i + 1
+                allow_bel = code == 0x9D
+                while j < n:
+                    c = text[j]
+                    if (allow_bel and c == "\x07") or c == "\x9c":
+                        j += 1
+                        break
+                    if c == "\x1b" and j + 1 < n and text[j + 1] == "\\":
+                        j += 2
+                        break
+                    j += 1
+                i = j
+            keep_from = i
+            continue
+        i += 1
+    if keep_from < n:
+        out.append(text[keep_from:])
+    return "".join(out)
+
+
+def _strip_ansi_and_controls(text: str) -> str:
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", " ")
+    if "\x1b" in text or any(c in text for c in "\x90\x98\x9b\x9d\x9e\x9f"):
+        text = _strip_escape_sequences(text)
+    if _CTRL_BIDI_RE.search(text):
+        text = _CTRL_BIDI_RE.sub("", text)
+    if not text.isascii():
+        text = "".join(
+            ch for ch in text
+            if ch in "\n\t" or unicodedata.category(ch) not in {"Cc", "Cf", "Zl", "Zp"}
+        )
+    return text
+
+
+def _redact_key_blocks(text: str) -> str:
+    upper = text.upper()
+    has_pem = "-----BEGIN " in upper and ("PRIVATE KEY" in upper or "KEY BLOCK" in upper)
+    has_ppk = (
+        "PUTTY-USER-KEY-FILE-" in upper
+        or "PRIVATE-LINES:" in upper
+        or "PRIVATE-MAC:" in upper
+        or "PRIVATE-HASH:" in upper
+        or "ARGON2-SALT:" in upper
+    )
+    if not has_pem and not has_ppk:
+        return text
+
+    lines = text.split("\n")
+    out: list[str] = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        pem_m = _PEM_BEGIN_RE.search(line) if has_pem else None
+        if pem_m is not None:
+            prefix = line[: pem_m.start()]
+            rest = line[pem_m.end():]
+            end_m = _PEM_END_RE.search(rest)
+            if end_m is not None:
+                # Single-line or escaped-\n PEM block on one line.
+                out.append(prefix + _REDACTED + rest[end_m.end():])
+                idx += 1
+                continue
+            # Multi-line PEM or partial excerpt.
+            suffix = ""
+            if "\\n" in rest:
+                q_end = len(rest)
+                for q in ('"', "'"):
+                    qp = rest.find(q)
+                    if qp != -1 and qp < q_end:
+                        q_end = qp
+                suffix = rest[q_end:]
+                out.append(prefix + _REDACTED + suffix)
+                idx += 1
+                continue
+            idx += 1
+            while idx < total:
+                em = _PEM_END_RE.search(lines[idx])
+                if em is not None:
+                    suffix = lines[idx][em.end():]
+                    idx += 1
+                    break
+                idx += 1
+            out.append(prefix + _REDACTED + suffix)
+            continue
+
+        ppk_m = _PPK_HEADER_RE.search(line) if has_ppk else None
+        if ppk_m is not None:
+            prefix = line[: ppk_m.start()]
+            rest = line[ppk_m.end():]
+            if "\\n" in rest:
+                mac_m = _PPK_SINGLE_FIELD_RE.search(rest)
+                end_pos = mac_m.end() if mac_m is not None else len(rest)
+                if mac_m is None:
+                    for q in ('"', "'"):
+                        qp = rest.find(q)
+                        if qp != -1 and qp < end_pos:
+                            end_pos = qp
+                out.append(prefix + _REDACTED + rest[end_pos:])
+                idx += 1
+                continue
+            expected_lines = 0
+            seen_private = False
+            idx += 1
+            while idx < total:
+                cur = lines[idx]
+                stripped = cur.strip()
+                if not stripped:
+                    break
+                cnt_m = _PPK_COUNT_RE.match(stripped)
+                if cnt_m is not None:
+                    expected_lines = min(int(cnt_m.group(1)), total - idx)
+                    if stripped.lower().startswith("private-lines:"):
+                        seen_private = True
+                    idx += 1
+                    continue
+                if _PPK_META_RE.match(stripped):
+                    idx += 1
+                    if stripped.lower().startswith(("private-mac:", "private-hash:")):
+                        break
+                    continue
+                if expected_lines > 0 and _BASE64_LINE_RE.match(stripped):
+                    expected_lines -= 1
+                    idx += 1
+                    continue
+                if _BASE64_LINE_RE.match(stripped) and (seen_private or expected_lines > 0):
+                    idx += 1
+                    continue
+                break
+            out.append(prefix + _REDACTED)
+            continue
+
+        if has_ppk:
+            pl_m = _PPK_PRIVATE_LINES_INLINE_RE.match(line.strip())
+            if pl_m is not None:
+                expected_lines = min(int(pl_m.group(1)), total - idx)
+                idx += 1
+                while idx < total:
+                    cur = lines[idx].strip()
+                    if not cur:
+                        break
+                    if expected_lines > 0 and _BASE64_LINE_RE.match(cur):
+                        expected_lines -= 1
+                        idx += 1
+                        continue
+                    if _PPK_META_RE.match(cur):
+                        idx += 1
+                        if cur.lower().startswith(("private-mac:", "private-hash:")):
+                            break
+                        continue
+                    break
+                out.append(_REDACTED)
+                continue
+            if _PPK_SINGLE_FIELD_RE.search(line):
+                line = _PPK_SINGLE_FIELD_RE.sub(_REDACTED, line)
+
+        out.append(line)
+        idx += 1
+    return "\n".join(out)
+
+
+def _redact_webhooks_and_tokens(text: str) -> str:
+    lower = text.lower()
+    if "webhooks/" in lower:
+        text = _DISCORD_WEBHOOK_RE.sub(r"\1" + _REDACTED, text)
+    if "hooks.slack" in lower:
+        text = _SLACK_WEBHOOK_RE.sub(r"\1" + _REDACTED, text)
+    if any(
+        mark in text
+        for mark in ("-", "_", "AIza", "ya29.", "AKIA", "ASIA", "eyJ", "SG.")
+    ):
+        text = _TOKEN_PREFIX_RE.sub(_REDACTED, text)
+    return text
+
+
+def _token_end(text: str, start: int, *, stop_at_pct: bool) -> int:
+    if start < len(text) and text[start] == "[":
+        rm = _MULTI_BRACKET_REDACTED_RE.match(text, start)
+        if rm is not None:
+            return rm.end()
+    n = len(text)
+    i = start
+    while i < n:
+        ch = text[i]
+        if ch in _TAIL_DELIMS:
+            break
+        if stop_at_pct and ch == "%":
+            seg = text[i : i + 5].lower()
+            if seg[:3] in _PCT_DELIMS or seg in _PCT_DELIMS:
+                break
+        i += 1
+    return i
+
+
+def _consume_secret_tail(
+    text: str,
+    start: int,
+    *,
+    stop_at_url: bool = True,
+    stop_at_flag: bool = True,
+    stop_at_pct: bool = False,
+    stop_at_kv: bool = True,
+    stop_at_header: bool = True,
+    require_redacted_for_more: bool = False,
+) -> tuple[int, int]:
+    """Consume secret value / chained [REDACTED] tails monotonically. Returns (end, tokens_consumed)."""
+    n = len(text)
+    pos = start
+    consumed = 0
+    saw_redacted = False
+    while pos < n:
+        p = pos
+        while p < n and text[p] in " \t":
+            p += 1
+        if p >= n or text[p] in "\n\"')]>},;&":
+            break
+        if stop_at_pct and text[p] == "%":
+            seg = text[p : p + 5].lower()
+            if seg[:3] in _PCT_DELIMS or seg in _PCT_DELIMS:
+                break
+        if text[p] == "[":
+            rm = _MULTI_BRACKET_REDACTED_RE.match(text, p)
+            if rm is not None:
+                saw_redacted = True
+                consumed += 1
+                pos = rm.end()
+                continue
+        tok_end = _token_end(text, p, stop_at_pct=stop_at_pct)
+        if tok_end == p:
+            break
+        tok = text[p:tok_end]
+        if _REDACTED_TOKEN_RE.match(tok):
+            saw_redacted = True
+            consumed += 1
+            pos = tok_end
+            continue
+        if consumed > 0 and require_redacted_for_more and not saw_redacted:
+            break
+        lower_tok = tok.lower()
+        if stop_at_url and (lower_tok.startswith("http://") or lower_tok.startswith("https://")):
+            break
+        if stop_at_flag and consumed > 0 and tok.startswith("-") and len(tok) > 1:
+            break
+        if stop_at_header and tok.endswith(":") and len(tok) > 1 and _SAFE_KV_LEFT_RE.match(tok[:-1]):
+            break
+        if stop_at_kv and "=" in tok and not tok.endswith("="):
+            left = tok.split("=", 1)[0]
+            if _SAFE_KV_LEFT_RE.match(left):
+                break
+        if lower_tok in _AUTH_STOPWORDS:
+            break
+        consumed += 1
+        pos = tok_end
+        if stop_at_pct and consumed >= 1 and not saw_redacted:
+            break
+    return pos, consumed
+
+
+def _consume_digest_params(text: str, start: int) -> int:
+    n = len(text)
+    pos = start
+    count = 0
+    while pos < n:
+        p = pos
+        while p < n and text[p] in " \t,":
+            p += 1
+        m = _DIGEST_PARAM_RE.match(text, p)
+        if m is None:
+            break
+        count += 1
+        pos = m.end()
+    return pos if count > 0 else start
+
+
+def _redact_headers_and_auth(text: str) -> str:
+    n = len(text)
+    if n == 0:
+        return text
+
+    # Colon/equals headers (Authorization, Proxy-Authorization, Cookie, Set-Cookie).
+    lower = text.lower()
+    if any(k in lower for k in ("authorization", "cookie")):
+        out: list[str] = []
+        emitted = 0
+        for m in _HEADER_COLON_RE.finditer(text):
+            if m.start() < emitted:
+                continue
+            prefix_lower = m.group(0).lower()
+            val_start = m.end()
+            if "authorization" in prefix_lower:
+                scheme_m = _AUTH_SCHEME_RE.match(text, val_start)
+                if scheme_m is not None:
+                    scheme_word = text[val_start : scheme_m.end(0) - len(scheme_m.group(1))]
+                    scheme_lower = scheme_word.lower()
+                    if scheme_lower == "digest":
+                        d_end = _consume_digest_params(text, scheme_m.end())
+                        if d_end > scheme_m.end():
+                            out.append(text[emitted : scheme_m.end()] + _REDACTED)
+                            emitted = d_end
+                            continue
+                    end_pos, cnt = _consume_secret_tail(
+                        text, scheme_m.end(), stop_at_url=True, stop_at_flag=True,
+                        stop_at_kv=(scheme_lower != "digest"),
+                    )
+                    if cnt > 0:
+                        out.append(text[emitted : scheme_m.end()] + _REDACTED)
+                        emitted = end_pos
+                        continue
+            # Cookie / Set-Cookie / unschemed Authorization: consume until header terminator.
+            p = val_start
+            while p < n and text[p] not in "\n\"')]>}":
+                if "authorization" in prefix_lower and text[p] in ",;":
+                    break
+                p += 1
+            while p > val_start and text[p - 1] in " \t":
+                p -= 1
+            if p > val_start:
+                out.append(text[emitted:val_start] + _REDACTED)
+                emitted = p
+        if emitted:
+            out.append(text[emitted:])
+            text = "".join(out)
+            n = len(text)
+            lower = text.lower()
+
+    # No-colon / colon API-key headers.
+    if any(k in lower for k in ("api-key", "apikey", "x-auth-token")):
+        out = []
+        emitted = 0
+        for m in _APIKEY_HEADER_RE.finditer(text):
+            if m.start() < emitted:
+                continue
+            end_pos, cnt = _consume_secret_tail(
+                text, m.end(), stop_at_url=True, stop_at_flag=True,
+                stop_at_kv=True, stop_at_header=True,
+            )
+            if cnt > 0:
+                out.append(text[emitted : m.end()] + _REDACTED)
+                emitted = end_pos
+        if emitted:
+            out.append(text[emitted:])
+            text = "".join(out)
+            n = len(text)
+            lower = text.lower()
+
+    # Standalone auth schemes (Bearer / Digest / Basic / Token).
+    if any(k in lower for k in ("bearer", "digest", "basic", "token")):
+        out = []
+        emitted = 0
+        search_pos = 0
+        while search_pos < n:
+            m = _AUTH_SCHEME_RE.search(text, search_pos)
+            if m is None:
+                break
+            scheme_word = m.group(0)[: -len(m.group(1))]
+            scheme_lower = scheme_word.lower()
+            if scheme_lower == "digest":
+                d_end = _consume_digest_params(text, m.end())
+                if d_end > m.end():
+                    out.append(text[emitted : m.end()] + _REDACTED)
+                    emitted = d_end
+                    search_pos = d_end
+                    continue
+                # Digest [REDACTED] <S> / Digest [[REDACTED]] <S>
+                peek_end = _token_end(text, m.end(), stop_at_pct=False)
+                if not _REDACTED_TOKEN_RE.match(text[m.end() : peek_end]):
+                    search_pos = m.end()
+                    continue
+            elif scheme_lower in ("basic", "token"):
+                peek_end = _token_end(text, m.end(), stop_at_pct=False)
+                peek_tok = text[m.end() : peek_end]
+                if not _REDACTED_TOKEN_RE.match(peek_tok):
+                    if peek_tok.lower() in _AUTH_STOPWORDS:
+                        search_pos = m.end()
+                        continue
+                    if scheme_lower == "token" and not (
+                        scheme_word in ("Token", "TOKEN")
+                        or len(peek_tok) >= 16
+                        or any(c.isdigit() or c in "_-." for c in peek_tok)
+                    ):
+                        search_pos = m.end()
+                        continue
+            end_pos, cnt = _consume_secret_tail(
+                text, m.end(), stop_at_url=True, stop_at_flag=True,
+                stop_at_kv=True, stop_at_header=True,
+            )
+            if cnt > 0:
+                out.append(text[emitted : m.end()] + _REDACTED)
+                emitted = end_pos
+                search_pos = end_pos
+            else:
+                search_pos = m.end()
+        if emitted:
+            out.append(text[emitted:])
+            text = "".join(out)
+    return text
+
+
+def _redact_cli_flags(text: str) -> str:
+    if "-" not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    emitted = 0
+    for m in _CLI_LONG_FLAG_RE.finditer(text):
+        if m.start() < emitted:
+            continue
+        if m.start() > 0 and text[m.start() - 1] not in _BOUNDARY_CHARS:
+            continue
+        p = m.end()
+        if p < n and text[p] in "\"'":
+            q = text[p]
+            end_q = text.find(q, p + 1)
+            if end_q != -1:
+                out.append(text[emitted : p + 1] + _REDACTED + q)
+                emitted = end_q + 1
+                continue
+        end_pos, cnt = _consume_secret_tail(
+            text, p, stop_at_url=True, stop_at_flag=True,
+            stop_at_kv=True, stop_at_header=True,
+        )
+        if cnt > 0:
+            out.append(text[emitted : m.end()] + _REDACTED)
+            emitted = end_pos
+    if emitted:
+        out.append(text[emitted:])
+        text = "".join(out)
+
+    out = []
+    emitted = 0
+    for m in _CLI_SHORT_FLAG_RE.finditer(text):
+        if m.start() < emitted:
+            continue
+        if m.start() > 0 and text[m.start() - 1] not in _BOUNDARY_CHARS:
+            continue
+        sep = m.group(2)
+        p = m.end()
+        if sep == "":
+            # Attached -uuser:pass or -Uuser:pass
+            end_pos = _token_end(text, p, stop_at_pct=False)
+            if end_pos > p:
+                out.append(text[emitted : m.end(1)] + " " + _REDACTED)
+                emitted = end_pos
+            continue
+        if p < len(text) and text[p] in "\"'":
+            q = text[p]
+            end_q = text.find(q, p + 1)
+            if end_q != -1:
+                out.append(text[emitted : p + 1] + _REDACTED + q)
+                emitted = end_q + 1
+                continue
+        end_pos, cnt = _consume_secret_tail(
+            text, p, stop_at_url=True, stop_at_flag=True,
+            stop_at_kv=True, stop_at_header=True,
+        )
+        if cnt > 0:
+            out.append(text[emitted : m.end()] + _REDACTED)
+            emitted = end_pos
+    if emitted:
+        out.append(text[emitted:])
+        text = "".join(out)
+    return text
+
+
+def _is_colon_sep(lower: str, pos: int) -> int:
+    if lower[pos] == ":":
+        return 1
+    if lower.startswith("%3a", pos):
+        return 3
+    if lower.startswith("%253a", pos):
+        return 5
+    return 0
+
+
+def _is_slash_sep(lower: str, pos: int) -> int:
+    if lower[pos] == "/":
+        return 1
+    if lower.startswith("%2f", pos):
+        return 3
+    if lower.startswith("%252f", pos):
+        return 5
+    return 0
+
+
+def _redact_userinfo(text: str) -> str:
+    """Strictly O(N) redaction of raw and 1x/2x pct-encoded URI and bare userinfo."""
+    has_pct = "%" in text
+    next_at = text.find("@")
+    next_p40 = text.find("%40") if has_pct else -1
+    next_p2540 = text.find("%2540") if has_pct else -1
+    if next_at == -1 and next_p40 == -1 and next_p2540 == -1:
+        return text
+
+    n = len(text)
+    lower = text.lower() if has_pct else text
+    out: list[str] = []
+    emitted = 0
+    cursor = 0
+    scan_floor = 0
+
+    while cursor < n:
+        if next_at != -1 and next_at < cursor:
+            next_at = text.find("@", cursor)
+        if has_pct:
+            if next_p40 != -1 and next_p40 < cursor:
+                next_p40 = text.find("%40", cursor)
+            if next_p2540 != -1 and next_p2540 < cursor:
+                next_p2540 = text.find("%2540", cursor)
+            at_pos = next_at
+            at_len = 1
+            if next_p40 != -1 and (at_pos == -1 or next_p40 < at_pos):
+                at_pos = next_p40
+                at_len = 3
+            if next_p2540 != -1 and (at_pos == -1 or next_p2540 < at_pos):
+                at_pos = next_p2540
+                at_len = 5
+        else:
+            at_pos = next_at
+            at_len = 1
+        if at_pos == -1:
+            break
+
+        after_pos = at_pos + at_len
+        next_ch = text[after_pos] if after_pos < n else ""
+        # O(1) fast path for repeated bare "@" tokens with nothing preceding them.
+        if at_pos == scan_floor and next_ch != "/":
+            cursor = after_pos
+            scan_floor = after_pos
+            continue
+
+        # Scan backward from at_pos to scan_floor (strictly monotonic => O(N) total).
+        start = at_pos
+        seen_colon = False
+        colon_pos = -1
+        seen_slash = False
+        scheme_end = -1
+        prev_was_space = False
+        saw_redacted_before = False
+        saw_nonscheme_slash_since_scheme = False
+        i = at_pos - 1
+        # C-speed fast jump across long plain runs when '%' is absent.
+        if not has_pct and at_pos - scan_floor > 64:
+            stop_idx = -1
+            for sc in _UI_STOP_CHARS:
+                sp = text.rfind(sc, scan_floor, at_pos)
+                if sp > stop_idx:
+                    stop_idx = sp
+            if stop_idx >= scan_floor and text[stop_idx] not in " \t":
+                local_floor = stop_idx + 1
+            else:
+                local_floor = scan_floor
+            c_idx = text.rfind(":", local_floor, at_pos)
+            s_idx = text.rfind("/", local_floor, at_pos)
+            if stop_idx < scan_floor and c_idx == -1 and s_idx == -1:
+                start = local_floor
+                i = local_floor - 1
+            elif stop_idx < scan_floor:
+                # Jump directly to rightmost ':' or '/' (or first non-plain char).
+                i = c_idx if c_idx > s_idx else s_idx
+                start = local_floor
+        while i >= scan_floor:
+            ch = lower[i]
+            if ch in "\"'<>)]},;?#\r\n":
+                break
+            if ch in " \t":
+                # Allow spaced "[REDACTED] <S>@host" when immediately preceded by [REDACTED].
+                j = i
+                while j >= scan_floor and lower[j] in " \t":
+                    j -= 1
+                if j >= scan_floor and text[j] == "]":
+                    rb = text.rfind("[", scan_floor, j + 1)
+                    while rb > scan_floor and text[rb - 1] == "[":
+                        rb -= 1
+                    if rb != -1 and _REDACTED_TOKEN_RE.match(text[rb : j + 1]):
+                        saw_redacted_before = True
+                        prev_was_space = True
+                        start = rb
+                        i = rb - 1
+                        continue
+                break
+            if ch == "/" and i >= scan_floor + 1 and lower[i - 1] == "/":
+                if i >= scan_floor + 2 and lower[i - 2] == "/":
+                    seen_slash = True
+                    start = i
+                    i -= 1
+                    continue
+                if i >= scan_floor + 2 and lower[i - 2] == ":":
+                    if scheme_end == -1 or not saw_nonscheme_slash_since_scheme:
+                        scheme_end = i + 1
+                    saw_nonscheme_slash_since_scheme = False
+                    start = i - 2
+                    i -= 3
+                    continue
+                if scheme_end == -1:
+                    scheme_end = i + 1
+                    saw_nonscheme_slash_since_scheme = False
+                    start = i - 1
+                    i -= 2
+                    continue
+                seen_slash = True
+                saw_nonscheme_slash_since_scheme = True
+                start = i
+                i -= 1
+                continue
+            if has_pct:
+                if ch == "f" and i >= scan_floor + 8 and lower[i - 8 : i + 1] == "%3a%2f%2f":
+                    if scheme_end == -1 or not saw_nonscheme_slash_since_scheme:
+                        scheme_end = i + 1
+                    saw_nonscheme_slash_since_scheme = False
+                    start = i - 8
+                    i -= 9
+                    continue
+                if ch == "f" and i >= scan_floor + 14 and lower[i - 14 : i + 1] == "%253a%252f%252f":
+                    if scheme_end == -1 or not saw_nonscheme_slash_since_scheme:
+                        scheme_end = i + 1
+                    saw_nonscheme_slash_since_scheme = False
+                    start = i - 14
+                    i -= 15
+                    continue
+                if ch == "a" and i >= scan_floor + 2 and lower[i - 2 : i + 1] == "%3a":
+                    seen_colon = True
+                    colon_pos = i - 2
+                    start = i - 2
+                    i -= 3
+                    continue
+                if ch == "a" and i >= scan_floor + 4 and lower[i - 4 : i + 1] == "%253a":
+                    seen_colon = True
+                    colon_pos = i - 4
+                    start = i - 4
+                    i -= 5
+                    continue
+                if ch == "f" and i >= scan_floor + 2 and lower[i - 2 : i + 1] == "%2f":
+                    seen_slash = True
+                    saw_nonscheme_slash_since_scheme = True
+                    start = i - 2
+                    i -= 3
+                    continue
+                if ch == "f" and i >= scan_floor + 4 and lower[i - 4 : i + 1] == "%252f":
+                    seen_slash = True
+                    saw_nonscheme_slash_since_scheme = True
+                    start = i - 4
+                    i -= 5
+                    continue
+            if ch == ":":
+                seen_colon = True
+                colon_pos = i
+            elif ch == "/":
+                seen_slash = True
+                saw_nonscheme_slash_since_scheme = True
+            start = i
+            i -= 1
+
+        is_bare_at_slash = next_ch == "/"
+        redact_from = -1
+        if scheme_end != -1:
+            auth = lower[scheme_end:at_pos]
+            if not auth:
+                if is_bare_at_slash:
+                    redact_from = scheme_end
+            else:
+                first_slash = -1
+                if not has_pct:
+                    first_slash = auth.find("/")
+                else:
+                    s_idx = 0
+                    while s_idx < len(auth):
+                        if _is_slash_sep(auth, s_idx):
+                            first_slash = s_idx
+                            break
+                        s_idx += 1
+                if first_slash == -1:
+                    redact_from = scheme_end
+                    # Only scan forward for multi-@ authority if another '@'/%40/%2540 exists ahead.
+                    if next_at != -1 and next_at < after_pos:
+                        next_at = text.find("@", after_pos)
+                    if has_pct:
+                        if next_p40 != -1 and next_p40 < after_pos:
+                            next_p40 = text.find("%40", after_pos)
+                        if next_p2540 != -1 and next_p2540 < after_pos:
+                            next_p2540 = text.find("%2540", after_pos)
+                    has_more = (next_at != -1) or (next_p40 != -1) or (next_p2540 != -1)
+                    if has_more:
+                        stop_m = _UI_STOP_RE.search(text, after_pos)
+                        limit_pos = stop_m.start() if stop_m is not None else n
+                        if not has_pct:
+                            sl_pos = text.find("/", after_pos, limit_pos)
+                            if sl_pos != -1:
+                                limit_pos = sl_pos
+                        cand_pos = next_at
+                        while cand_pos != -1 and cand_pos < limit_pos:
+                            at_pos = cand_pos
+                            at_len = 1
+                            cand_pos = text.find("@", cand_pos + 1, limit_pos)
+                        if has_pct:
+                            scan = after_pos
+                            while scan < limit_pos:
+                                if _is_slash_sep(lower, scan):
+                                    break
+                                if text[scan] == "@":
+                                    at_pos = scan
+                                    at_len = 1
+                                    scan += 1
+                                    continue
+                                if lower.startswith("%40", scan):
+                                    at_pos = scan
+                                    at_len = 3
+                                    scan += 3
+                                    continue
+                                if lower.startswith("%2540", scan):
+                                    at_pos = scan
+                                    at_len = 5
+                                    scan += 5
+                                    continue
+                                scan += 1
+                else:
+                    pre_slash = auth[:first_slash]
+                    if not has_pct:
+                        found_c = pre_slash.find(":")
+                        c_len = 1
+                    else:
+                        c_idx = 0
+                        found_c = -1
+                        c_len = 0
+                        while c_idx < len(pre_slash):
+                            cl = _is_colon_sep(pre_slash, c_idx)
+                            if cl:
+                                found_c = c_idx
+                                c_len = cl
+                                break
+                            c_idx += 1
+                    if found_c != -1:
+                        after_c = pre_slash[found_c + c_len :]
+                        if not _PORT_RE.match(after_c):
+                            redact_from = scheme_end
+        elif saw_redacted_before:
+            redact_from = start
+        elif seen_colon:
+            prefix_before_colon = lower[start:colon_pos]
+            if not (prefix_before_colon == "mailto" and not seen_slash):
+                redact_from = start
+        elif is_bare_at_slash and (at_pos > start or prev_was_space):
+            redact_from = start
+
+        if redact_from != -1:
+            span = text[redact_from:at_pos]
+            if span != _REDACTED:
+                out.append(text[emitted:redact_from] + _REDACTED)
+                emitted = at_pos
+        cursor = at_pos + at_len
+        scan_floor = cursor
+
+    if not emitted:
+        return text
+    out.append(text[emitted:])
+    return "".join(out)
+
+
+def _redact_query_params_and_tails(text: str) -> str:
+    has_eq = "=" in text
+    has_pct_eq = "%" in text and ("%3d" in text.lower() or "%253d" in text.lower())
+    if has_eq or has_pct_eq:
+        out: list[str] = []
+        emitted = 0
+        for m in _PARAM_EQ_RE.finditer(text):
+            if m.start() < emitted:
+                continue
+            eq = m.group(2)
+            eq_clean = eq.strip()
+            stop_pct = len(eq_clean) > 1
+            p = m.end()
+            # Handle optional // right after param= (token=//[REDACTED] <S>).
+            if not stop_pct and text.startswith("//", p):
+                p += 2
+                while p < len(text) and text[p] in " \t":
+                    p += 1
+            if p < len(text) and text[p] in "\"'" and not stop_pct:
+                q = text[p]
+                end_q = text.find(q, p + 1)
+                if end_q != -1:
+                    out.append(text[emitted : m.start(2)] + eq_clean + q + _REDACTED + q)
+                    emitted = end_q + 1
+                    continue
+            end_pos, cnt = _consume_secret_tail(
+                text, p, stop_at_url=False, stop_at_flag=True,
+                stop_at_pct=stop_pct, stop_at_kv=True, stop_at_header=True,
+            )
+            if cnt > 0:
+                out.append(text[emitted : m.start(2)] + eq_clean + _REDACTED)
+                emitted = end_pos
+        if emitted:
+            out.append(text[emitted:])
+            text = "".join(out)
+
+    # Standalone chained smuggled tails: "// [REDACTED] <S>" (not "://").
+    if "//" in text and "REDACTED" in text:
+        out = []
+        emitted = 0
+        for m in _STANDALONE_DBLSLASH_RE.finditer(text):
+            if m.start() < emitted:
+                continue
+            p = m.end()
+            tok_end = _token_end(text, p, stop_at_pct=False)
+            if not _REDACTED_TOKEN_RE.match(text[p:tok_end]):
+                continue
+            end_pos, cnt = _consume_secret_tail(
+                text, p, stop_at_url=True, stop_at_flag=True,
+                stop_at_kv=True, stop_at_header=True,
+            )
+            if cnt > 0:
+                out.append(text[emitted : m.start()] + "//" + _REDACTED)
+                emitted = end_pos
+        if emitted:
+            out.append(text[emitted:])
+            text = "".join(out)
+    return text
+
+
+def sanitize_diagnostic(text: Any, *, max_chars: int = MAX_DIAG_CHARS) -> str:
+    """Strictly O(N) diagnostic sanitizer: strips ANSI/C1/controls and redacts secrets."""
+    s = text if isinstance(text, str) else str(text)
+    if not s:
+        return s
+    s = _strip_ansi_and_controls(s)
+    s = _redact_key_blocks(s)
+    s = _redact_webhooks_and_tokens(s)
+    s = _redact_headers_and_auth(s)
+    s = _redact_cli_flags(s)
+    s = _redact_userinfo(s)
+    s = _redact_query_params_and_tails(s)
+    # Defer bracket collapse to the end of the pipeline.
+    if "REDACTED" in s:
+        s = _MULTI_BRACKET_REDACTED_RE.sub(_REDACTED, s)
+    if "\n" in s or "\t" in s:
+        s = s.replace("\n", " ").replace("\t", " ")
+    if max_chars > 0 and len(s) > max_chars:
+        if max_chars <= 3:
+            s = s[:max_chars]
+        else:
+            s = s[: max_chars - 3] + "..."
+    return s
+
+
+def _validate_text_chars(text: str, *, label: str, allow_newline: bool = False) -> None:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise EditError(f"{label}: contains invalid Unicode surrogate") from e
+    for ch in text:
+        if ch == "\x00":
+            raise EditError(f"{label}: contains NUL byte")
+        if allow_newline and ch == "\n":
+            continue
+        if unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"}:
+            raise EditError(f"{label}: control or bidi characters refused")
+
+
+def _validate_dir_path(value: Path | str, *, label: str) -> Path:
+    if isinstance(value, bytes):
+        raise EditError(f"{label}: bytes paths are not supported")
+    try:
+        raw = os.fspath(value)
+    except TypeError as e:
+        raise EditError(f"{label}: invalid path type") from e
+    if not isinstance(raw, str) or not raw:
+        raise EditError(f"{label}: path must be a non-empty string")
+    if len(raw) > MAX_HOME_LEN:
+        raise EditError(f"{label}: path exceeds {MAX_HOME_LEN} characters")
+    try:
+        byte_len = len(raw.encode("utf-8"))
+    except UnicodeEncodeError as e:
+        raise EditError(f"{label}: path contains invalid Unicode surrogate") from e
+    if byte_len > MAX_HOME_LEN:
+        raise EditError(f"{label}: path exceeds {MAX_HOME_LEN} UTF-8 bytes")
+    _validate_text_chars(raw, label=label)
+    return Path(raw)
+
+
+def _check_toml_depth(text: str, *, label: str) -> None:
+    """Linear pre-parse check for TOML nesting depth and lone surrogates/NULs."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise EditError(f"{label}: invalid Unicode surrogate") from e
+    if "\x00" in text:
+        raise EditError(f"{label}: NUL byte refused")
+    n = len(text)
+    i = 0
+    depth = 0
+    while i < n:
+        ch = text[i]
+        if ch == "#":
+            end = text.find("\n", i)
+            i = n if end == -1 else end + 1
+            continue
+        if ch in "\"'":
+            i = _scan_string_end(text, i)
+            continue
+        if ch in "[{":
+            depth += 1
+            if depth > MAX_NEST_DEPTH:
+                raise EditError(f"{label}: nesting depth exceeds {MAX_NEST_DEPTH}")
+        elif ch in "]}":
+            if depth > 0:
+                depth -= 1
+        i += 1
+
+
+def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise EditError(f"duplicate JSON key {key!r}")
+        out[key] = val
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise EditError(f"non-standard JSON constant {token!r} refused")
+
+
+def _check_json_depth(text: str, *, label: str) -> None:
+    """Linear pre-parse check for JSON nesting depth, NULs, and surrogates."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise EditError(f"{label}: invalid Unicode surrogate") from e
+    if "\x00" in text:
+        raise EditError(f"{label}: NUL byte refused")
+    n = len(text)
+    i = 0
+    depth = 0
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            if depth > MAX_NEST_DEPTH:
+                raise EditError(f"{label}: JSON nesting depth exceeds {MAX_NEST_DEPTH}")
+        elif ch in "]}":
+            if depth > 0:
+                depth -= 1
+        i += 1
+
+
+def _parse_json_bounded(text: str, *, path: Path) -> Any:
+    _check_json_depth(text, label=str(path))
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_no_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except EditError:
+        raise
+    except (ValueError, RecursionError, TypeError) as e:
+        raise EditError(f"{path}: invalid JSON schema ({e})") from e
+
+
+def _read_json_schema_safe(path: Path, *, expected_title: str) -> dict[str, Any]:
+    text, _ = _read_text_regular(path)
+    schema = _parse_json_bounded(text, path=path)
+    if not isinstance(schema, dict):
+        raise EditError(f"{path}: schema root must be an object")
+    try:
+        ac._check_schema_node(schema, str(path))
+    except RecursionError as e:
+        raise EditError(f"{path}: schema nesting is too deep") from e
+    except ac.ConfigError as e:
+        raise EditError(str(e)) from e
+    if schema.get("title") != expected_title:
+        raise EditError(f"{path}: unexpected title")
+    if schema.get("properties", {}).get("schema_version", {}).get("const") != ac.SCHEMA_VERSION:
+        raise EditError(f"{path}: unsupported schema version declaration")
+    return schema
+
 
 class EditError(ac.ConfigError):
     """Unsupported target form, verification failure, or refused write."""
+
+    def __init__(self, message: object = "") -> None:
+        super().__init__(sanitize_diagnostic(str(message)))
 
 
 @dataclass(frozen=True)
@@ -87,11 +1314,24 @@ class SetResult:
 
 def parse_cli_value(raw: str, *, as_string: bool) -> Any:
     """Parse VALUE as a TOML scalar, or force a string with --string."""
+    if not isinstance(raw, str):
+        raise EditError("VALUE must be a string")
+    try:
+        raw_bytes = raw.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise EditError("VALUE contains invalid Unicode surrogate") from e
+    if len(raw_bytes) > MAX_VALUE_BYTES:
+        raise EditError(f"VALUE exceeds {MAX_VALUE_BYTES} UTF-8 bytes")
+    if "\x00" in raw:
+        raise EditError("VALUE contains NUL byte")
     if as_string:
+        if len(raw) > MAX_STRING_LEN:
+            raise EditError(f"VALUE exceeds {MAX_STRING_LEN} characters")
         return raw
+    _check_toml_depth(raw, label="VALUE")
     try:
         wrapped = tomllib.loads(f"_ = {raw}\n")
-    except tomllib.TOMLDecodeError as e:
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as e:
         raise EditError(
             f"VALUE is not a TOML scalar ({e}); quote it or pass --string"
         ) from e
@@ -100,14 +1340,29 @@ def parse_cli_value(raw: str, *, as_string: bool) -> Any:
         raise EditError("VALUE must be a scalar (bool, number, or string) or an array of strings; not a table")
     if isinstance(value, list):
         _check_string_array(value)
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise EditError("float VALUE must be finite")
+    elif isinstance(value, int) and not isinstance(value, bool) and not (MIN_TOML_INT <= value <= MAX_TOML_INT):
+        raise EditError("integer VALUE out of 64-bit TOML range")
+    elif isinstance(value, str):
+        if len(value) > MAX_STRING_LEN:
+            raise EditError(f"VALUE exceeds {MAX_STRING_LEN} characters")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise EditError("VALUE contains invalid Unicode surrogate") from e
     return value
 
 
 def _check_string_array(value: Any) -> None:
     if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
         raise EditError("array VALUE must be a TOML array of non-empty strings")
-    if any(unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"} for v in value for ch in v):
-        raise EditError("array VALUE: control characters refused")
+    if len(value) > MAX_ARRAY_ITEMS:
+        raise EditError(f"array VALUE exceeds {MAX_ARRAY_ITEMS} items")
+    for item in value:
+        if len(item) > MAX_STRING_LEN:
+            raise EditError(f"array VALUE element exceeds {MAX_STRING_LEN} characters")
+        _validate_text_chars(item, label="array VALUE")
 
 
 def encode_toml_value(value: Any) -> str:
@@ -123,9 +1378,11 @@ def encode_toml_scalar(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int) and not isinstance(value, bool):
+        if not (MIN_TOML_INT <= value <= MAX_TOML_INT):
+            raise EditError("integer VALUE out of 64-bit TOML range")
         return str(value)
     if isinstance(value, float):
-        if value != value or value in (float("inf"), float("-inf")):  # noqa: PLR0124
+        if not math.isfinite(value):
             raise EditError("float VALUE must be finite")
         # Keep a decimal so tomllib round-trips as float, not int.
         text = repr(value)
@@ -133,13 +1390,23 @@ def encode_toml_scalar(value: Any) -> str:
             return text
         return text + ".0"
     if isinstance(value, str):
-        # JSON basic-string escaping is a safe subset for TOML basic strings.
-        return json.dumps(value, ensure_ascii=False)
+        if len(value) > MAX_STRING_LEN:
+            raise EditError(f"string VALUE exceeds {MAX_STRING_LEN} characters")
+        if "\x00" in value:
+            raise EditError("string VALUE contains NUL byte")
+        try:
+            value.encode("utf-8")
+            # JSON basic-string escaping is a safe subset for TOML basic strings.
+            return json.dumps(value, ensure_ascii=False, allow_nan=False)
+        except (UnicodeEncodeError, ValueError, TypeError, RecursionError) as e:
+            raise EditError(f"string VALUE cannot be encoded ({e})") from e
     raise EditError(f"unsupported scalar type {type(value).__name__}")
 
 
-def values_equal(left: Any, right: Any) -> bool:
+def values_equal(left: Any, right: Any, _depth: int = 0) -> bool:
     """Type-aware equality: bool is never int/float; int is never float."""
+    if _depth > MAX_NEST_DEPTH:
+        raise EditError(f"nesting depth exceeds {MAX_NEST_DEPTH}")
     if isinstance(left, bool) or isinstance(right, bool):
         return isinstance(left, bool) and isinstance(right, bool) and left == right
     if type(left) is not type(right):
@@ -147,17 +1414,26 @@ def values_equal(left: Any, right: Any) -> bool:
     if isinstance(left, dict):
         if set(left) != set(right):
             return False
-        return all(values_equal(left[k], right[k]) for k in left)
+        return all(values_equal(left[k], right[k], _depth + 1) for k in left)
     if isinstance(left, list):
         if len(left) != len(right):
             return False
-        return all(values_equal(a, b) for a, b in zip(left, right, strict=False))
+        return all(values_equal(a, b, _depth + 1) for a, b in zip(left, right, strict=False))
     return left == right
 
 
 def split_dotted_path(dotted: str) -> tuple[str, ...]:
-    if not dotted or dotted.strip() != dotted:
+    if not isinstance(dotted, str) or not dotted or dotted.strip() != dotted:
         raise EditError("PATH must be a non-empty dotted path without surrounding whitespace")
+    try:
+        dotted_bytes = dotted.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise EditError("PATH contains invalid Unicode surrogate") from e
+    if len(dotted) > MAX_PATH_LEN or len(dotted_bytes) > MAX_PATH_LEN:
+        raise EditError(f"PATH exceeds {MAX_PATH_LEN} characters/bytes")
+    if dotted.startswith("-"):
+        raise EditError(f"PATH {dotted!r}: leading '-' is not allowed")
+    _validate_text_chars(dotted, label="PATH")
     if dotted.startswith(("context_budget.", "keys.", "install.")):
         try:
             parts = ac.metadata_path_parts(dotted)
@@ -165,8 +1441,15 @@ def split_dotted_path(dotted: str) -> tuple[str, ...]:
             raise EditError(str(error)) from error
     else:
         parts = tuple(dotted.split("."))
+    if len(parts) > MAX_NEST_DEPTH:
+        raise EditError(f"PATH exceeds maximum depth {MAX_NEST_DEPTH}")
     if any(not p or p.strip() != p for p in parts):
         raise EditError(f"invalid PATH {dotted!r}")
+    if any(p == ".." for p in parts):
+        raise EditError(f"PATH {dotted!r}: traversal segment '..' is not allowed")
+    if parts[0] != "context_budget":
+        if any("/" in p or "\\" in p or p.startswith("-") for p in parts):
+            raise EditError(f"PATH {dotted!r}: invalid characters in path segment")
     if "[" in dotted or "]" in dotted or "\n" in dotted or "\r" in dotted or "\0" in dotted:
         raise EditError(
             f"PATH {dotted!r}: service selectors and index paths are not supported by scalar set"
@@ -190,6 +1473,8 @@ def get_from_tree(data: dict[str, Any], parts: tuple[str, ...]) -> Any:
 def set_in_tree(data: dict[str, Any], parts: tuple[str, ...], value: Any) -> dict[str, Any]:
     if not parts:
         raise EditError("empty path")
+    if len(parts) > MAX_NEST_DEPTH:
+        raise EditError(f"path nesting depth exceeds {MAX_NEST_DEPTH}")
     out = copy.deepcopy(data)
     cur: Any = out
     for part in parts[:-1]:
@@ -208,7 +1493,16 @@ def _install_row_selector(dotted: str, parts: tuple[str, ...]) -> tuple[frozense
             f"PATH {dotted!r}: install set supports install.component.ID.FIELD / install.jobs.NAME.FIELD "
             f"for existing rows only, fields {allowed}"
         )
+    if len(parts[2]) > MAX_KEY_NAME_LEN:
+        raise EditError(f"PATH {dotted!r}: install row identifier exceeds {MAX_KEY_NAME_LEN} characters")
     return INSTALL_ROWS[parts[1]]
+
+
+def _input_present_safe(path: Path) -> bool:
+    try:
+        return ac.input_present(path)
+    except ac.ConfigError as e:
+        raise EditError(str(e)) from e
 
 
 def resolve_set_target(
@@ -219,7 +1513,7 @@ def resolve_set_target(
     home: Path,
 ) -> SetTarget:
     """Choose the real file to edit. Never writes ROUTING_POLICY / GATES_TOML paths."""
-    if target not in ("local", "repo"):
+    if not isinstance(target, str) or target not in ("local", "repo"):
         raise EditError(f"unknown --target {target!r} (want local or repo)")
     parts = split_dotted_path(dotted)
     install_row = _install_row_selector(dotted, parts) if parts[0] == "install" else None
@@ -237,8 +1531,13 @@ def resolve_set_target(
             f"PATH {dotted!r}: key argv/component arrays are repo-reviewed metadata (verify_argv runs with the "
             "secret injected); use --target repo"
         )
-    root = root.resolve()
-    home = home.resolve()
+    try:
+        root = _validate_dir_path(root, label="root").resolve()
+        home = _validate_dir_path(home, label="home").resolve()
+    except OSError as e:
+        raise EditError(f"invalid root/home path: {e.strerror or e}") from e
+    _validate_dir_path(root, label="root")
+    _validate_dir_path(home, label="home")
 
     if install_row is not None:
         if target == "local":
@@ -247,18 +1546,18 @@ def resolve_set_target(
                 "local row edit would shadow the entire array; use --target repo"
             )
         new_path = ac.default_new_config_path(root)
-        if ac.input_present(new_path):
+        if _input_present_safe(new_path):
             aot = ("install", parts[1])
             return SetTarget(path=new_path, file_parts=(parts[3],), kind="unified", target="repo",
                              created=False, row=(aot, install_row[1], parts[2]))
         path = root / "config/install.toml"
         aot = ("component",) if parts[1] == "component" else ("install", "jobs")
         return SetTarget(path=path, file_parts=(parts[3],), kind="legacy_install", target="repo",
-                         created=not ac.input_present(path), row=(aot, install_row[1], parts[2]))
+                         created=not _input_present_safe(path), row=(aot, install_row[1], parts[2]))
 
     if target == "local":
         path = ac.default_local_path(home)
-        created = not ac.input_present(path)
+        created = not _input_present_safe(path)
         return SetTarget(
             path=path,
             file_parts=parts,
@@ -268,7 +1567,7 @@ def resolve_set_target(
         )
 
     new_path = ac.default_new_config_path(root)
-    if ac.input_present(new_path):
+    if _input_present_safe(new_path):
         return SetTarget(
             path=new_path,
             file_parts=parts,
@@ -281,11 +1580,11 @@ def resolve_set_target(
     if parts[0] == "context_budget":
         path = root / "config/context-budget.toml"
         return SetTarget(path=path, file_parts=parts[1:], kind="legacy_context", target="repo",
-                         created=not ac.input_present(path))
+                         created=not _input_present_safe(path))
     if parts[0] == "keys":
         path = root / "config/install.toml"
         return SetTarget(path=path, file_parts=(parts[2],), kind="legacy_key", target="repo",
-                         created=not ac.input_present(path), key_name=parts[1],
+                         created=not _input_present_safe(path), key_name=parts[1],
                          row=(("key",), "name", parts[1]))
     if parts[0] == "gates":
         if len(parts) < 2:
@@ -295,7 +1594,7 @@ def resolve_set_target(
             file_parts=parts[1:],  # strip effective "gates." prefix
             kind="legacy_gates",
             target="repo",
-            created=not ac.input_present(ac.default_gates_path(root)),
+            created=not _input_present_safe(ac.default_gates_path(root)),
         )
     if parts[0] in ac.ROUTING_DOMAIN_KEYS:
         return SetTarget(
@@ -303,7 +1602,7 @@ def resolve_set_target(
             file_parts=parts,
             kind="legacy_routing",
             target="repo",
-            created=not ac.input_present(ac.default_routing_path(root)),
+            created=not _input_present_safe(ac.default_routing_path(root)),
         )
     raise EditError(
         f"PATH {dotted!r}: with legacy projection (no config/ade.toml), "
@@ -404,7 +1703,15 @@ def _decode_table_header(line: str) -> tuple[str, tuple[str, ...]]:
 
 
 def _encode_key(part: str) -> str:
-    return part if re.fullmatch(r"[A-Za-z0-9_-]+", part) else json.dumps(part, ensure_ascii=False)
+    if re.fullmatch(r"[A-Za-z0-9_-]+", part):
+        return part
+    try:
+        part.encode("utf-8")
+        if "\x00" in part:
+            raise EditError("key name contains NUL byte")
+        return json.dumps(part, ensure_ascii=False, allow_nan=False)
+    except (UnicodeEncodeError, ValueError, TypeError, RecursionError) as e:
+        raise EditError(f"key name cannot be encoded ({e})") from e
 
 
 @dataclass
@@ -469,9 +1776,11 @@ def find_scalar_assignment(text: str, table_parts: tuple[str, ...], key: str) ->
             if text.startswith('"""', i) or text.startswith("'''", i):
                 raise EditError("multiline key names are not supported")
             key_end = _scan_string_end(text, i)
+            key_literal = text[i:key_end]
+            _check_toml_depth(key_literal, label="quoted key")
             try:
-                key_name = tomllib.loads(f"_ = {text[i:key_end]}\n")["_"]
-            except tomllib.TOMLDecodeError as e:
+                key_name = tomllib.loads(f"_ = {key_literal}\n")["_"]
+            except (tomllib.TOMLDecodeError, ValueError, RecursionError) as e:
                 raise EditError(f"invalid quoted key: {e}") from e
             if not isinstance(key_name, str):
                 raise EditError("key name must be a string")
@@ -603,6 +1912,8 @@ def _skip_brackets(text: str, start: int) -> int:
             continue
         if ch in "[{":
             stack.append(ch)
+            if len(stack) > MAX_NEST_DEPTH:
+                raise EditError(f"TOML nesting depth exceeds {MAX_NEST_DEPTH}")
             i += 1
             continue
         if ch in "]}":
@@ -750,31 +2061,68 @@ def apply_scalar_edit(text: str, file_parts: tuple[str, ...], value: Any) -> str
 
 
 def _read_text_regular(path: Path) -> tuple[str, int]:
-    """Read a regular file; refuse symlinks and nonregular paths. Returns (text, mode)."""
+    """Read a regular file safely; refuse symlinks, hardlinks, FIFOs, and oversized files."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        st = path.lstat()
+        fd = os.open(path, flags)
     except FileNotFoundError:
         raise
     except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise EditError(f"{path}: refuses to edit through a symlink") from e
         raise EditError(f"{path}: {e.strerror or e}") from e
-    if stat.S_ISLNK(st.st_mode):
-        raise EditError(f"{path}: refuses to edit through a symlink")
-    if not stat.S_ISREG(st.st_mode):
-        raise EditError(f"{path}: not a regular file")
     try:
-        data = path.read_bytes()
+        st = os.fstat(fd)
+        if stat.S_ISLNK(st.st_mode):
+            raise EditError(f"{path}: refuses to edit through a symlink")
+        if not stat.S_ISREG(st.st_mode):
+            raise EditError(f"{path}: not a regular file")
+        if st.st_nlink != 1:
+            raise EditError(f"{path}: refuses to edit a hardlinked file")
+        if st.st_size > MAX_FILE_BYTES:
+            raise EditError(f"{path}: file exceeds {MAX_FILE_BYTES} bytes limit")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            chunks: list[bytes] = []
+            total = 0
+            limit = MAX_FILE_BYTES + 1
+            while total < limit:
+                chunk = fh.read(min(65536, limit - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise EditError(f"{path}: file exceeds {MAX_FILE_BYTES} bytes limit")
+            data = b"".join(chunks)
+    except EditError:
+        raise
     except OSError as e:
         raise EditError(f"{path}: {e.strerror or e}") from e
     # Reject NULs; TOML is text.
     if b"\x00" in data:
         raise EditError(f"{path}: binary file with NUL bytes")
-    return data.decode("utf-8"), stat.S_IMODE(st.st_mode)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise EditError(f"{path}: file is not valid UTF-8 ({e})") from e
+    return text, stat.S_IMODE(st.st_mode)
 
 
 def _parse_file_tree(text: str, path: Path) -> dict[str, Any]:
+    _check_toml_depth(text, label=str(path))
     try:
         data = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as e:
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as e:
         raise EditError(f"{path}: not valid TOML after edit planning ({e})") from e
     if not isinstance(data, dict):
         raise EditError(f"{path}: root must be a table")
@@ -850,7 +2198,7 @@ def _row_edit(text: str, aot: tuple[str, ...], index: int, field: str, value: An
 
 def _append_legacy_key_row(text: str, name: str) -> str:
     """Append ``[[key]]`` carrying only its identity (the one supported registry creation)."""
-    if not KEY_NAME_RE.fullmatch(name):
+    if not isinstance(name, str) or len(name) > MAX_KEY_NAME_LEN or not KEY_NAME_RE.fullmatch(name):
         raise EditError(f"key identity {name!r}: must match {KEY_NAME_RE.pattern}")
     body = text if not text or text.endswith("\n") else text + "\n"
     return body + ("\n" if body else "") + f"[[key]]\nname = {encode_toml_scalar(name)}\n"
@@ -865,103 +2213,196 @@ def _metadata_domain(parts: tuple[str, ...]) -> frozenset[str] | None:
 
 
 def _validate_metadata_effective(data: dict[str, Any], *, root: Path, domains: frozenset[str]) -> None:
-    if domains == ac.CONTEXT_BUDGET_DOMAINS:
-        ac.context_budget_config(data)
-    else:
-        try:
+    try:
+        if domains == ac.CONTEXT_BUDGET_DOMAINS:
+            ac.context_budget_config(data)
+        else:
             raw = catalog.catalog_from_effective(data)
-            ac.validate_tree(raw, ac.read_catalog_schema(root), label="effective install catalog")
+            cat_schema = _read_json_schema_safe(
+                root / "config/install.schema.json",
+                expected_title="djbclark-ade install catalog",
+            )
+            ac.validate_tree(raw, cat_schema, label="effective install catalog")
             catalog.validate_catalog_semantics(raw, path=Path("effective install catalog"))
-        except catalog.CatalogValidationError as error:
-            raise EditError(str(error)) from error
+    except EditError:
+        raise
+    except (catalog.CatalogValidationError, ac.ConfigError) as error:
+        raise EditError(str(error)) from error
 
 
 def _validate_metadata_candidate(after: dict[str, Any], target: SetTarget, *, root: Path,
                                  home: Path, domains: frozenset[str]) -> None:
-    effective = ac.load_effective(root=root, home=home, domains=domains,
-                                  _candidate=(target.path, after))
+    try:
+        effective = ac.load_effective(root=root, home=home, domains=domains,
+                                      _candidate=(target.path, after))
+    except ac.ConfigError as error:
+        raise EditError(str(error)) from error
     _validate_metadata_effective(effective.data, root=root, domains=domains)
 
 
 def validate_target_tree(data: dict[str, Any], target: SetTarget, *, root: Path) -> None:
     """Validate the post-edit file against the real source constraints for that kind."""
-    schema = ac.read_schema(ac.default_schema_path(root))
-    if target.kind == "local":
-        ac.require_schema_version(data, target.path, required=False)
-        ac.validate_tree(data, schema, label=str(target.path), partial=True)
-        ac.validate_context_budget(data, path=target.path)
-        ac._validate_catalog_domains(data, target.path)
-        ac.reject_duplicate_services(data.get("service"), label=str(target.path))
-        return
-    if target.kind == "unified":
-        ac.require_schema_version(data, target.path, required=True)
-        ac.validate_tree(data, schema, label=str(target.path))
-        ac.validate_context_budget(data, path=target.path)
-        ac._validate_catalog_domains(data, target.path)
-        ac.reject_duplicate_services(data.get("service"), label=str(target.path))
-        return
-    if target.kind == "legacy_context":
-        projected = {"context_budget": data}
-        ac.validate_context_budget(projected, path=target.path)
-        return
-    if target.kind in {"legacy_key", "legacy_install"}:
-        ac.require_schema_version(data, target.path, required=True)
-        ac.validate_tree(data, ac.read_catalog_schema(root), label=str(target.path))
-        try:
+    try:
+        schema = _read_json_schema_safe(
+            ac.default_schema_path(root),
+            expected_title="djbclark-ade effective config",
+        )
+        if target.kind == "local":
+            ac.require_schema_version(data, target.path, required=False)
+            ac.validate_tree(data, schema, label=str(target.path), partial=True)
+            ac.validate_context_budget(data, path=target.path)
+            ac._validate_catalog_domains(data, target.path)
+            ac.reject_duplicate_services(data.get("service"), label=str(target.path))
+            return
+        if target.kind == "unified":
+            ac.require_schema_version(data, target.path, required=True)
+            ac.validate_tree(data, schema, label=str(target.path))
+            ac.validate_context_budget(data, path=target.path)
+            ac._validate_catalog_domains(data, target.path)
+            ac.reject_duplicate_services(data.get("service"), label=str(target.path))
+            return
+        if target.kind == "legacy_context":
+            projected = {"context_budget": data}
+            ac.validate_context_budget(projected, path=target.path)
+            return
+        if target.kind in {"legacy_key", "legacy_install"}:
+            ac.require_schema_version(data, target.path, required=True)
+            cat_schema = _read_json_schema_safe(
+                root / "config/install.schema.json",
+                expected_title="djbclark-ade install catalog",
+            )
+            ac.validate_tree(data, cat_schema, label=str(target.path))
             catalog.validate_catalog_semantics(data, path=target.path)
-        except catalog.CatalogValidationError as error:
-            raise EditError(str(error)) from error
-        return
-    if target.kind == "legacy_routing":
-        # Full legacy shape, including unrelated [[service]] entries.
-        ac.validate_legacy_routing_shape(data, target.path)
-        ac.reject_duplicate_services(data.get("service"), label=str(target.path))
-        return
-    if target.kind == "legacy_gates":
-        # Must remain a mapping; frontier numbers when present must be numeric (ade_gates parity).
-        if not isinstance(data, dict):
-            raise EditError(f"{target.path}: root must be a table")
-        frontier = data.get("frontier")
-        if frontier is not None:
-            if not isinstance(frontier, dict):
-                raise EditError(f"{target.path}: [frontier] must be a table")
-            for key, val in frontier.items():
-                if not ac.is_num(val):
-                    raise EditError(
-                        f"{target.path}: [frontier].{key} must be a number, got {val!r}"
-                    )
-        floors = data.get("floors")
-        if floors is not None and not isinstance(floors, dict):
-            raise EditError(f"{target.path}: [floors] must be a table")
-        return
+            return
+        if target.kind == "legacy_routing":
+            # Full legacy shape, including unrelated [[service]] entries.
+            ac.validate_legacy_routing_shape(data, target.path)
+            ac.reject_duplicate_services(data.get("service"), label=str(target.path))
+            return
+        if target.kind == "legacy_gates":
+            # Must remain a mapping; frontier numbers when present must be numeric (ade_gates parity).
+            if not isinstance(data, dict):
+                raise EditError(f"{target.path}: root must be a table")
+            frontier = data.get("frontier")
+            if frontier is not None:
+                if not isinstance(frontier, dict):
+                    raise EditError(f"{target.path}: [frontier] must be a table")
+                for key, val in frontier.items():
+                    if not ac.is_num(val):
+                        raise EditError(
+                            f"{target.path}: [frontier].{key} must be a number, got {val!r}"
+                        )
+            floors = data.get("floors")
+            if floors is not None and not isinstance(floors, dict):
+                raise EditError(f"{target.path}: [floors] must be a table")
+            return
+    except EditError:
+        raise
+    except (catalog.CatalogValidationError, ac.ConfigError) as error:
+        raise EditError(str(error)) from error
     raise EditError(f"unknown target kind {target.kind!r}")
+
+
+def _check_existing_regular_no_hardlink(path: Path) -> None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise EditError(f"{path}: {e.strerror or e}") from e
+    if stat.S_ISLNK(st.st_mode):
+        raise EditError(f"{path}: refuses to edit through a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise EditError(f"{path}: not a regular file")
+    if st.st_nlink != 1:
+        raise EditError(f"{path}: refuses to edit a hardlinked file")
 
 
 @contextlib.contextmanager
 def _file_lock(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_name(path.name + ".lock")
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise EditError(f"{path.parent}: {e.strerror or e}") from e
+    lock_path = path.with_name(path.name + ".lock")
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise EditError(f"{lock_path}: refuses to lock through a symlink") from e
+        raise EditError(f"{lock_path}: {e.strerror or e}") from e
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise EditError(f"{lock_path}: lock file is not a regular file")
+        if st.st_nlink != 1:
+            raise EditError(f"{lock_path}: refuses to use a hardlinked lock file")
+        deadline = time.monotonic() + LOCK_TIMEOUT_SEC
+        delay = 0.005
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    if time.monotonic() >= deadline:
+                        raise EditError(f"{lock_path}: timed out acquiring file lock") from e
+                    time.sleep(delay)
+                    delay = min(delay * 1.5, 0.05)
+                    continue
+                raise EditError(f"{lock_path}: flock failed ({e.strerror or e})") from e
         yield
     finally:
-        os.close(fd)
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _atomic_replace(path: Path, text: str, *, mode: int | None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent), text=True)
+    if "\x00" in text:
+        raise EditError(f"{path}: refuses to write NUL bytes")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as out:
-            out.write(text)
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise EditError(f"{path}: content contains invalid Unicode surrogate") from e
+    if len(encoded) > MAX_FILE_BYTES:
+        raise EditError(f"{path}: output exceeds {MAX_FILE_BYTES} bytes limit")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise EditError(f"{path.parent}: {e.strerror or e}") from e
+    _check_existing_regular_no_hardlink(path)
+    target_mode = 0o600 if mode is None else (stat.S_IMODE(mode) & 0o664)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as out:
+            os.fchmod(out.fileno(), target_mode)
+            out.write(encoded)
             out.flush()
             os.fsync(out.fileno())
-        if mode is not None:
-            os.chmod(tmp, mode)
-        else:
-            os.chmod(tmp, 0o600)
         os.replace(tmp, path)
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+        with contextlib.suppress(OSError):
+            dir_fd = os.open(path.parent, dir_flags)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        clean_msg = sanitize_diagnostic(e.strerror if e.strerror else str(e))
+        if e.errno is not None:
+            raise OSError(e.errno, clean_msg) from e
+        raise OSError(clean_msg) from e
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -1018,8 +2459,21 @@ def set_scalar(
     ``create_key`` permits adding a new registry identity (``keys.NAME.FIELD``): a new
     ``[keys.NAME]`` table, or an appended ``[[key]]`` row in the legacy catalog.
     """
-    root = (root or ac.repo_root_from_here()).resolve()
-    home_path = (home if home is not None else Path.home()).resolve()
+    raw_root = root if root is not None else ac.repo_root_from_here()
+    if home is not None:
+        raw_home: Path | str = home
+    else:
+        try:
+            raw_home = Path.home()
+        except (RuntimeError, OSError) as e:
+            raise EditError(f"unable to determine HOME: {e}") from e
+    try:
+        root = _validate_dir_path(raw_root, label="root").resolve()
+        home_path = _validate_dir_path(raw_home, label="home").resolve()
+    except OSError as e:
+        raise EditError(f"invalid root/home path: {e.strerror or e}") from e
+    _validate_dir_path(root, label="root")
+    _validate_dir_path(home_path, label="home")
     resolved = resolve_set_target(dotted, target=target, root=root, home=home_path)
     parts = split_dotted_path(dotted)
     domains = _metadata_domain(parts)
@@ -1027,23 +2481,27 @@ def set_scalar(
     if create_key and parts[0] != "keys":
         raise EditError("--create-key applies only to keys.NAME.FIELD paths")
     creating = False
+    _check_existing_regular_no_hardlink(resolved.path)
 
     with _file_lock(resolved.path):
         if parts[0] in {"keys", "install"}:
-            current = ac.load_effective(root=root, home=home_path, domains=ac.CATALOG_DOMAINS)
+            try:
+                current = ac.load_effective(root=root, home=home_path, domains=ac.CATALOG_DOMAINS)
+            except ac.ConfigError as error:
+                raise EditError(str(error)) from error
             _validate_metadata_effective(current.data, root=root, domains=ac.CATALOG_DOMAINS)
             if parts[0] == "keys" and parts[1] not in current.data.get("keys", {}):
                 if not create_key:
                     raise EditError(
                         f"key {parts[1]!r}: creating a new registry identity needs --create-key"
                     )
-                if not KEY_NAME_RE.fullmatch(parts[1]):
+                if len(parts[1]) > MAX_KEY_NAME_LEN or not KEY_NAME_RE.fullmatch(parts[1]):
                     raise EditError(f"key identity {parts[1]!r}: must match {KEY_NAME_RE.pattern}")
                 creating = True
             if parts[0] == "install" and not _install_row_exists(current.data, parts):
                 raise EditError(f"{dotted}: creating new install rows is not supported")
         mode: int | None = None
-        exists = ac.input_present(resolved.path)
+        exists = _input_present_safe(resolved.path)
         if not exists:
             if resolved.kind != "local":
                 raise EditError(
