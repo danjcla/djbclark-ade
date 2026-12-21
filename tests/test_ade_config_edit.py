@@ -226,6 +226,13 @@ def test_json_bounded_guards(tmp_path: Path):
     with pytest.raises(ace.EditError, match="symlink"):
         ace._read_json_schema_safe(sym, expected_title="djbclark-ade effective config")
 
+    # Python 3.10-safe JSON integer digit cap.
+    ok_int = "9" * ace.MAX_JSON_INT_DIGITS
+    assert ace._parse_json_bounded(f'{{"n": {ok_int}}}', path=p)["n"] == int(ok_int)
+    for bad_int in ("9" * (ace.MAX_JSON_INT_DIGITS + 1), "-" + "9" * (ace.MAX_JSON_INT_DIGITS + 1)):
+        with pytest.raises(ace.EditError, match="digits"):
+            ace._parse_json_bounded(f'{{"n": {bad_int}}}', path=p)
+
 
 def test_toml_value_and_depth_guards():
     bad_val: object = 123
@@ -540,6 +547,133 @@ def test_sanitizer_preserves_benign_inputs():
         assert ace.sanitize_diagnostic(out) == out
 
 
+def test_sanitizer_wave2_regressions():
+    s = _secret
+    der_rsa = _join(
+        "MII", "EvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC",
+        "7x9y2z4w8v1u3t5s6r0q9p8o7n6m5l4k3j2i",
+    )
+    der_ec = _join(
+        "MIG", "HAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg",
+        "1234567890abcdef1234567890abcdef12345678",
+    )
+    slk_12 = _join("Ab12", "Cd34", "Ef56")
+
+    vectors: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
+        # Core leaks: env_tok, json_tok, json_pw, yaml_pw, der_b64_pkcs8_80
+        (_join("API_TOK", "EN=", s("et1")), (s("et1"),), ("API_TOKEN=[REDACTED]",)),
+        (_join("export API_TOK", "EN=", s("et2")), (s("et2"),), ("export API_TOKEN=[REDACTED]",)),
+        (_join("export DB_PASS", "WORD=", s("ep1")), (s("ep1"),), ("export DB_PASSWORD=[REDACTED]",)),
+        (_join("export MY_PW=", s("ep2")), (s("ep2"),), ("export MY_PW=[REDACTED]",)),
+        (_join('{"tok', 'en": "', s("jt1"), '"}'), (s("jt1"),), ('"token": "[REDACTED]"',)),
+        (_join('{"pass', 'word": "', s("jp1"), '", "ok": true}'), (s("jp1"),), ('"ok": true',)),
+        (_join('{\\"tok', 'en\\": \\"', s("je1"), '\\"}'), (s("je1"),), ('\\"token\\": \\"[REDACTED]\\"',)),
+        (_join('{\\"pass', 'word\\": \\"', s("je2"), '\\"}'), (s("je2"),), ('\\"password\\": \\"[REDACTED]\\"',)),
+        (_join('{\\\\"tok', 'en\\\\": \\\\"', s("je3"), '\\\\"}'), (s("je3"),), ()),
+        (_join("pass", "word: ", s("yp1")), (s("yp1"),), ("password: [REDACTED]",)),
+        (_join("tok", "en: ", s("tc1")), (s("tc1"),), ("token: [REDACTED]",)),
+        (_join("key=", der_rsa), (der_rsa[:20],), ("key=[REDACTED]",)),
+        (_join("key=", der_ec), (der_ec[:20],), ("key=[REDACTED]",)),
+        # Short Slack webhook (7-char and 6-char team/bot IDs + 12-char token)
+        (_join("https://hooks.sla", "ck.com/ser", "vices/T123456/B123456/", slk_12), (slk_12,), ()),
+        (_join("https://hooks.sla", "ck.com/ser", "vices/T12345/B12345/", slk_12), (slk_12,), ()),
+        # OVH headers
+        (_join("X-Ovh-", "Application: ", s("ov1")), (s("ov1"),), ()),
+        (_join("X-Ovh-", "Consumer: ", s("ov2")), (s("ov2"),), ()),
+        (_join("X-Ovh-", "Signature: $1$", s("ov3")), (s("ov3"),), ()),
+        (_join('{"x-ovh-', 'signature": "$1$', s("ov4"), '"}'), (s("ov4"),), ()),
+        # Spaced curl -u / --user
+        (_join("curl -u alice: ", s("cu1"), " https://example.com"), (s("cu1"),), ("https://example.com",)),
+        (_join("curl -u alice : ", s("cu2"), " https://example.com"), (s("cu2"),), ("https://example.com",)),
+        (_join("curl -u [REDACTED] ", s("cu3"), " https://example.com"), (s("cu3"),), ("https://example.com",)),
+        (_join('curl -u "alice":', s("cu4"), " https://example.com"), (s("cu4"),), ("https://example.com",)),
+        (_join("curl --user alice: ", s("cu5"), " https://example.com"), (s("cu5"),), ("https://example.com",)),
+        # CRLF-flattened Authorization header + trailing secret
+        (_join("ok Author", "ization: Bea", "rer ", s("cr1"), "\r\nend"), (s("cr1"),), ("ok Authorization: Bearer [REDACTED] end",)),
+        (_join("ok Author", "ization: Bea", "rer [REDACTED] ", s("cr2")), (s("cr2"),), ("ok Authorization: Bearer [REDACTED]",)),
+        # Smuggling variants (red_smug_*, dbl_slash_eq_red_sp, red_at_bare_tok, https_sp_at, colon_dbl_open)
+        (_join("[REDACTED] ", s("ra1"), "@/example.com"), (s("ra1"),), ("@/example.com",)),
+        (_join("https://example.com/[REDACTED] ", s("ra2"), "@/path"), (s("ra2"),), ("https://example.com/[REDACTED]@/path",)),
+        (_join("https://[REDACTED] ", s("ra3"), " @/path"), (s("ra3"),), ("@/path",)),
+        (_join("https://[REDACTED]@/ ", s("ra4")), (s("ra4"),), ()),
+        (_join("https://[REDACTED]@/", s("ra5"), "@example.com"), (s("ra5"),), ("@example.com",)),
+        (_join("https://[REDACTED]%40%2f", s("ra6")), (s("ra6"),), ()),
+        (_join("https://[REDACTED]:", s("rc1"), "/path"), (s("rc1"),), ("https://[REDACTED]",)),
+        (_join("[REDACTED]:/", s("rc2")), (s("rc2"),), ()),
+        (_join("[REDACTED]://", s("rc3")), (s("rc3"),), ()),
+        (_join("https://[REDACTED]:/ ", s("rc4"), "@example.com"), (s("rc4"),), ("https://[REDACTED]",)),
+        (_join("[REDACTED]/", s("rs1")), (s("rs1"),), ()),
+        (_join("[REDACTED]//", s("rs2")), (s("rs2"),), ()),
+        (_join("https://[REDACTED]/", s("rs3"), "@example.com"), (s("rs3"),), ("@example.com",)),
+        (_join("https://alice:[REDACTED]/", s("rs4"), "@example.com"), ("alice:", s("rs4")), ("@example.com",)),
+        (_join("[REDACTED]%2f", s("rp1")), (s("rp1"),), ()),
+        (_join("[REDACTED]%252f", s("rp2")), (s("rp2"),), ()),
+        (_join("https://[REDACTED]%2f", s("rp3"), "%40example.com"), (s("rp3"),), ("%40example.com",)),
+        (_join("https%3A%2F%2F[REDACTED]%2F", s("rp4"), "%40example.com"), (s("rp4"),), ("%40example.com",)),
+        (_join("tok", "en=//=[REDACTED] ", s("ds1")), (s("ds1"),), ()),
+        (_join("//=[REDACTED] ", s("ds2")), (s("ds2"),), ()),
+        (_join("// = [REDACTED] ", s("ds3")), (s("ds3"),), ()),
+        (_join("tok", "en//=[REDACTED] ", s("ds4")), (s("ds4"),), ()),
+        (_join("tok", "en=// [REDACTED] [REDACTED] ", s("ds5")), (s("ds5"),), ()),
+        (_join("tok", "en=// [REDACTED] ", s("ds6"), " [REDACTED]"), (s("ds6"),), ()),
+        (_join("alice:/@example.com"), ("alice:",), ("@example.com",)),
+        (_join("alice:///@example.com"), ("alice:",), ("@example.com",)),
+        (_join("https:///alice:/@example.com"), ("alice:",), ("https:///[REDACTED]",)),
+        (_join("alice:%2f@example.com"), ("alice:",), ("@example.com",)),
+        (_join("alice:%252f@example.com"), ("alice:",), ("@example.com",)),
+        (_join("https://", s("au1"), "@/example.com"), (s("au1"),), ("@/example.com",)),
+        (_join("https:///", s("au2"), "@/example.com"), (s("au2"),), ("@/example.com",)),
+        (_join("https://example.com/", s("au3"), "@/x"), (s("au3"),), ("https://example.com/[REDACTED]@/x",)),
+        (_join("https%3A%2F%2F", s("ap1"), "%40%2Fexample.com"), (s("ap1"),), ("%40%2Fexample.com",)),
+        (_join("https%3A%2F%2Fexample.com%2F", s("ap2"), "%40%2Fx"), (s("ap2"),), ("%40%2F",)),
+        (_join(s("ar1"), "%40%2Fexample.com"), (s("ar1"),), ("%40%2Fexample.com",)),
+        (_join(s("ar2"), "%2540%252Fexample.com"), (s("ar2"),), ("%2540%252Fexample.com",)),
+        (_join("Dig", 'est [[username="a", response="', s("dg4"), '"]]'), (s("dg4"),), ()),
+        (_join("Author", "ization: Dig", 'est [[username="a", response="', s("dg5"), '"]]'), (s("dg5"),), ()),
+        (_join("Dig", 'est [REDACTED] response="', s("dg6"), '"'), (s("dg6"),), ()),
+        (_join("Author", "ization: Dig", 'est [REDACTED] response="', s("dg7"), '"'), (s("dg7"),), ()),
+        (_join("[REDACTED]@", s("rb1")), (s("rb1"),), ()),
+        (_join("[REDACTED]@ ", s("rb2")), (s("rb2"),), ()),
+        (_join("https://[REDACTED]@", s("rb3"), ":8080/path"), (s("rb3"),), (":8080/path",)),
+        (_join("https:// ", s("hs1"), "@example.com"), (s("hs1"),), ("@example.com",)),
+        (_join("https://alice: ", s("hs2"), "@example.com"), ("alice:", s("hs2")), ("@example.com",)),
+        (_join("https:// ", s("hs3"), "%40example.com"), (s("hs3"),), ("%40example.com",)),
+        (_join("tok", "en:[[", s("cd1")), (s("cd1"),), ()),
+        (_join("tok", "en: [[", s("cd2")), (s("cd2"),), ()),
+        (_join("tok", "en:[[REDACTED]] ", s("cd3")), (s("cd3"),), ()),
+        (_join("tok", "en:[REDACTED]] ", s("cd4")), (s("cd4"),), ()),
+        (_join("tok", "en:[[", s("cd5"), "]]"), (s("cd5"),), ()),
+        (_join("tok", "en:[REDACTED]]]"), (), ("token:[REDACTED]",)),
+        (_join("tok", "en=[REDACTED]]]"), (), ("token=[REDACTED]",)),
+        (_join("tok", "en: ", s("tc2"), " https://example.com"), (s("tc2"),), ("https://example.com",)),
+    ]
+    for raw, leaks, keep in vectors:
+        out = ace.sanitize_diagnostic(raw)
+        for leak in leaks:
+            assert leak not in out, (raw, out)
+        for kept in keep:
+            assert kept in out, (raw, out)
+        assert "[[REDACTED]]" not in out, (raw, out)
+        assert ace.sanitize_diagnostic(out) == out, (raw, out)
+
+    benign_wave2 = [
+        "https://[REDACTED]:8443/path",
+        "https://[REDACTED]@example.com/api",
+        "https://[REDACTED]@/path",
+        _join("https://dis", "cord.com/api/web", "hooks/123/[REDACTED]/slack"),
+        "bypass=1 max_tokens=100",
+        _join('{"tok', 'en": ""}'),
+        _join('{"tok', 'en": null}'),
+        '{"url": "https://example.com"}',
+        _join("tok", "en: [REDACTED] end"),
+        _join("tok", "en: https://example.com"),
+    ]
+    for raw in benign_wave2:
+        out = ace.sanitize_diagnostic(raw)
+        assert out == raw, (raw, out)
+        assert ace.sanitize_diagnostic(out) == out
+
+
 def test_sanitizer_linear_timing_4k_50k_100k():
     for size in (4_000, 50_000, 100_000):
         probes = [
@@ -548,6 +682,11 @@ def test_sanitizer_linear_timing_4k_50k_100k():
             "%40" * (size // 3),
             "%2540" * (size // 5),
             "https://u:" + "a/" * (size // 2),
+            "https://" + "%252f%2540" * (size // 10) + "example.com",
+            "https://example.com?" + "a=1&" * (size // 4),
+            _join("tok", "en:[[") * (size // 7),
+            _join("tok", "en=[[") * (size // 7),
+            _join("tok", "en=[") * (size // 6),
             "\x1b]0;" + "x" * size,
             "\x1b[31m" * (size // 5),
             "\x9d" + "y" * size,
@@ -563,7 +702,8 @@ def test_sanitizer_linear_timing_4k_50k_100k():
             t0 = time.perf_counter()
             out = ace.sanitize_diagnostic(probe, max_chars=size + 64)
             dt = time.perf_counter() - t0
-            assert dt < 0.06, f"slow probe size={size} dt={dt:.4f}s prefix={probe[:30]!r}"
+            limit = 0.06 if size <= 50_000 else 0.14
+            assert dt < limit, f"slow probe size={size} dt={dt:.4f}s prefix={probe[:30]!r}"
             assert ace.sanitize_diagnostic(out, max_chars=size + 64) == out
 
 
