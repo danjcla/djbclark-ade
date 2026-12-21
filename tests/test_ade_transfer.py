@@ -1,13 +1,14 @@
 """Unit and integration tests for bin/ade_transfer.py and bin/ade-transfer."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping, Sequence
 
 import pytest
 
@@ -4012,8 +4013,339 @@ def test_r2_l8_trusted_system_root_symlink_alias_allowed_while_user_symlink_reje
         )
 
 
+def test_low1_docs_and_code_document_tracked_secret_check_as_best_effort_guardrail() -> None:
+    """LOW #1: Docs and code clearly explain tracked-file secret checks are a best-effort guardrail,
+    not a cryptographic barrier, because committed content already travels inside .git/objects."""
+    doc_text = (ROOT / "docs" / "ade-transfer.md").read_text(encoding="utf-8")
+    doc_lower = doc_text.lower()
+    assert "best-effort" in doc_lower
+    assert ".git/objects" in doc_text
+    assert "cryptographic" in doc_lower or "security barrier" in doc_lower
+    assert "config/secrets.yaml" in doc_text
+
+    # Policy docstring and CLI help text should also reflect best-effort guardrail semantics.
+    method_doc = (ade_transfer.SyncPolicy.is_secret_denied.__doc__ or "").lower()
+    assert "best-effort" in method_doc
+    assert ".git/objects" in method_doc
+
+    help_text = ade_transfer.build_parser().format_help()
+    # Check subcommand help for run where --secret-deny-policy lives.
+    run_parser = None
+    for action in ade_transfer.build_parser()._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            run_parser = action.choices.get("run")
+            break
+    assert run_parser is not None
+    run_help = run_parser.format_help().lower()
+    assert "best-effort" in run_help or ".git/objects" in run_help
+    assert help_text  # non-empty sanity check
 
 
+def test_low2_git_metadata_exemption_scoped_strictly_to_top_level_dot_git(tmp_path: Path) -> None:
+    """LOW #2: .git exemption applies ONLY to top-level .git; nested sub/.git/... stays subject
+    to build-cache and secret-deny filtering in both local copy and real rsync modes."""
+    genv = _git_env()
+    policy = ade_transfer.load_sync_deny_policy()
+
+    # 1. Unit checks on _is_git_metadata_path and SyncPolicy.
+    assert ade_transfer._is_git_metadata_path(".git") is True
+    assert ade_transfer._is_git_metadata_path(".git/refs/heads/build") is True
+    assert ade_transfer._is_git_metadata_path(".git/refs/heads/feat/secret-note") is True
+    assert ade_transfer._is_git_metadata_path("sub/.git") is False
+    assert ade_transfer._is_git_metadata_path("sub/.git/.env") is False
+    assert ade_transfer._is_git_metadata_path("vendor/.git/secret") is False
+    assert ade_transfer._is_git_metadata_path("tests/fixtures/.git/build") is False
+
+    assert policy.is_build_cache(".git/refs/heads/build") is False
+    assert policy.is_secret_denied(".git/refs/heads/feat/secret-note")[0] is False
+    assert policy.is_build_cache("sub/.git/node_modules/x.js") is True
+    assert policy.is_build_cache("tests/fixtures/.git/build/out.o") is True
+    assert policy.is_secret_denied("sub/.git/.env")[0] is True
+    assert policy.is_secret_denied("vendor/.git/secret")[0] is True
+
+    # 2. build_rsync_args must anchor .git exemption strictly to root (/.git, /.git/***).
+    src_repo = tmp_path / "src-repo"
+    src_repo.mkdir()
+    subprocess.run(["git", "-C", str(src_repo), "init", "-b", "main"], check=True, capture_output=True, env=genv)
+    (src_repo / "base.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(src_repo), "add", "base.txt"], check=True, capture_output=True, env=genv)
+    subprocess.run(["git", "-C", str(src_repo), "commit", "-m", "base"], check=True, capture_output=True, env=genv)
+
+    expected_refs: Dict[str, str] = {}
+    for idx, bname in enumerate(("build", "feat/secret-note")):
+        subprocess.run(["git", "-C", str(src_repo), "checkout", "-b", bname, "main"], check=True, capture_output=True, env=genv)
+        (src_repo / f"b{idx}.txt").write_text(f"{bname}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(src_repo), "add", f"b{idx}.txt"], check=True, capture_output=True, env=genv)
+        subprocess.run(["git", "-C", str(src_repo), "commit", "-m", bname], check=True, capture_output=True, env=genv)
+        sha = subprocess.run(["git", "-C", str(src_repo), "rev-parse", f"refs/heads/{bname}"], check=True, capture_output=True, text=True).stdout.strip()
+        expected_refs[f"refs/heads/{bname}"] = sha
+    subprocess.run(["git", "-C", str(src_repo), "checkout", "main"], check=True, capture_output=True, env=genv)
+
+    # Plant nested .git directories with secret and build-cache files.
+    (src_repo / "sub" / ".git" / "node_modules").mkdir(parents=True)
+    (src_repo / "sub" / ".git" / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (src_repo / "sub" / ".git" / "node_modules" / "x.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    (src_repo / "vendor" / ".git").mkdir(parents=True)
+    (src_repo / "vendor" / ".git" / "secret.txt").write_text("nope\n", encoding="utf-8")
+    (src_repo / "tests" / "fixtures" / ".git" / "build").mkdir(parents=True)
+    (src_repo / "tests" / "fixtures" / ".git" / "build" / "out.o").write_text("obj\n", encoding="utf-8")
+
+    # Local copy_safe_tree check.
+    dst_local = tmp_path / "dst-local"
+    ade_transfer.copy_safe_tree(src_repo, dst_local, policy)
+    for refname, expected_sha in expected_refs.items():
+        actual = subprocess.run(["git", "-C", str(dst_local), "rev-parse", "--verify", refname], capture_output=True, text=True, check=False)
+        assert actual.returncode == 0, f"local copy dropped top-level ref {refname}: {actual.stderr}"
+        assert actual.stdout.strip() == expected_sha
+        assert (dst_local / ".git" / "logs" / refname).is_file()
+    assert not (dst_local / "sub" / ".git" / ".env").exists()
+    assert not (dst_local / "sub" / ".git" / "node_modules" / "x.js").exists()
+    assert not (dst_local / "vendor" / ".git" / "secret.txt").exists()
+    assert not (dst_local / "tests" / "fixtures" / ".git" / "build" / "out.o").exists()
+
+    # Real rsync check.
+    dst_rsync = tmp_path / "dst-rsync"
+    dst_rsync.mkdir()
+    rsync_argv = ade_transfer.build_rsync_args(src_repo, str(dst_rsync) + "/", policy, dry_run=False)
+    assert "/.git" in rsync_argv
+    assert "/.git/***" in rsync_argv
+    assert "**/.git" not in rsync_argv
+    assert "**/.git/***" not in rsync_argv
+
+    rproc = subprocess.run(rsync_argv, capture_output=True, text=True, check=False)
+    assert rproc.returncode == 0, rproc.stderr
+    for refname, expected_sha in expected_refs.items():
+        actual = subprocess.run(["git", "-C", str(dst_rsync), "rev-parse", "--verify", refname], capture_output=True, text=True, check=False)
+        assert actual.returncode == 0, f"rsync dropped top-level ref {refname}: {actual.stderr}"
+        assert actual.stdout.strip() == expected_sha
+    assert not (dst_rsync / "sub" / ".git" / ".env").exists()
+    assert not (dst_rsync / "sub" / ".git" / "node_modules" / "x.js").exists()
+    assert not (dst_rsync / "vendor" / ".git" / "secret.txt").exists()
+    assert not (dst_rsync / "tests" / "fixtures" / ".git" / "build" / "out.o").exists()
+
+
+def test_low3_resume_after_stage3_partial_failure_accepts_own_partial_dest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """LOW #3: When Stage 3 fails partway through after writing to destination_cwd, --resume succeeds
+    WITHOUT --allow-nonempty-dest because the ledger recorded ownership before copy started, while
+    unrelated pre-populated destinations still fail closed."""
+    sub = tmp_path / "partial"
+    sub.mkdir()
+    src_root = sub / "src-root"
+    dst_root = sub / "dst-root"
+    state_dir = sub / "state"
+    src_claude = sub / "src-claude"
+    dst_claude = sub / "dst-claude"
+    call_log = sub / "calls.jsonl"
+    cfg_file = sub / "fake-cfg.json"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(sub, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+
+    tid = "xfer-low3-partial"
+    base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id=tid,
+    )
+
+    # 1. Inject a Stage 3 failure AFTER destination_cwd has been populated (during _run_dest_rewrites).
+    orig_rewrites = ade_transfer.TransferController._run_dest_rewrites
+
+    def _fail_after_copy(self: ade_transfer.TransferController, workspace_mappings: Sequence[Mapping[str, str]], *, dry_run: bool = False):
+        if not dry_run:
+            raise ade_transfer.TransferError("injected Stage 3 rewrite failure after partial copy")
+        return orig_rewrites(self, workspace_mappings, dry_run=dry_run)
+
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _fail_after_copy)
+    rc1 = ade_transfer.main(["run", "--apply", *base])
+    assert rc1 == ade_transfer.EXIT_ERROR
+
+    dest_main = dst_root / "demo-repo-wks_main"
+    assert dest_main.is_dir() and any(dest_main.iterdir()), "Stage 3 should have populated destination_cwd before failing"
+
+    ledger_path = ade_transfer.ledger_path_for(state_dir, tid)
+    ledger1 = ade_transfer.load_ledger(ledger_path)
+    assert ledger1["stages"]["sync_repo_worktrees"]["status"] == ade_transfer.STAGE_STATUS_FAILED
+    st3_arts = ledger1["stages"]["sync_repo_worktrees"]["artifacts"]
+    assert st3_arts.get("owned_dest_transfer_id") == tid
+    assert str(dest_main) in (st3_arts.get("owned_dest_cwds") or [])
+
+    # 2. A DIFFERENT fresh transfer ID targeting the same partially-populated destination MUST still fail closed!
+    other_base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id="xfer-low3-other",
+    )
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", orig_rewrites)
+    rc_other = ade_transfer.main(["run", "--apply", *other_base])
+    assert rc_other == ade_transfer.EXIT_ERROR
+    other_ledger = ade_transfer.load_ledger(ade_transfer.ledger_path_for(state_dir, "xfer-low3-other"))
+    assert "non-empty" in (other_ledger["stages"]["sync_repo_worktrees"].get("error") or "").lower()
+    assert not other_ledger["stages"]["sync_repo_worktrees"]["artifacts"].get("owned_dest_cwds")
+
+    # Resuming xfer-low3-other WITHOUT --allow-nonempty-dest MUST STILL fail closed!
+    rc_other_resume = ade_transfer.main(["run", "--apply", "--resume", "xfer-low3-other", *other_base])
+    assert rc_other_resume == ade_transfer.EXIT_ERROR
+
+    # 3. Resuming the ORIGINAL transfer ID (xfer-low3-partial) WITHOUT --allow-nonempty-dest MUST SUCCEED cleanly!
+    rc2 = ade_transfer.main(["run", "--apply", "--resume", tid, *base])
+    assert rc2 == ade_transfer.EXIT_OK
+    ledger2 = ade_transfer.load_ledger(ledger_path)
+    assert ledger2["stages"]["sync_repo_worktrees"]["status"] == ade_transfer.STAGE_STATUS_DONE
+    assert ledger2["stages"]["verify_retire_source"]["status"] == ade_transfer.STAGE_STATUS_DONE
+
+    # 4. Also verify resuming from STAGE_STATUS_IN_PROGRESS (simulated hard crash mid-Stage 3) works cleanly!
+    sub_crash = tmp_path / "crash"
+    sub_crash.mkdir()
+    src_c = sub_crash / "src-root"
+    dst_c = sub_crash / "dst-root"
+    state_c = sub_crash / "state"
+    sc_c = sub_crash / "src-claude"
+    dc_c = sub_crash / "dst-claude"
+    repos_c = _make_git_repo_with_worktree(src_c)
+    _seed_claude_transcript(sc_c, repos_c["main"])
+    tools_c = _make_fake_tools(sub_crash, src_root=src_c, dst_root=dst_c, call_log=sub_crash / "calls.jsonl", state_cfg_path=sub_crash / "cfg.json")
+    tid_c = "xfer-low3-crash"
+    base_c = _base_cli_args(
+        state_dir=state_c,
+        src_root=src_c,
+        dst_root=dst_c,
+        src_claude=sc_c,
+        dst_claude=dc_c,
+        tools=tools_c,
+        transfer_id=tid_c,
+    )
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _fail_after_copy)
+    assert ade_transfer.main(["run", "--apply", *base_c]) == ade_transfer.EXIT_ERROR
+    lp_c = ade_transfer.ledger_path_for(state_c, tid_c)
+    led_c = ade_transfer.load_ledger(lp_c)
+    led_c["stages"]["sync_repo_worktrees"]["status"] = ade_transfer.STAGE_STATUS_IN_PROGRESS
+    ade_transfer.save_ledger(lp_c, led_c)
+
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", orig_rewrites)
+    assert ade_transfer.main(["run", "--apply", "--resume", tid_c, *base_c]) == ade_transfer.EXIT_OK
+
+    # 5. Verify rsync-mode Stage 3 partial failure also resumes cleanly WITHOUT --allow-nonempty-dest!
+    sub_rs = tmp_path / "rsync_partial"
+    sub_rs.mkdir()
+    src_r = sub_rs / "src-root"
+    dst_r = sub_rs / "dst-root"
+    state_r = sub_rs / "state"
+    sc_r = sub_rs / "src-claude"
+    dc_r = sub_rs / "dst-claude"
+    repos_r = _make_git_repo_with_worktree(src_r)
+    _seed_claude_transcript(sc_r, repos_r["main"])
+    tools_r = _make_fake_tools(sub_rs, src_root=src_r, dst_root=dst_r, call_log=sub_rs / "calls.jsonl", state_cfg_path=sub_rs / "cfg.json")
+    tid_r = "xfer-low3-rsync"
+    base_r = _base_cli_args(
+        state_dir=state_r,
+        src_root=src_r,
+        dst_root=dst_r,
+        src_claude=sc_r,
+        dst_claude=dc_r,
+        tools=tools_r,
+        transfer_id=tid_r,
+        include_dest_cmd=False,
+    )
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _fail_after_copy)
+    assert ade_transfer.main(["run", "--apply", "--local-dest", "--sync-mode", "rsync", *base_r]) == ade_transfer.EXIT_ERROR
+    assert (dst_r / "demo-repo-wks_main").is_dir() and any((dst_r / "demo-repo-wks_main").iterdir())
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", orig_rewrites)
+    assert ade_transfer.main(["run", "--apply", "--local-dest", "--sync-mode", "rsync", "--resume", tid_r, *base_r]) == ade_transfer.EXIT_OK
+
+
+def test_low4_post_stage5_drift_error_gives_safe_recovery_without_nonexistent_command(tmp_path: Path) -> None:
+    """LOW #4: Stage 6 drift refusal must NOT point at a nonexistent 'invalidate' command and must give
+    accurate, safe post-Stage-5 recovery guidance (and docs/ade-transfer.md must match)."""
+    sub = tmp_path / "drift"
+    sub.mkdir()
+    src_root = sub / "src-root"
+    dst_root = sub / "dst-root"
+    state_dir = sub / "state"
+    src_claude = sub / "src-claude"
+    dst_claude = sub / "dst-claude"
+    call_log = sub / "calls.jsonl"
+    cfg_file = sub / "fake-cfg.json"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(sub, src_root=src_root, dst_root=dst_root, call_log=call_log, state_cfg_path=cfg_file)
+
+    # Pause at Stage 5 first so Stages 1..4 succeed.
+    cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+    cfg["rebind_blockers"] = [{"reason": "pause_before_stage6"}]
+    cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+
+    tid = "xfer-low4-drift"
+    base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id=tid,
+    )
+    run1 = subprocess.run([str(BIN_DIR / "ade-transfer"), "run", "--apply", *base], capture_output=True, text=True, check=False)
+    assert run1.returncode == ade_transfer.EXIT_ERROR
+
+    # Mutate source repo after Stage 3.
+    genv = _git_env()
+    (repos["main"] / "post_copy_drift.txt").write_text("drift\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repos["main"]), "add", "post_copy_drift.txt"], check=True, capture_output=True, env=genv)
+    subprocess.run(["git", "-C", str(repos["main"]), "commit", "--no-verify", "-m", "drift"], check=True, capture_output=True, env=genv)
+
+    # Clear Stage 5 blocker so Stage 5 completes and Stage 6 refuses due to drift.
+    cfg["rebind_blockers"] = []
+    cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
+    run2 = subprocess.run(
+        [str(BIN_DIR / "ade-transfer"), "run", "--apply", "--resume", tid, *base],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run2.returncode == ade_transfer.EXIT_ERROR
+    err_lower = run2.stderr.lower()
+    assert "invalidate" not in err_lower, f"error must not suggest nonexistent invalidate command: {run2.stderr}"
+    assert "stage 5" in err_lower
+    assert "reconcile" in err_lower
+    assert not tools["retire_marker"].exists()
+
+    # Unit check: pre-Stage-5 guidance must also avoid nonexistent 'invalidate' and suggest valid CLI commands.
+    lpath = ade_transfer.ledger_path_for(state_dir, tid)
+    led = ade_transfer.load_ledger(lpath)
+    led["stages"]["rebind_labels_coord"]["status"] = ade_transfer.STAGE_STATUS_PENDING
+    dummy_cfg = ade_transfer.TransferConfig(
+        transfer_id=tid,
+        repo="demo-repo",
+        source_host="host-a",
+        dest_host="host-b",
+        dest_server_id="srv-b",
+        source_root=str(src_root),
+        dest_root=str(dst_root),
+        state_dir=state_dir,
+        tools=ade_transfer.resolve_tool_paths(argparse.Namespace()),
+        apply=True,
+        local_dest=True,
+    )
+    ctrl = ade_transfer.TransferController(dummy_cfg, lpath, led)
+    pre_msg = ctrl._post_drift_recovery_guidance()
+    assert "invalidate" not in pre_msg.lower()
+    assert "plan --write-ledger --force" in pre_msg
+
+    # Check docs/ade-transfer.md matches and never mentions a nonexistent invalidate command.
+    doc_text = (ROOT / "docs" / "ade-transfer.md").read_text(encoding="utf-8").lower()
+    assert "invalidate stages" not in doc_text
+    assert "reconcile" in doc_text
 
 
 

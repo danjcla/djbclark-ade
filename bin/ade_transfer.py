@@ -60,12 +60,14 @@ STAGES: Tuple[str, ...] = (
 )
 
 STAGE_STATUS_PENDING = "pending"
+STAGE_STATUS_IN_PROGRESS = "in_progress"
 STAGE_STATUS_DONE = "done"
 STAGE_STATUS_FAILED = "failed"
 STAGE_STATUS_SKIPPED_DRY_RUN = "skipped_dry_run"
 
 VALID_STAGE_STATUSES = frozenset({
     STAGE_STATUS_PENDING,
+    STAGE_STATUS_IN_PROGRESS,
     STAGE_STATUS_DONE,
     STAGE_STATUS_FAILED,
     STAGE_STATUS_SKIPPED_DRY_RUN,
@@ -896,6 +898,15 @@ def validate_ledger(data: Mapping[str, Any]) -> Dict[str, Any]:
             if "source_agent_settings" in arts and isinstance(arts["source_agent_settings"], dict):
                 for k in arts["source_agent_settings"]:
                     validate_uuid(str(k), f"{name}.source_agent_settings key")
+            if "owned_dest_transfer_id" in arts and arts["owned_dest_transfer_id"] is not None:
+                validate_transfer_id(str(arts["owned_dest_transfer_id"]))
+            if "owned_dest_cwds" in arts and arts["owned_dest_cwds"] is not None:
+                if not isinstance(arts["owned_dest_cwds"], list) or not all(
+                    isinstance(p, str) and p for p in arts["owned_dest_cwds"]
+                ):
+                    raise TransferValidationError(f"ledger {name}.owned_dest_cwds must be a list of paths")
+                for p in arts["owned_dest_cwds"]:
+                    validate_abs_path(p, f"{name}.owned_dest_cwds entry")
     return dict(data)
 
 
@@ -1008,10 +1019,13 @@ def create_new_ledger(path: Path, ledger: Dict[str, Any], *, force: bool = False
 
 
 def _is_git_metadata_path(rel_path: str) -> bool:
-    """Return True if a relative path is `.git` or inside a `.git/` metadata directory."""
+    """Return True ONLY if a relative path is top-level `.git` or inside the top-level `.git/` directory.
+
+    Nested `sub/.git/...` directories remain subject to normal build-cache and secret-deny filtering.
+    """
     norm = SyncPolicy._norm_rel(rel_path)
     parts = [p for p in norm.split("/") if p]
-    return ".git" in parts
+    return bool(parts) and parts[0] == ".git"
 
 
 def _is_broad_substring_glob(pattern: str) -> bool:
@@ -1124,6 +1138,14 @@ class SyncPolicy:
         is_dir: bool = False,
         tracked: bool = False,
     ) -> Tuple[bool, Optional[str]]:
+        """Check whether ``rel_path`` matches secret-deny rules.
+
+        For git-tracked paths (``tracked=True``), this check is a **best-effort guardrail / early warning**,
+        not a cryptographic security barrier against leaking already-committed secrets: git-tracked blobs and
+        history already travel inside top-level ``.git/objects``, and narrower filenames such as
+        ``config/secrets.yaml``, ``k8s/secret.yaml``, or ``client_secret_*.json`` are not blocked by
+        tracked-file filename rules.
+        """
         if not rel_path.startswith("/") and _is_git_metadata_path(rel_path):
             return False, None
         # Check explicit allow exceptions (never broadening is_dir prefix allow so ~/.ssh/known_hosts never allows ~/.ssh).
@@ -1436,8 +1458,10 @@ def build_rsync_args(
             raise TransferValidationError(f"invalid ssh_bin: {ssh_bin!r}")
         argv.extend(["-e", f"{shlex.quote(ssh_bin)} -o BatchMode=yes"])
 
-    # 0. MED #3: NEVER apply build-cache or secret-deny excludes inside `.git` metadata (refs/logs/objects).
-    argv.extend(["--include", "/.git", "--include", "/.git/***", "--include", "**/.git", "--include", "**/.git/***"])
+    # 0. MED #3 + LOW #2: NEVER apply build-cache or secret-deny excludes inside top-level `.git` metadata
+    #    (refs/logs/objects). Leading `/` anchors strictly to transfer root so nested `sub/.git/...` directories
+    #    remain subject to normal build-cache and secret-deny filtering.
+    argv.extend(["--include", "/.git", "--include", "/.git/***"])
 
     # 1. Preserve git-tracked files that would otherwise match untracked-only broad deny globs (e.g. *secret* on
     #    docs/secret-deny.md, MED #4) OR build-cache patterns (e.g. pkg/build/gen.py, H2), while excluding
@@ -1505,10 +1529,12 @@ def filter_sync_tree(
 ) -> Dict[str, Any]:
     """Classify every relative path in src_root into included, excluded_cache, excluded_secret, or refused.
 
-    `.git` metadata directories are preserved intact (never filtered by cache or name-glob deny rules).
-    Git-tracked files are never dropped by build-cache exclusions or broad untracked substring globs;
-    git-tracked real secret material is refused fail-closed. Both file and directory symlinks are checked
-    for secret-denied targets (with ``~/`` home-relative expansion) and root escape.
+    Only the workspace's top-level `.git` metadata is exempt from cache and name-glob deny rules; nested
+    `*/.git/...` directories remain subject to normal filtering. Git-tracked files are never dropped by
+    build-cache exclusions or broad untracked substring globs, while tracked-file secret checks act as a
+    best-effort guardrail / early warning (not a cryptographic barrier, because already-committed blobs travel
+    inside top-level `.git/objects`). Both file and directory symlinks are checked for secret-denied targets
+    (with ``~/`` home-relative expansion) and root escape.
     """
     root = Path(validate_abs_path(str(src_root), "src_root"))
     if not root.is_dir():
@@ -4058,12 +4084,17 @@ class TransferController:
     def _check_dest_workspaces_empty_or_absent(
         self,
         workspace_mappings: Sequence[Mapping[str, str]],
+        *,
+        skip_paths: FrozenSet[str] = frozenset(),
     ) -> None:
-        """L7: Verify every destination_cwd is absent or empty before copying/rsyncing (unless opted in)."""
+        """L7 + LOW #3: Verify every unowned destination_cwd is absent or empty before copying/rsyncing."""
         if self.cfg.allow_nonempty_dest:
             return
+        to_check = [ws for ws in workspace_mappings if ws["destination_cwd"] not in skip_paths]
+        if not to_check:
+            return
         if self.dest_transport.kind == "local":
-            for ws in workspace_mappings:
+            for ws in to_check:
                 dst_ws = Path(ws["destination_cwd"])
                 chk = _inspect_local_dest_empty_or_absent(dst_ws, label=f"destination workspace {ws['label']}")
                 if not chk["empty"]:
@@ -4074,7 +4105,7 @@ class TransferController:
                     )
             return
 
-        payload = {"paths": [ws["destination_cwd"] for ws in workspace_mappings]}
+        payload = {"paths": [ws["destination_cwd"] for ws in to_check]}
         remote_argv = _command_argv(
             self.dest_transport.resolve_tool("ade-transfer"),
             "check-dest-empty",
@@ -4092,9 +4123,9 @@ class TransferController:
             raise TransferError(f"destination empty-directory check failed (exit {proc.returncode}): {err}")
         parsed = _parse_json_stdout(proc, "ade-transfer check-dest-empty")
         results = parsed.get("results") if isinstance(parsed, dict) else None
-        if not isinstance(results, list) or len(results) != len(workspace_mappings):
+        if not isinstance(results, list) or len(results) != len(to_check):
             raise TransferError(f"destination check-dest-empty returned invalid response: {parsed}")
-        for idx, ws in enumerate(workspace_mappings):
+        for idx, ws in enumerate(to_check):
             res = results[idx]
             if not isinstance(res, dict) or not res.get("empty"):
                 cnt = res.get("entry_count", "?") if isinstance(res, dict) else "?"
@@ -4249,6 +4280,17 @@ class TransferController:
                 "use --dest-ssh, --dest-cmd, or --local-dest instead"
             )
 
+        # L1: When --dest-cmd is used without --dest-ssh, refuse default plain-ssh rsync bypassing --dest-cmd.
+        if (
+            self.cfg.sync_mode == "rsync"
+            and self.dest_transport.kind == "dest_cmd"
+            and "rsync" not in self.cfg.tools.explicit_tools
+        ):
+            raise TransferError(
+                "refusing --sync-mode rsync with --dest-cmd without explicit --rsync-bin or --dest-ssh: "
+                "default rsync would use plain ssh to dest_host instead of the verified --dest-cmd transport"
+            )
+
         total_copied = 0
         excluded_cache: List[str] = []
         excluded_secret: List[Dict[str, str]] = []
@@ -4257,9 +4299,30 @@ class TransferController:
         rsync_invocations: List[List[str]] = []
         allowed_roots = (Path(self.cfg.source_root),)
 
-        # L7: Require every destination_cwd to be absent or empty before copying/rsyncing (unless opted in).
+        # LOW #3: If resuming Stage 3 from a prior failed/in_progress --apply run of THIS transfer_id,
+        # destination_cwds already verified empty/absent and recorded as owned by this transfer_id may be
+        # resumed without requiring --allow-nonempty-dest (unrelated pre-populated dirs still fail closed).
+        stage_entry = self.ledger["stages"]["sync_repo_worktrees"]
+        prior_status = stage_entry.get("status")
+        prior_artifacts = stage_entry.get("artifacts") if isinstance(stage_entry.get("artifacts"), dict) else {}
+        resumable_owned_cwds: set[str] = set()
+        if (
+            not dry_run
+            and prior_status in (STAGE_STATUS_FAILED, STAGE_STATUS_IN_PROGRESS)
+            and prior_artifacts.get("owned_dest_transfer_id") == self.cfg.transfer_id
+        ):
+            raw_owned = prior_artifacts.get("owned_dest_cwds")
+            if isinstance(raw_owned, list):
+                for raw_p in raw_owned:
+                    if isinstance(raw_p, str) and raw_p:
+                        resumable_owned_cwds.add(validate_abs_path(raw_p, "owned_dest_cwd"))
+
+        # L7: Require every unowned destination_cwd to be absent or empty before copying/rsyncing (unless opted in).
         if not dry_run:
-            self._check_dest_workspaces_empty_or_absent(workspace_mappings)
+            self._check_dest_workspaces_empty_or_absent(
+                workspace_mappings,
+                skip_paths=frozenset(resumable_owned_cwds),
+            )
 
         # MED #2(a): Compute source workspace fingerprints BEFORE copying so edits during copy fail closed!
         pre_copy_fingerprints: Dict[str, Dict[str, Any]] = {}
@@ -4274,6 +4337,22 @@ class TransferController:
                         allowed_abs_roots=allowed_roots,
                     ),
                 }
+
+        # LOW #3: Persist Stage 3 in_progress + owned_dest_cwds BEFORE mutating any destination_cwd so a
+        # mid-Stage-3 failure or crash can cleanly --resume into its own partial destination.
+        owned_dest_cwds: List[str] = []
+        if not dry_run:
+            if not self.cfg.allow_nonempty_dest:
+                owned_dest_cwds = sorted({*resumable_owned_cwds, *(ws["destination_cwd"] for ws in workspace_mappings)})
+            else:
+                owned_dest_cwds = sorted(resumable_owned_cwds)
+            stage_entry["status"] = STAGE_STATUS_IN_PROGRESS
+            in_prog_arts = dict(prior_artifacts)
+            if owned_dest_cwds:
+                in_prog_arts["owned_dest_transfer_id"] = self.cfg.transfer_id
+                in_prog_arts["owned_dest_cwds"] = owned_dest_cwds
+            stage_entry["artifacts"] = in_prog_arts
+            self._persist()
 
         def _record_ws_exclusions(ws: Mapping[str, str], classified: Mapping[str, Any]) -> None:
             src_ws = Path(ws["source_cwd"])
@@ -4295,12 +4374,6 @@ class TransferController:
             }
 
         if self.cfg.sync_mode == "rsync":
-            # L1: When --dest-cmd is used without --dest-ssh, refuse default plain-ssh rsync bypassing --dest-cmd.
-            if self.dest_transport.kind == "dest_cmd" and "rsync" not in self.cfg.tools.explicit_tools:
-                raise TransferError(
-                    "refusing --sync-mode rsync with --dest-cmd without explicit --rsync-bin or --dest-ssh: "
-                    "default rsync would use plain ssh to dest_host instead of the verified --dest-cmd transport"
-                )
             if not dry_run and self.dest_transport.kind == "ssh":
                 mkdir_argv = ["mkdir", "-p", *(ws["destination_cwd"] for ws in workspace_mappings)]
                 mproc = self.dest_transport.run(
@@ -4367,7 +4440,7 @@ class TransferController:
                     dst_ws,
                     self.policy,
                     dry_run=dry_run,
-                    allow_nonempty_dest=self.cfg.allow_nonempty_dest,
+                    allow_nonempty_dest=(self.cfg.allow_nonempty_dest or ws["destination_cwd"] in resumable_owned_cwds),
                     git_bin=self.cfg.tools.git_bin,
                     allowed_abs_roots=allowed_roots,
                 )
@@ -4423,7 +4496,7 @@ class TransferController:
             f"symlinks_rewritten={len(sym_report['rewritten'])}, "
             f"heads_verified={len(head_report.get('repos', {}))}"
         )
-        artifacts = {
+        artifacts: Dict[str, Any] = {
             "sync": {
                 "mode": self.cfg.sync_mode,
                 "workspaces": workspace_mappings,
@@ -4440,6 +4513,9 @@ class TransferController:
             "extras_parity": extras_parity_report,
             "source_workspace_fingerprints": source_workspace_fingerprints,
         }
+        if owned_dest_cwds:
+            artifacts["owned_dest_transfer_id"] = self.cfg.transfer_id
+            artifacts["owned_dest_cwds"] = owned_dest_cwds
         return summary, artifacts
 
     # -- Stage 4: stage_transcripts_import ---------------------------------
@@ -5118,6 +5194,24 @@ class TransferController:
 
     # -- Stage 6: verify_retire_source -------------------------------------
 
+    def _post_drift_recovery_guidance(self) -> str:
+        """LOW #4: Return accurate, safe recovery instructions without referencing nonexistent flags."""
+        stage5_done = (
+            self.ledger.get("stages", {}).get("rebind_labels_coord", {}).get("status") == STAGE_STATUS_DONE
+        )
+        if stage5_done:
+            return (
+                "Stage 5 (rebind_labels_coord) has already moved destination labels/coordination ownership; "
+                "do not blindly re-sync over the live destination — inspect and manually reconcile "
+                "source/destination commits, worktree changes, and transcripts (or roll back/archive the "
+                "destination transfer and start a fresh transfer ID) before retiring source agents"
+            )
+        return (
+            "Stage 5 has not completed yet — start a fresh transfer ID (or reset the ledger with "
+            "`ade-transfer plan --write-ledger --force` and run a fresh `--apply` into a clean destination) "
+            "to re-sync cleanly"
+        )
+
     def _reverify_source_freshness_before_retire(self, manifest: Mapping[str, Any]) -> Dict[str, Any]:
         """H3 + MED #3: Re-run source quiet, verify source workspaces & transcripts did not advance,
         and verify every source git ref still exists with identical SHA on destination before retiring source."""
@@ -5132,7 +5226,8 @@ class TransferController:
         recorded_ws = self._stage_artifact("sync_repo_worktrees", "source_workspace_fingerprints")
         if not isinstance(recorded_ws, dict) or not recorded_ws:
             raise TransferError(
-                "missing Stage 3 source_workspace_fingerprints; refusing source retirement — re-sync required"
+                f"missing Stage 3 source_workspace_fingerprints; refusing source retirement — "
+                f"{self._post_drift_recovery_guidance()}"
             )
         for label, expected in sorted(recorded_ws.items()):
             if not isinstance(expected, dict) or not isinstance(expected.get("source_cwd"), str):
@@ -5150,7 +5245,7 @@ class TransferController:
             if current != expected:
                 raise TransferError(
                     f"source workspace {label!r} changed after Stage 3 sync (worktree/HEAD drift detected); "
-                    "refusing source retirement — invalidate Stages 2-4 and re-sync"
+                    f"refusing source retirement — {self._post_drift_recovery_guidance()}"
                 )
 
         # MED #3: Verify every source git ref exists on destination with identical object hash before retiring!
@@ -5182,7 +5277,8 @@ class TransferController:
                 if cur_size != entry.get("size") or cur_sha != entry.get("sha256"):
                     raise TransferError(
                         f"source transcript {tx_path} changed after Stage 4 staging "
-                        f"(size {entry.get('size')} -> {cur_size}); refusing source retirement — re-sync required"
+                        f"(size {entry.get('size')} -> {cur_size}); refusing source retirement — "
+                        f"{self._post_drift_recovery_guidance()}"
                     )
 
         return {
@@ -5693,7 +5789,14 @@ def _add_tool_args(parser: argparse.ArgumentParser) -> None:
         help=f"Timeout in seconds for `ade-tell-all-local quiet` (default: {QUIET_TIMEOUT_S})",
     )
     parser.add_argument("--fleet-config", default=None, help="Path to config/fleet.toml")
-    parser.add_argument("--secret-deny-policy", default=None, help="Path to config/secret_deny_policy.json")
+    parser.add_argument(
+        "--secret-deny-policy",
+        default=None,
+        help=(
+            "Path to config/secret_deny_policy.json (tracked-file checks are a best-effort guardrail; "
+            "already-committed content travels in top-level .git/objects)"
+        ),
+    )
 
 
 def _add_target_args(parser: argparse.ArgumentParser, *, required_fresh: bool) -> None:
