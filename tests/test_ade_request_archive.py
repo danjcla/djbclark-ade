@@ -19,6 +19,7 @@ def isolate_coordination(tmp_path, monkeypatch):
     monkeypatch.setenv("ADE_EMPTY_ARCHIVE_LOG", str(tmp_path / "empty-archives.jsonl"))
     monkeypatch.setenv("ADE_WORKER_RUN_STATE", str(tmp_path / "worker-run"))
     monkeypatch.setenv("ADE_STATE_DIR", str(tmp_path / "ade-state"))
+    monkeypatch.setenv("ADE_PASEO_URL", f"unix://{tmp_path / 'no-paseo.sock'}")
 
 
 REPO = Path(__file__).resolve().parent.parent

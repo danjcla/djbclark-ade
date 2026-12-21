@@ -17,6 +17,7 @@ def isolate_coordination(tmp_path, monkeypatch):
     monkeypatch.setenv("ADE_WAITS_DIR", str(tmp_path / "waits"))
     monkeypatch.setenv("ADE_LEAD_PINS_STATE", str(tmp_path / "lead-pins.json"))
     monkeypatch.setenv("ADE_EMPTY_ARCHIVE_LOG", str(tmp_path / "empty-archives.jsonl"))
+    monkeypatch.setenv("ADE_PASEO_URL", f"unix://{tmp_path / 'no-paseo.sock'}")
 
 
 ROOT = Path(__file__).resolve().parents[1]
