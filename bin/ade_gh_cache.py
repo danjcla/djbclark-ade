@@ -95,7 +95,7 @@ _ANSI_STR_RE = re.compile(
 _ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?")
 _ANSI_ESC_RE = re.compile(r"\x1b(?:\$[()*+][0-~]|[()*+\-./#][0-~]|[ -/]*[@-~])")
 _CTRL_FORMAT_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff\ud800-\udfff]+"
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff\ud800-\udfff]+"
 )
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _C1_STR_START_CHARS = ("\x1b", "\x90", "\x98", "\x9d", "\x9e", "\x9f")
@@ -183,7 +183,7 @@ _CLI_SECRET_LONG_FLAGS = (
 )
 _CLI_LONG_FLAG_RE = re.compile(
     rf"(?i)(?<![A-Za-z0-9_-])({_CLI_SECRET_LONG_FLAGS})(=(?:[ \t]*//?[ \t]*)?|[ \t]+(?://?[ \t]*)?)"
-    r"(?:(?:\[+REDACTED\]+[ \t]*(?://?[ \t]*)?)+)?"
+    r"(?:(?:\[+REDACTED\]+(?:[ \t]+(?://?[ \t]*)?|[ \t]*//?[ \t]*|(?=\[)))+)?"
     r"(?!https?://)"
     r'("(?:\\[^\n]|[^"\\\n])*"|\'(?:\\[^\n]|[^\'\\\n])*\'|\[+REDACTED\]+|[^\s"\'<>]+)'
 )
@@ -241,6 +241,15 @@ _AUTH_PROSE_STOPWORDS = frozenset({
 })
 
 _URI_SCHEME_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]{0,31}(://|%3a%2f%2f|%253a%252f%252f)")
+_URI_SCAN_PLAIN_RE = re.compile(r"[@:/ \t\r\n\"'<>?#&;]")
+_URI_SCAN_RED_RE = re.compile(r"[@:/ \t\r\n\"'<>?#&;\[]")
+_URI_SCAN_PCT_RE = re.compile(r"[@:/ \t\r\n\"'<>?#&;%]")
+_URI_SCAN_PCT_RED_RE = re.compile(r"[@:/ \t\r\n\"'<>?#&;%\[]")
+_TOK_END_PCT_RE = re.compile(r"[\s\"'<>?#&;/@%]")
+_URI_PK_BITS = {"at": 1, "colon": 2, "slash": 4, "other": 8}
+_BARE_HOST_RE = re.compile(
+    r"(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|\d{1,3})$"
+)
 _PLAIN_BARE_USERINFO_RE = re.compile(
     r"(?<![^\s\"'<>()\[\]{};,?#&=])([^\s\"'<>()\[\]{};,?#&=/]*(?::/+)?)@"
 )
@@ -272,10 +281,12 @@ _SECRET_PARAM_NAMES = (
     r"x-goog-api-key|x_goog_api_key|goog_api_key|x-api-key|x_api_key|api_key|api-key|"
     r"apikey|access_key|access-key|auth_key|auth-key|private_key|private-key|ssh_key|"
     r"signing_key|master_key|encryption_key|subscription_key|license_key|app_key|app-key|"
-    r"application_key|application-key|consumer_key|consumer-key|"
+    r"application_key|application-key|applicationkey|consumer_key|consumer-key|consumerkey|"
+    r"application_secret|application-secret|applicationsecret|"
     r"x-ovh-application|x-ovh-consumer|x-ovh-signature|x-ovh-token|"
-    r"ovh_application_key|ovh-application-key|ovh_consumer_key|ovh-consumer-key|"
-    r"ovh_application_secret|ovh-application-secret|"
+    r"ovh_application_key|ovh-application-key|ovhapplicationkey|"
+    r"ovh_consumer_key|ovh-consumer-key|ovhconsumerkey|"
+    r"ovh_application_secret|ovh-application-secret|ovhapplicationsecret|"
     r"ovh_application|ovh-application|ovh_consumer|ovh-consumer|ovh_signature|ovh-signature|"
     r"client_key|session_id|sessionid|authorization|credential|credentials|passphrase|"
     r"password|passwd|bearer|secret|token|auth|pwd|signature|sig"
@@ -286,7 +297,8 @@ _ENV_SECRET_SUFFIXES = (
     r"access_token|access-token|refresh_token|refresh-token|session_token|session-token|"
     r"auth_token|auth-token|id_token|id-token|api_token|api-token|api_key|api-key|apikey|"
     r"access_key|access-key|auth_key|auth-key|private_key|private-key|app_key|app-key|"
-    r"application_key|application-key|consumer_key|consumer-key|"
+    r"application_key|application-key|applicationkey|consumer_key|consumer-key|consumerkey|"
+    r"application_secret|application-secret|applicationsecret|"
     r"ovh_application|ovh-application|ovh_consumer|ovh-consumer|ovh_signature|ovh-signature|"
     r"authorization|credential|credentials|passphrase|password|passwd|"
     r"secret|token|pwd"
@@ -798,19 +810,20 @@ def _consume_token_end(text: str, pos: int, n: int, enc_level: int, has_pct: boo
         return m.start() if m else n
     scan = pos
     while scan < n:
+        m = _TOK_END_PCT_RE.search(text, scan, n)
+        if not m:
+            return n
+        scan = m.start()
         ch = text[scan]
-        if ch in _PLAIN_AUTH_STOP_CHARS or ch == "/":
-            break
-        if has_pct and ch == "%":
-            low = low_text[scan:scan + 5]
-            if enc_level == 0 and (low.startswith(("%3f", "%23", "%26", "%3b", "%20", "%40")) or low in ("%253f", "%2523", "%2526", "%2540")):
-                break
-            if enc_level == 1 and low.startswith(("%2f", "%3f", "%23", "%26", "%3b", "%20", "%22", "%27", "%40")):
-                break
-            if enc_level == 2 and low in ("%252f", "%253f", "%2523", "%2526", "%253b", "%2520", "%2522", "%2527", "%2540"):
-                break
-        if ch == "@":
-            break
+        if ch != "%":
+            return scan
+        low = low_text[scan:scan + 5]
+        if enc_level == 0 and (low.startswith(("%3f", "%23", "%26", "%3b", "%20", "%40")) or low in ("%253f", "%2523", "%2526", "%2540")):
+            return scan
+        if enc_level == 1 and low.startswith(("%2f", "%3f", "%23", "%26", "%3b", "%20", "%22", "%27", "%40")):
+            return scan
+        if enc_level == 2 and low in ("%252f", "%253f", "%2523", "%2526", "%253b", "%2520", "%2522", "%2527", "%2540"):
+            return scan
         scan += 1
     return scan
 
@@ -840,11 +853,38 @@ def _redact_uri_userinfo(text: str) -> str:
         ):
             return text
     has_red = "redacted" in low_text
+    scan_re = (
+        (_URI_SCAN_PCT_RED_RE if has_red else _URI_SCAN_PCT_RE)
+        if has_pct
+        else (_URI_SCAN_RED_RE if has_red else _URI_SCAN_PLAIN_RE)
+    )
+    max_end = [-1, -1, -1, -1, -1, -1]
+    dead_maps: list[bytearray | None] = [None, None, None, None, None, None]
+    tok_lo = [-1, -1, -1]
+    tok_hi = [-1, -1, -1]
     skip_red_until = 0
     n = len(text)
     stop_chars = _PLAIN_AUTH_STOP_CHARS
+    pk_bits = _URI_PK_BITS
     out: list[str] = []
     pos = 0
+
+    def _tok_end(tok_pos: int, lvl: int) -> int:
+        if tok_pos >= n:
+            return n
+        if tok_lo[lvl] <= tok_pos <= tok_hi[lvl]:
+            return tok_hi[lvl]
+        tc = text[tok_pos]
+        if tc in stop_chars or tc == "/" or tc == "@":
+            return tok_pos
+        if has_pct and tc == "%":
+            if (lvl == 1 and low_text.startswith("%2f", tok_pos)) or (lvl == 2 and low_text.startswith("%252f", tok_pos)):
+                return tok_pos
+        end = _consume_token_end(text, tok_pos, n, lvl, has_pct, low_text)
+        tok_lo[lvl] = tok_pos
+        tok_hi[lvl] = end
+        return end
+
     for m in _URI_SCHEME_RE.finditer(text):
         start = m.end()
         if start < pos:
@@ -854,19 +894,39 @@ def _redact_uri_userinfo(text: str) -> str:
         enc_level = 0 if sep == "://" else (1 if sep == "%3a%2f%2f" else 2)
         scan = start
         prev_kind = "start"
+        saw_leading_redacted = False
         if has_red:
             sp_m = _SPACE_REDACTED_PREFIX_RE.match(text, scan)
             if sp_m:
                 scan = sp_m.end()
                 prev_kind = "redacted"
+                saw_leading_redacted = True
+        track_dead = start < max_end[enc_level] or (has_red and start < max_end[enc_level + 3])
+        if track_dead:
+            if dead_maps[enc_level] is None:
+                dead_maps[enc_level] = bytearray(n)
+            if has_red and dead_maps[enc_level + 3] is None:
+                dead_maps[enc_level + 3] = bytearray(n)
+        steps: list[tuple[int, int, int]] = []
+        last_ev_step = 0
         last_at = -1
         bare_end = -1
         saw_bare_trigger = False
         while scan < n:
+            pk_bit = pk_bits.get(prev_kind, 0)
+            if pk_bit:
+                bucket = enc_level + (3 if (saw_leading_redacted and last_at < start) else 0)
+                if track_dead:
+                    dmap = dead_maps[bucket]
+                    if dmap is not None and (dmap[scan] & pk_bit):
+                        break
+                    steps.append((bucket, scan, pk_bit))
             ch = text[scan]
             if has_red and scan >= skip_red_until and (ch == "[" or (has_pct and ch == "%")):
                 red_len, fail_end = _try_redacted_prefix_len(low_text, scan, n)
                 if red_len:
+                    if prev_kind in ("start", "redacted"):
+                        saw_leading_redacted = True
                     scan += red_len
                     prev_kind = "redacted"
                     sp_scan = scan
@@ -891,10 +951,11 @@ def _redact_uri_userinfo(text: str) -> str:
                             at_len = 1 if nc == "@" else (3 if low_text.startswith("%40", sp_scan) else 5)
                             tok_s = sp_scan + at_len
                             if tok_s < n and text[tok_s] not in stop_chars and text[tok_s] != "/":
-                                tok_e = _consume_token_end(text, tok_s, n, enc_level, has_pct, low_text)
+                                tok_e = _tok_end(tok_s, enc_level)
                                 if tok_e > tok_s and (tok_e >= n or text[tok_e] != "@"):
                                     saw_bare_trigger = True
                                     bare_end = tok_e
+                                    last_ev_step = len(steps)
                             continue
                         if nc not in stop_chars:
                             scan = sp_scan
@@ -906,6 +967,7 @@ def _redact_uri_userinfo(text: str) -> str:
                 last_at = scan
                 saw_bare_trigger = False
                 bare_end = -1
+                last_ev_step = len(steps)
                 if prev_kind == "redacted" and scan > start and (
                     text[scan - 1] in " \t"
                     or (has_pct and scan - 3 >= start and low_text[scan - 3:scan] == "%20")
@@ -913,7 +975,7 @@ def _redact_uri_userinfo(text: str) -> str:
                 ):
                     tok_s = scan + 1
                     if tok_s < n and text[tok_s] not in stop_chars and text[tok_s] != "/":
-                        tok_e = _consume_token_end(text, tok_s, n, enc_level, has_pct, low_text)
+                        tok_e = _tok_end(tok_s, enc_level)
                         if tok_e > tok_s and (tok_e >= n or text[tok_e] != "@"):
                             saw_bare_trigger = True
                             bare_end = tok_e
@@ -922,10 +984,11 @@ def _redact_uri_userinfo(text: str) -> str:
                 continue
             if ch == ":" and enc_level == 0:
                 if prev_kind == "at":
-                    tok_e = _consume_token_end(text, scan + 1, n, enc_level, has_pct, low_text)
+                    tok_e = _tok_end(scan + 1, enc_level)
                     if tok_e > scan + 1:
                         saw_bare_trigger = True
                         bare_end = tok_e
+                        last_ev_step = len(steps)
                 scan += 1
                 prev_kind = "colon"
                 continue
@@ -935,10 +998,15 @@ def _redact_uri_userinfo(text: str) -> str:
                         tok_s = scan + 1
                         while tok_s < n and text[tok_s] in " \t/":
                             tok_s += 1
-                        tok_e = _consume_token_end(text, tok_s, n, enc_level, has_pct, low_text)
+                        tok_e = _tok_end(tok_s, enc_level)
                         if tok_e > tok_s:
                             saw_bare_trigger = True
                             bare_end = tok_e
+                            last_ev_step = len(steps)
+                    scan += 1
+                    prev_kind = "slash"
+                    continue
+                if saw_leading_redacted and last_at < start:
                     scan += 1
                     prev_kind = "slash"
                     continue
@@ -950,10 +1018,11 @@ def _redact_uri_userinfo(text: str) -> str:
                         sp_scan += 1
                     if sp_scan < n and text[sp_scan] not in "\r\n\"'<>?#&;":
                         if prev_kind == "at" and text[sp_scan] != "@":
-                            tok_e = _consume_token_end(text, sp_scan, n, enc_level, has_pct, low_text)
+                            tok_e = _tok_end(sp_scan, enc_level)
                             if tok_e > sp_scan:
                                 saw_bare_trigger = True
                                 bare_end = tok_e
+                                last_ev_step = len(steps)
                         scan = sp_scan
                         continue
                     break
@@ -970,33 +1039,52 @@ def _redact_uri_userinfo(text: str) -> str:
             if ch in stop_chars:
                 break
             if has_pct and ch == "%":
-                at_len = _match_encoded_at(text, scan, enc_level)
+                low = low_text[scan:scan + 5]
+                if enc_level <= 1 and low.startswith("%40"):
+                    at_len = 3
+                elif low == "%2540":
+                    at_len = 5
+                else:
+                    at_len = 0
                 if at_len:
                     last_at = scan
                     saw_bare_trigger = False
                     bare_end = -1
+                    last_ev_step = len(steps)
                     scan += at_len
                     prev_kind = "at"
                     continue
-                col_len = _match_encoded_colon(text, scan, enc_level)
+                if enc_level <= 1 and low.startswith("%3a"):
+                    col_len = 3
+                elif low == "%253a":
+                    col_len = 5
+                else:
+                    col_len = 0
                 if col_len:
                     if prev_kind == "at":
-                        tok_e = _consume_token_end(text, scan + col_len, n, enc_level, has_pct, low_text)
+                        tok_e = _tok_end(scan + col_len, enc_level)
                         if tok_e > scan + col_len:
                             saw_bare_trigger = True
                             bare_end = tok_e
+                            last_ev_step = len(steps)
                     scan += col_len
                     prev_kind = "colon"
                     continue
-                sl_len = _match_encoded_slash(text, scan, enc_level)
+                if enc_level <= 1 and low.startswith("%2f"):
+                    sl_len = 3
+                elif enc_level != 1 and low == "%252f":
+                    sl_len = 5
+                else:
+                    sl_len = 0
                 if sl_len:
                     if prev_kind in ("start", "colon", "at", "redacted", "slash"):
                         if prev_kind == "at" or prev_kind == "colon" or (prev_kind == "start" and scheme_name != "file"):
                             tok_s = scan + sl_len
-                            tok_e = _consume_token_end(text, tok_s, n, enc_level, has_pct, low_text)
+                            tok_e = _tok_end(tok_s, enc_level)
                             if tok_e > tok_s:
                                 saw_bare_trigger = True
                                 bare_end = tok_e
+                                last_ev_step = len(steps)
                         scan += sl_len
                         prev_kind = "slash"
                         continue
@@ -1005,8 +1093,11 @@ def _redact_uri_userinfo(text: str) -> str:
                         scan += sl_len
                         prev_kind = "other"
                         continue
+                    if saw_leading_redacted and last_at < start:
+                        scan += sl_len
+                        prev_kind = "slash"
+                        continue
                     break
-                low = low_text[scan:scan + 5]
                 if (
                     (enc_level == 0 and (low.startswith(("%3f", "%23", "%26", "%3b")) or low in ("%253f", "%2523", "%2526")))
                     or (enc_level == 1 and low.startswith(("%3f", "%23", "%26", "%3b", "%22", "%27")))
@@ -1031,16 +1122,31 @@ def _redact_uri_userinfo(text: str) -> str:
                                 break
                         if sp_scan < n and text[sp_scan] not in "\r\n\"'<>?#&;":
                             if prev_kind == "at" and text[sp_scan] != "@":
-                                tok_e = _consume_token_end(text, sp_scan, n, enc_level, has_pct, low_text)
+                                tok_e = _tok_end(sp_scan, enc_level)
                                 if tok_e > sp_scan:
                                     saw_bare_trigger = True
                                     bare_end = tok_e
+                                    last_ev_step = len(steps)
                             scan = sp_scan
                             continue
                         break
                     break
-            scan += 1
+            m_int = scan_re.search(text, scan + 1)
+            if not m_int:
+                scan = n
+                prev_kind = "other"
+                break
+            scan = m_int.start()
             prev_kind = "other"
+        if scan > max_end[enc_level]:
+            max_end[enc_level] = scan
+        if saw_leading_redacted and scan > max_end[enc_level + 3]:
+            max_end[enc_level + 3] = scan
+        if track_dead:
+            for b, s_pos, bit in steps[last_ev_step:]:
+                dm = dead_maps[b]
+                if dm is not None:
+                    dm[s_pos] |= bit
         if last_at >= start and not (saw_bare_trigger and bare_end > last_at):
             out.append(text[pos:start])
             out.append("[REDACTED]")
@@ -1067,13 +1173,35 @@ def _plain_bare_repl(m: re.Match[str]) -> str:
     return "[REDACTED]@"
 
 
+def _is_red_at_bare_host(
+    text: str,
+    left: int,
+    after: int,
+    tok_e: int,
+    has_pct: bool,
+    low_text: str,
+) -> bool:
+    if left >= 3 and text[left - 3:left] == "://":
+        return True
+    if has_pct and (
+        (left >= 9 and low_text[left - 9:left] == "%3a%2f%2f")
+        or (left >= 15 and low_text[left - 15:left] == "%253a%252f%252f")
+    ):
+        return True
+    tok = text[after:tok_e]
+    host_part = tok.rsplit(":", 1)[0] if (":" in tok and tok.rsplit(":", 1)[1].isdigit()) else tok
+    if host_part.lower() == "localhost":
+        return True
+    return "." in host_part and bool(_BARE_HOST_RE.fullmatch(host_part))
+
+
 def _redact_bare_userinfo(text: str) -> str:
     has_pct = "%" in text
     if not has_pct:
         if "@" not in text:
             return text
         has_red = "REDACTED" in text or (("d" in text or "D" in text) and "redacted" in text.lower())
-        if "@/" not in text and not has_red and ":/" not in text.replace("://", ""):
+        if "@/" not in text and not has_red and ":/" not in text.replace("://", "") and "/" not in text:
             if ":" not in text:
                 return text
             return _PLAIN_BARE_USERINFO_RE.sub(_plain_bare_repl, text)
@@ -1086,8 +1214,9 @@ def _redact_bare_userinfo(text: str) -> str:
         if (
             not has_enc_at
             and "@/" not in text
-            and not (has_red and ("/" in text or " @" in text or "@ " in text or "@:" in text))
+            and not has_red
             and ":/" not in text.replace("://", "")
+            and "/" not in text
             and "%2f" not in low_text
             and "%3a" not in low_text
             and "%253a" not in low_text
@@ -1164,6 +1293,10 @@ def _redact_bare_userinfo(text: str) -> str:
                             left = red_start
                             saw_smug_slash = True
                             continue
+                    if left < at_pos and (k == 0 or text[k - 1] in stop_before):
+                        left = k
+                        saw_smug_slash = True
+                        continue
                     break
                 left -= 1
             last_at = at_pos
@@ -1211,6 +1344,17 @@ def _redact_bare_userinfo(text: str) -> str:
                             out.append("[REDACTED]")
                             pos = tok_e
                             continue
+                    tok_m = _PLAIN_TOK_END_RE.search(text, at_end, n)
+                    tok_e = tok_m.start() if tok_m else n
+                    if (
+                        tok_e > at_end
+                        and (tok_e >= n or text[tok_e] != "@")
+                        and not _is_red_at_bare_host(text, left, at_end, tok_e, False, low_text)
+                    ):
+                        out.append(text[pos:left])
+                        out.append("[REDACTED]")
+                        pos = tok_e
+                        continue
                 if has_red and cand and saw_smug_slash and cand_lower.startswith("[redacted]"):
                     tok_m = _PLAIN_TOK_END_RE.search(text, at_end, n)
                     tok_e = tok_m.start() if tok_m else n
@@ -1293,6 +1437,10 @@ def _redact_bare_userinfo(text: str) -> str:
                         left = red_start
                         saw_smug_slash = True
                         continue
+                if left < at_pos and (k == 0 or text[k - 1] in stop_before):
+                    left = k
+                    saw_smug_slash = True
+                    continue
                 break
             if has_pct:
                 sl_len = _match_encoded_slash_before(low_text, left, pos)
@@ -1318,6 +1466,15 @@ def _redact_bare_userinfo(text: str) -> str:
                             left = red_start
                             saw_smug_slash = True
                             continue
+                    if left < at_pos and (
+                        k == 0
+                        or text[k - 1] in stop_before
+                        or (k - 3 >= pos and low_text[k - 3:k] in ("%20", "%3f", "%26", "%3b", "%3d"))
+                        or (k - 5 >= pos and low_text[k - 5:k] in ("%2520", "%253f", "%2526", "%253b", "%253d"))
+                    ):
+                        left = k
+                        saw_smug_slash = True
+                        continue
                     break
                 if (
                     (left - 3 >= pos and low_text[left - 3:left] in ("%3f", "%23", "%26", "%3b", "%20"))
@@ -1381,6 +1538,16 @@ def _redact_bare_userinfo(text: str) -> str:
                             out.append("[REDACTED]")
                             pos = tok_e
                             continue
+                    tok_e = _consume_token_end(text, after, n, enc_level, has_pct, low_text)
+                    if (
+                        tok_e > after
+                        and (tok_e >= n or text[tok_e] != "@")
+                        and not _is_red_at_bare_host(text, left, after, tok_e, has_pct, low_text)
+                    ):
+                        out.append(text[pos:left])
+                        out.append("[REDACTED]")
+                        pos = tok_e
+                        continue
                 if has_red and cand and saw_smug_slash and cand_lower.startswith("[redacted]"):
                     tok_e = _consume_token_end(text, after, n, enc_level, has_pct, low_text)
                     if tok_e > after and (tok_e >= n or text[tok_e] != "@"):
@@ -1396,7 +1563,7 @@ def _redact_bare_userinfo(text: str) -> str:
         if cand_lower.startswith("mailto:") and cand.count(":") == 1 and "%3a" not in cand_lower and "%253a" not in cand_lower:
             continue
         # Never touch `scheme://` (already processed) or bare `http:` / `https:`.
-        if "://" in cand_lower:
+        if "://" in cand_lower or (has_pct and ("%3a%2f%2f" in cand_lower or "%253a%252f%252f" in cand_lower)):
             continue
         out.append(text[pos:left])
         out.append("[REDACTED]")
@@ -1430,7 +1597,14 @@ def _redact_curl_u_flags(text: str) -> str:
         ):
             tail = line[m.end():]
             if "REDACTED" not in tail:
-                new_tail = _CURL_SIMPLE_U_RE.sub(r"\1[REDACTED]", tail)
+                def _simple_u_repl(sm: re.Match[str]) -> str:
+                    head = sm.group(1)
+                    val = sm.group(0)[len(head):]
+                    stripped = val.rstrip(",;.")
+                    trail = val[len(stripped):] if (stripped and len(stripped) < len(val)) else ""
+                    return f"{head}[REDACTED]{trail}"
+
+                new_tail = _CURL_SIMPLE_U_RE.sub(_simple_u_repl, tail)
                 if new_tail != tail:
                     lines[li] = line[:m.end()] + new_tail
                     changed = True
@@ -1485,6 +1659,8 @@ def _redact_curl_u_flags(text: str) -> str:
                     if vm:
                         raw_val = vm.group(1)
                         val_end = vm.end()
+                        is_dq = len(raw_val) >= 2 and raw_val[0] == '"' and raw_val[-1] == '"'
+                        is_sq = len(raw_val) >= 2 and raw_val[0] == "'" and raw_val[-1] == "'"
                         if raw_val.startswith("[") and raw_val.endswith("]") and "REDACTED" in raw_val:
                             bal += line.count("[", bal_pos, k) - line.count("]", bal_pos, k)
                             bal_pos = k
@@ -1494,9 +1670,14 @@ def _redact_curl_u_flags(text: str) -> str:
                                 if raw_val.endswith("]" * excess):
                                     raw_val = raw_val[:-excess]
                                     val_end -= excess
-                        if raw_val.startswith('"') and raw_val.endswith('"'):
+                        if not is_dq and not is_sq:
+                            stripped = raw_val.rstrip(",;.")
+                            if stripped and len(stripped) < len(raw_val):
+                                val_end -= len(raw_val) - len(stripped)
+                                raw_val = stripped
+                        if is_dq:
                             repl = '"[REDACTED]"'
-                        elif raw_val.startswith("'") and raw_val.endswith("'"):
+                        elif is_sq:
                             repl = "'[REDACTED]'"
                         else:
                             repl = "[REDACTED]"
@@ -1637,11 +1818,13 @@ def _sanitize_single_line_passes(text: str, *, depth: int) -> str:
         def _cli_long_repl(m: re.Match[str]) -> str:
             flag, sep, val = m.group(1), m.group(2), m.group(3)
             sep = "=" if sep.startswith("=") else " "
-            if val.startswith('"') and val.endswith('"'):
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
                 return f'{flag}{sep}"[REDACTED]"'
-            if val.startswith("'") and val.endswith("'"):
+            if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
                 return f"{flag}{sep}'[REDACTED]'"
-            return f"{flag}{sep}[REDACTED]"
+            stripped = val.rstrip(",;.")
+            trail = val[len(stripped):] if (stripped and len(stripped) < len(val)) else ""
+            return f"{flag}{sep}[REDACTED]{trail}"
 
         s = _CLI_LONG_FLAG_RE.sub(_cli_long_repl, s)
     if "-u" in s or "-U" in s:
@@ -1651,14 +1834,23 @@ def _sanitize_single_line_passes(text: str, *, depth: int) -> str:
                 head = m.group(1) if len(m.groups()) == 2 else f"{m.group(1)}{m.group(2)}"
                 val = m.group(len(m.groups()))
                 trail = ""
+                is_quoted = len(val) >= 2 and (
+                    (val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")
+                )
                 if (
-                    val
+                    not is_quoted
+                    and val
                     and val[-1] == "]"
                     and "[" not in val
                     and s[:m.start()].count("[") > s[:m.start()].count("]")
                     and full.endswith("]")
                 ):
+                    val = val[:-1]
                     trail = "]"
+                if not is_quoted and val:
+                    stripped = val.rstrip(",;.")
+                    if stripped and len(stripped) < len(val):
+                        trail = val[len(stripped):] + trail
                 return f"{head}[REDACTED]{trail}"
 
             s = _CLI_U_ATTACHED_RE.sub(_cli_u_repl, s)

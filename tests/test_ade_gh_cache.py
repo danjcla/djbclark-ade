@@ -1206,6 +1206,35 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         _join("cu", "rl ", "-", "u [REDACTED] :", secret),
         _join("[cu", "rl ", "-", "u alice:", secret, "]"),
         _join("the be", "arer ", secret, " arrived"),
+        # Wave 5: OVH camelCase keys, smuggled slash userinfo, slash-only bare userinfo, bare [REDACTED]@<tok>
+        _join('{"consumer', 'Key": "', secret, '"}'),
+        _join("{'consumer", "Key': '", secret, "'}"),
+        _join('{\\"consumer', 'Key\\": \\"', secret, '\\"}'),
+        _join('{"application', 'Key": "', secret, '"}'),
+        _join('{"application', 'Secret": "', secret, '"}'),
+        _join("https://[REDACTED]/", secret, "/x@example.com/p"),
+        _join("https://[REDACTED]/", secret, "/[REDACTED]@example.com/p"),
+        _join("https%3A%2F%2F%5BREDACTED%5D%2F", secret, "%2Fx%40example.com%2Fp"),
+        _join("https%253A%252F%252F%255BREDACTED%255D%252F", secret, "%252Fx%2540example.com%252Fp"),
+        _join("/", secret, "@example.com/p"),
+        _join("err: /", secret, "@example.com/p"),
+        _join("%2F", secret, "%40example.com%2Fp"),
+        _join("%252F", secret, "%2540example.com%252Fp"),
+        _join("[REDACTED]@", secret),
+        _join("[REDACTED]@", secret, " ok"),
+        _join("[REDACTED]@", secret, "%20ok"),
+        _join("https%253A%252F%252F", "https%253A%252F%252F%252F", secret),
+        _join("--user alice:", secret, ", next"),
+        _join("--user alice:", secret, "; done"),
+        _join("--user alice:", secret, "."),
+        _join("cu", "rl -u alice:", secret, ", next"),
+        _join("cu", "rl -u alice:", secret, "; done"),
+        _join("cu", "rl -u alice:", secret, "."),
+        _join("cu", "rl -u ", secret, ", next"),
+        _join("cu", "rl -u ", secret, "."),
+        _join("cu", "rl -u ", secret, "; done"),
+        _join("[cu", "rl -u alice:", secret, ",]"),
+        _join("--to", "ken=[[REDACTED]][[REDACTED]] ", secret),
     ]
     der_fragments = (
         "EvgIBADANBgkqhkiG9w0",
@@ -1225,20 +1254,21 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         assert "[RE[REDACTED]" not in once, once
         assert once == twice, (once, twice)
 
-    # ISO-2022 charset designation sequences and lone surrogates stripped cleanly.
+    # ISO-2022 charset designation sequences, bidi marks, and lone surrogates stripped cleanly.
     for ansi_in, ansi_exp in (
         ("\x1b(Bhello", "hello"),
         ("\x1b)0hello", "hello"),
         ("\x1b#8hello", "hello"),
         ("\x1b$)0hello", "hello"),
         ("\x1b%Ghello", "hello"),
+        ("a\u061cb", "ab"),
         ("a\u202eb", "ab"),
         ("a\ud800b\udfffc", "abc"),
         ("\x1b[31m\ud800ok", "ok"),
     ):
         assert gh_cache.sanitize_diagnostic(ansi_in) == ansi_exp
 
-    # Exact Wave 3 formatting & bracket-preservation invariants.
+    # Exact Wave 3/5 formatting, trailing CLI delimiter, & bracket-preservation invariants.
     assert gh_cache.sanitize_diagnostic(_join("https://", "[REDACTED]%2f", secret, "%40example.com/p")) == "https://[REDACTED]%40example.com/p"
     assert gh_cache.sanitize_diagnostic(_join("http://", "alice:", secret, "%2Fx@example.com/p")) == "http://[REDACTED]@example.com/p"
     assert gh_cache.sanitize_diagnostic(_join("https://", "alice:", secret, "%2Fx%40example.com/p")) == "https://[REDACTED]%40example.com/p"
@@ -1248,6 +1278,18 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
     assert gh_cache.sanitize_diagnostic(_join("[REDACTED]@", secret, "@example.com/a")) == "[REDACTED]@example.com/a"
     assert gh_cache.sanitize_diagnostic(_join("the be", "arer ", secret, " arrived")) == "the bearer [REDACTED] arrived"
     assert "wait=true" in gh_cache.sanitize_diagnostic(_join("/api/v9/web", "hooks/123456/", secret, "?wait=true"))
+    assert gh_cache.sanitize_diagnostic(_join("https://[REDACTED]/", secret, "/x@example.com/p")) == "https://[REDACTED]@example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("https%3A%2F%2F%5BREDACTED%5D%2F", secret, "%2Fx%40example.com%2Fp")) == "https%3A%2F%2F[REDACTED]%40example.com%2Fp"
+    assert gh_cache.sanitize_diagnostic(_join("/", secret, "@example.com/p")) == "[REDACTED]@example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("[REDACTED]@", secret)) == "[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("--user alice:", secret, "; done")) == "--user [REDACTED]; done"
+    assert gh_cache.sanitize_diagnostic(_join("--user alice:", secret, ", next")) == "--user [REDACTED], next"
+    assert gh_cache.sanitize_diagnostic(_join("--user alice:", secret, ".")) == "--user [REDACTED]."
+    assert gh_cache.sanitize_diagnostic(_join("cu", "rl -u alice:", secret, "; done")) == "curl -u [REDACTED]; done"
+    assert gh_cache.sanitize_diagnostic(_join("cu", "rl -u alice:", secret, ", next")) == "curl -u [REDACTED], next"
+    assert gh_cache.sanitize_diagnostic(_join("cu", "rl -u alice:", secret, ".")) == "curl -u [REDACTED]."
+    assert gh_cache.sanitize_diagnostic(_join("--to", "ken=eyJ", "aaaaaaaaaa.", secret, "bbb.cccccc; done")) == "--token=[REDACTED]; done"
+    assert gh_cache.sanitize_diagnostic(_join("[cu", "rl -u alice:", secret, ",]")) == "[curl -u [REDACTED],]"
 
     # Curl URL preservation.
     for curl_sample in (
@@ -1273,10 +1315,16 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         "https://example.com/a%2Fb/c",
         "https://example.com/foo%2F@alice",
         "https://example.com/?x=https%3A%2F%2Ffoo%2Fbar@baz",
+        "https://example.com/foo@bar",
+        "/srv/app/repo/git@github.com",
         "https%3A%2F%2Fexample.com%3A8443%2F%40alice%2Fpost",
         "http://example.com%2Ffoo",
         "https://[REDACTED]/path",
+        "https://[REDACTED]/path?user=bob@example.com",
         "https://[REDACTED]@example.com/path",
+        "https://[REDACTED]@example.com:8080/p",
+        "https://[REDACTED]@internal/p",
+        "[REDACTED]@example.com/a",
         "file:///etc/passwd",
         "git@github.com:org/repo.git",
         "mailto:alice@example.com",
@@ -1331,6 +1379,12 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         lambda n: "url=https://a/?x=1%20" * (n // 21),
         lambda n: "curl " + "-u " * (n // 3),
         lambda n: _join("PuTTY-User-Key-", "File-2: ssh-rsa\nPublic-Lines: 999999\n") + "a\n" * (n // 2),
+        lambda n: "https%253A%252F%252F" * (n // 20),
+        lambda n: "https%3A%2F%2F" * (n // 14),
+        lambda n: "https%253A%252F%252Fa%2540" + "https%253A%252F%252F" * (n // 20),
+        lambda n: "https://a@" + "https%253A%252F%252F" * (n // 20),
+        lambda n: "https%253A%252F%252F[REDACTED]x" * (n // 31),
+        lambda n: "https://[REDACTED]/a/" * (n // 21),
     ):
         s50 = probe(50_000)
         s100 = probe(100_000)
@@ -1338,3 +1392,12 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         t100 = _median_elapsed(s100)
         assert t50 < 0.5, f"50k probe too slow: {t50:.3f}s"
         assert t100 < max(t50 * 6.0, 0.05), f"superlinear scaling: 50k={t50:.3f}s 100k={t100:.3f}s"
+
+    # Explicit enc2_https_rep_2630 regression: <0.30s median-of-3 and linear 4x scaling ratio.
+    t_enc2_2630 = _median_elapsed("https%253A%252F%252F" * 2630)
+    assert t_enc2_2630 < 0.30, f"enc2_https_rep_2630 too slow: {t_enc2_2630:.3f}s"
+    t_enc2_800 = _median_elapsed("https%253A%252F%252F" * 800)
+    t_enc2_3200 = _median_elapsed("https%253A%252F%252F" * 3200)
+    assert t_enc2_3200 < max(t_enc2_800 * 6.5, 0.05), (
+        f"enc2_https_rep 4x scaling superlinear: 800={t_enc2_800:.3f}s 3200={t_enc2_3200:.3f}s"
+    )
