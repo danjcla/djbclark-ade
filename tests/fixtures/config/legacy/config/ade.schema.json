@@ -45,6 +45,40 @@
       },
       "additionalProperties": false
     },
+    "watch": {
+      "type": "object",
+      "description": "Standing watcher policy: over-context detector thresholds and always-have-a-lead guardrails.",
+      "properties": {
+        "over_context": {
+          "type": "object",
+          "properties": {
+            "wall_pct": {"type": "number"},
+            "max_valid_pct": {"type": "number"},
+            "reset_pct": {"type": "number"},
+            "delivery_class": {"type": "integer"},
+            "max_queue_wait_s": {"type": "integer"}
+          },
+          "additionalProperties": false
+        },
+        "ensure_leads": {
+          "type": "object",
+          "properties": {
+            "notify_cooldown_s": {"type": "integer"},
+            "open_grace_s": {"type": "integer"},
+            "dann_hosts": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1}
+            },
+            "dann_repos": {
+              "type": "array",
+              "items": {"type": "string", "minLength": 1}
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "lead_launch": {
       "type": "object",
       "description": "How `ade-lead-of ensure` launches a repo lead as a top-level Paseo agent (operator 2026-12-13): provider, model, thinking, mode. Not a slice route: [routing].never_route keeps hermes out of workers.",
