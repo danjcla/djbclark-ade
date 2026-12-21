@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import statistics
 import time
 from unittest.mock import patch
 
@@ -580,6 +581,26 @@ def test_sanitize_all_secret_classes_and_wave_edge_cases():
     assert _check_idem(_join("export OVH_CONSU", 'MER_KEY="', _SEC, '"')) == _join("export OVH_CONSU", 'MER_KEY="', _RED, '"')
     assert _check_idem(_join("cmd --ovh-", "con", "sumer ", _SEC)) == _join("cmd --ovh-", "con", "sumer ", _RED)
     assert _check_idem(f"{_X_OVH_TS}: 1700000000") == f"{_X_OVH_TS}: 1700000000"
+    ovh_ck = _join("con", "sumer", "Key")
+    ovh_ak = _join("appli", "cation", "Key")
+    ttl_k = _join(_TOK_WORD, "_ttl")
+    ttl_dash = _join(_TOK_WORD, "-ttl")
+    assert _check_idem(f'{{"{ovh_ck}": "{_SEC}"}}') == f'{{"{ovh_ck}": "{_RED}"}}'
+    assert _check_idem(f"{{'{ovh_ck}': '{_SEC}'}}") == f"{{'{ovh_ck}': '{_RED}'}}"
+    assert _check_idem(_join('{\\"', ovh_ck, '\\":\\"', _SEC, '\\"}')) == _join('{\\"', ovh_ck, '\\":\\"', _RED, '\\"}')
+    assert _check_idem(f"{ovh_ck}={_SEC}") == f"{ovh_ck}={_RED}"
+    assert _check_idem(f'{_join("ovh", ovh_ck)}="{_SEC}"') == f'{_join("ovh", ovh_ck)}="{_RED}"'
+    assert _check_idem(f'{{"{ovh_ak}": "{_SEC}"}}') == f'{{"{ovh_ak}": "{_RED}"}}'
+    assert _check_idem(f'{{"{ovh_ck}": "{_SEC}", "{ttl_k}": 3600}}') == f'{{"{ovh_ck}": "{_RED}", "{ttl_k}": 3600}}'
+    assert _check_idem(f'{{"{ovh_ck}_id": "abc123"}}') == f'{{"{ovh_ck}_id": "abc123"}}'
+    for ttl_keep in (
+        f"{ttl_k}=3600",
+        f"{ttl_k}: 3600",
+        f'{{"{ttl_k}": 3600}}',
+        f"{ttl_dash}=60",
+        f"access_{ttl_k}=300",
+    ):
+        assert _check_idem(ttl_keep) == ttl_keep
 
     # crlf_hdr + hdr_x_auth_token_nocolon
     crlf = _join("ok\r\n", _AUTH_HDR, ": ", _BEARER, " myTok999\r\n", _X_OVH_SIG, ": sig_abc\r\n")
@@ -612,6 +633,22 @@ def test_sanitize_all_secret_classes_and_wave_edge_cases():
         (_join("[", _BEARER, " ", _RED, "]"), _join("[", _BEARER, " ", _RED, "]")),
         (_join("[", _AUTH_HDR, ": ", _BEARER, " ", _RED, "]"), _join("[", _AUTH_HDR, ": ", _BEARER, " ", _RED, "]")),
         (_join(_CURL, " -", "u ", _RED, "]"), _join(_CURL, " -", "u ", _RED, "]")),
+        (_join(_CURL, " -", "u ", cred, ","), _join(_CURL, " -", "u ", _RED, ",")),
+        (_join(_CURL, " -", "u ", cred, "."), _join(_CURL, " -", "u ", _RED, ".")),
+        (_join(_CURL, " -", "u ", cred, ";"), _join(_CURL, " -", "u ", _RED, ";")),
+        (_join(_CURL, " -", "u ", cred, ")"), _join(_CURL, " -", "u ", _RED, ")")),
+        (_join(_CURL, " -", "u ", cred, ".,"), _join(_CURL, " -", "u ", _RED, ".,")),
+        (_join("-u ", cred, ","), _join("-u ", _RED, ",")),
+        (_join("-u ", cred, "."), _join("-u ", _RED, ".")),
+        (_join(_CURL, " -", "u alice:p.w,1."), _join(_CURL, " -", "u ", _RED, ".")),
+        (_join("-u alice:p.w,1,"), _join("-u ", _RED, ",")),
+        (_join(_CURL, " -", "u alice: ", _SEC, "."), _join(_CURL, " -", "u ", _RED, ".")),
+        (_join(_CURL, " -", "u alice: ", _SEC, ","), _join(_CURL, " -", "u ", _RED, ",")),
+        (_join(_CURL, ' -', 'u "alice:', _SEC, '."'), _join(_CURL, ' -', 'u "', _RED, '"')),
+        (_join("--", _TOK_WORD, "=", _SEC, ","), _join("--", _TOK_WORD, "=", _RED, ",")),
+        (_join("--", _TOK_WORD, " ", _SEC, "."), _join("--", _TOK_WORD, " ", _RED, ".")),
+        (_join(_CURL, " -", "u ,"), _join(_CURL, " -", "u ,")),
+        (_join(_CURL, " -", "u alice:, next"), _join(_CURL, " -", "u ", _RED, ", next")),
     ):
         assert _check_idem(inp) == exp
 
@@ -696,6 +733,19 @@ def test_sanitize_urls_smuggling_encoding_and_preservation():
         (f"{_HTTPS}alice:/{_SEC}", _SEC),
         (f"{_HTTPS}/{_SEC}", _SEC),
         (f"user:/{_SEC}@example.com", _SEC),
+        (f"/{_SEC}@example.com/p", _SEC),
+        (f"err /{_SEC}@example.com/p", _SEC),
+        (f"err=/{_SEC}@example.com/p", _SEC),
+        (f"(/{_SEC}@example.com/p)", _SEC),
+        (f'"/{_SEC}@example.com/p"', _SEC),
+        (f"///{_SEC}@example.com/p", _SEC),
+        (_join("/", _SEC, "%40example.com/p"), _SEC),
+        (_join("/", _SEC, "%2540example.com/p"), _SEC),
+        (f"/{_SEC}@localhost/p", _SEC),
+        (f"user: /{_SEC}@example.com/p", _SEC),
+        (f"{_HTTPS}user: /{_SEC}@example.com/p", _SEC),
+        (f"{_HTTPS}: /{_SEC}@example.com/p", _SEC),
+        (f"err: /{_SEC}@example.com/p", _SEC),
         (f":/{_SEC}@example.com", _SEC),
         (f"user::/{_SEC}@example.com", _SEC),
         (f"user:/ {_SEC}@example.com", _SEC),
@@ -732,6 +782,9 @@ def test_sanitize_urls_smuggling_encoding_and_preservation():
         f"{_HTTPS}example.com:8080/path",
         f"{_HTTP}[::1]:8080/path",
         "file:///etc/hosts",
+        "file:///a@b.com",
+        "/docs/alice@example.com",
+        f"{_HTTPS}example.com/docs/alice@example.com",
         f"{_HTTPS}example.com/docs/@alice/guide?page=2",
         f"{_HTTPS}example.com:8443/@alice/post",
         f"{_HTTPS}@example.com/path",
@@ -753,6 +806,11 @@ def test_sanitize_urls_smuggling_encoding_and_preservation():
         "max_tokens=100 PWD=/work passed=true",
     ):
         assert _check_idem(keep) == keep
+    assert _check_idem(f"/{_SEC}@example.com/p") == f"/{_RED}@example.com/p"
+    assert _check_idem(f"err: /{_SEC}@example.com/p") == f"err: /{_RED}@example.com/p"
+    assert _check_idem(f"err=/{_SEC}@example.com/p") == f"err=/{_RED}@example.com/p"
+    assert _check_idem(f"{_HTTPS}user: /{_SEC}@example.com/p") == f"{_HTTPS}{_RED}@example.com/p"
+    assert _check_idem(f"{_HTTPS}: /{_SEC}@example.com/p") == f"{_HTTPS}{_RED}@example.com/p"
 
 
 @pytest.mark.parametrize(
@@ -799,3 +857,32 @@ def test_sanitize_50k_timings_under_50ms(name, payload):
     elapsed = time.perf_counter() - start
     assert elapsed < 0.05, f"{name} took {elapsed:.4f}s (>= 0.05s)"
     assert oc.sanitize_diagnostic(once) == once
+
+
+def _median_sanitize_time(payload: str, trials: int = 3) -> float:
+    samples: list[float] = []
+    for _ in range(trials):
+        start = time.perf_counter()
+        oc.sanitize_diagnostic(payload)
+        samples.append(time.perf_counter() - start)
+    return statistics.median(samples)
+
+
+@pytest.mark.parametrize(
+    "name,unit,n_small,n_large",
+    [
+        ("https_ats_sp", _join(_HTTPS, "@ "), 2_000, 4_000),
+        ("https_bare_at", _join(_HTTPS, "@"), 2_222, 4_444),
+    ],
+)
+def test_sanitize_https_at_linear_scaling(name, unit, n_small, n_large):
+    t_small = _median_sanitize_time(unit * n_small)
+    t_large = _median_sanitize_time(unit * n_large)
+    if t_large >= 0.30 or t_large > max(t_small * 3.5, 0.05):
+        t_small = _median_sanitize_time(unit * n_small)
+        t_large = _median_sanitize_time(unit * n_large)
+    assert t_large < 0.30, f"{name} ({n_large}) took {t_large:.4f}s (>= 0.30s)"
+    assert t_large <= max(t_small * 3.5, 0.05), (
+        f"{name} superlinear scaling: {n_small}={t_small:.4f}s -> {n_large}={t_large:.4f}s"
+    )
+    assert oc.sanitize_diagnostic(oc.sanitize_diagnostic(unit * 4)) == oc.sanitize_diagnostic(unit * 4)

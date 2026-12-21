@@ -246,8 +246,10 @@ _SENSITIVE_EXACT = frozenset(
         _join("encryption-", "key"),
         _join("application_", "key"),
         _join("application-", "key"),
+        _join("application", "key"),
         _join("consumer_", "key"),
         _join("consumer-", "key"),
+        _join("consumer", "key"),
         _join("credential"),
         _join("credentials"),
         _join("jwt"),
@@ -297,8 +299,10 @@ _SENSITIVE_MARKERS = (
     _join("encryption-", "key"),
     _join("application_", "key"),
     _join("application-", "key"),
+    _join("application", "key"),
     _join("consumer_", "key"),
     _join("consumer-", "key"),
+    _join("consumer", "key"),
     _join("ovh_appli", "cation"),
     _join("ovh-appli", "cation"),
     _join("ovh_con", "sumer"),
@@ -336,7 +340,7 @@ _BENIGN_KEY_PARTS = (
     "num_tok", "input_tok", "output_tok", "prompt_tok", "completion_tok",
     "cached_tok", "total_tok", _join("tok", "enizer"), _join("tok", "enized"), "compass",
     "bypass", "trespass", "passed", "passing", "pass_count", "passwd_file",
-    "token_type", "secret_name", "key_name", "key_id",
+    "token_type", _join("tok", "en_ttl"), _join("tok", "en-ttl"), "secret_name", "key_name", "key_id",
 )
 
 # DER PKCS#8 / SEC1 private key base64 (exclude "=" from lookbehind so KEY=MII... matches).
@@ -452,8 +456,10 @@ _KV_HINTS = (
     _join("encryption-", "key"),
     _join("application_", "key"),
     _join("application-", "key"),
+    _join("application", "key"),
     _join("consumer_", "key"),
     _join("consumer-", "key"),
+    _join("consumer", "key"),
     _join("ovh_"),
     _join("ovh-"),
     _join("auth_", "key"),
@@ -1420,10 +1426,17 @@ def _redact_bare_userinfo(text: str, low: str | None = None) -> str:
             left += 1
 
         # Avoid swallowing leading slash on "/<secret>@/" except for ": /" or ":/@".
+        stripped_leading_slash = False
+        lead_slash_pos = -1
         if left < at_pos and text[left] == "/" and left + 1 < at_pos:
             colon_in_seg, _ = _find_first_sep_in(low, _COLON_SEPS, left, at_pos)
             if colon_in_seg == -1:
-                left += 1
+                lead_slash_pos = left
+                if lead_slash_pos > floor and text[lead_slash_pos - 1] == "/":
+                    lead_slash_pos -= 1
+                while left < at_pos and text[left] == "/":
+                    left += 1
+                stripped_leading_slash = left < at_pos
 
         rep_end = last_at - 1 if last_at > left and text[last_at - 1] == "/" and not is_at_slash else last_at
         if last_at > at_pos:
@@ -1464,10 +1477,11 @@ def _redact_bare_userinfo(text: str, low: str | None = None) -> str:
                 floor = max(t_end, at_pos + 1)
                 continue
 
-        # Handle "user:/ <sec>@host" / ":/<sec>@host" / "user:sec@host".
+        # Handle "user:/ <sec>@host" / "user: /<sec>@host" / ":/<sec>@host" / "user:sec@host".
         colon_pos, colon_len = _find_first_sep_in(low, _COLON_SEPS, left, rep_end)
-        if colon_pos == -1 and (sp_before_at or (left > floor and text[left - 1] in (" ", "\t"))):
-            l_back = left if not sp_before_at else at_pos
+        l_check = lead_slash_pos if stripped_leading_slash else left
+        if colon_pos == -1 and (sp_before_at or (l_check > floor and text[l_check - 1] in (" ", "\t"))):
+            l_back = l_check if not sp_before_at else at_pos
             while l_back > floor and text[l_back - 1] in (" ", "\t"):
                 l_back -= 1
             sl_back = 0
@@ -1481,7 +1495,7 @@ def _redact_bare_userinfo(text: str, low: str | None = None) -> str:
                     while l_back > floor and not _is_stop_for_bare_at(text[l_back - 1]) and text[l_back - 1] != "/":
                         l_back -= 1
                     c2, c2_len = _find_first_sep_in(low, _COLON_SEPS, l_back, rep_end)
-                    if c2 != -1:
+                    if c2 != -1 and low[l_back:c2].strip() not in _AUTH_LABELS:
                         left, colon_pos, colon_len = l_back, c2, c2_len
         if colon_pos != -1:
             label = low[left:colon_pos].strip()
@@ -1503,6 +1517,27 @@ def _redact_bare_userinfo(text: str, low: str | None = None) -> str:
                     out.append(text[emitted:left])
                     out.append(_REDACTED)
                     emitted = rep_end
+        elif (
+            stripped_leading_slash
+            and left < rep_end
+            and text.find("/", left, at_pos) == -1
+            and (lead_slash_pos == 0 or (lead_slash_pos >= 1 and _is_stop_for_bare_at(text[lead_slash_pos - 1])))
+        ):
+            seg = text[left:rep_end]
+            if seg and seg != _REDACTED:
+                out.append(text[emitted:left])
+                out.append(_REDACTED)
+                emitted = rep_end
+        elif not stripped_leading_slash:
+            eq_pos = text.rfind("=", left, rep_end)
+            if eq_pos != -1 and eq_pos + 1 < rep_end and text[eq_pos + 1] == "/":
+                s_start = eq_pos + 2
+                if s_start < rep_end and text.find("/", s_start, at_pos) == -1:
+                    seg = text[s_start:rep_end]
+                    if seg and seg != _REDACTED:
+                        out.append(text[emitted:s_start])
+                        out.append(_REDACTED)
+                        emitted = rep_end
         floor = max(after_last_at, at_pos + 1)
 
     if emitted == 0:
@@ -1720,6 +1755,14 @@ def _scan_cli_unquoted_end(text: str, start: int) -> int:
     return end
 
 
+def _sub_cli_simple_u(m: re.Match[str]) -> str:
+    val = m.group(2)
+    trimmed = val.rstrip(",.")
+    if not trimmed:
+        return m.group(0)
+    return m.group(1) + _REDACTED + val[len(trimmed):]
+
+
 def _redact_cli_flags(text: str, low: str | None = None) -> str:
     if low is None:
         low = text.translate(_ASCII_LOWER)
@@ -1739,7 +1782,7 @@ def _redact_cli_flags(text: str, low: str | None = None) -> str:
         and ":\t" not in text
         and "\t:" not in text
     ):
-        updated = _CLI_SIMPLE_U_RE.sub(r"\1" + _REDACTED, text)
+        updated = _CLI_SIMPLE_U_RE.sub(_sub_cli_simple_u, text)
         if updated is not text and ":" not in updated:
             return updated
         text = updated
@@ -1822,6 +1865,8 @@ def _redact_cli_flags(text: str, low: str | None = None) -> str:
                                 else:
                                     val_end = p2 + 1
             next_pos = val_end
+            while val_end > val_start and text[val_end - 1] in ",.":
+                val_end -= 1
 
         seg = text[val_start:val_end]
         if not seg or seg == _REDACTED:
