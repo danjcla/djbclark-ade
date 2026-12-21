@@ -1172,6 +1172,94 @@ def test_sanitizer_wave2_smuggling_nocolon_uri_and_idempotency() -> None:
     for sample in wave3_cases:
         _assert_sanitized_idempotent(sample, sec)
 
+    # Wave 4: eq_dbl_slash_red_red_sp, dbl_slash_eq_red_sp, cli_u_spaced, bracketed params,
+    # red_at_bare_tok, https_sp_at, and env_export_pw (+ preservation checks)
+    wave4_cases = [
+        (_join("to", "ken=//[REDACTED][REDACTED] ", sec), sec),
+        (_join("to", "ken=// [REDACTED][REDACTED] ", sec), sec),
+        (_join("to", "ken=//[REDACTED] [REDACTED] ", sec), sec),
+        (_join("to", "ken=//[REDACTED][REDACTED] ", sec_low), sec_low),
+        (_join("to", "ken=// [REDACTED][REDACTED] ", sec_low), sec_low),
+        (_join("to", "ken=[REDACTED][REDACTED] ", sec_low), sec_low),
+        (_join(bearer, " [REDACTED][REDACTED] ", sec_low), sec_low),
+        (_join("tool --bear", "er [REDACTED][REDACTED] ", sec_low), sec_low),
+        (_join("X-API-", "Key [REDACTED][REDACTED] ", sec_low), sec_low),
+        (_join("[REDACTED][REDACTED] ", sec_low), sec_low),
+        (_join("//to", "ken=[REDACTED] ", sec_low), sec_low),
+        (_join("//=[REDACTED] ", sec), sec),
+        (_join("//= [REDACTED] ", sec), sec),
+        (_join("//foo=[REDACTED] ", sec), sec),
+        (_join("//to", "ken= [REDACTED] ", sec), sec),
+        (_join("cu", "rl -u alice: ", sec, " https://example.com"), sec),
+        (_join("cu", "rl -u [REDACTED] ", sec, " https://example.com"), sec),
+        (_join("cu", "rl -u alice: ", sec_low, " https://example.com"), sec_low),
+        (_join("cu", "rl --user alice: ", sec, " https://example.com"), sec),
+        (_join("cu", "rl -u [REDACTED] [REDACTED] ", sec_low, " https://example.com"), sec_low),
+        (_join("cu", "rl -u [REDACTED][REDACTED] ", sec_low, " https://example.com"), sec_low),
+        (_join("to", "ken=[", sec, "]"), sec),
+        (_join("to", "ken=[", sec), sec),
+        (_join("to", "ken=[REDACTED][", sec), sec),
+        (_join("https://example.com?to", "ken=[", sec, "]&ok=1"), sec),
+        (_join("to", "ken=[[", sec, "]]"), sec),
+        (_join("to", "ken=[[", sec), sec),
+        (_join("to", "ken=[//", sec), sec),
+        (_join("to", "ken=//[[", sec), sec),
+        (_join("[REDACTED]@", sec), sec),
+        (_join("[REDACTED]@ ", sec), sec),
+        (_join("[REDACTED]@/", sec), sec),
+        (_join("[REDACTED]@", sec, "@example.com"), sec),
+        (_join("[REDACTED]@ ", sec, "@example.com"), sec),
+        (_join("https://[REDACTED]@", sec), sec),
+        (_join("https://[REDACTED]@", sec, "/p"), sec),
+        (_join("[REDACTED]%40", sec), sec),
+        (_join("[REDACTED]@:", sec), sec),
+        (_join("https:// ", sec, "@example.com"), sec),
+        (_join("https://alice: ", sec, "@example.com"), sec),
+        (_join("https://alice:", sec, " @example.com"), sec),
+        (_join("https://alice ", sec, "@example.com"), sec),
+        (_join("https://", sec, " @example.com"), sec),
+        (_join("https://[REDACTED] ", sec, "@example.com"), sec),
+        (_join("https://[REDACTED]@ ", sec, "@example.com"), sec),
+        (_join("https://alice: ", sec, " @example.com"), sec),
+        (_join("https://a@ ", sec, "@example.com"), sec),
+        (_join("export DB_PASS", "WORD=", sec), sec),
+        (_join("export PGPASS", "WORD=", sec), sec),
+        (_join("export DB_PASS=", sec), sec),
+        (_join("export MYSQL_P", "WD=", sec), sec),
+        (_join("export PW=", sec), sec),
+        (_join("export DB_P", "W=", sec), sec),
+        (_join("export MY_TO", "KEN=", sec), sec),
+        (_join("export DB_SE", "CRET=", sec), sec),
+        (_join("export MY_API_K", "EY=", sec), sec),
+    ]
+    for sample, secret in wave4_cases:
+        _assert_sanitized_idempotent(sample, secret)
+
+    assert _assert_sanitized_idempotent(_join("to", "ken=//[REDACTED][REDACTED] ", sec), sec) == "token=[REDACTED]"
+    assert _assert_sanitized_idempotent(_join("cu", "rl -u [REDACTED] ", sec, " https://example.com"), sec) == _join(
+        "cu", "rl -u [REDACTED] https://example.com"
+    )
+    assert _assert_sanitized_idempotent(_join("cu", "rl -u alice:", sec, " (https://example.com/p)"), sec) == _join(
+        "cu", "rl -u [REDACTED] (https://example.com/p)"
+    )
+    assert _assert_sanitized_idempotent(_join("cu", "rl -u alice:", sec, " [https://example.com/p]"), sec) == _join(
+        "cu", "rl -u [REDACTED] [https://example.com/p]"
+    )
+    for kept in (
+        "https://[REDACTED]@example.com/p",
+        "[REDACTED]@example.com",
+        "https://[REDACTED]@/path",
+        "[REDACTED]@/path",
+        "https://example.com alice@example.com",
+        "https://example.com/p alice@example.com",
+        "https://localhost alice@example.com",
+        "https:// @example.com",
+        "token=[]",
+        "token=[[]]",
+        "https://example.com/path?k=v&bypass=1&key_id=abc&token_count=3",
+    ):
+        assert san(kept) == kept and san(san(kept)) == kept
+
     # Explicit header/param/CLI bearer contexts still redact prose words
     for raw in (
         f"Authorization: {bearer} of",
@@ -1205,8 +1293,12 @@ def test_sanitizer_linear_time_probes_under_60ms() -> None:
         "eq_dbl_open_50k_at": "x=//" * 12_500 + "@",
         "nested_uri_bomb": "https://" * 4_000 + _join("u", ":", "p", "@") + "example.com",
         "https_ats_sp_8k": "https://" + "a@ " * 8_000,
+        "https_ats_sp_50k": "https://" + "a@ " * 16_666,
+        "https_a_sp_50k_at": "https://" + "a " * 16_666 + "@example.com",
         "open_brack_50k": "[" * 50_000,
         "open_brack_red_50k": "[" * 25_000 + "REDACTED" + "]" * 25_000,
+        "tok_open_brack_50k": "token=" + "[" * 50_000,
+        "tok_lbrack_50k": "token=[" + "a" * 50_000 + "]",
         "dbl_slash_red_8k": "// [REDACTED] " * 8_000,
         "dbl_brack_red_8k": "[[REDACTED]] " * 8_000,
         "bare_at_slash_10k": "a@/" * 10_000,
@@ -1219,6 +1311,9 @@ def test_sanitizer_linear_time_probes_under_60ms() -> None:
         "enc2_bare_creds_10k": "a%253Ab/c " * 10_000 + "%2540x",
         "enc2_https_rep_2k": "https://a%253Ab%2540" * 2_000,
         "enc2_slash_50k": "https:///" + "/" * 50_000 + "a@host",
+        "pct_mixed_4166": "https://" + "%252f%2540" * 4_166 + "example.com",
+        "pct_mixed_5k_trailing": "https://" + "%252f%2540" * 5_000 + "example.com@/",
+        "pct_mixed_5k_a_prefix": "a@/" + "%252f%2540" * 5_000 + "example.com",
     }
     san("warmup")
     for name, payload in probes.items():
