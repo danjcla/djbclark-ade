@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import unicodedata
 from urllib.parse import unquote, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -677,11 +678,48 @@ def _contains_standalone_auth(text: str) -> bool:
     return False
 
 
+def _has_scheme_rel_creds(value: str) -> bool:
+    if "//" not in value or "@" not in value:
+        return False
+    n = len(value)
+    idx = 0
+    if value.startswith("//"):
+        st = 2
+    else:
+        pos = value.find("=//", idx)
+        if pos < 0:
+            return False
+        st = pos + 3
+    while st < n:
+        end = n
+        for sep in ("?", "#", "&"):
+            sp = value.find(sep, st)
+            if 0 <= sp < end:
+                end = sp
+        auth_part = value[st:end]
+        if "@" in auth_part and (
+            _scrub_url_segment(
+                auth_part, has_scheme=True, allow_redirect=False, check_encoded=False
+            )
+            != auth_part
+        ):
+            return True
+        if end >= n:
+            break
+        pos = value.find("=//", end)
+        if pos < 0:
+            break
+        st = pos + 3
+    return False
+
+
 def _value_contains_secret_after_unquote(value: str) -> bool:
     if not value or value == _REDACTED:
         return False
     unq = _pct_unquote_bounded(value, 4) if _has_non_25_pct_hex(value) else value
     if "://" in unq and "@" in unq:
+        return True
+    if _has_scheme_rel_creds(unq):
         return True
     if "?" in unq or "#" in unq or ";" in unq:
         scrubbed = _scrub_url_segment(unq, has_scheme=False, allow_redirect=False)
@@ -695,7 +733,7 @@ def _value_contains_secret_after_unquote(value: str) -> bool:
 def _scrub_kv_stream(raw: str, *, allow_redirect: bool) -> str:
     if not raw or "=" not in raw:
         return raw
-    if not _has_query_hint(raw):
+    if not _has_query_hint(raw) and not ("//" in raw and "@" in raw):
         return raw
     parts = raw.split("&")
     changed = False
@@ -719,6 +757,14 @@ def _scrub_kv_stream(raw: str, *, allow_redirect: bool) -> str:
             changed = True
         elif allow_redirect and norm in _REDIRECT_PARAMS:
             if _value_contains_secret_after_unquote(raw_val):
+                parts[idx] = f"{raw_key}={_REDACTED}"
+                changed = True
+        elif raw_val.startswith("//") and "@" in raw_val:
+            if (
+                _value_contains_secret_after_unquote(raw_val)
+                if allow_redirect
+                else _has_scheme_rel_creds(raw_val)
+            ):
                 parts[idx] = f"{raw_key}={_REDACTED}"
                 changed = True
         elif "%" in raw_val and _has_non_25_pct_hex(raw_val):
@@ -1402,10 +1448,12 @@ def _validate_timeout(timeout: int | float, *, max_timeout: float = _MAX_TIMEOUT
     return value
 
 
+_DISALLOWED_CTRL_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
 def _validate_has_no_ctrl(value: str, label: str) -> None:
     for ch in value:
-        code = ord(ch)
-        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F or 0xD800 <= code <= 0xDFFF:
+        if unicodedata.category(ch) in _DISALLOWED_CTRL_CATEGORIES:
             raise CommandError(f"invalid {label}")
 
 

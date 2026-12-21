@@ -926,7 +926,21 @@ def test_env_validation_and_home_fallback(monkeypatch):
     assert pools._validated_home().is_absolute()
 
     # Present-invalid HOME fails closed (dict replacement preserves StrSub and NUL).
-    for bad in ("", _StrSub("/tmp/home"), "relative/home", "/tmp/../home", "/tmp/a\nb", "/tmp/a\x00b"):
+    for bad in (
+        "",
+        _StrSub("/tmp/home"),
+        "relative/home",
+        "/tmp/../home",
+        "/tmp/a\nb",
+        "/tmp/a\x00b",
+        "/tmp/a\x85b",
+        "/tmp/a\ud800b",
+        "/tmp/a\u202eb",
+        "/tmp/a\ufeffb",
+        "/tmp/a\u2028b",
+        "/tmp/a\u2029b",
+        "/tmp/a\u200bb",
+    ):
         monkeypatch.setattr(pools.os, "environ", {"HOME": bad})
         with pytest.raises(pools.CommandError):
             pools._validated_home()
@@ -940,7 +954,7 @@ def test_env_validation_and_home_fallback(monkeypatch):
     assert pools._validated_env_binary("ADE_CI_POOLS_GH", "gh") == "gh"
     monkeypatch.setattr(pools.os, "environ", {"ADE_CI_POOLS_GH": "/usr/bin/gh"})
     assert pools._validated_env_binary("ADE_CI_POOLS_GH", "gh") == "/usr/bin/gh"
-    for bad in ("", _StrSub("gh"), "rel/gh", "/tmp/../gh", "-x", "gh\n", ".", ".."):
+    for bad in ("", _StrSub("gh"), "rel/gh", "/tmp/../gh", "-x", "gh\n", "gh\u202e", "gh\u200b", ".", ".."):
         monkeypatch.setattr(pools.os, "environ", {"ADE_CI_POOLS_GH": bad})
         with pytest.raises(pools.CommandError):
             pools._validated_env_binary("ADE_CI_POOLS_GH", "gh")
@@ -1179,6 +1193,37 @@ def test_sanitizer_46_secret_22_ansi_7_preservation_and_idempotency():
     assert as_tok not in s(f"key {as_tok}")
     assert gh_tok not in s(f"tok {gh_tok}")
     assert pat_tok not in s(f"tok {pat_tok}")
+
+    scheme_rel_probes = [
+        (_join("https", "://", "a.example.test/r?x=", "//", "u:", "TOK48", "@", "evil.example.test/p"), "TOK48"),
+        (_join("?next=", "//", "u:", "TOK49", "@", "evil.example.test/p"), "TOK49"),
+        (_join("?x=", "//", "u:", "TOK50", "@", "evil.example.test/p"), "TOK50"),
+        (_join("https", "://", "a.example.test/r?x=", "//", "u:", "TOK51", "@", "evil/p"), "TOK51"),
+        (_join("https", "://", "a.example.test/r?x=", "%2F%2F", "u%3A", "TOK52", "%40", "evil.example.test%2Fp"), "TOK52"),
+        (_join("https", "://", "a.example.test/r?x=", "//", "u:", "TOK53", "%40", "evil.example.test/p"), "TOK53"),
+        (_join("https", "://", "a.example.test/r?x=", "%252F%252F", "u%253A", "TOK54", "%2540", "evil.example.test%252Fp"), "TOK54"),
+        (_join("https", "://", "a.example.test/r?x=", "//", "u:", "TOK55", "@", "evil.example.test/p&page=2"), "TOK55"),
+        (_join("https", "://", "a.example.test/r#x=", "//", "u:", "TOK56", "@", "evil.example.test/p"), "TOK56"),
+        (_join("https", "://", "a.example.test/r%3Fx%3D", "//", "u:", "TOK57", "@", "evil.example.test/p"), "TOK57"),
+        (_join("https", "://", "a.example.test/r?x=", "//", "example.test/p?redirect=", "//", "u:", "TOK58", "@", "evil.example.test/q"), "TOK58"),
+        (_join("https", "://", "a.example.test/r?x=", "//", "TOK59", "@", "evil.example.test/p"), "TOK59"),
+    ]
+    for raw, banned in scheme_rel_probes:
+        out = s(raw)
+        idem = s(out)
+        assert banned not in out, f"leak in {raw!r} -> {out!r}"
+        assert idem == out, f"not idempotent: {out!r} vs {idem!r}"
+        assert "]]" not in idem or "]]" in raw
+    assert s(_join("https", "://", "a.example.test/r?x=", "//", "u:", "TOK55", "@", "evil.example.test/p&page=2")).endswith("&page=2")
+    nested_sec = _join("?x=", "//", "a?x=//" * 1500, "u:", "TOK60", "@", "evil.example.test/")
+    nested_out = s(nested_sec)
+    assert "TOK60" not in nested_out and s(nested_out) == nested_out
+    for raw_keep in (
+        _join("https", "://", "a.example.test/r?x=", "//", "example.test/@alice/repo"),
+        _join("https", "://", "a.example.test/r?x=", "//", "[::1]:8080/@alice/repo"),
+        _join("https", "://", "a.example.test/r?email=alice", "@", "example.test"),
+    ):
+        assert s(raw_keep) == raw_keep
 
     ansi_probes = [
         ("\x1b[31mhi\x1b[0m", "hi"),
