@@ -213,6 +213,37 @@ class FlockContractAndValidationTests(unittest.TestCase):
             r_long = self._run(["--state-dir", long_path, "--", sys.executable, "-c", "pass"])
             self.assertEqual(r_long.returncode, 2)
 
+    def test_validate_home_and_control_char_edge_cases(self) -> None:
+        # Reject lone surrogates and Unicode Cf/Zl/Zp bidi/format chars.
+        for bad in ("\x00", "\x1b", "\x1f", "\x7f", "\x85", "\ud800", "\udfff", "\u200b", "\u202e", "\u2066", "\ufeff", "\u2028", "\u2029"):
+            self.assertTrue(MOD._has_control_char(f"a{bad}b"), f"missed {ord(bad):#x}")
+        self.assertFalse(MOD._has_control_char("/tmp/caf\u00e9/state"))
+
+        # Multi-byte UTF-8 HOME within char limit but exceeding MAX_HOME_LEN bytes.
+        utf8_home = "/" + ("\u00e9" * (MOD.MAX_HOME_LEN // 2 + 20))
+        self.assertLessEqual(len(utf8_home), MOD.MAX_HOME_LEN)
+        self.assertGreater(len(utf8_home.encode("utf-8")), MOD.MAX_HOME_LEN)
+        with mock.patch.dict(os.environ, {"HOME": utf8_home}):
+            with mock.patch.object(sys, "stderr", new_callable=_CaptureStream) as buf:
+                self.assertFalse(MOD._validate_home_env())
+                self.assertIn("invalid HOME", buf.getvalue())
+
+        # Control/bidi chars in HOME must be rejected.
+        for bad_home in ("/tmp/a\nb", "/tmp/a\x1b[31mb", "/tmp/a\u202eb", "/tmp/a\u2028b", "/tmp/a\u2029b"):
+            with mock.patch.dict(os.environ, {"HOME": bad_home}):
+                with mock.patch.object(sys, "stderr", new_callable=_CaptureStream) as buf:
+                    self.assertFalse(MOD._validate_home_env(), f"accepted {bad_home!r}")
+                    self.assertIn("invalid HOME", buf.getvalue())
+
+        # Lone surrogate HOME (e.g., via POSIX surrogateescape) must be rejected.
+        with mock.patch.object(os, "environ", {"HOME": "/tmp/a\ud800b"}):
+            with mock.patch.object(sys, "stderr", new_callable=_CaptureStream) as buf:
+                self.assertFalse(MOD._validate_home_env())
+                self.assertIn("invalid HOME", buf.getvalue())
+
+        with mock.patch.dict(os.environ, {"HOME": "/tmp/caf\u00e9"}):
+            self.assertTrue(MOD._validate_home_env())
+
     def test_handles_flock_timeout_oserror_and_execv_oserror_without_leaking(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state"
@@ -469,17 +500,110 @@ class DiagnosticSanitizerTests(unittest.TestCase):
         for p in prefixes:
             self._check_idem_and_clean(f"val {p} end", [p], ["val [REDACTED] end"])
 
+    def test_redacts_wave2_core_extra_and_idempotency_regressions(self) -> None:
+        sec = _join("Zx9", "Qp7", "Mn4", "Kb2")
+        der80 = _join(
+            "MIIEv",
+            "QIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC",
+            "1234567890abcdef1234567890AA",
+        )
+        der_migh = _join(
+            "MIGH",
+            "AgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg",
+            "1234567890",
+        )
+        der_ed = _join("MC4C", "AQAwBQYDK2VwBCIEI", "1234567890abcdef1234567890abcdef")
+        cases = [
+            # Core leaks
+            (_join("pass", "word: ", sec), [sec], ["password: [REDACTED]"]),
+            (_join("pass", 'word: "', sec, '"'), [sec], ['"[REDACTED]"']),
+            (_join("key=", der80), [der80], ["key=[REDACTED]"]),
+            (der80, [der80], ["[REDACTED]"]),
+            (_join("key=", der_migh), [der_migh], ["[REDACTED]"]),
+            (_join("key=", der_ed), [der_ed], ["[REDACTED]"]),
+            # Extra userinfo / smuggling leaks
+            (_join("[REDACTED] ", sec, "@/"), [sec], ["[REDACTED]"]),
+            (_join("[REDACTED] @/", sec), [sec], ["[REDACTED]"]),
+            (_join("[REDACTED] ", sec, " @/path"), [sec], ["[REDACTED]"]),
+            (_join("ht", "tps://[REDACTED]/", sec, "@example.com"), [sec], ["[REDACTED]"]),
+            (_join("[REDACTED]/", sec, "@example.com"), [sec], ["[REDACTED]"]),
+            (_join("ht", "tps://[REDACTED]%2f", sec, "%40example.com"), [sec], ["[REDACTED]"]),
+            (_join("ht", "tps://[REDACTED]%252f", sec, "%2540example.com"), [sec], ["[REDACTED]"]),
+            (_join("alice/", sec, "@example.com"), [sec], ["[REDACTED]@example.com"]),
+            (_join("alice%2f", sec, "%40example.com"), [sec], ["[REDACTED]%40example.com"]),
+            (_join("ht", "tps://", sec, "/@example.com"), [sec], ["[REDACTED]"]),
+            (_join("ht", "tps://", sec, "@/path"), [sec], ["[REDACTED]"]),
+            (_join("ht", "tps://", sec, "%2f%40example.com"), [sec], ["[REDACTED]"]),
+            (_join("ht", "tps://", sec, "%252f%2540example.com"), [sec], ["[REDACTED]"]),
+            (_join(sec, "/@example.com"), [sec], ["[REDACTED]/@example.com"]),
+            (_join(sec, "@/path"), [sec], ["[REDACTED]@/path"]),
+            (_join(sec, "%2f%40example.com"), [sec], ["[REDACTED]%2f%40example.com"]),
+            (_join("[REDACTED]@", sec), [sec], ["[REDACTED]@[REDACTED]"]),
+            (_join("ht", "tps://[REDACTED]@", sec, "/path"), [sec], ["https://[REDACTED]@[REDACTED]/path"]),
+            (_join("ht", "tps:// ", sec, "@example.com"), [sec], ["[REDACTED]@example.com"]),
+            (_join("ht", "tps:// alice: ", sec, "@example.com"), [sec], ["[REDACTED]@example.com"]),
+            # Adjacent REDACTED / double-slash / double-open-bracket / Digest
+            (_join("to", "ken=//[REDACTED][REDACTED] ", sec), [sec], ["token=[REDACTED]"]),
+            (_join("to", "ken=// [REDACTED] [REDACTED] ", sec), [sec], ["token=[REDACTED]"]),
+            (_join("to", "ken=[REDACTED]// ", sec), [sec], ["token=[REDACTED]"]),
+            (_join("//to", "ken=[REDACTED] ", sec), [sec], ["//token=[REDACTED]"]),
+            (
+                _join('--header "Authorization: Bear', "er //[REDACTED][REDACTED] ", sec, '"'),
+                [sec],
+                ['Bearer [REDACTED]"'],
+            ),
+            (_join("Dig", "est [[REDACTED]] ", sec), [sec], ["Digest [REDACTED]"]),
+            (_join("Dig", 'est [[REDACTED]], response="', sec, '"'), [sec], ["Digest [REDACTED]"]),
+            (_join("Dig", "est: [[REDACTED]] ", sec), [sec], ["Digest: [REDACTED]"]),
+            (_join("Dig", "est [[", sec, "]]"), [sec], ["Digest [REDACTED]"]),
+            (_join("to", "ken: ", sec), [sec], ["token: [REDACTED]"]),
+            (_join("to", "ken%3a ", sec), [sec], ["[REDACTED]"]),
+            (_join("to", "ken:[[REDACTED]] ", sec), [sec], ["token:[REDACTED]"]),
+            (_join("to", "ken:[[REDACTED]]", sec), [sec], ["token:[REDACTED]"]),
+            (_join("to", "ken:[[", sec, "]]"), [sec], ["token:[REDACTED]"]),
+            (_join("to", "ken=[REDACTED]]"), [], ["token=[REDACTED]"]),
+            # Escaped JSON, CLI -u quoted/spaced, shell exports, OVH headers
+            (_join('{\\"to', 'ken\\": \\"', sec, '\\"}'), [sec], ["[REDACTED]"]),
+            (_join('{\\"pass', 'word\\": \\"', sec, '\\"}'), [sec], ["[REDACTED]"]),
+            (_join('{\\\\"to', 'ken\\\\": \\\\"', sec, '\\\\"}'), [sec], ["[REDACTED]"]),
+            (_join("cu", "rl -u ", "[REDACTED] ", sec, " ht", "tps://example.com"), [sec], [_join("cu", "rl -u [REDACTED] ht", "tps://example.com")]),
+            (_join("cu", 'rl -u ', '"ali', 'ce:', sec, '" ht', "tps://example.com"), [sec], [_join("cu", 'rl -u "[REDACTED]" ht', "tps://example.com")]),
+            (_join("cu", "rl -u ", "ali", 'ce:"', sec, '" ht', "tps://example.com"), [sec], ["https://example.com"]),
+            (_join("cu", "rl -u ", "ali", "ce: ", sec, " ht", "tps://example.com"), [sec], [_join("cu", "rl -u [REDACTED] ht", "tps://example.com")]),
+            (_join("export DB_PASS", "WORD=", sec), [sec], ["[REDACTED]"]),
+            (_join("export MY_PASS", 'WORD="', sec, '"'), [sec], ['"[REDACTED]"']),
+            (_join("export API_TO", "KEN=", sec), [sec], ["[REDACTED]"]),
+            (_join("export MY_TO", 'KEN="', sec, '"'), [sec], ['"[REDACTED]"']),
+            (_join("X-Ovh-Application: ", sec), [sec], ["[REDACTED]"]),
+            (_join("X-Ovh-Consumer: ", sec), [sec], ["[REDACTED]"]),
+            (_join("X-Ovh-Signature: ", sec), [sec], ["[REDACTED]"]),
+            # CRLF and trailing punctuation idempotency
+            (_join("ok Authorization: Bear", "er ", sec, "\r\nend"), [sec], ["ok Authorization: Bearer [REDACTED] end"]),
+            (_join("ht", "tps://example.com/?to", "ken=", sec, ". next"), [sec], [". next"]),
+        ]
+        for raw, forb, exp in cases:
+            self._check_idem_and_clean(raw, forb, exp)
+
     def test_preserves_benign_urls_cli_and_prose(self) -> None:
         benign = [
             _join("ht", "tps://example.com/docs/guide?page=2&sort=asc"),
             _join("ht", "tps://example.com/@alice/post"),
             _join("ht", "tps://example.com:8080/@alice"),
+            _join("ht", "tps://localhost:8080/@alice"),
             _join("ht", "tps://registry.npmjs.org/@scope/pkg"),
+            _join("ht", "tps://example.com/path/bob@example.com"),
+            _join("ht", "tps://[REDACTED]@example.com/api"),
             "Contact alice@example.com for details",
             _join("mail", "to:alice@example.com"),
             "git@github.com:org/repo.git",
             "ade_coord_flock_exec --state-dir /var/tmp/state -- /usr/bin/node daemon.js",
             _join("curl -sS -H 'Accept: application/json' -X POST ", "ht", "tps://api.example.com/v1/items"),
+            _join("curl -u ", "ht", "tps://example.com/api"),
+            _join("curl -u [REDACTED] -X POST ", "ht", "tps://example.com/api"),
+            "the bearer of good news arrived",
+            "rate limit token bucket",
+            "rate limit token exceeded",
+            "rate limit token exhausted",
             "Token expired while contacting server",
             "Basic auth failed with status 401",
             "Digest the logs carefully",
@@ -497,12 +621,18 @@ class DiagnosticSanitizerTests(unittest.TestCase):
             "a:b" * 30000,
             _join("ht", "tps://", "a:b/" * 15000),
             _join("ht", "tps://", "a@" * 20000),
+            _join("ht", "tps://", "@ " * 25000, "example.com"),
             _join("\x1b]", "\x1b" * 40000),
             _join("-----BE", "GIN PRI", "VATE KEY----- ") * 1000,
             _join("Bear", "er ", "[REDACTED] " * 10000),
             _join("to", "ken=//", " [REDACTED]" * 10000),
             _join("Dig", "est ", 'a="1", ' * 10000),
-            _join("%3A%2F%40" * 10000),
+            _join("%3A%2F%40" * 5555),
+            _join("%2540" * 10000),
+            _join("ht", "tps://", "%252f%2540" * 5000, "example.com"),
+            _join("to", "ken:[" * 7142),
+            "a=1&" * 25000,
+            "a:" * 25000,
             _join("a" * 80000),
         ]
         for payload in payloads:
