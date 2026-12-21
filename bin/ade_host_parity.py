@@ -74,6 +74,11 @@ _PEM_BEGIN = _join("-----", "BEGIN ")
 _PEM_END = _join("-----", "END ")
 _HDR_AUTH = _join("Author", "ization")
 _HDR_PROXY_AUTH = _join("Proxy-", "Author", "ization")
+_HDR_COOKIE = _join("Cook", "ie")
+_HDR_SET_COOKIE = _join("Set-", "Cook", "ie")
+_HDR_X_API_KEY = _join("X-", "API-", "Key")
+_HDR_X_AUTH_TOKEN = _join("X-", "Auth-", "Token")
+_SLACK_HOOK_MARKER = _join("hooks.", "slack.", "com", "/", "serv", "ices", "/")
 _MULTI_PART_AUTH_SCHEMES = frozenset({
     _join("dig", "est"),
     _join("ha", "wk"),
@@ -119,12 +124,22 @@ _JSON_WS_SKIP_RE = re.compile(r"[ \t\r\n]+")
 _JSON_DIGITS_RE = re.compile(r"[0-9]+")
 _AUTH_HDR_RE = re.compile(
     r'(?<![A-Za-z0-9_-])(?:\\{0,3}["\'])?(?:'
-    + _HDR_PROXY_AUTH
-    + "|"
-    + _HDR_AUTH
+    + "|".join((_HDR_PROXY_AUTH, _HDR_AUTH, _HDR_SET_COOKIE, _HDR_COOKIE, _HDR_X_API_KEY, _HDR_X_AUTH_TOKEN))
     + r')(?:\\{0,3}["\'])?[ \t]*:[ \t]*',
     re.IGNORECASE,
 )
+_BARE_AUTH_SCHEME_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    + "|".join(sorted(_TOKEN_AUTH_SCHEMES))
+    + r")[ \t]*",
+    re.IGNORECASE,
+)
+_SLACK_HOOK_RE = re.compile(
+    r"(?<![A-Za-z0-9.-])" + re.escape(_SLACK_HOOK_MARKER),
+    re.IGNORECASE,
+)
+_SLACK_HOOK_TAIL_RE = re.compile(r"[^ \t\n\r\"'<>(),;\\]+")
+_COOKIE_SKIP_RE = re.compile(r'[^\[\]}\)\r\\,"\']+')
 _RUN_SPLIT_RE = re.compile(r"([ \t\n\r\"'<>()]+)")
 _SCHEME_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,31}://")
 _CTRL_OR_ESC_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
@@ -320,6 +335,10 @@ def _safe_home(env: dict[str, str] | None = None) -> Path:
     """Return a validated HOME directory; absent falls back to passwd, invalid fails closed."""
     env_map = os.environ if env is None else env
     if "HOME" in env_map:
+        if env is not None:
+            for key in env_map:
+                if key == "HOME" and not _is_str(key):
+                    raise ValueError("HOME key must be an exact str")
         return Path(_validate_path_str(env_map["HOME"], "HOME", require_absolute=True))
     fallback = pwd.getpwuid(os.getuid()).pw_dir
     return Path(_validate_path_str(fallback, "passwd home", require_absolute=True))
@@ -719,6 +738,7 @@ def _consume_after_redacted(
     prefix_quoted: bool,
     prefix_open_brack: int = 0,
     seg_brack: int = 0,
+    stop_before_closing_quote: bool = False,
 ) -> int:
     """Consume trailing tokens smuggled after a [REDACTED] token on an auth header line."""
     j, seg_brack, stop = _consume_tail_with_rbrackets(
@@ -728,6 +748,7 @@ def _consume_after_redacted(
     if stop:
         return last_end
     while j < line_end:
+        ws = j
         wm = _AUTH_WS_RE.match(text, j, line_end)
         if wm is not None:
             j = wm.end()
@@ -752,8 +773,17 @@ def _consume_after_redacted(
                         j = k
                         continue
             return last_end
-        if ch in ("A", "a", "P", "p", '"', "'", "\\") and _AUTH_HDR_RE.match(text, j, line_end) is not None:
+        if (
+            ch in ("A", "a", "P", "p", "C", "c", "S", "s", "X", "x", '"', "'", "\\")
+            and _AUTH_HDR_RE.match(text, j, line_end) is not None
+        ):
             return last_end
+        if stop_before_closing_quote and j == ws:
+            qd_close = _match_quote_delim(text, j, line_end)
+            if qd_close is not None:
+                after_q = j + qd_close[1]
+                if after_q >= line_end or text[after_q] in (",", ";", "}", "]", ")"):
+                    return last_end
         qd = _match_quote_delim(text, j, line_end)
         if qd is not None:
             q_end = _consume_quoted(text, j, line_end, esc_bs=qd[0])
@@ -1002,10 +1032,91 @@ def _consume_auth_value(
     return ws
 
 
+def _consume_cookie_value(
+    text: str,
+    start: int,
+    line_end: int,
+    *,
+    prefix_quoted: bool,
+    prefix_open_brack: int = 0,
+) -> int:
+    """Consume a Cookie / Set-Cookie header value (incl. ';' and Expires ',' parts) in O(N)."""
+    j = start
+    seg_brack = 0
+    red_len = len(_REDACTED)
+    while j < line_end:
+        m = _COOKIE_SKIP_RE.match(text, j, line_end)
+        if m is not None:
+            j = m.end()
+            if j >= line_end:
+                return line_end
+        ch = text[j]
+        if ch == "[" and text.startswith(_REDACTED, j, line_end):
+            j += red_len
+            continue
+        if ch == "[":
+            seg_brack += 1
+            j += 1
+            continue
+        if ch == "]":
+            if seg_brack > 0:
+                seg_brack -= 1
+                j += 1
+                continue
+            new_j, stop = _consume_extra_rbrackets(text, j, line_end, prefix_open_brack)
+            if stop:
+                return new_j
+            if new_j > j:
+                j = new_j
+                continue
+            return j
+        if ch in ("}", ")", "\r"):
+            return j
+        if ch == "\\" and j + 1 < line_end and text[j + 1] in ("n", "r"):
+            return j
+        if prefix_quoted:
+            if ch == ",":
+                k = j + 1
+                km = _AUTH_WS_RE.match(text, k, line_end)
+                if km is not None:
+                    k = km.end()
+                qd_next = _match_quote_delim(text, k, line_end)
+                if qd_next is not None:
+                    q_end = _consume_quoted(text, k, line_end, esc_bs=qd_next[0])
+                    if _is_followed_by_colon(text, q_end, line_end):
+                        return j
+                    j = q_end
+                    continue
+                j += 1
+                continue
+            qd = _match_quote_delim(text, j, line_end)
+            if qd is not None:
+                q_end = _consume_quoted(text, j, line_end, esc_bs=qd[0])
+                if _is_followed_by_colon(text, q_end, line_end):
+                    ret = j
+                    while ret > start and text[ret - 1] in (" ", "\t"):
+                        ret -= 1
+                    return ret
+                j = q_end
+                continue
+        if ch == "\\" and j + 1 < line_end:
+            j += 2
+            continue
+        j += 1
+    return j
+
+
 def _scrub_auth_headers(text: str) -> str:
-    """O(N) monotonic scrubber for Authorization / Proxy-Authorization headers."""
-    if _HDR_AUTH.lower() not in text.lower():
+    """O(N) monotonic scrubber for Authorization, Proxy-Authorization, Cookie, Set-Cookie, and API-key headers."""
+    text_low = text.lower()
+    if (
+        _HDR_AUTH.lower() not in text_low
+        and _HDR_COOKIE.lower() not in text_low
+        and _HDR_X_API_KEY.lower() not in text_low
+        and _HDR_X_AUTH_TOKEN.lower() not in text_low
+    ):
         return text
+    cookie_low = _HDR_COOKIE.lower()
     n = len(text)
     out: list[str] = []
     pos = 0
@@ -1058,13 +1169,22 @@ def _scrub_auth_headers(text: str) -> str:
             bracket_scan = val_end
             changed = True
             continue
-        val_end = _consume_auth_value(
-            text,
-            val_start,
-            cached_line_end,
-            prefix_quoted=prefix_quoted,
-            prefix_open_brack=open_brack,
-        )
+        if cookie_low in prefix.lower():
+            val_end = _consume_cookie_value(
+                text,
+                val_start,
+                cached_line_end,
+                prefix_quoted=prefix_quoted,
+                prefix_open_brack=open_brack,
+            )
+        else:
+            val_end = _consume_auth_value(
+                text,
+                val_start,
+                cached_line_end,
+                prefix_quoted=prefix_quoted,
+                prefix_open_brack=open_brack,
+            )
         if val_end - val_start == red_len and text.startswith(_REDACTED, val_start, cached_line_end):
             bracket_scan = val_end
             continue
@@ -1079,6 +1199,122 @@ def _scrub_auth_headers(text: str) -> str:
     return "".join(out)
 
 
+def _scrub_bare_auth_redacted(text: str) -> str:
+    """O(N) monotonic scrubber for bare ``Bearer/Basic/... [REDACTED] <tok>`` smuggling."""
+    if _REDACTED not in text:
+        return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    changed = False
+    cached_line_end = -1
+    bracket_scan = 0
+    open_brack = 0
+    red_len = len(_REDACTED)
+    for match in _BARE_AUTH_SCHEME_RE.finditer(text):
+        m_start = match.start()
+        if m_start < pos:
+            continue
+        val_start = match.end()
+        if val_start >= n:
+            break
+        if m_start > bracket_scan:
+            last_nl = text.rfind("\n", bracket_scan, m_start)
+            if last_nl != -1:
+                bracket_scan = last_nl + 1
+                open_brack = 0
+            open_brack = _update_open_brackets(text, bracket_scan, m_start, open_brack)
+            bracket_scan = m_start
+        if val_start > cached_line_end:
+            nl = text.find("\n", val_start)
+            cached_line_end = n if nl == -1 else nl
+        qd = _match_quote_delim(text, val_start, cached_line_end)
+        if qd is not None:
+            esc_bs, delim_len = qd
+            q_delim = text[val_start : val_start + delim_len]
+            q_end = _consume_quoted(text, val_start, cached_line_end, esc_bs=esc_bs)
+            expected_red = q_delim + _REDACTED + q_delim
+            if text[val_start:q_end] != expected_red:
+                continue
+            repl = expected_red if esc_bs > 0 else _REDACTED
+            val_end = (
+                _consume_after_redacted(
+                    text,
+                    q_end,
+                    cached_line_end,
+                    prefix_quoted=(esc_bs > 0),
+                    prefix_open_brack=open_brack,
+                    stop_before_closing_quote=True,
+                )
+                if q_end < cached_line_end
+                else q_end
+            )
+            if esc_bs > 0 and val_end == q_end:
+                bracket_scan = val_end
+                continue
+            out.append(text[pos:val_start])
+            out.append(repl)
+            pos = val_end
+            bracket_scan = val_end
+            changed = True
+            continue
+        tail_red = _tail_starts_redacted(text, val_start, cached_line_end)
+        if tail_red is None:
+            continue
+        red_end, extra_brack = tail_red
+        val_end = _consume_after_redacted(
+            text,
+            red_end,
+            cached_line_end,
+            prefix_quoted=False,
+            prefix_open_brack=open_brack,
+            seg_brack=extra_brack,
+            stop_before_closing_quote=True,
+        )
+        if extra_brack == 0 and val_end - val_start == red_len and text.startswith(_REDACTED, val_start, cached_line_end):
+            bracket_scan = val_end
+            continue
+        out.append(text[pos:val_start])
+        out.append(_REDACTED)
+        pos = val_end
+        bracket_scan = val_end
+        changed = True
+    if not changed:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _scrub_slack_hooks(text: str) -> str:
+    """O(N) idempotent scrubber for Slack incoming webhook URLs."""
+    if _SLACK_HOOK_MARKER not in text.lower():
+        return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    changed = False
+    for match in _SLACK_HOOK_RE.finditer(text):
+        val_start = match.end()
+        if match.start() < pos or val_start >= n:
+            continue
+        tm = _SLACK_HOOK_TAIL_RE.match(text, val_start, n)
+        if tm is None:
+            continue
+        raw_val = text[val_start : tm.end()]
+        core_val, trailing = _strip_trailing_punct(raw_val)
+        if not core_val or core_val == _REDACTED:
+            continue
+        out.append(text[pos:val_start])
+        out.append(_REDACTED)
+        out.append(trailing)
+        pos = tm.end()
+        changed = True
+    if not changed:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _strip_trailing_punct(val: str) -> tuple[str, str]:
     end = len(val)
     while end > 0 and val[end - 1] in (",", ";", "]", "}"):
@@ -1086,24 +1322,40 @@ def _strip_trailing_punct(val: str) -> tuple[str, str]:
         if val[end - 1] == "]" and val[:end].endswith(_REDACTED):
             break
         end -= 1
-    return val[:end], val[end:]
+    core = val[:end]
+    trailing = val[end:]
+    if (
+        core.startswith("[[")
+        and core.endswith(_REDACTED)
+        and trailing.startswith("]")
+        and core.lstrip("[") == _REDACTED[1:]
+    ):
+        extra_l = len(core) - len(_REDACTED)
+        r = 0
+        while r < extra_l and r < len(trailing) and trailing[r] == "]":
+            r += 1
+        if r > 0:
+            return core, trailing[r:]
+    return core, trailing
 
 
 def _is_bare_key_char(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch in "._%-")
 
 
-def _scrub_bare_eq_dbl_slash(seg: str) -> str:
-    """Scrub bare ``<sensitive_key>=//<val>`` segments without scheme/query markers in O(N)."""
-    if "=//" not in seg:
+def _scrub_bare_sensitive_eq(seg: str) -> str:
+    """Scrub bare ``<sensitive_key>=<val>`` segments (incl. ``=//``, ``%5f``, ``[[REDACTED]]``) in O(N)."""
+    if "=" not in seg:
         return seg
     n = len(seg)
     out: list[str] = []
     pos = 0
     search = 0
     min_key_start = 0
+    next_amp = -2 if "&" in seg else -1
+    next_semi = -2 if ";" in seg else -1
     while search < n:
-        eq = seg.find("=//", search)
+        eq = seg.find("=", search)
         if eq == -1:
             break
         k = eq
@@ -1111,17 +1363,25 @@ def _scrub_bare_eq_dbl_slash(seg: str) -> str:
             k -= 1
         key = seg[k:eq]
         if not key or not _is_sensitive_param(key):
-            search = eq + 3
+            search = eq + 1
             min_key_start = search
             continue
         val_start = eq + 1
-        val_end = seg.find("&", eq + 3)
-        semi_end = seg.find(";", eq + 3)
-        if val_end == -1:
-            val_end = n if semi_end == -1 else semi_end
-        elif semi_end != -1 and semi_end < val_end:
-            val_end = semi_end
+        if next_amp != -1 and next_amp < val_start:
+            next_amp = seg.find("&", val_start)
+        if next_semi != -1 and next_semi < val_start:
+            next_semi = seg.find(";", val_start)
+        if next_amp == -1:
+            val_end = n if next_semi == -1 else next_semi
+        elif next_semi != -1 and next_semi < next_amp:
+            val_end = next_semi
+        else:
+            val_end = next_amp
         raw_val = seg[val_start:val_end]
+        if not raw_val:
+            search = val_end
+            min_key_start = val_end
+            continue
         core_val, trailing = _strip_trailing_punct(raw_val)
         if core_val != _REDACTED:
             out.append(seg[pos:val_start])
@@ -1180,9 +1440,9 @@ def _scrub_matrix_params(path_part: str) -> str:
     if "=" not in path_part:
         return path_part
     if ";" not in path_part:
-        return _scrub_bare_eq_dbl_slash(path_part) if "=//" in path_part else path_part
+        return _scrub_bare_sensitive_eq(path_part)
     segs = path_part.split(";")
-    first = _scrub_bare_eq_dbl_slash(segs[0]) if "=//" in segs[0] else segs[0]
+    first = _scrub_bare_sensitive_eq(segs[0]) if "=" in segs[0] else segs[0]
     out = [first]
     changed = first != segs[0]
     for seg in segs[1:]:
@@ -1491,9 +1751,11 @@ def _scrub_url_chunk(chunk: str) -> str:
 
 
 def _scrub_run_plain(run: str) -> str:
+    if _SLACK_HOOK_MARKER in run.lower():
+        run = _scrub_slack_hooks(run)
     if "://" not in run:
         if "=//" not in run and "@" not in run and ";" not in run and "?" not in run and "#" not in run:
-            return run
+            return _scrub_bare_sensitive_eq(run) if "=" in run else run
         return _scrub_url_chunk(run)
     parts: list[str] = []
     prev = 0
@@ -1520,7 +1782,7 @@ def _scrub_run_plain(run: str) -> str:
 def _scrub_urls_and_params(text: str) -> str:
     if (
         "://" not in text
-        and "=//" not in text
+        and "=" not in text
         and "@" not in text
         and ";" not in text
         and "?" not in text
@@ -1536,7 +1798,7 @@ def _scrub_urls_and_params(text: str) -> str:
             continue
         if (
             "://" not in run
-            and "=//" not in run
+            and "=" not in run
             and "@" not in run
             and ";" not in run
             and "?" not in run
@@ -1558,11 +1820,13 @@ def _scrub_urls_and_params(text: str) -> str:
 
 
 def _scrub_secrets(text: str) -> str:
-    """O(N) idempotent secret scrubber for PEM, auth headers, URLs, matrix params, and bare ?/#."""
+    """O(N) idempotent secret scrubber for PEM, auth/cookie/key headers, bare auth, hooks, URLs, and params."""
     if not text:
         return text
     cur = _scrub_pem_blocks(text)
     cur = _scrub_auth_headers(cur)
+    cur = _scrub_bare_auth_redacted(cur)
+    cur = _scrub_slack_hooks(cur)
     cur = _scrub_urls_and_params(cur)
     return cur
 

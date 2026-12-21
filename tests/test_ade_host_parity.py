@@ -1052,6 +1052,8 @@ def test_safe_home_and_env_dir_guards(tmp_path, monkeypatch):
     ):
         with pytest.raises(ValueError):
             parity._safe_home({"HOME": bad_home})
+    with pytest.raises(ValueError):
+        parity._safe_home({_StrSub("HOME"): str(tmp_path)})
     assert parity._safe_home({"HOME": str(tmp_path / "café")}) == tmp_path / "café"
 
     default_pi = tmp_path / ".pi" / "agent"
@@ -1565,6 +1567,154 @@ def test_sanitizer_json_escaped_bare_and_dbl_brack_auth_smuggling():
         ("auth_rbrack_50k", (_join(hdr_auth, ": ", red, "]] tok123456\n")) * 1800),
         ("auth_lbrack_50k", _join(hdr_auth, ": ", tok_bearer, " x ", "[" * 45000)),
         ("auth_arr_50k", (_join('{"', hdr_auth, '": ["tok123456"]}\n')) * 1500),
+    ):
+        t0 = time.perf_counter()
+        parity._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"benchmark {name} took {elapsed:.4f}s"
+
+
+def test_sanitizer_bare_auth_pct_brackets_headers_and_hooks():
+    sch_https = _join("ht", "tps", "://")
+    hdr_auth = _join("Author", "ization")
+    hdr_cookie = _join("Cook", "ie")
+    hdr_scookie = _join("Set-", "Cook", "ie")
+    hdr_xak = _join("X-", "API-", "Key")
+    hdr_xat = _join("X-", "Auth-", "Token")
+    tok_bearer = _join("Bear", "er")
+    tok_basic = _join("Bas", "ic")
+    tok_k = _join("tok", "en")
+    acc_pct = _join("access", "%5f", "token")
+    acc_pct_u = _join("access", "%5F", "token")
+    acc_pct_25 = _join("access", "%255f", "token")
+    acc_plain = _join("access", "_", "token")
+    slk_prefix = _join(sch_https, "hooks.", "slack.", "com", "/", "serv", "ices", "/")
+    slk_pct = _join("https%3A%2F%2F", "hooks.", "slack.", "com", "%2F", "serv", "ices", "%2F")
+    red = parity._REDACTED
+    t1 = _join("B73", "VAL", "01")
+    t2 = _join("B73", "VAL", "02")
+    eq1 = '\\"'
+
+    leak_cases = [
+        # Bare [REDACTED] auth smuggling (Bearer/Basic/tab-stripped/bracketed/quoted/JSON).
+        (_join(tok_bearer, " ", red, " ", t1), (t1,)),
+        (_join(tok_basic, " ", red, " ", t1), (t1,)),
+        (_join(tok_bearer.lower(), " ", red, " ", t1), (t1,)),
+        (_join(tok_bearer, "\t", red, "\t", t1), (t1,)),
+        (_join(tok_basic, "\t", red, "\t", t1), (t1,)),
+        (_join(tok_bearer, " ", red, " ", t1, " ", t2), (t1, t2)),
+        (_join(tok_bearer, " [", red, "] ", t1), (t1,)),
+        (_join(tok_bearer, " [[", red, "]] ", t1), (t1,)),
+        (_join(tok_bearer, " ", red, "] ", t1), (t1,)),
+        (_join(tok_bearer, " ", red, t1), (t1,)),
+        (_join(tok_bearer, " ", red, "//", t1), (t1,)),
+        (_join(tok_bearer, ' "', red, '" ', t1), (t1,)),
+        (_join(tok_bearer, " '", red, "' ", t1), (t1,)),
+        (_join(tok_bearer, " ", eq1, red, eq1, " ", t1), (t1,)),
+        (_join(tok_bearer, " ", red, ", ", tok_basic, " ", t1), (tok_basic, t1)),
+        (_join(tok_bearer, " ", red, " ", t1, " ", hdr_cookie, ": sid=", t2), (t1, t2)),
+        (_join(tok_bearer, " ", red, " ", t1, " ", hdr_xak, ": ", t2), (t1, t2)),
+        (_join('{"m": "', tok_bearer, " ", red, " ", t1, '", "ok": true}'), (t1,)),
+        (_join('{"m": "x ', tok_bearer, " ", red, " ", t1, '", "ok": true}'), (t1,)),
+        (_join('{"m": "', tok_bearer, " ", red, " ", eq1, t1, eq1, '", "ok": true}'), (t1,)),
+        (_join("{", eq1, "m", eq1, ": ", eq1, tok_bearer, " ", red, " ", t1, eq1, "}"), (t1,)),
+        # Bare percent-encoded sensitive query params.
+        (_join(acc_pct, "=", t1), (t1,)),
+        (_join(acc_pct_u, "=", t1), (t1,)),
+        (_join(acc_pct_25, "=", t1), (t1,)),
+        (_join(acc_pct, "%3D", t1), (t1,)),
+        (_join(acc_pct_25, "%253D", t1), (t1,)),
+        (_join(acc_plain, "=", t1), (t1,)),
+        (_join("foo=1&", acc_pct, "=", t1, "&page=2"), (t1,)),
+        (_join("foo=1;", acc_pct, "=", t1, ";page=2"), (t1,)),
+        (_join("(", acc_pct, "=", t1, ")"), (t1,)),
+        # token=[REDACTED]//<tok> and token=[[REDACTED]]<tok> (bare and URL forms).
+        (_join(tok_k, "=", red, "//", t1), (t1,)),
+        (_join(tok_k, "=", red, "//", t1, "&page=2"), (t1,)),
+        (_join(tok_k, "=", red, "//", t1, ";x=1"), (t1,)),
+        (_join(sch_https, "api.example.test/?", tok_k, "=", red, "//", t1), (t1,)),
+        (_join(tok_k, "=//", red, t1), (t1,)),
+        (_join(tok_k, "=[", red, "]", t1), (t1,)),
+        (_join(tok_k, "=[[", red, "]]", t1), (t1,)),
+        (_join(tok_k, "=[", red, "]", t1, ";x=1"), (t1,)),
+        (_join(tok_k, "=", red, "]", t1), (t1,)),
+        (_join(sch_https, "api.example.test/?", tok_k, "=[", red, "]", t1), (t1,)),
+        (_join("foo=1&", tok_k, "=[", red, "]", t1, "&p=2"), (t1,)),
+        (_join(tok_k, "=[", red, "]"), ()),
+        (_join(tok_k, "=[[", red, "]]"), ()),
+        (_join(sch_https, "api.example.test/?", tok_k, "=[", red, "]"), ()),
+        # Cookie, Set-Cookie, X-API-Key, X-Auth-Token headers.
+        (_join(hdr_cookie, ": sid=", t1, "; theme=dark"), (t1, "theme")),
+        (_join(hdr_cookie, ": ", red, "; sid=", t1), (t1,)),
+        (_join('{"', hdr_cookie, '": "sid=', t1, '", "ok": true}'), (t1,)),
+        (_join("{", eq1, hdr_cookie, eq1, ": ", eq1, "sid=", t1, eq1, "}"), (t1,)),
+        (_join('{"', hdr_cookie, '": ["sid=', t1, '"]}'), (t1,)),
+        (_join('{"', hdr_cookie, '": a=', t1, ', "ok": true}'), (t1,)),
+        (_join(hdr_scookie, ": sid=", t1, "; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly"), (t1, "Expires", "HttpOnly")),
+        (_join('{"', hdr_scookie, '": ["', red, '", "sid=', t1, '"]}'), (t1,)),
+        (_join(hdr_xak, ": ", t1), (t1,)),
+        (_join(hdr_xak, ": ", red, " ", t1), (t1,)),
+        (_join('{"', hdr_xak, '": "', t1, '", "ok": true}'), (t1,)),
+        (_join(hdr_xat, ": ", t1), (t1,)),
+        (_join(hdr_xat, ": ", red, " ", t1), (t1,)),
+        (_join('{"', hdr_xat, '": "', t1, '", "ok": true}'), (t1,)),
+        (_join(hdr_auth, ": ", red, " ", hdr_cookie, ": sid=", t1), (t1,)),
+        # Slack incoming webhook URLs (raw, JSON, JSON-escaped, percent-encoded, smuggling).
+        (_join(slk_prefix, "T00/B00/", t1), ("T00", "B00", t1)),
+        (_join('{"u": "', slk_prefix, "T00/B00/", t1, '"}'), ("T00", "B00", t1)),
+        (_join("{", eq1, "u", eq1, ": ", eq1, slk_prefix, "T00/B00/", t1, eq1, "}"), ("T00", "B00", t1)),
+        (_join(slk_pct, "T00%2FB00%2F", t1), ("T00", "B00", t1)),
+        (_join(slk_prefix, red, "/", t1), (t1,)),
+        (_join(slk_prefix, "[", red, "]", t1), (t1,)),
+        (_join(sch_https, "example.test/?a=1&x=", slk_prefix, "T00/B00/", t1), ("T00", "B00", t1)),
+    ]
+    for raw, needles in leak_cases:
+        once = parity._sanitize_diagnostic(raw)
+        twice = parity._sanitize_diagnostic(once)
+        assert twice == once, f"not idempotent: {raw!r} -> {once!r} -> {twice!r}"
+        assert "]]" not in once, f"spurious ]] in {raw!r} -> {once!r}"
+        for needle in needles:
+            assert needle not in once, f"leaked {needle!r} in {raw!r} -> {once!r}"
+
+    # Exact preservation and output checks.
+    assert parity._sanitize_diagnostic(_join(tok_bearer, " ", red, " ", t1)) == _join(tok_bearer, " ", red)
+    assert parity._sanitize_diagnostic(_join(tok_basic, " ", red, " ", t1)) == _join(tok_basic, " ", red)
+    assert parity._sanitize_diagnostic(_join(tok_bearer, " ", red)) == _join(tok_bearer, " ", red)
+    assert parity._sanitize_diagnostic(_join(tok_basic, " ", red)) == _join(tok_basic, " ", red)
+    assert parity._sanitize_diagnostic(_join("[", tok_bearer, " ", red, "]")) == _join("[", tok_bearer, " ", red, "]")
+    assert parity._sanitize_diagnostic(_join(tok_bearer, " ", red, " status: 401")) == _join(tok_bearer, " ", red, " status: 401")
+    assert parity._sanitize_diagnostic(_join(tok_bearer, " ", red, ", retry=true")) == _join(tok_bearer, " ", red, ", retry=true")
+    assert parity._sanitize_diagnostic(_join(tok_bearer, " token is required")) == _join(tok_bearer, " token is required")
+    assert parity._sanitize_diagnostic(_join(tok_basic, " auth failed")) == _join(tok_basic, " auth failed")
+    assert parity._sanitize_diagnostic(_join('{"m": "', tok_bearer, " ", red, " ", t1, '", "ok": true}')) == _join(
+        '{"m": "', tok_bearer, " ", red, '", "ok": true}'
+    )
+    assert parity._sanitize_diagnostic(_join("[", tok_k, "=", red, "]")) == _join("[", tok_k, "=", red, "]")
+    assert parity._sanitize_diagnostic(_join("[", tok_k, "=[", red, "]]")) == _join("[", tok_k, "=", red, "]")
+    assert parity._sanitize_diagnostic(_join(tok_k, "=[", red, "]")) == _join(tok_k, "=", red)
+    assert parity._sanitize_diagnostic(_join("[", slk_prefix, "T00/B00/", t1, "]")) == _join("[", slk_prefix, red, "]")
+    assert parity._sanitize_diagnostic(_join("[", hdr_cookie, ": ", red, "]")) == _join("[", hdr_cookie, ": ", red, "]")
+    assert parity._sanitize_diagnostic(_join('{"', hdr_cookie, '": "', red, '", "ok": true}')) == _join(
+        '{"', hdr_cookie, '": "', red, '", "ok": true}'
+    )
+    assert parity._sanitize_diagnostic(_join('{"', hdr_cookie, '": ', red, ', "ok": true}')) == _join(
+        '{"', hdr_cookie, '": ', red, ', "ok": true}'
+    )
+    assert parity._sanitize_diagnostic("non_sensitive=foo") == "non_sensitive=foo"
+
+    # 50k O(N) adversarial timing checks (< 0.1s).
+    for name, payload in (
+        ("bare_bearer_50k", _join(tok_bearer, " ", red, " tok12345\n") * 2000),
+        ("bare_bearer_lbr_50k", _join(tok_bearer, " ", "[" * 45000, red)),
+        ("bare_bearer_q_50k", _join(tok_bearer, ' "', red, '" tok12345\n') * 1800),
+        ("bare_tok_amp_50k", _join(tok_k, "=a&") * 6000),
+        ("bare_tok_semi_50k", _join(tok_k, "=a;") * 6000),
+        ("bare_tok_eq_sp_50k", "a=1 " * 12500),
+        ("cookie_50k", _join(hdr_cookie, ": sid=abc; theme=dark\n") * 1700),
+        ("cookie_json_50k", _join('{"', hdr_cookie, '": "sid=abc", "ok": true}\n') * 1300),
+        ("cookie_unq_json_50k", _join('{"', hdr_cookie, '": a, "x", ') * 2000),
+        ("slk_50k", _join(slk_prefix, "T00/B00/TOK123\n") * 1200),
+        ("xak_50k", _join(hdr_xak, ": tok12345\n") * 2500),
     ):
         t0 = time.perf_counter()
         parity._sanitize_diagnostic(payload)
