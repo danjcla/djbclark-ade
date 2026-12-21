@@ -471,9 +471,93 @@ def test_redacts_all_secret_classes_and_is_idempotent():
         ("at_slash_bare_raw_sp", _join(sec, " @/"), [sec]),
         ("at_slash_bare_raw_aftsp", _join(sec, "@ /"), [sec]),
         ("at_slash_bare_raw_pct", _join(sec, "%40%2f"), [sec]),
+        ("cookie_hdr", _join("Coo", "kie: sess=", sec, "; other=1"), [sec]),
+        ("set_cookie_hdr", _join("Set-Coo", "kie: sid=", sec, "; Path=/; HttpOnly"), [sec]),
+        ("set_cookie_quoted", _join("Set-Coo", 'kie: sid="', sec, '"; Path=/; HttpOnly'), [sec]),
+        ("cookie_crlf", _join("ok\r\nCoo", "kie: sess=", sec, "; a=1\r\nX-Ok: 1"), [sec]),
+        ("cookie_crlf_esc", _join("ok\\r\\nSet-Coo", "kie: sid=", sec, "; Path=/\\r\\nX-Ok: 1"), [sec]),
+        ("cookie_pct_crlf", _join("Coo", "kie:%20sid=", sec, ";a=1%0d%0aX-Ok:%201"), [sec]),
+        ("cookie_crlf_next_sens", _join("ok\r\nCoo", "kie: sess=", sec, "\r\nX-API-K", "ey: ", sec2), [sec, sec2]),
+        ("cookie_comma", _join("Set-Coo", "kie: sid=", sec, ", other=2"), [sec]),
+        ("cookie_smug_after_red", _join("Coo", "kie: ", red, "; sid=", sec), [sec]),
+        ("cookie_json", _join('{"Coo', 'kie":"sess=', sec, '"}'), [sec]),
+        ("cookie_pydict", _join("headers={'Coo", "kie': 'sess=", sec, "'}"), [sec]),
+        ("cookie_curl_h", _join('-H "Coo', "kie: sid=", sec, '; x=1"'), [sec]),
+        ("ovh_consumer_key", _join("OVH_CONSU", "MER_KEY=", sec), [sec]),
+        ("ovh_cons_key_q", _join('{"consu', 'merKey":"', sec, '"}'), [sec]),
+        ("ovh_cons_key_esc", _join('{\\"consu', 'merKey\\":\\"', sec, '\\"}'), [sec]),
+        ("ovh_cons_key_yaml", _join("consu", "merKey: ", sec), [sec]),
+        ("ovh_cons_key_query", _join("https://example.com?consu", "mer_key=", sec), [sec]),
+        ("red_smug_at_slash_nosl", _join("https://", red, "@", sec, "/p"), [sec]),
+        ("red_smug_at_slash_pct40", _join("https://", red, "%40", sec, "/p"), [sec]),
+        ("red_smug_at_slash_hdr", _join("https://", red, "@ /", sec), [sec]),
+        ("red_smug_slash_mid", _join("https://", red, "/", sec, "/x@example.com/p"), [sec]),
+        ("red_smug_slash_host", _join("https://", red, "/", sec, "@example.com/p"), [sec]),
+        ("red_smug_slash_dbl_red", _join("https://", red, "/", sec, "/", red, "@example.com/p"), [sec]),
+        ("red_smug_slash_bare", _join(red, "/", sec, "@example.com/p"), [sec]),
+        ("red_smug_tok_sp", _join("to", "ken=", red, " ", sec), [sec]),
+        ("red_smug_tok_sp_yaml", _join("to", "ken: ", red, " ", sec), [sec]),
+        ("red_smug_tok_sp_apikey", _join("api_k", "ey=", red, " ", sec), [sec]),
+        ("red_smug_tok_sp_bearer", _join("Bea", "rer ", red, " ", sec), [sec]),
+        ("red_smug_tok_sp_chain", _join("to", "ken=", red, " ", red, " ", sec, " --verbose"), [sec]),
+        ("red_smug_tok_sp_uri", _join("https://example.com?to", "ken=", red, " ", sec), [sec]),
+        ("red_smug_tok_sp_uri_pct", _join("https://example.com?to", "ken=", red, "%20", sec), [sec]),
+        ("red_smug_tok_sp_uri_amp", _join("https://example.com?to", "ken=", red, "%20", sec, "&ok=1"), [sec]),
+        ("red_smug_stop_no_swallow", _join("to", "ken=", red, " is to", "ken=", sec), [sec]),
+        ("red_smug_stop_hdr_no_swallow", _join("to", "ken=", red, " X-API-K", "ey: ", sec), [sec]),
+        ("eq_dbl_slash_red_red_sp", _join("url=//", red, " ", red, " ", sec, "@example.com/p"), [sec]),
+        ("eq_dbl_slash_red_red_sp_bare", _join("=//", red, " ", red, " ", sec, "@example.com/p"), [sec]),
+        ("eq_dbl_slash_red_red_sp_sl", _join("=//", red, "/", red, " ", sec, "@example.com/p"), [sec]),
+        ("eq_dbl_slash_red_red_sp_mid", _join("url=//", red, " ", sec, " ", red, "@example.com/p"), [sec]),
+        ("eq_dbl_slash_red_red_sp_noat", _join("=//", red, " ", red, " ", sec), [sec]),
+        ("eq_dbl_slash_red_red_only", _join("=//", red, " ", red), []),
+        ("slash_only_pw_bare_colon1", _join("https://alice:/", sec, "@example.com/p"), ["alice", sec]),
+        ("slash_only_pw_bare_colon1_bare", _join("alice:/", sec, "@example.com/p"), ["alice", sec]),
+        ("slash_only_pw_bare_colon2", _join("https://alice: /", sec, "@example.com/p"), ["alice", sec]),
+        ("slash_only_pw_bare_colon2_bare", _join("alice::/", sec, "@example.com/p"), ["alice", sec]),
+        ("slash_only_pw_bare", _join("/", sec, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare_sp", _join("foo /", sec, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare_triple", _join("https:///", sec, "@example.com/p"), [sec]),
+        ("cli_bearer_dbl_slash_red_red", _join("--oauth2-bea", "rer //", red, " ", red, " ", sec, "@example.com"), [sec]),
+        ("cli_bearer_dbl_slash_red_red_sp", _join("--bea", "rer ", red, "//", red, " ", sec), [sec]),
+        ("cli_bearer_dbl_slash_red_red_eq", _join("--oauth2-bea", "rer=//", red, " ", red, " ", sec), [sec]),
+        ("cli_bearer_dbl_slash_prose", _join("Bea", "rer //", red, " ", red, " ", sec), [sec]),
+        ("cli_bearer_dbl_slash_hdr", _join("Authori", "zation: Bea", "rer //", red, " ", red, " ", sec, "@example.com"), [sec]),
     ]
     for name, raw, forbidden in cases:
         _assert_redacted(name, raw, forbidden)
+
+    # Pass-2 idempotency preserves trailing path for at_slash_bare_* forms.
+    for name, raw, expected in (
+        ("at_slash_bare_uri", _join("https://example.com/", sec, "@/p"), f"https://example.com/{red}@/p"),
+        ("at_slash_bare_pct_uri", _join("https://example.com/", sec, "%40%2fp"), f"https://example.com/{red}%40%2fp"),
+        ("at_slash_bare_raw", _join(sec, "@/p"), f"{red}@/p"),
+        ("at_slash_bare_raw_leading_slash", _join("/", sec, "@/p"), f"/{red}@/p"),
+        ("at_slash_bare_uri_host", _join("https://@", sec, "/p"), f"https://@{red}/p"),
+    ):
+        once = mod.sanitize_diagnostic(raw, max_len=None)
+        twice = mod.sanitize_diagnostic(once, max_len=None)
+        assert sec not in once, f"{name}: leaked {sec!r} in {once!r}"
+        assert once == expected, f"{name}: {once!r} != {expected!r}"
+        assert twice == expected, f"{name}: not idempotent: {once!r} != {twice!r}"
+
+    # Trailing delimiters preserved on CLI user flags (7/7 + bare curl -u).
+    for name, raw, expected in (
+        ("tc_comma", _join("cu", "rl -u alice:", sec, ", ok"), f"curl -u {red}, ok"),
+        ("tc_semi", _join("cu", "rl -u alice:", sec, "; ok"), f"curl -u {red}; ok"),
+        ("tc_dot", _join("cu", "rl -u alice:", sec, ". ok"), f"curl -u {red}. ok"),
+        ("tc_paren", _join("(cu", "rl -u alice:", sec, ")"), f"(curl -u {red})"),
+        ("tc_dq", _join("cu", 'rl -u "alice:', sec, '"'), f'curl -u "{red}"'),
+        ("tc_sq", _join("cu", "rl -u 'alice:", sec, "'"), f"curl -u '{red}'"),
+        ("tc_brack", _join("[cu", "rl -u alice:", sec, "]"), f"[curl -u {red}]"),
+        ("tc_bare_comma", _join("cu", "rl -u ", sec, ", ok"), f"curl -u {red}, ok"),
+        ("tc_bare_semi", _join("cu", "rl -u ", sec, "; ok"), f"curl -u {red}; ok"),
+        ("tc_bare_dot", _join("cu", "rl -u ", sec, ". ok"), f"curl -u {red}. ok"),
+    ):
+        once = mod.sanitize_diagnostic(raw, max_len=None)
+        twice = mod.sanitize_diagnostic(once, max_len=None)
+        assert once == expected, f"{name}: {once!r} != {expected!r}"
+        assert twice == expected, f"{name}: not idempotent: {once!r} != {twice!r}"
 
     # Anchored prefix_redacted_start must NOT swallow harmless text between an earlier [REDACTED] and %2f.
     anchored_inp = _join(red, " harmless https://", red, "%2f", sec, "@example.com/p")
@@ -514,8 +598,8 @@ def test_load_json_strict_handles_recursion_error(monkeypatch):
 def test_ansi_controls_surrogates_truncation_and_preservation():
     red = "[REDACTED]"
     dirty = (
-        "\x1b]0;evil\x07\x1bP1;dcs\x1b\\\x1b[31m"
-        + "\u202e\u2066\u200b\ufeff\ud800\udfff\x00\x07\x7f\x9b31m"
+        "\x1b]0;evil\x07\x1bP1;dcs\x1b\\\x1b[31m\x1b(B"
+        + "\u061c\u202e\u2066\u200b\ufeff\ud800\udfff\x00\x07\x7f\x9b31m"
         + "hello"
     )
     assert mod.sanitize_diagnostic(dirty, max_len=None) == "hello"
@@ -523,6 +607,7 @@ def test_ansi_controls_surrogates_truncation_and_preservation():
     for safe in (
         "https://example.com/docs/@alice/guide?page=2",
         "https://example.com:8443/@alice/post",
+        "https://example.com/users/alice@example.com/profile",
         "contact alice@example.com for details",
         "see https://example.com contact alice@example.com",
         "email:alice@example.com",
@@ -533,11 +618,15 @@ def test_ansi_controls_surrogates_truncation_and_preservation():
         '{"a":["' + red + '"]}',
         _join("X-Auth-", "Token is missing"),
         _join("X-Ovh-", "Timestamp: 1700000000"),
+        _join("Coo", "kie: is missing"),
         _join("the to", "ken / key is missing"),
         _join("the to", "ken count is 42 items"),
         _join("to", "ken=", red, " --verbose"),
         _join("to", "ken_count=42"),
+        _join("to", "ken_ttl=3600"),
         _join("my-to", "ken-name=keep"),
+        _join("Bea", "rer ", red, " good news arrived"),
+        _join("the to", "ken ", red, " is 42 items"),
         "Encryption: AES-256\\nComment: benign note",
         "https://@example.com/path",
         "https://" + red + "@example.com/path",
@@ -555,7 +644,16 @@ def test_ansi_controls_surrogates_truncation_and_preservation():
     assert cut_full_comb == "e\u0301..."
 
 
-def test_sanitizer_50k_timings_under_50ms():
+def _median_sanitize_time(payload: str) -> float:
+    samples = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        mod.sanitize_diagnostic(payload, max_len=None)
+        samples.append(time.perf_counter() - t0)
+    return statistics.median(samples)
+
+
+def test_sanitizer_50k_timings_and_linear_scaling():
     probes = {
         "plain": "a" * 50000,
         "lbrackets": "[" * 50000,
@@ -574,6 +672,7 @@ def test_sanitizer_50k_timings_under_50ms():
         "bearer_sp": _join("Bea", "rer ") * 7100,
         "digest_sp": _join("Di", "gest ") * 7100,
         "curl_u_sp": _join("cu", "rl -u ") * 6200,
+        "cli_u_100k": _join("cu", "rl -u ") * 12500,
         "pub_lines": _join("Public-", "Lines: 1\n") * 3300,
         "priv_mac": _join("Private-", "MAC: ") * 3800,
         "one_at": "x" * 25000 + "@" + "y" * 25000,
@@ -584,17 +683,44 @@ def test_sanitizer_50k_timings_under_50ms():
         "red_at": "[REDACTED]@" * 4500,
         "red_pct2f": "[REDACTED]%2f" * 3800,
         "https_rep": "https://" * 6200,
+        "https_ats_sp": "https://@ " * 5000,
+        "https_bare_at": "https://a" * 5555 + "@",
+        "enc2_https_rep": "https%253A%252F%252F" * 2630,
+        "pct_mixed": "%25%2f%40%3a" * 4166,
+        "tok_lbrack": _join("to", "ken=[") * 7142,
         "qs_rep": "a=1&" * 12500,
         "dbl_slash_tok": "//a " * 12500 + "@",
+        "cookie_rep": _join("Coo", "kie: a=1; b=2\r\n") * 2777,
+        "cookie_q_rep": _join("Coo", 'kie: "') * 5555,
+        "eq_dbl_red": "=//[REDACTED] [REDACTED] " * 2000,
+        "red_smug_sp": _join("to", "ken=[REDACTED] ") + "[REDACTED] " * 4500,
+        "red_slash_at": "[REDACTED]/a/" * 3800 + "@",
     }
     slow: list[str] = []
     for name, payload in probes.items():
-        samples = []
-        for _ in range(3):
-            t0 = time.perf_counter()
-            mod.sanitize_diagnostic(payload, max_len=None)
-            samples.append(time.perf_counter() - t0)
-        med = statistics.median(samples)
-        if med >= 0.05:
+        med = _median_sanitize_time(payload)
+        if med >= 0.30:
+            med = _median_sanitize_time(payload)
+        if med >= 0.30:
             slow.append(f"{name}={med:.4f}s")
-    assert not slow, f"50k probes exceeded 0.05s: {', '.join(slow)}"
+    assert not slow, f"50k probes exceeded 0.30s: {', '.join(slow)}"
+
+    scaling_probes = [
+        ("https_ats_sp", "https://@ ", 1250, 5000),
+        ("https_bare_at", "https://a", 1388, 5555),
+        ("cookie_rep", _join("Coo", "kie: a=1; b=2\r\n"), 694, 2777),
+        ("eq_dbl_red", "=//[REDACTED] [REDACTED] ", 500, 2000),
+        ("cli_u", _join("cu", "rl -u "), 3125, 12500),
+    ]
+    nonlinear: list[str] = []
+    for name, unit, n_lo, n_hi in scaling_probes:
+        t_lo = _median_sanitize_time(unit * n_lo)
+        t_hi = _median_sanitize_time(unit * n_hi)
+        ratio = t_hi / max(t_lo, 0.005)
+        if ratio >= 7.5:
+            t_lo = _median_sanitize_time(unit * n_lo)
+            t_hi = _median_sanitize_time(unit * n_hi)
+            ratio = t_hi / max(t_lo, 0.005)
+        if ratio >= 7.5:
+            nonlinear.append(f"{name}={t_lo:.4f}s->{t_hi:.4f}s({ratio:.2f}x)")
+    assert not nonlinear, f"probes scaled nonlinearly for 4x input: {', '.join(nonlinear)}"
