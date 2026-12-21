@@ -576,6 +576,7 @@ _YAML_SENSITIVE_COLON_RE = re.compile(
         r"(\[REDACTED\]|[^\"',;\}\]\r\n][^,;\}\]\r\n]*?)(?=[ \t]+#|$|[,;}\]\r\n])",
     )
 )
+_UNESC_COLON_KEY_RE = re.compile(r"[A-Za-z0-9][ \t]*:")
 
 _PROSE_STOP_WORDS = frozenset(
     {
@@ -1648,11 +1649,17 @@ def _sanitize_diagnostic(text: object, max_len: int = MAX_DIAGNOSTIC_LEN) -> str
                 s = _redact_json_escaped_kv(s)
             if "export" in s:
                 s = _EXPORT_QUOTED_RE.sub(_sub_export_quoted, s)
-            if '"' in s or "'" in s:
+            has_unesc_quote = ("'" in s) or (
+                '"' in s
+                and ('\\' not in s or '\\\\"' in s or s.count('"') > s.count('\\"'))
+            )
+            if has_unesc_quote:
                 s = _QUOTED_KV_RE.sub(_sub_quoted_kv, s)
             if has_eq:
                 s = _ENV_EQ_KV_RE.sub(_sub_env_eq_kv, s)
-            if has_colon:
+            if has_colon and (
+                has_unesc_quote or _UNESC_COLON_KEY_RE.search(s) is not None
+            ):
                 s = _YAML_SENSITIVE_COLON_RE.sub(_sub_yaml_colon, s)
             if s is not prev:
                 low = s.lower()
