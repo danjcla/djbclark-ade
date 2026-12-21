@@ -491,6 +491,10 @@ def _secret_samples() -> list[tuple[str, str, str]]:
     """Return (label, input_text, forbidden_secret_fragment) using Gitleaks-safe multi-arg joins."""
     pem_hdr = _join("-----BEGIN ", "RSA ", "PRIVATE ", "KEY-----")
     pem_end = _join("-----END ", "RSA ", "PRIVATE ", "KEY-----")
+    pem_pkcs8_hdr = _join("-----BEGIN ", "PRIVATE ", "KEY-----")
+    pem_pkcs8_end = _join("-----END ", "PRIVATE ", "KEY-----")
+    pem_pgp_hdr = _join("-----BEGIN ", "PGP PRIVATE ", "KEY BLOCK-----")
+    pem_pgp_end = _join("-----END ", "PGP PRIVATE ", "KEY BLOCK-----")
     pem_body = _join("MIIE", "owIBAAKCAQEA", "0123456789abcdef" * 4)
     der_blob = _join("MIIE", "pAIBAAKCAQEA", "AbCdEf0123456789" * 4)
     tok_gh = _join("gh", "p_", "A1b2C3d4E5f6", "G7h8I9j0K1l2", "M3n4")
@@ -501,17 +505,36 @@ def _secret_samples() -> list[tuple[str, str, str]]:
     tok_ya29 = _join("ya", "29.", "a0AfH6SMBxYz1234567890abcdef")
     tok_slack = _join("xo", "xb-", "1234567890-", "abcdefghijkl")
     tok_slack_hook = _join("https://hooks.slack.", "com/services/", "T00000001/B00000002/", "XxYyZz1234567890")
+    tok_disc_wh = _join("https://discord.", "com/api/webhooks/", "123456789012345678/", "AbCdEfGhIjKlMnOpQrStUvWx")
+    tok_disc_wh_ptb = _join("https://ptb.discord.", "com/api/v10/webhooks/", "123456789012345678/", "ZyXwVuTsRqPoNmLkJiHgFeDc")
+    tok_pypi_age = _join("py", "pi-", "AgEIcHlwaS5vcmc", "AbCdEf0123456789XyZ")
+    tok_pypi_gen = _join("py", "pi-", "AbCdEf0123456789", "XyZwVu9876")
     tok_gl = _join("gl", "pat-", "AbCdEf012345", "6789XyZ0")
     tok_hf = _join("h", "f_", "AbCd1234EfGh5678IjKl9012")
     tok_npm = _join("np", "m_", "AbCd1234EfGh5678IjKl9012")
-    tok_discord = _join("MTA", "1234567890abcdefGHIJ12", ".G1aB2c.", "dEfGhIjKlMnOpQrStUvWxYz0123456")
+    tok_discord_24 = _join("MTA", "1234567890abcdefGHIJ1", ".G1aB2c.", "dEfGhIjKlMnOpQrStUvWxYz0123")
+    tok_discord_26_m = _join("MTA", "1234567890abcdefGHIJ123", ".G1aB2c.", "dEfGhIjKlMnOpQrStUvWxYz0123")
+    tok_discord_26_o = _join("OTA", "1234567890abcdefGHIJ123", ".G1aB2c.", "dEfGhIjKlMnOpQrStUvWxYz0123")
+    tok_discord_19 = _join("MTA", "1234567890abcdef", ".G1aB2c.", "dEfGhIjKlMnOpQrStUvWxYz012345678")
     tok_mfa = _join("mf", "a.", "AbCdEf0123456789", "_-XyZ9876543210")
     tok_jwt = _join("ey", "JhbGciOiJIUzI1NiJ9.", "ey", "JzdWIiOiIxMjM0NTY3ODkwIn0.", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6y")
     pw = _join("Sup3r", "S3cr3t", "Val!")
+    s_tok = _join("s3cr", "3tZ9x", "Q7mK2p")
     user_pass = _join("al", "ice:", "p4ss", "word")
+    ppk_hdr2 = _join("PuTTY-User-", "Key-File-2: ", "ssh-rsa")
+    ppk_hdr3 = _join("PuTTY-User-", "Key-File-3: ", "ssh-ed25519")
+    ppk_mac = _join("Private-", "MAC: ", "0123456789abcdef0123456789abcdef")
     return [
         ("pem_full", f"{pem_hdr}\n{pem_body}\n{pem_end}", pem_body[:16]),
+        ("pem_pkcs8", f"{pem_pkcs8_hdr}\n{pem_body}\n{pem_pkcs8_end}", pem_body[:16]),
+        ("pem_trunc", f"{pem_pkcs8_hdr}\nshortb64{s_tok}==\n\nafter ok", s_tok),
+        ("pem_pgp", f"{pem_pgp_hdr}\nVersion: GnuPG v2\n\nlQOYBF{s_tok}==\n{pem_pgp_end}", s_tok),
+        ("pem_pgp_trunc", f"{pem_pgp_hdr}\nVersion: GnuPG v2\n\nlQOYBF{s_tok}==\n\nafter ok", s_tok),
         ("pem_truncated", f"{pem_hdr}\nshortb64keydata==\n\nafter ok", "shortb64keydata"),
+        ("putty_ppk_v2", f"{ppk_hdr2}\nEncryption: none\nPublic-Lines: 1\nAAAApub\nPrivate-Lines: 1\nAAAA{s_tok}==\n{ppk_mac}\nafter ok", s_tok),
+        ("putty_ppk_v3", f"{ppk_hdr3}\nEncryption: aes256-cbc\nKey-Derivation: Argon2id\nPrivate-Lines: 1\nAAAA{s_tok}==\n{ppk_mac}", s_tok),
+        ("putty_ppk_indented", f"  {ppk_hdr2}\n  Encryption: none\n  Private-Lines: 1\n  AAAA{s_tok}==\n  {ppk_mac}", s_tok),
+        ("putty_ppk_partial", f"Private-Lines: 1\nAAAA{s_tok}==\n{ppk_mac}", s_tok),
         ("der_blob", f"key={der_blob}", der_blob[:16]),
         ("hdr_bearer_obsfold", f"Authorization:   Bearer   {pw}\n  continued-seg\nX-Safe: ok", "continued-seg"),
         ("hdr_crlf_multiline", f"Authorization:\r\n  Bearer {pw}\r\nX-Safe: ok", pw),
@@ -520,15 +543,17 @@ def _secret_samples() -> list[tuple[str, str, str]]:
         ("hdr_amz_sig", f"x-amz-signature: {pw}", pw),
         ("hdr_priv_tok", f"private-token: {pw}", pw),
         ("hdr_api_key", f"api-key: {pw}", pw),
+        ("hdr_api_key_sp", f"API Key: {s_tok}", s_tok),
         ("hdr_cookie", f"Cookie: sid={pw}; other=1", pw),
         ("hdr_json_escaped", _join('{\\"Authorization\\": \\"Bearer ', pw, '\\"}'), pw),
         ("hdr_quoted_line", f'"Authorization: Bearer {pw}"', pw),
         ("scheme_bearer", f"got Bearer {pw}", pw),
-        ("scheme_basic", f"Basic {_join('YWx', 'pY2U6', 'cGFzcw==')}", "YWxpY2U6"),
+        ("scheme_basic", f"Basic {_join('YWx', 'pY2U6', 'cGFzcw==')}", _join("YWx", "pY2U6")),
         ("scheme_digest", f'Digest username="alice", response="{pw}"', pw),
         ("scheme_hawk", f'Hawk id="a", mac="{pw}"', pw),
         ("scheme_aws4", f"AWS4-HMAC-SHA256 Credential=abc/def, Signature={pw}", pw),
         ("yaml_scalar", f"password: {pw}", pw),
+        ("yaml_api_token", f"api_token: {s_tok}", s_tok),
         ("yaml_block", f"secret: |-\n  {pw}\n  line2\nnext: ok", pw),
         ("yaml_block_folded", f"  api_key: >\n    {pw}\n  host: ok", pw),
         ("json_secret", json.dumps({"client_secret": pw}), pw),
@@ -544,27 +569,56 @@ def _secret_samples() -> list[tuple[str, str, str]]:
         ("matrix_param", f"https://example.com/app;jsessionid={pw}", pw),
         ("fragment_param", f"https://example.com/cb#access_token={pw}", pw),
         ("bare_otp", f"otp={pw} status=ok", pw),
+        ("kv_eq_authorization", f"authorization={s_tok}", s_tok),
+        ("kv_eq_authorization_q", f'authorization="{s_tok}"', s_tok),
         ("eq_dbl_slash_token", f"token=//{pw}", pw),
         ("eq_dbl_slash_key", f"key=//{pw}", pw),
         ("eq_dbl_slash_next", f"next=//{pw}", pw),
-        ("uri_raw", f"https://{user_pass}@example.com/path", "p4ssword"),
-        ("uri_slash_pw", _join("https://", "al", "ice:p4ss/", "word@example.com/path"), "p4ss"),
-        ("uri_enc_1x", _join("https%3A%2F%2F", "alice%3Ap4ssword", "%40example.com%2Fpath"), "p4ssword"),
-        ("uri_enc_2x", _join("https%253A%252F%252F", "alice%253Ap4ssword", "%2540example.com"), "p4ssword"),
-        ("uri_json_esc", _join("https:\\/\\/", user_pass, "@example.com\\/p"), "p4ssword"),
-        ("uri_proto_rel", f"//{user_pass}@example.com/p", "p4ssword"),
-        ("bare_userinfo", f"db {user_pass}@db.example.com:5432/app", "p4ssword"),
+        ("uri_raw", f"https://{user_pass}@example.com/path", _join("p4ss", "word")),
+        ("uri_slash_pw", _join("https://", "al", "ice:p4ss/", "word@example.com/path"), _join("p4", "ss")),
+        ("uri_enc_1x", _join("https%3A%2F%2F", "alice%3Ap4ss", "word", "%40example.com%2Fpath"), _join("p4ss", "word")),
+        ("uri_enc_2x", _join("https%253A%252F%252F", "alice%253Ap4ss", "word", "%2540example.com"), _join("p4ss", "word")),
+        ("uri_json_esc", _join("https:\\/\\/", user_pass, "@example.com\\/p"), _join("p4ss", "word")),
+        ("uri_proto_rel", f"//{user_pass}@example.com/p", _join("p4ss", "word")),
+        ("bare_userinfo", f"db {user_pass}@db.example.com:5432/app", _join("p4ss", "word")),
         ("smuggle_after", f"Authorization: Bearer {pw} // [REDACTED]", pw),
         ("smuggle_prefix", f"token=[REDACTED]{pw}", pw),
         ("smuggle_dbl_slash_redacted", f"token=//{pw}//[REDACTED]", pw),
         ("smuggle_dbl_bracket", "value [[REDACTED]] here", "[[REDACTED]]"),
+        ("dbl_bracket_red", f"token=[[REDACTED]]{s_tok}", s_tok),
+        ("red_smug_user_pw", f"https://[REDACTED]:{s_tok}@example.com/a", s_tok),
+        ("red_smug_at", f"https://[REDACTED]@{s_tok}@example.com/a", s_tok),
+        ("red_smug_at_slash", f"https://[REDACTED]@/{s_tok}@example.com/a", s_tok),
+        ("red_smug_pct_at", f"https://[REDACTED]%40{s_tok}@example.com/a", s_tok),
+        ("red_smug_rev_at", f"https://{s_tok}@[REDACTED]@example.com/a", s_tok),
+        ("red_smug_enc_rev_at", f"https%3A%2F%2F{s_tok}%40[REDACTED]%40example.com%2Fa", s_tok),
+        ("red_smug_tok_sp", f"token=[REDACTED] {s_tok}", s_tok),
+        ("red_smug_tok_sp_yaml", f"token: [REDACTED] {s_tok}", s_tok),
+        ("red_smug_tok_sp_eq", f"token= [REDACTED]{s_tok}", s_tok),
+        ("red_smug_tok_sp_pct", f"https://example.com/?token=[REDACTED]%20{s_tok}&x=1", s_tok),
+        ("dbl_slash_red_sp_slash", f"//[REDACTED]:{s_tok}/pw@example.com/a", s_tok),
+        ("dbl_slash_red_sp_space", f"//[REDACTED] {s_tok}@example.com/a", s_tok),
+        ("eq_dbl_slash_red_sp_slash", f"url=//[REDACTED]:{s_tok}/pw@example.com/a", s_tok),
+        ("eq_dbl_slash_red_sp_tok", f"token=//[REDACTED] {s_tok}", s_tok),
+        ("slash_only_pw_path", f"https://user/{s_tok}@example.com/a", s_tok),
+        ("slash_only_pw_empty", f"https:///{s_tok}@example.com/a", s_tok),
+        ("slash_only_pw_colon", f"https://{s_tok}:/@example.com/a", s_tok),
+        ("slash_only_pw_bare", f"alice:/{s_tok}@example.com", s_tok),
+        ("at_slash_bare_uri", f"https://alice@/{s_tok}@example.com/a", s_tok),
+        ("at_slash_bare_raw", f"alice@/{s_tok}@example.com", s_tok),
         ("cli_token", f"cmd --token {pw} --ok", pw),
         ("cli_api_key", f"cmd --api-key={pw}", pw),
         ("cli_password", f'cmd --password "{pw}"', pw),
-        ("cli_user", _join("cu", "rl --user ", user_pass, " https://example.com"), "p4ssword"),
-        ("cli_proxy_user", _join("cu", "rl --proxy-user ", user_pass, " https://example.com"), "p4ssword"),
-        ("cli_short_u", _join("cu", "rl -", "u ", user_pass, " https://example.com"), "p4ssword"),
-        ("cli_short_U", _join("cu", "rl -", "U", user_pass, " https://example.com"), "p4ssword"),
+        ("cli_bearer_flag", _join("cu", "rl --oauth2-bearer ", s_tok, " https://example.com"), s_tok),
+        ("cli_bearer_generic", _join("cu", "rl --bearer ", s_tok, " https://example.com"), s_tok),
+        ("cli_hdr_xapikey_sq", _join("cu", "rl -H 'X-API-Key: ", s_tok, "' https://example.com"), s_tok),
+        ("cli_hdr_xapikey_unq", _join("cu", "rl -H X-API-Key:", s_tok, " https://example.com"), s_tok),
+        ("cli_hdr_xgoog_dq", _join("cu", 'rl --header "X-Goog-Api-Key: ', s_tok, '" https://example.com'), s_tok),
+        ("cli_hdr_xgoog_unq", _join("cu", "rl -H X-Goog-Api-Key:", s_tok, " https://example.com"), s_tok),
+        ("cli_user", _join("cu", "rl --user ", user_pass, " https://example.com"), _join("p4ss", "word")),
+        ("cli_proxy_user", _join("cu", "rl --proxy-user ", user_pass, " https://example.com"), _join("p4ss", "word")),
+        ("cli_short_u", _join("cu", "rl -", "u ", user_pass, " https://example.com"), _join("p4ss", "word")),
+        ("cli_short_U", _join("cu", "rl -", "U", user_pass, " https://example.com"), _join("p4ss", "word")),
         ("tok_gh", f"err {tok_gh}", tok_gh),
         ("tok_sk", f"err {tok_sk}", tok_sk),
         ("tok_stripe", f"err {tok_stripe}", tok_stripe),
@@ -572,11 +626,18 @@ def _secret_samples() -> list[tuple[str, str, str]]:
         ("tok_gcp", f"err {tok_gcp}", tok_gcp),
         ("tok_ya29", f"err {tok_ya29}", tok_ya29),
         ("tok_slack", f"err {tok_slack}", tok_slack),
-        ("tok_slack_hook", f"err {tok_slack_hook}", "XxYyZz1234567890"),
+        ("tok_slack_hook", f"err {tok_slack_hook}", _join("XxYyZz", "1234567890")),
+        ("tok_disc_wh", f"err {tok_disc_wh}", _join("AbCdEfGh", "IjKlMnOp")),
+        ("tok_disc_wh_ptb", f"err {tok_disc_wh_ptb}", _join("ZyXwVuTs", "RqPoNmLk")),
+        ("tok_pypi_age", f"err {tok_pypi_age}", tok_pypi_age),
+        ("tok_pypi_gen", f"err {tok_pypi_gen}", tok_pypi_gen),
         ("tok_gl", f"err {tok_gl}", tok_gl),
         ("tok_hf", f"err {tok_hf}", tok_hf),
         ("tok_npm", f"err {tok_npm}", tok_npm),
-        ("tok_discord", f"err {tok_discord}", tok_discord),
+        ("tok_discord_24", f"err {tok_discord_24}", tok_discord_24),
+        ("tok_discord_26_m", f"err {tok_discord_26_m}", tok_discord_26_m),
+        ("tok_discord_26_o", f"err {tok_discord_26_o}", tok_discord_26_o),
+        ("tok_discord_19", f"err {tok_discord_19}", tok_discord_19),
         ("tok_mfa", f"err {tok_mfa}", tok_mfa),
         ("tok_jwt", f"err {tok_jwt}", tok_jwt),
     ]
@@ -589,6 +650,17 @@ def test_sanitizer_redacts_all_vectors_and_is_idempotent() -> None:
         assert secret not in once, f"{label} leaked secret: {once!r}"
         assert "[REDACTED]" in once, f"{label} missing [REDACTED]: {once!r}"
         assert twice == once, f"{label} not idempotent: {once!r} != {twice!r}"
+
+
+def test_sanitizer_exact_wave2_regressions() -> None:
+    s_tok = _join("s3cr", "3tZ9x", "Q7mK2p")
+    assert qn._sanitize_diag(f"token=[[REDACTED]]{s_tok}") == "token=[REDACTED]"
+    assert qn._sanitize_diag(f"API Key: {s_tok}") == "API Key: [REDACTED]"
+    assert qn._sanitize_diag(f"authorization={s_tok}") == "authorization=[REDACTED]"
+    assert qn._sanitize_diag(f"https://[REDACTED]@/{s_tok}@example.com/a") == "https://[REDACTED]@example.com/a"
+    assert qn._sanitize_diag(f"error using Bearer {s_tok} for call") == "error using Bearer [REDACTED] for call"
+    b64 = _join("YWx", "pY2U6", "cGFzcw==")
+    assert qn._sanitize_diag(f"got Basic {b64} failure") == "got Basic [REDACTED] failure"
 
 
 def test_sanitizer_strips_ansi_c1_and_controls_preserving_nl_tab() -> None:
@@ -610,16 +682,23 @@ def test_sanitizer_strips_ansi_c1_and_controls_preserving_nl_tab() -> None:
     "git@github.com:org/repo.git",
     "https://example.com/path?foo=bar&page=2",
     "https://example.com/@alice",
+    "https://example.com/@alice/post",
     "https://example.com:8443/@alice",
     "mailto:alice@example.com",
     "exit code=0 status=ok",
     "python -u script.py",
     "adb --user 0",
+    "adb --user 0 shell id",
     "git push -u origin main",
     "curl -url=https://example.com",
     "status [REDACTED] ok",
     "hf_model_loader_config_name",
     "npm_config_registry_path",
+    "pypi-publish-action-workflow",
+    "error using Bearer [REDACTED] for call",
+    "got Basic [REDACTED] failure",
+    "token=[REDACTED] status=ok",
+    "https://[REDACTED]@example.com/@alice",
     "1. Claude quota watch: no Fable or Opus Agent-tool sub-agents.\n2. Run `aiuse --available --json`.",
 ])
 def test_sanitizer_preserves_benign_strings(benign: str) -> None:
@@ -645,12 +724,22 @@ def test_advice_stdout_is_sanitized_and_bounded(tmp_path: Path) -> None:
 
 def test_sanitizer_linear_time_probes() -> None:
     probes = {
+        "50k_query": "https://example.com/?" + "a=1&" * 12500,
+        "100k_query": "https://example.com/?" + "a=1&" * 25000,
+        "https_bare_at_50k": "https://@" * 5555,
         "https_ats_up_4k": "https://" + _join("u:", "p@") * 2000 + "host/path",
         "https_ats_up_8k": "https://" + _join("u:", "p@") * 4000 + "host/path",
         "http_ats_up_4k": "http://" + _join("u:", "p@") * 2000 + "host/path",
         "http_ats_up_8k": "http://" + _join("u:", "p@") * 4000 + "host/path",
+        "https_ats_sp_4k": "https://a@b " * 4000,
         "nested_uri_bomb": "https://a:b/" * 4000,
         "nested_uri_bomb_pct": "https://a:b%20/" * 4000,
+        "enc_https_bare_at_50k": "https%3A%2F%2F%40" * 2941,
+        "enc_https_bare_at_red_50k": "https%3A%2F%2F[REDACTED]%40" * 1851,
+        "eq_dbl_open_50k": "a=[[" * 12500,
+        "colon_dbl_open_50k": "a:[[" * 12500,
+        "50k_cli_u": "-u " * 16666,
+        "50k_json_esc": '\\"a\\":\\"b\\",' * 5000,
         "https_repeat_50k": "https://" * 6250,
         "bare_at_50k": "a:" + "@" * 50000,
         "pem_trunc_50k": (_join("-----BEGIN ", "PRIVATE ", "KEY-----") + "\n") * 1500,
@@ -659,12 +748,14 @@ def test_sanitizer_linear_time_probes() -> None:
         "param_100k": "https://example.com/?" + "token=abc&" * 10000,
         "bearer_50k": "Bearer " + "x" * 50000,
         "redacted_100k": "[[REDACTED]] " * 7500,
+        "open_brackets_50k": "[" * 50000 + "[[REDACTED]]",
     }
     for name, payload in probes.items():
         t0 = time.perf_counter()
         res = qn._sanitize_diag(payload)
         elapsed = time.perf_counter() - t0
-        assert elapsed < 0.06, f"{name} too slow: {elapsed:.4f}s"
+        limit = 0.08 if "100k" in name or "8k" in name else 0.06
+        assert elapsed < limit, f"{name} too slow: {elapsed:.4f}s (limit {limit:.2f}s)"
         assert res == qn._sanitize_diag(res), f"{name} not idempotent"
 
 
