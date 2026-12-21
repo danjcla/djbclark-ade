@@ -908,6 +908,10 @@ _AGY_LINE_LIMIT = 2 * 1024 * 1024
 _BYTES_PER_TOKEN = 4
 _PI_TRANSCRIPT_LIMIT = 32 * 1024 * 1024
 _PI_LINE_LIMIT = 2 * 1024 * 1024
+# A Pi byte-tail estimate appended after a valid reported usage may legitimately push the total
+# slightly past 100% of the window right before compaction; reject totals only when the reported
+# usage itself exceeds the ceiling or the combined estimate exceeds this sanity factor.
+_PI_ESTIMATE_SANITY_FACTOR = 1.5
 
 
 @contextlib.contextmanager
@@ -1008,7 +1012,12 @@ def _pi_prompt_tokens(usage: Any) -> int | None:
     return None
 
 
-def _read_pi_context(stream, session_id: str) -> int | None:
+def _read_pi_context_parts(stream, session_id: str) -> tuple[int | None, int | None]:
+    """Return `(estimated_total, reported_usage)` from a Pi transcript.
+
+    `reported_usage` is the latest active assistant turn's reported token count when present
+    (and `None` when falling back to a pure byte estimate after compaction).
+    """
     if os.fstat(stream.fileno()).st_size > _PI_TRANSCRIPT_LIMIT:
         raise ValueError("Pi transcript exceeds the scan limit")
     total_bytes = 0
@@ -1061,14 +1070,14 @@ def _read_pi_context(stream, session_id: str) -> int | None:
         if kind == "context_edit":
             # Active context_edit rows replace or omit target entries; byte fallback cannot
             # accurately project them without replaying edits, so fail closed to unknown.
-            return None
+            return None, None
         if kind == "assistant_cumulative" and use_usage:
             # Cumulative multi-step usage (e.g. cursor-cli) is not single-turn context.
-            return None
+            return None, None
         if kind == "assistant" and use_usage:
             if prompt is not None:
                 added = math.ceil(subsequent_bytes / _BYTES_PER_TOKEN) if subsequent_bytes else 0
-                return prompt + added
+                return prompt + added, prompt
             use_usage = False
         if kind == "compaction":
             # Compaction usage measures summarization. Pi replays the summary and retained suffix.
@@ -1076,7 +1085,7 @@ def _read_pi_context(stream, session_id: str) -> int | None:
             while kept is not None and parent is not None:
                 previous, previous_kind, previous_size, _, _ = entries[parent]
                 if previous_kind == "context_edit":
-                    return None
+                    return None, None
                 if previous_kind != "compaction":
                     retained_bytes += previous_size
                 if parent == kept:
@@ -1085,7 +1094,12 @@ def _read_pi_context(stream, session_id: str) -> int | None:
                 parent = previous
             break
         leaf = parent
-    return math.ceil(active_bytes / _BYTES_PER_TOKEN) if active_bytes else None
+    return (math.ceil(active_bytes / _BYTES_PER_TOKEN), None) if active_bytes else (None, None)
+
+
+def _read_pi_context(stream, session_id: str) -> int | None:
+    measured, _ = _read_pi_context_parts(stream, session_id)
+    return measured
 
 
 def _pi_native_transcript(snapshot: Mapping[str, Any]) -> tuple[Path, str] | None:
@@ -1102,13 +1116,18 @@ def _pi_native_transcript(snapshot: Mapping[str, Any]) -> tuple[Path, str] | Non
     return relative, session
 
 
-def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
+def _pi_transcript_tokens_with_reported(snapshot: Mapping[str, Any]) -> tuple[int | None, int | None]:
     native = _pi_native_transcript(snapshot)
     if native is None:
-        return None
+        return None, None
     relative, session = native
     with _open_regular_beneath(Path.home(), relative) as stream:
-        return _read_pi_context(stream, session)
+        return _read_pi_context_parts(stream, session)
+
+
+def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
+    measured, _ = _pi_transcript_tokens_with_reported(snapshot)
+    return measured
 
 
 _PI_START_TOLERANCE_SECONDS = 120
@@ -1544,12 +1563,16 @@ def probe_non_claude_context(
                     mod_raw = block["model"]
                     break
         ceiling = _non_claude_ceiling(prov, mod_raw, source, snapshot=snapshot)
-        measured = None
+        measured, reported = None, None
         if snapshot is not None:
             with contextlib.suppress(OSError, ValueError, RecursionError):
-                measured = _pi_transcript_tokens(snapshot)
-        if measured is not None and ceiling is not None and measured > ceiling:
-            measured = None
+                measured, reported = _pi_transcript_tokens_with_reported(snapshot)
+        if measured is not None and ceiling is not None:
+            if (
+                (reported is not None and reported > ceiling)
+                or measured > ceiling * _PI_ESTIMATE_SANITY_FACTOR
+            ):
+                measured = None
         # Paseo aggregates Pi usage across calls. The native transcript supplies the measurement.
         return measured, ceiling
 

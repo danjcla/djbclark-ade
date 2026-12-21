@@ -2100,13 +2100,34 @@ def test_1842_pi_cursor_cli_cumulative_usage_reports_unknown(pi_context):
 
 
 def test_1842_over_ceiling_readings_report_unknown_for_pi(pi_context):
-    """#1842: any Pi model-window reading above 100% is treated as unknown with a reason code."""
+    """#1842: Pi reported usage above 100% (or total above 1.5x ceiling) is unknown; tail estimate over 100% stays high risk."""
     actor, paseo, agent_file, transcript, source, header = pi_context
     snapshot = json.loads(agent_file.read_text())
     snapshot["config"]["model"] = "opencode-go/minimax-m2.7"  # 204_800 window
     agent_file.write_text(json.dumps(snapshot))
 
-    # Exactly 100% is still ok; 1 token over 100% becomes unknown.
+    # (a) Reported 190k + ~20k byte tail -> ~210k on a 204.8k window keeps the reading with high compaction risk.
+    tool_result = {"type": "message", "id": "t1", "parentId": "m1", "message": {
+        "role": "toolResult", "content": "x" * 79_900,
+    }}
+    transcript.write_bytes(_pi_rows(header, _pi_assistant("m1", None, {"totalTokens": 190_000}), tool_result))
+    expected_tail = (len(_pi_rows(tool_result)) + 3) // 4
+    expected_total = 190_000 + expected_tail
+    assert 209_000 <= expected_total <= 211_000
+    toks, ceil = alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo)
+    assert (toks, ceil) == (expected_total, 204_800)
+    decision = alc.evaluate_lifecycle(context_tokens=toks, context_ceiling=ceil)
+    assert decision["context"]["pct"] > 100.0
+    assert decision["context"]["compaction_risk"] == "high"
+
+    # A tail estimate pushing total past the 1.5x sanity factor (> 307,200) is still rejected as unknown.
+    huge_tail = {"type": "message", "id": "t2", "parentId": "m1", "message": {
+        "role": "toolResult", "content": "x" * 500_000,
+    }}
+    transcript.write_bytes(_pi_rows(header, _pi_assistant("m1", None, {"totalTokens": 190_000}), huge_tail))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 204_800)
+
+    # Exactly 100% reported is still ok; 1 token over 100% reported becomes unknown.
     transcript.write_bytes(_pi_rows(header, _pi_assistant("m1", None, {"totalTokens": 204_800})))
     assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (204_800, 204_800)
     ok_sample = alc.pi_context_sample({"id": actor, "provider": "pi/opencode-go/minimax-m2.7"}, paseo)
@@ -2119,6 +2140,17 @@ def test_1842_over_ceiling_readings_report_unknown_for_pi(pi_context):
     assert over_sample["ceiling"] == 204_800
     assert over_sample["status"] == "over-ceiling"
     assert over_sample["reason"] == "over-ceiling:pi"
+
+    # (b) Reported 3,000,000 on a 200k window gives unknown (even for non-cursor-cli API).
+    snapshot["config"]["model"] = "cursor/grok-4.7-high"
+    agent_file.write_text(json.dumps(snapshot))
+    (transcript.parents[2] / "cursor-models-cache.json").write_text(json.dumps({
+        "models": [{"id": "grok-4.7-high", "contextWindow": 200_000}],
+    }))
+    transcript.write_bytes(_pi_rows(header, _pi_assistant("m1", None, {"totalTokens": 3_000_000})))
+    assert alc.probe_non_claude_context(source, agent_id=actor, paseo_home=paseo) == (None, 200_000)
+    huge_sample = alc.pi_context_sample({"id": actor, "provider": "pi/cursor/grok-4.7-high"}, paseo)
+    assert huge_sample["tokens"] is None and huge_sample["ceiling"] == 200_000 and huge_sample["reason"] == "over-ceiling:pi"
 
 
 def test_1842_over_ceiling_readings_report_unknown_for_antigravity(agy_context):

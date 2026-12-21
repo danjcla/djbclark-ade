@@ -62,12 +62,15 @@ class Box:
 
     def run(self, *args, env=None, input=""):
         body = f"#!/bin/sh\necho \"$@\" > '{self.fake.parent / 'argv.txt'}'\ncat > '{self.fake.parent / 'stdin.txt'}'\n"
-        if self.provider_models:
-            cases = "\n".join(
-                f"  '{prov}') cat <<'EOF'\n{json.dumps(models)}\nEOF\n    exit 0 ;;"
-                for prov, models in self.provider_models.items()
-            )
-            body += f"if [ \"$1\" = 'provider' ] && [ \"$2\" = 'models' ]; then\n  case \"$3\" in\n{cases}\n  esac\n  exit 1\nfi\n"
+        cases = "\n".join(
+            f"  '{prov}') cat <<'EOF'\n{json.dumps(models)}\nEOF\n    exit 0 ;;"
+            for prov, models in self.provider_models.items()
+        )
+        body += (
+            "if [ \"$1\" = 'provider' ] && [ \"$2\" = 'models' ]; then\n"
+            + (f"  case \"$3\" in\n{cases}\n  esac\n" if cases else "")
+            + "  exit 1\nfi\n"
+        )
         if self.ls_fails:
             body += "echo 'daemon down' >&2\nexit 1\n"
         else:
