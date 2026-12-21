@@ -32,10 +32,12 @@ _ASCII_LOWER_TRANS = str.maketrans(
 )
 
 # Linear ANSI/OSC/DCS/APC/PM/SOS/CSI/ESC stripper (no nested quantifiers).
+_ANSI_C1_TRIGGERS = ("\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f")
 _ANSI_RE = re.compile(
-    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\Z)"
-    r"|\x1b[PX^_][^\x1b]*(?:\x1b\\|\Z)"
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)?"
     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]+[@-~]"
     r"|\x1b[@-Z\\-_]"
 )
 _PRE_FOLD_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029]")
@@ -130,7 +132,7 @@ _CLI_FLAG_RE = re.compile(
 _CLI_USER_FLAGS = frozenset({"--user", "--proxy-user", "-u", "-U"})
 
 _DISCORD_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])[MNO][A-Za-z0-9_-]{20,80}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,64}"
+    r"(?<![A-Za-z0-9_-])[MNO][A-Za-z0-9_-]{17,80}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,64}"
 )
 _TOKEN_PREFIX_SPECS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
     (("hooks.slack.com/",), re.compile(r"https://hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9/_-]{16,256}")),
@@ -200,6 +202,8 @@ class _NeedleFinder:
 
 def _redacted_marker_len(folded: str, start: int) -> int:
     """Return length of `[REDACTED]` / `[[REDACTED]]` (case-insensitive) at start, or 0."""
+    if folded.startswith("[redacted]", start):
+        return 10
     n = len(folded)
     if start >= n or folded[start] != "[":
         return 0
@@ -263,7 +267,7 @@ def _collapse_double_redacted(text: str, folded: str) -> str:
 
 def _strip_controls_pre_fold(text: str) -> str:
     s = text.replace("\r\n", "\n").replace("\r", "\n") if "\r" in text else text
-    if "\x1b" in s or "\x9b" in s:
+    if "\x1b" in s or (not s.isascii() and any(ch in s for ch in _ANSI_C1_TRIGGERS)):
         s = _ANSI_RE.sub("", s)
     s = _PRE_FOLD_CTRL_RE.sub("", s)
     if not s.isascii():
@@ -946,7 +950,6 @@ def _redact_uri_userinfo(text: str, folded: str) -> str:
                         lead_red_end = j + mlen
         i = lead_red_end if lead_red_end != -1 else start
         last_at = -1
-        used_slash_jump = False
         while i < n:
             ch = folded[i]
             if ch == "[":
@@ -955,74 +958,87 @@ def _redact_uri_userinfo(text: str, folded: str) -> str:
                     i += mlen
                     continue
             sl_len = 0
-            if ch == "/":
-                sl_len = 1
-            elif ch == "%":
-                if folded.startswith("%252f", i):
-                    sl_len = 5
-                elif folded.startswith("%2f", i):
-                    sl_len = 3
-            if sl_len:
-                is_colon_slash = (
-                    (i > start and folded[i - 1] == ":")
-                    or (i >= start + 3 and folded[i - 3 : i] == "%3a")
-                    or (i >= start + 5 and folded[i - 5 : i] == "%253a")
-                )
-                can_jump = not used_slash_jump and (
-                    is_colon_slash or (lead_red_end != -1 and i >= lead_red_end)
-                )
-                if can_jump and i + sl_len < n and folded[i + sl_len] != "/":
-                    j = i + sl_len
-                    peek_at = -1
-                    peek_at_end = -1
-                    while j < n:
-                        pj = folded[j]
-                        if pj == "[":
-                            mlen = _redacted_marker_len(folded, j)
-                            if mlen:
-                                j += mlen
-                                continue
-                        if pj in _AUTH_STOP_CHARS:
-                            break
-                        if pj == "%":
-                            if _encoded_stop_len(folded, j):
-                                break
-                            if folded.startswith("%2540", j):
-                                peek_at = j
-                                peek_at_end = j + 5
-                                j += 5
-                                continue
-                            if folded.startswith("%40", j):
-                                peek_at = j
-                                peek_at_end = j + 3
-                                j += 3
-                                continue
-                        elif pj == "@":
-                            peek_at = j
-                            peek_at_end = j + 1
-                        j += 1
-                    if peek_at != -1:
-                        last_at = peek_at
-                        i = peek_at_end
-                        used_slash_jump = True
-                        continue
-                break
             if ch in _AUTH_STOP_CHARS:
-                break
-            if ch == "%":
-                if _encoded_stop_len(folded, i):
+                if ch == "/":
+                    sl_len = 1
+                elif ch == "\\" and folded.startswith(r"\/", i):
+                    sl_len = 2
+                else:
                     break
-                if folded.startswith("%2540", i):
+            elif ch == "%":
+                stop_len = _encoded_stop_len(folded, i)
+                if stop_len:
+                    if folded.startswith(("%2f", "%252f"), i):
+                        sl_len = stop_len
+                    else:
+                        break
+                elif folded.startswith("%2540", i):
                     last_at = i
                     i += 5
                     continue
-                if folded.startswith("%40", i):
+                elif folded.startswith("%40", i):
                     last_at = i
                     i += 3
                     continue
+                else:
+                    i += 1
+                    continue
             elif ch == "@":
                 last_at = i
-            i += 1
+                i += 1
+                continue
+            else:
+                i += 1
+                continue
+            if i + sl_len >= n or folded[i + sl_len] == "/":
+                break
+            is_start_slash = i == start
+            is_colon_slash = (
+                (i > start and folded[i - 1] == ":")
+                or (i >= start + 3 and folded[i - 3 : i] == "%3a")
+                or (i >= start + 5 and folded[i - 5 : i] == "%253a")
+            )
+            is_at_slash = (
+                (i > start and folded[i - 1] == "@")
+                or (i >= start + 3 and folded[i - 3 : i] == "%40")
+                or (i >= start + 5 and folded[i - 5 : i] == "%2540")
+            )
+            if (
+                is_start_slash
+                or is_colon_slash
+                or is_at_slash
+                or (lead_red_end != -1 and last_at == -1)
+            ):
+                j = i + sl_len
+                peek_at = -1
+                while j < n:
+                    pj = folded[j]
+                    if pj == "[":
+                        mlen = _redacted_marker_len(folded, j)
+                        if mlen:
+                            j += mlen
+                            continue
+                    if pj in _AUTH_STOP_CHARS:
+                        break
+                    if pj == "%":
+                        if _encoded_stop_len(folded, j):
+                            break
+                        if folded.startswith("%2540", j):
+                            peek_at = j
+                            j += 5
+                            continue
+                        if folded.startswith("%40", j):
+                            peek_at = j
+                            j += 3
+                            continue
+                    elif pj == "@":
+                        peek_at = j
+                    j += 1
+                if peek_at != -1:
+                    last_at = peek_at
+                    i = j
+                    continue
+            break
         auth_end = i
         at_red_edge = (
             lead_red_end != -1
@@ -1106,15 +1122,26 @@ def _redact_bare_userinfo(text: str, folded: str) -> str:
     n = len(text)
     while i < n:
         ch = folded[i]
+        lead_red_len = 0
         if ch == "[":
             mlen = _redacted_marker_len(folded, i)
             if mlen:
                 after_m = i + mlen
-                if after_m >= n or folded[after_m] in _BARE_SEP_CHARS or (
-                    folded[after_m] == "%" and (_encoded_stop_len(folded, after_m) or _encoded_eq_stop_len(folded, after_m))
+                is_after_slash = after_m < n and (
+                    folded[after_m] == "/"
+                    or (folded[after_m] == "%" and folded.startswith(("%2f", "%252f"), after_m))
+                )
+                if not is_after_slash and (
+                    after_m >= n
+                    or folded[after_m] in _BARE_SEP_CHARS
+                    or (
+                        folded[after_m] == "%"
+                        and (_encoded_stop_len(folded, after_m) or _encoded_eq_stop_len(folded, after_m))
+                    )
                 ):
                     i = after_m
                     continue
+                lead_red_len = mlen
             else:
                 i += 1
                 continue
@@ -1125,11 +1152,13 @@ def _redact_bare_userinfo(text: str, folded: str) -> str:
             i += _encoded_stop_len(folded, i) or _encoded_eq_stop_len(folded, i)
             continue
         r_start = i
-        lead_red_len = _redacted_marker_len(folded, r_start) if folded[r_start] == "[" else 0
+        if lead_red_len:
+            i += lead_red_len
         first_colon = -1
         first_colon_end = -1
         last_at = -1
         last_at_end = -1
+        saw_slash_jump = False
         while i < n:
             c = folded[i]
             if c == "[":
@@ -1137,39 +1166,109 @@ def _redact_bare_userinfo(text: str, folded: str) -> str:
                 if mlen:
                     i += mlen
                     continue
+            sl_len = 0
             if c in _BARE_SEP_CHARS:
-                break
-            if c == "%":
+                if c == "/":
+                    sl_len = 1
+                else:
+                    break
+            elif c == "%":
                 stop_len = _encoded_stop_len(folded, i) or _encoded_eq_stop_len(folded, i)
                 if stop_len:
-                    break
-                if folded.startswith("%2540", i):
+                    if folded.startswith(("%2f", "%252f"), i):
+                        sl_len = stop_len
+                    else:
+                        break
+                elif folded.startswith("%2540", i):
                     last_at = i
                     last_at_end = i + 5
                     i += 5
                     continue
-                if folded.startswith("%40", i):
+                elif folded.startswith("%40", i):
                     last_at = i
                     last_at_end = i + 3
                     i += 3
                     continue
-                if first_colon == -1 and folded.startswith("%253a", i):
+                elif first_colon == -1 and folded.startswith("%253a", i):
                     first_colon = i
                     first_colon_end = i + 5
                     i += 5
                     continue
-                if first_colon == -1 and folded.startswith("%3a", i):
+                elif first_colon == -1 and folded.startswith("%3a", i):
                     first_colon = i
                     first_colon_end = i + 3
                     i += 3
                     continue
+                else:
+                    i += 1
+                    continue
             elif c == "@":
                 last_at = i
                 last_at_end = i + 1
+                i += 1
+                continue
             elif c == ":" and first_colon == -1:
                 first_colon = i
                 first_colon_end = i + 1
-            i += 1
+                i += 1
+                continue
+            else:
+                i += 1
+                continue
+            if i + sl_len >= n or folded[i + sl_len] == "/":
+                break
+            is_colon_slash = (
+                (i > r_start and folded[i - 1] == ":")
+                or (i >= r_start + 3 and folded[i - 3 : i] == "%3a")
+                or (i >= r_start + 5 and folded[i - 5 : i] == "%253a")
+            )
+            is_at_slash = (
+                (i > r_start and folded[i - 1] == "@")
+                or (i >= r_start + 3 and folded[i - 3 : i] == "%40")
+                or (i >= r_start + 5 and folded[i - 5 : i] == "%2540")
+            )
+            is_red_slash = bool(lead_red_len) and last_at == -1
+            if is_colon_slash or is_at_slash or is_red_slash:
+                j = i + sl_len
+                peek_at = -1
+                peek_at_end = -1
+                while j < n:
+                    pj = folded[j]
+                    if pj == "[":
+                        mlen = _redacted_marker_len(folded, j)
+                        if mlen:
+                            j += mlen
+                            continue
+                    if pj in _BARE_SEP_CHARS:
+                        break
+                    if pj == "%":
+                        if _encoded_stop_len(folded, j) or _encoded_eq_stop_len(folded, j):
+                            break
+                        if folded.startswith("%2540", j):
+                            peek_at = j
+                            peek_at_end = j + 5
+                            j += 5
+                            continue
+                        if folded.startswith("%40", j):
+                            peek_at = j
+                            peek_at_end = j + 3
+                            j += 3
+                            continue
+                    elif pj == "@":
+                        peek_at = j
+                        peek_at_end = j + 1
+                    j += 1
+                # Preserve `git@github.com:/@org/repo.git` (SCP path starting with /@ after user@host:).
+                if peek_at != -1 and not (
+                    is_colon_slash and last_at != -1 and peek_at == i + sl_len
+                ):
+                    last_at = peek_at
+                    last_at_end = peek_at_end
+                    if is_at_slash or is_colon_slash:
+                        saw_slash_jump = True
+                    i = j
+                    continue
+            break
         r_end = i
         has_target = last_at_end < r_end or (
             r_end < n and (folded[r_end] == "/" or folded.startswith(("%2f", "%252f"), r_end))
@@ -1182,6 +1281,14 @@ def _redact_bare_userinfo(text: str, folded: str) -> str:
                     out.append(text[pos:r_start])
                     out.append("[REDACTED]")
                     pos = last_at
+                elif prefix in _BENIGN_SCHEMES and saw_slash_jump:
+                    out.append(text[pos:first_colon_end])
+                    out.append("[REDACTED]")
+                    pos = last_at
+            elif saw_slash_jump:
+                out.append(text[pos:r_start])
+                out.append("[REDACTED]")
+                pos = last_at
             elif lead_red_len and r_start + lead_red_len < last_at:
                 out.append(text[pos:r_start])
                 out.append("[REDACTED]")
