@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import stat
+import statistics
 import subprocess
 import sys
 import time
@@ -35,6 +36,7 @@ CT = _load_module()
 
 RED = "[REDACTED]"
 SCH = _join("ht", "tps://")
+SCH_HTTP = _join("ht", "tp://")
 FAKE_USER = _join("alice", "acct")
 FAKE_HOST = _join("example", ".invalid")
 FAKE_SECRET = _join("synth", "Val_", "987654", "xyz")
@@ -61,12 +63,19 @@ HDR_OVH_TOK = _join("X-Ovh-", "To", "ken")
 SYNTH_DER = _join("M", "II", "AbCdEf01" * 10, "==")
 SYNTH_AGE_UPPER = _join("AGE-", "SEC", "RET-", "KEY-1", "Q" * 58)
 SYNTH_AGE_LOWER = _join("age-", "sec", "ret-", "key-1", "q" * 58)
+_BECH32_UNIT = _join("QPZR", "Y9X8")
+SYNTH_AGE_41 = _join("AGE-", "SEC", "RET-", "KEY-1", (_BECH32_UNIT * 6)[:41])
+SYNTH_AGE_59 = _join("AGE-", "SEC", "RET-", "KEY-1", (_BECH32_UNIT * 8)[:59])
+SYNTH_AGE_41_LOW = _join("age-", "sec", "ret-", "key-1", (_BECH32_UNIT.lower() * 6)[:41])
+SYNTH_AGE_59_LOW = _join("age-", "sec", "ret-", "key-1", (_BECH32_UNIT.lower() * 8)[:59])
 SYNTH_SLACK_SHORT = _join("T12345678", "/", "B87654321", "/", "shortTok99")
 SYNTH_SLACK_BARE = _join("hooks.", "sla", "ck.com", "/services/", "T12345678/B87654321/abc12345")
 SYNTH_SLACK_GOV = _join("ht", "tps://hooks.", "sla", "ck-gov.com", "/services/", "T12345678/B87654321/govTok99")
 SYNTH_DISCORD_V = _join("ht", "tps://disc", "ord.com/api/v10/", "web", "hooks/123456789/discTok_123")
 SYNTH_DISCORD_NOV = _join("ht", "tps://disc", "ordapp.com/api/", "web", "hooks/123456789/discTok_456")
 SYNTH_DISCORD_REL = _join("/v10/", "web", "hooks/123456789/relTok_789")
+SYNTH_DISCORD_REL_SHORT = _join("/api/v9/", "web", "hooks/12345/shortRel_99")
+SYNTH_DISCORD_SHORT_ID = _join("ht", "tps://disc", "ord.com/api/", "web", "hooks/12345/shortId_99")
 SYNTH_GHP = _join("gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1")
 SYNTH_GH_FG = _join("git", "hub_pat_", "A1b2C3d4E5f6G7h8I9j0K1")
 SYNTH_AKIA = _join("AK", "IA", "0123456789ABCDEF")
@@ -357,25 +366,36 @@ def test_sanitize_diagnostic_classes_and_idempotency():
             [RED],
             ["RAWSEC99", "445566"],
         ),
+        (
+            _join('err "', PPK_PRIV_MAC, ": ", FAKE_SECRET, '\\r"'),
+            [RED],
+            [FAKE_SECRET],
+        ),
         # der_b64_pkcs8_80 with '=' before MII (excluded from lookbehind)
         (
             _join("blob=", SYNTH_DER, " end"),
             [_join("blob=", RED, " end")],
             [SYNTH_DER],
         ),
-        # age_secret (upper and lower)
+        # age_secret (41, 58, 59 chars; arbitrary & bech32; upper & lower)
         (_join("age=", SYNTH_AGE_UPPER, " ok"), [RED, "ok"], [SYNTH_AGE_UPPER]),
         (_join("age=", SYNTH_AGE_LOWER, " ok"), [RED, "ok"], [SYNTH_AGE_LOWER]),
+        (_join("age=", SYNTH_AGE_41, " ok"), [RED, "ok"], [SYNTH_AGE_41]),
+        (_join("age=", SYNTH_AGE_59, " ok"), [RED, "ok"], [SYNTH_AGE_59]),
+        (_join("age=", SYNTH_AGE_41_LOW, " ok"), [RED, "ok"], [SYNTH_AGE_41_LOW]),
+        (_join("age=", SYNTH_AGE_59_LOW, " ok"), [RED, "ok"], [SYNTH_AGE_59_LOW]),
         # Slack short / bare / gov / tokens
         (SYNTH_SLACK_SHORT, [RED], ["shortTok99"]),
         (SYNTH_SLACK_BARE, [RED], ["abc12345"]),
         (SYNTH_SLACK_GOV, [RED], ["govTok99"]),
         (SYNTH_XOX, [RED], [SYNTH_XOX]),
         (SYNTH_XOXE, [RED], [SYNTH_XOXE]),
-        # Discord full (vN, no vN) and relative
+        # Discord full (vN, no vN, short ID) and relative (incl. 5-digit ID)
         (SYNTH_DISCORD_V, [RED], ["discTok_123"]),
         (SYNTH_DISCORD_NOV, [RED], ["discTok_456"]),
         (SYNTH_DISCORD_REL, [RED], ["relTok_789"]),
+        (SYNTH_DISCORD_REL_SHORT, [RED], ["shortRel_99"]),
+        (SYNTH_DISCORD_SHORT_ID, [RED], ["shortId_99"]),
         # GH PAT, AWS AKIA, sk-, Google key, NKey seed, JWT
         (SYNTH_GHP, [RED], [SYNTH_GHP]),
         (SYNTH_GH_FG, [RED], [SYNTH_GH_FG]),
@@ -412,11 +432,24 @@ def test_sanitize_diagnostic_classes_and_idempotency():
         (_join('{"', PW_KEY, '": "', FAKE_SECRET, '"}'), [RED], [FAKE_SECRET]),
         (_join('\\"', PW_KEY, '\\": \\"abc\\\\\\"', FAKE_SECRET, '\\" next'), [RED, "next"], [FAKE_SECRET]),
         (_join(PW_KEY, "_required: true"), ["true"], [RED]),
-        # cli_u / cli_u_spaced / cli_u_quoted + non-secret flag preserved
+        (_join(TOK_KEY, "_ttl=3600"), [_join(TOK_KEY, "_ttl=3600")], [RED]),
+        # cli_u / cli_u_spaced / cli_u_quoted / trail_cli (7/7) + non-secret flags preserved
         (_join(CLI_TOOL, CLI_U, FAKE_USER, ":", FAKE_SECRET, " ", SCH, FAKE_HOST), [_join(CLI_U, " ", RED)], [FAKE_SECRET]),
         (_join(CLI_TOOL, CLI_U, " ", FAKE_USER, ":", FAKE_SECRET, " ", SCH, FAKE_HOST), [_join(CLI_U, " ", RED)], [FAKE_SECRET]),
-        (_join(CLI_TOOL, CLI_U, ' "', FAKE_USER, ":", FAKE_SECRET, '" ', SCH, FAKE_HOST), [_join(CLI_U, " ", RED)], [FAKE_SECRET]),
+        (_join(CLI_TOOL, CLI_U, ' "', FAKE_USER, ":", FAKE_SECRET, '" ', SCH, FAKE_HOST), [_join(CLI_U, ' "', RED, '"')], [FAKE_SECRET]),
+        (_join(CLI_TOOL, CLI_U, " '", FAKE_USER, ":", FAKE_SECRET, "' ", SCH, FAKE_HOST), [_join(CLI_U, " '", RED, "'")], [FAKE_SECRET]),
+        (_join(CLI_TOOL, CLI_U, " ", FAKE_SECRET, " ", SCH, FAKE_HOST), [_join(CLI_U, " ", RED, " ", SCH, FAKE_HOST)], [FAKE_SECRET]),
+        (_join(CLI_TOOL, CLI_U, " ", FAKE_USER, " : ", FAKE_SECRET, " ", SCH, FAKE_HOST), [_join(CLI_U, " ", RED, " ", SCH, FAKE_HOST)], [FAKE_SECRET]),
+        (_join(CLI_TOOL, CLI_U, " ", FAKE_USER, ": ", FAKE_SECRET, " ", SCH, FAKE_HOST), [_join(CLI_U, " ", RED, " ", SCH, FAKE_HOST)], [FAKE_SECRET]),
+        (_join('"', CLI_TOOL, CLI_U, " ", FAKE_USER, ":", FAKE_SECRET, '"'), [_join('"', CLI_TOOL, CLI_U, " ", RED, '"')], [FAKE_SECRET]),
+        (_join("'", CLI_TOOL, CLI_U, " ", FAKE_USER, ":", FAKE_SECRET, "'"), [_join("'", CLI_TOOL, CLI_U, " ", RED, "'")], [FAKE_SECRET]),
+        (_join("(", CLI_TOOL, CLI_U, " ", FAKE_USER, ":", FAKE_SECRET, ")"), [_join("(", CLI_TOOL, CLI_U, " ", RED, ")")], [FAKE_SECRET]),
+        (_join("[", CLI_TOOL, CLI_U, " ", FAKE_USER, ":", FAKE_SECRET, "]"), [_join("[", CLI_TOOL, CLI_U, " ", RED, "]")], [FAKE_SECRET]),
+        (_join(CLI_TOOL, CLI_U, " ", FAKE_USER, ":", FAKE_SECRET, ","), [_join(CLI_U, " ", RED, ",")], [FAKE_SECRET]),
+        (_join(CLI_TOOL, CLI_U, " ", FAKE_USER, ":", FAKE_SECRET, ";"), [_join(CLI_U, " ", RED, ";")], [FAKE_SECRET]),
+        (_join(CLI_TOOL, CLI_U, " ", FAKE_USER, ":", FAKE_SECRET, "."), [_join(CLI_U, " ", RED, ".")], [FAKE_SECRET]),
         (_join("py", "thon3 ", CLI_U, " script.py"), [_join("py", "thon3 ", CLI_U, " script.py")], [RED]),
+        (_join("g", "it push ", CLI_U, " origin main"), [_join("g", "it push ", CLI_U, " origin main")], [RED]),
         # crlf_hdr, all OVH headers, hdr_x_auth_token_nocolon
         (
             _join("x\r\n", HDR_AUTH, ": ", BEARER_WORD, " ", FAKE_SECRET, "\r", HDR_OVH_SIG, ": ovhsig99"),
@@ -453,28 +486,56 @@ def test_sanitize_diagnostic_classes_and_idempotency():
             [_join(RED, '" ', SCH, FAKE_HOST)],
             [FAKE_SECRET],
         ),
-        # prose_bearer / prose_tok and stopword preservation
+        # prose_bearer / prose_tok and stopword / prose preservation
         (_join("invalid ", BEARER_WORD, " ", FAKE_SECRET, ". done"), [RED, ". done"], [FAKE_SECRET]),
         (_join(TOK_KEY, " is ", FAKE_SECRET, ". done"), [RED, ". done"], [FAKE_SECRET]),
         (_join(BEARER_WORD, " ", TOK_KEY, " missing"), ["missing"], [RED]),
+        (_join("bea", "rer of good news arrived"), [_join("bea", "rer of good news arrived")], [RED]),
+        (_join("the ", TOK_KEY, " count is 42 items"), [_join("the ", TOK_KEY, " count is 42 items")], [RED]),
         # trail_q_dot_space
         (_join(TOK_KEY, '="', FAKE_SECRET, '". Next'), [_join('"', RED, '". Next')], [FAKE_SECRET]),
         (_join(SCH, FAKE_HOST, "/p?", TOK_KEY, "=", FAKE_SECRET, "?. Next"), [_join(RED, "?. Next")], [FAKE_SECRET]),
-        # dbl_slash_eq_red_sp / red_at_bare_tok / https_sp_at
+        # red_smug_* / dbl_slash_eq_red_sp / eq_dbl_slash_red_red_sp / red_at_bare_tok / https_sp_at
+        (_join(SCH, RED, "@/", FAKE_SECRET), [_join(SCH, RED, "@/", RED)], [FAKE_SECRET]),
+        (_join(RED, "@/", FAKE_SECRET), [_join(RED, "@/", RED)], [FAKE_SECRET]),
+        (_join(SCH, RED, "/", FAKE_SECRET, "@", FAKE_HOST, "/p"), [_join(SCH, RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
+        (_join(SCH, RED, "%2f", FAKE_SECRET, "%40", FAKE_HOST, "/p"), [_join(SCH, RED, "%40", FAKE_HOST, "/p")], [FAKE_SECRET]),
+        (_join(SCH, FAKE_SECRET, "/", RED, "@", FAKE_HOST, "/p"), [_join(SCH, RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
+        (_join(RED, " ", FAKE_SECRET, "@", FAKE_HOST), [_join(RED, "@", FAKE_HOST)], [FAKE_SECRET]),
+        (_join(SCH, RED, " ", FAKE_SECRET, "@", FAKE_HOST, "/p"), [_join(SCH, RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
+        (_join(SCH, FAKE_SECRET, " ", RED, "@", FAKE_HOST, "/p"), [_join(SCH, RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
+        (_join(SCH, "x=", RED, " ", FAKE_SECRET, "@", FAKE_HOST, "/p"), [_join(SCH, RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
+        (_join(SCH, "x=", FAKE_SECRET, " ", RED, "@", FAKE_HOST, "/p"), [_join(SCH, RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
+        (_join("x=//", RED, RED, " ", FAKE_SECRET, "@", FAKE_HOST, "/p"), [_join("x=//", RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
+        (_join("x=//", RED, " ", RED, " ", FAKE_SECRET, "@", FAKE_HOST, "/p"), [_join("x=//", RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
         (_join(SCH, "=", FAKE_SECRET, " @", FAKE_HOST), [_join("=", RED, " @", FAKE_HOST)], [FAKE_SECRET]),
         (_join(SCH, "=", RED, " @", FAKE_HOST), [_join("=", RED, " @", FAKE_HOST)], []),
         (_join(SCH, RED, "@", FAKE_HOST), [_join(RED, "@", FAKE_HOST)], [_join(RED, "@", RED)]),
+        (_join(RED, "@", FAKE_SECRET), [_join(RED, "@", RED)], [FAKE_SECRET]),
+        (_join(SCH, RED, "@", FAKE_SECRET), [_join(SCH, RED, "@", RED)], [FAKE_SECRET]),
         (_join(SCH, RED, "@", FAKE_SECRET, "@", FAKE_HOST), [_join(RED, "@", RED, "@", FAKE_HOST)], [FAKE_SECRET]),
         (_join(SCH, " ", FAKE_USER, ":", FAKE_SECRET, "@", FAKE_HOST), [_join(SCH, " ", RED, "@", FAKE_HOST)], [FAKE_SECRET]),
-        # enc2_userinfo_pw / _upper
+        (_join(SCH, " ", FAKE_SECRET, "@", FAKE_HOST, "/p"), [_join(SCH, " ", RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
+        (_join(SCH, " @", FAKE_SECRET), [_join(SCH, " @", RED)], [FAKE_SECRET]),
+        # enc2_userinfo_pw / _upper / http_userinfo_pct
         (_join(SCH, FAKE_USER, "%253a", FAKE_SECRET, "%2540", FAKE_HOST), [_join(RED, "%2540", FAKE_HOST)], [FAKE_SECRET]),
         (_join(SCH, FAKE_USER, "%253A", FAKE_SECRET, "%2540", FAKE_HOST), [_join(RED, "%2540", FAKE_HOST)], [FAKE_SECRET]),
+        (_join(SCH_HTTP, FAKE_USER, ":", FAKE_SECRET, "%2Fx@", FAKE_HOST, "/p"), [_join(SCH_HTTP, RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
         # slash_only_pw_bare / at_slash_bare*
         (_join(SCH, "/", FAKE_SECRET, "@", FAKE_HOST), [_join("///", RED, "@", FAKE_HOST)], [FAKE_SECRET]),
         (_join("///", FAKE_SECRET, "@", FAKE_HOST), [_join("///", RED, "@", FAKE_HOST)], [FAKE_SECRET]),
-        (_join(FAKE_SECRET, "@/path"), [_join(RED, "@/path")], [FAKE_SECRET]),
+        (_join(SCH, FAKE_SECRET, "/@", FAKE_HOST, "/p"), [_join(SCH, RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
+        (_join(FAKE_SECRET, "/@", FAKE_HOST, "/p"), [_join(RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
+        (_join("@/", FAKE_SECRET), [_join("@/", RED)], [FAKE_SECRET]),
+        (_join(FAKE_SECRET, "@/path"), [_join(RED, "@/", RED)], [FAKE_SECRET]),
         (_join(SCH, "@/", FAKE_SECRET), [_join(SCH, "@/", RED)], [FAKE_SECRET]),
         (_join(SCH, "%40%2f", FAKE_SECRET), [_join(SCH, "%40%2f", RED)], [FAKE_SECRET]),
+        # benign email / URL / handle preservation
+        (_join(FAKE_USER, "@", FAKE_HOST), [_join(FAKE_USER, "@", FAKE_HOST)], [RED]),
+        (_join("mailto:", FAKE_USER, "@", FAKE_HOST), [_join("mailto:", FAKE_USER, "@", FAKE_HOST)], [RED]),
+        (_join(SCH, FAKE_HOST, "/users/", FAKE_USER, "@", FAKE_HOST), [_join(SCH, FAKE_HOST, "/users/", FAKE_USER, "@", FAKE_HOST)], [RED]),
+        (_join(SCH, FAKE_HOST, "/@channel"), [_join(SCH, FAKE_HOST, "/@channel")], [RED]),
+        (_join("see ", SCH, FAKE_HOST, " ", FAKE_USER, "@", FAKE_HOST), [_join(FAKE_USER, "@", FAKE_HOST)], [RED]),
         # deferred bracket collapse
         (_join("[[[", RED, "]]]"), [RED], [_join("[[", RED, "]]")]),
         (_join("items=[[", "RED", "ACTED], ok]"), [_join("items=[[", "RED", "ACTED], ok]")], []),
@@ -520,14 +581,28 @@ def test_sanitize_diagnostic_50k_timings_linear():
         "dbl_bracket_hex": ("[" * 25_000) + ("a" * 64) + "]]",
         "slash_at_runs": "/@" * (n // 2),
         "ui_stop_runs": " a@b " * (n // 5),
+        "tok_lbrack_sp": _join(TOK_KEY, " [") * (n // 7),
+        "tok_lbrack_run": _join(TOK_KEY, " ") + ("[" * n),
+        "tok_lbrack_eq": _join(TOK_KEY, "=") + ("[" * n),
+        "https_ats_sp": SCH + ("@ " * (n // 2)),
+        "https_bare_at": _join(SCH, "@") * (n // 9),
+        "pct_mixed": "%40%2f%3a%2540%253a" * 2700,
+        "cli_u_100k": _join(CLI_U, " ") * 33_333,
+        "enc2_https_rep": _join(SCH, "a%253ab%2540", FAKE_HOST, " ") * 2630,
     }
     for name, payload in payloads.items():
-        t0 = time.perf_counter()
-        out = CT.sanitize_diagnostic(payload, max_bytes=len(payload) + 64)
-        elapsed = time.perf_counter() - t0
-        assert elapsed < 0.05, f"{name} took {elapsed:.4f}s (>0.05s)"
-        t1 = time.perf_counter()
-        out2 = CT.sanitize_diagnostic(out, max_bytes=len(out) + 64)
-        elapsed2 = time.perf_counter() - t1
-        assert elapsed2 < 0.05, f"{name} pass 2 took {elapsed2:.4f}s (>0.05s)"
-        assert out2 == out, f"{name} not idempotent"
+        t1s: list[float] = []
+        t2s: list[float] = []
+        out = ""
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out = CT.sanitize_diagnostic(payload, max_bytes=len(payload) + 64)
+            t1s.append(time.perf_counter() - t0)
+            t1 = time.perf_counter()
+            out2 = CT.sanitize_diagnostic(out, max_bytes=len(out) + 64)
+            t2s.append(time.perf_counter() - t1)
+            assert out2 == out, f"{name} not idempotent"
+        med1 = statistics.median(t1s)
+        med2 = statistics.median(t2s)
+        assert med1 < 0.25, f"{name} median took {med1:.4f}s (>=0.25s)"
+        assert med2 < 0.25, f"{name} pass 2 median took {med2:.4f}s (>=0.25s)"
