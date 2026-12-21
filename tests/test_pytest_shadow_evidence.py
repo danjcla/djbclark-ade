@@ -357,6 +357,54 @@ class DiagnosticSanitizerTests(unittest.TestCase):
             ("slack_12", _join("https://hooks.sla", "ck.com/ser", "vices/T12345678/B12345678/AbCdEf123456"), ["AbCdEf123456", "T12345678"]),
             ("chained_3_tok", _join("token=", red, " token=", red, " token=", sec), [sec]),
             ("repeated_bearer_red", _join("Bea", "rer ", red, " Bea", "rer ", red), []),
+            ("der_key_80", _join("key=", "MIIE", "vQIB", "A" * 72), [_join("MIIE", "vQIB", "A" * 20)]),
+            ("der_key_80_pad", _join("key=", "MIIE", "vQIB", "A" * 70, "=="), [_join("MIIE", "vQIB", "A" * 20)]),
+            ("der_key_100", _join("key=", "MIIE", "vQIB", "A" * 92), [_join("MIIE", "vQIB", "A" * 20)]),
+            ("der_key_real", _join("key=", der_real), [der_real[:24]]),
+            ("slack_gov", _join("https://hooks.sla", "ck-gov.com/ser", "vices/T12345678/B12345678/", sec), [sec, "T12345678"]),
+            ("slack_gov_pct", _join("https://hooks.sla", "ck-gov.com%2Fser", "vices%2FT123456%2FB123456%2F", sec), [sec, "T123456"]),
+            ("hdr_x_auth_tok_nocolon", _join("X-Auth-", "Tok", "en ", sec), [sec]),
+            ("ovh_app_key_hdr", _join("X-Ovh-", "Application: ", sec), [sec]),
+            ("ovh_app_key_nocolon", _join("X-Ovh-", "Application ", sec), [sec]),
+            ("ovh_app_sec_hdr", _join("X-Ovh-", "Consumer: ", sec), [sec]),
+            ("ovh_sig_hdr", _join("X-Ovh-", "Sig", "nature: $1$", sec), [sec]),
+            ("ovh_env_app_key", _join("OVH_APPLICATION_", "KEY=", sec), [sec]),
+            ("red_smug_at_slash_kv", _join("token=", red, " @/ ", sec), [sec]),
+            ("red_smug_at_slash_uri", _join("https://", red, "@/", sec), [sec]),
+            ("red_smug_at_slash_nested", _join("https://u:", red, " ", sec, "@/p"), [sec]),
+            ("red_smug_at_slash_dbl", _join("token=//", red, "@", red, " ", sec), [sec]),
+            ("red_smug_at_slash_bearer", _join("Bea", "rer @/", red, " ", sec), [sec]),
+            ("red_smug_slash_single", _join("token=/", red, " ", sec), [sec]),
+            ("red_smug_slash_mixed", _join("token=//%2f", red, " ", sec), [sec]),
+            ("red_smug_pct_slash", _join("token=%252f%252f ", red, " ", sec), [sec]),
+            ("red_smug_colon_slash", _join("token=:/", red, " ", sec), [sec]),
+            ("slash_only_pw_bare_eof", _join("alice", ":/@"), ["alice"]),
+            ("slash_only_pw_bare_pct", _join("alice", ":/%40"), ["alice"]),
+            ("slash_only_pw_bare_sp", _join("alice", ": /@db"), ["alice"]),
+            ("slash_only_pw_bare_sp2", _join("alice", ":/ @db"), ["alice"]),
+            ("slash_only_pw_bare_dbl", _join("alice", "://@example.com"), ["alice"]),
+            ("slash_only_pw_bare_scheme_dbl", _join("https", "://alice://@example.com"), ["alice"]),
+            ("at_slash_bare_uri", _join("https", "://@/", sec), [sec]),
+            ("at_slash_bare_uri_multi", _join("https", "://///", sec, "@/"), [sec]),
+            ("at_slash_bare_pct_uri", _join("https", "%3a%2f%2f%40%2f", sec), [sec]),
+            ("at_slash_bare_pct2_uri", _join("https", "%253a%252f%252f%2540%252f", sec), [sec]),
+            ("at_slash_bare_raw_lead", _join("@/", sec), [sec]),
+            ("at_slash_bare_raw_trail", _join(sec, "@/"), [sec]),
+            ("at_slash_bare_raw_pct", _join(sec, "%40%2f"), [sec]),
+            ("red_at_bare_tok_sp", _join(red, " @", sec), [sec]),
+            ("red_at_bare_tok_both_sp", _join(red, " @ ", sec), [sec]),
+            ("red_at_bare_tok_eof", _join(red, " ", sec, "@"), [sec]),
+            ("red_at_bare_tok_kv", _join("token=", red, "@", sec), [sec]),
+            ("https_sp_at_after_scheme", _join("https", ":// ", sec, "@example.com"), [sec]),
+            ("https_sp_at_before_at", _join("https", "://", sec, " @example.com"), [sec]),
+            ("https_sp_at_user", _join("https", "://alice:", sec, " @example.com"), ["alice", sec]),
+            ("eq_dbl_slash_red_sp_red", _join("token=//", red, " ", red), []),
+            ("eq_dbl_slash_red_sec_red", _join("token=//", red, " ", sec, " ", red), [sec]),
+            ("eq_dbl_slash_red_sec_red_sec", _join("token=// ", red, " ", sec, " ", red, " ", sec), [sec]),
+            ("eq_dbl_slash_sec_only", _join("token=// ", sec), [sec]),
+            ("eq_dbl_slash_sec_ok", _join("token=// ", sec, " ok"), [sec]),
+            ("eq_dbl_slash_sec_red_at_slash", _join("token=//", sec, " ", red, "@/"), [sec]),
+            ("eq_dbl_slash_red_red_at_sec", _join("token=//", red, " ", red, "@", sec), [sec]),
         ]
         for name, inp, forbidden in cases:
             with self.subTest(case=name):
@@ -365,6 +413,8 @@ class DiagnosticSanitizerTests(unittest.TestCase):
                 for bad in forbidden:
                     self.assertNotIn(bad, once)
                 self.assertEqual(once, twice)
+        self.assertIn("MIIE", evidence.sanitize_diagnostic(_join("key=", "MIIE", "AAAA", "A" * 71)))
+        self.assertNotIn("MIIE", evidence.sanitize_diagnostic(_join("key=", "MIIE", "AAAA", "A" * 72)))
 
     def test_strips_ansi_c1_iso2022_bidi_and_controls(self):
         sec = _join("S3c", "r3t", "Val", "123")
@@ -379,7 +429,7 @@ class DiagnosticSanitizerTests(unittest.TestCase):
             ("\x1b(Bhi", "hi"),
             ("\x1b)0hi", "hi"),
             ("\u202ehi\u202c", "hi"),
-            ("\x00\x07\x08\x0b\x0c\x0e\x0f\x7f\x85\u200b\ufeffhi", "hi"),
+            ("\x00\x07\x08\x0b\x0c\x0e\x0f\x7f\x85\u200b\ufeff\ud800\udfffhi", "hi"),
             (_join("Be\x1b[31marer ", sec), _join("Bea", "rer [", "RED", "ACTED", "]")),
         )
         for raw, expected in samples:
@@ -387,16 +437,22 @@ class DiagnosticSanitizerTests(unittest.TestCase):
                 self.assertEqual(evidence.sanitize_diagnostic(raw), expected)
 
     def test_preserves_benign_prose_urls_and_cli(self):
+        red = _join("[", "RED", "ACTED", "]")
         preserved = (
-            "Bearer authentication is required for this endpoint",
-            "token expired, please re-authenticate",
-            "Digest authentication failed with exit_code=1",
+            _join("Bea", "rer authentication is required for this endpoint"),
+            _join("tok", "en expired, please re-authenticate"),
+            _join("Di", "gest authentication failed with exit_code=1"),
             "https://example.com/docs/@alice/guide?page=2",
             "https://example.com:8443/@alice/post",
             "contact alice@example.com for details",
             "python -u app.py && sort -u items.txt",
             "git@github.com:org/repo.git",
-            '{"a":["' + _join("[", "RED", "ACTED", "]") + '"]}',
+            '{"a":["' + red + '"]}',
+            _join("X-Auth-", "Tok", "en is missing"),
+            _join("X-Ovh-", "Timestamp: 1700000000"),
+            _join("the tok", "en / key is missing"),
+            _join("tok", "en=", red, " --verbose"),
+            _join("my-tok", "en=keep"),
         )
         for text in preserved:
             with self.subTest(text=text):
@@ -414,6 +470,12 @@ class DiagnosticSanitizerTests(unittest.TestCase):
             (_join("https", "://", "u:p@h ") * 7_000),
             (_join("-----", "BE", "GIN ", "PRI", "VATE ", "KEY", "-----\n") * 3_500),
             (_join("Di", 'gest response="a') * 5_000),
+            (_join("https", "://") + "@ " * 25_000 + "example.com"),
+            (_join("https", "://") + "%252f%2540" * 5_000 + "example.com"),
+            (_join('{\\"tok', 'en\\":\\"abc\\"} ') * 2_777),
+            ("@/" * 25_000),
+            (_join("tok", "en=") + "%2f" * 16_666),
+            (_join("tok", "en=a ") + (red + " b ") * 3_800),
         )
         for data in payloads:
             start = time.perf_counter()
