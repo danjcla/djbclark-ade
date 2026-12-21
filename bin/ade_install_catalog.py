@@ -40,6 +40,7 @@ _ANSI_RE = re.compile(
 )
 _PRE_FOLD_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029]")
 _PEM_LABEL_RE = re.compile(r"[a-z0-9 ]{1,64}-----")
+_PUTTY_VER_RE = re.compile(r"[0-9]{1,4}:")
 _DER_B64_RE = re.compile(r"(?<![A-Za-z0-9_:/-])MII[A-Za-z0-9+/=_-]{50,}")
 _DER_HEX_RE = re.compile(r"(?<![A-Za-z0-9_:/-])3082[0-9a-fA-F]{60,}")
 _YAML_BLOCK_HEAD_RE = re.compile(r"[|>][+-]?\d{0,2}[ \t]*(?:\n|\Z)")
@@ -47,6 +48,8 @@ _SIBLING_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*:(?:[ \t]|$)")
 _AUTH_SCHEME_KV_RE = re.compile(r"^(?:username|realm|nonce|uri|response|opaque|qop|nc|cnonce)=", re.IGNORECASE)
 _HAWK_KV_RE = re.compile(r"^(?:id|ts|nonce|mac|ext|app|dlg)=", re.IGNORECASE)
 _SCHEME_NAME_RE = re.compile(r"[a-z][a-z0-9+.-]{0,31}\Z")
+_SMUG_KEY_EQ_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*=[^=]")
+_SMUG_PLAIN_WORD_RE = re.compile(r"[A-Za-z][a-z]*\.?\Z")
 
 # Header and YAML/JSON secret keys; spaces inside names are bounded to prevent ReDoS.
 _HEADER_NAMES = (
@@ -60,11 +63,12 @@ _HEADER_NAMES = (
 _KV_SECRET_NAMES = (
     r"client[_-]secret|access[_-]key|secret[_-]key|private[_-]key"
     r"|access[_-]token|refresh[_-]token|id[_-]token|auth[_-]token"
-    r"|session[_-]token|bearer[_-]token|bot[_-]token|apikey"
+    r"|session[_-]token|bearer[_-]token|bot[_-]token|api[_-]?token|apikey"
     r"|webhook[_-]url|connection[_-]string|password|passwd|pwd"
-    r"|secret|token|credentials?|auth_code|x_goog_sig|hmac|totp|otp|signature|dsn"
-    r"|[A-Za-z0-9_-]{1,32}_(?:secret|password|passwd|api_key|apikey"
-    r"|access_token|refresh_token|auth_token|bot_token|session_token)"
+    r"|secret|token|credentials?|auth[_-]code|x[_-]goog[_-]sig|hmac|totp|otp|signature|dsn"
+    r"|[A-Za-z0-9_-]{1,32}[_-](?:secret|password|passwd|pwd|token|api[_-]?key|apikey"
+    r"|access[_-]token|refresh[_-]token|auth[_-]token|bot[_-]?token|session[_-]?token"
+    r"|private[_-]key|client[_-]secret)"
 )
 _HEADER_KEY_SET_RE = re.compile(rf"(?:{_HEADER_NAMES})\Z", re.IGNORECASE)
 _KV_CANDIDATE_RE = re.compile(
@@ -89,15 +93,21 @@ _STANDALONE_SCHEME_RE = re.compile(
 
 _QUERY_ONLY_PARAMS = frozenset({"code", "key", "sv", "se", "sp", "sr", "st", "sas"})
 _BARE_SECRET_PARAMS = frozenset({
-    "access_token", "refresh_token", "id_token", "auth_token", "session_token",
-    "bearer_token", "bot_token", "private_token", "private-token",
+    "access_token", "access-token", "refresh_token", "refresh-token",
+    "id_token", "id-token", "auth_token", "auth-token",
+    "session_token", "session-token", "bearer_token", "bearer-token",
+    "bot_token", "bot-token", "private_token", "private-token",
+    "oauth_token", "oauth-token", "api_token", "api-token", "apitoken",
     "client_secret", "client-secret", "api_key", "api-key", "apikey",
     "access_key", "access-key", "secret_key", "secret-key",
+    "private_key", "private-key",
     "x-goog-api-key", "x_goog_api_key", "x-goog-signature", "x_goog_sig",
+    "x-api-key", "x_api_key",
     "x-amz-signature", "x-amz-credential", "x-amz-security-token",
-    "authorization", "auth_code", "password", "passwd", "pwd", "secret",
+    "csrf_token", "csrf-token", "xsrf_token", "xsrf-token",
+    "authorization", "auth_code", "auth-code", "password", "passwd", "pwd", "secret",
     "token", "credential", "credentials", "signature", "sig", "hmac",
-    "totp", "otp", "sessionid", "session", "sid", "jwt", "next", "auth",
+    "totp", "otp", "jsessionid", "phpsessid", "sessionid", "session", "sid", "jwt", "next", "auth",
 })
 _ALL_PARAM_NAMES = "|".join(
     sorted(_BARE_SECRET_PARAMS | _QUERY_ONLY_PARAMS, key=len, reverse=True)
@@ -111,8 +121,9 @@ _PARAM_RE = re.compile(
 
 _CLI_FLAG_RE = re.compile(
     r"(?:(?<=^)|(?<=[\s\"'(\[{,;]))"
-    r"(?P<flag>--(?:token|api-key|apikey|password|passwd|secret|client-secret"
-    r"|access-token|refresh-token|auth-token|private-token|bearer|user|proxy-user)"
+    r"(?P<flag>--(?:token|api-key|apikey|api-token|password|passwd|secret|client-secret"
+    r"|access-token|refresh-token|auth-token|session-token|id-token|private-token"
+    r"|oauth2-bearer|bearer-token|bearer|access-key|secret-key|user|proxy-user)"
     r"|-[uU])"
     r"(?P<sep>=|[ \t]+)?",
 )
@@ -263,11 +274,105 @@ def _strip_controls_pre_fold(text: str) -> str:
     return s
 
 
+def _skip_hws_or_pct_space(folded: str, i: int, n: int) -> int:
+    while i < n:
+        if folded[i] in (" ", "\t"):
+            i += 1
+        elif folded[i] == "%":
+            if folded.startswith("%2520", i):
+                i += 5
+            elif folded.startswith("%20", i):
+                i += 3
+            else:
+                break
+        else:
+            break
+    return i
+
+
+def _is_hard_tail_delim(folded: str, i: int, n: int) -> bool:
+    if i >= n:
+        return True
+    ch = folded[i]
+    if ch in "\n&;#\"')]}>,":
+        return True
+    if ch == "%":
+        return folded.startswith(
+            ("%26", "%3b", "%23", "%0a", "%0d", "%09", "%2526", "%253b", "%2523", "%250a", "%250d", "%2509"),
+            i,
+        )
+    return False
+
+
+def _is_smuggled_token(tok: str, *, at_delim: bool, allow_plain_at_delim: bool) -> bool:
+    if not tok or tok.endswith(":"):
+        return False
+    low = tok.lower()
+    if low.startswith(("-", "/", "http://", "https://", "ssh://", "git://", "mailto:", "ftp://")):
+        return False
+    if ":" in tok and low.partition(":")[0] in _BENIGN_SCHEMES:
+        return False
+    if _SMUG_KEY_EQ_RE.match(tok):
+        return False
+    if "redacted" in low:
+        return True
+    if tok.isdigit():
+        return False
+    if at_delim and allow_plain_at_delim:
+        return True
+    if _SMUG_PLAIN_WORD_RE.match(tok):
+        return False
+    if not any(c.isalpha() for c in tok):
+        return False
+    has_digit = any(c.isdigit() for c in tok)
+    has_inner_upper = any(c.isupper() for c in tok[1:]) and any(c.islower() for c in tok)
+    return has_digit or has_inner_upper or any(c in tok for c in ("_", "+", "/", "%", "=", ":"))
+
+
+def _scan_smuggled_tail_end(
+    text: str, folded: str, after_red: int, *, allow_plain_at_delim: bool, stop_chars: str,
+) -> int:
+    """Return end index of a smuggled token following `[REDACTED]<hws>`, or after_red."""
+    n = len(text)
+    sp = _skip_hws_or_pct_space(folded, after_red, n)
+    if sp == after_red or sp >= n or folded[sp] in "\n,;\"'()]}{<>":
+        return after_red
+    if folded[sp] == "[" and not _redacted_marker_len(folded, sp):
+        return after_red
+    j = sp
+    while j < n:
+        ch = folded[j]
+        if ch == "[":
+            mlen = _redacted_marker_len(folded, j)
+            if mlen:
+                j += mlen
+                continue
+        if ch in stop_chars:
+            break
+        if ch == "%" and (
+            _encoded_stop_len(folded, j)
+            or folded.startswith(("%26", "%3b", "%23", "%2526", "%253b", "%2523"), j)
+        ):
+            break
+        j += 1
+    if j == sp:
+        return after_red
+    tok = text[sp:j]
+    if _is_smuggled_token(
+        tok,
+        at_delim=_is_hard_tail_delim(folded, j, n),
+        allow_plain_at_delim=allow_plain_at_delim,
+    ):
+        return j
+    return after_red
+
+
 def _redact_pem_der(text: str, folded: str) -> str:
     has_pem = "-----begin " in folded
+    has_putty = "putty-user-key-file-" in folded
     has_b64 = "MII" in text
     has_hex = "3082" in text
-    if not (has_pem or has_b64 or has_hex):
+    if not (has_pem or has_putty or has_b64 or has_hex):
         return text
     s = text
     if has_pem:
@@ -302,6 +407,37 @@ def _redact_pem_der(text: str, folded: str) -> str:
             pos = end_pos
         out.append(text[pos:])
         s = "".join(out) if len(out) > 1 else text
+    if has_putty:
+        s_folded = folded if s is text else s.translate(_ASCII_LOWER_TRANS)
+        if "putty-user-key-file-" in s_folded:
+            putty_finder = _NeedleFinder(s_folded, "putty-user-key-file-")
+            mac_finder = _NeedleFinder(s_folded, "private-mac:")
+            blank_finder = _NeedleFinder(s, "\n\n")
+            out = []
+            pos = 0
+            n = len(s)
+            while pos < n:
+                b = putty_finder.find_from(pos)
+                if b == -1:
+                    break
+                ver_match = _PUTTY_VER_RE.match(s_folded, b + 20)
+                if ver_match is None:
+                    out.append(s[pos : b + 20])
+                    pos = b + 20
+                    continue
+                hdr_end = ver_match.end()
+                blank = blank_finder.find_from(hdr_end)
+                mac = mac_finder.find_from(hdr_end)
+                if mac != -1 and (blank == -1 or mac < blank):
+                    nl = s.find("\n", mac + 12)
+                    end_pos = nl if nl != -1 else n
+                else:
+                    end_pos = blank if blank != -1 else n
+                out.append(s[pos:b])
+                out.append("[REDACTED]")
+                pos = end_pos
+            out.append(s[pos:])
+            s = "".join(out) if len(out) > 1 else s
     if "MII" in s:
         s = _DER_B64_RE.sub("[REDACTED]", s)
     if "3082" in s:
@@ -409,13 +545,34 @@ def _redact_headers_and_kv(text: str, folded: str) -> str:
             break
         key_quote = m.group("quote") or ""
         close_quote = m.group("close") or ""
-        if key_quote != close_quote:
-            out.append(text[pos : m.start("name") + 1])
-            pos = m.start("name") + 1
-            continue
         name = m.group("name")
         is_header = _HEADER_KEY_SET_RE.match(name) is not None
         val_start = m.end()
+        if key_quote != close_quote:
+            if is_header and key_quote and not close_quote:
+                if val_start >= n:
+                    break
+                q_end = _scan_quoted_end(text, val_start - len(key_quote), key_quote)
+                # Stop at newline inside an unclosed header quote so subsequent lines survive.
+                nl = text.find("\n", val_start, q_end)
+                if nl != -1:
+                    q_end = nl
+                    has_close = False
+                elif key_quote == '\\"':
+                    has_close = q_end >= val_start + 2 and text[q_end - 2 : q_end] == '\\"'
+                else:
+                    has_close = q_end > val_start and text[q_end - 1] == key_quote
+                val_end = q_end - len(key_quote) if has_close else q_end
+                out.append(text[pos:val_start])
+                if val_end > val_start:
+                    out.append("[REDACTED]")
+                if has_close:
+                    out.append(key_quote)
+                pos = q_end
+                continue
+            out.append(text[pos : m.start("name") + 1])
+            pos = m.start("name") + 1
+            continue
         if val_start >= n:
             break
         out.append(text[pos:val_start])
@@ -589,26 +746,16 @@ def _redact_standalone_schemes(text: str, folded: str) -> str:
             if end == val_start:
                 pos = val_start
                 continue
-            # Also swallow `Bearer [REDACTED] extra_secret` when extra_secret has no trailing header `:`.
+            # Only swallow secret-shaped smuggled tokens after `Bearer [REDACTED] `, preserving prose like `for call`.
             tail_end = end
             if text.startswith("[REDACTED]", val_start) and end == val_start + 10:
-                sp = end
-                while sp < n and text[sp] in " \t":
-                    sp += 1
-                if sp < n and text[sp] != "\n" and not _SIBLING_KEY_RE.match(text, sp):
-                    if text[sp] not in ",;\"'()[]{}<>":
-                        extra_end = sp
-                        while extra_end < n:
-                            ch = text[extra_end]
-                            if ch == "[":
-                                mlen = _redacted_marker_len(folded, extra_end)
-                                if mlen:
-                                    extra_end += mlen
-                                    continue
-                            if ch in " \t\n\"',;)]}>&#":
-                                break
-                            extra_end += 1
-                        tail_end = extra_end
+                tail_end = _scan_smuggled_tail_end(
+                    text,
+                    folded,
+                    end,
+                    allow_plain_at_delim=False,
+                    stop_chars=" \t\n\"',;)]}>&#",
+                )
             out.append("[REDACTED]")
             pos = tail_end
             continue
@@ -633,6 +780,18 @@ def _redact_standalone_schemes(text: str, folded: str) -> str:
                 end += 1
             tok = text[val_start:end]
             if tok == "[REDACTED]":
+                tail_end = _scan_smuggled_tail_end(
+                    text,
+                    folded,
+                    end,
+                    allow_plain_at_delim=False,
+                    stop_chars=" \t\n\"',;)]}>&#",
+                )
+                if tail_end > end:
+                    out.append(text[pos:val_start])
+                    out.append("[REDACTED]")
+                    pos = tail_end
+                    continue
                 out.append(text[pos:end])
                 pos = end
                 continue
@@ -718,12 +877,18 @@ def _uri_prefix_scheme(folded: str, delim_pos: int, kind: str) -> str | None:
     return None
 
 
+_ENC_STOP_3 = frozenset({"%2f", "%3f", "%23", "%5c", "%20", "%09", "%0a", "%0d"})
+_ENC_STOP_5 = frozenset({"%252f", "%253f", "%2523", "%255c", "%2520", "%2509", "%250a", "%250d"})
+_ENC_EQ_STOP_3 = frozenset({"%3d", "%26", "%3b"})
+_ENC_EQ_STOP_5 = frozenset({"%253d", "%2526", "%253b"})
+
+
 def _encoded_stop_len(folded: str, i: int) -> int:
     if folded[i] != "%":
         return 0
-    if folded.startswith(("%2f", "%3f", "%23", "%5c", "%20", "%09", "%0a", "%0d"), i):
+    if folded[i : i + 3] in _ENC_STOP_3:
         return 3
-    if folded.startswith(("%252f", "%253f", "%2523", "%255c", "%2520", "%2509", "%250a", "%250d"), i):
+    if folded[i : i + 5] in _ENC_STOP_5:
         return 5
     return 0
 
@@ -731,17 +896,18 @@ def _encoded_stop_len(folded: str, i: int) -> int:
 def _encoded_eq_stop_len(folded: str, i: int) -> int:
     if folded[i] != "%":
         return 0
-    if folded.startswith(("%3d", "%26", "%3b"), i):
+    if folded[i : i + 3] in _ENC_EQ_STOP_3:
         return 3
-    if folded.startswith(("%253d", "%2526", "%253b"), i):
+    if folded[i : i + 5] in _ENC_EQ_STOP_5:
         return 5
     return 0
 
 
 def _redact_uri_userinfo(text: str, folded: str) -> str:
-    if "//" not in folded and r"\/\/" not in folded and "%2f%2f" not in folded and "%252f%252f" not in folded:
+    present = [(needle, len(needle), kind) for needle, kind in _URI_DELIMS if needle in folded]
+    if not present:
         return text
-    finders = [(_NeedleFinder(folded, needle), len(needle), kind) for needle, kind in _URI_DELIMS]
+    finders = [(_NeedleFinder(folded, needle), dlen, kind) for needle, dlen, kind in present]
     out: list[str] = []
     pos = 0
     n = len(text)
@@ -763,8 +929,24 @@ def _redact_uri_userinfo(text: str, folded: str) -> str:
             out.append(text[pos:start])
             pos = start
             continue
-        i = start
+        lead_red_end = -1
+        if start < n:
+            ch0 = folded[start]
+            if ch0 == "[":
+                mlen = _redacted_marker_len(folded, start)
+                if mlen:
+                    lead_red_end = start + mlen
+            elif ch0 in " \t" or (ch0 == "%" and folded[start : start + 3] == "%20") or (
+                ch0 == "%" and folded[start : start + 5] == "%2520"
+            ):
+                j = _skip_hws_or_pct_space(folded, start, n)
+                if j < n and folded[j] == "[":
+                    mlen = _redacted_marker_len(folded, j)
+                    if mlen:
+                        lead_red_end = j + mlen
+        i = lead_red_end if lead_red_end != -1 else start
         last_at = -1
+        used_slash_jump = False
         while i < n:
             ch = folded[i]
             if ch == "[":
@@ -772,6 +954,59 @@ def _redact_uri_userinfo(text: str, folded: str) -> str:
                 if mlen:
                     i += mlen
                     continue
+            sl_len = 0
+            if ch == "/":
+                sl_len = 1
+            elif ch == "%":
+                if folded.startswith("%252f", i):
+                    sl_len = 5
+                elif folded.startswith("%2f", i):
+                    sl_len = 3
+            if sl_len:
+                is_colon_slash = (
+                    (i > start and folded[i - 1] == ":")
+                    or (i >= start + 3 and folded[i - 3 : i] == "%3a")
+                    or (i >= start + 5 and folded[i - 5 : i] == "%253a")
+                )
+                can_jump = not used_slash_jump and (
+                    is_colon_slash or (lead_red_end != -1 and i >= lead_red_end)
+                )
+                if can_jump and i + sl_len < n and folded[i + sl_len] != "/":
+                    j = i + sl_len
+                    peek_at = -1
+                    peek_at_end = -1
+                    while j < n:
+                        pj = folded[j]
+                        if pj == "[":
+                            mlen = _redacted_marker_len(folded, j)
+                            if mlen:
+                                j += mlen
+                                continue
+                        if pj in _AUTH_STOP_CHARS:
+                            break
+                        if pj == "%":
+                            if _encoded_stop_len(folded, j):
+                                break
+                            if folded.startswith("%2540", j):
+                                peek_at = j
+                                peek_at_end = j + 5
+                                j += 5
+                                continue
+                            if folded.startswith("%40", j):
+                                peek_at = j
+                                peek_at_end = j + 3
+                                j += 3
+                                continue
+                        elif pj == "@":
+                            peek_at = j
+                            peek_at_end = j + 1
+                        j += 1
+                    if peek_at != -1:
+                        last_at = peek_at
+                        i = peek_at_end
+                        used_slash_jump = True
+                        continue
+                break
             if ch in _AUTH_STOP_CHARS:
                 break
             if ch == "%":
@@ -789,6 +1024,65 @@ def _redact_uri_userinfo(text: str, folded: str) -> str:
                 last_at = i
             i += 1
         auth_end = i
+        at_red_edge = (
+            lead_red_end != -1
+            and (
+                i == lead_red_end
+                or (i > start and folded[i - 1] in (":", "@"))
+                or (i >= start + 3 and folded[i - 3 : i] in ("%3a", "%40"))
+                or (i >= start + 5 and folded[i - 5 : i] in ("%253a", "%2540"))
+            )
+        )
+        if at_red_edge:
+            sp = _skip_hws_or_pct_space(folded, i, n)
+            if sp > i and sp < n:
+                sp2 = sp
+                if folded[sp2] == ":" and not folded.startswith("://", sp2):
+                    sp2 = _skip_hws_or_pct_space(folded, sp2 + 1, n)
+                if sp2 < n and folded[sp2] not in "\n?#\"'<>()[],;{}/":
+                    j = sp2
+                    peek_at = -1
+                    while j < n:
+                        pj = folded[j]
+                        if pj == "[":
+                            mlen = _redacted_marker_len(folded, j)
+                            if mlen:
+                                j += mlen
+                                continue
+                        if pj in _AUTH_STOP_CHARS:
+                            break
+                        if pj == "%":
+                            if _encoded_stop_len(folded, j) or folded.startswith(
+                                ("%26", "%3b", "%23", "%2526", "%253b", "%2523"), j,
+                            ):
+                                break
+                            if folded.startswith("%2540", j):
+                                peek_at = j
+                                j += 5
+                                continue
+                            if folded.startswith("%40", j):
+                                peek_at = j
+                                j += 3
+                                continue
+                        elif pj == "@":
+                            peek_at = j
+                        j += 1
+                    if peek_at != -1:
+                        out.append(text[pos:start])
+                        out.append("[REDACTED]")
+                        pos = peek_at
+                        continue
+                    if last_at == -1 and j > sp2:
+                        tok = text[sp2:j]
+                        if _is_smuggled_token(
+                            tok,
+                            at_delim=_is_hard_tail_delim(folded, j, n),
+                            allow_plain_at_delim=True,
+                        ):
+                            out.append(text[pos:start])
+                            out.append("[REDACTED]")
+                            pos = j
+                            continue
         if last_at != -1:
             userinfo = text[start:last_at]
             keep_git_ssh = scheme in _SSH_SCHEMES and userinfo.lower() == "git"
@@ -815,15 +1109,23 @@ def _redact_bare_userinfo(text: str, folded: str) -> str:
         if ch == "[":
             mlen = _redacted_marker_len(folded, i)
             if mlen:
-                i += mlen
+                after_m = i + mlen
+                if after_m >= n or folded[after_m] in _BARE_SEP_CHARS or (
+                    folded[after_m] == "%" and (_encoded_stop_len(folded, after_m) or _encoded_eq_stop_len(folded, after_m))
+                ):
+                    i = after_m
+                    continue
+            else:
+                i += 1
                 continue
-        if ch in _BARE_SEP_CHARS:
+        elif ch in _BARE_SEP_CHARS:
             i += 1
             continue
-        if ch == "%" and (_encoded_stop_len(folded, i) or _encoded_eq_stop_len(folded, i)):
+        elif ch == "%" and (_encoded_stop_len(folded, i) or _encoded_eq_stop_len(folded, i)):
             i += _encoded_stop_len(folded, i) or _encoded_eq_stop_len(folded, i)
             continue
         r_start = i
+        lead_red_len = _redacted_marker_len(folded, r_start) if folded[r_start] == "[" else 0
         first_colon = -1
         first_colon_end = -1
         last_at = -1
@@ -869,10 +1171,18 @@ def _redact_bare_userinfo(text: str, folded: str) -> str:
                 first_colon_end = i + 1
             i += 1
         r_end = i
-        if last_at != -1 and first_colon != -1 and first_colon < last_at and last_at_end < r_end:
-            prefix = folded[r_start:first_colon]
-            # Preserve `mailto:user@host` and scheme-prefixed addresses without a password segment.
-            if prefix not in _BENIGN_SCHEMES and first_colon_end < last_at:
+        has_target = last_at_end < r_end or (
+            r_end < n and (folded[r_end] == "/" or folded.startswith(("%2f", "%252f"), r_end))
+        )
+        if last_at != -1 and has_target:
+            if first_colon != -1 and first_colon < last_at:
+                prefix = folded[r_start:first_colon]
+                # Preserve `mailto:user@host` and scheme-prefixed addresses without a password segment.
+                if prefix not in _BENIGN_SCHEMES and first_colon_end < last_at:
+                    out.append(text[pos:r_start])
+                    out.append("[REDACTED]")
+                    pos = last_at
+            elif lead_red_len and r_start + lead_red_len < last_at:
                 out.append(text[pos:r_start])
                 out.append("[REDACTED]")
                 pos = last_at
@@ -900,11 +1210,13 @@ def _redact_params(text: str, folded: str) -> str:
             continue
         val_start = m.end()
         i = val_start
+        saw_redacted = False
         while i < n:
             ch = folded[i]
             if ch == "[":
                 mlen = _redacted_marker_len(folded, i)
                 if mlen:
+                    saw_redacted = True
                     i += mlen
                     continue
             if ch in "&;# \t\n\"')]}>,":
@@ -919,6 +1231,14 @@ def _redact_params(text: str, folded: str) -> str:
             out.append(text[pos:val_start])
             pos = val_start
             continue
+        if saw_redacted:
+            i = _scan_smuggled_tail_end(
+                text,
+                folded,
+                i,
+                allow_plain_at_delim=True,
+                stop_chars="&;# \t\n\"')]}>,",
+            )
         out.append(text[pos:val_start])
         out.append("[REDACTED]")
         pos = i
