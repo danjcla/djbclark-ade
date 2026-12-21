@@ -774,6 +774,19 @@ def _pi_configured_ceiling(provider: str, model: str) -> int | None:
     return None
 
 
+def _pi_model_route(snapshot: Mapping[str, Any]) -> str:
+    for key in ("runtimeInfo", "config"):
+        block = snapshot.get(key)
+        if isinstance(block, dict) and isinstance(block.get("model"), str) and block["model"]:
+            return block["model"]
+    return ""
+
+
+def _pi_tail_fallback_enabled(model_route: str) -> bool:
+    """Tail-scan fallback is for Pi-hosted Cursor only; other routes fail closed on ambiguous trees."""
+    return model_route.partition("/")[0] == "cursor"
+
+
 def _pi_model_ceiling(model: str, snapshot: Mapping[str, Any] | None) -> int | None:
     provider, _, model_id = model.partition("/")
     if not model_id:
@@ -1055,9 +1068,12 @@ def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
     with _open_regular_beneath(Path.home(), relative) as stream:
         with contextlib.suppress(OSError, ValueError, RecursionError):
             tree_tokens = _read_pi_context(stream, session)
-    tail_tokens = _pi_tail_latest_prompt_tokens(relative)
-    candidates = [value for value in (tree_tokens, tail_tokens) if isinstance(value, int) and value > 0]
-    return max(candidates) if candidates else None
+    if tree_tokens is not None:
+        return tree_tokens
+    model_route = _pi_model_route(snapshot)
+    if _pi_tail_fallback_enabled(model_route):
+        return _pi_tail_latest_prompt_tokens(relative)
+    return None
 
 
 _PI_START_TOLERANCE_SECONDS = 120
@@ -1195,7 +1211,7 @@ def _pi_sample_from_transcript(location: tuple[Path, str]) -> dict[str, Any]:
         if _pi_header(stream).get("id") != session:
             raise ValueError("Pi session header does not match the session ID")
         tokens, model, status = _pi_latest_usage(stream)
-    if tokens is None:
+    if tokens is None and _pi_tail_fallback_enabled(model):
         tokens = _pi_tail_latest_prompt_tokens(relative)
         if tokens is not None:
             status = "ok"
