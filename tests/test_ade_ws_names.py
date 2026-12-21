@@ -325,8 +325,9 @@ def test_exact_primitive_and_control_char_validation():
 
     assert wsn.parse(s_lead) is None
     assert wsn.parse("LEAD repo\n") is None
-    assert wsn.parse("LEAD repo (w\x1b)") is None
-    assert wsn.parse("LEAD repo (w\u202e)") is None
+    assert wsn.parse("LEAD repo (w\x00)") is None
+    assert wsn.parse("LEAD repo (w\x1b)") == ("LEAD", "repo", "w\x1b")
+    assert wsn.parse("LEAD repo (w\u202e)") == ("LEAD", "repo", "w\u202e")
     assert wsn.parse_legacy(_StrSub("MAIN repo")) is None
     assert wsn.parse_legacy(f"workers m {LEAD}\n") is None
     assert wsn.parse_legacy("MAIN repo\n") is None
@@ -859,3 +860,81 @@ def test_sanitizer_adversarial_50k_benchmarks():
         wsn._sanitize_diagnostic(payload)
         dt = time.perf_counter() - t0
         assert dt < budget, f"{label} ({len(payload)} chars) took {dt:.4f}s (budget {budget}s)"
+
+
+def test_parse_preserves_historical_control_chars_while_writers_fail_closed():
+    weird = "WORKER repo (Wave 7\x1b[31m\x07)"
+    parsed = wsn.parse(weird)
+    assert parsed == ("WORKER", "repo", "Wave 7\x1b[31m\x07")
+    assert parsed.box == "WORKER" and parsed.current is False
+    assert wsn.parse("WORKER repo\x1b[31m") is None
+    assert wsn.parse("WORKER repo (Wave 7\x00)") is None
+    assert wsn.parse("WORKER repo (Wave 7\n)") is None
+    for fn, args in [
+        (wsn.current_name, (parsed,)),
+        (wsn.check_work, (parsed.work,)),
+        (wsn.normalize_work, (parsed.work, parsed.repo)),
+        (wsn.build, ("WORKER", "repo", parsed.work)),
+        (wsn.normalize_window_entry, ("wks_b1", {"work": parsed.work})),
+    ]:
+        with pytest.raises(ValueError):
+            fn(*args)
+
+
+def test_primary_checkout_and_linked_worktree_propagate_real_control_char_primary(tmp_path, monkeypatch):
+    import os
+
+    main = tmp_path / "lib\tntech"
+    wt = tmp_path / "plain-wt"
+    try:
+        main.mkdir()
+    except OSError as exc:
+        pytest.skip(f"filesystem refuses tab in directory name: {exc}")
+    git = lambda *a: subprocess.run(["git", "-C", str(main), *a], check=True, capture_output=True)  # noqa: E731
+    git("init", "-q")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+    git("worktree", "add", "-q", "-b", "b", str(wt))
+
+    assert wsn.primary_checkout_of(str(wt)) == os.path.realpath(main)
+    assert wsn.linked_worktree(str(wt)) is True
+
+    # Spoofed/nonexistent control-char `.git` common dir, NUL, and non-.git control-char common dir stay rejected
+    real_parent = tmp_path / "clean-parent"
+    real_parent.mkdir()
+    monkeypatch.setattr(
+        wsn,
+        "_git",
+        lambda _p, *a: str(tmp_path / "ghost\x1b[31m" / ".git") if "--git-common-dir" in a else "",
+    )
+    assert wsn.primary_checkout_of(str(real_parent)) == os.path.realpath(real_parent)
+    monkeypatch.setattr(wsn, "_git", lambda _p, *a: str(real_parent / ".git\x00x") if "--git-common-dir" in a else "")
+    assert wsn.primary_checkout_of(str(real_parent)) == os.path.realpath(real_parent)
+    monkeypatch.setattr(wsn, "_git", lambda _p, *a: str(real_parent / ".git\x1b") if "--git-common-dir" in a else "")
+    assert wsn.primary_checkout_of(str(real_parent)) == os.path.realpath(real_parent)
+    # Existing parent directory without `.git` on disk must also be rejected when control chars are present
+    (tmp_path / "fake\tparent").mkdir()
+    other_gd = tmp_path / "other-gd"
+    other_gd.mkdir()
+    monkeypatch.setattr(
+        wsn,
+        "_git",
+        lambda _p, *a: (
+            str(tmp_path / "fake\tparent" / ".git") if "--git-common-dir" in a
+            else (str(other_gd) if "--git-dir" in a else "")
+        ),
+    )
+    assert wsn.primary_checkout_of(str(real_parent)) == os.path.realpath(real_parent)
+    assert wsn.linked_worktree(str(real_parent)) is False
+    # Relative control-char `.git` path must be rejected even if it exists under cwd
+    (tmp_path / "rel\tdir" / ".git").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        wsn,
+        "_git",
+        lambda _p, *a: (
+            "rel\tdir/.git" if "--git-common-dir" in a
+            else (str(other_gd) if "--git-dir" in a else "")
+        ),
+    )
+    assert wsn.primary_checkout_of(str(real_parent)) == os.path.realpath(real_parent)
+    assert wsn.linked_worktree(str(real_parent)) is False

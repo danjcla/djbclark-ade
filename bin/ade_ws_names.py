@@ -1119,8 +1119,15 @@ def build(kind: str, repo: str, work: str | None = None) -> str:
 
 
 def parse(name: str) -> Name | None:
-    """Read a current repo title or a historical parenthesized title for display."""
-    if type(name) is not str or _has_control_chars(name):
+    """Read a current repo title or a historical parenthesized title for display.
+
+    Exact `str` is required and NUL bytes are rejected. Current titles are ASCII-only
+    by regex; historical parenthesized titles preserve control/escape characters in
+    the display `work` suffix so callers such as `ade-worker-run` recognize owned
+    legacy windows and refuse them with escaped `!r` instead of failing open.
+    Builders, validators, and registry writers continue to reject control characters.
+    """
+    if type(name) is not str or "\x00" in name:
         return None
     if m := _CURRENT_RE.fullmatch(name):
         return Name(*m.groups(), "")
@@ -2056,10 +2063,17 @@ def primary_checkout_of(cwd: str, _depth: int = 0) -> str:
                 return os.path.realpath(cand)
         return path
     common = _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if not common or _has_control_chars(common):
+    if not common or "\x00" in common:
         return path
     if Path(common).name == ".git":
-        return os.path.realpath(Path(common).parent) if Path(common).parent.is_dir() else path
+        parent = Path(common).parent
+        if not parent.is_dir():
+            return path
+        if _has_control_chars(common) and not (os.path.isabs(common) and os.path.exists(common)):
+            return path
+        return os.path.realpath(parent)
+    if _has_control_chars(common):
+        return path
     first = _git(path, "worktree", "list", "--porcelain").split("\n")[:3]
     if first and first[0].startswith("worktree ") and "bare" not in first[1:]:
         raw_main = first[0][len("worktree "):]
@@ -2078,8 +2092,11 @@ def linked_worktree(path: str, _depth: int = 0) -> bool:
         return False
     gd = _git(path, "rev-parse", "--path-format=absolute", "--git-dir")
     common = _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if gd and common and not _has_control_chars(gd) and not _has_control_chars(common):
-        if os.path.realpath(gd) != os.path.realpath(common):
+    if gd and common and "\x00" not in gd and "\x00" not in common:
+        valid = True
+        if _has_control_chars(gd) or _has_control_chars(common):
+            valid = os.path.isabs(gd) and os.path.isabs(common) and os.path.exists(gd) and os.path.exists(common)
+        if valid and os.path.realpath(gd) != os.path.realpath(common):
             return True
     sup = _git(path, "rev-parse", "--show-superproject-working-tree")
     return bool(sup) and not _has_control_chars(sup) and linked_worktree(sup, _depth + 1)
