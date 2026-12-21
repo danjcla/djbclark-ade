@@ -747,17 +747,25 @@ def test_json_depth_surrogate_nonfinite_and_flock_guards(tmp_path, monkeypatch):
     assert gh_cache._check_json_depth(deep.read_text(encoding="utf-8")) is False
     assert gh_cache._read_json_safe(deep, root=cache_dir) is None
 
-    # Non-finite JSON constants, lone surrogates, invalid UTF-8, and non-dict rejected.
+    # Non-finite JSON constants, lone surrogates, invalid UTF-8, duplicate keys, huge ints, and non-dict rejected.
+    huge_int = "9" * (gh_cache.MAX_JSON_INT_DIGITS + 1)
     for name, raw in (
         ("nan.json", b'{"updated_at":NaN}'),
         ("inf.json", b'{"updated_at":Infinity}'),
         ("surrogate.json", b'{"k":"\\ud800"}'),
         ("badutf8.json", b"\xff\xfe"),
         ("list.json", b"[1,2,3]"),
+        ("dupkey.json", b'{"a":1,"a":2}'),
+        ("nested_dupkey.json", b'{"nested":{"k":1,"k":2}}'),
+        ("bigint.json", f'{{"n":{huge_int}}}'.encode("ascii")),
+        ("neg_bigint.json", f'{{"n":-{huge_int}}}'.encode("ascii")),
     ):
         p = cache_dir / name
         p.write_bytes(raw)
         assert gh_cache._read_json_safe(p, root=cache_dir) is None, name
+    ok_int = cache_dir / "ok_int.json"
+    ok_int.write_text(f'{{"n":{"9" * gh_cache.MAX_JSON_INT_DIGITS}}}', encoding="utf-8")
+    assert gh_cache._read_json_safe(ok_int, root=cache_dir) is not None
 
     # Boolean updated_at rejected by read_rate_limit; non-ASCII digits rejected by _parse_nonneg_int.
     env = {"HOME": str(tmp_path), "GH_HOST": "github.com"}
@@ -879,36 +887,86 @@ def test_http_parsing_subprocess_and_validation_guards(tmp_path, monkeypatch):
         )
     assert secret_val not in str(login_exc.value)
 
-    # _default_gh_runner sets shell=False, errors="replace", stdin=DEVNULL, and wraps TimeoutExpired/OSError/SubprocessError.
+    # _default_gh_runner uses Popen(start_new_session=True), killpg reaping, and wraps TimeoutExpired/OSError/SubprocessError.
+    import signal
+
     captured_kwargs: dict[str, object] = {}
+    killed_pgids: list[tuple[int, int]] = []
 
-    def fake_run_timeout(_cmd, **kwargs):
-        captured_kwargs.update(kwargs)
-        raise subprocess.TimeoutExpired(cmd=["gh", "-H", _join("Author", "ization: ", secret_val)], timeout=kwargs["timeout"])
+    class FakePopenTimeout:
+        def __init__(self, _cmd, **kwargs):
+            captured_kwargs.update(kwargs)
+            self.pid = 999999
+            self.returncode = None
+            self.stdout = None
+            self.stderr = None
 
-    monkeypatch.setattr(subprocess, "run", fake_run_timeout)
+        def communicate(self, timeout=None):
+            if timeout == 5.0 and killed_pgids:
+                self.returncode = -9
+                return "", ""
+            raise subprocess.TimeoutExpired(
+                cmd=["gh", "-H", _join("Author", "ization: ", secret_val)], timeout=timeout
+            )
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            self.returncode = -9
+            return -9
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopenTimeout)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: killed_pgids.append((pgid, sig)))
     run_fn = gh_cache._default_gh_runner("gh", timeout=5.0, env={"PATH": "/usr/bin"})
     with pytest.raises(gh_cache.RestGetError) as to_exc:
         run_fn(["api", "--", "repos/o/r"])
     assert captured_kwargs["shell"] is False
     assert captured_kwargs["errors"] == "replace"
     assert captured_kwargs["stdin"] is subprocess.DEVNULL
-    assert captured_kwargs["timeout"] == 5.0
+    assert captured_kwargs["start_new_session"] is True
+    assert killed_pgids == [(999999, signal.SIGKILL)]
     assert secret_val not in str(to_exc.value)
 
-    def fake_run_os(_cmd, **_kwargs):
+    def fake_popen_os(_cmd, **_kwargs):
         raise OSError(2, "No such file")
 
-    monkeypatch.setattr(subprocess, "run", fake_run_os)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen_os)
     with pytest.raises(gh_cache.RestGetError):
         run_fn(["api", "--", "repos/o/r"])
 
-    def fake_run_sub(_cmd, **_kwargs):
+    def fake_popen_sub(_cmd, **_kwargs):
         raise subprocess.SubprocessError("boom")
 
-    monkeypatch.setattr(subprocess, "run", fake_run_sub)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen_sub)
     with pytest.raises(gh_cache.RestGetError):
         run_fn(["api", "--", "repos/o/r"])
+
+    # Real grandchild reap verification on timeout.
+    monkeypatch.undo()
+    pid_file = tmp_path / "grandchild.pid"
+    slow_sh = _write_exe(
+        tmp_path / "slow-gh",
+        f"#!/bin/sh\nsleep 30 &\necho $! > {str(pid_file)!r}\nwait\n",
+    )
+    real_run = gh_cache._default_gh_runner(str(slow_sh), timeout=0.3, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+    with pytest.raises(gh_cache.RestGetError):
+        real_run(["api", "--", "repos/o/r"])
+    if pid_file.exists():
+        import time
+
+        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 1.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.02)
+        assert not alive, f"grandchild pid {gc_pid} survived killpg timeout reap"
 
 
 def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
@@ -997,24 +1055,100 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         _join("AI", "za", secret, "123456"),
         aws_key,
         _join("eyJ", "aaaaaaaaaa.", secret, "bbb.cccccc"),
+        # Wave 2 core leaks: env_tok, yaml_pw, der_b64_pkcs8_80 (multi-arg _join only)
+        _join("API_", "TOKEN=", secret),
+        _join("export MY_SEC", "RET_TO", "KEN=", secret),
+        _join('API_', 'TOKEN="', secret, '"'),
+        _join("DB_PASS", "WORD=", secret),
+        _join("SERVICE_API_", "KEY=", secret),
+        _join("pass", "word: ", secret),
+        _join('pass', 'word: "', secret, '"'),
+        _join("pass", "word: '", secret, "'"),
+        _join("  db_pass", "word: ", secret),
+        _join("pass", "word: ", secret, ", user: bob"),
+        _join("to", "ken: ", secret),
+        _join("pass", "word: // [REDACTED] ", secret),
+        _join("k", "ey=", "MII", "EvgIBADANBgkqhkiG9w0", "BAQEFAASCBK", "A" * 47),
+        _join("k", "ey=", "MC4CAQ", "AwBQYDK2VwBCIEI", "A" * 43),
+        _join("k", "ey=", "MIG", "fMA0GCSqGSIb3DQEBAQU", "AA4GNADCBiQ", "B" * 46),
+        # Wave 2 11 extra leaks + encoded/chained variants
+        _join("https://[REDACTED]@/", secret, "@example.com/a"),
+        _join("https://user:[REDACTED]/", secret, "@example.com/a"),
+        _join("https://user:[REDACTED] /", secret, "@example.com/a"),
+        _join("https://[REDACTED]/", secret, "@example.com/a"),
+        _join("https%3A%2F%2F%5BREDACTED%5D%2F", secret, "%40example.com%2Fa"),
+        _join("https%253A%252F%252F%255BREDACTED%255D%252F", secret, "%2540example.com%252Fa"),
+        _join("https%3A%2F%2F%5BREDACTED%5D%40%2F", secret, "%40example.com%2Fa"),
+        _join("https%3A%2F%2Fuser%3A%5BREDACTED%5D%2F", secret, "%40example.com%2Fa"),
+        _join("https://%5BREDACTED%5D%2F", secret, "%40example.com/a"),
+        _join("[REDACTED]/", secret, "@example.com/a"),
+        _join("user:[REDACTED]/", secret, "@example.com/a"),
+        _join("https://user:/", secret, "@example.com/a"),
+        _join("https://user:///", secret, "@example.com/a"),
+        _join("https%3A%2F%2Fuser%3A%2F", secret, "%40example.com%2Fa"),
+        _join("https://:/", secret, "@example.com/a"),
+        _join("https%3A%2F%2F%3A%2F", secret, "%40example.com%2Fa"),
+        _join("https:///", secret, "@example.com/a"),
+        _join("https%3A%2F%2F%2F", secret, "%40example.com%2Fa"),
+        _join("https%253A%252F%252F%252F", secret, "%2540example.com%252Fa"),
+        _join("https://@/", secret, "@example.com/a"),
+        _join("https%3A%2F%2F%40%2F", secret, "%40example.com%2Fa"),
+        _join("https%253A%252F%252F%2540%252F", secret, "%2540example.com%252Fa"),
+        _join("@/", secret, "@example.com/a"),
+        _join("%40%2F", secret, "%40example.com%2Fa"),
+        _join("%2540%252F", secret, "%2540example.com%252Fa"),
+        _join('{\\"to', 'ken\\": \\"', secret, '\\"}'),
+        _join('{\\"to', 'ken\\": \\"', secret, '\\", \\"ok\\": \\"1\\"}'),
+        _join('{"msg": "{\\"to', 'ken\\": \\"', secret, '\\"}"}'),
+        _join('{\\"to', 'ken\\": \\"foo\\\\\\"', secret, '\\", \\"ok\\": \\"1\\"}'),
+        _join('{\\"to', 'ken\\": \\"', secret),
+        _join('{\\"Author', 'ization\\": \\"Be', 'arer ', secret, '\\"}'),
+        _join("{\\'pass", "word\\': \\'", secret, "\\'}"),
+        # Idempotency & chained double-slash vectors
+        _join("to", "ken=//[REDACTED] ", secret, " [REDACTED]"),
+        _join("to", "ken=//[REDACTED] be", "arer ", secret),
+        _join("to", "ken=///[REDACTED] [REDACTED] ", secret),
+        _join("to", "ken=//[REDACTED]  //[REDACTED] ", secret),
+        _join("to", "ken=[[REDACTED]][[REDACTED]] ", secret),
     ]
+    der_fragments = (
+        "EvgIBADANBgkqhkiG9w0",
+        "AwBQYDK2VwBCIEI",
+        "fMA0GCSqGSIb3DQEBAQU",
+    )
     for sample in leak_samples:
         once = gh_cache.sanitize_diagnostic(sample)
         twice = gh_cache.sanitize_diagnostic(once)
         assert secret not in once, once
         assert aws_key not in once, once
+        for frag in der_fragments:
+            assert frag not in once, once
         assert once == twice, (once, twice)
+
+    # ISO-2022 charset designation sequences (e.g. \x1b)0, \x1b#8, \x1b$)0) stripped cleanly.
+    for ansi_in, ansi_exp in (
+        ("\x1b(Bhello", "hello"),
+        ("\x1b)0hello", "hello"),
+        ("\x1b#8hello", "hello"),
+        ("\x1b$)0hello", "hello"),
+        ("\x1b%Ghello", "hello"),
+        ("a\u202eb", "ab"),
+    ):
+        assert gh_cache.sanitize_diagnostic(ansi_in) == ansi_exp
 
     # Curl URL preservation.
     for curl_sample in (
         _join("cu", "rl ", "-", "u ", "alice", ":", secret, " https://example.com/ok"),
         _join("cu", "rl ", "-", "U ", "alice", ":", secret, " https://example.com/ok"),
         _join("cu", "rl ", "--oauth2-be", "arer ", secret, " https://example.com/ok"),
+        _join("cu", "rl ", '-H "Author', "ization: Be", "arer ", secret, '" https://example.com/ok'),
+        _join("cu", "rl ", '-H "X-Api-K', "ey: ", secret, '" https://example.com/ok'),
         _join("cu", "rl ", '-H "X-Api-K', "ey ", secret, '" https://example.com/ok'),
     ):
         cleaned = gh_cache.sanitize_diagnostic(curl_sample)
         assert secret not in cleaned
         assert "https://example.com/ok" in cleaned
+        assert gh_cache.sanitize_diagnostic(cleaned) == cleaned
 
     # Benign inputs preserved unchanged.
     for benign in (
@@ -1028,6 +1162,10 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         "Content-Type: application/json\nAccept: application/vnd.github+json",
         "failed to fetch repo: HTTP 404 Not Found",
         "Bearer authentication failed",
+        "the bearer of good news arrived",
+        "rate limit token bucket exhausted",
+        "rate limit token quota exhausted",
+        "rate limit token [REDACTED] exhausted",
         "Token expired",
         "Digest mismatch",
     ):
@@ -1037,7 +1175,13 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
     for probe in (
         lambda n: "https://" + "@" * (n - 8),
         lambda n: "https%3A%2F%2F" + "%40" * ((n - 14) // 3),
+        lambda n: "https://" + "[" * (n - 8),
+        lambda n: "https://" + "[REDACTED]/" * (n // 11),
         lambda n: "a:b@" * (n // 4),
+        lambda n: "a@/" * (n // 3),
+        lambda n: "token=" + "[" * n,
+        lambda n: "token:" + "[[" * (n // 2),
+        lambda n: r'{\"a\": \"b\", ' * (n // 13),
         lambda n: "Digest " + "a=b," * (n // 4),
         lambda n: "url=https://a/?x=1%20" * (n // 21),
         lambda n: _join("PuTTY-User-Key-", "File-2: ssh-rsa\nPublic-Lines: 999999\n") + "a\n" * (n // 2),
