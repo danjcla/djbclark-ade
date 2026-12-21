@@ -1295,3 +1295,110 @@ def test_sanitizer_18_50k_timing_benchmarks():
         parity._sanitize_diagnostic(payload)
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.1, f"benchmark {name} took {elapsed:.4f}s"
+
+
+def test_sanitizer_eq_dbl_slash_and_redacted_auth_smuggling():
+    sch_https = _join("ht", "tps", "://")
+    hdr_auth = _join("Author", "ization")
+    hdr_proxy = _join("Proxy-", "Author", "ization")
+    tok_bearer = _join("Bear", "er")
+    tok_basic = _join("Bas", "ic")
+    tok_digest = _join("Dig", "est")
+    k_tok = _join("tok", "en")
+    k_acc = _join("access", "_token")
+    k_api = _join("api", "-key")
+    k_pct = _join("tok", "%65n")
+    red = parity._REDACTED
+    t1 = _join("SMUG", "VAL01")
+    t2 = _join("SMUG", "VAL02")
+
+    leak_cases = [
+        # Scheme-relative =// credential URLs inside query, matrix, and nested forms.
+        (_join(sch_https, "a.example.test/r?x=//u:", t1, "@evil.example.test/p"), (t1, "u:")),
+        (_join(sch_https, "a.example.test/r?x=//", t1, "@evil.example.test/p"), (t1,)),
+        (_join(sch_https, "a.example.test/r?x=//u:", t1, "@evil.example.test/p&page=2"), (t1, "u:")),
+        (_join(sch_https, "a.example.test/r?x=//u:a;b@", "evil.example.test/p"), ("u:a", "a;b")),
+        (_join(sch_https, "a.example.test/r?x=//u:", t1, "@evil.example.test/p;jsessionid=", t2), (t1, t2, "u:")),
+        (_join(sch_https, "a.example.test/r?a=1;x=//u:", t1, "@evil.example.test/p"), (t1, "u:")),
+        (_join(sch_https, "a.example.test/r?x=//evil.example.test/r?y=//u:", t1, "@evil2.example.test/p"), (t1, "u:")),
+        (_join(sch_https, "a.example.test/r?x=//evil.example.test/r?", k_tok, "=", t1), (t1,)),
+        (_join(sch_https, "a.example.test/r?x=//", t1, "/@evil.example.test/p"), (t1,)),
+        (_join(sch_https, "a.example.test/r?x=%2F%2Fu%3A", t1, "%40evil.example.test%2Fp"), (t1,)),
+        (_join(sch_https, "a.example.test/r;x=//u:", t1, "@evil.example.test/p"), (t1, "u:")),
+        # Bare sensitive key=// values (with and without outer URL / delimiters).
+        (_join(k_tok, "=//", t1), (t1,)),
+        (_join(k_acc, "=//", t1), (t1,)),
+        (_join(k_api, "=//", t1), (t1,)),
+        (_join(sch_https, "a.example.test/r/", k_tok, "=//", t1), (t1,)),
+        (_join("foo=1&", k_tok, "=//", t1), (t1,)),
+        (_join(k_tok, "=//", t1, "&page=2"), (t1,)),
+        (_join(k_tok, "=//", t1, ";page=2"), (t1,)),
+        (_join("foo=//a/", k_tok, "=//", t1), (t1,)),
+        (_join(k_pct, "=//", t1), (t1,)),
+        (_join(k_tok, "%3D%2F%2F", t1), (t1,)),
+        # [REDACTED] auth header smuggling and spurious ]] regressions.
+        (_join(hdr_auth, ": ", tok_bearer, " ", red, " ", t1), (t1,)),
+        (_join(hdr_auth, ": ", red, " ", t1), (t1,)),
+        (_join(hdr_auth, ": ", tok_bearer, " ", red), (tok_bearer,)),
+        (_join(hdr_auth, ": ", red, t1), (t1,)),
+        (_join(hdr_auth, ": ", red, " ", t1, " ", t2), (t1, t2)),
+        (_join(hdr_auth, ": ", red, " ", tok_bearer, " ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", red, " ", tok_digest, ' username="u", ', "resp", "onse", '="', t1, '"'), (t1,)),
+        (_join(hdr_auth, ": ", red, ' username="u", ', "resp", "onse", '="', t1, '"'), (t1,)),
+        (_join(hdr_auth, ": ", red, ' "', t1, '"'), (t1,)),
+        (_join(hdr_auth, ": ", red, " u:", t1), (t1,)),
+        (_join(hdr_auth, ": ", red, " ", red, " ", t1), (t1,)),
+        (_join(hdr_auth, ": CustomScheme ", red, " ", t1), ("CustomScheme", t1)),
+        (_join(hdr_auth, ": ", tok_digest, " ", red, " ", "resp", "onse", '="', t1, '"'), (t1,)),
+        (_join(hdr_auth, ": ", tok_bearer, " prefix", red, t1), ("prefix", t1)),
+        (_join(hdr_proxy, ": ", tok_bearer, " ", red, " ", t1), (t1,)),
+        (_join(hdr_proxy, ": ", red, " ", t1), (t1,)),
+        (_join(hdr_auth, ": ", red, " ", hdr_proxy, ": ", tok_basic, " ", t1), (tok_basic, t1)),
+        (_join(hdr_auth, ": ", red, ' "', hdr_proxy, '": "', t1, '"'), (t1,)),
+        (_join(hdr_auth, ": ", red, "\n", hdr_auth, ": ", tok_bearer, " ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", tok_bearer, " ", red, " ", t1, "\n", hdr_auth, ": ", red), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", tok_bearer, " ", red, " ", t1, ", other"), (t1,)),
+        (_join(hdr_auth, ": ", red, " ", t1, ", other"), (t1,)),
+        (_join(hdr_auth, ": ", red, " [", t1, "]"), (t1,)),
+        (_join(hdr_auth, ": ", tok_bearer, " ", red, " [", t1, "]"), (t1,)),
+    ]
+    for raw, needles in leak_cases:
+        once = parity._sanitize_diagnostic(raw)
+        twice = parity._sanitize_diagnostic(once)
+        assert twice == once, f"not idempotent: {raw!r} -> {once!r} -> {twice!r}"
+        assert "]]" not in once, f"spurious ]] in {raw!r} -> {once!r}"
+        for needle in needles:
+            assert needle not in once, f"leaked {needle!r} in {raw!r} -> {once!r}"
+
+    # Verify exact outputs for key preservation and boundary cases.
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", tok_bearer, " ", red, " ", t1)) == _join(hdr_auth, ": ", red)
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", red, " ", t1)) == _join(hdr_auth, ": ", red)
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", red)) == _join(hdr_auth, ": ", red)
+    assert parity._sanitize_diagnostic(_join("[", hdr_auth, ": ", tok_bearer, " ", red, "]")) == _join("[", hdr_auth, ": ", red, "]")
+    assert parity._sanitize_diagnostic(_join("[", hdr_auth, ": ", red, "]")) == _join("[", hdr_auth, ": ", red, "]")
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", red, " status: 401")) == _join(hdr_auth, ": ", red, " status: 401")
+    assert parity._sanitize_diagnostic(_join('{"', hdr_auth, '": ', red, ', "ok": true}')) == _join('{"', hdr_auth, '": ', red, ', "ok": true}')
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", red, ", retry=true")) == _join(hdr_auth, ": ", red, ", retry=true")
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", red, " \\")) == _join(hdr_auth, ": ", red, " \\")
+    assert parity._sanitize_diagnostic(_join("[", k_tok, "=//", t1, "]")) == _join("[", k_tok, "=", red, "]")
+    assert parity._sanitize_diagnostic(_join(k_tok, "=//", red)) == _join(k_tok, "=", red)
+    assert parity._sanitize_diagnostic(_join(sch_https, "a.example.test/r?x=//example.test/@alice/repo")) == _join(
+        sch_https, "a.example.test/r?x=//example.test/@alice/repo"
+    )
+    assert parity._sanitize_diagnostic(_join(sch_https, "a.example.test/r?x=//u:", t1, "@evil.example.test/p&page=2")) == _join(
+        sch_https, "a.example.test/r?x=//", red, "@evil.example.test/p&page=2"
+    )
+    assert parity._sanitize_diagnostic("non_sensitive=//foo/bar") == "non_sensitive=//foo/bar"
+    assert parity._sanitize_diagnostic(_join("foo=", sch_https, "example.test/a")) == _join("foo=", sch_https, "example.test/a")
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", red, " ", t1, ", other")) == _join(hdr_auth, ": ", red, ", other")
+
+    # 50k O(N) guard for newly handled patterns.
+    for name, payload in (
+        ("tok_eq_dbl_slash_50k", _join(k_tok, "=//a&") * 5000),
+        ("query_eq_dbl_slash_50k", _join("?x=//a@b/") * 5555),
+        ("auth_red_smug_50k", _join(hdr_auth, ": ", red, " tok123456\n") * 1800),
+    ):
+        t0 = time.perf_counter()
+        parity._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"benchmark {name} took {elapsed:.4f}s"

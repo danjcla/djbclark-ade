@@ -534,12 +534,28 @@ def _consume_quoted(text: str, start: int, line_end: int) -> int:
 
 def _skip_auth_seg(text: str, j: int, line_end: int, *, allow_semi: bool = False) -> int:
     seg_re = _AUTH_SEG_SEMI_RE if allow_semi else _AUTH_SEG_RE
+    seg_start = j
+    red_len = len(_REDACTED)
+    bracket_depth = 0
     while j < line_end:
+        if text[j] == "[" and text.startswith(_REDACTED, j, line_end):
+            j += red_len
+            continue
         m = seg_re.match(text, j, line_end)
         if m is not None:
-            j = m.end()
+            m_end = m.end()
+            bracket_depth += text.count("[", j, m_end)
+            j = m_end
             if j >= line_end:
                 return line_end
+        if text[j] == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+                j += 1
+                continue
+            if j - seg_start >= red_len - 1 and text[j - red_len + 1 : j + 1] == _REDACTED:
+                j += 1
+                continue
         if text[j] == "\\" and j + 1 < line_end:
             j += 2
             continue
@@ -547,10 +563,88 @@ def _skip_auth_seg(text: str, j: int, line_end: int, *, allow_semi: bool = False
     return j
 
 
+def _consume_multi_part_tail(text: str, j: int, line_end: int, *, prefix_quoted: bool) -> int:
+    in_signed_headers = False
+    while j < line_end:
+        ws = j
+        wm = _AUTH_WS_RE.match(text, j, line_end)
+        if wm is not None:
+            j = wm.end()
+        if j >= line_end or text[j] in ("}", "]", ")"):
+            return ws
+        ch = text[j]
+        if ch == ";":
+            if in_signed_headers:
+                j += 1
+                continue
+            return ws
+        if ch == ",":
+            k = j + 1
+            km = _AUTH_WS_RE.match(text, k, line_end)
+            if km is not None:
+                k = km.end()
+            im = _AUTH_IDENT_RE.match(text, k, line_end)
+            if im is not None and im.end() < line_end and text[im.end()] == "=":
+                j = k
+                in_signed_headers = im.group(0).lower() == "signedheaders"
+                continue
+            return ws
+        if ch in ('"', "'"):
+            if prefix_quoted and ws == j:
+                return ws
+            j = _consume_quoted(text, j, line_end)
+            continue
+        im = _AUTH_IDENT_RE.match(text, j, line_end)
+        if im is not None and im.end() < line_end and text[im.end()] == "=":
+            in_signed_headers = im.group(0).lower() == "signedheaders"
+            j = im.end() + 1
+            if j < line_end and text[j] in ('"', "'"):
+                j = _consume_quoted(text, j, line_end)
+            else:
+                j = _skip_auth_seg(text, j, line_end, allow_semi=in_signed_headers)
+            continue
+        j = _skip_auth_seg(text, j, line_end)
+    return j
+
+
+def _consume_after_redacted(text: str, j: int, line_end: int, *, prefix_quoted: bool) -> int:
+    """Consume trailing tokens smuggled after a [REDACTED] token on an auth header line."""
+    j = _skip_auth_seg(text, j, line_end)
+    last_end = j
+    while j < line_end:
+        wm = _AUTH_WS_RE.match(text, j, line_end)
+        if wm is not None:
+            j = wm.end()
+        if j >= line_end or text[j] in (",", ";", "}", "]", ")"):
+            return last_end
+        if text[j] in ("A", "a", "P", "p", '"', "'") and _AUTH_HDR_RE.match(text, j, line_end) is not None:
+            return last_end
+        if text[j] in ('"', "'"):
+            if prefix_quoted:
+                return last_end
+            j = _consume_quoted(text, j, line_end)
+            last_end = j
+            continue
+        im = _AUTH_IDENT_RE.match(text, j, line_end)
+        if im is not None and im.end() < line_end and text[im.end()] == "=":
+            return _consume_multi_part_tail(text, j, line_end, prefix_quoted=prefix_quoted)
+        p = _skip_auth_seg(text, j, line_end)
+        tok = text[j:p]
+        if not tok:
+            return last_end
+        if tok.lower() in _MULTI_PART_AUTH_SCHEMES:
+            return _consume_multi_part_tail(text, p, line_end, prefix_quoted=prefix_quoted)
+        if tok.endswith(":"):
+            return last_end
+        j = p
+        last_end = j
+    return last_end
+
+
 def _consume_auth_value(text: str, start: int, line_end: int, *, prefix_quoted: bool) -> int:
     """Manually advance past an Authorization / Proxy-Authorization header value in O(N)."""
-    if text.startswith(_REDACTED, start):
-        return start + len(_REDACTED)
+    if text.startswith(_REDACTED, start, line_end):
+        return _consume_after_redacted(text, start + len(_REDACTED), line_end, prefix_quoted=prefix_quoted)
     j = start
     if j >= line_end:
         return j
@@ -565,47 +659,7 @@ def _consume_auth_value(text: str, start: int, line_end: int, *, prefix_quoted: 
         return j
 
     if first_low in _MULTI_PART_AUTH_SCHEMES:
-        in_signed_headers = False
-        while j < line_end:
-            ws = j
-            wm = _AUTH_WS_RE.match(text, j, line_end)
-            if wm is not None:
-                j = wm.end()
-            if j >= line_end or text[j] in ("}", "]", ")"):
-                return ws
-            ch = text[j]
-            if ch == ";":
-                if in_signed_headers:
-                    j += 1
-                    continue
-                return ws
-            if ch == ",":
-                k = j + 1
-                km = _AUTH_WS_RE.match(text, k, line_end)
-                if km is not None:
-                    k = km.end()
-                im = _AUTH_IDENT_RE.match(text, k, line_end)
-                if im is not None and im.end() < line_end and text[im.end()] == "=":
-                    j = k
-                    in_signed_headers = im.group(0).lower() == "signedheaders"
-                    continue
-                return ws
-            if ch in ('"', "'"):
-                if prefix_quoted and ws == j:
-                    return ws
-                j = _consume_quoted(text, j, line_end)
-                continue
-            im = _AUTH_IDENT_RE.match(text, j, line_end)
-            if im is not None and im.end() < line_end and text[im.end()] == "=":
-                in_signed_headers = im.group(0).lower() == "signedheaders"
-                j = im.end() + 1
-                if j < line_end and text[j] in ('"', "'"):
-                    j = _consume_quoted(text, j, line_end)
-                else:
-                    j = _skip_auth_seg(text, j, line_end, allow_semi=in_signed_headers)
-                continue
-            j = _skip_auth_seg(text, j, line_end)
-        return j
+        return _consume_multi_part_tail(text, j, line_end, prefix_quoted=prefix_quoted)
 
     ws = j
     wm = _AUTH_WS_RE.match(text, j, line_end)
@@ -618,10 +672,15 @@ def _consume_auth_value(text: str, start: int, line_end: int, *, prefix_quoted: 
             return ws
         return _consume_quoted(text, j, line_end)
     if first_low in _TOKEN_AUTH_SCHEMES:
-        return _skip_auth_seg(text, j, line_end)
+        p = _skip_auth_seg(text, j, line_end)
+        if _REDACTED in text[j:p]:
+            return _consume_after_redacted(text, p, line_end, prefix_quoted=prefix_quoted)
+        return p
     p = _skip_auth_seg(text, j, line_end)
     second = text[j:p]
     if second and ":" not in second:
+        if _REDACTED in second:
+            return _consume_after_redacted(text, p, line_end, prefix_quoted=prefix_quoted)
         return p
     return ws
 
@@ -633,7 +692,9 @@ def _scrub_auth_headers(text: str) -> str:
     n = len(text)
     out: list[str] = []
     pos = 0
+    changed = False
     cached_line_end = -1
+    red_len = len(_REDACTED)
     for match in _AUTH_HDR_RE.finditer(text):
         if match.start() < pos:
             continue
@@ -646,15 +707,22 @@ def _scrub_auth_headers(text: str) -> str:
         if val_start < cached_line_end and prefix_quoted and text[val_start] in ('"', "'"):
             q = text[val_start]
             val_end = _consume_quoted(text, val_start, cached_line_end)
+            repl = q + _REDACTED + q
+            if text[val_start:val_end] == repl:
+                continue
             out.append(text[pos:val_start])
-            out.append(q + _REDACTED + q)
+            out.append(repl)
             pos = val_end
+            changed = True
             continue
         val_end = _consume_auth_value(text, val_start, cached_line_end, prefix_quoted=prefix_quoted)
+        if val_end - val_start == red_len and text.startswith(_REDACTED, val_start, cached_line_end):
+            continue
         out.append(text[pos:val_start])
         out.append(_REDACTED)
         pos = val_end
-    if pos == 0:
+        changed = True
+    if not changed:
         return text
     out.append(text[pos:])
     return "".join(out)
@@ -670,12 +738,102 @@ def _strip_trailing_punct(val: str) -> tuple[str, str]:
     return val[:end], val[end:]
 
 
+def _is_bare_key_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch in "._%-")
+
+
+def _scrub_bare_eq_dbl_slash(seg: str) -> str:
+    """Scrub bare ``<sensitive_key>=//<val>`` segments without scheme/query markers in O(N)."""
+    if "=//" not in seg:
+        return seg
+    n = len(seg)
+    out: list[str] = []
+    pos = 0
+    search = 0
+    min_key_start = 0
+    while search < n:
+        eq = seg.find("=//", search)
+        if eq == -1:
+            break
+        k = eq
+        while k > min_key_start and _is_bare_key_char(seg[k - 1]):
+            k -= 1
+        key = seg[k:eq]
+        if not key or not _is_sensitive_param(key):
+            search = eq + 3
+            min_key_start = search
+            continue
+        val_start = eq + 1
+        val_end = seg.find("&", eq + 3)
+        semi_end = seg.find(";", eq + 3)
+        if val_end == -1:
+            val_end = n if semi_end == -1 else semi_end
+        elif semi_end != -1 and semi_end < val_end:
+            val_end = semi_end
+        raw_val = seg[val_start:val_end]
+        core_val, trailing = _strip_trailing_punct(raw_val)
+        if core_val != _REDACTED:
+            out.append(seg[pos:val_start])
+            out.append(_REDACTED)
+            out.append(trailing)
+            pos = val_end
+        search = val_end
+        min_key_start = val_end
+    if pos == 0:
+        return seg
+    out.append(seg[pos:])
+    return "".join(out)
+
+
+def _scrub_scheme_rel_value(val: str) -> str:
+    """Scrub scheme-relative ``//...`` query or matrix values without recursion."""
+    if not val.startswith("//"):
+        return val
+    body = val[2:]
+    q_idx = body.find("?")
+    h_idx = body.find("#")
+    if q_idx == -1 and h_idx == -1:
+        if "@" not in body and ";" not in body:
+            return val
+        return "//" + _scrub_before_qf(body, has_known_scheme=False, has_scheme=True)
+    if q_idx == -1:
+        qf_idx = h_idx
+    elif h_idx == -1:
+        qf_idx = q_idx
+    else:
+        qf_idx = q_idx if q_idx < h_idx else h_idx
+    head = body[:qf_idx]
+    tail = body[qf_idx:]
+    if "@" in tail and "//" in tail:
+        return _REDACTED
+    new_head = _scrub_before_qf(head, has_known_scheme=False, has_scheme=True) if ("@" in head or ";" in head) else head
+    if tail.startswith("?"):
+        hash_idx = tail.find("#", 1)
+        if hash_idx == -1:
+            new_tail = "?" + _scrub_query_section(tail[1:], _allow_scheme_rel=False)
+        else:
+            new_tail = (
+                "?"
+                + _scrub_query_section(tail[1:hash_idx], _allow_scheme_rel=False)
+                + "#"
+                + _scrub_fragment_section(tail[hash_idx + 1 :])
+            )
+    else:
+        new_tail = "#" + _scrub_fragment_section(tail[1:])
+    if new_head == head and new_tail == tail:
+        return val
+    return "//" + new_head + new_tail
+
+
 def _scrub_matrix_params(path_part: str) -> str:
-    if ";" not in path_part or "=" not in path_part:
+    if "=" not in path_part:
         return path_part
+    if ";" not in path_part:
+        return _scrub_bare_eq_dbl_slash(path_part) if "=//" in path_part else path_part
     segs = path_part.split(";")
-    out = [segs[0]]
-    changed = False
+    first = _scrub_bare_eq_dbl_slash(segs[0]) if "=//" in segs[0] else segs[0]
+    out = [first]
+    changed = first != segs[0]
     for seg in segs[1:]:
         eq = seg.find("=")
         if eq > 0:
@@ -686,11 +844,33 @@ def _scrub_matrix_params(path_part: str) -> str:
                 out.append(f"{key}={_REDACTED}{trailing}")
                 changed = True
                 continue
+            if core_val.startswith("//") and "@" in core_val:
+                sr = _scrub_scheme_rel_value(core_val)
+                if sr != core_val:
+                    out.append(f"{key}={sr}{trailing}")
+                    changed = True
+                    continue
         out.append(seg)
     return ";".join(out) if changed else path_part
 
 
-def _scrub_query_section(query: str) -> str:
+def _scrub_query_pair_val(key: str, core_val: str, trailing: str, *, allow_scheme_rel: bool) -> str | None:
+    if core_val == _REDACTED:
+        return None
+    if (
+        _is_sensitive_param(key)
+        or (_is_redirect_param(key) and _value_has_nested_secret(core_val))
+        or ("%" in core_val and _value_has_nested_secret(core_val) and _scrub_pct_value(core_val))
+    ):
+        return f"{key}={_REDACTED}{trailing}"
+    if allow_scheme_rel and core_val.startswith("//"):
+        sr = _scrub_scheme_rel_value(core_val)
+        if sr != core_val:
+            return f"{key}={sr}{trailing}"
+    return None
+
+
+def _scrub_query_section(query: str, *, _allow_scheme_rel: bool = True) -> str:
     if not query:
         return query
     pairs = query.split("&")
@@ -698,6 +878,17 @@ def _scrub_query_section(query: str) -> str:
     changed = False
     for pair in pairs:
         if ";" in pair:
+            if _allow_scheme_rel:
+                eq0 = pair.find("=")
+                if eq0 > 0:
+                    raw_v0 = pair[eq0 + 1 :]
+                    core_v0, trail_v0 = _strip_trailing_punct(raw_v0)
+                    if core_v0.startswith("//") and "@" in core_v0:
+                        repl0 = _scrub_query_pair_val(pair[:eq0], core_v0, trail_v0, allow_scheme_rel=True)
+                        if repl0 is not None:
+                            out.append(repl0)
+                            changed = True
+                            continue
             sub_parts = pair.split(";")
             sub_out: list[str] = []
             sub_changed = False
@@ -707,12 +898,9 @@ def _scrub_query_section(query: str) -> str:
                     key = sub[:eq]
                     raw_val = sub[eq + 1 :]
                     core_val, trailing = _strip_trailing_punct(raw_val)
-                    if core_val != _REDACTED and (
-                        _is_sensitive_param(key)
-                        or (_is_redirect_param(key) and _value_has_nested_secret(core_val))
-                        or ("%" in core_val and _value_has_nested_secret(core_val) and _scrub_pct_value(core_val))
-                    ):
-                        sub_out.append(f"{key}={_REDACTED}{trailing}")
+                    repl = _scrub_query_pair_val(key, core_val, trailing, allow_scheme_rel=_allow_scheme_rel)
+                    if repl is not None:
+                        sub_out.append(repl)
                         sub_changed = True
                         continue
                 sub_out.append(sub)
@@ -727,12 +915,9 @@ def _scrub_query_section(query: str) -> str:
             key = pair[:eq]
             raw_val = pair[eq + 1 :]
             core_val, trailing = _strip_trailing_punct(raw_val)
-            if core_val != _REDACTED and (
-                _is_sensitive_param(key)
-                or (_is_redirect_param(key) and _value_has_nested_secret(core_val))
-                or ("%" in core_val and _value_has_nested_secret(core_val) and _scrub_pct_value(core_val))
-            ):
-                out.append(f"{key}={_REDACTED}{trailing}")
+            repl = _scrub_query_pair_val(key, core_val, trailing, allow_scheme_rel=_allow_scheme_rel)
+            if repl is not None:
+                out.append(repl)
                 changed = True
                 continue
         out.append(pair)
@@ -956,7 +1141,7 @@ def _scrub_url_chunk(chunk: str) -> str:
 
 def _scrub_run_plain(run: str) -> str:
     if "://" not in run:
-        if "@" not in run and ";" not in run and "?" not in run and "#" not in run:
+        if "=//" not in run and "@" not in run and ";" not in run and "?" not in run and "#" not in run:
             return run
         return _scrub_url_chunk(run)
     parts: list[str] = []
@@ -984,6 +1169,7 @@ def _scrub_run_plain(run: str) -> str:
 def _scrub_urls_and_params(text: str) -> str:
     if (
         "://" not in text
+        and "=//" not in text
         and "@" not in text
         and ";" not in text
         and "?" not in text
@@ -999,6 +1185,7 @@ def _scrub_urls_and_params(text: str) -> str:
             continue
         if (
             "://" not in run
+            and "=//" not in run
             and "@" not in run
             and ";" not in run
             and "?" not in run
