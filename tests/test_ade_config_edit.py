@@ -707,6 +707,113 @@ def test_sanitizer_linear_timing_4k_50k_100k():
             assert ace.sanitize_diagnostic(out, max_chars=size + 64) == out
 
 
+def test_sanitizer_wave3_regressions():
+    s = _secret
+    vectors: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
+        # Double-bracket Digest variants (bare, spaced, semicolon, single/escaped quote, trailing tail)
+        (_join("Dig", "est [[", s("dgw1"), "]]"), (s("dgw1"),), ("Digest [REDACTED]",)),
+        (_join("Author", "ization: Dig", "est [[", s("dgw2"), "]]"), (s("dgw2"),), ("Authorization: Digest [REDACTED]",)),
+        (_join("Dig", 'est [[ username="a", response="', s("dgw3"), '" ]]'), (s("dgw3"),), ("Digest [REDACTED]",)),
+        (_join("Dig", 'est [[username="a"; response="', s("dgw4"), '"]]'), (s("dgw4"),), ("Digest [REDACTED]",)),
+        (_join("Dig", 'est [[username="a"]] ', s("dgw5")), (s("dgw5"),), ("Digest [REDACTED]",)),
+        (_join("Author", "ization: Dig", 'est [ [username="a", response="', s("dgw6"), '"] ]'), (s("dgw6"),), ("Authorization: Digest [REDACTED]",)),
+        (_join("Dig", 'est [["', s("dgw7"), '"]]'), (s("dgw7"),), ("Digest [REDACTED]",)),
+        (_join("Dig", "est [[nonce: ", s("dgw8"), "]]"), (s("dgw8"),), ("Digest [REDACTED]",)),
+        (_join("Dig", 'est [[username=\\"a\\", response=\\"', s("dgw9"), '\\"]]'), (s("dgw9"),), ("Digest [REDACTED]",)),
+        (_join("Dig", "est [[username='a', response='", s("dgw10"), "']]"), (s("dgw10"),), ("Digest [REDACTED]",)),
+        (_join("Dig", 'est [[username="a", bad="', s("dgw11"), '"]]'), (s("dgw11"),), ("Digest [REDACTED]",)),
+        (_join("Dig", 'est [[REDACTED]] response="', s("dgw12"), '"'), (s("dgw12"),), ("Digest [REDACTED]",)),
+        # Spaced slash-only password variants (raw and pct-encoded)
+        (_join("alice:/ ", s("sl1"), "@example.com"), ("alice:", s("sl1")), ("@example.com",)),
+        ("alice: / @example.com", ("alice:",), ("@example.com",)),
+        ("alice:/ @example.com", ("alice:",), ("@example.com",)),
+        ("alice: ///@example.com", ("alice:",), ("@example.com",)),
+        ("alice: // @example.com", ("alice:",), ("@example.com",)),
+        ("https://alice:/ @example.com", ("alice:",), ("https://[REDACTED]@example.com",)),
+        (_join("https://alice:/ ", s("sl2"), "@example.com"), ("alice:", s("sl2")), ("https://[REDACTED]@example.com",)),
+        (_join("alice:%2f ", s("sl3"), "@example.com"), ("alice:", s("sl3")), ("@example.com",)),
+        (_join("alice:%252f ", s("sl4"), "@example.com"), ("alice:", s("sl4")), ("@example.com",)),
+        ("alice:/ /@example.com", ("alice:",), ("@example.com",)),
+        ("alice: / /@example.com", ("alice:",), ("@example.com",)),
+        ("mailto:/ alice@example.com", ("mailto:",), ("@example.com",)),
+        # Bare @/ URI, pct-encoded URI, and raw variants with trailing @host (leak + idem)
+        (_join("https://@/", s("at1"), "@example.com"), (s("at1"),), ("https://[REDACTED]@example.com",)),
+        (_join("https://@//", s("at2"), "@example.com"), (s("at2"),), ("https://[REDACTED]@example.com",)),
+        (_join("https:///@/", s("at3"), "@example.com"), (s("at3"),), ("https:///[REDACTED]",)),
+        (_join("https%3A%2F%2F%40%2F", s("at4"), "%40example.com"), (s("at4"),), ("https%3A%2F%2F[REDACTED]%40example.com",)),
+        (_join("https%253A%252F%252F%2540%252F", s("at5"), "%2540example.com"), (s("at5"),), ("https%253A%252F%252F[REDACTED]%2540example.com",)),
+        (_join("https%3A%2F%2F%2F%40%2F", s("at6"), "%40example.com"), (s("at6"),), ("%40example.com",)),
+        (_join("@/", s("at7"), "@example.com"), (s("at7"),), ("[REDACTED]@example.com",)),
+        (_join("err @/", s("at8"), "@example.com"), (s("at8"),), ("@example.com",)),
+        (_join("%40%2F", s("at9"), "%40example.com"), (s("at9"),), ("%40example.com",)),
+        (_join("%2540%252F", s("at10"), "%2540example.com"), (s("at10"),), ("%2540example.com",)),
+        (_join("https://example.com/@/", s("at11"), "@example.com"), (s("at11"),), ("@example.com",)),
+        # Lone UTF-16 surrogates stripped
+        ("a\ud800b\udfffc", ("\ud800", "\udfff"), ("abc",)),
+        # Smuggling Case 4 preserves known URL schemes while redacting secrets
+        ("[REDACTED]%2540https://example.com", (), ("[REDACTED]%2540https://example.com",)),
+        (_join("[REDACTED]%2540", s("smu1"), "://example.com"), (s("smu1"),), ()),
+        (_join("https://[REDACTED]%253a%2540" * 3), (), ("https://[REDACTED]%2540https://[REDACTED]%2540",)),
+    ]
+    for raw, leaks, keep in vectors:
+        out = ace.sanitize_diagnostic(raw)
+        for leak in leaks:
+            assert leak not in out, (raw, out)
+        for kept in keep:
+            assert kept in out, (raw, out)
+        assert ace.sanitize_diagnostic(out) == out, (raw, out)
+
+    for benign in (
+        "https://example.com/@/path",
+        "https://example.com:8443/ alice@example.com",
+        "https://alice:8080/ @example.com",
+        "Digest [info] ok",
+    ):
+        assert ace.sanitize_diagnostic(benign) == benign
+
+
+def test_sanitizer_enc2_https_rep_linear():
+    # Regression guard for O(N^2) uncached _UI_STOP_RE.search on repeated https://%253a%2540.
+    def _median_sec(payload: str, *, default_max: bool = False) -> tuple[float, str]:
+        samples: list[float] = []
+        out = ""
+        for _ in range(3):
+            t0 = time.perf_counter()
+            if default_max:
+                out = ace.sanitize_diagnostic(payload)
+            else:
+                out = ace.sanitize_diagnostic(payload, max_chars=len(payload) + 64)
+            samples.append(time.perf_counter() - t0)
+        samples.sort()
+        return samples[1], out
+
+    small = "https://%253a%2540" * 700
+    large = "https://%253a%2540" * 2800
+    dt_small, _ = _median_sec(small)
+    dt_large, out_large = _median_sec(large)
+    assert dt_large < 0.25, f"enc2_https_rep 50k slow: {dt_large:.4f}s"
+    assert dt_large < max(dt_small, 0.002) * 7.0, f"superlinear scaling: small={dt_small:.4f}s large={dt_large:.4f}s"
+    assert ace.sanitize_diagnostic(out_large, max_chars=len(large) + 64) == out_large
+
+    # Default max_chars=4096 must also stay strictly linear because redaction runs before truncation.
+    dt_default, out_default = _median_sec("https://%253a%2540" * 2630, default_max=True)
+    assert dt_default < 0.25, f"enc2_https_rep default max_chars slow: {dt_default:.4f}s"
+    assert len(out_default) == ace.MAX_DIAG_CHARS
+    assert ace.sanitize_diagnostic(out_default) == out_default
+
+    # Companion repeated probes that exercise the same monotonic caches.
+    for probe in (
+        "https://[REDACTED]%253a%2540" * 2630,
+        "https://@/" * 5000 + "@",
+        _join("Dig", "est ") + "[[" * 20000,
+        _join("Dig", "est [[a]\n") * 5000,
+        "alice:/ " + " / " * 16000 + "@example.com",
+    ):
+        dt, out = _median_sec(probe)
+        assert dt < 0.25, f"slow probe dt={dt:.4f}s prefix={probe[:30]!r}"
+        assert ace.sanitize_diagnostic(out, max_chars=len(probe) + 64) == out
+
+
 def test_cli_safe_json_and_error_bounds():
     msg = ace.sanitize_diagnostic("x" * (ace.MAX_DIAG_CHARS + 500))
     assert len(msg) == ace.MAX_DIAG_CHARS
