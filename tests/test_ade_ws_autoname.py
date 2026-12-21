@@ -268,6 +268,21 @@ def test_strict_json_preparse_gates():
         with pytest.raises(ValueError):
             an._parse_json_strict(payload)
 
+    # Lone UTF-16 surrogate escapes rejected; valid surrogate pairs and escaped backslashes accepted.
+    for payload in (
+        r'{"a":"\uD800"}',
+        r'{"a":"\ud800"}',
+        r'{"a":"\uDC00"}',
+        r'{"a":"\uD83D\uD83D"}',
+        r'{"a":"\uD83D\uDE00\uDC00"}',
+        r'{"a":"\\\uD800"}',
+        r'{"\uD800":"v"}',
+    ):
+        with pytest.raises(ValueError, match="surrogate"):
+            an._parse_json_strict(payload)
+    assert an._parse_json_strict(r'{"a":"\uD83D\uDE00"}') == {"a": "\U0001f600"}
+    assert an._parse_json_strict(r'{"a":"\\uD800"}') == {"a": r"\uD800"}
+
 
 def test_validation_rejects_subclasses_controls_and_bad_home(tmp_path, monkeypatch):
     repo = git_repo(tmp_path)
@@ -300,8 +315,8 @@ def test_validation_rejects_subclasses_controls_and_bad_home(tmp_path, monkeypat
         assert an.decide(info(repo, agent={"labels": {"ade.lead": bad}}))["action"] == "skip"
         assert an.decide(info(repo, agent={"labels": {"slice": bad}}))["action"] == "skip"
 
-    # Relative, empty, or control-containing HOME fails closed.
-    for bad_home in ("", "relative/dir", "a/b", str(tmp_path) + "\x1b[31m"):
+    # Relative, empty, dotdot, or control-containing HOME fails closed.
+    for bad_home in ("", "relative/dir", "a/b", str(tmp_path) + "\x1b[31m", "/tmp/../etc", "/..", "/a/b/.."):
         monkeypatch.setenv("HOME", bad_home)
         d = an.decide(info(repo))
         assert d["action"] == "skip" and "HOME" in d["reason"]
@@ -310,9 +325,17 @@ def test_validation_rejects_subclasses_controls_and_bad_home(tmp_path, monkeypat
     assert d["action"] == "skip" and "HOME" in d["reason"]
     monkeypatch.undo()
 
-    # Unset HOME falls back to passwd database home directory.
+    # Double-dot inside a segment name (not a traversal segment) is allowed.
+    monkeypatch.setenv("HOME", str(tmp_path / "a..b"))
+    assert an.decide(info(repo))["action"] == "rename"
+
+    # Unset HOME falls back to passwd database home directory (which also rejects dotdot).
     monkeypatch.delenv("HOME", raising=False)
     assert an.decide(info(repo))["action"] == "rename"
+    monkeypatch.setattr(an.pwd, "getpwuid", lambda _uid: type("_Pw", (), {"pw_dir": "/tmp/../etc"})())
+    d = an.decide(info(repo))
+    assert d["action"] == "skip" and "account home" in d["reason"]
+    monkeypatch.undo()
 
     # Non-WATCH title with ZWJ still renames repo; spoofed WATCH title with Cf does not match WATCH.
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -447,12 +470,49 @@ def test_sanitize_diag_coverage_and_idempotency():
         ("gh_tok", _join("gh", "p_", "1234", "5678"), _join("1234", "5678")),
         ("multiline_hdr", "Authorization: Bearer " + _join("ml_", "1") + "\nCookie: s=" + _join("ml_", "2") + "\nHello world", _join("ml_", "1")),
         ("crlf_hdr", "Authorization: Bearer " + _join("cr_", "1") + "\r\nX-API-Key: " + _join("cr_", "2") + "\r\nDone", _join("cr_", "2")),
+        ("obs_fold_auth", "Authorization:\n  Bearer " + _join("of_", "auth9") + "\nX-Ok: 1", _join("of_", "auth9")),
+        ("obs_fold_auth_empty", "Authorization:\n  \nX-Ok: 1", "DO_NOT_HIDE_SENTINEL"),
+        ("obs_fold_cookie", "Cookie:\n  sid=" + _join("of_", "cook9") + "\nX-Ok: 1", _join("of_", "cook9")),
+        ("obs_fold_bearer", "Bearer\n  " + _join("of_", "br9") + "\nX-Ok: 1", _join("of_", "br9")),
+        ("bare_u_p_host", _join("alice", ":", "pw99", "@", "db.example.com", ":5432/app"), _join("pw", "99")),
+        ("enc_uri_pct1", _join("https%3A%2F%2F", "alice", "%3A", "ep1", "%40", "example.com%2Fpath"), _join("ep", "1")),
+        ("enc_uri_pct2", _join("https%253A%252F%252F", "alice", "%253A", "ep2", "%2540", "example.com%252Fpath"), _join("ep", "2")),
+        ("enc_uri_mixed", _join("https://", "alice", ":", "em1", "%40", "example.com/path"), _join("em", "1")),
+        ("q_code", "https://example.com/cb?code=" + _join("oa_", "code9") + "&state=ok", _join("oa_", "code9")),
+        ("q_code_pct", "https://example.com/cb%3Fcode%3D" + _join("oa_", "pc9") + "%26state%3Dok", _join("oa_", "pc9")),
+        ("pfx_xai", _join("xa", "i-", "AbCdEf", "123456"), _join("AbCdEf", "123456")),
+        ("pfx_glpat", _join("gl", "pat-", "AbCdEf", "123456"), _join("AbCdEf", "123456")),
+        ("pfx_ya29", _join("ya", "29.", "AbCdEf", "123456"), _join("AbCdEf", "123456")),
+        ("pfx_hf", _join("hf", "_", "AbCdEf", "123456"), _join("AbCdEf", "123456")),
+        ("pfx_npm", _join("npm", "_", "AbCdEf", "123456"), _join("AbCdEf", "123456")),
+        ("pfx_discord", _join("MT" + "A" * 22, ".", "BbCcDd", ".", "e" * 27), "e" * 16),
+        ("st_sk_live", _join("sk", "_live_", "AbCdEf", "123456"), _join("AbCdEf", "123456")),
+        ("private_token_hdr", "Private-Token: " + _join("pt_", "9911"), _join("pt_", "9911")),
+        ("x_amz_sec_tok", "X-Amz-Security-Token: " + _join("amz_", "8822"), _join("amz_", "8822")),
+        ("dbl_slash_red_sp", _join("https://", "[REDACTED]", " ", "smug", "sp", "@example.com/p"), _join("smug", "sp")),
+        ("dbl_slash_red_sp_bare", _join("https://", "[REDACTED]", " ", "smug", "ns"), _join("smug", "ns")),
+        ("dbl_slash_inner_red_sp", _join("https://example.com//", "[REDACTED]", " ", "smug", "in", "@host/p"), _join("smug", "in")),
+        ("dbl_slash_inner_space_red_sp", _join("https://example.com// ", "[REDACTED]", " ", "smug", "ins", "@host/p"), _join("smug", "ins")),
+        ("cli_token_flag", "tool --token " + _join("ct_", "1122") + " --ok", _join("ct_", "1122")),
+        ("cli_token_eq", "tool --token=" + _join("cte_", "1122") + " --ok", _join("cte_", "1122")),
+        ("cli_token_eq_q", 'tool --token="' + _join("cteq_", "1122") + '" --ok', _join("cteq_", "1122")),
+        ("kv_quoted_tok", 'token="' + _join("qkv_", "1122") + '" ok=1', _join("qkv_", "1122")),
+        ("cli_api_key_flag", "tool --api-key " + _join("cak_", "3344") + " --ok", _join("cak_", "3344")),
+        ("cli_api_key_eq", "tool --api-key=" + _join("cake_", "3344") + " --ok", _join("cake_", "3344")),
+        ("cli_password_flag", "tool --password " + _join("cpw_", "5566") + " --ok", _join("cpw_", "5566")),
+        ("cli_u_pw", "curl -u " + _join("alice", ":", "cupw_77") + " https://example.com", _join("cupw_", "77")),
+        ("cli_u_pw_glued", "curl -u" + _join("alice", ":", "cupwg_77") + " https://example.com", _join("cupwg_", "77")),
+        ("cli_user_eq_pw", "curl --user=" + _join("alice", ":", "cupe_77") + " https://example.com", _join("cupe_", "77")),
     ]
     for name, raw, forbidden in cases:
         once = an._sanitize_diag(raw, limit=None)
         twice = an._sanitize_diag(once, limit=None)
         assert forbidden not in once, f"{name}: leaked in {once!r}"
         assert once == twice, f"{name}: not idempotent: {once!r} != {twice!r}"
+
+    # Verify obs_fold_auth preserves trailing header context cleanly and stays idempotent.
+    obs_out = an._sanitize_diag("Authorization:\n  Bearer " + _join("of_", "auth9") + "\nX-Ok: 1", limit=None)
+    assert "X-Ok: 1" in obs_out and obs_out == an._sanitize_diag(obs_out, limit=None)
 
     assert "nextline" in an._sanitize_diag("Authorization: [REDACTED]\n" + _join("next", "line"), limit=None)
     assert "Hello world" in an._sanitize_diag("Authorization: Bearer " + _join("ml_", "1") + "\nHello world", limit=None)
@@ -461,6 +521,25 @@ def test_sanitize_diag_coverage_and_idempotency():
     )
     assert an._sanitize_diag("[token=[REDACTED]]") == "[token=[REDACTED]]"
     assert an._sanitize_diag("[[1, 2]]") == "[[1, 2]]"
+    # Preservation invariants (clean URLs, git SSH, email, OCI digest, benign prefixes/flags/exit code).
+    preserved = [
+        "git@github.com:org/repo.git",
+        "https://example.com/api/v1?page=2&limit=10",
+        "mailto:alice@example.com",
+        "https://example.com/?email=alice%40example.com",
+        "https%3A%2F%2Fexample.com%2F%40author",
+        "https://[REDACTED]@api.example.com/v1",
+        "ghcr.io/org/app:latest@sha256:abcdef123456",
+        "exit code=2",
+        "code=0",
+        "npm_config_registry",
+        "hf_hub_cache",
+        "git push -u origin main",
+        "python3 -u script.py",
+        "tool --token --verbose",
+    ]
+    for sample in preserved:
+        assert an._sanitize_diag(sample, limit=None) == sample, f"altered preserved string: {sample!r}"
     # Truncation avoids splitting [REDACTED].
     trunc = an._sanitize_diag("abcde [REDACTED] xyz", limit=13)
     assert "[RED" not in trunc or "[REDACTED]" in trunc
@@ -473,6 +552,14 @@ def test_sanitize_diag_linear_time_stress():
         ("https_bare_at_50k", "https://" + "@" * 50000),
         ("https_bare_at_alt_50k", "https://" + "a@" * 25000),
         ("https_ats_up_8k", "https://" + "u:p@" * 2000),
+        ("enc_https_bare_at_50k", "https%3A%2F%2F" + "%40" * 16700),
+        ("enc2_https_bare_at_50k", "https%253A%252F%252F" + "%2540" * 10000),
+        ("https_dbl_slash_50k", "https://" + "//" * 25000),
+        ("https_dbl_red_2700", "https://[REDACTED] " * 2700),
+        ("bare_at_50k", "a:b@" * 12500),
+        ("cli_dash_50k", "--x " * 12500),
+        ("discord_50k", ("a" * 24 + ".") * 2000),
+        ("obs_fold_50k", "Authorization:\n" * 3300),
         ("auth_red_2700", "Authorization: [REDACTED] " * 2700),
         ("auth_nl_red_2700", "Authorization: [REDACTED]\n" * 2700),
         ("token_eq_5000", "token=" * 5000),
@@ -493,4 +580,3 @@ def test_sanitize_diag_linear_time_stress():
         dt = time.perf_counter() - t0
         assert dt < 0.08, f"{name} took {dt:.4f}s (limit 0.08s)"
         assert isinstance(out, str)
-

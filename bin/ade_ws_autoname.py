@@ -78,6 +78,14 @@ _HEADER_NEEDLES = (
     "x-secret-token",
     "x-csrf-token",
     "x-xsrf-token",
+    "private-token",
+    "private_token",
+    "x-amz-security-token",
+    "x_amz_security_token",
+    "x-amz-credential",
+    "x-amz-signature",
+    "x-goog-credential",
+    "x-goog-signature",
     "api-key",
     "api_key",
     "apikey",
@@ -120,6 +128,7 @@ _SECRET_KEYS = frozenset({
     "bearer",
     "client_secret",
     "client-secret",
+    "code",
     "cookie",
     "credential",
     "credentials",
@@ -142,6 +151,8 @@ _SECRET_KEYS = frozenset({
     "phpsessid",
     "private_key",
     "private-key",
+    "private_token",
+    "private-token",
     "proxy_authorization",
     "proxy-authorization",
     "pwd",
@@ -189,6 +200,11 @@ _SLACK_HOOK_PREFIXES = (
     _join("hooks.", "slack-gov.", "com/", "services/"),
 )
 
+_ENTROPY_GUARD_PREFIXES = frozenset({
+    _join("hf", "_"),
+    _join("npm", "_"),
+})
+
 _TOKEN_PREFIX_RULES: tuple[tuple[str, str, int, int, bool, bool], ...] = (
     # (prefix, allowed_charset, min_tail, max_tail_or_0, require_left_wb, require_right_wb)
     (_join("github", "_pat_"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", 4, 0, True, False),
@@ -207,6 +223,15 @@ _TOKEN_PREFIX_RULES: tuple[tuple[str, str, int, int, bool, bool], ...] = (
     (_join("sk", "-ant-"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", 4, 0, True, False),
     (_join("sk", "-proj-"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", 4, 0, True, False),
     (_join("sk", "-"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", 16, 0, True, False),
+    (_join("sk", "_live_"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", 8, 0, True, False),
+    (_join("sk", "_test_"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", 8, 0, True, False),
+    (_join("rk", "_live_"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", 8, 0, True, False),
+    (_join("rk", "_test_"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", 8, 0, True, False),
+    (_join("xa", "i-"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", 8, 0, True, False),
+    (_join("gl", "pat-"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", 8, 0, True, False),
+    (_join("ya", "29."), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-", 8, 0, True, False),
+    (_join("hf", "_"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", 12, 0, True, False),
+    (_join("npm", "_"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", 12, 0, True, False),
     (_join("AI", "za"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", 20, 0, True, False),
     (_join("MI", "IE"), "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=_-", 24, 0, True, False),
 )
@@ -215,17 +240,73 @@ _TOKEN_CHARSETS = {rule[0]: frozenset(rule[1]) for rule in _TOKEN_PREFIX_RULES}
 _BRACKET_TOK_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~+/=-")
 _RED_GLUED_OK = frozenset(" \t\n;,.)]}>\"'&@/:")
 _URI_HARD_STOPS = frozenset(" \t\n\"'\\<>`?#)]},;")
+_DBL_RED_STOPS = frozenset("\n\"'\\<>`?#;)]},")
 _AUTH_VAL_DELIMS = frozenset(";,)]}>\"'\n")
 _KV_STOP_CHARS = frozenset(" \t\n?&;#\"'\\()[]{},<>`/:")
 _KV_VAL_STOP_CHARS = frozenset(" \t\n&;#,<>`\"'\\(){}")
 _HOOK_STOP_CHARS = frozenset(" \t\n\"'?#&;)]},<>`")
 _AT_SLASH_STOP_CHARS = frozenset(" \t\n\"'\\<>`?#&;()[]{},")
+_BARE_USERINFO_STOP_CHARS = frozenset(" \t\n\"'\\<>`?#&;()[]{},=/")
+_HOST_START_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-[")
+_BARE_INFO_SKIP_SCHEMES = frozenset({"mailto", "sip", "sips", "xmpp"})
+_OCI_DIGEST_PREFIXES = ("sha256:", "sha512:", "sha1:")
 _PCT_DELIMS = frozenset({"%23", "%3f", "%26", "%3b", "%2f", "%3a", "%20", "%22", "%27"})
 _PCT2_DELIMS = frozenset({"%2523", "%253f", "%2526", "%253b", "%252f", "%253a", "%2520", "%2522", "%2527"})
 _PCT_VAL_DELIMS = frozenset({"%26", "%3b", "%20", "%22", "%27"})
 _PCT2_VAL_DELIMS = frozenset({"%2526", "%253b", "%2520", "%2522", "%2527"})
+_ENC_URI_STOPS_3 = frozenset({"%23", "%3f", "%20", "%22", "%27", "%26", "%3b"})
+_ENC_URI_STOPS_5 = frozenset({"%2523", "%253f", "%2520", "%2522", "%2527", "%2526", "%253b"})
+_QUERY_DELIM_RAW = frozenset("?&;")
+_QUERY_DELIM_PCT3 = frozenset({"%3f", "%26", "%3b"})
+_QUERY_DELIM_PCT5 = frozenset({"%253f", "%2526", "%253b"})
+_DBL_PREV_RAW = frozenset("= \t\n\"'(&?;,{[(<>/")
+_DBL_PREV_PCT3 = frozenset({"%3d", "%3f", "%26", "%3b", "%20", "%22", "%27", "%2f"})
+_DBL_PREV_PCT5 = frozenset({"%253d", "%253f", "%2526", "%253b", "%2520", "%2522", "%2527", "%252f"})
+_SCHEME_MARKERS = ("://", "%3a%2f%2f", "%253a%252f%252f")
+_DBL_MARKERS = ("//", "%2f%2f", "%252f%252f")
 _HEX_CHARS = frozenset("0123456789abcdef")
 _KV_OPS = ("=", "%3d", "%253d")
+_CLI_BOUNDARY_CHARS = frozenset(" \t\n\"'([,;={")
+_CLI_VAL_STOP_CHARS = frozenset(" \t\n;,)[]}\"'")
+_CLI_LONG_FLAGS = tuple(sorted((
+    "--access-token",
+    "--access_token",
+    "--api-key",
+    "--api_key",
+    "--apikey",
+    "--auth-token",
+    "--auth_token",
+    "--bearer",
+    "--client-secret",
+    "--client_secret",
+    "--csrf-token",
+    "--csrf_token",
+    "--id-token",
+    "--id_token",
+    "--pass",
+    "--passphrase",
+    "--passwd",
+    "--password",
+    "--private-key",
+    "--private_key",
+    "--refresh-token",
+    "--refresh_token",
+    "--secret",
+    "--secret-key",
+    "--secret_key",
+    "--session-id",
+    "--session_id",
+    "--signing-key",
+    "--signing_key",
+    "--token",
+    "--webhook-secret",
+    "--webhook_secret",
+    "--xsrf-token",
+    "--xsrf_token",
+), key=len, reverse=True))
+_CLI_USER_FLAGS = ("--user", "-u")
+_CLI_FLAG_NEEDLES = _CLI_LONG_FLAGS + _CLI_USER_FLAGS
+_CLI_LONG_FLAG_SET = frozenset(_CLI_LONG_FLAGS)
 
 
 def _has_unsafe_chars(text: str) -> bool:
@@ -492,7 +573,8 @@ def _redact_headers_and_auth(text: str) -> str:
         return text
     low = text.translate(_ASCII_LOWER)
     offsets = {needle: low.find(needle, 0) for needle in _AUTH_NEEDLES}
-    if all(v == -1 for v in offsets.values()):
+    active = [needle for needle in _AUTH_NEEDLES if offsets[needle] != -1]
+    if not active:
         return text
 
     out: list[str] = []
@@ -506,7 +588,7 @@ def _redact_headers_and_auth(text: str) -> str:
     while pos < n:
         best_idx = -1
         best_needle = ""
-        for needle in _AUTH_NEEDLES:
+        for needle in active:
             idx = offsets[needle]
             if idx != -1 and idx < pos:
                 idx = low.find(needle, pos)
@@ -531,11 +613,28 @@ def _redact_headers_and_auth(text: str) -> str:
             if j >= n or text[j] != ":":
                 offsets[best_needle] = low.find(best_needle, best_idx + 1)
                 continue
-            j = _skip_hws(text, j + 1, n)
-            out.append(text[pos:j])
-            if j >= n or text[j] == "\n":
-                pos = j
-                continue
+            colon_after = j + 1
+            j = _skip_hws(text, colon_after, n)
+            folded_empty_nl = False
+            while j < n and text[j] == "\n" and j + 1 < n and text[j + 1] in " \t":
+                folded_empty_nl = True
+                j = _skip_hws(text, j + 1, n)
+            if folded_empty_nl:
+                if j >= n or text[j] in "\n;":
+                    out.append(text[pos:colon_after])
+                    if j < n and text[j] == "\n" and j + 1 <= last_non_ws:
+                        out.append(";")
+                    pos = j
+                    continue
+                out.append(text[pos:colon_after])
+                out.append(" ")
+            else:
+                out.append(text[pos:j])
+                if j >= n or text[j] in "\n;":
+                    if j < n and text[j] == "\n" and j + 1 <= last_non_ws:
+                        out.append(";")
+                    pos = j
+                    continue
             q_open = _match_open_quote(text, j, n)
             if q_open is not None:
                 q, body_start = q_open
@@ -580,17 +679,26 @@ def _redact_headers_and_auth(text: str) -> str:
         if best_idx > 0 and low[best_idx - 1] == "_":
             offsets[best_needle] = low.find(best_needle, best_idx + 1)
             continue
-        if end_name >= n or text[end_name] not in " \t:":
+        is_folded_scheme = end_name + 1 < n and text[end_name] == "\n" and text[end_name + 1] in " \t"
+        if end_name >= n or (text[end_name] not in " \t:" and not is_folded_scheme):
             offsets[best_needle] = low.find(best_needle, best_idx + 1)
             continue
         sep_idx = end_name
         if text[sep_idx] == ":":
             sep_idx += 1
         j = _skip_hws(text, sep_idx, n)
+        folded_scheme_nl = False
+        while j < n and text[j] == "\n" and j + 1 < n and text[j + 1] in " \t":
+            folded_scheme_nl = True
+            j = _skip_hws(text, j + 1, n)
         if j >= n or text[j] == "\n" or text[j] in ";,)]}>":
             offsets[best_needle] = low.find(best_needle, best_idx + 1)
             continue
-        out.append(text[pos:j])
+        if folded_scheme_nl:
+            out.append(text[pos:sep_idx])
+            out.append(" ")
+        else:
+            out.append(text[pos:j])
         if _is_exact_redacted_at(text, j, n):
             end_red = j + len(_REDACTED)
             out.append(_REDACTED)
@@ -662,10 +770,117 @@ def _redact_headers_and_auth(text: str) -> str:
     return "".join(out)
 
 
-def _should_redact_uri_auth(text: str, auth_start: int, last_at: int) -> bool:
+def _find_first_slash(text: str, low: str, start: int, end: int, has_pct: bool) -> tuple[int, int]:
+    best = text.find("/", start, end)
+    best_len = 1 if best != -1 else 0
+    if has_pct:
+        p1 = low.find("%2f", start, end)
+        if p1 != -1 and (best == -1 or p1 < best):
+            best = p1
+            best_len = 3
+        p2 = low.find("%252f", start, end)
+        if p2 != -1 and (best == -1 or p2 < best):
+            best = p2
+            best_len = 5
+    return best, best_len
+
+
+def _find_last_at(text: str, low: str, start: int, end: int, has_pct: bool) -> tuple[int, int]:
+    best = text.rfind("@", start, end)
+    best_len = 1 if best != -1 else 0
+    if has_pct:
+        p1 = low.rfind("%40", start, end)
+        if p1 > best:
+            best = p1
+            best_len = 3
+        p2 = low.rfind("%2540", start, end)
+        if p2 > best:
+            best = p2
+            best_len = 5
+    return best, best_len
+
+
+def _find_first_colon(text: str, low: str, start: int, end: int, has_pct: bool) -> tuple[int, int]:
+    best = text.find(":", start, end)
+    best_len = 1 if best != -1 else 0
+    if has_pct:
+        p1 = low.find("%3a", start, end)
+        if p1 != -1 and (best == -1 or p1 < best):
+            best = p1
+            best_len = 3
+        p2 = low.find("%253a", start, end)
+        if p2 != -1 and (best == -1 or p2 < best):
+            best = p2
+            best_len = 5
+    return best, best_len
+
+
+def _at_len_at(text: str, low: str, idx: int, n: int, has_pct: bool) -> int:
+    if idx < n and text[idx] == "@":
+        return 1
+    if has_pct:
+        if idx + 3 <= n and low[idx:idx + 3] == "%40":
+            return 3
+        if idx + 5 <= n and low[idx:idx + 5] == "%2540":
+            return 5
+    return 0
+
+
+def _slash_len_at(text: str, low: str, idx: int, n: int, has_pct: bool) -> int:
+    if idx < n and text[idx] == "/":
+        return 1
+    if has_pct:
+        if idx + 3 <= n and low[idx:idx + 3] == "%2f":
+            return 3
+        if idx + 5 <= n and low[idx:idx + 5] == "%252f":
+            return 5
+    return 0
+
+
+def _enc_uri_stop_at(low: str, idx: int, n: int) -> bool:
+    if idx + 3 <= n and low[idx:idx + 3] in _ENC_URI_STOPS_3:
+        return True
+    if idx + 5 <= n and low[idx:idx + 5] in _ENC_URI_STOPS_5:
+        return True
+    return False
+
+
+def _dbl_marker_prev_ok(text: str, low: str, marker_idx: int, marker: str) -> bool:
+    if marker == "//":
+        if marker_idx > 0 and text[marker_idx - 1] == ":":
+            return False
+        if marker_idx == 0 or text[marker_idx - 1] in _DBL_PREV_RAW:
+            return True
+        after_hws = _skip_hws(text, marker_idx + 2, len(text))
+        return text.startswith(_REDACTED, after_hws)
+    if marker == "%2f%2f":
+        if marker_idx >= 3 and low[marker_idx - 3:marker_idx] == "%3a":
+            return False
+        if marker_idx == 0 or text[marker_idx - 1] in _DBL_PREV_RAW:
+            return True
+        return marker_idx >= 3 and low[marker_idx - 3:marker_idx] in _DBL_PREV_PCT3
+    # "%252f%252f"
+    if marker_idx >= 5 and low[marker_idx - 5:marker_idx] == "%253a":
+        return False
+    if marker_idx == 0 or text[marker_idx - 1] in _DBL_PREV_RAW:
+        return True
+    if marker_idx >= 3 and low[marker_idx - 3:marker_idx] in _DBL_PREV_PCT3:
+        return True
+    return marker_idx >= 5 and low[marker_idx - 5:marker_idx] in _DBL_PREV_PCT5
+
+
+def _should_redact_uri_auth(
+    text: str,
+    low: str,
+    auth_start: int,
+    last_at: int,
+    at_len: int,
+    has_pct: bool,
+) -> bool:
     if last_at <= auth_start:
         return False
-    first_slash = text.find("/", auth_start, last_at)
+    n = len(text)
+    first_slash, slash_len = _find_first_slash(text, low, auth_start, last_at, has_pct)
     if first_slash == -1:
         return True
     if first_slash == auth_start:
@@ -673,50 +888,107 @@ def _should_redact_uri_auth(text: str, auth_start: int, last_at: int) -> bool:
     prefix = text[auth_start:first_slash]
     if _REDACTED in prefix:
         return True
-    if ":" in prefix:
-        right = prefix.split(":", 1)[1]
-        if not right.isdigit() or text[first_slash:first_slash + 2] == "/@":
+    after_slash = first_slash + slash_len
+    slash_at_len = _at_len_at(text, low, after_slash, n, has_pct)
+    c_idx, c_len = _find_first_colon(text, low, auth_start, first_slash, has_pct)
+    if c_idx != -1:
+        right = low[c_idx + c_len:first_slash]
+        if not right.isdigit() or slash_at_len > 0:
             return True
-    if text[last_at:last_at + 2] == "@/":
+    if _slash_len_at(text, low, last_at + at_len, n, has_pct) > 0:
         return True
-    if text[first_slash:first_slash + 2] == "/@":
-        if text.find("@", first_slash + 2, last_at + 1) != -1 or "." not in prefix:
+    if slash_at_len > 0:
+        if after_slash < last_at or "." not in prefix:
             return True
     return False
 
 
 def _redact_uris(text: str) -> str:
-    """Redact URI userinfo, `//` authority creds, `=//` creds, and bare `@/` in O(N)."""
+    """Redact URI userinfo (raw and percent-encoded), `//` creds, `[REDACTED] ` smuggling, and bare `@/` in O(N)."""
     n = len(text)
-    next_scheme = text.find("://", 0)
-    next_dbl = text.find("//", 0)
-    if next_scheme != -1 or next_dbl != -1:
+    has_pct = "%" in text
+    low = text.translate(_ASCII_LOWER) if has_pct else text
+    s_markers = _SCHEME_MARKERS if has_pct else ("://",)
+    d_markers = _DBL_MARKERS if has_pct else ("//",)
+    s_off = {m: low.find(m, 0) for m in s_markers}
+    d_off = {m: low.find(m, 0) for m in d_markers}
+    s_active = [m for m in s_markers if s_off[m] != -1]
+    d_active = [m for m in d_markers if d_off[m] != -1]
+    if s_active or d_active:
         out: list[str] = []
         pos = 0
         while pos < n:
-            if next_scheme != -1 and next_scheme < pos:
-                next_scheme = text.find("://", pos)
-            if next_dbl != -1 and next_dbl < pos:
-                next_dbl = text.find("//", pos)
-            if next_scheme == -1 and next_dbl == -1:
+            best_s = -1
+            best_s_m = ""
+            for m in s_active:
+                idx = s_off[m]
+                if idx != -1 and idx < pos:
+                    idx = low.find(m, pos)
+                    s_off[m] = idx
+                if idx != -1 and (best_s == -1 or idx < best_s or (idx == best_s and len(m) > len(best_s_m))):
+                    best_s = idx
+                    best_s_m = m
+            best_d = -1
+            best_d_m = ""
+            for m in d_active:
+                idx = d_off[m]
+                if idx != -1 and idx < pos:
+                    idx = low.find(m, pos)
+                    d_off[m] = idx
+                if idx != -1 and (best_d == -1 or idx < best_d or (idx == best_d and len(m) > len(best_d_m))):
+                    best_d = idx
+                    best_d_m = m
+            if best_s == -1 and best_d == -1:
                 break
-            use_scheme = next_scheme != -1 and (next_dbl == -1 or next_scheme <= next_dbl)
+            use_scheme = best_s != -1 and (best_d == -1 or best_s <= best_d)
             if use_scheme:
-                marker_idx = next_scheme
-                auth_start = marker_idx + 3
+                marker_idx = best_s
+                marker_m = best_s_m
+                auth_start = marker_idx + len(marker_m)
             else:
-                marker_idx = next_dbl
-                if marker_idx > 0 and text[marker_idx - 1] == ":":
-                    next_dbl = text.find("//", marker_idx + 2)
+                marker_idx = best_d
+                marker_m = best_d_m
+                if not _dbl_marker_prev_ok(text, low, marker_idx, marker_m):
+                    d_off[marker_m] = low.find(marker_m, marker_idx + len(marker_m))
                     continue
-                if marker_idx > 0 and text[marker_idx - 1] not in "= \t\n\"'(&?;,{[(<>/":
-                    next_dbl = text.find("//", marker_idx + 2)
-                    continue
-                auth_start = marker_idx + 2
-            if next_scheme != -1 and next_scheme < auth_start:
-                next_scheme = text.find("://", auth_start)
+                auth_start = marker_idx + len(marker_m)
+
+            # Find next scheme marker strictly at or after auth_start to bound authority scan.
+            limit = n
+            for m in s_active:
+                idx = s_off[m]
+                if idx != -1 and idx < auth_start:
+                    idx = low.find(m, auth_start)
+                    s_off[m] = idx
+                if idx != -1 and idx < limit:
+                    limit = idx
+
+            # Handle `//[REDACTED] <secret>@host` and `//[REDACTED] <secret>` smuggling.
+            red_start = _skip_hws(text, auth_start, limit) if not use_scheme else auth_start
+            if text.startswith(_REDACTED, red_start):
+                after_red = red_start + len(_REDACTED)
+                if after_red < limit and text[after_red] in " \t":
+                    tok_start = _skip_hws(text, after_red, limit)
+                    scan = tok_start
+                    while scan < limit:
+                        ch = text[scan]
+                        if ch in _DBL_RED_STOPS:
+                            break
+                        if has_pct and ch == "%" and _enc_uri_stop_at(low, scan, limit):
+                            break
+                        scan += 1
+                    if scan > tok_start:
+                        la, _la_len = _find_last_at(text, low, after_red, scan, has_pct)
+                        if la != -1:
+                            out.append(text[pos:auth_start])
+                            out.append(_REDACTED)
+                            pos = la
+                            continue
+                        out.append(text[pos:after_red])
+                        pos = scan
+                        continue
+
             hard_end = auth_start
-            limit = next_scheme if next_scheme != -1 else n
             rel_br = 0
             while hard_end < limit:
                 ch = text[hard_end]
@@ -729,17 +1001,33 @@ def _redact_uris(text: str) -> str:
                         break
                 elif ch in _URI_HARD_STOPS:
                     break
+                elif has_pct and ch == "%" and _enc_uri_stop_at(low, hard_end, limit):
+                    break
                 hard_end += 1
-            last_at = text.rfind("@", auth_start, hard_end)
-            if last_at != -1 and _should_redact_uri_auth(text, auth_start, last_at):
+            last_at, at_len = _find_last_at(text, low, auth_start, hard_end, has_pct)
+            if last_at != -1 and _should_redact_uri_auth(text, low, auth_start, last_at, at_len, has_pct):
                 out.append(text[pos:auth_start])
                 out.append(_REDACTED)
                 pos = last_at
             else:
+                inner_dbl = -1
+                if last_at == -1 and "[REDACTED]" in text[auth_start:hard_end]:
+                    inner_dbl = text.find("//" + _REDACTED, auth_start, hard_end)
+                if inner_dbl == -1 and last_at == -1 and hard_end < limit and text[hard_end] in " \t":
+                    after_sp = _skip_hws(text, hard_end, limit)
+                    if text.startswith(_REDACTED, after_sp):
+                        prev_dbl = text.rfind("//", auth_start, hard_end)
+                        if prev_dbl != -1 and text[prev_dbl + 2:hard_end].strip() == "":
+                            inner_dbl = prev_dbl
+                if inner_dbl != -1:
+                    out.append(text[pos:inner_dbl])
+                    pos = inner_dbl
+                    d_off["//"] = inner_dbl
+                    if "//" not in d_active:
+                        d_active.append("//")
+                    continue
                 out.append(text[pos:hard_end])
                 pos = hard_end
-            if next_dbl != -1 and next_dbl < pos:
-                next_dbl = text.find("//", pos)
         if pos < n:
             out.append(text[pos:])
         text = "".join(out)
@@ -747,31 +1035,109 @@ def _redact_uris(text: str) -> str:
     # Sub-pass: bare `@/` without a `://` or `//` prefix.
     n = len(text)
     at_slash = text.find("@/", 0)
-    if at_slash == -1:
+    if at_slash != -1:
+        out = []
+        pos = 0
+        while at_slash != -1:
+            start = at_slash
+            while start > pos:
+                c = text[start - 1]
+                if c in _AT_SLASH_STOP_CHARS:
+                    break
+                if c == "/" and start - 2 >= pos and text[start - 2] == "/":
+                    break
+                if c == ":" and start >= pos + 3 and text[start - 3:start] == "://":
+                    break
+                start -= 1
+            if start < at_slash:
+                out.append(text[pos:start])
+                out.append(_REDACTED)
+                pos = at_slash
+            else:
+                out.append(text[pos:at_slash + 2])
+                pos = at_slash + 2
+            at_slash = text.find("@/", pos) if pos < n else -1
+        if pos < n:
+            out.append(text[pos:])
+        text = "".join(out)
+
+    return _redact_bare_userinfo(text)
+
+
+def _redact_bare_userinfo(text: str) -> str:
+    """Redact bare `user:pass@host` (raw or percent-encoded) in strict O(N) time."""
+    has_pct = "%" in text
+    if "@" not in text and not has_pct:
         return text
-    out = []
+    low = text.translate(_ASCII_LOWER) if has_pct else text
+    if "@" not in text and "%40" not in low and "%2540" not in low:
+        return text
+    n = len(text)
+    at_markers = ("@", "%40", "%2540") if has_pct else ("@",)
+    at_off = {m: low.find(m, 0) for m in at_markers}
+    at_active = [m for m in at_markers if at_off[m] != -1]
+    if not at_active:
+        return text
+    out: list[str] = []
     pos = 0
-    while at_slash != -1:
-        start = at_slash
-        while start > pos:
-            c = text[start - 1]
-            if c in _AT_SLASH_STOP_CHARS:
+    emit_pos = 0
+    while pos < n:
+        best_at = -1
+        best_m = ""
+        for m in at_active:
+            idx = at_off[m]
+            if idx != -1 and idx < pos:
+                idx = low.find(m, pos)
+                at_off[m] = idx
+            if idx != -1 and (best_at == -1 or idx < best_at):
+                best_at = idx
+                best_m = m
+        if best_at == -1:
+            break
+        tok_start = best_at
+        while tok_start > pos:
+            if text[tok_start - 1] in _BARE_USERINFO_STOP_CHARS:
                 break
-            if c == "/" and start - 2 >= pos and text[start - 2] == "/":
+            if has_pct:
+                if tok_start - 3 >= pos and low[tok_start - 3:tok_start] in _DBL_PREV_PCT3:
+                    break
+                if tok_start - 3 >= pos and low[tok_start - 3:tok_start] == "%23":
+                    break
+                if tok_start - 5 >= pos and low[tok_start - 5:tok_start] in _DBL_PREV_PCT5:
+                    break
+                if tok_start - 5 >= pos and low[tok_start - 5:tok_start] == "%2523":
+                    break
+            tok_start -= 1
+        tok_end = best_at + len(best_m)
+        while tok_end < n:
+            ch = text[tok_end]
+            if ch in _BARE_USERINFO_STOP_CHARS:
                 break
-            if c == ":" and start >= pos + 3 and text[start - 3:start] == "://":
-                break
-            start -= 1
-        if start < at_slash:
-            out.append(text[pos:start])
+            if has_pct and ch == "%":
+                if (tok_end + 3 <= n and (low[tok_end:tok_end + 3] in _DBL_PREV_PCT3 or low[tok_end:tok_end + 3] == "%23")) or (
+                    tok_end + 5 <= n and (low[tok_end:tok_end + 5] in _DBL_PREV_PCT5 or low[tok_end:tok_end + 5] == "%2523")
+                ):
+                    break
+            tok_end += 1
+        last_at, last_at_len = _find_last_at(text, low, tok_start, tok_end, has_pct)
+        host_start = last_at + last_at_len
+        redact = False
+        if last_at > tok_start and host_start < n and text[host_start] in _HOST_START_CHARS:
+            if not low.startswith(_OCI_DIGEST_PREFIXES, host_start):
+                c_idx, c_len = _find_first_colon(text, low, tok_start, last_at, has_pct)
+                if c_idx != -1 and tok_start < c_idx and c_idx + c_len < last_at:
+                    c2_idx, _c2_len = _find_first_colon(text, low, c_idx + c_len, last_at, has_pct)
+                    if c2_idx != -1 or low[tok_start:c_idx] not in _BARE_INFO_SKIP_SCHEMES:
+                        redact = True
+        if redact:
+            out.append(text[emit_pos:tok_start])
             out.append(_REDACTED)
-            pos = at_slash
-        else:
-            out.append(text[pos:at_slash + 2])
-            pos = at_slash + 2
-        at_slash = text.find("@/", pos) if pos < n else -1
-    if pos < n:
-        out.append(text[pos:])
+            emit_pos = last_at
+        pos = max(tok_end, best_at + len(best_m))
+    if not out:
+        return text
+    if emit_pos < n:
+        out.append(text[emit_pos:])
     return "".join(out)
 
 
@@ -820,6 +1186,16 @@ def _is_pct_delim_starting_at(low: str, idx: int, n: int) -> bool:
     return False
 
 
+def _is_query_delim_before(text: str, low: str, k_start: int, floor: int) -> bool:
+    if k_start > floor and text[k_start - 1] in _QUERY_DELIM_RAW:
+        return True
+    if k_start - 3 >= floor and low[k_start - 3:k_start] in _QUERY_DELIM_PCT3:
+        return True
+    if k_start - 5 >= floor and low[k_start - 5:k_start] in _QUERY_DELIM_PCT5:
+        return True
+    return False
+
+
 def _redact_kv_and_matrix(text: str) -> str:
     """Redact query/kv/matrix/percent-encoded secret parameters in strict O(N)."""
     n = len(text)
@@ -827,7 +1203,8 @@ def _redact_kv_and_matrix(text: str) -> str:
         return text
     low = text.translate(_ASCII_LOWER)
     offsets = {op: low.find(op, 0) for op in _KV_OPS}
-    if all(v == -1 for v in offsets.values()):
+    active = [op for op in _KV_OPS if offsets[op] != -1]
+    if not active:
         return text
 
     out: list[str] = []
@@ -840,7 +1217,7 @@ def _redact_kv_and_matrix(text: str) -> str:
     while scan_pos < n:
         best_idx = -1
         best_op = ""
-        for op in _KV_OPS:
+        for op in active:
             idx = offsets[op]
             if idx != -1 and idx < scan_pos:
                 idx = low.find(op, scan_pos)
@@ -869,22 +1246,19 @@ def _redact_kv_and_matrix(text: str) -> str:
                 break
             k_start -= 1
         key_norm = _normalize_kv_key(low[k_start:best_idx])
+        if key_norm.startswith("--"):
+            key_norm = key_norm[2:]
+        elif key_norm.startswith("-"):
+            key_norm = key_norm[1:]
         if key_norm not in _SECRET_KEYS:
             floor = op_end
             scan_pos = op_end
             continue
 
-        out.append(text[emit_pos:op_end])
         val_start = op_end
-        if val_start >= n or text[val_start] in _KV_VAL_STOP_CHARS or _is_pct_delim_starting_at(low, val_start, n):
-            floor = val_start
-            scan_pos = val_start
-            emit_pos = val_start
-            depth_cursor = val_start
-            continue
-
         q_open = _match_open_quote(text, val_start, n)
         if q_open is not None:
+            out.append(text[emit_pos:op_end])
             q, body_start = q_open
             q_end = _scan_quoted_end(text, body_start, n, q)
             closed = text[q_end - len(q):q_end] == q if q_end >= body_start + len(q) else False
@@ -896,6 +1270,14 @@ def _redact_kv_and_matrix(text: str) -> str:
             scan_pos = q_end
             emit_pos = q_end
             depth_cursor = q_end
+            continue
+
+        if val_start >= n or text[val_start] in _KV_VAL_STOP_CHARS or _is_pct_delim_starting_at(low, val_start, n):
+            out.append(text[emit_pos:val_start])
+            floor = val_start
+            scan_pos = val_start
+            emit_pos = val_start
+            depth_cursor = val_start
             continue
 
         rel_depth = 0
@@ -926,6 +1308,14 @@ def _redact_kv_and_matrix(text: str) -> str:
             elif ch in "&;":
                 break
             j += 1
+        if key_norm == "code" and not _is_query_delim_before(text, low, k_start, floor):
+            val_slice = text[val_start:j]
+            if val_slice.isdigit() and len(val_slice) <= 3:
+                floor = j
+                scan_pos = j
+                depth_cursor = j
+                continue
+        out.append(text[emit_pos:op_end])
         if j > val_start:
             out.append(_REDACTED)
         floor = j
@@ -938,8 +1328,159 @@ def _redact_kv_and_matrix(text: str) -> str:
     return "".join(out)
 
 
+def _redact_cli_flags(text: str) -> str:
+    """Redact space-separated CLI secret flags (`--token`, `--api-key`, `--password`) and `-u`/`--user` creds in O(N)."""
+    if "-" not in text:
+        return text
+    n = len(text)
+    low = text.translate(_ASCII_LOWER)
+    offsets = {fl: low.find(fl, 0) for fl in _CLI_FLAG_NEEDLES}
+    active = [fl for fl in _CLI_FLAG_NEEDLES if offsets[fl] != -1]
+    if not active:
+        return text
+
+    out: list[str] = []
+    pos = 0
+    emit_pos = 0
+    while pos < n:
+        best_idx = -1
+        best_fl = ""
+        for fl in active:
+            idx = offsets[fl]
+            if idx != -1 and idx < pos:
+                idx = low.find(fl, pos)
+                offsets[fl] = idx
+            if idx != -1 and (best_idx == -1 or idx < best_idx or (idx == best_idx and len(fl) > len(best_fl))):
+                best_idx = idx
+                best_fl = fl
+        if best_idx == -1:
+            break
+
+        if best_idx > 0 and text[best_idx - 1] not in _CLI_BOUNDARY_CHARS:
+            offsets[best_fl] = low.find(best_fl, best_idx + 1)
+            continue
+
+        fl_end = best_idx + len(best_fl)
+        is_user_flag = best_fl not in _CLI_LONG_FLAG_SET
+        if is_user_flag:
+            if best_fl == "--user":
+                if fl_end >= n or text[fl_end] not in " \t=":
+                    offsets[best_fl] = low.find(best_fl, best_idx + 1)
+                    continue
+                sep_char = text[fl_end]
+                val_start = _skip_hws(text, fl_end + 1, n) if sep_char in " \t" else fl_end + 1
+            else:
+                # `-u user:pass`, `-u=user:pass`, `-u"user:pass"`, `-uuser:pass`
+                if fl_end >= n:
+                    break
+                nxt = text[fl_end]
+                if nxt in " \t":
+                    val_start = _skip_hws(text, fl_end, n)
+                elif nxt == "=":
+                    val_start = fl_end + 1
+                elif nxt in "\"'\\" or text.startswith(_REDACTED, fl_end):
+                    val_start = fl_end
+                else:
+                    val_start = fl_end
+        else:
+            if fl_end >= n or text[fl_end] not in " \t":
+                offsets[best_fl] = low.find(best_fl, best_idx + 1)
+                continue
+            val_start = _skip_hws(text, fl_end, n)
+
+        if val_start >= n or text[val_start] in "\n;,)[]}" or text[val_start:val_start + 2] == "--":
+            pos = fl_end
+            continue
+
+        q_open = _match_open_quote(text, val_start, n)
+        if q_open is not None:
+            q, body_start = q_open
+            q_end = _scan_quoted_end(text, body_start, n, q)
+            closed = text[q_end - len(q):q_end] == q if q_end >= body_start + len(q) else False
+            body_end = q_end - len(q) if closed else q_end
+            body = text[body_start:body_end]
+            if is_user_flag and ":" not in body and _REDACTED not in body:
+                pos = q_end
+                continue
+            out.append(text[emit_pos:val_start])
+            out.append(q)
+            out.append(_REDACTED)
+            if closed:
+                out.append(q)
+            emit_pos = q_end
+            pos = q_end
+            continue
+
+        val_end = val_start
+        while val_end < n and text[val_end] not in _CLI_VAL_STOP_CHARS:
+            val_end += 1
+        if val_end <= val_start:
+            pos = fl_end
+            continue
+        val_tok = text[val_start:val_end]
+        if is_user_flag and ":" not in val_tok and _REDACTED not in val_tok:
+            pos = val_end
+            continue
+        if val_tok == _REDACTED:
+            pos = val_end
+            continue
+        out.append(text[emit_pos:val_start])
+        out.append(_REDACTED)
+        emit_pos = val_end
+        pos = val_end
+
+    if not out:
+        return text
+    if emit_pos < n:
+        out.append(text[emit_pos:])
+    return "".join(out)
+
+
+def _redact_discord_tokens(text: str) -> str:
+    """Redact Discord-shaped 3-part base64url tokens in strict O(N) time."""
+    if "." not in text:
+        return text
+    n = len(text)
+    intervals: list[tuple[int, int]] = []
+    i = 0
+    while i < n:
+        if text[i] not in _JWT_CHARS:
+            i += 1
+            continue
+        run_start = i
+        segs: list[tuple[int, int]] = []
+        while i < n:
+            s0 = i
+            while i < n and text[i] in _JWT_CHARS:
+                i += 1
+            segs.append((s0, i))
+            if i < n and text[i] == "." and i + 1 < n and text[i + 1] in _JWT_CHARS:
+                i += 1
+                continue
+            break
+        if len(segs) == 3:
+            (a0, a1), (b0, b1), (c0, c1) = segs
+            la, lb, lc = a1 - a0, b1 - b0, c1 - c0
+            if 20 <= la <= 32 and 5 <= lb <= 8 and lc >= 25:
+                left_ok = run_start == 0 or not (text[run_start - 1].isalnum() or text[run_start - 1] == "_")
+                right_ok = c1 >= n or not (text[c1].isalnum() or text[c1] == "_")
+                if left_ok and right_ok:
+                    intervals.append((a0, c1))
+    if not intervals:
+        return text
+    out: list[str] = []
+    pos = 0
+    for start, end in intervals:
+        out.append(text[pos:start])
+        out.append(_REDACTED)
+        pos = end
+    if pos < n:
+        out.append(text[pos:])
+    return "".join(out)
+
+
 def _redact_slack_and_tokens(text: str) -> str:
-    """Redact Slack webhook URLs, known token prefixes, and JWTs in strict O(N)."""
+    """Redact Slack webhook URLs, known token prefixes, Discord tokens, and JWTs in strict O(N)."""
     n = len(text)
     if n == 0:
         return text
@@ -989,84 +1530,94 @@ def _redact_slack_and_tokens(text: str) -> str:
             out.append(text[pos:])
         text = "".join(out)
 
-    # Known token prefixes
+    # Known token prefixes and JWTs
     n = len(text)
     t_offsets = {rule[0]: text.find(rule[0], 0) for rule in _TOKEN_PREFIX_RULES}
+    active_rules = [rule for rule in _TOKEN_PREFIX_RULES if t_offsets[rule[0]] != -1]
     jwt_off = text.find("eyJ", 0)
-    if jwt_off == -1 and all(v == -1 for v in t_offsets.values()):
-        return text
+    if jwt_off != -1 or active_rules:
+        out = []
+        pos = 0
+        while pos < n:
+            best_idx = -1
+            best_kind = ""
+            best_rule: tuple[str, str, int, int, bool, bool] | None = None
+            if jwt_off != -1 and jwt_off < pos:
+                jwt_off = text.find("eyJ", pos)
+            if jwt_off != -1:
+                best_idx = jwt_off
+                best_kind = "jwt"
+            for rule in active_rules:
+                pref = rule[0]
+                idx = t_offsets[pref]
+                if idx != -1 and idx < pos:
+                    idx = text.find(pref, pos)
+                    t_offsets[pref] = idx
+                if idx != -1 and (
+                    best_idx == -1
+                    or idx < best_idx
+                    or (idx == best_idx and len(pref) > (len(best_rule[0]) if best_rule else 0))
+                ):
+                    best_idx = idx
+                    best_kind = "prefix"
+                    best_rule = rule
+            if best_idx == -1:
+                break
 
-    out = []
-    pos = 0
-    while pos < n:
-        best_idx = -1
-        best_kind = ""
-        best_rule: tuple[str, str, int, int, bool, bool] | None = None
-        if jwt_off != -1 and jwt_off < pos:
-            jwt_off = text.find("eyJ", pos)
-        if jwt_off != -1:
-            best_idx = jwt_off
-            best_kind = "jwt"
-        for rule in _TOKEN_PREFIX_RULES:
-            pref = rule[0]
-            idx = t_offsets[pref]
-            if idx != -1 and idx < pos:
-                idx = text.find(pref, pos)
-                t_offsets[pref] = idx
-            if idx != -1 and (best_idx == -1 or idx < best_idx or (idx == best_idx and len(pref) > (len(best_rule[0]) if best_rule else 0))):
-                best_idx = idx
-                best_kind = "prefix"
-                best_rule = rule
-        if best_idx == -1:
-            break
-
-        if best_kind == "jwt":
-            if best_idx > 0 and text[best_idx - 1].isalnum():
+            if best_kind == "jwt":
+                if best_idx > 0 and text[best_idx - 1].isalnum():
+                    jwt_off = text.find("eyJ", best_idx + 1)
+                    continue
+                i = best_idx + 3
+                while i < n and text[i] in _JWT_CHARS:
+                    i += 1
+                if i > best_idx + 3 and i + 4 <= n and text[i] == "." and text[i + 1:i + 3] == "ey" and text[i + 3] in "IJ":
+                    j = i + 4
+                    while j < n and text[j] in _JWT_CHARS:
+                        j += 1
+                    if j > i + 4 and j < n and text[j] == ".":
+                        k = j + 1
+                        while k < n and text[k] in _JWT_CHARS:
+                            k += 1
+                        out.append(text[pos:best_idx])
+                        out.append(_REDACTED)
+                        pos = k
+                        continue
                 jwt_off = text.find("eyJ", best_idx + 1)
                 continue
-            i = best_idx + 3
-            while i < n and text[i] in _JWT_CHARS:
-                i += 1
-            if i > best_idx + 3 and i + 4 <= n and text[i] == "." and text[i + 1:i + 3] == "ey" and text[i + 3] in "IJ":
-                j = i + 4
-                while j < n and text[j] in _JWT_CHARS:
-                    j += 1
-                if j > i + 4 and j < n and text[j] == ".":
-                    k = j + 1
-                    while k < n and text[k] in _JWT_CHARS:
-                        k += 1
-                    out.append(text[pos:best_idx])
-                    out.append(_REDACTED)
-                    pos = k
-                    continue
-            jwt_off = text.find("eyJ", best_idx + 1)
-            continue
 
-        if best_rule is None:
-            break
-        pref, _cs, min_tail, max_tail, left_wb, right_wb = best_rule
-        if left_wb and best_idx > 0 and (text[best_idx - 1].isalnum() or text[best_idx - 1] == "_"):
-            t_offsets[pref] = text.find(pref, best_idx + 1)
-            continue
-        allowed = _TOKEN_CHARSETS[pref]
-        tail_start = best_idx + len(pref)
-        j = tail_start
-        cap = tail_start + max_tail if max_tail > 0 else n
-        while j < n and j < cap and text[j] in allowed:
-            j += 1
-        tail_len = j - tail_start
-        if tail_len < min_tail:
-            t_offsets[pref] = text.find(pref, best_idx + 1)
-            continue
-        if right_wb and j < n and (text[j].isalnum() or text[j] == "_"):
-            t_offsets[pref] = text.find(pref, best_idx + 1)
-            continue
-        out.append(text[pos:best_idx])
-        out.append(_REDACTED)
-        pos = j
-    if pos < n:
-        out.append(text[pos:])
-    return "".join(out)
+            if best_rule is None:
+                break
+            pref, _cs, min_tail, max_tail, left_wb, right_wb = best_rule
+            if left_wb and best_idx > 0 and (text[best_idx - 1].isalnum() or text[best_idx - 1] == "_"):
+                t_offsets[pref] = text.find(pref, best_idx + 1)
+                continue
+            allowed = _TOKEN_CHARSETS[pref]
+            tail_start = best_idx + len(pref)
+            j = tail_start
+            cap = tail_start + max_tail if max_tail > 0 else n
+            while j < n and j < cap and text[j] in allowed:
+                j += 1
+            tail_len = j - tail_start
+            if tail_len < min_tail:
+                t_offsets[pref] = text.find(pref, best_idx + 1)
+                continue
+            if right_wb and j < n and (text[j].isalnum() or text[j] == "_"):
+                t_offsets[pref] = text.find(pref, best_idx + 1)
+                continue
+            if pref in _ENTROPY_GUARD_PREFIXES and tail_len < 20:
+                tail = text[tail_start:j]
+                if not any(c.isdigit() or ("A" <= c <= "Z") for c in tail):
+                    t_offsets[pref] = text.find(pref, best_idx + 1)
+                    continue
+            out.append(text[pos:best_idx])
+            out.append(_REDACTED)
+            pos = j
+        if pos < n:
+            out.append(text[pos:])
+        text = "".join(out)
+
+    return _redact_discord_tokens(text)
 
 
 def _redact_dbl_brackets_and_glued(text: str) -> str:
@@ -1176,7 +1727,7 @@ def _redact_dbl_brackets_and_glued(text: str) -> str:
 
 
 def _sanitize_diag(raw: object, limit: int | None = MAX_DIAG_CHARS) -> str:
-    """Linear-time idempotent diagnostic sanitizer (controls/ANSI/PEM/auth/URI/kv/tokens)."""
+    """Linear-time idempotent diagnostic sanitizer (controls/ANSI/PEM/auth/URI/kv/CLI/tokens)."""
     if type(raw) is not str:
         return ""
     if not raw:
@@ -1186,6 +1737,7 @@ def _sanitize_diag(raw: object, limit: int | None = MAX_DIAG_CHARS) -> str:
     text = _redact_headers_and_auth(text)
     text = _redact_uris(text)
     text = _redact_kv_and_matrix(text)
+    text = _redact_cli_flags(text)
     text = _redact_slack_and_tokens(text)
     text = _redact_dbl_brackets_and_glued(text)
     cleaned = " ".join(text.split())
@@ -1200,6 +1752,45 @@ def _sanitize_diag(raw: object, limit: int | None = MAX_DIAG_CHARS) -> str:
     return cleaned
 
 
+_HEX_CHARS_ANY = frozenset("0123456789abcdefABCDEF")
+
+
+def _check_json_surrogates(text: str, start: int, end: int) -> None:
+    """Reject lone UTF-16 surrogate escapes in a JSON string slice while keeping valid pairs."""
+    if text.find("\\u", start, end) == -1:
+        return
+    p = start
+    while p < end:
+        if text[p] != "\\":
+            p += 1
+            continue
+        if p + 1 >= end:
+            raise ValueError("unterminated JSON escape")
+        if text[p + 1] != "u":
+            p += 2
+            continue
+        if p + 6 > end:
+            raise ValueError("truncated JSON unicode escape")
+        hx = text[p + 2:p + 6]
+        if not all(c in _HEX_CHARS_ANY for c in hx):
+            raise ValueError("invalid JSON unicode escape")
+        code = int(hx, 16)
+        if 0xDC00 <= code <= 0xDFFF:
+            raise ValueError("lone UTF-16 surrogate in JSON")
+        if 0xD800 <= code <= 0xDBFF:
+            if p + 12 > end or text[p + 6:p + 8] != "\\u":
+                raise ValueError("lone UTF-16 surrogate in JSON")
+            hx2 = text[p + 8:p + 12]
+            if not all(c in _HEX_CHARS_ANY for c in hx2):
+                raise ValueError("invalid JSON unicode escape")
+            low_code = int(hx2, 16)
+            if not (0xDC00 <= low_code <= 0xDFFF):
+                raise ValueError("lone UTF-16 surrogate in JSON")
+            p += 12
+            continue
+        p += 6
+
+
 def _check_json_limits(
     text: str,
     *,
@@ -1207,7 +1798,7 @@ def _check_json_limits(
     max_depth: int = MAX_JSON_DEPTH,
     max_nodes: int = MAX_JSON_NODES,
 ) -> None:
-    """Iterative O(N) pre-parse gate enforcing byte, nesting depth, and node bounds."""
+    """Iterative O(N) pre-parse gate enforcing byte, nesting depth, node, and surrogate bounds."""
     if type(text) is not str:
         raise ValueError("input must be text")
     if len(text) > max_bytes:
@@ -1251,6 +1842,7 @@ def _check_json_limits(
             if nodes > max_nodes:
                 raise ValueError(f"JSON node count exceeds {max_nodes}")
             i += 1
+            str_start = i
             while True:
                 q = text.find('"', i)
                 if q == -1:
@@ -1260,6 +1852,7 @@ def _check_json_limits(
                     bs -= 1
                 i = q + 1
                 if (q - 1 - bs) % 2 == 0:
+                    _check_json_surrogates(text, str_start, q)
                     break
             continue
         nodes += 1
@@ -1374,18 +1967,28 @@ def _read_bounded_stdin(stream: object | None = None, *, max_bytes: int = MAX_IN
     return text
 
 
+def _is_valid_home_path(val: object) -> bool:
+    return (
+        type(val) is str
+        and bool(val)
+        and os.path.isabs(val)
+        and not _has_unsafe_chars(val)
+        and ".." not in val.split("/")
+    )
+
+
 def _validated_home() -> str:
     if "HOME" in os.environ:
         home = os.environ["HOME"]
-        if type(home) is not str or not home or not os.path.isabs(home) or _has_unsafe_chars(home):
-            raise ValueError("HOME must be a non-empty absolute path without control characters")
+        if not _is_valid_home_path(home):
+            raise ValueError("HOME must be a non-empty absolute path without control characters or parent traversal")
         return home
     try:
         pw_home = pwd.getpwuid(os.getuid()).pw_dir
     except KeyError as exc:
         raise ValueError("cannot resolve account home directory") from exc
-    if type(pw_home) is not str or not pw_home or not os.path.isabs(pw_home) or _has_unsafe_chars(pw_home):
-        raise ValueError("account home directory must be a non-empty absolute path without control characters")
+    if not _is_valid_home_path(pw_home):
+        raise ValueError("account home directory must be a non-empty absolute path without control characters or parent traversal")
     return pw_home
 
 
