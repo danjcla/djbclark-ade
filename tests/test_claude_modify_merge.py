@@ -417,12 +417,18 @@ def test_atomic_write_dir_fsync_errno_policy(
 
 def test_home_validation_and_live_home_refusal(tmp_path: Path) -> None:
     mod = _load_mod()
-    # Valid HOME including `a..b`
+    # Valid HOME including `a..b` and exact 4096 char / UTF-8 byte boundary
     dd_home = tmp_path / "a..b"
     dd_home.mkdir()
     assert mod._validate_home_str(str(dd_home)) == dd_home
+    assert mod._MAX_HOME_LEN == 4096
+    max_ascii_home = "/" + "a" * (mod._MAX_HOME_LEN - 1)
+    assert mod._validate_home_str(max_ascii_home) == Path(max_ascii_home)
+    max_utf8_home = "/" + "\u00e9" * ((mod._MAX_HOME_LEN - 2) // 2) + "a"
+    assert len(max_utf8_home.encode("utf-8")) == mod._MAX_HOME_LEN
+    assert mod._validate_home_str(max_utf8_home) == Path(max_utf8_home)
 
-    # Reject non-str, subclass, relative, untrimmed, traversal, controls
+    # Reject non-str, subclass, relative, untrimmed, traversal, controls, oversize
     for bad_home in (
         123,
         None,
@@ -441,6 +447,9 @@ def test_home_validation_and_live_home_refusal(tmp_path: Path) -> None:
         f"{dd_home}\x85",
         f"{dd_home}\u200b",
         f"{dd_home}\u2028",
+        "/" + "a" * mod._MAX_HOME_LEN,
+        "/" + "a" * 5000,
+        "/" + "\u00e9" * (mod._MAX_HOME_LEN // 2),
     ):
         with pytest.raises(ValueError):
             mod._validate_home_str(bad_home)
@@ -997,11 +1006,132 @@ def test_sanitizer_preserves_benign_strings() -> None:
         _join("cu", "rl -url=https://example.com"),
         f"error using {_join('Bear', 'er')} [REDACTED] for call",
         f"got {_join('Bas', 'ic')} [REDACTED] failure",
+        "Digest [REDACTED] ok",
+        "token=[REDACTED] ok",
+        "[token=[REDACTED]]",
+        "the api key is missing",
+        "set your api-key in env",
+        "invalid x-api-key header",
+        "API key required",
+        _join("cu", "rl -u [REDACTED] https://example.com/api"),
+        _join("cu", "rl -U [REDACTED] https://example.com/api"),
+        _join("cu", "rl --oauth2-bearer [REDACTED] https://example.com/api"),
+        _join("cu", "rl -u [REDACTED] -X POST https://example.com/api"),
+        f"{_join('Bear', 'er')} [REDACTED] HTTP/1.1",
+        f"{_join('Bear', 'er')} [REDACTED] 401",
+        "see https://[REDACTED] or mail alice@example.com",
+        "//example.com/@alice/post",
+        "Host: example.com",
+        "Content-Type: application/json",
         "[REDACTED]",
     ]
     for text in benign:
         assert san(text) == text, f"benign altered: {text!r} -> {san(text)!r}"
         assert san(san(text)) == text
+    assert san("[token=[[REDACTED]]]") == "[token=[REDACTED]]"
+    expired = san(f"{_join('Bear', 'er')} token expired")
+    assert expired == f"{_join('Bear', 'er')} [REDACTED] expired"
+    assert san(expired) == expired
+
+
+def test_sanitizer_extra_smuggling_uri_nocolon_and_cli_bearer_vectors() -> None:
+    mod = _load_mod()
+    san = mod._sanitize_diag
+    sec = _join("S3cr3t", "Tok_", "987654", "3210")
+    bearer = _join("Bear", "er")
+    basic = _join("Bas", "ic")
+    curl_cmd = _join("cu", "rl")
+    tok_eq = _join("tok", "en", "=")
+    vectors = [
+        # red_smug_tok_sp / red_smug_tok_sp_uri
+        f"{tok_eq}[REDACTED] {sec}",
+        f"[REDACTED] {sec}",
+        f"https://[REDACTED] {sec}@example.com/a",
+        f"https://[REDACTED]@ {sec}@example.com/a",
+        f"https://[[REDACTED]] {sec}@example.com/a",
+        # dbl_bracket_red_sp / dbl_bracket_bearer / dbl_bracket3_bearer
+        f"{tok_eq}[[REDACTED]] {sec}",
+        f"[[REDACTED]] {sec}",
+        f"{bearer} [[REDACTED]] {sec}",
+        f"{bearer} [[REDACTED]] mysecret",
+        f"{bearer} [[[REDACTED]]] {sec}",
+        # bearer_red_smug_tok / bearer_red_red_smug / bearer_chain_3
+        f"{bearer} [REDACTED] {sec}",
+        f"{bearer} [REDACTED] [REDACTED] {sec}",
+        f"{bearer} [REDACTED] [REDACTED] mysecret",
+        f"{bearer} [REDACTED] [REDACTED] [REDACTED] {sec}",
+        # dbl_bracket_basic / dbl_bracket_digest
+        f"{basic} [[REDACTED]] {sec}",
+        f"Digest [[REDACTED]] {sec}",
+        f"Hawk [[REDACTED]] {sec}",
+        f"{_join('AWS4', '-HMAC-', 'SHA256')} [[REDACTED]] {sec}",
+        # dbl_slash_red_sp / dbl_slash_red_sp2
+        f"// [REDACTED] {sec}",
+        f"//[REDACTED] {sec}",
+        # eq_dbl_slash_red_sp / eq_dbl_slash_red_red_sp / eq_dbl_slash_red_sp_red
+        f"{tok_eq}// [REDACTED] {sec}",
+        f"{tok_eq}// [REDACTED] [REDACTED] {sec}",
+        f"{tok_eq}// [REDACTED] {sec} [REDACTED]",
+        f"{tok_eq}//[REDACTED] [REDACTED] {sec}",
+        # eq_dbl_bracket_red_red
+        f"{tok_eq}[[REDACTED]] [REDACTED] {sec}",
+        f"{tok_eq}[[REDACTED]] [[REDACTED]] {sec}",
+        f"{tok_eq}[[REDACTED]][REDACTED] {sec}",
+        # dbl_slash_eq_red_sp
+        f"//{tok_eq}[REDACTED] {sec}",
+        f"// {tok_eq}[REDACTED] {sec}",
+        f"{tok_eq} // [REDACTED] {sec}",
+        f"//=[REDACTED] {sec}",
+        # slash_only_pw_bare
+        _join("alice:/", sec, "@example.com"),
+        _join("alice:///", sec, "@example.com"),
+        _join("alice:/@", sec, "@example.com"),
+        _join("alice:", sec, "/@example.com"),
+        # at_slash_bare_uri / at_slash_bare_pct_uri / at_slash_bare_raw
+        _join("https://alice@/", sec, "@example.com/a"),
+        _join("https://alice%40/", sec, "@example.com/a"),
+        _join("https://alice@%2f", sec, "@example.com/a"),
+        _join("https://alice@%2F", sec, "%40example.com/a"),
+        _join("https%3A%2F%2Falice%40%2F", sec, "%40example.com%2Fa"),
+        _join("https%253A%252F%252Falice%2540%252F", sec, "%2540example.com%252Fa"),
+        _join("alice@/", sec, "@example.com"),
+        _join("alice@/", sec, "@example.com/a"),
+        _join("alice@/", sec),
+        # hdr_api_key_nocolon / hdr_x_api_key_nocolon
+        f"{_join('API', ' Key')} {sec}",
+        f"{_join('api', '-key')} {sec}",
+        f"{_join('X-API', '-Key')} {sec}",
+        # cli_bearer_dbl_brack / eq_dbl_brack / dbl_slash_red / dbl_slash_red_red
+        f"{curl_cmd} {_join('--bear', 'er')} [[REDACTED]] {sec}",
+        f"tool {_join('--oauth2-', 'bearer')} [[REDACTED]] {sec}",
+        f"{curl_cmd} {_join('--bear', 'er')}=[[REDACTED]] {sec}",
+        f"{curl_cmd} {_join('--bear', 'er')} // [REDACTED] {sec}",
+        f"{curl_cmd} {_join('--bear', 'er')}=// [REDACTED] {sec}",
+        f"{curl_cmd} {_join('--bear', 'er')} //[REDACTED] {sec}",
+        f"{curl_cmd} {_join('--bear', 'er')}=//[REDACTED] {sec}",
+        f"{curl_cmd} {_join('--bear', 'er')} // [REDACTED] [REDACTED] {sec}",
+        f"{curl_cmd} {_join('--bear', 'er')}=// [REDACTED] [REDACTED] {sec}",
+        f"{curl_cmd} {_join('--bear', 'er')} //[REDACTED] [REDACTED] {sec}",
+        f"{curl_cmd} {_join('--bear', 'er')}=//[REDACTED] [REDACTED] {sec}",
+        f"api_token: [[REDACTED]] {sec}",
+    ]
+    for sample in vectors:
+        expected_sec = "mysecret" if "mysecret" in sample else sec
+        _assert_sanitized_idempotent(san, sample, expected_sec)
+
+    # Preserve /@alice/post path on at-slash and space-smuggled URIs
+    out_at_post = _assert_sanitized_idempotent(
+        san, _join("https://alice@/", sec, "@example.com/@alice/post"), sec
+    )
+    assert out_at_post == "https://[REDACTED]@example.com/@alice/post"
+    out_sp_post = _assert_sanitized_idempotent(
+        san, f"https://[REDACTED] {sec}@example.com/@alice/post", sec
+    )
+    assert out_sp_post == "https://[REDACTED]@example.com/@alice/post"
+    out_cli_url = _assert_sanitized_idempotent(
+        san, f"{curl_cmd} {_join('--bear', 'er')} // [REDACTED] {sec} https://example.com/api", sec
+    )
+    assert out_cli_url == f"{curl_cmd} {_join('--bear', 'er')} [REDACTED] https://example.com/api"
 
 
 def test_sanitizer_linear_time_probes_under_60ms() -> None:
@@ -1024,6 +1154,8 @@ def test_sanitizer_linear_time_probes_under_60ms() -> None:
         "enc2_https_bare_at_50k": "https%253A%252F%252F" + "a" * 50_000 + "@host",
         "https_ats_up_4k": "https://" + up_pair * 4_000 + "example.com",
         "https_ats_up_8k": "https://" + up_pair * 8_000 + "example.com",
+        "https_ats_sp_4k": "https://" + "a@ " * 4_000 + "example.com",
+        "https_ats_sp_8k": "https://" + "a@ " * 8_000 + "example.com",
         "http_ats_up_4k": "http://" + up_pair * 4_000 + "example.com",
         "http_ats_up_8k": "http://" + up_pair * 8_000 + "example.com",
         "dbl_bracket_red": "[[REDACTED]] token=[[REDACTED]] [[[REDACTED]]]",
@@ -1042,6 +1174,14 @@ def test_sanitizer_linear_time_probes_under_60ms() -> None:
         assert out1 == out2, f"{name} not idempotent"
         assert dt1 < 0.06, f"{name} pass 1 exceeded 0.06s: {dt1:.4f}s"
         assert dt2 < 0.06, f"{name} pass 2 exceeded 0.06s: {dt2:.4f}s"
+
+    # Also verify 16k https_ats_sp stays well below 0.12s (was ~0.43s quadratic)
+    p16 = "https://" + "a@ " * 16_000 + "example.com"
+    t0 = time.perf_counter()
+    o16 = san(p16)
+    dt16 = time.perf_counter() - t0
+    assert san(o16) == o16
+    assert dt16 < 0.12, f"https_ats_sp_16k exceeded 0.12s: {dt16:.4f}s"
 
 
 def test_cli_diagnostics_sanitize_secrets_and_ansi_in_stderr(tmp_path: Path) -> None:
