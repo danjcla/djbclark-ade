@@ -420,3 +420,27 @@ def test_remote_pi_agent_reports_cumulative_or_unknown_never_acts(tmp_path):
     cls = woc.classify_reading(reading, woc.OverContextConfig())
     assert cls.verdict == "measurement_problem"
     assert cls.problem_kind == "cumulative-usage"
+
+
+def test_over_context_worker_with_missing_lead_ping_names_ensure_command(tmp_path):
+    pings = []
+    worker = _reading(
+        agent_id=WORKER_ID,
+        agent_name="worker fix",
+        tokens=250_000,
+        ceiling=267_000,
+        pct=93.6,
+        labels={"ade.lead": LEAD_ID, "ade.repo": "plektra-djbclark"},
+        cwd="/home/djbclark/src/plektra-djbclark",
+    )
+    report = woc.run_over_context_scan(
+        [worker],
+        cfg=woc.OverContextConfig(),
+        state_dir=tmp_path,
+        sender=lambda **kw: (True, "queued"),
+        notifier=lambda text: (pings.append(text), (True, "hermes-ping"))[1],
+    )
+    assert report["errors"] == 0
+    assert report["actions"][0]["action"] == "notify_worker_lead_missing_ping"
+    assert len(pings) == 1
+    assert "ade-lead-of ensure plektra-djbclark --cwd /home/djbclark/src/plektra-djbclark" in pings[0]

@@ -763,12 +763,121 @@ def _default_inspect_from_rows(rows: Sequence[Mapping[str, Any]]) -> Callable[[s
     return inspect
 
 
+def _make_adapted_launch(
+    launch_fn: Callable[..., tuple[str, str | None]],
+    sel: Mapping[str, Any] | None,
+    ws_id: str | None,
+    ws_box: list[str | None],
+) -> Callable[..., str]:
+    """Adapt `watch-ensure-leads`'s `launch_fn` callback to `ade_lead_of.ensure_repo_lead`'s `launch` signature."""
+    def _adapted_launch(
+        r: str,
+        *,
+        cwd: str,
+        flags: list[str],
+        brief: str,
+        predecessor: str | None,
+        paseo: str = "paseo",
+        env: Mapping[str, str] | None = None,
+    ) -> str:
+        _ = (paseo, env)
+        sel_route: Mapping[str, Any] = sel or {
+            "provider": lead_of._flags_provider(flags) or "",
+            "model": next((f.partition("/")[2] for i, f in enumerate(flags) if i > 0 and flags[i - 1] == "--provider"), ""),
+            "thinking": next((f for i, f in enumerate(flags) if i > 0 and flags[i - 1] == "--thinking"), None),
+            "mode_plan": {"mode_id": next((f for i, f in enumerate(flags) if i > 0 and flags[i - 1] == "--mode"), None)},
+        }
+        aid, uws = launch_fn(
+            r,
+            cwd=cwd,
+            selected_route=sel_route,
+            brief=brief,
+            lead_workspace_id=ws_id,
+            predecessor=predecessor,
+        )
+        ws_box[0] = uws
+        return aid
+
+    return _adapted_launch
+
+
+def _flags_from_selected_route(selected: Mapping[str, Any]) -> list[str]:
+    """Convert an `ade_lifecycle.evaluate_handoff_route` selection into `paseo run` flags for `ensure_repo_lead`."""
+    provider = str(selected["provider"])
+    model = str(selected["model"])
+    thinking = selected.get("thinking")
+    mode_plan = selected.get("mode_plan") if isinstance(selected.get("mode_plan"), Mapping) else {}
+    mode_id = mode_plan.get("mode_id") or paseo_yolo.yolo_mode(provider)
+    flags = ["--provider", f"{provider}/{model}"]
+    if isinstance(thinking, str) and thinking:
+        flags.extend(["--thinking", thinking])
+    if isinstance(mode_id, str) and mode_id:
+        flags.extend(["--mode", mode_id])
+    flags.extend(["--label", "ade.kind=judgment", "--no-wait"])
+    return flags
+
+
+def _make_snapshot_owner_inspect(
+    agents: Sequence[Mapping[str, Any]],
+    *,
+    local_server_id: str | None,
+    reachable_hosts: Sequence[str],
+    unavailable_hosts: Sequence[str],
+    local_inspect: Callable[[str], dict[str, Any]],
+    paseo: str = "paseo",
+    env: Mapping[str, str] | None = None,
+) -> Callable[[str, str | None], dict[str, Any]]:
+    """Inspect an enrolled owner against the already-collected multi-host snapshot, falling back to live Paseo inspect."""
+    by_server_and_id: dict[tuple[str | None, str], dict[str, Any]] = {}
+    by_id: dict[str, dict[str, Any]] = {}
+    reachable_servers: set[str] = set()
+    if local_server_id:
+        reachable_servers.add(local_server_id)
+    for row in agents:
+        if not isinstance(row, Mapping):
+            continue
+        aid = row.get("id") or row.get("Id")
+        if not isinstance(aid, str) or not aid:
+            continue
+        srv = row.get("serverId") if isinstance(row.get("serverId"), str) else None
+        if srv:
+            reachable_servers.add(srv)
+        info = {
+            "Id": aid,
+            "Archived": lead_of._is_archived_row(row),
+            "Status": _agent_status(row),
+            "Name": row.get("title") or row.get("name") or row.get("Name") or "",
+            "Cwd": row.get("cwd") or row.get("Cwd") or "",
+            "Labels": _extract_labels(row),
+        }
+        by_server_and_id[(srv, aid)] = info
+        by_id[aid] = info
+
+    unavail_lower = {h.strip().lower() for h in unavailable_hosts}
+    live_fallback = lead_of._make_owner_inspect(local_inspect, local_server_id, paseo=paseo, env=env)
+
+    def inspect_owner(agent_id: str, server_id: str | None) -> dict[str, Any]:
+        if (server_id, agent_id) in by_server_and_id:
+            return by_server_and_id[(server_id, agent_id)]
+        if server_id is None or (local_server_id is not None and server_id == local_server_id):
+            return local_inspect(agent_id)
+        if server_id.strip().lower() in unavail_lower:
+            raise OSError(f"owner host {server_id} is unavailable")
+        if server_id in reachable_servers:
+            # We already fetched all non-archived agents from this reachable server; confirm archived vs gone live.
+            return live_fallback(agent_id, server_id)
+        return live_fallback(agent_id, server_id)
+
+    return inspect_owner
+
+
 def run_ensure_leads_scan(
     agents: Sequence[Mapping[str, Any]],
     workspaces: Sequence[Mapping[str, Any]] = (),
     *,
     cfg: EnsureLeadsConfig | None = None,
     local_host: str | None = None,
+    local_server_id: str | None = None,
     reachable_hosts: Sequence[str] | None = None,
     unavailable_hosts: Sequence[str] = (),
     state_dir: Path | None = None,
@@ -779,14 +888,17 @@ def run_ensure_leads_scan(
     dry_run: bool = False,
     now: datetime | None = None,
     inspect_fn: Callable[[str], dict[str, Any]] | None = None,
+    owner_inspect_fn: Callable[[str, str | None], dict[str, Any]] | None = None,
+    coord_takeover_fn: Callable[..., list[dict[str, Any]]] | None = None,
     enrolled_hold_fn: Callable[..., str | None] | None = None,
     route_fn: Callable[..., dict[str, Any]] | None = None,
     launch_fn: Callable[..., tuple[str, str | None]] | None = None,
     ping_fn: Callable[[str], tuple[bool, str]] | None = None,
+    host_resolver: Callable[[Mapping[str, str]], str | None] | None = None,
     paseo: str = "paseo",
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Scan repos with live work and open a routed `LEAD <repo>` wherever no live lead exists."""
+    """Scan repos with live work and open a `LEAD <repo>` via `ade_lead_of.ensure_repo_lead` wherever no live lead exists."""
     e = dict(os.environ if env is None else env)
     eff_cfg = cfg if cfg is not None else load_config()
     stamp = _utc_now(now)
@@ -801,12 +913,18 @@ def run_ensure_leads_scan(
     audit_path = sdir / "audit.jsonl"
 
     inspect = inspect_fn or _default_inspect_from_rows(agents)
-    hold_checker = enrolled_hold_fn if enrolled_hold_fn is not None else lead_of.enrolled_hold
-    router = route_fn or (lambda repo, cwd, lead_hint: route_new_lead(repo, cwd, lead_hint=lead_hint, env=e))
-    launcher = launch_fn or (
-        lambda repo, **kw: default_lead_launcher(repo, paseo=paseo, env=e, **kw)
+    eff_local_sid = local_server_id or lead_of._resolve_local_server_id(e, phome)
+    eff_owner_inspect = owner_inspect_fn or _make_snapshot_owner_inspect(
+        agents,
+        local_server_id=eff_local_sid,
+        reachable_hosts=reachable_hosts or [lhost],
+        unavailable_hosts=unavailable_hosts,
+        local_inspect=inspect,
+        paseo=paseo,
+        env=e,
     )
     pinger = ping_fn or (lambda text: default_hermes_ping(text, env=e))
+    eff_host_resolver = host_resolver or (lambda _env: lhost)
 
     reg_windows: dict[str, dict[str, Any]] = {}
     with contextlib.suppress(Exception):
@@ -1012,12 +1130,23 @@ def run_ensure_leads_scan(
             })
             continue
 
-        # 4. Check enrolled coordination authority (fail closed if held elsewhere or unreadable).
+        # 4. Check enrolled coordination authority (live owner check on owner's host; stale archived/gone owners do not block).
         primary_dead = dead_leads[0][0] if dead_leads else None
         primary_dead_state = dead_leads[0][1] if dead_leads else "none"
         try:
-            hold_why = hold_checker(primary_dead, primary_dead_state, repo, inspect,
-                                    extra_ids=tuple(dead_lead_id_set))
+            if enrolled_hold_fn is not None:
+                hold_why = enrolled_hold_fn(primary_dead, primary_dead_state, repo, inspect,
+                                            extra_ids=tuple(dead_lead_id_set))
+            else:
+                hold_why = lead_of.enrolled_hold(
+                    primary_dead,
+                    primary_dead_state,
+                    repo,
+                    inspect,
+                    extra_ids=tuple(dead_lead_id_set),
+                    owner_inspect=eff_owner_inspect,
+                    local_server_id=eff_local_sid,
+                )
         except Exception as exc:  # noqa: BLE001
             actions.append({
                 "ts": stamp_iso, "repo": repo, "action": "skip_authority_unreadable",
@@ -1054,7 +1183,7 @@ def run_ensure_leads_scan(
                 })
                 continue
 
-        # 7. Resolve primary checkout and route via bin/route_agent.py (judgment policy).
+        # 7. Resolve primary checkout.
         repo_cwd = _resolve_repo_cwd(repo, workers, rec, e)
         if not repo_cwd:
             reason = f"no checkout directory found for {repo}"
@@ -1066,11 +1195,15 @@ def run_ensure_leads_scan(
                     "reason": reason, "result": "skipped",
                 })
                 continue
-            msg = f"watch-ensure-leads: {repo} has {len(workers)} live worker(s) with no live LEAD, but {reason}."
+            ensure_cmd = lead_of.ensure_command(repo)
+            msg = (
+                f"watch-ensure-leads: {repo} has {len(workers)} live worker(s) with no live LEAD, "
+                f"but {reason}. Pass a checkout with `{ensure_cmd} --cwd DIR`."
+            )
             rec_act = {
                 "ts": stamp_iso, "repo": repo, "action": "no_checkout_ping",
                 "reason": reason, "workers": [str(w.get("id")) for w in workers],
-                "target": "hermes-ping",
+                "target": "hermes-ping", "ensure_command": f"{ensure_cmd} --cwd DIR",
             }
             if dry_run:
                 rec_act["result"] = "dry-run"
@@ -1086,46 +1219,54 @@ def run_ensure_leads_scan(
                     errors += 1
             continue
 
-        lead_hint = primary_dead or e.get("PASEO_AGENT_ID") or lead_of.NIL_UUID
-        route_eval = router(repo, repo_cwd, lead_hint)
-        selected = route_eval.get("selected") if isinstance(route_eval, Mapping) and route_eval.get("eligible") else None
-        if not isinstance(selected, Mapping):
-            route_reason = str((route_eval or {}).get("reason") or "no-eligible-pool")
-            prev_ping = pinged_state.get(repo)
-            prev_ts = _parse_iso_ts(prev_ping.get("pinged_at")) if prev_ping else None
-            if (
-                prev_ping
-                and prev_ping.get("kind") == "no_eligible_pool"
-                and prev_ts is not None
-                and (stamp_ts - prev_ts) < eff_cfg.notify_cooldown_s
-            ):
-                actions.append({
-                    "ts": stamp_iso, "repo": repo, "action": "deduped_no_eligible_pool_ping",
-                    "reason": route_reason, "result": "skipped",
-                })
-                continue
-            msg = (
-                f"watch-ensure-leads: {repo} has {len(workers)} live worker(s) with no live LEAD, "
-                f"but judgment routing found no eligible pool ({route_reason}). No lead opened."
-            )
-            rec_act = {
-                "ts": stamp_iso, "repo": repo, "action": "no_eligible_pool_ping",
-                "reason": route_reason, "workers": [str(w.get("id")) for w in workers],
-                "target": "hermes-ping",
-            }
-            if dry_run:
-                rec_act["result"] = "dry-run"
-                actions.append(rec_act)
-            else:
-                ok, detail = pinger(msg)
-                rec_act["result"] = detail if ok else f"failed: {detail}"
-                actions.append(rec_act)
-                append_audit_line(audit_path, rec_act)
-                if ok:
-                    pinged_state[repo] = {"kind": "no_eligible_pool", "reason": route_reason, "pinged_at": stamp_iso}
+        # 8. Optional judgment router check (when explicitly supplied); otherwise delegate planning to universal `ade-lead-of ensure`.
+        selected: Mapping[str, Any] | None = None
+        custom_plan_fn: Callable[..., list[str]] | None = None
+        if route_fn is not None:
+            lead_hint = primary_dead or e.get("PASEO_AGENT_ID") or lead_of.NIL_UUID
+            route_eval = route_fn(repo, repo_cwd, lead_hint)
+            selected = route_eval.get("selected") if isinstance(route_eval, Mapping) and route_eval.get("eligible") else None
+            if not isinstance(selected, Mapping):
+                route_reason = str((route_eval or {}).get("reason") or "no-eligible-pool")
+                prev_ping = pinged_state.get(repo)
+                prev_ts = _parse_iso_ts(prev_ping.get("pinged_at")) if prev_ping else None
+                if (
+                    prev_ping
+                    and prev_ping.get("kind") == "no_eligible_pool"
+                    and prev_ts is not None
+                    and (stamp_ts - prev_ts) < eff_cfg.notify_cooldown_s
+                ):
+                    actions.append({
+                        "ts": stamp_iso, "repo": repo, "action": "deduped_no_eligible_pool_ping",
+                        "reason": route_reason, "result": "skipped",
+                    })
+                    continue
+                ensure_cmd = lead_of.ensure_command(repo, cwd=repo_cwd)
+                msg = (
+                    f"watch-ensure-leads: {repo} has {len(workers)} live worker(s) with no live LEAD, "
+                    f"but judgment routing found no eligible pool ({route_reason}). No lead opened. "
+                    f"Open manually when ready: `{ensure_cmd}`."
+                )
+                rec_act = {
+                    "ts": stamp_iso, "repo": repo, "action": "no_eligible_pool_ping",
+                    "reason": route_reason, "workers": [str(w.get("id")) for w in workers],
+                    "target": "hermes-ping", "ensure_command": ensure_cmd,
+                }
+                if dry_run:
+                    rec_act["result"] = "dry-run"
+                    actions.append(rec_act)
                 else:
-                    errors += 1
-            continue
+                    ok, detail = pinger(msg)
+                    rec_act["result"] = detail if ok else f"failed: {detail}"
+                    actions.append(rec_act)
+                    append_audit_line(audit_path, rec_act)
+                    if ok:
+                        pinged_state[repo] = {"kind": "no_eligible_pool", "reason": route_reason, "pinged_at": stamp_iso}
+                    else:
+                        errors += 1
+                continue
+            routed_flags = _flags_from_selected_route(selected)
+            custom_plan_fn = lambda _r, *, cwd, lead_hint, env=None, _f=routed_flags: list(_f)  # noqa: E731
 
         lead_ws_id = find_existing_lead_workspace(repo, local_workspaces, reg_windows)
         worker_reports = _discover_worker_reports(workers, home=Path(e["HOME"]) if e.get("HOME") else None)
@@ -1136,71 +1277,114 @@ def run_ensure_leads_scan(
             worker_reports=worker_reports,
         )
 
-        rec_act = {
+        # Ensure `ensure_repo_lead`'s rival check sees workspace-inferred WORKER/OTHER boxes accurately.
+        worker_ids = {str(w.get("id")) for w in workers}
+        ensure_agents: list[dict[str, Any]] = []
+        for row in agents:
+            if not isinstance(row, Mapping):
+                continue
+            aid = str(row.get("id") or row.get("Id") or "")
+            if aid in worker_ids:
+                lbls = dict(_extract_labels(row))
+                if not lbls.get("ade.box") or lbls.get("ade.box") == "LEAD":
+                    lbls["ade.box"] = "WORKER"
+                ensure_agents.append({**dict(row), "labels": lbls})
+            else:
+                ensure_agents.append(dict(row))
+
+        used_ws_box: list[str | None] = [lead_ws_id]
+        adapted_launch = (
+            _make_adapted_launch(launch_fn, selected, lead_ws_id, used_ws_box)
+            if launch_fn is not None
+            else None
+        )
+
+        # 9. Delegate locking, stale-enrollment takeover, launching, and repo-lead recording to `ade_lead_of.ensure_repo_lead`.
+        rec_act: dict[str, Any] = {
             "ts": stamp_iso,
             "repo": repo,
             "action": "open_lead",
             "cwd": repo_cwd,
             "workspace_id": lead_ws_id,
             "tab_title": f"LEAD {repo}",
-            "provider": selected.get("provider"),
-            "model": selected.get("model"),
-            "thinking": selected.get("thinking"),
-            "service": selected.get("service"),
             "predecessor": primary_dead,
             "workers": [str(w.get("id")) for w in workers],
         }
+        try:
+            ens_res = lead_of.ensure_repo_lead(
+                repo,
+                inspect=inspect,
+                list_agents=lambda _a=ensure_agents: _a,
+                list_workspaces=lambda: [dict(w) for w in workspaces if isinstance(w, Mapping)],
+                plan=custom_plan_fn,
+                launch=adapted_launch,
+                cwd=repo_cwd,
+                dry_run=dry_run,
+                lock_timeout=60.0,
+                paseo=paseo,
+                state_dir=ss_dir,
+                repo_leads_dir=rdir,
+                home=phome,
+                ws_state_dir=ws_state_dir,
+                env=e,
+                host_resolver=eff_host_resolver,
+                workspace_id=lead_ws_id,
+                tab_title=f"LEAD {repo}",
+                brief_builder=lambda _r, _w, _pred, _st, _b=brief: _b,
+                owner_inspect=eff_owner_inspect,
+                coord_takeover=coord_takeover_fn,
+                enrolled_hold_fn=enrolled_hold_fn,
+            )
+        except Exception as exc:  # noqa: BLE001
+            rec_act["action"] = "open_lead_failed"
+            rec_act["ensure_command"] = lead_of.ensure_command(repo, cwd=repo_cwd)
+            rec_act["result"] = f"failed: {_clean_text(exc, 200)}"
+            actions.append(rec_act)
+            if not dry_run:
+                append_audit_line(audit_path, rec_act)
+            errors += 1
+            continue
+
+        ens_status = ens_res.get("status")
+        if ens_status in ("live", "candidate", "enrolled", "in_progress"):
+            actions.append({
+                "ts": stamp_iso,
+                "repo": repo,
+                "action": f"skip_{ens_status}",
+                "lead": ens_res.get("lead"),
+                "reason": ens_res.get("message") or ens_status,
+                "result": "skipped",
+            })
+            continue
+
+        choice = ens_res.get("launch_choice") if isinstance(ens_res.get("launch_choice"), Mapping) else {}
+        flags = ens_res.get("flags") if isinstance(ens_res.get("flags"), list) else []
+        rec_act["flags"] = flags
+        rec_act["launch_choice"] = dict(choice)
+        rec_act["provider"] = (selected.get("provider") if selected else None) or choice.get("provider") or lead_of._flags_provider(flags)
+        rec_act["model"] = (selected.get("model") if selected else None) or choice.get("model")
+        rec_act["thinking"] = (selected.get("thinking") if selected else None) or choice.get("thinking")
+        if selected and selected.get("service"):
+            rec_act["service"] = selected.get("service")
+        if ens_res.get("stale_enrollments"):
+            rec_act["stale_enrollments"] = ens_res["stale_enrollments"]
+        if ens_res.get("coord_takeover") is not None:
+            rec_act["coord_takeover"] = ens_res["coord_takeover"]
+
         if dry_run:
             rec_act["result"] = "dry-run"
             rec_act["brief"] = brief
             actions.append(rec_act)
             continue
 
-        # 8. Open under the shared per-repo lock so two concurrent runs never open two leads.
-        try:
-            with lead_of._repo_lead_lock(repo, repo_leads_dir=rdir, state_dir=ss_dir, env=e, timeout=60.0):
-                # Re-check record under lock in case another process just opened a lead.
-                latest_rec = lead_of.read_repo_lead(repo, repo_leads_dir=rdir, state_dir=ss_dir, home=phome, env=e)
-                if latest_rec and latest_rec.get("lead") != recorded_id:
-                    st_new, _ = lead_of.probe_state(inspect, latest_rec["lead"])
-                    if st_new == "live":
-                        actions.append({
-                            "ts": stamp_iso, "repo": repo, "action": "skip_opened_concurrently",
-                            "lead": latest_rec["lead"], "result": "skipped",
-                        })
-                        continue
-                new_id, used_ws = launcher(
-                    repo,
-                    cwd=repo_cwd,
-                    selected_route=selected,
-                    brief=brief,
-                    lead_workspace_id=lead_ws_id,
-                    predecessor=primary_dead,
-                )
-                lead_of._write_repo_lead_unlocked(
-                    repo,
-                    new_id,
-                    source="watch-ensure-lead",
-                    predecessor=primary_dead if primary_dead and UUID_RE.fullmatch(primary_dead) else None,
-                    cwd=repo_cwd,
-                    repo_leads_dir=rdir,
-                    state_dir=ss_dir,
-                    home=phome,
-                    env=e,
-                )
-                rec_act["lead"] = new_id
-                rec_act["workspace_id"] = used_ws
-                rec_act["result"] = "opened"
-                actions.append(rec_act)
-                append_audit_line(audit_path, rec_act)
-                opened_state[repo] = {"lead": new_id, "opened_at": stamp_iso, "workspace_id": used_ws}
-                pinged_state.pop(repo, None)
-        except Exception as exc:  # noqa: BLE001
-            rec_act["action"] = "open_lead_failed"
-            rec_act["result"] = f"failed: {_clean_text(exc, 200)}"
-            actions.append(rec_act)
-            append_audit_line(audit_path, rec_act)
-            errors += 1
+        new_id = ens_res.get("lead")
+        rec_act["lead"] = new_id
+        rec_act["workspace_id"] = used_ws_box[0]
+        rec_act["result"] = "opened"
+        actions.append(rec_act)
+        append_audit_line(audit_path, rec_act)
+        opened_state[repo] = {"lead": new_id, "opened_at": stamp_iso, "workspace_id": used_ws_box[0]}
+        pinged_state.pop(repo, None)
 
     if not dry_run:
         _write_atomic_json(
@@ -1258,7 +1442,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ade-watch-ensure-leads: invalid config: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
-    agents, workspaces, local_host, _srv, reachable, unavailable = collect_fleet_snapshot(paseo=args.paseo)
+    agents, workspaces, local_host, local_srv, reachable, unavailable = collect_fleet_snapshot(paseo=args.paseo)
     if not reachable:
         print("ade-watch-ensure-leads: no Paseo host reachable", file=sys.stderr)
         return EXIT_ERROR
@@ -1269,6 +1453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             workspaces,
             cfg=cfg,
             local_host=local_host,
+            local_server_id=local_srv,
             reachable_hosts=reachable,
             unavailable_hosts=unavailable,
             state_dir=args.state_dir,

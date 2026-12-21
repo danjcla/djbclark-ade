@@ -263,12 +263,12 @@ Runs on the standing watcher's existing periodic cycle (`bin/ade-agent-sweep`, s
 For every repo that has live work (live non-archived agents such as workers whose `ade.lead` points at an archived,
 closed, or errored agent, or live `WORKER`/`OTHER` boxes) and no live healthy LEAD across reachable hosts:
 - Checks `ade_lead_of` records, `ade_lead_succession`, and `handoff-*.json` first: **a lead mid-handoff counts as live**.
-- Checks `ade_lead_of.enrolled_hold` and acquires the per-repo lock before launching so a second lead is never opened.
+- Reuses `bin/ade-lead-of ensure` (`ade_lead_of.ensure_repo_lead`) directly for locking, live rival/enrolled checks, stale remote `ade-coord` enrollment takeover (when an enrolled owner is confirmed `archived` or `gone` on its own host; fails closed if the owner's host cannot be read), launching, and atomic repo-lead recording — so a second lead is never opened and every host (`bigmac` via `[lead_launch]` Hermes, `vps-hub`/`mac` via `[lead_launch.fallback]` Pi with no `--mode`) works identically.
 - Respects the Dann self-sufficiency boundary (`config/ade.toml [watch.ensure_leads]` `dann_hosts`, `dann_repos`):
   never takes over another host's Dann agents.
-- Routes with `bin/route_agent.py` (judgment policy via `ade_lifecycle.evaluate_handoff_route`). If no eligible pool
-  exists, opens nothing and notifies once via `hermes-ping` (cooldown `notify_cooldown_s = 3600`).
+- When judgment routing (`bin/route_agent.py`) has no eligible pool or no checkout exists, opens nothing and notifies once
+  via `hermes-ping` (cooldown `notify_cooldown_s = 3600`), naming the exact `ade-lead-of ensure REPO --cwd DIR` command.
 - Opens the new lead top-level (stripped agent/workspace env) in the repo's `LEAD <repo>` window with tab name
   `LEAD <repo>`, briefing it to adopt the orphaned workers, read their reports, and tell every orphaned worker its
-  new lead agent ID. Writes dedupe state (`state.json`) and one audit line per action (`audit.jsonl`) under
+  new lead agent ID. Writes dedupe state (`state.json`) and one audit line per action (`audit.jsonl`, including `launch_choice`) under
   `~/.local/state/djbclark-ade/watch-ensure-leads/`. See [docs/scheduling.md](../../docs/scheduling.md#five-minute-agent-sweep-on-macos).

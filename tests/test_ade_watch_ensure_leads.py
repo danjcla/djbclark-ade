@@ -349,6 +349,7 @@ def test_no_eligible_pool_pings_hermes_and_dedupes(tmp_path):
     assert launched == []
     assert len(pings) == 1
     assert "no eligible pool" in pings[0]
+    assert "ade-lead-of ensure myrepo --cwd" in pings[0]
     assert rep1["actions"][0]["action"] == "no_eligible_pool_ping"
     assert len(_read_jsonl(tmp_path / "ensure-state" / "audit.jsonl")) == 1
 
@@ -493,3 +494,130 @@ def test_default_lead_launcher_strips_parent_env_and_uses_lead_window_and_title(
     assert len(calls) == 2
     assert "--new-workspace" in calls[0][0]
     assert calls[1][0] == ["paseo", "workspace", "rename", "wks_new1234567890ab", "LEAD myrepo"]
+
+
+def test_reuses_ade_lead_of_ensure_universal_fallback_on_non_bigmac_host(tmp_path):
+    """Default (no route_fn) reuses `ade_lead_of.ensure_repo_lead` and picks [lead_launch.fallback] (Pi, no --mode) on vps-hub."""
+    env = _setup_env(tmp_path, "plektra-djbclark")
+    agents = [
+        {
+            "id": WORKER_1,
+            "title": "worker task",
+            "status": "running",
+            "archivedAt": None,
+            "cwd": str(Path(env["HOME"]) / "src" / "plektra-djbclark"),
+            "labels": {"ade.repo": "plektra-djbclark", "ade.box": "WORKER", "ade.lead": LEAD_OLD},
+            "_host": "vps-hub",
+            "_local": True,
+        },
+    ]
+    launched = []
+
+    dry = wel.run_ensure_leads_scan(
+        agents,
+        [],
+        cfg=wel.EnsureLeadsConfig(),
+        local_host="vps-hub",
+        reachable_hosts=["vps-hub"],
+        state_dir=tmp_path / "ensure-state",
+        self_session_state_dir=tmp_path / "ss-state",
+        repo_leads_dir=tmp_path / "repo-leads",
+        paseo_home=Path(env["PASEO_HOME"]),
+        dry_run=True,
+        enrolled_hold_fn=lambda *a, **kw: None,
+        launch_fn=lambda repo, **kw: (launched.append((repo, kw)), (LEAD_NEW, None))[1],
+        env=env,
+    )
+    assert dry["errors"] == 0 and launched == []
+    act_dry = dry["actions"][0]
+    assert act_dry["result"] == "dry-run"
+    assert act_dry["launch_choice"]["policy"] == "fallback"
+    assert act_dry["launch_choice"]["provider"] == "pi"
+    assert "--mode" not in act_dry["flags"]
+
+    real = wel.run_ensure_leads_scan(
+        agents,
+        [],
+        cfg=wel.EnsureLeadsConfig(),
+        local_host="vps-hub",
+        reachable_hosts=["vps-hub"],
+        state_dir=tmp_path / "ensure-state",
+        self_session_state_dir=tmp_path / "ss-state",
+        repo_leads_dir=tmp_path / "repo-leads",
+        paseo_home=Path(env["PASEO_HOME"]),
+        dry_run=False,
+        enrolled_hold_fn=lambda *a, **kw: None,
+        launch_fn=lambda repo, **kw: (launched.append((repo, kw)), (LEAD_NEW, None))[1],
+        env=env,
+    )
+    assert real["errors"] == 0 and len(launched) == 1
+    assert real["actions"][0]["lead"] == LEAD_NEW
+    assert real["actions"][0]["launch_choice"]["policy"] == "fallback"
+    saved = json.loads((tmp_path / "repo-leads" / "plektra-djbclark.json").read_text(encoding="utf-8"))
+    assert saved["lead"] == LEAD_NEW
+
+
+def test_stale_remote_enrollment_is_taken_over_via_ensure_leads(tmp_path, monkeypatch):
+    """A stale remote coordination enrollment (archived on its own host) never blocks watch-ensure-leads."""
+    import ade_lead_of as lead_of
+
+    stale_owner = "99628d30-dae8-4056-a147-d7051556528a"
+    env = _setup_env(tmp_path, "plektra-djbclark")
+
+    class Coord:
+        @staticmethod
+        def message_owner_address(key):
+            if key == "lead_plektra-djbclark":
+                return {"host": "vps-hub", "server": "srv_vpshub", "agent": stale_owner}
+            return None
+
+        @staticmethod
+        def message_owner(key):
+            return stale_owner if key == "lead_plektra-djbclark" else None
+
+        @staticmethod
+        def role_for(key):
+            return "lead_plektra-djbclark" if key == "lead_plektra-djbclark" else None
+
+    monkeypatch.setattr(lead_of, "_coord", lambda: Coord)
+
+    agents = [
+        {
+            "id": WORKER_1,
+            "title": "worker task",
+            "status": "running",
+            "archivedAt": None,
+            "cwd": str(Path(env["HOME"]) / "src" / "plektra-djbclark"),
+            "labels": {"ade.repo": "plektra-djbclark", "ade.box": "WORKER"},
+            "_host": "bigmac",
+            "_local": True,
+        },
+    ]
+    takeovers = []
+
+    def fake_takeover(stale_entries, *, new_agent_id, new_host, new_server_id):
+        takeovers.append((stale_entries, new_agent_id, new_host, new_server_id))
+        return [{"role_id": "lead_plektra-djbclark", "status": "transferred", "next_owner": {"agent": new_agent_id}}]
+
+    report = wel.run_ensure_leads_scan(
+        agents,
+        [],
+        cfg=wel.EnsureLeadsConfig(),
+        local_host="bigmac",
+        local_server_id="srv_bigmac",
+        reachable_hosts=["bigmac", "vps-hub"],
+        state_dir=tmp_path / "ensure-state",
+        self_session_state_dir=tmp_path / "ss-state",
+        repo_leads_dir=tmp_path / "repo-leads",
+        paseo_home=Path(env["PASEO_HOME"]),
+        owner_inspect_fn=lambda aid, srv: {"Id": aid, "Archived": True, "Status": "closed"},
+        coord_takeover_fn=fake_takeover,
+        launch_fn=lambda repo, **kw: (LEAD_NEW, None),
+        env={**env, "ADE_LOCAL_HOST": "bigmac"},
+    )
+    assert report["errors"] == 0
+    assert report["actions"][0]["action"] == "open_lead"
+    assert report["actions"][0]["lead"] == LEAD_NEW
+    assert len(takeovers) == 1
+    assert takeovers[0][1] == LEAD_NEW
+    assert report["actions"][0]["coord_takeover"][0]["status"] == "transferred"

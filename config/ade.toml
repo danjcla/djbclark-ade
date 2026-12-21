@@ -314,6 +314,14 @@ mode = "full-access"
 # whose target host (short hostname, lowercased; the remote daemon's host for a fleet launch) is not listed here.
 hosts = ["bigmac"]
 
+[lead_launch.fallback]
+# Sanctioned non-Hermes fallback used by `ade-lead-of ensure` on hosts outside `[lead_launch].hosts`
+# (e.g. vps-hub, mac) when opening a lead for a local checkout (lead ruling 2026-12-21).
+# `mode` is optional per table and omitted here because Pi exposes no selectable modes.
+provider = "pi"
+model = "anthropic/claude-opus-5-5"
+thinking = "high"
+
 [messaging]
 # Empty means off on every host. Add an exact --host/PASEO_HOST selector
 # or the short lowercase hostname for local sends after verifying all clients.

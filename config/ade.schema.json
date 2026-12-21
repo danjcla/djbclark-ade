@@ -83,12 +83,11 @@
     },
     "lead_launch": {
       "type": "object",
-      "description": "How `ade-lead-of ensure` launches a repo lead as a top-level Paseo agent (operator 2026-12-13): provider, model, thinking, mode. Not a slice route: [routing].never_route keeps hermes out of workers.",
+      "description": "How `ade-lead-of ensure` launches a repo lead as a top-level Paseo agent (operator 2026-12-13, fallback 2026-12-21): provider, model, thinking, optional mode, hosts, and optional non-Hermes fallback. Not a slice route: [routing].never_route keeps hermes out of workers.",
       "required": [
         "provider",
         "model",
         "thinking",
-        "mode",
         "hosts"
       ],
       "properties": {
@@ -101,6 +100,22 @@
           "minItems": 1,
           "description": "Short host names (lowercase) where a Hermes lead may run (operator 2026-12-13: bigmac only); non-empty, enforced by ade_lead_of.load_lead_launch.",
           "items": {"type": "string", "minLength": 1}
+        },
+        "fallback": {
+          "type": "object",
+          "description": "Sanctioned non-Hermes fallback launch used by `ade-lead-of ensure` on hosts outside `[lead_launch].hosts`. `mode` is optional (omitted for modeless providers such as Pi).",
+          "required": [
+            "provider",
+            "model",
+            "thinking"
+          ],
+          "properties": {
+            "provider": {"type": "string", "minLength": 1},
+            "model": {"type": "string", "minLength": 1},
+            "thinking": {"type": "string", "minLength": 1},
+            "mode": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false

@@ -1162,6 +1162,12 @@ def run_over_context_scan(
             msg = build_worker_lead_message(reading, eff_cfg, cls)
             if target_id is None or target_reading is None:
                 # No live lead to notify: escalate via hermes-ping without touching the worker.
+                worker_repo = reading.labels.get("ade.repo") or lead_of._clean_cwd_repo(reading.cwd)
+                ensure_hint = (
+                    f" Open a fresh lead with `{lead_of.ensure_command(worker_repo, cwd=reading.cwd or None)}`."
+                    if worker_repo else ""
+                )
+                ping_msg = f"{msg} (owning lead not live).{ensure_hint}"
                 rec = {
                     "ts": stamp_iso,
                     "host": reading.host,
@@ -1177,13 +1183,13 @@ def run_over_context_scan(
                     "target": "hermes-ping",
                     "delivery_class": None,
                     "max_queue_wait_s": None,
-                    "message": msg,
+                    "message": ping_msg,
                 }
                 if dry_run:
                     rec["result"] = "dry-run"
                     actions.append(rec)
                 else:
-                    ok, detail = notify_fn(f"{msg} (owning lead not live)")
+                    ok, detail = notify_fn(ping_msg)
                     rec["result"] = detail if ok else f"failed: {detail}"
                     actions.append(rec)
                     append_audit_line(audit_path, rec)
