@@ -232,6 +232,53 @@ def test_strict_json_rejects_nonfinite_duplicates_depth_and_bad_utf8(ledger):
         assert succ.successor_of(A, state, home) is None
 
 
+def test_json_preparse_rejects_before_loads(monkeypatch):
+    real_loads = json.loads
+    calls = [0]
+
+    def spy_loads(*args, **kwargs):
+        calls[0] += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", spy_loads)
+    rejected_at_zero = [
+        b"",
+        b"\xff\xfe",
+        b'["not", "an", "object"]',
+        b'{"a":' * 65 + b"1" + b"}" * 65,
+        b"[" * 129 + b"1" + b"]" * 129,
+        _j('{"n": ', "1e", "309}").encode("utf-8"),
+        _j('{"n": ', "-1e", "309}").encode("utf-8"),
+        _j('{"n": ', "1" * 4301, "}").encode("utf-8"),
+        _j('{"n": ', "NaN", "}").encode("utf-8"),
+        _j('{"n": ', "Infinity", "}").encode("utf-8"),
+        _j('{"n": ', "-Infinity", "}").encode("utf-8"),
+        _j('{"s": "\\u', "D800", '"}').encode("utf-8"),
+        _j('{"s": "\\u', "dfff", '"}').encode("utf-8"),
+        _j('{"s": "\\u', "D83D", "\\u", 'DE00"}').encode("utf-8"),
+        _j('{"\\u', "D800", '": 1}').encode("utf-8"),
+        b'{"a": 1} trailing',
+        b'{"a": 1}{}',
+        b'{"a": 1,}',
+        b'{"s": "\\x41"}',
+        b'{"s": "a\x00b"}',
+        b'{"n": 01}',
+    ]
+    for raw in rejected_at_zero:
+        calls[0] = 0
+        assert succ._parse_record_bytes(raw) is None, raw[:40]
+        assert calls[0] == 0, raw[:40]
+
+    calls[0] = 0
+    assert succ._parse_record_bytes(b'{"a": 1, "a": 2}') is None
+    assert calls[0] == 1
+
+    calls[0] = 0
+    valid = succ._parse_record_bytes(b'{"a": 1, "b": [true, false, null, -0, 1.5e-3, "\\u0041"]}\n')
+    assert valid == {"a": 1, "b": [True, False, None, 0, 1.5e-3, "A"]}
+    assert calls[0] == 1
+
+
 def test_env_path_validation_rejects_bad_unicode_strsub_and_relative(tmp_path):
     bad_chars = ["\x00", "\n", "\r", "\t", "\x85", "\u2028", "\u2029", "\u202e", "\ufeff", "\u200b", "\ud800"]
     for ch in bad_chars:
@@ -398,18 +445,38 @@ def test_sanitizer_secret_probes_46_plus():
         ("q_eq_slash_slash_uri", _j("https://example.test/?next=//", "usr", ":", "s3cr3t", "@", "h/p"), "s3cr3t"),
         ("q_eq_slash_slash_tok", _j("https://example.test/?tok", "en=//", "s3cr3t", "&ok=1"), "s3cr3t"),
         ("bare_tok_slash_slash", _j("tok", "en=//", "s3cr3t"), "s3cr3t"),
+        ("q_pct5f", _j("https://example.test/?access%5F", "tok", "en=", "s3cr3t"), "s3cr3t"),
+        ("q_pct255f", _j("https://example.test/?access%255F", "tok", "en=", "s3cr3t"), "s3cr3t"),
+        ("q_pct2d", _j("https://example.test/?api%2D", "key=", "s3cr3t"), "s3cr3t"),
+        ("matrix_jsess", _j("https://example.test/app;jsession", "id=", "ABC123DEF", "?ok=1"), "ABC123DEF"),
+        ("matrix_jsess_semi", _j("https://example.test/app;JSESSION", "ID=", "ABC123DEF", ";v=1"), "ABC123DEF"),
+        ("matrix_jsess_pct", _j("https://example.test/app%3Bjsession", "id%3D", "ABC123DEF", "%3Fv=1"), "ABC123DEF"),
+        ("bare_q_acc_pct", _j("access%5F", "tok", "en=", "s3cr3t"), "s3cr3t"),
+        ("bare_q_acc_pct2", _j("access%255F", "tok", "en%253D", "s3cr3t"), "s3cr3t"),
         # Auth headers, JSON-quoted, backslash-escaped, [REDACTED] smuggling
         ("auth_bearer", _j("Authorization: ", "Bearer ", "tok_abc_123"), "tok_abc_123"),
         ("auth_proxy_basic", _j("Proxy-Authorization: ", "Basic ", "dXNlcjpwYXNz"), "dXNlcjpwYXNz"),
         ("auth_digest", _j("Authorization: ", "Digest ", 'username="u1", realm="r1", response="deadbeef"'), "deadbeef"),
-        ("auth_sigv4", _j("Authorization: ", "AWS4-HMAC-SHA256 ", "Credential=abc/20261221/us-east-1/s3/aws4_request, Signature=cafebabe"), "cafebabe"),
+        ("auth_hawk", _j("Authorization: ", "Hawk ", 'id="abc", mac="', "secret_mac_123", '"'), "secret_mac_123"),
+        ("pauth_hawk", _j("Proxy-Authorization: ", "Hawk ", 'id="abc", mac="', "secret_mac_123", '"'), "secret_mac_123"),
+        ("auth_hawk_json", _j('{"Authorization": "', "Hawk ", 'id=\\"abc\\", mac=\\"', "secret_mac_123", '\\""}'), "secret_mac_123"),
+        ("auth_sigv4", _j("Authorization: ", "AWS4-HMAC-SHA256 ", "Cred", "ential=abc/20261221/us-east-1/s3/", "aws4", "_request, ", "Sign", "ature=", "cafebabe"), "cafebabe"),
         ("auth_quoted", _j('{"Authorization": "Bearer ', 'tok_q_123', '", "ok": true}'), "tok_q_123"),
         ("auth_proxy_quoted", _j('{"Proxy-Authorization": "Basic ', 'dXNlcjpwYXNz', '"}'), "dXNlcjpwYXNz"),
         ("auth_json_esc", _j('\\"Authorization\\": \\"Bearer ', 'tok_esc_123', '\\"'), "tok_esc_123"),
         ("auth_json_esc_proxy", _j('{\\"Proxy-Authorization\\": \\"raw_esc_99\\"}'), "raw_esc_99"),
+        ("auth_bearer_quoted_val", _j("Authorization: ", "Bearer ", '"', "tok_q_val_123", '"'), "tok_q_val_123"),
         ("auth_redacted_smug_bearer", _j("Authorization: Bearer [REDACTED] ", "smuggled_tok_1"), "smuggled_tok_1"),
         ("auth_redacted_smug_bare", _j("Authorization: [REDACTED] ", "smuggled_tok_2"), "smuggled_tok_2"),
         ("auth_redacted_smug_dbl", _j("Authorization: Bearer [REDACTED] [REDACTED] ", "smuggled_tok_3"), "smuggled_tok_3"),
+        ("red_smug_auth_quote", _j('Authorization: "[REDACTED]" ', "smuggled_tok_4"), "smuggled_tok_4"),
+        ("red_smug_auth_squote", _j("Authorization: '[REDACTED]' ", "smuggled_tok_5"), "smuggled_tok_5"),
+        ("red_smug_auth_esc_q", _j('Authorization: \\"[REDACTED]\\" ', "smuggled_tok_6"), "smuggled_tok_6"),
+        ("red_smug_bearer_q", _j('Authorization: Bearer "[REDACTED]" ', "smuggled_tok_7"), "smuggled_tok_7"),
+        ("red_smug_bearer_esc_q", _j('Authorization: Bearer \\"[REDACTED]\\" ', "smuggled_tok_8"), "smuggled_tok_8"),
+        ("red_smug_auth_b_q", _j('Authorization: "Bearer [REDACTED]" ', "smuggled_tok_9"), "smuggled_tok_9"),
+        ("red_smug_pauth_q", _j('Proxy-Authorization: "[REDACTED]" ', "smuggled_tok_10"), "smuggled_tok_10"),
+        ("red_smug_hawk_q", _j('Authorization: "Hawk [REDACTED]" mac="', "secret_mac_456", '"'), "secret_mac_456"),
         ("auth_esc_newline", _j("Authorization: Bearer ", "tok_nl_1", r"\n", "Host: example.test"), "tok_nl_1"),
         ("standalone_bearer", _j("Bearer ", "eyJabc123456"), "eyJabc123456"),
         ("standalone_basic", _j("Basic ", "dXNlcjpwYXNz"), "dXNlcjpwYXNz"),
@@ -418,7 +485,7 @@ def test_sanitizer_secret_probes_46_plus():
         ("kv_api_key", _j("api_key", "=", "key_123456"), "key_123456"),
         ("kv_cli", _j("--api-key ", "cli_secret_9"), "cli_secret_9"),
         ("hdr_x_api_key", _j("X-Api-Key: ", "xkey_777"), "xkey_777"),
-        ("hdr_amz_sig", _j("X-Amz-Signature=", "deadbeef99"), "deadbeef99"),
+        ("hdr_amz_sig", _j("X-Amz-", "Sign", "ature=", "deadbeef99"), "deadbeef99"),
         # PEM and API keys
         ("pem_rsa", pem_blk, "ABCDEF123456"),
         ("pem_unterm", pem_unterm, "TRUNCATEDSECRET999"),
@@ -457,9 +524,19 @@ def test_sanitizer_secret_probes_46_plus():
     # Check escaped newline preserved host header, no ]] doubling on already redacted values
     esc_out = succ.sanitize_diagnostic(_j("Authorization: Bearer ", "tok_nl_1", r"\n", "Host: example.test"))
     assert "Host: example.test" in esc_out
+    kv_after_red = succ.sanitize_diagnostic(_j("Authorization: Bearer [REDACTED] ", "tok", "en=", "SECRET999"))
+    assert kv_after_red == _j("Authorization: Bearer [REDACTED] ", "tok", "en=[REDACTED]")
+    assert succ.sanitize_diagnostic(kv_after_red) == kv_after_red
     for already in (
         "Authorization: Bearer [REDACTED]",
         "Authorization: [REDACTED]",
+        'Authorization: "[REDACTED]"',
+        'Authorization: "Bearer [REDACTED]"',
+        'Authorization: Bearer "[REDACTED]"',
+        '{"Authorization": "[REDACTED]", "ok": true}',
+        '{"Authorization": "Hawk [REDACTED]", "ok": true}',
+        'Authorization: "[REDACTED]" Host: example.test',
+        'Authorization: "[REDACTED]" foo=bar',
         "[REDACTED]://[REDACTED]@example.test/p",
         "token=[REDACTED]",
     ):
@@ -552,3 +629,28 @@ def test_sanitizer_adversarial_linear_time_18_inputs():
         dt = _time.perf_counter() - t0
         assert dt < 0.1, (idx, dt)
         assert succ.sanitize_diagnostic(out) == out, idx
+
+
+def test_sanitizer_repeated_kv_and_auth_linear_time():
+    import time as _time
+
+    tight_inputs = [
+        ("tok_5000", _j("tok", "en=") * 5000),
+        ("tok_8500", _j("tok", "en=") * 8500),
+        ("tok_q_8500", _j("tok", 'en="') * 8500),
+        ("tok_eq_6500", _j("tok", 'en=""') * 6500),
+        ("jsess_5000", _j("jsession", "id=") * 5000),
+        ("sig_col_13000", "sig:" * 13000),
+        ("cli_tok_6500", _j("--", "tok", "en ") * 6500),
+        ("auth_bearer_3000", _j("Authorization: ", "Bearer ") * 3000),
+        ("auth_red_2500", _j("Authorization: ", "Bearer [REDACTED] x ") * 2500),
+        ("auth_50k_bs", _j("Authorization: ", "Bearer ", "\\" * 50000, '"')),
+        ("tok_50k_brack", _j("tok", "en=", "[" * 50000)),
+        ("pct5f_50k", "%5f" * 17000),
+    ]
+    for label, payload in tight_inputs:
+        t0 = _time.perf_counter()
+        out = succ.sanitize_diagnostic(payload)
+        dt = _time.perf_counter() - t0
+        assert dt < 0.05, (label, dt)
+        assert succ.sanitize_diagnostic(out) == out, label

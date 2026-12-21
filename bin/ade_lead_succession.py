@@ -54,8 +54,10 @@ _RETIRED_TRUTHY_STRS = frozenset(("1", "true", "yes"))
 # ---- Diagnostic sanitizer (O(N), idempotent, zero backtracking regexes) -------------------------------------------------------
 
 _REDACT_MARK = "[REDACTED]"
+_REDACT_LEN = len(_REDACT_MARK)
 _PCT_STRUCT_MAP: dict[str, str] = {
     "25": "%",
+    "2d": "-",
     "2f": "/",
     "3a": ":",
     "40": "@",
@@ -64,6 +66,7 @@ _PCT_STRUCT_MAP: dict[str, str] = {
     "3f": "?",
     "23": "#",
     "3b": ";",
+    "5f": "_",
 }
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _URI_REL_PREFIX_CHARS = frozenset(" \t\r\n=?&([{<,;\"'\\")
@@ -75,7 +78,7 @@ _NON_CRED_PREFIXES = frozenset((
     "reply-to", "sender", "recipient", "error", "warn", "info", "debug", "note", "by",
 ))
 _KNOWN_SCHEMES_SINGLE_SLASH = frozenset(("file", "pkg", "urn", "mailto"))
-_AUTH_SCHEMES_MULTI = ("aws4-hmac-sha256", "digest", "oauth", "mac", "hoba")
+_AUTH_SCHEMES_MULTI = ("aws4-hmac-sha256", "digest", "oauth", "mac", "hawk", "hoba")
 _AUTH_SCHEMES_SINGLE = ("bearer", "basic", "token", "apikey", "bot", "negotiate", "ntlm", "dpop")
 _AUTH_SCHEMES_ALL = _AUTH_SCHEMES_MULTI + _AUTH_SCHEMES_SINGLE
 
@@ -100,6 +103,7 @@ _KV_SECRET_NAMES = (
     "access_token",
     "refresh_token",
     "session_token",
+    "jsessionid",
     "private_key",
     "secret_key",
     "access_key",
@@ -173,8 +177,18 @@ _TOKEN_PREFIXES = (
 )
 _TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:" + "|".join(_TOKEN_PREFIXES) + r")(?![A-Za-z0-9_-])")
 _SLACK_HOOK_RE = re.compile(r"https://" + r"hooks\.slack\.com" + r"/services/([A-Za-z0-9/_-]{8,255})")
-_WORD_KV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[A-Za-z0-9]")
+_WORD_KV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=(?:[A-Za-z0-9]|\[REDACTED\])")
 _HEADER_START_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]*:$")
+_WS_RE = re.compile(r"[ \t]+")
+_AUTH_UNQUOTED_WORD_RE = re.compile(r"""[^ \t"'<>)\]},;]+""")
+_OPT_ESC_QUOTE_RE = re.compile(r'\\{0,4}["\']')
+_SMUG_SINGLE_SEG_RE = re.compile(r"""[^ \t"'<>)\]},;\\[]+""")
+_SMUG_MULTI_SEG_RE = re.compile(r"""[^ \t<>)\]};\\[]+""")
+_KV_VAL_SEG_RE = re.compile(r"""[^ \t\r\n"'<>)\]}&#;,\\[]+""")
+_JSON_WS_RE = re.compile(r"[ \t\r\n]*")
+_JSON_STR_SEG_RE = re.compile(r'[\x00-\x1f"\\\ud800-\udfff]')
+_JSON_HEX4_RE = re.compile(r"[0-9a-fA-F]{4}")
+_JSON_NUM_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
 
 class SuccessionError(Exception):
@@ -443,7 +457,7 @@ def _collect_uri_cred_spans(s: str) -> list[tuple[int, int]]:
 
 
 _AUTH_HDR_HINTS = ("auth", "key", "token", "cookie", "amz-s", "amz-c")
-_KV_HINTS = ("pass", "pwd", "secret", "token", "key", "cred", "sig")
+_KV_HINTS = ("pass", "pwd", "secret", "token", "key", "cred", "sig", "jsessionid")
 
 
 def _collect_bare_userpass_spans(s: str, uri_covered: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -565,21 +579,30 @@ def _scan_quote_end(s: str, start: int, n: int, quote_char: str, quote_bs_len: i
     return n
 
 
-def _is_header_stop_char(ch: str, multi: bool) -> bool:
-    if multi:
-        return ch in "<>)]};"
-    return ch in _HEADER_STOP_CHARS
+def _closing_quote_end(s: str, pos: int, n: int, quote_char: str, quote_bs_len: int) -> int:
+    """Return index immediately after a matching closing quote at `pos`, or -1."""
+    if pos >= n:
+        return -1
+    if quote_bs_len == 0:
+        return pos + 1 if s[pos] == quote_char else -1
+    k = pos
+    while k < n and s[k] == "\\":
+        k += 1
+    if k < n and s[k] == quote_char and (k - pos) <= quote_bs_len:
+        return k + 1
+    return -1
 
 
 def _scan_smuggled_auth_end(s: str, start: int, n: int, quote_char: str, multi: bool) -> int:
     """Scan past an auth value (including `[REDACTED]` plus smuggled trailing tokens)."""
     j = start
     stop_chars = "<>)]};" if multi else _HEADER_STOP_CHARS
+    seg_re = _SMUG_MULTI_SEG_RE if multi else _SMUG_SINGLE_SEG_RE
     while j < n:
-        while j < n and (s[j] == " " or s[j] == "\t"):
-            j += 1
-        if j >= n:
-            break
+        if s[j] == " " or s[j] == "\t":
+            j = _WS_RE.match(s, j).end()
+            if j >= n:
+                break
         cj = s[j]
         if quote_char and cj == quote_char:
             break
@@ -595,13 +618,21 @@ def _scan_smuggled_auth_end(s: str, start: int, n: int, quote_char: str, multi: 
             break
         tok_start = j
         while j < n:
+            m_seg = seg_re.match(s, j)
+            if m_seg is not None:
+                j = m_seg.end()
+                if j >= n:
+                    break
             ch = s[j]
             if ch == " " or ch == "\t":
                 break
             if ch == "[" and s.startswith(_REDACT_MARK, j):
                 if j == tok_start:
-                    j += len(_REDACT_MARK)
+                    j += _REDACT_LEN
                 break
+            if ch == "[":
+                j += 1
+                continue
             if quote_char and ch == quote_char:
                 break
             if ch == "\\":
@@ -612,20 +643,49 @@ def _scan_smuggled_auth_end(s: str, start: int, n: int, quote_char: str, multi: 
                     k += 1
                 if k < n and ((quote_char and s[k] == quote_char) or (not multi and s[k] in ('"', "'"))):
                     break
+                j = k if k > j else j + 1
+                continue
             if ch in stop_chars:
                 break
             j += 1
         tok = s[tok_start:j]
         if not tok:
             break
-        if not multi and ((tok[-1] == ":" and _HEADER_START_RE.match(tok)) or ("=" in tok and _WORD_KV_RE.match(tok))):
-            return tok_start
+        tok_kv = tok + _REDACT_MARK if tok[-1] == "=" and s.startswith(_REDACT_MARK, j) else tok
+        if not multi and ((tok[-1] == ":" and _HEADER_START_RE.match(tok)) or ("=" in tok and _WORD_KV_RE.match(tok_kv))):
+            j = tok_start
+            break
         if multi and tok[-1] == ":" and _HEADER_START_RE.match(tok) and tok_start > start:
-            return tok_start
+            j = tok_start
+            break
     end = j
     while end > start and (s[end - 1] == " " or s[end - 1] == "\t"):
         end -= 1
     return end
+
+
+def _extend_quoted_redacted_tail(
+    s: str,
+    val_start: int,
+    val_end: int,
+    n: int,
+    quote_char: str,
+    quote_bs_len: int,
+    multi: bool,
+) -> int:
+    """Return end of trailing smuggled tokens after a quoted `[REDACTED]` value, or -1."""
+    if _REDACT_MARK not in s[val_start:val_end]:
+        return -1
+    close_end = _closing_quote_end(s, val_end, n, quote_char, quote_bs_len)
+    if close_end == -1:
+        return -1
+    after_ws = close_end
+    if after_ws < n and (s[after_ws] == " " or s[after_ws] == "\t"):
+        after_ws = _WS_RE.match(s, after_ws).end()
+    if after_ws >= n or (multi and s[after_ws] == ","):
+        return -1
+    tail_end = _scan_smuggled_auth_end(s, after_ws, n, "", multi)
+    return tail_end if tail_end > after_ws else -1
 
 
 def _collect_auth_header_spans(s: str, s_low: str | None = None) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
@@ -637,59 +697,85 @@ def _collect_auth_header_spans(s: str, s_low: str | None = None) -> tuple[list[t
     spans: list[tuple[int, int]] = []
     covered: list[tuple[int, int]] = []
     n = len(s)
-    cursor = 0
-    for m in _AUTH_HEADER_RE.finditer(s):
-        if m.start() < cursor:
-            continue
+    pos = 0
+    while pos < n:
+        m = _AUTH_HEADER_RE.search(s, pos)
+        if m is None:
+            break
         open_q = m.group(4)
         quote_char = open_q[-1] if open_q else ""
         quote_bs_len = len(open_q) - 1 if quote_char else 0
         val_start = m.end()
         if val_start >= n:
-            continue
+            break
         if quote_char:
             val_end = _scan_quote_end(s, val_start, n, quote_char, quote_bs_len)
             if val_end <= val_start:
+                pos = m.end()
                 continue
             scheme_end = val_start
-            first_ws = val_start
-            while first_ws < val_end and s[first_ws] not in (" ", "\t"):
-                first_ws += 1
+            m_word = _WS_RE.search(s, val_start, val_end)
+            first_ws = val_end if m_word is None else m_word.start()
             word = s[val_start:first_ws].lower()
+            multi = word in _AUTH_SCHEMES_MULTI
             if word in _AUTH_SCHEMES_ALL and first_ws < val_end:
-                ws_end = first_ws
-                while ws_end < val_end and s[ws_end] in (" ", "\t"):
-                    ws_end += 1
+                ws_end = m_word.end()
                 if ws_end < val_end:
                     scheme_end = ws_end
             secret_end = val_end
+            tail_end = _extend_quoted_redacted_tail(s, scheme_end, val_end, n, quote_char, quote_bs_len, multi)
+            if tail_end != -1:
+                scheme_end = m.end() - len(open_q)
+                secret_end = tail_end
         else:
-            first_ws = val_start
-            while first_ws < n and s[first_ws] not in (" ", "\t") and s[first_ws] not in _HEADER_STOP_CHARS:
-                first_ws += 1
+            m_word = _AUTH_UNQUOTED_WORD_RE.match(s, val_start)
+            first_ws = val_start if m_word is None else m_word.end()
             word = s[val_start:first_ws].lower()
             scheme_end = val_start
             multi = False
+            handled_quoted = False
             if word in _AUTH_SCHEMES_ALL:
                 ws_end = first_ws
-                while ws_end < n and (s[ws_end] == " " or s[ws_end] == "\t"):
-                    ws_end += 1
+                if ws_end < n and (s[ws_end] == " " or s[ws_end] == "\t"):
+                    ws_end = _WS_RE.match(s, ws_end).end()
                 if ws_end < n:
-                    if word in _AUTH_SCHEMES_MULTI:
+                    m_oq = _OPT_ESC_QUOTE_RE.match(s, ws_end)
+                    if m_oq is not None:
+                        q_open = m_oq.group(0)
+                        q_char = q_open[-1]
+                        q_bs = len(q_open) - 1
+                        q_val_start = m_oq.end()
+                        q_val_end = _scan_quote_end(s, q_val_start, n, q_char, q_bs)
+                        if q_val_end > q_val_start:
+                            is_multi = word in _AUTH_SCHEMES_MULTI
+                            scheme_end = q_val_start
+                            secret_end = q_val_end
+                            tail_end = _extend_quoted_redacted_tail(s, q_val_start, q_val_end, n, q_char, q_bs, is_multi)
+                            if tail_end != -1:
+                                scheme_end = ws_end
+                                secret_end = tail_end
+                            handled_quoted = True
+                        else:
+                            q_close = _closing_quote_end(s, q_val_end, n, q_char, q_bs)
+                            pos = q_close if q_close > m.end() else m.end()
+                            continue
+                    elif word in _AUTH_SCHEMES_MULTI:
                         scheme_end = ws_end
                         multi = True
                     elif s[ws_end] not in _HEADER_STOP_CHARS and not _is_escaped_break(s, ws_end, n):
-                        next_tok_end = ws_end
-                        while next_tok_end < n and s[next_tok_end] not in (" ", "\t") and s[next_tok_end] not in _HEADER_STOP_CHARS:
-                            next_tok_end += 1
+                        m_ntok = _AUTH_UNQUOTED_WORD_RE.match(s, ws_end)
+                        next_tok_end = ws_end if m_ntok is None else m_ntok.end()
                         ntok = s[ws_end:next_tok_end]
                         if not ((ntok and ntok[-1] == ":" and _HEADER_START_RE.match(ntok)) or ("=" in ntok and _WORD_KV_RE.match(ntok))):
                             scheme_end = ws_end
-            secret_end = _scan_smuggled_auth_end(s, scheme_end, n, "", multi)
+            if not handled_quoted:
+                secret_end = _scan_smuggled_auth_end(s, scheme_end, n, "", multi)
         if secret_end > scheme_end:
             spans.append((scheme_end, secret_end))
             covered.append((m.start(), secret_end))
-            cursor = secret_end
+            pos = secret_end
+        else:
+            pos = max(m.end(), secret_end)
     return spans, covered
 
 
@@ -740,7 +826,7 @@ def _collect_standalone_auth_spans(s: str, covered: list[tuple[int, int]], s_low
             if ch == " " or ch == "\t":
                 break
             if ch == "[" and s.startswith(_REDACT_MARK, j):
-                j += len(_REDACT_MARK)
+                j += _REDACT_LEN
                 continue
             if ch in _HEADER_STOP_CHARS or _is_escaped_break(s, j, n):
                 break
@@ -764,6 +850,33 @@ def _collect_standalone_auth_spans(s: str, covered: list[tuple[int, int]], s_low
     return spans
 
 
+def _scan_kv_value_end(s: str, start: int, n: int, *, stop_on_esc_quote: bool) -> int:
+    """Scan an unquoted KV/CLI secret value strictly forward in O(N)."""
+    j = start
+    while j < n:
+        m_seg = _KV_VAL_SEG_RE.match(s, j)
+        if m_seg is not None:
+            j = m_seg.end()
+            if j >= n:
+                break
+        ch = s[j]
+        if ch == "[" and s.startswith(_REDACT_MARK, j):
+            j += _REDACT_LEN
+            continue
+        if ch == "[":
+            j += 1
+            continue
+        if ch in _KV_STOP_CHARS or _is_escaped_break(s, j, n):
+            break
+        if ch == "\\":
+            if stop_on_esc_quote and j + 1 < n and s[j + 1] in ('"', "'"):
+                break
+            j += 1
+            continue
+        j += 1
+    return j
+
+
 def _collect_kv_spans(s: str, s_low: str | None = None) -> list[tuple[int, int]]:
     has_kv = ("=" in s) or (":" in s)
     has_cli = "--" in s
@@ -775,52 +888,44 @@ def _collect_kv_spans(s: str, s_low: str | None = None) -> list[tuple[int, int]]
     spans: list[tuple[int, int]] = []
     n = len(s)
     if has_kv:
-        for m in _KV_SECRET_RE.finditer(s):
+        pos = 0
+        while pos < n:
+            m = _KV_SECRET_RE.search(s, pos)
+            if m is None:
+                break
             key = m.group(2).lower()
             sep = m.group(4)
             open_q = m.group(5)
             if sep == ":" and key in _KV_EQ_ONLY_NAMES:
+                pos = m.end()
                 continue
             val_start = m.end()
             if val_start >= n:
-                continue
+                break
             if open_q:
-                quote_char = open_q[-1]
-                val_end = _scan_quote_end(s, val_start, n, quote_char, len(open_q) - 1)
+                val_end = _scan_quote_end(s, val_start, n, open_q[-1], len(open_q) - 1)
             else:
-                j = val_start
-                while j < n:
-                    ch = s[j]
-                    if ch == "[" and s.startswith(_REDACT_MARK, j):
-                        j += len(_REDACT_MARK)
-                        continue
-                    if ch in _KV_STOP_CHARS:
-                        break
-                    if ch == "\\":
-                        if _is_escaped_break(s, j, n):
-                            break
-                        if j + 1 < n and s[j + 1] in ('"', "'"):
-                            break
-                    j += 1
-                val_end = j
+                val_end = _scan_kv_value_end(s, val_start, n, stop_on_esc_quote=True)
             if val_end > val_start:
                 spans.append((val_start, val_end))
+                pos = val_end
+            else:
+                pos = m.end()
     if has_cli:
-        for m in _KV_CLI_RE.finditer(s):
+        pos = 0
+        while pos < n:
+            m = _KV_CLI_RE.search(s, pos)
+            if m is None:
+                break
             val_start = m.end()
             if val_start >= n:
-                continue
-            j = val_start
-            while j < n:
-                ch = s[j]
-                if ch == "[" and s.startswith(_REDACT_MARK, j):
-                    j += len(_REDACT_MARK)
-                    continue
-                if ch in _KV_STOP_CHARS or _is_escaped_break(s, j, n):
-                    break
-                j += 1
-            if j > val_start:
-                spans.append((val_start, j))
+                break
+            val_end = _scan_kv_value_end(s, val_start, n, stop_on_esc_quote=False)
+            if val_end > val_start:
+                spans.append((val_start, val_end))
+                pos = val_end
+            else:
+                pos = m.end()
     return spans
 
 
@@ -896,7 +1001,7 @@ def _truncate_idempotent(text: str, max_len: int) -> str:
     return text[:cut] + "..."
 
 
-_PCT_STRUCT_RE = re.compile(r"%(?:2[356fF]|3[aAbBdDfF]|40)")
+_PCT_STRUCT_RE = re.compile(r"%(?:2[356dDfF]|3[aAbBdDfF]|40|5[fF])")
 
 
 def sanitize_diagnostic(text: object, *, max_len: int | None = None) -> str:
@@ -1053,10 +1158,199 @@ def _read_bounded_fd(fd: int) -> bytes | None:
     return b"".join(chunks)
 
 
+_JSON_OBJ_KEY_OR_END = 1
+_JSON_OBJ_KEY = 2
+_JSON_OBJ_COLON = 3
+_JSON_OBJ_AFTER_VAL = 4
+_JSON_EXPECT_OBJ_VAL = 5
+_JSON_ARR_VAL_OR_END = 6
+_JSON_EXPECT_ARR_VAL = 7
+_JSON_ARR_AFTER_VAL = 8
+_JSON_MAX_INT_DIGITS = 4300
+
+
+def _json_int_digit_limit() -> int:
+    getter = getattr(sys, "get_int_max_str_digits", None)
+    if callable(getter):
+        lim = getter()
+        if type(lim) is int and lim > 0:
+            return min(_JSON_MAX_INT_DIGITS, lim)
+    return _JSON_MAX_INT_DIGITS
+
+
+def _scan_json_string(text: str, quote_pos: int, n: int) -> int:
+    """Return index immediately after a valid RFC 8259 string (rejecting surrogates), or -1."""
+    i = quote_pos + 1
+    while i < n:
+        m = _JSON_STR_SEG_RE.search(text, i)
+        if m is None:
+            return -1
+        pos = m.start()
+        ch = text[pos]
+        if ch == '"':
+            return pos + 1
+        if ch != "\\":
+            return -1
+        nxt = pos + 1
+        if nxt >= n:
+            return -1
+        esc = text[nxt]
+        if esc == "u":
+            hex_end = nxt + 5
+            if hex_end > n:
+                return -1
+            hx = text[nxt + 1 : hex_end]
+            if _JSON_HEX4_RE.fullmatch(hx) is None:
+                return -1
+            if 0xD800 <= int(hx, 16) <= 0xDFFF:
+                return -1
+            i = hex_end
+        elif esc in '"\\/bfnrt':
+            i = nxt + 1
+        else:
+            return -1
+    return -1
+
+
+def _scan_json_number(text: str, pos: int, int_limit: int) -> int:
+    """Return index immediately after a valid finite RFC 8259 number within digit limits, or -1."""
+    m = _JSON_NUM_RE.match(text, pos)
+    if m is None:
+        return -1
+    tok = m.group(0)
+    start = 1 if tok[0] == "-" else 0
+    if "." in tok or "e" in tok or "E" in tok:
+        if len(tok) > _JSON_MAX_INT_DIGITS:
+            return -1
+        end = len(tok)
+        for sep in (".", "e", "E"):
+            idx = tok.find(sep, start)
+            if idx != -1 and idx < end:
+                end = idx
+        if end - start > int_limit:
+            return -1
+        try:
+            val = float(tok)
+        except (ValueError, OverflowError):
+            return -1
+        if not math.isfinite(val):
+            return -1
+    elif len(tok) - start > int_limit:
+        return -1
+    return m.end()
+
+
+def _precheck_json_text(text: str) -> bool:
+    """Iteratively validate a top-level RFC 8259 JSON object before calling `json.loads()`."""
+    if type(text) is not str:
+        return False
+    n = len(text)
+    i = _JSON_WS_RE.match(text, 0).end()
+    if i >= n or text[i] != "{":
+        return False
+    i += 1
+    int_limit = _json_int_digit_limit()
+    stack: list[int] = [_JSON_OBJ_KEY_OR_END]
+    while stack:
+        i = _JSON_WS_RE.match(text, i).end()
+        if i >= n:
+            return False
+        st = stack[-1]
+        ch = text[i]
+        if st == _JSON_OBJ_KEY_OR_END:
+            if ch == "}":
+                stack.pop()
+                i += 1
+                continue
+            if ch != '"':
+                return False
+            i = _scan_json_string(text, i, n)
+            if i == -1:
+                return False
+            stack[-1] = _JSON_OBJ_COLON
+        elif st == _JSON_OBJ_KEY:
+            if ch != '"':
+                return False
+            i = _scan_json_string(text, i, n)
+            if i == -1:
+                return False
+            stack[-1] = _JSON_OBJ_COLON
+        elif st == _JSON_OBJ_COLON:
+            if ch != ":":
+                return False
+            i += 1
+            stack[-1] = _JSON_EXPECT_OBJ_VAL
+        elif st == _JSON_OBJ_AFTER_VAL:
+            if ch == "}":
+                stack.pop()
+                i += 1
+                continue
+            if ch == ",":
+                i += 1
+                stack[-1] = _JSON_OBJ_KEY
+                continue
+            return False
+        elif st == _JSON_ARR_AFTER_VAL:
+            if ch == "]":
+                stack.pop()
+                i += 1
+                continue
+            if ch == ",":
+                i += 1
+                stack[-1] = _JSON_EXPECT_ARR_VAL
+                continue
+            return False
+        else:
+            if st == _JSON_ARR_VAL_OR_END and ch == "]":
+                stack.pop()
+                i += 1
+                continue
+            if len(stack) >= _MAX_JSON_DEPTH:
+                return False
+            next_after = _JSON_OBJ_AFTER_VAL if st == _JSON_EXPECT_OBJ_VAL else _JSON_ARR_AFTER_VAL
+            if ch == "{":
+                stack[-1] = next_after
+                stack.append(_JSON_OBJ_KEY_OR_END)
+                i += 1
+            elif ch == "[":
+                stack[-1] = next_after
+                stack.append(_JSON_ARR_VAL_OR_END)
+                i += 1
+            elif ch == '"':
+                i = _scan_json_string(text, i, n)
+                if i == -1:
+                    return False
+                stack[-1] = next_after
+            elif ch == "-" or "0" <= ch <= "9":
+                i = _scan_json_number(text, i, int_limit)
+                if i == -1:
+                    return False
+                stack[-1] = next_after
+            elif text.startswith("true", i):
+                i += 4
+                stack[-1] = next_after
+            elif text.startswith("false", i):
+                i += 5
+                stack[-1] = next_after
+            elif text.startswith("null", i):
+                i += 4
+                stack[-1] = next_after
+            else:
+                return False
+    i = _JSON_WS_RE.match(text, i).end()
+    return i == n
+
+
 def _parse_record_bytes(raw: bytes) -> dict | None:
     try:
+        text = raw.decode("utf-8", errors="strict")
+    except (ValueError, TypeError):
+        return None
+    if not _precheck_json_text(text):
+        return None
+    try:
         data = json.loads(
-            raw.decode("utf-8", errors="strict"),
+            text,
             parse_constant=_reject_json_constant,
             object_pairs_hook=_strict_object_pairs_hook,
         )
