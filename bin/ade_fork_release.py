@@ -41,14 +41,20 @@ _CTRL_OR_ESC_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]')
 _OSC_END_RE = re.compile(r'\x07|\x1b\\|\x9c')
 _ST_END_RE = re.compile(r'\x1b\\|\x9c')
 _PEM_LABEL_RE = re.compile(r'[A-Z0-9][A-Z0-9 _-]*')
-_AUTH_HEADER_RE = re.compile(
-    r'(?i)(\b(?:proxy-)?authorization["\']?\s*[:=]\s*)(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|[^\r\n]+)'
+_AUTH_HEADER_PREFIX_RE = re.compile(
+    r'(?i)\b(?:proxy-)?authorization(?:\\?["\'])?\s*[:=]\s*'
 )
-_BARE_SECRET_KV_RE = re.compile(
-    r'(?i)([#?&;]\s*(?:id_token|access_token|refresh_token|security_token|session_token|'
+_BARE_SECRET_KEYS = (
+    r'(?:id_token|access_token|refresh_token|security_token|session_token|'
     r'auth_token|token|client_secret|secret|password|passwd|pwd|api_key|apikey|auth|'
     r'sig|signature|code|jwt|bearer|credential|private_key|jsessionid|phpsessid|'
-    r'sessionid|session_id|session)\s*=)([^&#;\s"\']*)'
+    r'sessionid|session_id|session)'
+)
+_BARE_SECRET_KV_RE = re.compile(
+    rf'(?i)([#?&;]\s*{_BARE_SECRET_KEYS}\s*=)([^&#;\s"\']*)'
+)
+_BARE_SCHEMEREL_KV_RE = re.compile(
+    r'(?i)([a-z0-9_.-]+[ \t]*=[ \t]*)(//[^&#;\s"\']*)'
 )
 _KV_SPLIT_RE = re.compile(r'([&;])')
 
@@ -57,6 +63,9 @@ _PEM_END = '-----END '
 _PEM_DASH = '-----'
 _SCHEME_CHARS = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-._')
 _URL_END_CHARS = frozenset(' \t\r\n"\'<>`')
+_SCHEMEREL_PREV_CHARS = frozenset(' \t\r\n"\'<>`=?&;#([{,')
+_BARE_AUTH_DELIMS = frozenset(' \t\r\n"\'<>`&?#=')
+_BARE_AUTH_OPEN_BRACKETS = '([{'
 _TRAILING_PUNCT = frozenset(',;.!?)]}')
 _MACOS_ROOT_ALIASES = frozenset({'var', 'tmp', 'etc'})
 _SENSITIVE_KEY_WORDS = (
@@ -219,10 +228,79 @@ def _scrub_pem(text: str) -> str:
     return ''.join(out)
 
 
+def _consume_quoted_auth(text: str, pos: int) -> tuple[int, str]:
+    """Consume a quoted, backslash-escaped-quoted, or unquoted auth value in O(N)."""
+    n = len(text)
+    if text[pos] in ('"', "'"):
+        quote = text[pos]
+        i = pos + 1
+        while i < n:
+            ch = text[i]
+            if ch in '\r\n':
+                break
+            if ch == '\\':
+                j = i
+                while j < n and text[j] == '\\':
+                    j += 1
+                if j < n and text[j] == quote:
+                    if (j - i) % 2 == 0:
+                        return j + 1, f'{quote}[REDACTED]{quote}'
+                    i = j + 1
+                    continue
+                i = j
+                continue
+            if ch == quote:
+                return i + 1, f'{quote}[REDACTED]{quote}'
+            i += 1
+        return i, f'{quote}[REDACTED]{quote}'
+    if pos + 1 < n and text[pos] == '\\' and text[pos + 1] in ('"', "'"):
+        quote = text[pos + 1]
+        i = pos + 2
+        while i < n:
+            ch = text[i]
+            if ch in '\r\n':
+                break
+            if ch == '\\':
+                j = i
+                while j < n and text[j] == '\\':
+                    j += 1
+                if j < n and text[j] == quote:
+                    if (j - i) % 4 == 1:
+                        return j + 1, f'\\{quote}[REDACTED]\\{quote}'
+                    i = j + 1
+                    continue
+                i = j
+                continue
+            i += 1
+        return i, f'\\{quote}[REDACTED]\\{quote}'
+    end = pos
+    while end < n and text[end] not in '\r\n':
+        end += 1
+    return end, '[REDACTED]'
+
+
 def _scrub_auth_headers(text: str) -> str:
+    """Redact Authorization / Proxy-Authorization header values in O(N)."""
     if 'authorization' not in text.lower():
         return text
-    return _AUTH_HEADER_RE.sub(r'\1[REDACTED]', text)
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    search = _AUTH_HEADER_PREFIX_RE.search
+    while pos < n:
+        match = search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        val_start = match.end()
+        out.append(text[pos:val_start])
+        if val_start >= n or text[val_start] in '\r\n':
+            pos = val_start
+            continue
+        end, replacement = _consume_quoted_auth(text, val_start)
+        out.append(replacement)
+        pos = end
+    return ''.join(out)
 
 
 def _unquote_multi(text: str) -> tuple[str, bool]:
@@ -250,13 +328,74 @@ def _is_sensitive_key(key: str) -> bool:
 def _scrub_bare_secrets(text: str) -> str:
     if '=' not in text:
         return text
-    return _BARE_SECRET_KV_RE.sub(r'\1[REDACTED]', text)
+    out = _BARE_SECRET_KV_RE.sub(r'\1[REDACTED]', text)
+    if '//' in out:
+        out = _BARE_SCHEMEREL_KV_RE.sub(
+            lambda match: (
+                match.group(1) + '[REDACTED]'
+                if _is_sensitive_key(match.group(1).rstrip('= \t'))
+                else match.group(0)
+            ),
+            out,
+        )
+    return out
+
+
+def _scrub_bare_authorities(text: str) -> str:
+    """Scrub bare user:secret@host segments (without a scheme) in O(N)."""
+    if '@' not in text:
+        return text
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        at = text.find('@', pos)
+        if at == -1:
+            out.append(text[pos:])
+            break
+        start = at
+        while start > pos and text[start - 1] not in _BARE_AUTH_DELIMS:
+            start -= 1
+        end = at + 1
+        while end < n and text[end] not in _BARE_AUTH_DELIMS:
+            end += 1
+        while start < at and text[start] in _BARE_AUTH_OPEN_BRACKETS:
+            start += 1
+        seg = text[start:end]
+        if seg.startswith('//'):
+            out.append(text[pos:end])
+            pos = end
+            continue
+        scheme_sep = seg.find('://')
+        if scheme_sep != -1:
+            if scheme_sep < (at - start):
+                out.append(text[pos:end])
+                pos = end
+                continue
+            end = start + scheme_sep
+            seg = text[start:end]
+        at_pos = seg.rfind('@')
+        colon_pos = seg.find(':', 0, at_pos)
+        if colon_pos == -1 or (
+            seg[:colon_pos].lower() == 'mailto'
+            and ':' not in seg[colon_pos + 1:at_pos]
+            and seg.find('@') == at_pos
+        ):
+            out.append(text[pos:end])
+            pos = end
+            continue
+        out.append(text[pos:start])
+        out.append('[REDACTED]@')
+        out.append(seg[at_pos + 1:])
+        pos = end
+    return ''.join(out)
 
 
 def _scrub_payload_once(text: str, depth: int) -> str:
     out = _scrub_pem(text)
     out = _scrub_auth_headers(out)
     out = _scrub_urls_once(out, depth)
+    out = _scrub_bare_authorities(out)
     out = _scrub_bare_secrets(out)
     return out
 
@@ -331,55 +470,72 @@ def _scrub_url_rest(rest: str, depth: int) -> str:
     return pre_qf + '#' + _scrub_kv_string(tail[1:], depth)
 
 
+def _trim_url_end(text: str, rest_start: int, url_end: int) -> int:
+    trim_end = url_end
+    if trim_end > rest_start and text[trim_end - 1] in _TRAILING_PUNCT:
+        span = text[rest_start:trim_end]
+        p_bal = span.count('(') - span.count(')')
+        b_bal = span.count('[') - span.count(']')
+        c_bal = span.count('{') - span.count('}')
+        while trim_end > rest_start and text[trim_end - 1] in _TRAILING_PUNCT:
+            ch = text[trim_end - 1]
+            if ch == ')':
+                if p_bal >= 0:
+                    break
+                p_bal += 1
+            elif ch == ']':
+                if b_bal >= 0:
+                    break
+                b_bal += 1
+            elif ch == '}':
+                if c_bal >= 0:
+                    break
+                c_bal += 1
+            trim_end -= 1
+    return trim_end
+
+
 def _scrub_urls_once(text: str, depth: int = 0) -> str:
-    """Scrub URL userinfo, sensitive query/fragment fields, and nested URLs in O(N)."""
-    if '://' not in text:
+    """Scrub URLs (including non-alpha-prefixed :// and scheme-relative //) in O(N)."""
+    if '://' not in text and '//' not in text:
         return text
     if depth >= _MAX_URL_DEPTH:
         return '[REDACTED:url]'
     out: list[str] = []
     n = len(text)
     pos = 0
+    sep_scheme = text.find('://', 0)
+    sep_rel = text.find('//', 0)
     while pos < n:
-        sep = text.find('://', pos)
-        if sep == -1:
+        if sep_scheme != -1 and sep_scheme < pos:
+            sep_scheme = text.find('://', pos)
+        if sep_rel != -1 and sep_rel < pos:
+            sep_rel = text.find('//', pos)
+        if sep_scheme == -1 and sep_rel == -1:
             out.append(text[pos:])
             break
-        scheme_start = sep
-        while scheme_start > pos and text[scheme_start - 1] in _SCHEME_CHARS:
-            scheme_start -= 1
-        if scheme_start == sep or not text[scheme_start].isalpha():
-            out.append(text[pos:sep + 3])
-            pos = sep + 3
-            continue
-        url_end = sep + 3
+        if sep_scheme != -1 and (sep_rel == -1 or sep_scheme <= sep_rel):
+            rest_start = sep_scheme + 3
+            scheme_start = sep_scheme
+            while scheme_start > pos and text[scheme_start - 1] in _SCHEME_CHARS:
+                scheme_start -= 1
+            if scheme_start < sep_scheme and text[scheme_start].isalpha():
+                out.append(text[pos:scheme_start])
+                out.append(text[scheme_start:rest_start])
+            else:
+                out.append(text[pos:rest_start])
+        else:
+            if sep_rel > 0 and text[sep_rel - 1] not in _SCHEMEREL_PREV_CHARS:
+                out.append(text[pos:sep_rel + 2])
+                pos = sep_rel + 2
+                continue
+            rest_start = sep_rel + 2
+            out.append(text[pos:rest_start])
+        url_end = rest_start
         while url_end < n and text[url_end] not in _URL_END_CHARS:
             url_end += 1
-        trim_end = url_end
-        if trim_end > sep + 3 and text[trim_end - 1] in _TRAILING_PUNCT:
-            span = text[sep + 3:trim_end]
-            p_bal = span.count('(') - span.count(')')
-            b_bal = span.count('[') - span.count(']')
-            c_bal = span.count('{') - span.count('}')
-            while trim_end > sep + 3 and text[trim_end - 1] in _TRAILING_PUNCT:
-                ch = text[trim_end - 1]
-                if ch == ')':
-                    if p_bal >= 0:
-                        break
-                    p_bal += 1
-                elif ch == ']':
-                    if b_bal >= 0:
-                        break
-                    b_bal += 1
-                elif ch == '}':
-                    if c_bal >= 0:
-                        break
-                    c_bal += 1
-                trim_end -= 1
-        out.append(text[pos:scheme_start])
-        out.append(text[scheme_start:sep])
-        out.append('://')
-        out.append(_scrub_url_rest(text[sep + 3:trim_end], depth))
+        trim_end = _trim_url_end(text, rest_start, url_end)
+        out.append(_scrub_url_rest(text[rest_start:trim_end], depth))
         out.append(text[trim_end:url_end])
         pos = url_end
     return ''.join(out)
@@ -706,21 +862,20 @@ def _same_code(other_code: object, own_code: object) -> bool:
     )
 
 
-def _same_receipt_func(other_fn: object, own_fn: object, cls: type, *, check_closure: bool = True) -> bool:
-    if type(other_fn) is not type(own_fn):
-        return False
-    if (
-        type(other_fn.__module__) is not str
-        or other_fn.__module__ != own_fn.__module__
-        or type(other_fn.__qualname__) is not str
-        or other_fn.__qualname__ != own_fn.__qualname__
-        or other_fn.__defaults__ is not own_fn.__defaults__
-        or other_fn.__kwdefaults__ is not own_fn.__kwdefaults__
-        or not _same_code(getattr(other_fn, '__code__', None), getattr(own_fn, '__code__', None))
-    ):
-        return False
-    if not check_closure:
-        return True
+def _same_func_base(other_fn: object, own_fn: object) -> bool:
+    return (
+        type(other_fn) is type(own_fn)
+        and type(other_fn.__module__) is str
+        and other_fn.__module__ == own_fn.__module__
+        and type(other_fn.__qualname__) is str
+        and other_fn.__qualname__ == own_fn.__qualname__
+        and other_fn.__defaults__ is own_fn.__defaults__
+        and other_fn.__kwdefaults__ is own_fn.__kwdefaults__
+        and _same_code(getattr(other_fn, '__code__', None), getattr(own_fn, '__code__', None))
+    )
+
+
+def _same_closure(other_fn: object, own_fn: object, cls: type, own_cls: type) -> bool:
     own_cl = own_fn.__closure__
     other_cl = other_fn.__closure__
     if own_cl is None:
@@ -729,12 +884,91 @@ def _same_receipt_func(other_fn: object, own_fn: object, cls: type, *, check_clo
         return False
     try:
         for o_cell, r_cell in zip(other_cl, own_cl, strict=True):
-            expected_cell = cls if r_cell.cell_contents is Receipt else r_cell.cell_contents
+            expected_cell = cls if r_cell.cell_contents is own_cls else r_cell.cell_contents
             if o_cell.cell_contents is not expected_cell:
                 return False
     except ValueError:
         return False
     return True
+
+
+def _same_receipt_func(other_fn: object, own_fn: object, cls: type) -> bool:
+    return _same_func_base(other_fn, own_fn) and _same_closure(other_fn, own_fn, cls, Receipt)
+
+
+def _same_descriptor(desc: object, own_desc: object, cls: type, own_cls: type) -> bool:
+    expected_objclass = cls if own_desc.__objclass__ is own_cls else own_desc.__objclass__
+    return (
+        type(desc) is type(own_desc)
+        and desc.__name__ == own_desc.__name__
+        and desc.__objclass__ is expected_objclass
+    )
+
+
+def _valid_contract_error(ce: object, candidate: dict) -> bool:
+    if candidate is globals():
+        return ce is ContractError
+    if (
+        type(ce) is not type
+        or type(ce.__name__) is not str
+        or ce.__name__ != 'ContractError'
+        or type(ce.__module__) is not str
+        or ce.__module__ != __name__
+        or type(getattr(ce, '__qualname__', None)) is not str
+        or ce.__qualname__ != 'ContractError'
+        or ce.__bases__ != (ValueError,)
+    ):
+        return False
+    own_dict = ContractError.__dict__
+    ce_dict = ce.__dict__
+    if frozenset(ce_dict) != frozenset(own_dict):
+        return False
+    if (
+        type(ce_dict['__module__']) is not str
+        or ce_dict['__module__'] != __name__
+        or type(ce_dict['__doc__']) is not str
+        or ce_dict['__doc__'] != own_dict['__doc__']
+        or not _same_descriptor(ce_dict['__weakref__'], own_dict['__weakref__'], ce, ContractError)
+    ):
+        return False
+    if '__firstlineno__' in own_dict:
+        if type(ce_dict['__firstlineno__']) is not int or ce_dict['__firstlineno__'] != own_dict['__firstlineno__']:
+            return False
+    if '__static_attributes__' in own_dict:
+        if (
+            type(ce_dict['__static_attributes__']) is not tuple
+            or ce_dict['__static_attributes__'] != own_dict['__static_attributes__']
+        ):
+            return False
+    ce_init = ce_dict['__init__']
+    own_init = own_dict['__init__']
+    return (
+        _same_func_base(ce_init, own_init)
+        and _same_closure(ce_init, own_init, ce, ContractError)
+        and ce_init.__globals__ is candidate
+    )
+
+
+def _valid_sanitize_func(candidate_fn: object, candidate: dict) -> bool:
+    own_kw = _sanitize_text.__kwdefaults__
+    return (
+        type(candidate_fn) is type(_sanitize_text)
+        and type(candidate_fn.__module__) is str
+        and candidate_fn.__module__ == _sanitize_text.__module__
+        and type(candidate_fn.__qualname__) is str
+        and candidate_fn.__qualname__ == _sanitize_text.__qualname__
+        and candidate_fn.__defaults__ is None
+        and type(candidate_fn.__kwdefaults__) is dict
+        and type(own_kw) is dict
+        and frozenset(candidate_fn.__kwdefaults__) == frozenset(own_kw)
+        and all(
+            type(candidate_fn.__kwdefaults__[k]) is type(v) and candidate_fn.__kwdefaults__[k] == v
+            for k, v in own_kw.items()
+        )
+        and candidate_fn.__closure__ is None
+        and _same_code(getattr(candidate_fn, '__code__', None), _sanitize_text.__code__)
+        and candidate_fn.__globals__ is candidate
+    )
 
 
 def _valid_receipt_globals(candidate: object) -> bool:
@@ -751,7 +985,56 @@ def _valid_receipt_globals(candidate: object) -> bool:
         and candidate.get('super', super) is super
         and candidate.get('hash', hash) is hash
         and candidate.get('NotImplemented', NotImplemented) is NotImplemented
+        and candidate.get('TypeError', TypeError) is TypeError
+        and candidate.get('ValueError', ValueError) is ValueError
+        and candidate.get('str', str) is str
+        and type(candidate.get('_MAX_REASON_LEN')) is int
+        and candidate.get('_MAX_REASON_LEN') == _MAX_REASON_LEN
+        and _valid_sanitize_func(candidate.get('_sanitize_text'), candidate)
+        and _valid_contract_error(candidate.get('ContractError'), candidate)
     )
+
+
+def _allowed_receipt_globals(fn_globals: object, other_globals: dict) -> bool:
+    return (
+        fn_globals is other_globals
+        or fn_globals is globals()
+        or _valid_receipt_globals(fn_globals)
+    )
+
+
+def _same_receipt_repr(other_repr: object, own_repr: object, cls: type, other_globals: dict) -> bool:
+    if not _same_func_base(other_repr, own_repr) or other_repr.__globals__ is not own_repr.__globals__:
+        return False
+    own_cl = own_repr.__closure__
+    other_cl = other_repr.__closure__
+    if own_cl is None:
+        return other_cl is None
+    if type(other_cl) is not tuple or len(other_cl) != len(own_cl):
+        return False
+    try:
+        for fv_name, o_cell, r_cell in zip(own_repr.__code__.co_freevars, other_cl, own_cl, strict=True):
+            o_val = o_cell.cell_contents
+            r_val = r_cell.cell_contents
+            if fv_name == 'repr_running':
+                if type(o_val) is not set:
+                    return False
+            elif fv_name == 'user_function':
+                if (
+                    not _same_receipt_func(o_val, r_val, cls)
+                    or not _allowed_receipt_globals(o_val.__globals__, other_globals)
+                ):
+                    return False
+            elif type(r_val) is str:
+                if type(o_val) is not str or o_val != r_val:
+                    return False
+            else:
+                expected_cell = cls if r_val is Receipt else r_val
+                if o_val is not expected_cell:
+                    return False
+    except ValueError:
+        return False
+    return True
 
 
 def _is_receipt(value: object) -> bool:
@@ -785,14 +1068,7 @@ def _is_receipt(value: object) -> bool:
         ):
             return False
         for desc_name in ('__dict__', '__weakref__'):
-            desc = cls_dict[desc_name]
-            own_desc = own_dict[desc_name]
-            expected_objclass = cls if own_desc.__objclass__ is Receipt else own_desc.__objclass__
-            if (
-                type(desc) is not type(own_desc)
-                or desc.__name__ != own_desc.__name__
-                or desc.__objclass__ is not expected_objclass
-            ):
+            if not _same_descriptor(cls_dict[desc_name], own_dict[desc_name], cls, Receipt):
                 return False
         if '__firstlineno__' in own_dict:
             if type(cls_dict['__firstlineno__']) is not int or cls_dict['__firstlineno__'] != own_dict['__firstlineno__']:
@@ -844,16 +1120,12 @@ def _is_receipt(value: object) -> bool:
             return False
         for method_name in ('__init__', '__setattr__', '__delattr__', '__eq__', '__hash__'):
             other_fn = cls_dict[method_name]
-            if not _same_receipt_func(other_fn, own_dict[method_name], cls):
-                return False
-            fn_globals = other_fn.__globals__
             if (
-                fn_globals is not other_globals
-                and fn_globals is not globals()
-                and not _valid_receipt_globals(fn_globals)
+                not _same_receipt_func(other_fn, own_dict[method_name], cls)
+                or not _allowed_receipt_globals(other_fn.__globals__, other_globals)
             ):
                 return False
-        if not _same_receipt_func(cls_dict['__repr__'], own_dict['__repr__'], cls, check_closure=False):
+        if not _same_receipt_repr(cls_dict['__repr__'], own_dict['__repr__'], cls, other_globals):
             return False
     try:
         inst_dict = object.__getattribute__(value, '__dict__')

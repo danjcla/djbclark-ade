@@ -951,6 +951,10 @@ def test_corrupt_known_failure_origin_never_reconstructs_ownership(deployment, e
 
 # --- Hardening regression tests ---
 
+def _join(*parts):
+    return ''.join(parts)
+
+
 def _rfc_url(*parts):
     return ''.join(parts)
 
@@ -1482,6 +1486,74 @@ def test_sanitize_urls_auth_pem_ansi_and_controls():
         assert 'xyz' not in cleaned_hdr
         assert 'dXNlcjpwYXNz' not in cleaned_hdr
         assert '[REDACTED]' in cleaned_hdr
+        assert m._sanitize_text(cleaned_hdr) == cleaned_hdr
+
+    # Escaped quoted auth headers (single- and double-escaped), trailing backslash, and unterminated quote.
+    auth_quoted = _join('Authoriz', 'ation: "quoted \\"', tok, '\\" val"')
+    cleaned_aq = m._sanitize_text(auth_quoted)
+    assert tok not in cleaned_aq and 'val' not in cleaned_aq and '"[REDACTED]"' in cleaned_aq
+    assert m._sanitize_text(cleaned_aq) == cleaned_aq
+
+    auth_json_esc = _join('{"Authoriz', 'ation": "Bear', 'er \\"', tok, '\\"", "ok": 1}')
+    cleaned_aje = m._sanitize_text(auth_json_esc)
+    assert tok not in cleaned_aje and '"[REDACTED]"' in cleaned_aje and '"ok": 1' in cleaned_aje
+    assert m._sanitize_text(cleaned_aje) == cleaned_aje
+
+    auth_json_dbl_esc = _join('{\\"Authoriz', 'ation\\": \\"Bear', 'er \\\\\\"', tok, '\\\\\\"\\", \\"ok\\": 1}')
+    cleaned_ajde = m._sanitize_text(auth_json_dbl_esc)
+    assert tok not in cleaned_ajde and '\\"[REDACTED]\\"' in cleaned_ajde and '\\"ok\\": 1' in cleaned_ajde
+    assert m._sanitize_text(cleaned_ajde) == cleaned_ajde
+
+    auth_tail_bs = _join('{"Authoriz', 'ation": "tail \\\\", "ok": 1}')
+    cleaned_tb = m._sanitize_text(auth_tail_bs)
+    assert '"[REDACTED]", "ok": 1' in cleaned_tb and 'tail' not in cleaned_tb
+    assert m._sanitize_text(cleaned_tb) == cleaned_tb
+
+    auth_open_nl = _join('Authoriz', 'ation: "open \\"', tok, '\nnext_ok')
+    cleaned_on = m._sanitize_text(auth_open_nl)
+    assert tok not in cleaned_on and 'next_ok' in cleaned_on and '[REDACTED]' in cleaned_on
+    assert m._sanitize_text(cleaned_on) == cleaned_on
+
+    auth_nl_val = _join('Authoriz', 'ation:\nBear', 'er ', tok)
+    cleaned_nv = m._sanitize_text(auth_nl_val)
+    assert tok not in cleaned_nv and '[REDACTED]' in cleaned_nv
+    assert m._sanitize_text(cleaned_nv) == cleaned_nv
+
+    # Bare authority @ segments, scheme-relative // URLs, token=//, and [REDACTED]://.
+    at_slash_bare = _join('u:', tok, '@s/w@evil.example.test/p')
+    cleaned_asb = m._sanitize_text(at_slash_bare)
+    assert tok not in cleaned_asb and cleaned_asb == '[REDACTED]@evil.example.test/p'
+    assert m._sanitize_text(cleaned_asb) == cleaned_asb
+
+    bare_before_url = _join('u:', tok, '@s/w@evil.example.test/p,https://u2:', tok, '@other.example.test/q')
+    cleaned_bbu = m._sanitize_text(bare_before_url)
+    assert tok not in cleaned_bbu and '[REDACTED]@evil.example.test/p' in cleaned_bbu
+    assert '[REDACTED]@other.example.test/q' in cleaned_bbu
+    assert m._sanitize_text(cleaned_bbu) == cleaned_bbu
+
+    for raw_url_case in (
+        _join('?x=//u:', tok, '@evil.example.test/p'),
+        _join('https://example.com/?x=//u:', tok, '@evil.example.test/p'),
+        _join('https://example.com/?next=//u:', tok, '@evil.example.test/p&page=2'),
+        _join('x=//u:', tok, '@evil.example.test/p'),
+        _join('[REDACTED]://u:', tok, '@evil.example.test/p'),
+        _join('https://example.com/?next=[REDACTED]://u:', tok, '@evil.example.test/p&page=2'),
+    ):
+        cleaned_u = m._sanitize_text(raw_url_case)
+        assert tok not in cleaned_u and '[REDACTED]@evil.example.test/p' in cleaned_u, (raw_url_case, cleaned_u)
+        if 'page=2' in raw_url_case:
+            assert 'page=2' in cleaned_u
+        assert m._sanitize_text(cleaned_u) == cleaned_u
+
+    for raw_tok_dbl in (
+        _join('tok', 'en=//', tok),
+        _join('https://example.com/?tok', 'en=//', tok),
+        _join('my_tok', 'en=//', tok),
+        _join('err tok', 'en = //', tok),
+    ):
+        cleaned_td = m._sanitize_text(raw_tok_dbl)
+        assert tok not in cleaned_td and '[REDACTED]' in cleaned_td, (raw_tok_dbl, cleaned_td)
+        assert m._sanitize_text(cleaned_td) == cleaned_td
 
     # PEM redaction (closed and unterminated).
     pem_secret = 'MII' + 'secretbody123'
@@ -1516,15 +1588,28 @@ def test_sanitize_urls_auth_pem_ansi_and_controls():
     assert m._sanitize_text('\x9b31\x1b]0;title\x07ok') == 'ok'
     assert m._sanitize_text('\x1b[31\x01ok') == 'ok'
     assert m._sanitize_text('a\x00\x07\x08\x7f\x80\x85\x97b') == 'ab'
-    assert m._sanitize_text('100% ok') == '100% ok'
-    assert m._sanitize_text('bad%20input') == 'bad%20input'
+    for benign in (
+        '100% ok',
+        'bad%20input',
+        'contact support@example.com for help',
+        'installing @scope/pkg failed',
+        'pkg@v1.2.3',
+        'git@github.com:org/repo.git',
+        'mailto:alice@example.com',
+        'exit code=0',
+        'error: user@example.com',
+        'err // comment here',
+        'https://example.com/a//b',
+        'next=//example.com/ok',
+    ):
+        assert m._sanitize_text(benign) == benign, benign
 
 
 def test_adapter_contract_error_is_sanitized_and_str_subclass_rejected(deployment, evidence):
     j, f = deployment
-    tok = 'tok_' + 'adaptersecret'
+    tok = _join('tok_', 'adaptersecret')
     def bad_prepare(_ctx):
-        raise m.ContractError('Authorization: Bearer ' + tok + '\x1b[31m\n#id_token=' + tok)
+        raise m.ContractError(_join('Authoriz', 'ation: Bear', 'er ', tok, '\x1b[31m\n#id_tok', 'en=', tok))
     f.adapter.prepare = bad_prepare
     res = deploy(j, f, evidence)
     assert res.status == 'hold'
@@ -1542,6 +1627,7 @@ def test_scrubber_linear_time_benchmarks():
     import time
 
     pem_prefix = '-----' + 'BEG' + 'IN '
+    auth_prefix = _join('Authoriz', 'ation: "')
     payloads = [
         pem_prefix * 5950,
         '://' * 16666,
@@ -1550,6 +1636,17 @@ def test_scrubber_linear_time_benchmarks():
         '\x1b[0' * 16666,
         '%25' * 16666,
         'https://example.com/?' + ('a=1&' * 12500),
+        auth_prefix + (r'\"' * 25000),
+        auth_prefix + ('\\' * 50000),
+        _join('authoriz', 'ation ') * 3500,
+        'a//' * 16666,
+        '//' * 25000,
+        'u@h ' * 12500,
+        'a:b' * 16000 + '@c',
+        '@' * 50000,
+        'a=//b ' * 8300,
+        _join('x=', '//u:t@', 'a' * 49990),
+        '[REDACTED]://' * 3800,
     ]
     for data in payloads:
         t0 = time.perf_counter()
@@ -1780,6 +1877,134 @@ def test_cross_module_receipt_accepted_and_spoofs_rejected(deployment, evidence)
     fset_sha_cls.sha256 = property(fget=fset_sha_cls.sha256.fget, fset=lambda *_: None)
     fset_sha_spoof = fset_sha_cls(valid_bytes)
 
+    def _load_other(*, register=False):
+        sp = importlib.util.spec_from_file_location('ade_fork_release', _RELEASE_PATH)
+        mod = importlib.util.module_from_spec(sp)
+        if register:
+            prev = sys.modules.get(sp.name)
+            sys.modules[sp.name] = mod
+            try:
+                sp.loader.exec_module(mod)
+            finally:
+                if prev is None:
+                    sys.modules.pop(sp.name, None)
+                else:
+                    sys.modules[sp.name] = prev
+        else:
+            sp.loader.exec_module(mod)
+        return mod
+
+    # Registered same-name reload (so __init__/user_function bind to other.__dict__) is accepted.
+    reg_other = _load_other(register=True)
+    reg_receipt = reg_other.make_receipt(bindings, policy, results)
+    m.validate(reg_receipt, bindings, policy, artifact=artifact)
+
+    def _rebuild_repr(base_repr, **overrides):
+        import types as _types
+
+        fvs = base_repr.__code__.co_freevars
+        cells = []
+        for fv, orig_cell in zip(fvs, base_repr.__closure__, strict=True):
+            val = overrides[fv] if fv in overrides else orig_cell.cell_contents
+            cells.append((lambda v: (lambda: v).__closure__[0])(val))
+        rebuilt = _types.FunctionType(
+            base_repr.__code__,
+            overrides.get('__globals__', base_repr.__globals__),
+            base_repr.__name__,
+            base_repr.__defaults__,
+            tuple(cells),
+        )
+        rebuilt.__module__ = base_repr.__module__
+        rebuilt.__qualname__ = base_repr.__qualname__
+        rebuilt.__kwdefaults__ = base_repr.__kwdefaults__
+        return rebuilt
+
+    class _SetSub(set):
+        pass
+
+    import types as _types
+
+    repr_sub_mod = _load_other(register=True)
+    repr_sub_mod.Receipt.__repr__ = _rebuild_repr(repr_sub_mod.Receipt.__repr__, repr_running=_SetSub())
+    repr_sub_spoof = repr_sub_mod.make_receipt(bindings, policy, results)
+
+    repr_list_mod = _load_other(register=True)
+    repr_list_mod.Receipt.__repr__ = _rebuild_repr(repr_list_mod.Receipt.__repr__, repr_running=[])
+    repr_list_spoof = repr_list_mod.make_receipt(bindings, policy, results)
+
+    repr_fn_mod = _load_other(register=True)
+    repr_fn_mod.Receipt.__repr__ = _rebuild_repr(repr_fn_mod.Receipt.__repr__, user_function=lambda self: 'spoof')
+    repr_fn_spoof = repr_fn_mod.make_receipt(bindings, policy, results)
+
+    repr_gl_mod = _load_other(register=True)
+    orig_uf = repr_gl_mod.Receipt.__repr__.__closure__[
+        repr_gl_mod.Receipt.__repr__.__code__.co_freevars.index('user_function')
+    ].cell_contents
+    bad_uf = _types.FunctionType(orig_uf.__code__, {'__name__': 'evil'}, orig_uf.__name__, orig_uf.__defaults__, orig_uf.__closure__)
+    bad_uf.__module__ = orig_uf.__module__
+    bad_uf.__qualname__ = orig_uf.__qualname__
+    repr_gl_mod.Receipt.__repr__ = _rebuild_repr(repr_gl_mod.Receipt.__repr__, user_function=bad_uf)
+    repr_gl_spoof = repr_gl_mod.make_receipt(bindings, policy, results)
+
+    repr_wrap_gl_mod = _load_other(register=True)
+    repr_wrap_gl_mod.Receipt.__repr__ = _rebuild_repr(
+        repr_wrap_gl_mod.Receipt.__repr__,
+        __globals__=dict(repr_wrap_gl_mod.Receipt.__repr__.__globals__),
+    )
+    repr_wrap_gl_spoof = repr_wrap_gl_mod.make_receipt(bindings, policy, results)
+
+    ce_valerr_mod = _load_other(register=True)
+    ce_valerr_spoof = ce_valerr_mod.make_receipt(bindings, policy, results)
+    ce_valerr_mod.ContractError = ValueError
+
+    ce_sub_mod = _load_other(register=True)
+    ce_sub_spoof = ce_sub_mod.make_receipt(bindings, policy, results)
+
+    class _FakeCE(ce_sub_mod.ContractError):
+        pass
+
+    ce_sub_mod.ContractError = _FakeCE
+
+    ce_cross_mod = _load_other(register=True)
+    ce_cross_spoof = ce_cross_mod.make_receipt(bindings, policy, results)
+    ce_cross_mod.ContractError = m.ContractError
+
+    ce_init_mod = _load_other(register=True)
+    ce_init_spoof = ce_init_mod.make_receipt(bindings, policy, results)
+    ce_init_mod.ContractError.__init__ = lambda self, *a: ValueError.__init__(self, *a)
+
+    te_shadow_mod = _load_other(register=True)
+    te_shadow_spoof = te_shadow_mod.make_receipt(bindings, policy, results)
+    te_shadow_mod.TypeError = lambda *a: RuntimeError(*a)
+
+    max_len_mod = _load_other(register=True)
+    max_len_spoof = max_len_mod.make_receipt(bindings, policy, results)
+    max_len_mod._MAX_REASON_LEN = 999999
+
+    san_mod = _load_other(register=True)
+    san_spoof = san_mod.make_receipt(bindings, policy, results)
+    san_mod._sanitize_text = lambda s, *, max_len=None: s
+
+    # Non-empty closure on user_function (even with identical code/globals) is rejected.
+    uf_cl_mod = _load_other(register=True)
+    orig_uf2 = uf_cl_mod.Receipt.__repr__.__closure__[
+        uf_cl_mod.Receipt.__repr__.__code__.co_freevars.index('user_function')
+    ].cell_contents
+    uf_ns = {'__name__': uf_cl_mod.__name__}
+    exec(
+        'def _mk(x):\n'
+        '    def __repr__(self):\n'
+        '        _ = x\n'
+        "        return f'{self.__class__.__qualname__}(encoded={self.encoded!r})'\n"
+        '    return __repr__\n',
+        uf_ns,
+    )
+    cl_uf = uf_ns['_mk'](1)
+    cl_uf.__module__ = orig_uf2.__module__
+    cl_uf.__qualname__ = orig_uf2.__qualname__
+    uf_cl_mod.Receipt.__repr__ = _rebuild_repr(uf_cl_mod.Receipt.__repr__, user_function=cl_uf)
+    uf_cl_spoof = uf_cl_mod.make_receipt(bindings, policy, results)
+
     for bad in (
         alt_receipt,
         SubReceipt(valid_bytes),
@@ -1813,6 +2038,19 @@ def test_cross_module_receipt_accepted_and_spoofs_rejected(deployment, evidence)
         extra_attr_spoof,
         wrong_closure_spoof,
         fset_sha_spoof,
+        repr_sub_spoof,
+        repr_list_spoof,
+        repr_fn_spoof,
+        repr_gl_spoof,
+        repr_wrap_gl_spoof,
+        uf_cl_spoof,
+        ce_valerr_spoof,
+        ce_sub_spoof,
+        ce_cross_spoof,
+        ce_init_spoof,
+        te_shadow_spoof,
+        max_len_spoof,
+        san_spoof,
     ):
         with pytest.raises(m.ContractError, match='receipt required'):
             m.validate(bad, bindings, policy, artifact=artifact)
