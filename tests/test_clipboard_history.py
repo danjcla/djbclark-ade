@@ -563,11 +563,21 @@ def test_parse_json_strict_bounds_and_dup_key():
         with pytest.raises(ValueError, match="constant"):
             mod._parse_json_strict(bad)
 
-    # Strict UTF-8 and malformed syntax
+    # Strict UTF-8, lone surrogates, and malformed syntax
     with pytest.raises(UnicodeDecodeError):
         mod._parse_json_strict(b'{"a":"\xff"}')
     with pytest.raises(UnicodeEncodeError):
         mod._parse_json_strict('{"a":"\ud800"}')
+    for esc_surr in (
+        b'{"a":"\\uD800"}',
+        '{"a":"\\uDFFF"}',
+        b'{"\\uD800":1}',
+        b'["\\uDC00"]',
+        b'"\\uD83D"',
+    ):
+        with pytest.raises(ValueError, match="surrogate"):
+            mod._parse_json_strict(esc_surr)
+    assert mod._parse_json_strict(b'{"a":"\\uD83D\\uDE00"}') == {"a": "\U0001f600"}
     for bad in ("", "   ", "{]", "[1", '"unterm', "[1,2"):
         with pytest.raises(ValueError):
             mod._parse_json_strict(bad)
@@ -576,6 +586,10 @@ def test_parse_json_strict_bounds_and_dup_key():
 
 
 # ---------------------------------------------------------------- Subprocess & HOME hardening
+
+
+class _StrSub(str):
+    pass
 
 
 @pytest.mark.parametrize(
@@ -590,12 +604,14 @@ def test_parse_json_strict_bounds_and_dup_key():
         "/tmp/bad\u2028home",
         "/tmp/bad\u2029home",
         "/tmp/bad\nhome",
+        _StrSub("/tmp/subclass-home"),
+        None,
     ],
 )
 def test_home_control_chars_rejected(isolated_stores, monkeypatch, capsys, bad_home):
     import os
 
-    if "\x00" in bad_home or "\ud800" in bad_home:
+    if bad_home is None or type(bad_home) is not str or "\x00" in bad_home or "\ud800" in bad_home:
         monkeypatch.setattr(mod.os, "environ", {**os.environ, "HOME": bad_home})
     else:
         monkeypatch.setenv("HOME", bad_home)
@@ -843,6 +859,52 @@ def _build_sanitizer_vectors() -> list[tuple[str, str, str]]:
         ("tok_aws2", tok_aws2, tok_aws2),
         ("tok_gcp", tok_gcp, tok_gcp),
         ("tok_jwt", tok_jwt, tok_jwt),
+        # Wave 2 regression vectors (b73 findings)
+        ("slash_only_pw", _join("https://", "user:", "/", "@", s, ".example.com"), "user:/"),
+        ("slash_only_pw_val", _join("https://", "user:", "/", s, "@example.com"), s),
+        ("empty_user_slash_pw", _join("https://", ":/", s, "@example.com"), s),
+        ("slash_in_pw", _join("https://", "user:a/", s, "@example.com/path"), s),
+        ("slash_in_pw_multi", _join("https://", "user:a/b/", s, "@example.com/path"), s),
+        ("slash_in_pw_pct2f", _join("https://", "user:a%2f", s, "@example.com/path"), s),
+        ("enc_uri_pct1", _join("https%3A%2F%2F", "user%3A", s, "%40example.com%2Fpath"), s),
+        ("enc_uri_pct1_slash", _join("https%3A%2F%2F", "user%3Aa%2F", s, "%40example.com%2Fpath"), s),
+        ("enc_uri_pct2", _join("https%253A%252F%252F", "user%253A", s, "%2540example.com%252Fpath"), s),
+        ("enc_uri_pct2_slash", _join("https%253A%252F%252F", "user%253Aa%252F", s, "%2540example.com%252Fpath"), s),
+        ("q_code_bare", _join("co", "de=", s), s),
+        ("q_oauth_code", _join("https://example.com/cb?oauth_", "code=", s), s),
+        ("bare_q_enc_1_key", _join("ke", "y%3D", s), s),
+        ("bare_q_enc_1_code", _join("co", "de%3D", s), s),
+        ("bare_q_enc_1_sig", _join("si", "g%3D", s), s),
+        ("pfx_xai", _join("xa", "i-", "AbCdEfGh", "IjKlMnOp12"), _join("xa", "i-", "AbCdEfGh", "IjKlMnOp12")),
+        (
+            "pfx_ya29",
+            _join("ya", "29.", "a0AfB_", "ABCDEFGH", "1234567890"),
+            _join("ya", "29.", "a0AfB_", "ABCDEFGH", "1234567890"),
+        ),
+        (
+            "pfx_discord",
+            _join("MTAw", "MTIzNDU2Nzg5", "MDEyMzQ1Ng.", "AbCdEf.", "GhIjKlMnOp", "QrStUvWxYz0123456"),
+            _join("MTAw", "MTIzNDU2Nzg5", "MDEyMzQ1Ng.", "AbCdEf.", "GhIjKlMnOp", "QrStUvWxYz0123456"),
+        ),
+        ("red_smug_next_at_bracket", _join("https://[REDACTED]@", s, "@example.com"), s),
+        ("red_smug_next_at_angle", _join("https://<", "REDACTED>@", s, "@example.com"), s),
+        ("red_smug_next_at_bare_pair", _join("user:[REDACTED]@", s, "@example.com"), s),
+        ("red_smug_next_at_bare_red", _join("[REDACTED]@", s, "@example.com"), s),
+        ("red_smug_next_at_slash", _join("https://[REDACTED]/", s, "@example.com"), s),
+        ("red_smug_next_at_enc1", _join("https%3A%2F%2F[REDACTED]%40", s, "%40example.com"), s),
+        ("red_smug_bare_auth_bracket", f"Bearer [REDACTED] {s}", s),
+        ("red_smug_bare_auth_angle", f"Bearer <REDACTED> {s}", s),
+        ("red_smug_bare_auth_colon", f"Bearer: {s}", s),
+        ("red_smug_bare_auth_eq", f"Bearer={s}", s),
+        ("red_smug_bare_auth_semi", f"Bearer <REDACTED>;{s}", s),
+        ("cli_token_flag", f"cmd --token {s} --ok 1", s),
+        ("cli_api_key_flag", f"cmd --api-key {s} --ok 1", s),
+        ("cli_password_flag_quoted", f'cmd --password "{s}" --ok 1', s),
+        ("bearer_nl_folded", f"Bearer\n  {s}", s),
+        ("auth_bearer_nl_folded", f"Authorization: Bearer\n  {s}\nHost: example.com", s),
+        ("yaml_secret", f"api_key: {s}\nother: ok", s),
+        ("yaml_secret_quoted", f'api_key: "{s}"\nother: ok', s),
+        ("yaml_pw", f"password: {s}\nother: ok", s),
     ]
 
 
@@ -856,6 +918,7 @@ def test_sanitize_diag_vectors(name, raw, forbidden):
     assert "\u2029" not in out
     assert "\n" not in out
     assert "<REDACTED>" in out, f"{name} missing redaction marker: {out!r}"
+    assert mod._sanitize_diag(out, max_len=None) == out, f"{name} not idempotent: {out!r}"
 
 
 def test_sanitize_diag_preserves_benign_context_and_sanitizes_stderr(isolated_stores, capsys):
@@ -863,10 +926,17 @@ def test_sanitize_diag_preserves_benign_context_and_sanitizes_stderr(isolated_st
     assert mod._sanitize_diag("git@github.com:org/repo") == "git@github.com:org/repo"
     assert mod._sanitize_diag("mailto:alice@example.com") == "mailto:alice@example.com"
     assert mod._sanitize_diag("https://example.com/@scope/pkg") == "https://example.com/@scope/pkg"
+    assert mod._sanitize_diag("https://example.com:8080/@scope/pkg") == "https://example.com:8080/@scope/pkg"
+    assert mod._sanitize_diag("https%3A%2F%2Fexample.com%2F%40scope%2Fpkg") == (
+        "https%3A%2F%2Fexample.com%2F%40scope%2Fpkg"
+    )
+    assert mod._sanitize_diag("https://[REDACTED]@example.com") == "https://[REDACTED]@example.com"
     assert mod._sanitize_diag("exit code=2 sort key=name") == "exit code=2 sort key=name"
+    assert mod._sanitize_diag("error code=ENOENT") == "error code=ENOENT"
     assert mod._sanitize_diag("Digest of report; Hawk eye") == "Digest of report; Hawk eye"
     assert mod._sanitize_diag("https://example.com/a?page=2&ok=true") == "https://example.com/a?page=2&ok=true"
     assert mod._sanitize_diag("x=//example.com/path") == "x=//example.com/path"
+    assert mod._sanitize_diag("cmd --token --verbose") == "cmd --token --verbose"
 
     # Matrix redaction preserves trailing path; JSON redaction preserves sibling field
     s = "S3cr3tVal99"
@@ -878,6 +948,14 @@ def test_sanitize_diag_preserves_benign_context_and_sanitizes_stderr(isolated_st
     )
     assert mod._sanitize_diag(f'{{\\"Authorization\\": \\"Bearer {s}\\", \\"ok\\": 1}}') == (
         '{\\"Authorization\\": \\"<REDACTED>\\", \\"ok\\": 1}'
+    )
+    assert mod._sanitize_diag(f"api_key: {s}\nother: ok") == "api_key: <REDACTED> other: ok"
+    assert mod._sanitize_diag(f"password: {s}\nother: ok") == "password: <REDACTED> other: ok"
+    assert mod._sanitize_diag(f"Authorization: Bearer\n  {s}\nHost: example.com") == (
+        "Authorization: <REDACTED> Host: example.com"
+    )
+    assert mod._sanitize_diag(f"https://user:a/{s}@example.com/path/@alice") == (
+        "https://<REDACTED>@example.com/path/@alice"
     )
 
     # CLI stderr redacts invalid regex containing ANSI + Bearer secret
@@ -903,9 +981,14 @@ def test_sanitizer_and_looks_secret_50k_linear_time():
         ("50k_auth_nl_1", "Authorization:\n" * 3500),
         ("50k_auth_nl_2", "Authorization: Bearer\n" * 2400),
         ("50k_auth_nl_3", "Bearer\n" * 7500),
+        ("50k_bearer_sp_nl", "Bearer \n  " * 5000),
+        ("50k_auth_red_2700", "Bearer <REDACTED> " * 2700),
         ("50k_auth_long", "Authorization: " + "a" * 50_000),
         ("https_ats", "https://" + "@" * 50_000),
         ("https_a_ats", "https://" + "a@" * 25_000),
+        ("enc_https_bare_at_50k", "https%3A%2F%2F%40" * 2941),
+        ("50k_slash_pw_no_at", "https://a:b/" * 4166),
+        ("50k_cli_flag", "--token " * 6250),
         ("50k_a_dash", "a-" * 25_000),
         ("50k_eq", "=" * 50_000),
         ("50k_at_bare", "a@/" * 16_666),
@@ -924,4 +1007,3 @@ def test_sanitizer_and_looks_secret_50k_linear_time():
         mod.looks_secret(payload)
         dt = time.perf_counter() - t0
         assert dt < 0.1, f"looks_secret slow on {label}: {dt:.4f}s"
-
