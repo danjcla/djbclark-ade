@@ -67,10 +67,10 @@ _ANSI_RE = re.compile(
     r"|\x1b[()*+\-./%#][ -~]"
     r"|\x1b(?:[@-Z\\^_`~]|[78<=>c])"
 )
-# Remaining C0 (except \n, \t), DEL, C1, bidi overrides/isolates, zero-width controls.
+# Remaining C0 (except \n, \t), DEL, C1, bidi overrides/isolates, zero-width controls, lone surrogates.
 _CTRL_RE = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
-    r"\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+    r"\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff\ufeff]"
 )
 
 _PEM_BEGIN = _join("-" * 5, "BEG", "IN ")
@@ -137,17 +137,16 @@ _SLACK_WEBHOOK_RE = re.compile(
 
 _RAW_TOKEN_RE = re.compile(
     _join(
-        r"(?<![A-Za-z0-9+/=_\-])(?:",
+        r"(?<![A-Za-z0-9+/_\-])(?:",
         r"b3Bl",
         r"bnNzaC",
-        r"1rZXktdjE[A-Za-z0-9+/=_\-]{16,}",
+        r"1rZXktdjE[A-Za-z0-9+/_\-]{16,}={0,2}",
         r"|(?:MI",
-        r"I[A-Za-z0-9+/]|MI",
-        r"GH|MH",
+        r"[IG][A-Za-z0-9+/]|MH",
         r"cC|MF",
         r"EC|MC",
         r"4C|ME",
-        r"EC)[A-Za-z0-9+/=_\-]{60,}",
+        r"EC)[A-Za-z0-9+/_\-]{60,}={0,2}",
         r"|gh",
         r"[pousr]_[A-Za-z0-9]{20,}",
         r"|git",
@@ -168,23 +167,29 @@ _RAW_TOKEN_RE = re.compile(
         r"|ey",
         r"J[A-Za-z0-9_\-]{8,}\.ey",
         r"J[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
-        r")(?![A-Za-z0-9+/=_\-])",
+        r")(?![A-Za-z0-9+/_\-])",
     )
 )
 
 _PROSE_WORDS = frozenset({
-    "a", "an", "and", "are", "auth", "authentication", "authorization", "be",
-    "can", "cannot", "check", "client", "code", "config", "credential",
-    "credentials", "error", "expected", "expired", "failed", "failure", "flow",
-    "for", "format", "found", "from", "grant", "has", "have", "header",
-    "headers", "in", "invalid", "is", "key", "keys", "may", "method", "missing",
-    "mode", "must", "needed", "no", "not", "none", "null", "of", "on", "only",
-    "optional", "or", "parse", "parsing", "payload", "prefix", "present",
-    "provided", "received", "rejected", "request", "requests", "required",
-    "response", "rotation", "scheme", "sent", "should", "string", "support",
-    "supported", "the", "to", "token", "tokens", "type", "unknown",
-    "unsupported", "usage", "use", "used", "using", "valid", "validate",
-    "validation", "value", "values", "was", "were", "will", "with", "without",
+    "a", "after", "again", "already", "an", "and", "are", "auth", "authentication",
+    "authorization", "be", "before", "bucket", "can", "cannot", "check", "client",
+    "code", "config", "count", "credential", "credentials", "denied", "disabled",
+    "done", "empty", "enabled", "error", "exceeded", "expected", "expired", "failed",
+    "failure", "flow", "for", "format", "found", "from", "grant", "granted", "has",
+    "have", "header", "headers", "here", "ignored", "in", "invalid", "is", "issued",
+    "key", "keys", "later", "limit", "loaded", "logged", "matched", "may", "method",
+    "mismatched", "missing", "mode", "must", "needed", "no", "not", "none", "now",
+    "null", "of", "ok", "omitted", "on", "only", "optional", "or", "parse", "parsing",
+    "passed", "payload", "pending", "prefix", "present", "provided", "rate",
+    "received", "refresh", "rejected", "removed", "renewed", "replaced", "request",
+    "requests", "required", "reset", "response", "retry", "revoked", "rotated",
+    "rotation", "saved", "scheme", "scope", "scopes", "sent", "should", "skipped",
+    "state", "status", "still", "stored", "string", "support", "supported", "the",
+    "there", "timeout", "to", "token", "tokens", "type", "unavailable", "undefined",
+    "unknown", "unsupported", "updated", "usage", "use", "used", "using", "valid",
+    "validate", "validation", "value", "values", "verified", "was", "were", "will",
+    "window", "with", "without", "wrong", "quota",
 })
 
 _NONSECRET_SUFFIX_RE = re.compile(
@@ -199,6 +204,9 @@ _SECRET_KEY_CORE = _join(
     r"|private[_\-]?k", r"ey|signing[_\-]?k", r"ey|auth[_\-]?k", r"ey",
     r"|session[_\-]?k", r"ey|encryption[_\-]?k", r"ey|master[_\-]?k", r"ey",
     r"|webhook[_\-]?k", r"ey|client[_\-]?k", r"ey|consumer[_\-]?k", r"ey",
+    r"|applicat", r"ion[_\-]?k", r"ey|app[_\-]?k", r"ey",
+    r"|ovh[_\-]applicat", r"ion(?:[_\-]k", r"ey)?|ovh[_\-]app[_\-]k", r"ey",
+    r"|ovh[_\-]consum", r"er(?:[_\-]k", r"ey)?",
     r"|client[_\-]?sec", r"ret|webhook[_\-]?sec", r"ret|signing[_\-]?sec", r"ret",
     r"|sec", r"ret|tok", r"en|session[_\-]?id|sessionid|s", r"id",
     r"|cred", r"ential|cred", r"entials|sig", r"nature|si", r"g",
@@ -232,6 +240,8 @@ _HEADER_NAMES = _join(
     r"|x[_\-]amz[_\-]security[_\-]tok", r"en|x[_\-]amz[_\-]sig", r"nature",
     r"|x[_\-]webhook[_\-]sec", r"ret|x[_\-]hub[_\-]sig", r"nature(?:[_\-]256)?",
     r"|x[_\-]slack[_\-]sig", r"nature|x[_\-]github[_\-]tok", r"en|x[_\-]gitlab[_\-]tok", r"en",
+    r"|x[_\-]ovh[_\-]applicat", r"ion(?:[_\-]k", r"ey)?|x[_\-]ovh[_\-]consum", r"er(?:[_\-]k", r"ey)?",
+    r"|x[_\-]ovh[_\-]signat", r"ure|x[_\-]ovh[_\-]app[_\-]k", r"ey|x[_\-]ovh[_\-]app[_\-]sec", r"ret",
     r"|private[_\-]tok", r"en|job[_\-]tok", r"en|api[_\-]k", r"ey|apikey",
     r"|auth[_\-]tok", r"en|access[_\-]tok", r"en|set[_\-]cook", r"ie|cook", r"ie)",
 )
@@ -266,7 +276,7 @@ _CLI_FLAG_NAMES = _join(
     r"|refresh[_\-]tok", r"en|id[_\-]tok", r"en|api[_\-]?k", r"ey",
     r"|auth[_\-]?tok", r"en|tok", r"en|pass", r"word|pass", r"wd",
     r"|pass", r"phrase|client[_\-]sec", r"ret|webhook[_\-]sec", r"ret",
-    r"|signing[_\-]sec", r"ret|sec", r"ret|private[_\-]k", r"ey",
+    r"|signing[_\-]sec", r"ret|sec", r"ret|private[_\-]?k", r"ey",
     r"|author", r"ization|proxy[_\-]us", r"er|us", r"er)",
 )
 _CLI_FLAG_RE = re.compile(
@@ -279,21 +289,42 @@ _KV_EQ_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-])([A-Za-z0-9_.\-]{1,64})(=|%3[dD]|%253[dD])"
 )
 _YAML_KV_RE = re.compile(
-    r"(?<![A-Za-z0-9_.\-])([A-Za-z0-9_.\-]{1,64})([ \t]*:[ \t]+)"
+    r"(?<![A-Za-z0-9_.\-])([A-Za-z0-9_.\-]{1,64})([ \t]*:(?:[ \t]+|(?=\[)))"
 )
 _DOUBLE_SLASH_CHAIN_RE = re.compile(r"//([ \t]*)(?=\[)")
 
 _USERINFO_SCHEME_TAILS = ("://", "%3a%2f%2f", "%253a%252f%252f")
+_URI_SCHEMES = frozenset({
+    "amqp", "amqps", "docker", "file", "ftp", "ftps", "git", "grpc", "grpcs",
+    "hg", "http", "https", "imap", "imaps", "kafka", "ldap", "ldaps", "mariadb",
+    "mongodb", "mssql", "mysql", "nats", "oracle", "pop3", "pop3s", "postgres",
+    "postgresql", "redis", "rediss", "rsync", "sftp", "smtp", "smtps", "socks",
+    "socks4", "socks4a", "socks5", "socks5h", "sqlite", "ssh", "ssl", "svn",
+    "tcp", "telnet", "tls", "udp", "ws", "wss",
+})
 _HOST_START_CHARS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]"
 )
+_SAFE_HOST_RE = re.compile(
+    r"^(?:localhost"
+    r"|(?:\d{1,3}\.){3}\d{1,3}"
+    r"|\[[0-9a-fA-F:]+\]"
+    r"|(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z]{2,12})"
+    r"(?::\d{1,5})?$"
+)
 _UNQUOTED_STOP_CHARS = frozenset(" \t\r\n&;,\"')}>\x00")
+_EMPTY_BRACKET_STOP_CHARS = frozenset(" \t\r\n&;,)]}>\x00")
+_UNQUOTED_SCAN_RE = re.compile(r"(?:[^ \t\r\n&;,\"')}>\x00%]|%(?!(?:25)?26))+")
+_AFTER_AT_TOK_RE = re.compile(r"(?:[^ \t\r\n&;,\"')}>\x00/?#@%]|%(?!(?:25)?(?:2[fF]|40|26)))+")
+_SLASH_ONLY_RE = re.compile(r"(?i)^(?:/|%2f|%252f)+$")
+_PROTO_REL_LEFT_DELIMS = frozenset(" \t\r\n\"'(=,;{[|<>")
 _VALUE_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*=(?:[A-Za-z0-9\[]|//|[ \t]|$)")
 _NEXT_HEADER_COLON_RE = re.compile(r"[A-Za-z][A-Za-z0-9_\-]*:(?:[ \t]|$)")
 _CLI_URL_OR_FLAG_RE = re.compile(r"(?i)(?:https?|ftp|ssh)://|-")
 _PCT_AMP_RE = re.compile(r"(?i)%(?:25)?26")
 _PCT_COLON_RE = re.compile(r"(?i)%(?:25)?3a")
 _PCT_SLASH_RE = re.compile(r"(?i)%(?:25)?2f")
+_PCT_SPACE_RE = re.compile(r"(?i)%(?:25)?20")
 
 
 def _redacted_marker_len(text: str, pos: int) -> int:
@@ -486,18 +517,65 @@ def _redact_pem_and_ppk(text: str) -> str:
     return text
 
 
+def _match_slash_len(text: str, pos: int) -> int:
+    """Return length of `/`, `%2f`, or `%252f` (case-insensitive) at pos, else 0."""
+    n = len(text)
+    if pos >= n:
+        return 0
+    ch = text[pos]
+    if ch == "/":
+        return 1
+    if ch == "%":
+        if pos + 3 <= n and text[pos + 1 : pos + 3] in ("2f", "2F"):
+            return 3
+        if pos + 5 <= n and text[pos + 1 : pos + 3] == "25" and text[pos + 3 : pos + 5] in ("2f", "2F"):
+            return 5
+    return 0
+
+
+def _is_known_scheme_before(text: str, scheme_at: int) -> bool:
+    s = scheme_at
+    while s > 0 and text[s - 1].isascii() and (text[s - 1].isalnum() or text[s - 1] in "+.-"):
+        s -= 1
+    if s == scheme_at:
+        return False
+    return text[s:scheme_at].lower() in _URI_SCHEMES
+
+
 def _has_scheme_before(text: str, pos: int) -> int:
     """If text[:pos] ends with `://` (raw, 1x, 2x pct-encoded) or protocol-relative `//`, return start."""
-    for tail in _USERINFO_SCHEME_TAILS:
-        tlen = len(tail)
-        if pos >= tlen and text[pos - tlen : pos].lower() == tail:
-            return pos - tlen
-    if pos >= 2 and text[pos - 2 : pos] == "//":
-        return pos - 2
+    if pos < 2:
+        return -1
+    last = text[pos - 1]
+    if last == "/":
+        if pos >= 3 and text[pos - 3 : pos] == "://":
+            return pos - 3
+        if text[pos - 2] == "/" and (pos == 2 or text[pos - 3] in _PROTO_REL_LEFT_DELIMS):
+            return pos - 2
+        return -1
+    if last in "fF":
+        if pos >= 9 and text[pos - 9 : pos].lower() == "%3a%2f%2f":
+            return pos - 9
+        if pos >= 15 and text[pos - 15 : pos].lower() == "%253a%252f%252f":
+            return pos - 15
     return -1
 
 
-def _userinfo_left_boundary(text: str, at_pos: int, floor: int) -> tuple[int, bool, bool]:
+def _has_payload_after_brackets(text: str, pos: int) -> tuple[bool, int]:
+    """Check whether non-marker `[` run at pos is followed by non-empty payload bytes."""
+    skip_end = _skip_non_marker_brackets(text, pos)
+    if skip_end >= len(text) or text[skip_end] in _EMPTY_BRACKET_STOP_CHARS:
+        return False, skip_end
+    return True, skip_end
+
+
+def _userinfo_left_boundary(
+    text: str,
+    at_pos: int,
+    floor: int,
+    *,
+    scheme_at_cursor: int = -1,
+) -> tuple[int, bool, bool]:
     """Scan backward from at_pos to `floor`.
 
     Returns (left_start, has_scheme, spaced_redacted).
@@ -507,27 +585,9 @@ def _userinfo_left_boundary(text: str, at_pos: int, floor: int) -> tuple[int, bo
     spaced_redacted = False
     while pos > floor:
         ch = text[pos - 1]
-        if ch in "\"'`<>?#\r\n\x00()[]{}" and not (ch == "]"):
-            break
-        if ch in " \t":
-            # Check for spaced `[REDACTED] <secret>@host` chain immediately before whitespace.
-            ws = pos - 1
-            while ws > floor and text[ws - 1] in " \t":
-                ws -= 1
-            if ws > floor and text[ws - 1] == "]":
-                r_end = ws
-                while ws > floor and text[ws - 1] == "]":
-                    ws -= 1
-                if ws - 8 >= floor and text[ws - 8 : ws] == _MARKER_WORD:
-                    l_start = ws - 8
-                    while l_start > floor and text[l_start - 1] == "[":
-                        l_start -= 1
-                    if l_start < ws - 8 and r_end > ws:
-                        spaced_redacted = True
-                        pos = l_start
-                        continue
-            break
-        if ch == "]":
+        if ch in "\"'`<>?#\r\n\x00()[]{}":
+            if ch != "]":
+                break
             # Allow `[REDACTED]` inside authority (e.g. `https://[REDACTED]:[REDACTED]@host`).
             r_end = pos
             ws = pos
@@ -541,16 +601,91 @@ def _userinfo_left_boundary(text: str, at_pos: int, floor: int) -> tuple[int, bo
                     pos = l_start
                     continue
             break
+        if ch in " \t":
+            ws = pos - 1
+            while ws > floor and text[ws - 1] in " \t":
+                ws -= 1
+            # Check for spaced `[REDACTED] <secret>@host` chain immediately before whitespace.
+            if ws > floor and text[ws - 1] == "]":
+                r_end = ws
+                while ws > floor and text[ws - 1] == "]":
+                    ws -= 1
+                if ws - 8 >= floor and text[ws - 8 : ws] == _MARKER_WORD:
+                    l_start = ws - 8
+                    while l_start > floor and text[l_start - 1] == "[":
+                        l_start -= 1
+                    if l_start < ws - 8 and r_end > ws:
+                        spaced_redacted = True
+                        pos = l_start
+                        continue
+            # Allow slash-only password with whitespace around `/` (e.g. `user: /@host`, `user:/ @host`, `user: / @host`).
+            if pos == at_pos and ws > floor and text[ws - 1] == "/":
+                sl = ws - 1
+                while sl > floor and text[sl - 1] == "/":
+                    sl -= 1
+                pre_sl = sl
+                while pre_sl > floor and text[pre_sl - 1] in " \t":
+                    pre_sl -= 1
+                if pre_sl > floor and text[pre_sl - 1] == ":":
+                    pos = pre_sl - 1
+                    continue
+            if pos < at_pos and text[pos] == "/" and ws > floor and text[ws - 1] == ":":
+                pos = ws - 1
+                continue
+            # Allow scheme followed by whitespace (`https:// secret@host` or `https:// user secret@host`).
+            scheme_at = _has_scheme_before(text, ws)
+            if scheme_at != -1 and scheme_at >= floor:
+                has_scheme = True
+                break
+            if pos == at_pos and ws > floor:
+                # Trailing space right before `@`: `https://secret @host` (skip non-dot single token).
+                tok_start = ws
+                while tok_start > floor and text[tok_start - 1] not in " \t\r\n\"'`<>?#\x00()[]{}/,":
+                    tok_start -= 1
+                tok = text[tok_start:ws]
+                if tok and (":" in tok or "." not in tok):
+                    pre = tok_start
+                    while pre > floor and text[pre - 1] in " \t":
+                        pre -= 1
+                    pre_scheme = _has_scheme_before(text, pre)
+                    if pre_scheme != -1 and pre_scheme >= floor:
+                        has_scheme = True
+                        pos = tok_start
+                        break
+            elif ws > floor:
+                # One non-dot word after `://`: `https://user secret@host` (preserves `see https://example.com a@b`).
+                tok_start = ws
+                while tok_start > floor and text[tok_start - 1] not in " \t\r\n\"'`<>?#\x00()[]{}/,":
+                    tok_start -= 1
+                tok = text[tok_start:ws]
+                if tok and "." not in tok:
+                    pre = tok_start
+                    while pre > floor and text[pre - 1] in " \t":
+                        pre -= 1
+                    pre_scheme = _has_scheme_before(text, pre)
+                    if pre_scheme != -1 and pre_scheme >= floor:
+                        has_scheme = True
+                        pos = tok_start
+                        break
+            break
         if ch == "/":
             scheme_at = _has_scheme_before(text, pos)
             if scheme_at != -1 and scheme_at >= floor:
+                # Treat `alice://@host`, `alice://pw@host`, `alice:///pw@host` as bare slash-only password when not a URI scheme.
+                if (
+                    text[pos - 3 : pos] == "://"
+                    and not _is_known_scheme_before(text, scheme_at)
+                    and ":" not in text[pos:at_pos]
+                ):
+                    pos = scheme_at
+                    continue
                 has_scheme = True
                 break
             # Allow slash-only password (`user:/@host`).
             if pos - 2 >= floor and text[pos - 2] == ":":
                 pos -= 2
                 continue
-            # Also keep scanning inside `scheme://host/` so caller can distinguish `@alice` path.
+            # Keep scanning inside `scheme://host/` so caller can distinguish `@alice` path.
             pos -= 1
             continue
         if ch in "fF":
@@ -558,12 +693,13 @@ def _userinfo_left_boundary(text: str, at_pos: int, floor: int) -> tuple[int, bo
             if scheme_at != -1 and scheme_at >= floor:
                 has_scheme = True
                 break
-            # Allow pct-encoded slash `%2f` / `%252f` in userinfo.
             pos -= 1
             continue
         if ch == ",":
             break
         pos -= 1
+    if not has_scheme and scheme_at_cursor != -1 and pos == scheme_at_cursor:
+        has_scheme = True
     return pos, has_scheme, spaced_redacted
 
 
@@ -577,17 +713,30 @@ def _first_colon_before_slash(segment: str) -> bool:
             return True
         if ch == "/":
             return False
-        if ch == "%":
-            if _PCT_COLON_RE.match(segment, i):
+        if ch == "%" and i + 2 < n:
+            if segment[i + 1 : i + 3] in ("3a", "3A"):
                 return True
-            if _PCT_SLASH_RE.match(segment, i):
+            if segment[i + 1 : i + 3] in ("2f", "2F"):
                 return False
+            if i + 4 < n and segment[i + 1 : i + 3] == "25":
+                if segment[i + 3 : i + 5] in ("3a", "3A"):
+                    return True
+                if segment[i + 3 : i + 5] in ("2f", "2F"):
+                    return False
         i += 1
     return False
 
 
 def _has_unencoded_slash(segment: str) -> bool:
     return "/" in segment
+
+
+def _has_colon_any(segment: str) -> bool:
+    if ":" in segment:
+        return True
+    if "%" in segment:
+        return bool(_PCT_COLON_RE.search(segment))
+    return False
 
 
 def _redact_userinfo(text: str) -> str:
@@ -603,6 +752,8 @@ def _redact_userinfo(text: str) -> str:
     n = len(text)
     cursor = 0
     host_chars = _HOST_START_CHARS
+    scheme_at_cursor = -1
+    last_marker_sep_end = -1
     while True:
         best_pos = n
         best_sep = ""
@@ -621,6 +772,7 @@ def _redact_userinfo(text: str) -> str:
         sep_end = best_pos + len(best_sep)
         # Skip contiguous `@` runs in O(1) amortized (an `@` followed by `@` is not a host).
         if best_sep == "@" and sep_end < n and text[sep_end] == "@":
+            pre_scheme = _has_scheme_before(text, best_pos)
             while sep_end < n and text[sep_end] == "@":
                 sep_end += 1
             next_at = text.find("@", sep_end)
@@ -628,6 +780,7 @@ def _redact_userinfo(text: str) -> str:
                 next_40 = text.find("%40", sep_end)
             if next_2540 != -1 and next_2540 < sep_end:
                 next_2540 = text.find("%2540", sep_end)
+            scheme_at_cursor = sep_end if pre_scheme != -1 else -1
             cursor = sep_end
             continue
 
@@ -639,54 +792,216 @@ def _redact_userinfo(text: str) -> str:
         if next_2540 != -1 and next_2540 < sep_end:
             next_2540 = text.find("%2540", sep_end)
 
-        if sep_end >= n or best_pos <= cursor:
+        if best_pos < cursor:
             cursor = sep_end
             continue
 
-        nxt = text[sep_end]
-        if nxt == "/":
-            host_is_slash = True
-        elif nxt == "%":
-            host_is_slash = bool(_PCT_SLASH_RE.match(text, sep_end))
+        if (
+            scheme_at_cursor == -1
+            and sep_end < n
+            and text[sep_end] in " \t"
+            and (best_pos == cursor or (best_pos == cursor + 1 and text[cursor] in " \t"))
+        ):
+            cursor = sep_end
+            continue
+
+        slash_len = _match_slash_len(text, sep_end) if sep_end < n else 0
+        host_is_slash = slash_len > 0
+        nxt = text[sep_end] if sep_end < n else ""
+        nxt_is_space = nxt in " \t" or (nxt == "%" and bool(_PCT_SPACE_RE.match(text, sep_end)))
+
+        if (
+            not host_is_slash
+            and (
+                best_pos == cursor
+                or (scheme_at_cursor == -1 and best_pos == cursor + 1 and text[cursor] in " \t")
+            )
+        ):
+            left = best_pos
+            has_scheme = scheme_at_cursor == best_pos
+            spaced_redacted = False
         else:
-            host_is_slash = False
-        if not host_is_slash and nxt not in host_chars:
+            left, has_scheme, spaced_redacted = _userinfo_left_boundary(
+                text, best_pos, cursor, scheme_at_cursor=scheme_at_cursor,
+            )
+            if not has_scheme and scheme_at_cursor != -1 and left > scheme_at_cursor:
+                if text[scheme_at_cursor:left].strip(" \t") == "":
+                    has_scheme = True
+        between = text[left:best_pos]
+        between_is_marker = bool(between) and between[0] == "[" and _redacted_marker_len(between, 0) == len(between)
+
+        # Collapse repeated empty / slash-only userinfo chains (e.g. `%252f%2540` repeated).
+        if (
+            out is not None
+            and left == last_marker_sep_end
+            and (not between or _SLASH_ONLY_RE.match(between))
+        ):
+            emit_from = sep_end
+            last_marker_sep_end = sep_end
+            if host_is_slash:
+                scan = sep_end
+                while scan < n:
+                    step = _match_slash_len(text, scan)
+                    if step == 0:
+                        break
+                    scan += step
+                tok_m = _AFTER_AT_TOK_RE.match(text, scan)
+                if tok_m:
+                    tok = tok_m.group(0)
+                    if _redacted_marker_len(text, scan) == 0 and not _SAFE_HOST_RE.match(tok):
+                        out.append(text[emit_from:scan])
+                        out.append(_MARKER)
+                        emit_from = tok_m.end()
+                        cursor = tok_m.end()
+                        scheme_at_cursor = -1
+                        continue
+            elif sep_end < n and nxt in host_chars:
+                tok_m = _AFTER_AT_TOK_RE.match(text, sep_end)
+                if tok_m:
+                    tok = tok_m.group(0)
+                    if _redacted_marker_len(text, sep_end) == 0 and not _SAFE_HOST_RE.match(tok):
+                        out.append(_MARKER)
+                        emit_from = tok_m.end()
+                        cursor = tok_m.end()
+                        scheme_at_cursor = -1
+                        continue
             cursor = sep_end
+            scheme_at_cursor = -1
             continue
 
-        left, has_scheme, spaced_redacted = _userinfo_left_boundary(text, best_pos, cursor)
-        between = text[left:best_pos]
+        # Track empty `https://@<secret>@host` / `https://@<secret>` scheme continuity.
+        if not between and has_scheme and not host_is_slash:
+            tok_scan = sep_end
+            while tok_scan < n:
+                ch_s = text[tok_scan]
+                if ch_s in " \t":
+                    tok_scan += 1
+                elif ch_s == "@" and (tok_scan + 1 >= n or text[tok_scan + 1] in " \t@"):
+                    tok_scan += 1
+                else:
+                    break
+            if tok_scan > sep_end:
+                if next_at != -1 and next_at < tok_scan:
+                    next_at = text.find("@", tok_scan)
+                if next_40 != -1 and next_40 < tok_scan:
+                    next_40 = text.find("%40", tok_scan)
+                if next_2540 != -1 and next_2540 < tok_scan:
+                    next_2540 = text.find("%2540", tok_scan)
+            tok_m = _AFTER_AT_TOK_RE.match(text, tok_scan) if tok_scan < n else None
+            if tok_m and _redacted_marker_len(text, tok_scan) == 0 and not _SAFE_HOST_RE.match(tok_m.group(0)):
+                if out is None:
+                    out = []
+                out.append(text[emit_from:tok_scan])
+                out.append(_MARKER)
+                emit_from = tok_m.end()
+                cursor = tok_m.end()
+                scheme_at_cursor = -1
+                last_marker_sep_end = -1
+                continue
+            scheme_at_cursor = (
+                tok_scan
+                if tok_scan == sep_end or (tok_scan < n and text[tok_scan] == "@")
+                else -1
+            )
+            cursor = tok_scan
+            continue
+
+        if not host_is_slash and not nxt_is_space and sep_end < n and nxt not in host_chars:
+            cursor = sep_end
+            scheme_at_cursor = -1
+            continue
+
+        if not host_is_slash and (sep_end >= n or nxt_is_space):
+            # Allow trailing/space-followed `@` only when a scheme, marker, or `user:pw` colon is present.
+            if not (has_scheme or spaced_redacted or between_is_marker or _first_colon_before_slash(between)):
+                cursor = sep_end
+                scheme_at_cursor = -1
+                continue
+            if between.lower().startswith("mailto:") and ":" not in between[7:]:
+                cursor = sep_end
+                scheme_at_cursor = -1
+                continue
+
         should_redact = False
-        if between and between != _MARKER:
+        if host_is_slash:
+            if not between_is_marker:
+                should_redact = True
+        elif between and not between_is_marker:
             if has_scheme:
-                if spaced_redacted:
-                    should_redact = True
-                elif not _has_unencoded_slash(between):
-                    should_redact = True
-                elif _first_colon_before_slash(between):
-                    should_redact = True
-                elif host_is_slash:
+                if (
+                    spaced_redacted
+                    or not _has_unencoded_slash(between.lstrip("/"))
+                    or _first_colon_before_slash(between)
+                ):
                     should_redact = True
             else:
                 if spaced_redacted:
-                    should_redact = True
-                elif host_is_slash:
                     should_redact = True
                 elif _first_colon_before_slash(between):
                     # Preserve `mailto:user@host` (single scheme colon at prefix end).
                     if not (between.lower().startswith("mailto:") and ":" not in between[7:]):
                         should_redact = True
-                elif best_sep in ("%40", "%2540") and (":" in between or _PCT_COLON_RE.search(between)):
+                elif best_sep in ("%40", "%2540") and _has_colon_any(between):
                     should_redact = True
 
-        if should_redact:
+        # Check token after `@/` (always redact non-marker segment) or `[REDACTED]@<bare_tok>`.
+        after_start = -1
+        after_end = -1
+        if host_is_slash:
+            scan = sep_end
+            while scan < n:
+                step = _match_slash_len(text, scan)
+                if step == 0:
+                    break
+                scan += step
+            tok_m = _AFTER_AT_TOK_RE.match(text, scan)
+            if tok_m and _redacted_marker_len(text, scan) == 0:
+                after_start = scan
+                after_end = tok_m.end()
+        elif (between_is_marker or should_redact) and sep_end < n:
+            tok_scan = sep_end
+            if nxt_is_space:
+                while tok_scan < n:
+                    if text[tok_scan] in " \t":
+                        tok_scan += 1
+                    elif text[tok_scan] == "%":
+                        pm = _PCT_SPACE_RE.match(text, tok_scan)
+                        if not pm:
+                            break
+                        tok_scan = pm.end()
+                    else:
+                        break
+            if tok_scan < n and text[tok_scan] in host_chars:
+                tok_m = _AFTER_AT_TOK_RE.match(text, tok_scan)
+                if tok_m and _redacted_marker_len(text, tok_scan) == 0 and not _SAFE_HOST_RE.match(tok_m.group(0)):
+                    after_start = tok_scan
+                    after_end = tok_m.end()
+
+        if should_redact or after_start != -1:
             if out is None:
                 out = []
-            out.append(text[emit_from:left])
-            out.append(_MARKER)
-            out.append(best_sep)
-            emit_from = sep_end
-        cursor = sep_end
+            if should_redact:
+                out.append(text[emit_from:left])
+                out.append(_MARKER)
+                out.append(best_sep)
+                last_marker_sep_end = sep_end
+                emit_from = sep_end
+            else:
+                out.append(text[emit_from:sep_end])
+                last_marker_sep_end = -1
+                emit_from = sep_end
+            if after_start != -1:
+                out.append(text[emit_from:after_start])
+                out.append(_MARKER)
+                emit_from = after_end
+                cursor = after_end
+                last_marker_sep_end = -1
+            else:
+                cursor = sep_end
+            scheme_at_cursor = -1
+        else:
+            cursor = sep_end
+            scheme_at_cursor = -1
     if out is None:
         return text
     out.append(text[emit_from:])
@@ -700,6 +1015,7 @@ def _consume_token_value(
     allow_double_slash: bool = True,
     stop_at_assign: bool = True,
     stop_at_url_or_flag: bool = False,
+    stop_at_prose: bool = False,
     quote_delim: str | None = None,
     json_escaped: bool = False,
 ) -> tuple[int, bool, bool]:
@@ -718,7 +1034,7 @@ def _consume_token_value(
         while pos < n and text[pos] in " \t":
             pos += 1
         if allow_double_slash and pos + 1 < n and text[pos : pos + 2] == "//":
-            if not saw_marker or pos == start or text[pos - 1] in " \t=":
+            if not saw_marker or pos == start or text[pos - 1] in " \t=]/":
                 pos += 2
                 continue
         if pos < n and text[pos] == "[":
@@ -761,39 +1077,69 @@ def _consume_token_value(
             saw_value = True
         return pos, saw_marker, saw_value
 
-    # Unquoted value: don't eat into a separate `param=val`, URL, or CLI flag after a marker+space.
+    # Unquoted value: don't eat into a separate `param=val`, URL, CLI flag, or prose word after marker+space.
     if saw_marker and pos > start and text[pos - 1] in " \t":
-        if pos < n and (
-            _VALUE_ASSIGN_RE.match(text, pos)
-            or _NEXT_HEADER_COLON_RE.match(text, pos)
-            or (stop_at_url_or_flag and _CLI_URL_OR_FLAG_RE.match(text, pos))
-        ):
-            while pos > start and text[pos - 1] in " \t":
-                pos -= 1
-            return pos, saw_marker, False
+        if pos < n:
+            qpos = pos
+            qskip = 0
+            while qskip < 2 and qpos < n and text[qpos] in "\"'":
+                qpos += 1
+                qskip += 1
+            if (
+                _VALUE_ASSIGN_RE.match(text, pos)
+                or _NEXT_HEADER_COLON_RE.match(text, pos)
+                or (stop_at_url_or_flag and _CLI_URL_OR_FLAG_RE.match(text, qpos))
+            ):
+                while pos > start and text[pos - 1] in " \t":
+                    pos -= 1
+                return pos, saw_marker, False
+            if stop_at_prose:
+                pm = _UNQUOTED_SCAN_RE.match(text, pos)
+                if pm and _looks_like_prose_token(pm.group(0)):
+                    while pos > start and text[pos - 1] in " \t":
+                        pos -= 1
+                    return pos, saw_marker, False
 
     if pos < n and text[pos] == "[":
-        # Skip contiguous `[` runs cleanly when not a marker.
         if _redacted_marker_len(text, pos) == 0:
-            skip_end = _skip_non_marker_brackets(text, pos)
+            has_payload, skip_end = _has_payload_after_brackets(text, pos)
+            if not has_payload:
+                if saw_marker:
+                    while pos > start and text[pos - 1] in " \t":
+                        pos -= 1
+                    return pos, saw_marker, False
+                return skip_end, saw_marker, False
+            if text[skip_end] in "\"'":
+                q = text[skip_end]
+                q_count = 0
+                while skip_end + q_count < n and text[skip_end + q_count] == q:
+                    q_count += 1
+                if q_count in (1, 2):
+                    inner = skip_end + q_count
+                    end_q = text.find(q * q_count, inner, min(n, inner + 4096))
+                    if end_q != -1:
+                        end_pos = end_q + q_count
+                        while end_pos < n and text[end_pos] == "]":
+                            end_pos += 1
+                        return end_pos, saw_marker, end_q > inner
             val_start = pos
-            pos = skip_end
-            while pos < n and text[pos] not in _UNQUOTED_STOP_CHARS:
-                if text[pos] == "%" and _PCT_AMP_RE.match(text, pos):
-                    break
-                pos += 1
-            return pos, saw_marker, pos > val_start
+            scan = _UNQUOTED_SCAN_RE.match(text, skip_end)
+            end_pos = scan.end() if scan else skip_end
+            return end_pos, saw_marker, end_pos > val_start
 
     # Optional doubled/single wrapping quotes around unquoted CLI/header token.
+    # If immediately after a `[REDACTED]` marker (no space), the quote closes the outer string.
     if pos < n and text[pos] in "\"'":
+        if saw_marker and pos > start and text[pos - 1] not in " \t":
+            return pos, saw_marker, False
         q = text[pos]
         q_count = 0
         while pos + q_count < n and text[pos + q_count] == q:
             q_count += 1
         if q_count in (1, 2):
             inner = pos + q_count
-            end_q = text.find(q * q_count, inner)
-            if end_q != -1 and end_q <= inner + 4096:
+            end_q = text.find(q * q_count, inner, min(n, inner + 4096))
+            if end_q != -1:
                 return end_q + q_count, saw_marker, end_q > inner
 
     val_start = pos
@@ -801,10 +1147,14 @@ def _consume_token_value(
         while pos > start and text[pos - 1] in " \t":
             pos -= 1
         return pos, saw_marker, False
-    while pos < n and text[pos] not in _UNQUOTED_STOP_CHARS:
-        if text[pos] == "%" and _PCT_AMP_RE.match(text, pos):
-            break
-        pos += 1
+    scan = _UNQUOTED_SCAN_RE.match(text, pos)
+    pos = scan.end() if scan else pos
+    # Handle CLI `-u user:"pass"` where quote follows colon immediately.
+    if stop_at_url_or_flag and pos > val_start and pos < n and text[pos - 1] == ":" and text[pos] in "\"'":
+        q = text[pos]
+        end_q = text.find(q, pos + 1, min(n, pos + 4097))
+        if end_q != -1:
+            pos = end_q + 1
     saw_value = pos > val_start
     if saw_marker and not saw_value:
         while pos > start and text[pos - 1] in " \t":
@@ -960,16 +1310,20 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
     if any(hint in low for hint in _HEADER_HINTS):
         out = []
         cursor = 0
+        skip_until = 0
         n = len(text)
         for m in _HEADER_RE.finditer(text):
-            if m.start() < cursor:
+            if m.start() < cursor or m.start() < skip_until:
                 continue
             sep = m.group(2)
             val_start = m.end()
             has_colon = ":" in sep
             if not has_colon:
                 if val_start < n and text[val_start] == "[" and _redacted_marker_len(text, val_start) == 0:
-                    continue
+                    has_payload, skip_end = _has_payload_after_brackets(text, val_start)
+                    if not has_payload:
+                        skip_until = skip_end
+                        continue
                 sm = _SCHEME_RE.match(text, val_start)
                 if sm:
                     end_pos, saw_marker, saw_value = _consume_token_value(
@@ -983,8 +1337,10 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
                 p = val_start
                 while p < n and text[p] in " \t":
                     p += 1
-                if p < n and text[p] == "[":
-                    if _redacted_marker_len(text, p) == 0:
+                if p < n and text[p] == "[" and _redacted_marker_len(text, p) == 0:
+                    has_payload, skip_end = _has_payload_after_brackets(text, p)
+                    if not has_payload:
+                        skip_until = skip_end
                         continue
                 tok_end = p
                 while tok_end < n and text[tok_end] not in _UNQUOTED_STOP_CHARS:
@@ -1041,6 +1397,32 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
                 seg = seg[cut + len(sep) :]
         return bool(re.search(r"(?<![A-Za-z0-9_\-])curl(?![A-Za-z0-9_\-])", seg, re.IGNORECASE))
 
+    def _peek_cli_cand(start: int) -> tuple[str, bool]:
+        n_txt = len(text)
+        p = start
+        while p < n_txt and text[p] in " \t":
+            p += 1
+        if p >= n_txt:
+            return "", False
+        if text[p] in "\"'":
+            q = text[p]
+            q_count = 0
+            while p + q_count < n_txt and text[p + q_count] == q:
+                q_count += 1
+            if q_count in (1, 2):
+                inner = p + q_count
+                end_q = text.find(q * q_count, inner, min(n_txt, inner + 4096))
+                if end_q != -1:
+                    return text[inner:end_q], _redacted_marker_len(text, inner) > 0
+            end_p = p + q_count
+            while end_p < n_txt and text[end_p] not in _UNQUOTED_STOP_CHARS:
+                end_p += 1
+            return text[p + q_count : end_p], _redacted_marker_len(text, p + q_count) > 0
+        tok_end = p
+        while tok_end < n_txt and text[tok_end] not in _UNQUOTED_STOP_CHARS:
+            tok_end += 1
+        return text[p:tok_end], _redacted_marker_len(text, p) > 0
+
     # 5. CLI secret flags (`--bearer`, `--token`, `--password`, etc., and `-u`/`-U`).
     if "--" in text:
         out = []
@@ -1051,15 +1433,8 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
             flag = m.group(1).lower()
             val_start = m.end()
             if flag in (_join("--", "us", "er"), _join("--proxy-", "us", "er")):
-                p = val_start
-                while p < len(text) and text[p] in " \t":
-                    p += 1
-                tok_end = p
-                while tok_end < len(text) and text[tok_end] not in _UNQUOTED_STOP_CHARS:
-                    tok_end += 1
-                cand = text[p:tok_end]
-                has_marker = p < len(text) and _redacted_marker_len(text, p) > 0
-                if not (":" in cand or has_marker or _same_cmd_has_curl(m.start())):
+                cand, has_marker = _peek_cli_cand(val_start)
+                if not (":" in cand or has_marker or (_same_cmd_has_curl(m.start()) and cand and not cand.startswith("-"))):
                     continue
             end_pos, saw_marker, saw_value = _consume_token_value(
                 text, val_start, stop_at_url_or_flag=True,
@@ -1082,11 +1457,7 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
             val_start = m.end()
             if val_start >= len(text):
                 continue
-            tok_end = val_start
-            while tok_end < len(text) and text[tok_end] not in _UNQUOTED_STOP_CHARS:
-                tok_end += 1
-            cand = text[val_start:tok_end]
-            has_marker = _redacted_marker_len(text, val_start) > 0
+            cand, has_marker = _peek_cli_cand(val_start)
             if not (":" in cand or has_marker or (_same_cmd_has_curl(m.start()) and cand and not cand.startswith("-"))):
                 continue
             end_pos, saw_marker, saw_value = _consume_token_value(
@@ -1105,18 +1476,22 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
     if any(hint in low for hint in _SCHEME_HINTS):
         out = []
         cursor = 0
+        skip_until = 0
         n = len(text)
         for m in _SCHEME_RE.finditer(text):
-            if m.start() < cursor:
+            if m.start() < cursor or m.start() < skip_until:
                 continue
             val_start = m.end()
             if val_start >= n:
                 continue
             if text[val_start] == "[":
                 if _redacted_marker_len(text, val_start) == 0:
-                    continue
+                    has_payload, skip_end = _has_payload_after_brackets(text, val_start)
+                    if not has_payload:
+                        skip_until = skip_end
+                        continue
                 end_pos, saw_marker, saw_value = _consume_token_value(
-                    text, val_start, allow_double_slash=False,
+                    text, val_start, allow_double_slash=False, stop_at_prose=True,
                 )
                 if saw_marker or saw_value:
                     out.append(text[cursor:val_start])
@@ -1130,7 +1505,7 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
             if _looks_like_prose_token(first_tok):
                 continue
             end_pos, saw_marker, saw_value = _consume_token_value(
-                text, val_start, allow_double_slash=False,
+                text, val_start, allow_double_slash=False, stop_at_prose=True,
             )
             if saw_marker or saw_value:
                 out.append(text[cursor:val_start])
@@ -1144,8 +1519,9 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
     if "=" in text or "%3" in text or "%253" in text:
         out = []
         cursor = 0
+        skip_until = 0
         for m in _KV_EQ_RE.finditer(text):
-            if m.start() < cursor:
+            if m.start() < cursor or m.start() < skip_until:
                 continue
             key = m.group(1)
             if not _is_secret_key(key):
@@ -1154,9 +1530,12 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
             if val_start >= len(text) or text[val_start] in "&;,\r\n\"')>":
                 continue
             if text[val_start] == "[" and _redacted_marker_len(text, val_start) == 0:
-                continue
+                has_payload, skip_end = _has_payload_after_brackets(text, val_start)
+                if not has_payload:
+                    skip_until = skip_end
+                    continue
             end_pos, saw_marker, saw_value = _consume_token_value(
-                text, val_start, allow_double_slash=True,
+                text, val_start, allow_double_slash=True, stop_at_prose=True,
             )
             if saw_marker or saw_value:
                 out.append(text[cursor:val_start])
@@ -1166,12 +1545,13 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
             out.append(text[cursor:])
             text = "".join(out)
 
-    # 8. YAML-style `password: value` / `token: value`.
+    # 8. YAML-style `password: value` / `token: value` (including `token:[[secret`).
     if ":" in text:
         out = []
         cursor = 0
+        skip_until = 0
         for m in _YAML_KV_RE.finditer(text):
-            if m.start() < cursor:
+            if m.start() < cursor or m.start() < skip_until:
                 continue
             if m.start() >= 1 and text[m.start() - 1] in "\"'":
                 continue
@@ -1184,9 +1564,12 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
             if val_start >= len(text) or text[val_start] in "\r\n":
                 continue
             if text[val_start] == "[" and _redacted_marker_len(text, val_start) == 0:
-                continue
+                has_payload, skip_end = _has_payload_after_brackets(text, val_start)
+                if not has_payload:
+                    skip_until = skip_end
+                    continue
             end_pos, saw_marker, saw_value = _consume_token_value(
-                text, val_start, allow_double_slash=True,
+                text, val_start, allow_double_slash=True, stop_at_prose=True,
             )
             if saw_marker or saw_value:
                 out.append(text[cursor:val_start])
@@ -1196,18 +1579,20 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
             out.append(text[cursor:])
             text = "".join(out)
 
-    # 9. Bare chained `// [REDACTED] <S>` tails.
+    # 9. Bare chained `// [REDACTED] <S>` tails (skip URL scheme `://[REDACTED]`).
     if "//" in text and _MARKER_WORD in text:
         out = []
         cursor = 0
         for m in _DOUBLE_SLASH_CHAIN_RE.finditer(text):
             if m.start() < cursor:
                 continue
+            if m.start() >= 1 and text[m.start() - 1] == ":":
+                continue
             val_start = m.end()
             if _redacted_marker_len(text, val_start) == 0:
                 continue
             end_pos, saw_marker, saw_value = _consume_token_value(
-                text, val_start, allow_double_slash=True,
+                text, val_start, allow_double_slash=True, stop_at_prose=True,
             )
             if saw_marker or saw_value:
                 out.append(text[cursor:val_start])
