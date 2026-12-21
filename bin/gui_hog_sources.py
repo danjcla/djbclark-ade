@@ -190,9 +190,13 @@ _CLI_FLAG_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?P<flag>--(?:password|passwd|secret|token|api-?key|access-?token|auth-?token|client-?secret|refresh-?token|id-?token|private-?key))[ \t]+(?P<val>(?:\[REDACTED\]|[^\s\"'`;,\)\[\]]|\[(?!REDACTED\]))+)",
     re.IGNORECASE,
 )
-_STANDALONE_BEARER_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(?P<scheme>Bearer|Basic)[ \t]+(?P<val>[A-Za-z0-9._~+/=-]{6,})(?![A-Za-z0-9._~+/=-])"
+_STANDALONE_BEARER_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?P<scheme>Bearer|Basic)[ \t]+"
 )
+_BEARER_TOK_RE = re.compile(r"[A-Za-z0-9._~+/=-]+")
+_HAWK_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9_-])Hawk[ \t]+", re.IGNORECASE)
+_HAWK_KEY_RE = re.compile(r"(?P<key>[A-Za-z0-9_-]+)[ \t]*=[ \t]*")
+_HAWK_KEYS = frozenset({"id", "ts", "nonce", "mac", "ext", "app", "dlg", "hash"})
 _TOKEN_LITERAL_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:"
     r"(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|AROA)[A-Z0-9]{16}"
@@ -467,21 +471,64 @@ def _consume_quoted_val(text: str, pos: int, open_q: str) -> tuple[int, str]:
 
 
 def _match_open_quote(text: str, pos: int) -> str:
+    if pos >= len(text) or text[pos] not in "\\\"'%":
+        return ""
     for q in ('\\"', "\\'", "%2522", "%2527", "%22", "%27", '"', "'"):
         if text.startswith(q, pos) or (q.startswith("%") and text[pos:pos + len(q)].lower() == q):
             return text[pos:pos + len(q)]
     return ""
 
 
-def _scan_auth_unquoted_end(text: str, pos: int, *, is_cookie: bool, pct_sep: bool) -> int:
+def _advance_bracket_depth(depth: int, seg: str) -> int:
+    if "[" not in seg and "]" not in seg:
+        return depth
+    for ch in seg:
+        if ch == "[":
+            depth += 1
+        elif ch == "]" and depth > 0:
+            depth -= 1
+    return depth
+
+
+def _scan_auth_unquoted_end(
+    text: str, pos: int, *, is_cookie: bool, pct_sep: bool, outer_bdepth: int = 0
+) -> int:
     n = len(text)
     i = pos
+    bracket_depth = 0
+    stop_after_bracket = "\r\n}),&\"'\\" if is_cookie else "\r\n}),;&\"'\\"
     while i < n:
-        if text.startswith(_REDACTED, i):
-            i += len(_REDACTED)
-            continue
         ch = text[i]
-        if ch in "\r\n})]":
+        if ch == "[":
+            if text.startswith(_REDACTED, i):
+                i += len(_REDACTED)
+                continue
+            bracket_depth += 1
+            i += 1
+            continue
+        if ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+                i += 1
+                continue
+            j = i
+            while j < n and text[j] == "]":
+                j += 1
+            if j - i > outer_bdepth:
+                k = j
+                while k < n and text[k] in " \t":
+                    k += 1
+                if k < n and text[k] not in stop_after_bracket and not _NEXT_HEADER_RE.match(text, k):
+                    if pct_sep and text[k] == "%":
+                        tail = text[k:k + 5].lower()
+                        if tail.startswith(("%2526", "%253b", "%257d")) and (not is_cookie or not tail.startswith("%253b")):
+                            break
+                        if tail.startswith(("%26", "%3b", "%7d")) and (not is_cookie or not tail.startswith("%3b")):
+                            break
+                    i = k
+                    continue
+            break
+        if ch in "\r\n})":
             break
         if ch == ";" and not is_cookie:
             break
@@ -517,6 +564,7 @@ def _redact_auth_headers(text: str) -> str:
         return text
     out: list[str] = []
     pos = 0
+    outer_bdepth = 0
     n = len(text)
     while pos < n:
         m = _AUTH_HEADER_RE.search(text, pos)
@@ -524,6 +572,7 @@ def _redact_auth_headers(text: str) -> str:
             out.append(text[pos:])
             break
         end = m.end()
+        outer_bdepth = _advance_bracket_depth(outer_bdepth, text[pos:end])
         open_q = m.group("open") or ""
         close_q = m.group("close") or ""
         name_low = _norm_key(m.group("name")).replace("_", "-")
@@ -548,7 +597,7 @@ def _redact_auth_headers(text: str) -> str:
                     scan += 1
                 if scan > after and scan < n and text[scan] not in ",;})]&\"'\\" and not _NEXT_HEADER_RE.match(text, scan):
                     # Consume trailing unquoted tokens unless it's a normal key=val outside auth value.
-                    smug_candidate = _scan_auth_unquoted_end(text, scan, is_cookie=is_cookie, pct_sep=pct_sep)
+                    smug_candidate = _scan_auth_unquoted_end(text, scan, is_cookie=is_cookie, pct_sep=pct_sep, outer_bdepth=outer_bdepth)
                     if smug_candidate > scan and "=" not in text[scan:smug_candidate]:
                         smug_end = smug_candidate
             raw_val = text[v_start:v_end]
@@ -562,7 +611,7 @@ def _redact_auth_headers(text: str) -> str:
                 out.append(text[end:after])
                 pos = after
             continue
-        v_end = _scan_auth_unquoted_end(text, end, is_cookie=is_cookie, pct_sep=pct_sep)
+        v_end = _scan_auth_unquoted_end(text, end, is_cookie=is_cookie, pct_sep=pct_sep, outer_bdepth=outer_bdepth)
         raw_val = text[end:v_end]
         if not raw_val:
             out.append(text[pos:end])
@@ -797,19 +846,35 @@ def _extract_key_before_sep(text: str, sep_start: int) -> tuple[int, str] | None
     return key_start, text[key_start:k_end]
 
 
-def _scan_kv_value_end(text: str, pos: int) -> int:
-    """Linear scan of an unquoted KV value; skips embedded `[REDACTED]` intact so `]` never doubles."""
+def _scan_kv_value_end(text: str, pos: int, outer_bdepth: int = 0) -> int:
+    """Linear scan of an unquoted KV value; tracks brackets and skips embedded `[REDACTED]` intact."""
     n = len(text)
     i = pos
+    bracket_depth = 0
     while i < n:
-        if text.startswith(_REDACTED, i):
-            i += len(_REDACTED)
-            if i >= n or text[i] in _DELIM_STOP:
-                return i
-            continue
-        if text[i] == "[":
+        ch = text[i]
+        if ch == "[":
+            if text.startswith(_REDACTED, i):
+                i += len(_REDACTED)
+                continue
+            bracket_depth += 1
             i += 1
             continue
+        if ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+                i += 1
+                continue
+            j = i
+            while j < n and text[j] == "]":
+                j += 1
+            if j - i > outer_bdepth and j < n and not _NEXT_HEADER_RE.match(text, j) and text[j:j + 2] not in ('\\"', "\\'") and (
+                text[j] == "["
+                or ((m_after := _KV_VAL_UNQUOTED_RE.match(text, j)) is not None and m_after.end() > j)
+            ):
+                i = j
+                continue
+            break
         m = _KV_VAL_UNQUOTED_RE.match(text, i)
         if not m or m.end() == i:
             break
@@ -832,6 +897,7 @@ def _redact_kv_entries(text: str) -> str:
         return text
     out: list[str] = []
     pos = 0
+    outer_bdepth = 0
     n = len(text)
     while pos < n:
         m = _KV_SEP_RE.search(text, pos)
@@ -839,6 +905,7 @@ def _redact_kv_entries(text: str) -> str:
             out.append(text[pos:])
             break
         sep_start, end = m.start(), m.end()
+        outer_bdepth = _advance_bracket_depth(outer_bdepth, text[pos:end])
         extracted = _extract_key_before_sep(text, sep_start)
         if extracted is None:
             out.append(text[pos:end])
@@ -864,7 +931,7 @@ def _redact_kv_entries(text: str) -> str:
                 out.append(v_close if v_close else val_open)
             pos = after
             continue
-        v_end = _scan_kv_value_end(text, end)
+        v_end = _scan_kv_value_end(text, end, outer_bdepth=outer_bdepth)
         raw_val = text[end:v_end]
         if not raw_val or raw_val == _REDACTED:
             out.append(text[pos:v_end if v_end > end else end])
@@ -876,15 +943,191 @@ def _redact_kv_entries(text: str) -> str:
     return "".join(out)
 
 
+def _is_kv_pair_tok(tok: str) -> bool:
+    eq = tok.find("=")
+    return eq > 0 and any(ch != "=" for ch in tok[eq + 1:])
+
+
+def _redact_standalone_bearer(text: str) -> str:
+    if "Bearer" not in text and "Basic" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    outer_bdepth = 0
+    n = len(text)
+    while pos < n:
+        m = _STANDALONE_BEARER_PREFIX_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        end = m.end()
+        outer_bdepth = _advance_bracket_depth(outer_bdepth, text[pos:end])
+        i = end
+        saw_extra_open = 0
+        while i < n and text[i] == "[" and not text.startswith(_REDACTED, i):
+            saw_extra_open += 1
+            i += 1
+        if text.startswith(_REDACTED, i):
+            i += len(_REDACTED)
+        else:
+            if saw_extra_open:
+                out.append(text[pos:end])
+                pos = end
+                continue
+            tm = _BEARER_TOK_RE.match(text, i)
+            if not tm or tm.end() - i < 6:
+                out.append(text[pos:end])
+                pos = end
+                continue
+            i = tm.end()
+        # Use identical continuation rules after raw tokens and [REDACTED] for strict idempotency.
+        while i < n:
+            ch = text[i]
+            if ch == "[":
+                t_i = i
+                t_open = 0
+                while t_i < n and text[t_i] == "[" and not text.startswith(_REDACTED, t_i):
+                    t_open += 1
+                    t_i += 1
+                if text.startswith(_REDACTED, t_i):
+                    saw_extra_open = t_open
+                    i = t_i + len(_REDACTED)
+                    continue
+                break
+            if ch == "]":
+                if saw_extra_open > 0:
+                    saw_extra_open -= 1
+                    i += 1
+                    continue
+                j = i
+                while j < n and text[j] == "]":
+                    j += 1
+                if j - i > outer_bdepth:
+                    k = j
+                    while k < n and text[k] in " \t":
+                        k += 1
+                    if k < n and not _NEXT_HEADER_RE.match(text, k):
+                        if text[k] == "]":
+                            i = k
+                            continue
+                        if text[k] == "[":
+                            t_i = k
+                            t_open = 0
+                            while t_i < n and text[t_i] == "[" and not text.startswith(_REDACTED, t_i):
+                                t_open += 1
+                                t_i += 1
+                            if text.startswith(_REDACTED, t_i):
+                                saw_extra_open = t_open
+                                i = t_i + len(_REDACTED)
+                                continue
+                            break
+                        tm2 = _BEARER_TOK_RE.match(text, k)
+                        if tm2 and not tm2.group(0).startswith("-") and not _is_kv_pair_tok(tm2.group(0)):
+                            i = tm2.end()
+                            continue
+                break
+            if ch in " \t":
+                k = i
+                while k < n and text[k] in " \t":
+                    k += 1
+                if k < n and not _NEXT_HEADER_RE.match(text, k):
+                    if text[k] == "[":
+                        t_i = k
+                        t_open = 0
+                        while t_i < n and text[t_i] == "[" and not text.startswith(_REDACTED, t_i):
+                            t_open += 1
+                            t_i += 1
+                        if text.startswith(_REDACTED, t_i):
+                            saw_extra_open = t_open
+                            i = t_i + len(_REDACTED)
+                            continue
+                        break
+                    tm2 = _BEARER_TOK_RE.match(text, k)
+                    if tm2 and not tm2.group(0).startswith("-") and not _is_kv_pair_tok(tm2.group(0)):
+                        i = tm2.end()
+                        continue
+                break
+            tm2 = _BEARER_TOK_RE.match(text, i)
+            if tm2:
+                i = tm2.end()
+                continue
+            break
+        raw_val = text[end:i]
+        out.append(text[pos:end])
+        out.append(_REDACTED if raw_val != _REDACTED else raw_val)
+        pos = i
+    return "".join(out)
+
+
+def _redact_standalone_hawk(text: str) -> str:
+    if "hawk" not in text.lower():
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _HAWK_PREFIX_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        end = m.end()
+        i = end
+        saw_redacted = False
+        seen_keys: set[str] = set()
+        last_val_end = end
+        while i < n:
+            if text.startswith(_REDACTED, i):
+                saw_redacted = True
+                i += len(_REDACTED)
+                last_val_end = i
+            else:
+                km = _HAWK_KEY_RE.match(text, i)
+                if not km or km.group("key").lower() not in _HAWK_KEYS:
+                    break
+                key_low = km.group("key").lower()
+                v_pos = km.end()
+                val_open = _match_open_quote(text, v_pos)
+                if val_open:
+                    v_end, v_close = _consume_quoted_val(text, v_pos + len(val_open), val_open)
+                    i = v_end + len(v_close)
+                else:
+                    v_end = v_pos
+                    while v_end < n and text[v_end] not in " \t\r\n,;&)]}\"'":
+                        v_end += 1
+                    if v_end == v_pos:
+                        break
+                    i = v_end
+                seen_keys.add(key_low)
+                last_val_end = i
+            sep_i = i
+            while sep_i < n and text[sep_i] in " \t,":
+                sep_i += 1
+            if sep_i == i:
+                break
+            i = sep_i
+        if "mac" in seen_keys or len(seen_keys) >= 2 or (saw_redacted and seen_keys):
+            out.append(text[pos:end])
+            out.append(_REDACTED)
+            pos = last_val_end
+        else:
+            out.append(text[pos:end])
+            pos = end
+    return "".join(out)
+
+
 def _core_redact_no_redirect(text: str) -> str:
     text = _redact_pem_blocks(text)
     text = _redact_auth_headers(text)
+    auth_counts = (text.count("["), text.count("]")) if "]" in text else None
     text = _redact_sigv4_and_webhooks(text)
     text = _redact_url_userinfo(text)
     text = _redact_kv_entries(text)
     text = _CLI_FLAG_RE.sub(lambda m: m.group("flag") + " " + (_REDACTED if m.group("val") != _REDACTED else m.group("val")) if not m.group("val").startswith("-") else m.group(0), text)
-    text = _STANDALONE_BEARER_RE.sub(lambda m: m.group("scheme") + " " + (_REDACTED if m.group("val") != _REDACTED else m.group("val")), text)
+    text = _redact_standalone_bearer(text)
+    text = _redact_standalone_hawk(text)
     text = _TOKEN_LITERAL_RE.sub(_REDACTED, text)
+    if auth_counts is not None and "[REDACTED]]" in text and (text.count("["), text.count("]")) != auth_counts:
+        text = _redact_auth_headers(text)
     return text
 
 
@@ -997,13 +1240,17 @@ def _sanitize_diag(raw: Any, limit: int | None = None) -> str:
     text = _strip_ansi_and_controls(text)
     text = _redact_pem_blocks(text)
     text = _redact_auth_headers(text)
+    auth_counts = (text.count("["), text.count("]")) if "]" in text else None
     text = _redact_sigv4_and_webhooks(text)
     text = _redact_url_userinfo(text)
     text = _redact_redirect_params(text)
     text = _redact_kv_entries(text)
     text = _CLI_FLAG_RE.sub(lambda m: m.group("flag") + " " + (_REDACTED if m.group("val") != _REDACTED else m.group("val")) if not m.group("val").startswith("-") else m.group(0), text)
-    text = _STANDALONE_BEARER_RE.sub(lambda m: m.group("scheme") + " " + (_REDACTED if m.group("val") != _REDACTED else m.group("val")), text)
+    text = _redact_standalone_bearer(text)
+    text = _redact_standalone_hawk(text)
     text = _TOKEN_LITERAL_RE.sub(_REDACTED, text)
+    if auth_counts is not None and "[REDACTED]]" in text and (text.count("["), text.count("]")) != auth_counts:
+        text = _redact_auth_headers(text)
     if limit is not None and type(limit) is int and limit >= 0 and len(text) > limit:
         cut = limit
         r_start = text.rfind(_REDACTED, 0, cut)
@@ -1494,9 +1741,12 @@ def snapshot_rows(means, cfg, limit=10, where=None):
 
 
 def _kill_proc_group(proc: subprocess.Popen[bytes]) -> None:
+    pid = getattr(proc, "pid", None)
+    if type(pid) is not int or pid <= 1:
+        return
     try:
         if hasattr(os, "killpg"):
-            os.killpg(proc.pid, 9)
+            os.killpg(pid, 9)
         else:
             proc.kill()
     except OSError:

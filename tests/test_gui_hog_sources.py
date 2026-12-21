@@ -548,6 +548,68 @@ def test_sanitizer_extra_url_smuggling_and_no_bracket_doubling():
             assert once == expected, (bracketed, once, expected)
 
 
+def test_sanitizer_wave2_smuggling_and_hawk():
+    sec = "SmugSecret42"
+    b64 = _join("YWJj", "ZGVm==")
+    cases = [
+        ("red_smug_bare_bearer", _join("Bea", "rer [REDACTED] ", sec), (sec,), ("Bea" + "rer [REDACTED]",)),
+        ("red_smug_bare_basic", _join("Bas", "ic [REDACTED] ", sec), (sec,), ("Bas" + "ic [REDACTED]",)),
+        ("red_smug_bare_bearer_short", _join("Bea", "rer [REDACTED] ab1"), ("ab1",), ()),
+        ("red_smug_bare_bearer_dbl_scheme", _join("Bea", "rer [REDACTED] Bea", "rer ", sec), (sec,), ()),
+        ("red_smug_bare_basic_b64", _join("Bas", "ic [REDACTED] ", b64), (b64,), ()),
+        ("red_smug_bare_bearer_dbl_red", _join("Bea", "rer [REDACTED] [REDACTED] ", sec), (sec,), ()),
+        ("red_smug_bare_bearer_brack", _join("Bea", "rer [REDACTED]] ", sec), (sec,), ()),
+        ("red_smug_bare_bearer_dbl_brack", _join("Bea", "rer [[REDACTED]] ", sec), (sec,), ()),
+        ("red_smug_bare_bearer_dbl_brack_nosp", _join("Bea", "rer [[REDACTED]]", sec), (sec,), ()),
+        ("red_smug_bare_bearer_two_brack_sp", _join("Bea", "rer [REDACTED]] ] ", sec), (sec,), ()),
+        ("red_smug_bare_bearer_raw_word", _join("Bea", "rer ", sec, " rejected"), (sec, "rejected"), ()),
+        ("red_smug_dbl_brack_auth1", _join("Authori", "zation: [REDACTED]] ", sec), (sec,), ()),
+        ("red_smug_dbl_brack_auth2", _join("Authori", "zation: [[REDACTED]] ", sec), (sec,), ()),
+        ("red_smug_dbl_brack_auth3", _join("Authori", "zation: [REDACTED]]] ", sec), (sec,), ()),
+        ("red_smug_dbl_brack_auth4", _join("Authori", "zation: [REDACTED]]", sec), (sec,), ()),
+        ("red_smug_dbl_brack_auth_plain", _join("Authori", "zation: [[REDACTED]]"), (), ("Authori" + "zation: [REDACTED]",)),
+        ("red_smug_dbl_brack_cookie", _join("Coo", "kie: sid=[REDACTED]] ", sec), (sec,), ()),
+        ("red_smug_dbl_brack_setcookie", _join("Set-Coo", "kie: sid=[REDACTED]] ", sec, "; HttpOnly"), (sec, "HttpOnly"), ()),
+        ("red_smug_auth_after_unclosed_kv", _join("to", "ken=[a;Authori", "zation: [REDACTED]] ", sec), (sec,), ()),
+        ("dbl_brack_tok", _join("to", "ken=[[REDACTED]]", sec), (sec,), ("to" + "ken=[REDACTED]",)),
+        ("dbl_brack_tok_amp", _join("to", "ken=[[REDACTED]]", sec, "&ok=1"), (sec,), ("ok=1",)),
+        ("dbl_brack_tok3", _join("to", "ken=[[REDACTED]]]", sec, "&ok=1"), (sec,), ("ok=1",)),
+        ("single_brack_tok", _join("to", "ken=[REDACTED]]", sec, "&ok=1"), (sec,), ("ok=1",)),
+        ("dbl_brack_tok_plain", _join("to", "ken=[[REDACTED]]"), (), ("to" + "ken=[REDACTED]",)),
+        ("dbl_brack_tok_pct_delim", _join("to", "ken=[[REDACTED]]", sec, "%26ok=1"), (sec,), ("ok=1",)),
+        ("dbl_brack_tok_backslash", _join("to", "ken=[[REDACTED]]\\abc"), ("abc",), ()),
+        ("st_hawk", _join("Ha", 'wk id="a", ts="1", nonce="n", ma', 'c="', sec, '"'), (sec,), ("Ha" + "wk [REDACTED]",)),
+        ("st_hawk_esc", _join("Ha", 'wk id=\\"a\\", ts=\\"1\\", nonce=\\"n\\", ma', 'c=\\"', sec, '\\"'), (sec,), ()),
+        ("st_hawk_unq", _join("Ha", "wk ma", "c=", sec), (sec,), ()),
+        ("st_hawk_red", _join("Ha", 'wk [REDACTED] ma', 'c="', sec, '"'), (sec,), ()),
+        ("st_hawk_tail", _join("Ha", 'wk id="a", ma', 'c="', sec, '", ok=1'), (sec,), ("ok=1",)),
+    ]
+    for name, raw, forbidden, keep in cases:
+        out = _assert_sanitized(raw, forbidden, must_keep=keep)
+        assert "]]" not in out, (name, raw, out)
+    # Preservation and boundary checks (idempotent, balanced brackets, headers, kv pairs, flags, benign words).
+    for sample, expected in (
+        (_join("Bea", "rer [REDACTED]"), _join("Bea", "rer [REDACTED]")),
+        (_join("Bea", "rer [REDACTED]]"), _join("Bea", "rer [REDACTED]]")),
+        (_join("[Bea", "rer [REDACTED]] ok"), _join("[Bea", "rer [REDACTED]] ok")),
+        (_join("Bea", "rer [REDACTED] Host: example.com"), _join("Bea", "rer [REDACTED] Host: example.com")),
+        (_join("Bea", "rer [REDACTED] ok=1"), _join("Bea", "rer [REDACTED] ok=1")),
+        (_join("Bea", "rer [REDACTED] --ok"), _join("Bea", "rer [REDACTED] --ok")),
+        (_join("[Authori", "zation: Bea", "rer ", sec, "] ok"), _join("[Authori", "zation: [REDACTED]] ok")),
+        (_join("[Authori", "zation: [[REDACTED]] ", sec, "]"), _join("[Authori", "zation: [REDACTED]]")),
+        (_join("Authori", "zation: [REDACTED]] Host: a.test"), _join("Authori", "zation: [REDACTED]] Host: a.test")),
+        (_join("Authori", "zation: [REDACTED]], ok=1"), _join("Authori", "zation: [REDACTED]], ok=1")),
+        (_join("[to", "ken=[[REDACTED]]", sec, "]"), _join("[to", "ken=[REDACTED]]")),
+        (_join("[to", "ken=", sec, "]foo"), _join("[to", "ken=[REDACTED]]foo")),
+        (_join("to", "ken=[REDACTED]]Host: a"), _join("to", "ken=[REDACTED]]Host: a")),
+        ("Hawk id=42", "Hawk id=42"),
+        (_join("toma", "hawk id=\"a\", ma", "c=\"123456\""), _join("toma", "hawk id=\"a\", ma", "c=\"123456\"")),
+    ):
+        once = gs._sanitize_diag(sample)
+        assert once == expected, (sample, once, expected)
+        assert gs._sanitize_diag(once) == once, (sample, once)
+
+
 def test_sanitizer_ansi_control_bidi_and_line_separators():
     seqs = [
         ("csi_sgr", "a\x1b[31mb", "ab"),
@@ -621,11 +683,20 @@ def test_sanitizer_adversarial_linear_time():
         "a@/" * 20_000,
         "@/" * 30_000,
         _join("Authori", "zation: ") + "tok " * 14_000,
+        _join("Authori", "zation: Bea", "rer ") * 3_000,
+        _join("Authori", "zation: a\n") * 3_000,
+        _join("Authori", "zation: [REDACTED]] ") * 3_000,
+        _join("Authori", "zation: [[REDACTED]] ") * 3_000,
+        _join("Coo", "kie: a=1; ") * 4_000,
+        _join("Bea", "rer [REDACTED] ") * 3_500,
+        _join("to", "ken=[[REDACTED]]") * 4_000,
+        _join("to", "ken=") + "[" * 25_000 + "]" * 25_000,
+        _join("Ha", "wk id=a,") * 6_000,
         "next=a=" * 8_000,
         "\x1b[" * 30_000,
         "x" * 60_000 + "aws4",
     ]
-    assert len(payloads) == 18
+    assert len(payloads) == 27
     for idx, p in enumerate(payloads):
         t0 = time.monotonic()
         out = gs._sanitize_diag(p)
@@ -743,6 +814,33 @@ def test_run_lsof_bounded_behavior():
     assert timed_out is None
     overflow = gs._run_lsof_bounded([sys.executable, "-c", f"print('x' * {gs._MAX_LSOF_OUTPUT_BYTES + 1024})"], env, 2.0)
     assert overflow is None
+
+
+def test_kill_proc_group_guards_non_positive_and_init_pids(monkeypatch):
+    calls = []
+    kills = []
+
+    class FakeProc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def kill(self):
+            kills.append(self.pid)
+
+    monkeypatch.setattr(gs.os, "killpg", lambda pid, sig: calls.append((pid, sig)))
+    for bad_pid in (-10, -1, 0, 1, True, False, None, "123", _IntSub(123)):
+        gs._kill_proc_group(FakeProc(bad_pid))
+    assert calls == [] and kills == []
+
+    gs._kill_proc_group(FakeProc(4321))
+    assert calls == [(4321, 9)] and kills == []
+
+    def fail_killpg(_pid, _sig):
+        raise OSError("gone")
+
+    monkeypatch.setattr(gs.os, "killpg", fail_killpg)
+    gs._kill_proc_group(FakeProc(4322))
+    assert kills == [4322]
 
 
 def test_gui_hog_sources_has_no_prod_assert():
