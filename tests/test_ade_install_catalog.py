@@ -707,6 +707,14 @@ def test_diagnostic_sanitizer_linear_timing_probes() -> None:
         "secret: |\n" + "  line\n" * 10_000 + "public: ok",
         'token: "' + '\\"' * 50_000,
         "api" + " " * 50_000 + "key: x",
+        "https://" + "a@ " * 16_666 + "host",
+        "https://" + "%252f%2540" * 5_000 + "example.com",
+        "?" + "a=1&" * 12_500,
+        "?" + "tok" + "en=a&" * 6_250,
+        r'{\"tok' + r'en\":\"' * 4_166,
+        _join("Private", "-MAC: ") * 4_000,
+        _join("Private", "-Lines: 1\\n") + "A" * 50_000,
+        "A" * 50_000 + _join("\\r", "Private", "-MAC: ") + "f" * 64,
     ]
     for payload in probes:
         t0 = time.perf_counter()
@@ -714,6 +722,126 @@ def test_diagnostic_sanitizer_linear_timing_probes() -> None:
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.25, f"probe len={len(payload)} took {elapsed:.3f}s"
         assert isinstance(out, str)
+
+
+def test_diagnostic_sanitizer_wave7_env_webhooks_ovh_ppk_uri_cli() -> None:
+    s = cat._sanitize_diagnostic
+    sec = _join("s3cr3t", "Z9xQ7mK2p")
+    sec2 = _join("pW", "88KmQv2z")
+    cases = [
+        # Environment and quoted assignments
+        (_join("DB_", "PASSWORD=", sec), "DB_PASSWORD=[REDACTED]", (sec,)),
+        (_join("export ", "DB_", "PASSWORD=", sec), "export DB_PASSWORD=[REDACTED]", (sec,)),
+        (_join("export ", "DB_", 'PASSWORD="', sec, '"'), 'export DB_PASSWORD="[REDACTED]"', (sec,)),
+        (_join("export ", "DB_", "PASSWORD='", sec, "'"), "export DB_PASSWORD='[REDACTED]'", (sec,)),
+        (_join("export ", "API_", "TOKEN=", sec), "export API_TOKEN=[REDACTED]", (sec,)),
+        (_join("export ", "API_", 'TOKEN="', sec, '"'), 'export API_TOKEN="[REDACTED]"', (sec,)),
+        (_join("DB_", 'PASSWORD="', sec, '"'), 'DB_PASSWORD="[REDACTED]"', (sec,)),
+        (_join("DB_", "PASSWORD='", sec, "'"), "DB_PASSWORD='[REDACTED]'", (sec,)),
+        (_join("export ", "AWS_SECRET_", "ACCESS_KEY=", sec), "export AWS_SECRET_ACCESS_KEY=[REDACTED]", (sec,)),
+        (_join("PG", "PASSWORD=", sec), "PGPASSWORD=[REDACTED]", (sec,)),
+        (_join("export ", "DB_", 'PASSWORD="', sec, ' extra"'), 'export DB_PASSWORD="[REDACTED]"', (sec,)),
+        (_join('{"e":"export ', "DB_", 'PASSWORD=\\"', sec, '\\""}'), '{"e":"export DB_PASSWORD=\\"[REDACTED]\\""}', (sec,)),
+        ("export PATH=/usr/bin:/bin", "export PATH=/usr/bin:/bin", ()),
+        ("export FOO=bar", "export FOO=bar", ()),
+        ("CODE=123", "CODE=123", ()),
+        ("token_ttl=3600", "token_ttl=3600", ()),
+        ('DB_PASSWORD=""', 'DB_PASSWORD=""', ()),
+        # Age secret keys (41, 59, 74 chars, lowercase)
+        (_join("AGE-SECRET-", "KEY-1", "A" * 25), "[REDACTED]", ("A" * 16,)),
+        (_join("AGE-SECRET-", "KEY-1", "B" * 43), "[REDACTED]", ("B" * 16,)),
+        (_join("AGE-SECRET-", "KEY-1", "C" * 58), "[REDACTED]", ("C" * 16,)),
+        (_join("age-secret-", "key-1", "d" * 43), "[REDACTED]", ("d" * 16,)),
+        # Slack gov/short and Discord short/relative webhooks
+        (_join("https://hooks.", "slack-gov.com/", "services/T000/B000/", "Z" * 24), "[REDACTED]", ("Z" * 16,)),
+        (_join("https://hooks.", "slack-gov.com/", "services/T0/B0/", "a1B2c3"), "[REDACTED]", ("a1B2c3",)),
+        (_join("https://hooks.", "slack.com/", "services/T0/B0/", "a1B2c3"), "[REDACTED]", ("a1B2c3",)),
+        ("https://hooks.slack.com/services/help", "https://hooks.slack.com/services/help", ()),
+        (_join("https://discord.com/", "api/", "webhooks/123/", "Z" * 24), "[REDACTED]", ("Z" * 16,)),
+        (_join("/api/", "webhooks/123456/", "Z" * 24), "[REDACTED]", ("Z" * 16,)),
+        (_join("/api/v9/", "webhooks/123/", "Z" * 16), "[REDACTED]", ("Z" * 12,)),
+        (_join("/api/v10/", "webhooks/123/", "a1B2c3"), "[REDACTED]", ("a1B2c3",)),
+        ("/api/webhooks/docs", "/api/webhooks/docs", ()),
+        # OVH headers, nocolon headers, KV, and env assignments
+        (_join("X-Ovh-", "Application: ", sec), "X-Ovh-Application: [REDACTED]", (sec,)),
+        (_join("X-Ovh-", "Consumer: ", sec), "X-Ovh-Consumer: [REDACTED]", (sec,)),
+        (_join("X-Ovh-", "Signature: ", "$1$", sec), "X-Ovh-Signature: [REDACTED]", (sec,)),
+        (_join("X-Ovh-", "Application ", sec), "X-Ovh-Application [REDACTED]", (sec,)),
+        (_join("X-Ovh-", "Consumer ", sec), "X-Ovh-Consumer [REDACTED]", (sec,)),
+        (_join("X-Ovh-", "Signature ", "$1$", sec), "X-Ovh-Signature [REDACTED]", (sec,)),
+        (_join("ovh_", "application_key: ", sec), "ovh_application_key: [REDACTED]", (sec,)),
+        (_join("ovh_", "consumer_key: ", sec), "ovh_consumer_key: [REDACTED]", (sec,)),
+        (_join("OVH_", "APPLICATION_KEY=", sec), "OVH_APPLICATION_KEY=[REDACTED]", (sec,)),
+        (_join("OVH_", "CONSUMER_KEY=", sec), "OVH_CONSUMER_KEY=[REDACTED]", (sec,)),
+        # Expanded nocolon headers
+        (_join("X-Auth-", "Token ", sec), "X-Auth-Token [REDACTED]", (sec,)),
+        (_join("X-Auth-", "Token [[REDACTED]] ", sec), "X-Auth-Token [REDACTED]", (sec,)),
+        # Headered escaped CR/LF and headerless PPK fragments
+        (_join("PuTTY-User-Key-File-", "3: ssh-ed25519\\r\\n", "Private-Lines: 1\\r\\n", "AAAA", sec, "\\r\\n", "Private-MAC: ", "f" * 64, "\\r\\nnext: ok"), "[REDACTED]\\r\\nnext: ok", (sec, "f" * 16)),
+        (_join("PuTTY-User-Key-File-", "3: ssh-ed25519\\n", "Private-Lines: 1\\n", "AAAA", sec, "\\n", "Private-MAC: ", "f" * 64, "\\nnext: ok"), "[REDACTED]\\nnext: ok", (sec, "f" * 16)),
+        (_join("PuTTY-User-Key-File-", "3: ssh-ed25519\\r", "Private-Lines: 1\\r", "AAAA", sec, "\\r", "Private-MAC: ", "f" * 64, "\\rnext: ok"), "[REDACTED]\\rnext: ok", (sec, "f" * 16)),
+        (_join("Private-", "Lines: 1\\n", "AAAA", sec, "\\n", "Private-MAC: ", "f" * 64), "[REDACTED]", (sec, "f" * 16)),
+        (_join("Public-", "Lines: 1\\n", "AAAA", sec), "[REDACTED]", (sec,)),
+        (_join("Public-", "Lines: 1\\nAAAApub\\n", "Private-Lines: 2\\n", "AAAA", sec, "\\nBBBB", sec2, "\\nnext: ok"), "[REDACTED]\\nnext: ok", (sec, sec2)),
+        (_join("Private-", "Lines: 1\\r", "AAAA", sec, "\\r", "Private-MAC: ", "f" * 64), "[REDACTED]", (sec, "f" * 16)),
+        (_join("AAAA", sec, "\\r", "Private-MAC: ", "f" * 64), "[REDACTED]", (sec, "f" * 16)),
+        (_join("AAAA", sec, "\r", "Private-MAC: ", "f" * 64), "[REDACTED]", (sec, "f" * 16)),
+        (_join('{"k":"', "AAAA", sec, "\\r", "Private-MAC: ", "f" * 64, '"}'), '{"k":"[REDACTED]"}', (sec, "f" * 16)),
+        ("Private-Lines: count is documented", "Private-Lines: count is documented", ()),
+        # Standalone and redacted-prefix RFC 7616 Digest
+        (_join("Dig", "est ", 'username="a", ', 'response="', sec, '"'), "Digest [REDACTED]", (sec,)),
+        (_join("Dig", "est ", '[REDACTED]"a", ', 'response="', sec, '"'), "Digest [REDACTED]", (sec,)),
+        (_join("Dig", "est ", '[REDACTED] username="a", ', 'response="', sec, '"'), "Digest [REDACTED]", (sec,)),
+        (_join("Dig", "est ", "algorithm=SHA-256, ", 'username="a", response="', sec, '"'), "Digest [REDACTED]", (sec,)),
+        (_join("Dig", "est ", "username=a, ", "response=", sec), "Digest [REDACTED]", (sec,)),
+        # URI, bare, slash-only, space, and redacted-marker smuggling edge cases
+        (_join("https://", "[REDACTED]%2f", sec, "%40example.com/p"), "https://[REDACTED]%40example.com/p", (sec,)),
+        (_join("https://", "[REDACTED]//", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", (sec,)),
+        (_join("https://", " ", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", (sec,)),
+        (_join("https://", " alice:", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", (sec,)),
+        (_join("https://", "alice: ", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", (sec,)),
+        (_join("https://", "alice @", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", (sec,)),
+        (_join("https://", "alice ", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", (sec,)),
+        (_join("https://", "%20", sec, "%40example.com/p"), "https://[REDACTED]%40example.com/p", (sec,)),
+        (_join("https://", "alice@/", sec, "/p"), "https://[REDACTED]/p", (sec,)),
+        (_join("https://", "[REDACTED]@/", sec), "https://[REDACTED]", (sec,)),
+        (_join("https://", "[REDACTED]@ ", sec), "https://[REDACTED]", (sec,)),
+        (_join("alice", "@/", sec, "/p"), "[REDACTED]/p", (sec,)),
+        (_join("alice", "@/", sec), "[REDACTED]", (sec,)),
+        (_join("/", sec, "@example.com/p"), "/[REDACTED]@example.com/p", (sec,)),
+        (_join("user:p1/", sec, "@example.com/p"), "[REDACTED]@example.com/p", (sec,)),
+        (_join("x=/", sec, "@example.com"), "x=/[REDACTED]@example.com", (sec,)),
+        (_join("[REDACTED] ", sec, "@example.com/p"), "[REDACTED]@example.com/p", (sec,)),
+        (_join("[REDACTED]/ ", sec, "@example.com"), "[REDACTED]@example.com", (sec,)),
+        (_join("[REDACTED]: ", sec, "@example.com"), "[REDACTED]@example.com", (sec,)),
+        (_join("[REDACTED]@ ", sec, "@example.com"), "[REDACTED]@example.com", (sec,)),
+        (_join("[REDACTED]%20", sec, "%40example.com"), "[REDACTED]%40example.com", (sec,)),
+        (_join("[REDACTED]", sec, "@"), "[REDACTED]@", (sec,)),
+        (_join("tok", "en: [[", sec), "token: [REDACTED]", (sec,)),
+        (_join("https://[REDACTED]@example.com/v1/status"), "https://[REDACTED]@example.com/v1/status", ()),
+        (_join("https://[REDACTED]@localhost/v1/status"), "https://[REDACTED]@localhost/v1/status", ()),
+        (_join("https://[REDACTED]/v1/status"), "https://[REDACTED]/v1/status", ()),
+        (_join("https://example.com @bob"), "https://example.com @bob", ()),
+        (_join("example.com:8080/@alice/post"), "example.com:8080/@alice/post", ()),
+        # Spaced CLI -u forms and trailing bracket idempotence
+        (_join("cu", "rl -u ", "alice : ", sec, " https://example.com"), "curl -u [REDACTED] https://example.com", (sec,)),
+        (_join("cu", "rl -u ", "[REDACTED] : ", sec, " https://example.com"), "curl -u [REDACTED] https://example.com", (sec,)),
+        (_join("cu", "rl -u ", "alice: ", sec, " https://example.com"), "curl -u [REDACTED] https://example.com", (sec,)),
+        (_join("cu", "rl -u ", "[REDACTED]: ", sec, " https://example.com"), "curl -u [REDACTED] https://example.com", (sec,)),
+        (_join("cu", "rl -u ", sec, " : ", sec2, " https://example.com"), "curl -u [REDACTED] https://example.com", (sec, sec2)),
+        (_join("cu", "rl -u ", '"alice" : "', sec, '" https://example.com'), "curl -u [REDACTED] https://example.com", (sec,)),
+        (_join("cu", "rl -u ", "alice https://example.com/a"), "curl -u alice https://example.com/a", ()),
+        (_join("[cu", "rl -u ", "alice:", sec, "]"), "[curl -u [REDACTED]]", (sec,)),
+        ("the token limit is 42 items", "the token limit is 42 items", ()),
+        ("the token [REDACTED] is 42 items", "the token [REDACTED] is 42 items", ()),
+        ("git push -u origin main", "git push -u origin main", ()),
+    ]
+    for raw, expected, forbidden in cases:
+        out = s(raw)
+        assert out == expected, f"unexpected output: {raw!r} -> {out!r} (expected {expected!r})"
+        assert s(out) == out, f"non-idempotent: {raw!r} -> {out!r} -> {s(out)!r}"
+        for needle in forbidden:
+            assert needle not in out, f"leaked {needle!r} in {out!r} (from {raw!r})"
 
 
 def test_validation_error_messages_sanitize_hostile_values() -> None:
