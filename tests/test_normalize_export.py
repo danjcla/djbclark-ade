@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import stat
+import statistics
 import subprocess
 import sys
 import time
@@ -745,15 +746,127 @@ def test_sanitizer_uri_userinfo_smuggling_cli_and_tokens() -> None:
         assert "[REDACTED]" in out
 
 
+def test_sanitizer_extra_smuggling_nocolon_and_slash_pw_regressions() -> None:
+    mod = _load_mod()
+    san = mod._sanitize_diag
+    sec = _join("s3cr", "3tZ9", "xQ7m", "K2p")
+
+    # 1. at_slash_bare_uri (pass-1 leak + idempotency), pct-encoded, and raw variants.
+    at_slash_vectors = [
+        _join("https://", "alice@/", sec, "@example.com/a"),
+        _join("https://", "alice@///", sec, "@example.com/a"),
+        _join("https://", "@/", sec, "@example.com/a"),
+        _join("https%3A%2F%2F", "alice%40%2F", sec, "%40example.com/a"),
+        _join("https%3a%2f%2f", "alice%40%2f", sec, "%40example.com/a"),
+        _join("https://", "alice%40/", sec, "@example.com/a"),
+        _join("https://", "alice@%2f", sec, "@example.com/a"),
+        _join("https%253a%252f%252f", "alice%2540%252f", sec, "%2540example.com/a"),
+        _join("alice@/", sec, "@example.com"),
+        _join("alice@//", sec, "@example.com"),
+        _join("alice%40/", sec, "@example.com"),
+        _join("alice@%2f", sec, "%40example.com"),
+    ]
+    for sample in at_slash_vectors:
+        _assert_sanitized_idempotent(san, sample, sec)
+    assert san(_join("https://", "alice@/", sec, "@example.com/a")) == "https://[REDACTED]@example.com/a"
+
+    # 2. [REDACTED] / [[REDACTED]] smuggled tails (params, URIs, Bearer/Basic, //, =//, YAML, CLI).
+    smug_vectors = [
+        _join("tok", "en=[REDACTED] ", sec),
+        _join("tok", "en=[[REDACTED]] ", sec),
+        _join("https://example.com/a?", "tok", "en=[REDACTED] ", sec),
+        _join("https://", "[REDACTED] ", sec, "@example.com/a"),
+        _join("https://", "[REDACTED] ", sec),
+        _join("https%3A%2F%2F", "[REDACTED]%2F", sec, "%40example.com/a"),
+        _join("https%3A%2F%2F", "%5BREDACTED%5D%40", sec, "%40example.com/a"),
+        _join("https%3A%2F%2F", "[REDACTED]%20", sec, "%40example.com/a"),
+        _join("Bear", "er [[REDACTED]] ", sec),
+        _join("Bear", "er [REDACTED] ", sec),
+        _join("Bas", "ic [REDACTED] ", sec),
+        _join("// ", "[REDACTED] ", sec),
+        _join("//", "[REDACTED] ", sec),
+        _join("tok", "en: // [REDACTED] ", sec),
+        _join("tok", "en: //[REDACTED] ", sec),
+        _join("tok", "en:// [REDACTED] ", sec),
+        _join("tok", "en://[REDACTED] ", sec),
+        _join("Authoriz", "ation: // [REDACTED] ", sec),
+        _join("Authoriz", "ation: //[REDACTED] ", sec),
+        _join("tok", "en=// [REDACTED] ", sec),
+        _join("tok", "en=//[REDACTED] ", sec),
+        _join("tok", "en=// [[REDACTED]] ", sec),
+        _join("tool --", "tok", "en [REDACTED] ", sec),
+        _join("cu", "rl -u [REDACTED] ", sec),
+    ]
+    for sample in smug_vectors:
+        _assert_sanitized_idempotent(san, sample, sec)
+    assert san(_join("tok", "en=// [REDACTED] ", sec)) == "token=[REDACTED]"
+    assert san(_join("tok", "en=//[REDACTED] ", sec)) == "token=[REDACTED]"
+    assert san(_join("Bear", "er [[REDACTED]] ", sec)) == _join("Bear", "er [REDACTED]")
+
+    # 3. slash_only_pw empty-user / empty-host / empty-pw / encoded / bare variants.
+    slash_pw_vectors = [
+        _join("https:///", sec, "@example.com/a"),
+        _join("https:////", sec, "@example.com/a"),
+        _join("https:///", sec, "@/"),
+        _join("https://:", sec, "/@example.com/a"),
+        _join("https://:", sec, "//@example.com/a"),
+        _join("https://", "alice:", sec, "/@example.com/a"),
+        _join("https://", "alice:/", sec, "/@example.com/a"),
+        _join("https://:/", sec, "/@example.com/a"),
+        _join("https:///", sec, ":/@example.com"),
+        _join("https://", sec, "://a@example.com/a"),
+        _join("https://", sec, ":/\\@example.com"),
+        _join("https://", "alice:%2f/", sec, "@example.com"),
+        _join("https%3A%2F%2F%2F", sec, "%40example.com"),
+        _join("https%3A%2F%2F", "alice%3A%2F", sec, "%40example.com"),
+        _join("https%3A%2F%2F%3A", sec, "%2F%40example.com"),
+        _join("https%253A%252F%252F%252F", sec, "%2540example.com"),
+        _join("https%253A%252F%252F", "alice%253A%252F", sec, "%2540example.com"),
+        _join("///", sec, "@example.com"),
+        _join("//:", sec, "/@example.com"),
+        _join(sec, ":/@"),
+        _join(sec, ":/%40"),
+        _join(sec, "://@example.com"),
+        _join(sec, ":///@example.com"),
+        _join(":", sec, "@example.com"),
+        _join(":", sec, "@"),
+        _join(sec, ":@example.com"),
+        _join(sec, ":@"),
+        _join("alice:///", sec, "@example.com"),
+        _join("alice:", sec, "//@example.com"),
+        _join("https://", "alice:/@/", sec, "@example.com"),
+    ]
+    for sample in slash_pw_vectors:
+        _assert_sanitized_idempotent(san, sample, sec)
+
+    # 4. No-colon API-key header variants.
+    nocolon_vectors = [
+        _join("Api-", "Key ", sec),
+        _join("Api", "Key ", sec),
+        _join("X-API-", "Key ", sec),
+        _join("X-Goog-", "Api-Key ", sec),
+        _join("cu", 'rl -H "X-API-', "Key ", sec, '" https://example.com'),
+        _join("Api-", "Key [REDACTED] ", sec),
+        _join("X-API-", "Key [[REDACTED]] ", sec),
+    ]
+    for sample in nocolon_vectors:
+        _assert_sanitized_idempotent(san, sample, sec)
+    assert "https://example.com" in san(_join("cu", 'rl -H "X-API-', "Key ", sec, '" https://example.com'))
+
+
 def test_sanitizer_preserves_benign_strings() -> None:
     mod = _load_mod()
     san = mod._sanitize_diag
+    sec = _join("s3cr", "3tZ9", "xQ7m", "K2p")
     benign = [
         "git@github.com:org/repo.git",
         "https://example.com/path?page=1&sort=asc",
         "https://example.com/@alice/post",
         "https://example.com:8443/@alice/post",
+        "https://[2001:db8::1]/@alice/post",
+        "file:///tmp/@alice/post",
         "mailto:alice@example.com",
+        "@scope/pkg@1.2.3",
         "exit code=0 status=ok",
         "python -u script.py",
         "python3.12 -u script.py",
@@ -762,11 +875,29 @@ def test_sanitizer_preserves_benign_strings() -> None:
         _join("cu", "rl -url=https://example.com"),
         f"error using {_join('Bear', 'er')} [REDACTED] for call",
         f"got {_join('Bas', 'ic')} [REDACTED] failure",
+        _join("cu", "rl -u [REDACTED] https://example.com"),
+        _join("cu", "rl -u[REDACTED] https://example.com"),
+        _join("cu", "rl -U [REDACTED] https://example.com"),
+        _join("cu", "rl --oauth2-bearer=[REDACTED] https://example.com"),
+        _join("cu", "rl --oauth2-bearer [REDACTED] https://example.com"),
+        _join("tok", "en=[REDACTED] https://example.com"),
+        _join("tok", "en=[REDACTED] ok"),
+        _join("Api-", "Key [REDACTED] ok"),
         "[REDACTED]",
     ]
     for text in benign:
         assert san(text) == text, f"benign altered: {text!r} -> {san(text)!r}"
         assert san(san(text)) == text
+
+    # Verify CLI credential redaction preserves trailing benign URLs across passes 1 & 2.
+    for cmd, expected in (
+        (_join("cu", "rl -u alice:", sec, " https://example.com"), _join("cu", "rl -u [REDACTED] https://example.com")),
+        (_join("cu", "rl -ualice:", sec, " https://example.com"), _join("cu", "rl -u[REDACTED] https://example.com")),
+        (_join("cu", "rl --oauth2-bearer=", sec, " https://example.com"), _join("cu", "rl --oauth2-bearer=[REDACTED] https://example.com")),
+    ):
+        out1 = san(cmd)
+        assert out1 == expected
+        assert san(out1) == expected
 
 
 def test_sanitizer_linear_time_probes_under_60ms() -> None:
@@ -783,11 +914,18 @@ def test_sanitizer_linear_time_probes_under_60ms() -> None:
         "enc_https_bare_at_50k": "https%3A%2F%2F" + "a" * 50_000 + "@host",
         "enc_https_bare_at_100k": "https%3A%2F%2F" + "a" * 100_000 + "@host",
         "enc_https_bare_at_red_50k": "https%3A%2F%2F" + "[REDACTED]" * 5_000 + "@host",
-        "enc2_https_bare_at_50k": "https%253A%252F%252F" + "a" * 50_000 + "@host",
+        "enc2_https_bare_at_50k": "https%253A%252F%252F" + "a%2540" * 8_333 + "example.com",
+        "enc2_lower_50k": "https%253a%252f%252f" + "a%2540" * 8_333 + "example.com",
         "https_ats_up_4k": "https://" + _join("u", ":", "p", "@") * 4_000 + "example.com",
         "https_ats_up_8k": "https://" + _join("u", ":", "p", "@") * 8_000 + "example.com",
         "http_ats_up_4k": "http://" + _join("u", ":", "p", "@") * 4_000 + "example.com",
         "http_ats_up_8k": "http://" + _join("u", ":", "p", "@") * 8_000 + "example.com",
+        "https_ats_sp_4k": _join("https://", "a", "@", "b ") * 4_000,
+        "50k_red_smug": _join("tok", "en=[REDACTED] ") * 3_000,
+        "apikey_nocolon_8k": _join("Api-", "Key ") * 8_000,
+        "dbl_slash_red_8k": _join("// ", "[REDACTED] ok ") * 3_000,
+        "red_slash_bomb_4k": _join("https://", "[REDACTED]/") * 2_000 + " @",
+        "enc_red_slash_bomb_4k": _join("https%3A%2F%2F", "[REDACTED]%2F") * 2_000 + " @",
         "dbl_bracket_red": "[[REDACTED]] token=[[REDACTED]] [[[REDACTED]]]",
         "eq_dbl_open_50k": "x=//" + "a" * 50_000,
         "eq_dbl_open_50k_at": "x=//" * 12_500 + "@",
@@ -802,6 +940,32 @@ def test_sanitizer_linear_time_probes_under_60ms() -> None:
         out2 = san(out1)
         assert out1 == out2, f"{name} not idempotent"
         assert dt < 0.06, f"{name} exceeded 0.06s: {dt:.4f}s"
+
+    # Explicit linear scaling check on https_ats_sp_4k vs https_ats_sp_8k (guards against O(N^2) %40 rescan).
+    for label, unit in (
+        ("https_ats_sp", _join("https://", "a", "@", "b ")),
+        ("https_ats_sp_up", _join("https://", "u", ":", "p", "@ ")),
+    ):
+        p4 = unit * 4_000
+        p8 = unit * 8_000
+        t4_samples: list[float] = []
+        t8_samples: list[float] = []
+        out4 = ""
+        out8 = ""
+        for _ in range(3):
+            t0 = time.perf_counter()
+            out4 = san(p4)
+            t4_samples.append(time.perf_counter() - t0)
+            t0 = time.perf_counter()
+            out8 = san(p8)
+            t8_samples.append(time.perf_counter() - t0)
+        assert san(out4) == out4, f"{label}_4k not idempotent"
+        assert san(out8) == out8, f"{label}_8k not idempotent"
+        med4 = statistics.median(t4_samples)
+        med8 = statistics.median(t8_samples)
+        assert med4 < 0.06, f"{label}_4k too slow: {med4:.4f}s"
+        assert med8 < 0.12, f"{label}_8k too slow: {med8:.4f}s"
+        assert med8 / max(med4, 1e-6) < 2.8, f"{label} non-linear scaling: {med4:.4f}s -> {med8:.4f}s"
 
 
 def test_cli_diagnostics_sanitize_secrets_and_ansi_in_stderr(tmp_path: Path) -> None:
