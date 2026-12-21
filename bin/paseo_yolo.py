@@ -74,7 +74,7 @@ _HDR_NAME_PATTERN = (
     r"csrf[_-]?token|xsrf[_-]?token|service[_-]?token|bearer[_-]?token|"
     r"access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|"
     r"client[_-]?secret|hmac[_-]?secret|private[_-]?key|secret[_-]?key|"
-    r"api[_-]?key|apikey|password|passwd|pwd|secret|token)"
+    r"api[ \t_-]?key|apikey|password|passwd|pwd|secret|token)"
 )
 _JSON_ESC_HDR_RE = re.compile(
     r'\\"(?P<k>' + _HDR_NAME_PATTERN + r')\\"\s*:\s*\\"',
@@ -90,7 +90,7 @@ _RAW_HDR_NAMES = (
     r"private[_-]?token|api[_-]?token|access[_-]?token|refresh[_-]?token|"
     r"id[_-]?token|session[_-]?token|auth[_-]?token|bot[_-]?token|oauth[_-]?token|"
     r"csrf[_-]?token|xsrf[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|"
-    r"api[_-]?key|apikey|"
+    r"api[ \t_-]?key|apikey|"
     r"x-[a-z0-9_-]{0,64}(?:token|key|secret|auth|cookie|signature|credential)(?:-\d{1,4})?)"
 )
 _RAW_HDR_RE = re.compile(
@@ -237,14 +237,10 @@ _SMUG_OPENER_AND_RED_RE = re.compile(
     r"(?!%40(?!/|%2f|%252f|@|%40|%2540|\[{1,2}redacted\]{1,2}))"
     r"(?!%2540(?!/|%2f|%252f|@|%40|%2540|\[{1,2}redacted\]{1,2}))"
 )
-_SMUG_REV_RED_AT_RE = re.compile(
-    r"(?P<op>://|%(?:25)?3a%2f%2f|//|%(?:25)?2f%2f)"
-    r"(?P<ws>(?:[ \t]|%20|%09)*)"
-    r"(?P<tok>[^ \t/\"'`<>;,(){}\\?#=]+)"
-    r"(?:[ \t]|%20|%09)+"
-    r"(?P<red>\[\[redacted\]\]|\[redacted\])"
-    r"(?=@|%40|%2540)"
-)
+_SMUG_REV_TOK_STOP_CHARS = frozenset(" \t/\"'`<>;,(){}\\?#=")
+_SMUG_REV_OPENERS = ("://", "//", "%3a%2f%2f", "%253a%252f%252f", "%2f%2f", "%252f%252f")
+_SMUG_REV_PCT1_DELIMS = ("%2f", "%20", "%09", "%3f", "%23", "%3b")
+_SMUG_REV_PCT2_DELIMS = ("%252f", "%253f", "%2523", "%253b")
 
 _TOKEN_PREFIX_PATTERNS = (
     _join("x", "ai", "-") + r"[A-Za-z0-9_-]{8,}",
@@ -279,7 +275,7 @@ _TOKEN_PREFIX_PATTERNS = (
     _join("py", "pi", "-") + r"[A-Za-z0-9_-]{8,}",
     _join("age", "-", "secret", "-", "key", "-") + r"[A-Za-z0-9]{8,}",
     _join("ey", "J") + r"[A-Za-z0-9_-]{8,}\." + _join("ey", "J") + r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
-    r"[MN][A-Za-z0-9_-]{23,27}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,38}",
+    r"[MNO][A-Za-z0-9_-]{18,27}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,38}",
 )
 _KNOWN_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:" + "|".join(_TOKEN_PREFIX_PATTERNS) + r")(?![A-Za-z0-9_-])"
@@ -830,33 +826,73 @@ def _redact_uri_credentials(text: str) -> str:
         sep_cache = [-1]
         single_at = at_needles[0] if len(at_needles) == 1 else ""
         changed = False
+        low_find = low.find
+        is_raw_open = open_needles == ("://", "//")
+        has_eq_slash = is_raw_open and "=//" in low
+        next_scheme = 0
+        next_eq_slash = 0
+        next_at_pos = 0
+        single_colon = colon_needles[0] if len(colon_needles) == 1 else ""
+        single_slash = slash_needles[0] if len(slash_needles) == 1 else ""
         while scan_pos < n:
-            idx, needle = _next_uri_opener(low, scan_pos, open_needles, open_cache)
-            if idx == -1:
-                break
-            is_proto_rel = needle in ("//", "%2f%2f", "%252f%252f")
-            if needle == "//":
-                if idx > 0 and low[idx - 1] not in _URI_OPEN_PREV_CHARS:
-                    scan_pos = idx + 1
-                    continue
-            elif is_proto_rel:
-                ok_prev = idx == 0 or low[idx - 1] in _URI_OPEN_PREV_CHARS
-                if not ok_prev and (
-                    (idx >= 3 and low[idx - 3:idx] == "%3d")
-                    or (idx >= 5 and low[idx - 5:idx] == "%253d")
-                ):
-                    ok_prev = True
-                if not ok_prev:
-                    scan_pos = idx + 1
-                    continue
-            open_end = idx + len(needle)
-            b_needles = proto_bound_needles if is_proto_rel else scheme_bound_needles
-            limit = _next_scheme_boundary(low, open_end, b_needles, bound_cache)
-            end = _find_uri_sep(low, open_end, limit, sep_cache)
+            if single_at and next_at_pos != -1 and next_at_pos < scan_pos:
+                next_at_pos = low_find(single_at, scan_pos)
+                if next_at_pos == -1:
+                    break
+            if is_raw_open:
+                slash_idx = low_find("//", scan_pos)
+                if slash_idx == -1:
+                    break
+                if slash_idx > 0 and low[slash_idx - 1] == ":":
+                    idx = slash_idx - 1
+                    is_proto_rel = False
+                else:
+                    idx = slash_idx
+                    is_proto_rel = True
+                    if idx > 0 and low[idx - 1] not in _URI_OPEN_PREV_CHARS:
+                        scan_pos = slash_idx + 1
+                        continue
+                open_end = slash_idx + 2
+                if next_scheme != -1 and next_scheme < open_end:
+                    next_scheme = low_find("://", open_end)
+                limit = n if next_scheme == -1 else next_scheme
+                if is_proto_rel and has_eq_slash:
+                    if next_eq_slash != -1 and next_eq_slash < open_end:
+                        next_eq_slash = low_find("=//", open_end)
+                    if next_eq_slash != -1 and next_eq_slash < limit:
+                        limit = next_eq_slash
+            else:
+                idx, needle = _next_uri_opener(low, scan_pos, open_needles, open_cache)
+                if idx == -1:
+                    break
+                is_proto_rel = needle in ("//", "%2f%2f", "%252f%252f")
+                if needle == "//":
+                    if idx > 0 and low[idx - 1] not in _URI_OPEN_PREV_CHARS:
+                        scan_pos = idx + 1
+                        continue
+                elif is_proto_rel:
+                    ok_prev = idx == 0 or low[idx - 1] in _URI_OPEN_PREV_CHARS
+                    if not ok_prev and (
+                        (idx >= 3 and low[idx - 3:idx] == "%3d")
+                        or (idx >= 5 and low[idx - 5:idx] == "%253d")
+                    ):
+                        ok_prev = True
+                    if not ok_prev:
+                        scan_pos = idx + 1
+                        continue
+                open_end = idx + len(needle)
+                b_needles = proto_bound_needles if is_proto_rel else scheme_bound_needles
+                limit = _next_scheme_boundary(low, open_end, b_needles, bound_cache)
+            if sep_cache[0] >= open_end:
+                end = sep_cache[0] if sep_cache[0] < limit else limit
+            else:
+                end = _find_uri_sep(low, open_end, limit, sep_cache)
             if single_at:
-                next_at = _cached_find(low, single_at, open_end, at_cache)
-                if next_at >= end:
-                    next_at = -1
+                if next_at_pos < open_end:
+                    next_at_pos = low_find(single_at, open_end)
+                    if next_at_pos == -1:
+                        break
+                next_at = next_at_pos if next_at_pos < end else -1
             else:
                 next_at = -1
                 for nd in at_needles:
@@ -864,23 +900,26 @@ def _redact_uri_credentials(text: str) -> str:
                     if aidx != -1 and aidx < end and (next_at == -1 or aidx < next_at):
                         next_at = aidx
             if next_at != -1:
-                last_at = (
-                    low.rfind(single_at, next_at, end)
-                    if single_at
-                    else _has_any_in_range(low, open_end, end, at_needles)
-                )
+                if single_at:
+                    last_at = (
+                        next_at
+                        if next_at + len(single_at) >= end
+                        else low.rfind(single_at, next_at, end)
+                    )
+                else:
+                    last_at = _has_any_in_range(low, open_end, end, at_needles)
                 userinfo = text[open_end:last_at]
                 user_low = low[open_end:last_at]
-                has_colon = False
-                for cnd in colon_needles:
-                    if cnd in user_low:
-                        has_colon = True
-                        break
-                has_slash = False
-                for snd in slash_needles:
-                    if snd in user_low:
-                        has_slash = True
-                        break
+                has_colon = (
+                    single_colon in user_low
+                    if single_colon
+                    else any(cnd in user_low for cnd in colon_needles)
+                )
+                has_slash = (
+                    single_slash in user_low
+                    if single_slash
+                    else any(snd in user_low for snd in slash_needles)
+                )
                 should_redact = has_colon or not has_slash
                 if should_redact and not has_colon and not is_proto_rel and user_low == "git" and _scheme_is_ssh(low, idx):
                     should_redact = False
@@ -995,6 +1034,91 @@ def _scan_smug_at_end(
     return last_at, j
 
 
+def _skip_smug_ws_back(low: str, j: int, floor: int) -> int:
+    while j > floor:
+        ch = low[j - 1]
+        if ch in (" ", "\t"):
+            j -= 1
+        elif j - 3 >= floor and low[j - 3:j] in ("%20", "%09"):
+            j -= 3
+        else:
+            break
+    return j
+
+
+def _find_smug_rev_tok_start(low: str, ws_start: int, floor: int) -> int:
+    j = ws_start
+    stop_chars = _SMUG_REV_TOK_STOP_CHARS
+    while j > floor and low[j - 1] not in stop_chars:
+        j -= 1
+    raw_start = j
+    if low.find("%", raw_start, ws_start) == -1:
+        return raw_start
+    pct_end = ws_start
+    while True:
+        p = low.rfind("%", raw_start, pct_end)
+        if p == -1:
+            return raw_start
+        if p + 5 <= ws_start and low[p:p + 5] in _SMUG_REV_PCT2_DELIMS:
+            return p + 5
+        if p + 3 <= ws_start and low[p:p + 3] in _SMUG_REV_PCT1_DELIMS:
+            return p + 3
+        pct_end = p
+
+
+def _redact_smuggled_rev_red_at(text: str, low: str, at_needles: tuple[str, ...]) -> tuple[str, bool]:
+    """Redact `<opener><ws><tok><ws>[REDACTED]@` (raw and pct1/pct2) in strict O(N)."""
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    scan_pos = 0
+    min_scan = 0
+    at_cache: dict[str, int] = {}
+    hard_stop_ref = [-1]
+    tok_stop_ref = [-1]
+    changed = False
+    low_find = low.find
+    while scan_pos < n:
+        ridx = low_find("[redacted]", scan_pos)
+        if ridx == -1:
+            break
+        red_start = ridx
+        red_end = ridx + 10
+        if ridx > 0 and low[ridx - 1] == "[" and ridx + 10 < n and low[ridx + 10] == "]":
+            red_start = ridx - 1
+            red_end = ridx + 11
+        if red_start <= min_scan or low[red_start - 1] not in (" ", "\t", "0", "9"):
+            scan_pos = red_end
+            continue
+        if not low.startswith(at_needles, red_end):
+            scan_pos = red_end
+            continue
+        ws_start = _skip_smug_ws_back(low, red_start, min_scan)
+        if ws_start == red_start:
+            scan_pos = red_end
+            continue
+        tok_start = _find_smug_rev_tok_start(low, ws_start, min_scan)
+        if tok_start < ws_start:
+            opener_end = _skip_smug_ws_back(low, tok_start, min_scan)
+            if low.endswith(_SMUG_REV_OPENERS, min_scan, opener_end):
+                limit = _next_smug_hard_stop(low, red_end, hard_stop_ref)
+                at_pos, _ = _scan_smug_at_end(low, red_end, limit, at_needles, at_cache, tok_stop_ref)
+                if at_pos != -1:
+                    out.append(text[pos:tok_start])
+                    out.append("[REDACTED]")
+                    pos = at_pos
+                    changed = True
+                    scan_pos = max(red_end, at_pos)
+                    min_scan = scan_pos
+                    continue
+        min_scan = red_end
+        scan_pos = red_end
+    if not changed:
+        return text, False
+    out.append(text[pos:])
+    return "".join(out), True
+
+
 def _redact_smuggled_uri_redacted(text: str, low: str | None = None) -> str:
     """Close `[REDACTED]` double-slash and spaced smuggling around URI authorities in O(N)."""
     if low is None:
@@ -1011,6 +1135,19 @@ def _redact_smuggled_uri_redacted(text: str, low: str | None = None) -> str:
         else "//" in low
     )
     if has_opener:
+        has_rev_red_at = (
+            "[redacted]" in low
+            and any(
+                nd in low for nd in (
+                    "[redacted]@", "[redacted]%40", "[redacted]%2540",
+                    "[[redacted]]@", "[[redacted]]%40", "[[redacted]]%2540",
+                )
+            )
+        )
+        if has_rev_red_at:
+            text, rev_changed = _redact_smuggled_rev_red_at(text, low, at_needles)
+            if rev_changed:
+                low = text.lower()
         out: list[str] = []
         pos = 0
         at_cache: dict[str, int] = {}
@@ -1034,37 +1171,6 @@ def _redact_smuggled_uri_redacted(text: str, low: str | None = None) -> str:
             out.append(text[pos:])
             text = "".join(out)
             low = text.lower()
-        has_rev_red_at = any(
-            nd in low for nd in (
-                "[redacted]@", "[redacted]%40", "[redacted]%2540",
-                "[[redacted]]@", "[[redacted]]%40", "[[redacted]]%2540",
-            )
-        )
-        if has_rev_red_at:
-            out = []
-            pos = 0
-            at_cache = {}
-            hard_stop_ref = [-1]
-            tok_stop_ref = [-1]
-            changed = False
-            for m in _SMUG_REV_RED_AT_RE.finditer(low):
-                if m.start() < pos:
-                    continue
-                if "%2f" in m.group("tok"):
-                    continue
-                ws_end = m.start("tok")
-                red_end = m.end("red")
-                limit = _next_smug_hard_stop(low, red_end, hard_stop_ref)
-                at_pos, _ = _scan_smug_at_end(low, red_end, limit, at_needles, at_cache, tok_stop_ref)
-                if at_pos != -1:
-                    out.append(text[pos:ws_end])
-                    out.append("[REDACTED]")
-                    pos = at_pos
-                    changed = True
-            if changed:
-                out.append(text[pos:])
-                text = "".join(out)
-                low = text.lower()
     # Pattern B: `[REDACTED]//secret@host` or `[REDACTED]/secret@host` (also `[[REDACTED]]`).
     if any(nd in low for nd in ("redacted]/", "redacted]%2f", "redacted]%252f", "redacted]]/", "redacted]]%2f", "redacted]]%252f")):
         n = len(text)
@@ -1238,6 +1344,13 @@ def _redact_kv_and_flags(text: str) -> str:
             if not val or val == "[REDACTED]":
                 continue
             if sep != "=" and val.startswith("--") and len(val) > 2 and val[2].isalpha():
+                continue
+            if (
+                m.group("f").lower() == "--user"
+                and val.isascii()
+                and val.isdigit()
+                and (val == "0" or (not val.startswith("0") and len(val) <= 4))
+            ):
                 continue
             out.append(text[pos:vs] + "[REDACTED]")
             pos = ve

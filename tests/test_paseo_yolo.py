@@ -587,12 +587,53 @@ def test_sanitizer_redacts_all_vectors_and_is_idempotent():
         ("uri_q_hmac_pct", _join("https://example.com/?next=%2fwh%3fhmac%3d", s1, "%26ok%3d1"), [s1]),
         ("uri_q_hmac_pct2", _join("https://example.com/?next=%252fwh%253fhmac%253d", s1, "%2526ok%253d1"), [s1]),
         ("uri_q_x_hub_sig_256", _join("https://example.com/wh?x-hub-signature-256=", s1, "&ok=1"), [s1]),
+        ("hdr_api_key_sp", _join("API ", "Key: ", s1), [s1]),
+        ("hdr_api_key_sp_lc", _join("api ", "key: ", s1), [s1]),
+        ("hdr_api_key_sp_json", _join('{"API ', 'Key": "', s1, '"}'), [s1]),
+        ("hdr_api_key_sp_json_esc", _join('{\\"API ', 'Key\\": \\"', s1, '\\"}'), [s1]),
+        ("hdr_api_key_sp_curl", _join("cu", "rl ", "-H ", "'API ", "Key: ", s1, "' https://example.com"), [s1]),
+        ("discord_p1_26_m", _join("M", "A" * 25, ".", "B" * 6, ".", "C" * 27), ["A" * 25, "C" * 27]),
+        ("discord_p1_26_o", _join("O", "A" * 25, ".", "B" * 6, ".", "C" * 27), ["A" * 25, "C" * 27]),
+        ("discord_p1_19_m", _join("M", "A" * 18, ".", "B" * 6, ".", "C" * 32), ["A" * 18, "C" * 32]),
+        ("discord_p1_19_o", _join("O", "A" * 18, ".", "B" * 6, ".", "C" * 32), ["A" * 18, "C" * 32]),
+        ("rev_smug_pct1", _join("https%3a%2f%2f", s1, "%20[REDACTED]%40example.com"), [s1]),
+        ("rev_smug_pct2", _join("https%253a%252f%252f", s1, "%20[REDACTED]%2540example.com"), [s1]),
+        ("rev_smug_proto_pct2", _join("%252f%252f", s1, "%20[REDACTED]%2540example.com"), [s1]),
+        ("rev_smug_chained", _join("https://", s1, " [REDACTED]@//", s2, " [REDACTED]@example.com"), [s1, s2]),
+        ("cli_user_pw_like", _join("cu", "rl ", "--", "user ", "0:", s1, " https://example.com"), [s1]),
+        ("cli_user_long_digits", _join("cmd ", "--", "user ", "123456"), ["123456"]),
+        ("cli_user_leading_zero", _join("cmd ", "--", "user ", "0000"), ["0000"]),
+        ("cli_password_zero", _join("cmd ", "--", "password ", "0"), ["password 0"]),
     ]
     for name, inp, forbidden in cases:
         out = y._sanitize_diag(inp)
         for token in forbidden:
             assert token not in out, f"leak in {name}: {out!r}"
         assert y._sanitize_diag(out) == out, f"non-idempotent {name}: {out!r}"
+
+
+def test_sanitizer_direct_smuggled_rev_red_at():
+    s1 = _join("SYNTH", "SECRET", "VAL", "987654")
+    s2 = _join("OTH", "ER", "TOK", "432109")
+    direct = [
+        (_join("//", s1, " [REDACTED]@example.com"), "//[REDACTED]@example.com"),
+        (_join("// ", s1, " [REDACTED]@example.com"), "// [REDACTED]@example.com"),
+        (_join("//", s1, "\t[REDACTED]@example.com"), "//[REDACTED]@example.com"),
+        (_join("//", s1, " [[REDACTED]]@example.com"), "//[REDACTED]@example.com"),
+        (_join("https%3a%2f%2f", s1, "%20[REDACTED]%40example.com"), "https%3a%2f%2f[REDACTED]%40example.com"),
+        (_join("https%3a%2f%2f%20", s1, "%20[REDACTED]%40example.com"), "https%3a%2f%2f%20[REDACTED]%40example.com"),
+        (_join("https%253a%252f%252f", s1, "%20[REDACTED]%2540example.com"), "https%253a%252f%252f[REDACTED]%2540example.com"),
+        (_join("%2f%2f", s1, "%20[REDACTED]%40example.com"), "%2f%2f[REDACTED]%40example.com"),
+        (_join("%252f%252f", s1, "%20[REDACTED]%2540example.com"), "%252f%252f[REDACTED]%2540example.com"),
+        (_join("https://", s1, " [REDACTED]@//", s2, " [REDACTED]@example.com"), "https://[REDACTED]@example.com"),
+        (_join("https://", s1, " [REDACTED]@[REDACTED]@example.com"), "https://[REDACTED]@example.com"),
+        (_join("https://example.com/", s1, " [REDACTED]@example.com"), _join("https://example.com/", s1, " [REDACTED]@example.com")),
+        (_join("//a%2f", s1, " [REDACTED]@example.com"), _join("//a%2f", s1, " [REDACTED]@example.com")),
+    ]
+    for inp, expected in direct:
+        out = y._redact_smuggled_uri_redacted(inp)
+        assert out == expected, f"mismatch for {inp!r}: {out!r} != {expected!r}"
+        assert y._redact_smuggled_uri_redacted(out) == out, f"non-idempotent: {out!r}"
 
 
 def test_sanitizer_preserves_benign_text():
@@ -609,6 +650,8 @@ def test_sanitizer_preserves_benign_text():
         "--mode plan --provider claude --timeout=60 --page=3",
         "python -u script.py",
         "curl --user-agent Mozilla/5.0 https://example.com",
+        "adb --user 0 shell id",
+        "adb --user 10 shell id",
         "tool -u https://example.com",
         "https://[REDACTED]@example.com ok alice@example.com",
         "https://[REDACTED] ok=1 alice@example.com",
@@ -633,10 +676,29 @@ def test_sanitizer_linear_time_stress_under_80ms():
     stress = [
         ("https_bare_at_50k", "https://" + "a" * 50_000 + "@"),
         ("https_bare_at_rep_50k", "https://a@" * 5_000),
+        ("https_bare_at_rep_100k", "https://a@" * 10_000),
+        ("https_bare_at_empty_50k", "https://@" * 5_555),
+        ("https_bare_at_empty_100k", "https://@" * 11_111),
         ("enc_https_bare_at_50k", "https%3a%2f%2f" + "a" * 50_000 + "%40"),
+        ("enc_https_bare_at_100k", "https%3a%2f%2f" + "a" * 100_000 + "%40"),
+        ("enc_https_bare_at_red_50k", "https%3A%2F%2F[REDACTED]%40" * 1_852),
+        ("enc_https_bare_at_red_100k", "https%3A%2F%2F[REDACTED]%40" * 3_704),
+        ("enc_https_bare_at_rep_a_50k", "https%3A%2F%2Fa%40" * 2_777),
+        ("enc_https_bare_at_rep_a_100k", "https%3A%2F%2Fa%40" * 5_555),
+        ("enc_https_bare_at_mix_50k", ("https%3A%2F%2Fa" * 3_333) + "%40"),
+        ("enc_https_bare_at_mix_100k", ("https%3A%2F%2Fa" * 6_666) + "%40"),
+        ("enc_https_bare_at_sp_50k", "https%3A%2F%2F%20[REDACTED]%40" * 1_500),
+        ("enc_https_rev_rep_50k", "https%3a%2f%2fa%20[REDACTED]%40" * 1_800),
+        ("enc_https_rev_rep_100k", "https%3a%2f%2fa%20[REDACTED]%40" * 3_600),
+        ("enc_https_bare_at_no_ws_50k", "https%3a%2f%2f" * 3_000 + "%40"),
+        ("enc_https_bare_at_no_ws_100k", "https%3a%2f%2f" * 6_000 + "%40"),
         ("enc2_https_bare_at_50k", "https%253a%252f%252f" + "a" * 50_000 + "%2540"),
+        ("enc2_https_bare_at_100k", "https%253a%252f%252f" + "a" * 100_000 + "%2540"),
+        ("enc2_https_bare_at_red_50k", "https%253A%252F%252F[REDACTED]%2540" * 1_500),
+        ("enc2_https_bare_at_red_100k", "https%253A%252F%252F[REDACTED]%2540" * 3_000),
         ("https_ats_up_8k", "https://" + "a:b@" * 2_000),
         ("https_ats_up_4k", "https://u:p@" * 4_000),
+        ("https_ats_up_8k_rep", "https://u:p@" * 8_000),
         ("auth_red_2700", "Authorization: " + "[REDACTED]" * 270),
         ("token_eq_x5000", "token=" * 5_000),
         ("50k_pem_hdr", _join("-----BEG", "IN PRI", "VATE K", "EY-----") + "A" * 50_000),
@@ -664,3 +726,18 @@ def test_sanitizer_linear_time_stress_under_80ms():
         _ = y._sanitize_diag(payload, limit=500_000)
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.08, f"{name} took {elapsed:.4f}s"
+
+    # Confirm linear scaling (not quadratic) on repeated encoded opener+[REDACTED]%40.
+    def _best(payload: str) -> float:
+        times = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            y._sanitize_diag(payload, limit=500_000)
+            times.append(time.perf_counter() - t0)
+        return min(times)
+
+    t1 = _best("https%3A%2F%2F[REDACTED]%40" * 1_852)
+    t2 = _best("https%3A%2F%2F[REDACTED]%40" * 3_704)
+    assert t1 < 0.08 and t2 < 0.08 and t2 < t1 * 3.0, (
+        f"non-linear enc_https_bare_at scaling: t1={t1:.4f}s t2={t2:.4f}s"
+    )
