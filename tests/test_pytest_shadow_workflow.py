@@ -460,6 +460,33 @@ class ValidationAndKeyboardInterruptTests(unittest.TestCase):
             self.assertEqual(json.loads((fake_stage / "exit.json").read_text(encoding="utf-8")), {"pytest_exit": 0})
             self.assertEqual((fake_stage / "exit.json").stat().st_mode & 0o777, 0o600)
 
+    def test_live_head_disables_hooks_and_fsmonitor(self):
+        fake_sha = "a" * 40
+        captured = []
+
+        def fake_run(argv, **kwargs):
+            captured.append(list(argv))
+            return subprocess.CompletedProcess(args=list(argv), returncode=0, stdout=fake_sha + "\n", stderr="")
+
+        with patch.object(workflow, "_run_command", side_effect=fake_run):
+            self.assertEqual(workflow.live_head(), fake_sha)
+        self.assertEqual(
+            captured,
+            [[
+                "git",
+                "--no-replace-objects",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.fsmonitorHook=",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "rev-parse",
+                "--verify",
+                "HEAD",
+            ]],
+        )
+
 
 class DiagnosticSanitizerTests(unittest.TestCase):
     def test_redacts_all_secret_classes_and_is_idempotent(self):
@@ -543,6 +570,56 @@ class DiagnosticSanitizerTests(unittest.TestCase):
             ("at_slash_bare_raw_pct", _join(sec, "%40%2f"), [sec]),
             ("dbl_bracket_digest", _join("Di", "gest [", red, "] ", sec), [sec]),
             ("dbl_bracket_digest_only", _join("Di", "gest [", red, "]"), []),
+            ("age_41_total", _join("AGE-", "SEC", "RET-", "KEY-", "1", "Q" * 25), ["Q" * 16]),
+            ("age_41_body", _join("AGE-", "SEC", "RET-", "KEY-", "1", "Q" * 41), ["Q" * 16]),
+            ("age_59_body", _join("AGE-", "SEC", "RET-", "KEY-", "1", "Q" * 59), ["Q" * 16]),
+            ("age_lower", _join("age-", "sec", "ret-", "key-", "1", "q" * 41), ["q" * 16]),
+            ("discord_rel", _join("/api/web", "hooks/1234567890/", sec), [sec, "1234567890"]),
+            ("discord_rel_v9", _join("/api/v9/web", "hooks/1234567890/", sec), [sec, "1234567890"]),
+            ("discord_rel_short", _join("/api/web", "hooks/12/", "AbCd12"), ["AbCd12", "12"]),
+            ("discord_rel_pct", _join("%2Fapi%2Fv9%2Fweb", "hooks%2F123456%2F", sec), [sec, "123456"]),
+            ("ppk_esc_partial_hdrless", _join("Public-", "Lines: 1\\rAAAAC3Nza\\rPrivate-", "Lines: 1\\r", sec), [sec]),
+            ("ppk_esc_partial_before", _join('{"k":"Encryption: none\\rComment: ', sec, "\\rPublic-", "Lines: 1\\rAAAAC3Nza\\rPrivate-", "Lines: 1\\r", sec2, '"}'), [sec, sec2]),
+            ("ppk_esc_v2_n_bad_tail", _join("Public-", "Lines: 1\\nAAAAC3Nza\\nPrivate-", "Lines: 1\\n", sec, "\\nnot-a-mac"), [sec, "not-a-mac"]),
+            ("ppk_esc_v2_n_bad_mac", _join("Public-", "Lines: 1\\nAAAAC3Nza\\nPrivate-", "Lines: 1\\n", sec, "\\nPrivate-", "MAC: zzz!bad"), [sec, "zzz"]),
+            ("ppk_esc_v3_r_only", _join("Private-", "Lines: 1\\r", sec), [sec]),
+            ("ppk_esc_v3_r_only_mac", _join("AAAA", sec, "\\rPrivate-", "MAC: deadbeef0123"), [sec, "deadbeef0123"]),
+            ("ppk_esc_v3_r_only_hash", _join('{"ppk":"AAAA', sec, "\\rPrivate-", 'Hash: cafe0123"}'), [sec, "cafe0123"]),
+            ("red_smug_at_sp_sl", _join("https", "://", red, "@ /", sec), [sec]),
+            ("red_smug_sp_sl_at", _join("https", "://", red, " /@", sec), [sec]),
+            ("red_smug_pct_sl_at", _join("https", "://", red, "%2f@", sec), [sec]),
+            ("red_smug_sl_at_sl", _join("https", "://", red, "/@/", sec), [sec]),
+            ("red_smug_kv_at_sl", _join("to", "ken=", red, "@/", sec), [sec]),
+            ("red_smug_kv_sl_at_sl", _join("to", "ken=", red, "/@/", sec), [sec]),
+            ("slash_only_pw_dbl_sp", _join("alice", ":// @example.com"), ["alice"]),
+            ("slash_only_pw_sp_sl_sp", _join("alice", ": / @example.com"), ["alice"]),
+            ("slash_only_pw_col_sp_col", _join(sec, ": :/@"), [sec]),
+            ("slash_only_pw_sl_sp_col", _join(sec, ":/ :@"), [sec]),
+            ("slash_only_pw_sl_sec", _join("alice", ":/ ", sec, "@host"), ["alice", sec]),
+            ("slash_only_pw_dbl_sec", _join("alice", ":// ", sec, "@host"), ["alice", sec]),
+            ("at_slash_uri_sp", _join("https", "://@ /", sec), [sec]),
+            ("at_slash_uri_empty_u", _join("https", "://@", sec, "/"), [sec]),
+            ("at_slash_uri_mid_sl", _join("https", "://", sec, "/@/"), [sec]),
+            ("at_slash_uri_path", _join("https", "://example.com/a/", sec, "@/"), [sec]),
+            ("at_slash_pct_sp", _join("https", "%3a%2f%2f%40%20%2f", sec), [sec]),
+            ("at_slash_pct_mid_sl", _join("https", "%3a%2f%2f", sec, "%2f%40%2f"), [sec]),
+            ("at_slash_raw_sp_before", _join(sec, " @/"), [sec]),
+            ("at_slash_raw_sp_between", _join(sec, "@ /"), [sec]),
+            ("at_slash_raw_lead_sp", _join("@ /", sec), [sec]),
+            ("at_slash_raw_lead_sl", _join("/", sec, "@/"), [sec]),
+            ("at_slash_raw_lead_pct", _join("%2f", sec, "%40%2f"), [sec]),
+            ("at_slash_raw_sp_pct", _join(sec, " %40%2f"), [sec]),
+            ("red_at_sp_after", _join(red, "@ ", sec), [sec]),
+            ("red_at_sp_pct", _join(red, " %40", sec), [sec]),
+            ("red_at_pct_sp", _join(red, "%40 ", sec), [sec]),
+            ("red_at_eof_sp", _join(red, " ", sec, " @"), [sec]),
+            ("red_pre_at", _join(sec, "@", red), [sec]),
+            ("red_pre_at_kv", _join("to", "ken=", sec, "@", red), [sec]),
+            ("red_pre_at_uri", _join("https", "://alice@", red), ["alice"]),
+            ("https_sp_at_col_sp", _join("https", "://alice: ", sec, "@example.com"), ["alice", sec]),
+            ("https_sp_at_sp_col_sp", _join("https", "://alice : ", sec, "@example.com"), ["alice", sec]),
+            ("https_sp_at_user_sp", _join("https", "://alice ", sec, "@example.com"), ["alice", sec]),
+            ("https_sp_at_empty_col", _join("https", "://: ", sec, "@example.com"), [sec]),
         ]
         for name, inp, forbidden in cases:
             with self.subTest(case=name):
@@ -552,8 +629,29 @@ class DiagnosticSanitizerTests(unittest.TestCase):
                     self.assertNotIn(bad, once)
                 self.assertEqual(once, twice)
                 self.assertNotIn("]]", once)
+        for name, inp, expected in (
+            ("trail_brack_red", _join("[cu", "rl -u ", red, "]"), _join("[cu", "rl -u ", red, "]")),
+            ("trail_brack_u_red", _join("[cu", "rl -u u:", red, "]"), _join("[cu", "rl -u ", red, "]")),
+            ("trail_brack_u_sec", _join("[cu", "rl -u alice:", sec, "]"), _join("[cu", "rl -u ", red, "]")),
+            ("trail_brack_flag", _join("[--to", "ken ", red, "]"), _join("[--to", "ken ", red, "]")),
+            ("trail_brack_bearer", _join("[Bea", "rer ", red, "]"), _join("[Bea", "rer ", red, "]")),
+            ("trail_brack_digest", _join("[Di", "gest ", red, "]"), _join("[Di", "gest ", red, "]")),
+        ):
+            with self.subTest(case=name):
+                once = workflow.sanitize_diagnostic(inp, max_len=None)
+                twice = workflow.sanitize_diagnostic(once, max_len=None)
+                self.assertEqual(once, expected)
+                self.assertEqual(once, twice)
         self.assertIn("MIIE", workflow.sanitize_diagnostic(_join("key=", "MIIE", "AAAA", "A" * 71), max_len=None))
         self.assertNotIn("MIIE", workflow.sanitize_diagnostic(_join("key=", "MIIE", "AAAA", "A" * 72), max_len=None))
+        self.assertEqual(
+            workflow.sanitize_diagnostic(_join("header is Private-", "MAC: deadbeef0123"), max_len=None),
+            "header is " + red,
+        )
+        self.assertEqual(
+            workflow.sanitize_diagnostic(_join("status: ok\nAAAA", sec, "\nPrivate-", "MAC: deadbeef0123"), max_len=None),
+            "status: ok\n" + red,
+        )
 
     def test_strips_ansi_osc_csi_bidi_controls_surrogates_and_preserves_prose(self):
         red = _join("[", "RED", "ACTED", "]")
@@ -575,12 +673,15 @@ class DiagnosticSanitizerTests(unittest.TestCase):
         preserved = (
             _join("Bea", "rer authentication is required for this endpoint"),
             _join("tok", "en expired, please re-authenticate"),
+            _join("the tok", "en count is 42 items"),
             _join("Di", "gest authentication failed with exit_code=1"),
             "https://example.com/docs/@alice/guide?page=2",
             "https://example.com:8443/@alice/post",
             "contact alice@example.com for details",
+            "error: alice@example.com",
             "email:alice@example.com",
             "python -u app.py && sort -u items.txt",
+            "git push -u origin main",
             "git@github.com:org/repo.git",
             '{"a":["' + red + '"]}',
             _join("X-Auth-", "Tok", "en is missing"),
@@ -588,6 +689,9 @@ class DiagnosticSanitizerTests(unittest.TestCase):
             _join("the tok", "en / key is missing"),
             _join("tok", "en=", red, " --verbose"),
             _join("my-tok", "en=keep"),
+            _join("https", "://", red, "@example.com/p"),
+            _join("https", "://", red, "@db/p"),
+            _join(red, "@db"),
         )
         for text in preserved:
             with self.subTest(text=text):
@@ -622,6 +726,11 @@ class DiagnosticSanitizerTests(unittest.TestCase):
             ("der_m_run", "M" * 50_000),
             ("der_eq_chunks", ("M" * 60 + "=") * 800),
             ("sl_red_space", "/ " + (red + " ") * 4_500),
+            ("ppk_mac_rep", _join("Private-", "MAC: ") * 3_500),
+            ("ppk_b64_mac", "A" * 50_000 + _join("\nPrivate-", "MAC: a")),
+            ("at_ws_50k", "@" * 20_000 + " " * 20_000),
+            ("wh_rel_50k", _join("/api/v9/web", "hooks/") * 2_900),
+            ("age_rep_50k", "age-1 " * 8_333),
         )
         for name, data in payloads:
             with self.subTest(payload=name):
