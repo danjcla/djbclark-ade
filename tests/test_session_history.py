@@ -168,6 +168,39 @@ def test_symlink_and_fifo_targets_rejected(tmp_path):
             assert history.main(["--update-only"]) == 2
             assert time.monotonic() - t0 < 2.0
 
+    # Hardlinked DB file, sidecar file, and Claude private index rejected (st_nlink != 1).
+    hl_dir = tmp_path / "hardlink_db"
+    hl_dir.mkdir(mode=0o700)
+    hl_db = hl_dir / "history.v2.sqlite"
+    os.link(real_db, hl_db)
+    try:
+        with mock.patch.dict(os.environ, {"SESSION_INDEX_DIR": str(hl_dir)}, clear=False):
+            assert history.main(["needle"]) == 2
+            assert history.main(["--status"]) == 2
+            assert history.main(["--update-only"]) == 2
+        hl_db.chmod(0o600)
+        dir_fd = os.open(hl_dir, history._DIR_OPEN_FLAGS)
+        try:
+            with pytest.raises(PermissionError):
+                history.require_private_index_files(dir_fd, "history.v2.sqlite", os.geteuid())
+        finally:
+            os.close(dir_fd)
+    finally:
+        hl_db.unlink()
+    assert real_db.read_bytes() == original
+
+    hl_wal_dir = tmp_path / "hardlink_wal"
+    hl_wal_dir.mkdir()
+    hl_wal_db = _make_db(hl_wal_dir / "history.v2.sqlite")
+    hl_wal_db.close()
+    wal_outside = tmp_path / "outside_hl.wal"
+    wal_outside.write_bytes(b"outside-hl")
+    os.link(wal_outside, hl_wal_dir / "history.v2.sqlite-wal")
+    with mock.patch.dict(os.environ, {"SESSION_INDEX_DIR": str(hl_wal_dir)}, clear=False):
+        assert history.main(["needle"]) == 2
+        assert history.main(["--update-only"]) == 2
+    assert wal_outside.read_bytes() == b"outside-hl"
+
 
 def test_update_only_creates_private_dir_and_db_with_safe_flags(tmp_path):
     idx = tmp_path / "nested" / "index"
@@ -222,6 +255,14 @@ def test_read_regular_utf8_bounded_and_load_reader_guards(tmp_path):
     sym.symlink_to(src)
     with pytest.raises(OSError):
         history._read_regular_utf8_bounded(tmp_path, "sym.py", max_bytes=64)
+
+    hl_mod = tmp_path / "hl_mod.py"
+    os.link(src, hl_mod)
+    try:
+        with pytest.raises(OSError):
+            history._read_regular_utf8_bounded(tmp_path, "hl_mod.py", max_bytes=64)
+    finally:
+        hl_mod.unlink()
 
     with pytest.raises(ValueError):
         history._read_regular_utf8_bounded(tmp_path, "../mod.py", max_bytes=64)
@@ -419,6 +460,100 @@ def test_sanitizer_redaction_and_idempotency():
         (disc_mfa, "[REDACTED]"),
         (tg_url, "https://api.telegram.org/bot[REDACTED]/getMe"),
         (jwt, "[REDACTED]"),
+        # DER after '=', PuTTY PPK, yaml api_token, matrix jsessionid, --oauth2-bearer=
+        (_join("key=", "MIIE", "vQIBADANBgkq", "hkiG9w0BAQEF", "AASCBKcw"), "key=[REDACTED]"),
+        (_join("der=", "3082", "020100", "aabbccdd" * 8), "der=[REDACTED]"),
+        (
+            _join(
+                "PuTTY-User-", "Key-File-2: ssh-rsa\n",
+                "Encryption: none\n",
+                "Comment: demo\n",
+                "Public-Lines: 1\n",
+                "AAAAB3NzaC1yc2E\n",
+                "Private-Lines: 1\n",
+                sec, "\n",
+                "Private-MAC: ", "deadbeef", "0123456789\n",
+                "Next: ok",
+            ),
+            "[REDACTED]\nNext: ok",
+        ),
+        (
+            _join(
+                "PuTTY-User-", "Key-File-3: ssh-ed25519\n",
+                "Encryption: none\n",
+                "Private-Lines: 1\n",
+                sec, "\n",
+                "Private-MAC: ", "cafebabe", "0123456789",
+            ),
+            "[REDACTED]",
+        ),
+        (
+            _join(
+                "PuTTY-User-", "Key-File-2: ssh-rsa\n",
+                "Encryption: none\n",
+                "Private-Lines: 1\n",
+                sec,
+            ),
+            "[REDACTED]",
+        ),
+        (
+            _join(
+                '{"ppk":"', "PuTTY-User-", "Key-File-2: ssh-rsa\\n",
+                "Encryption: none\\n",
+                "Private-Lines: 1\\n",
+                sec, "\\n",
+                "Private-MAC: ", "deadbeef", '"}',
+            ),
+            '{"ppk":"[REDACTED]"}',
+        ),
+        (_join("Private-Lines: 1\n", sec, "\nPrivate-MAC: ", "deadbeef"), "[REDACTED]"),
+        (_join("api", "_token: ", sec), "api_token: [REDACTED]"),
+        (_join("api", "-token: ", sec), "api-token: [REDACTED]"),
+        (_join("api", "_token: |\n  ", sec, "\nok: 1"), "api_token: [REDACTED]\nok: 1"),
+        (_join("https://example.com/app;", "jsession", "id=", sec, "?a=1"), "https://example.com/app;jsessionid=[REDACTED]?a=1"),
+        (_join("https://example.com/app;", "JSESSION", "ID=", sec, ";x=1"), "https://example.com/app;JSESSIONID=[REDACTED];x=1"),
+        (_join("https://example.com/app%3B", "jsession", "id%3D", sec, "%3Fa%3D1"), "https://example.com/app%3Bjsessionid%3D[REDACTED]%3Fa%3D1"),
+        (_join("https://example.com/app;", "jsession", "id=", sec, "/next"), "https://example.com/app;jsessionid=[REDACTED]/next"),
+        (_join("cu", "rl ", "--oauth2", "-bearer=", sec), "curl --oauth2-bearer=[REDACTED]"),
+        (_join("cu", "rl ", "--oauth2", "-bearer ", sec), "curl --oauth2-bearer [REDACTED]"),
+        (_join("cu", "rl ", "--oauth2", '-bearer="', sec, '"'), 'curl --oauth2-bearer="[REDACTED]"'),
+        (_join("url=https://example.com/auth?", "otp=", sec), "url=https://example.com/auth?otp=[REDACTED]"),
+        (_join("redirect=https://example.com/cb?", "api_key=", sec), "redirect=https://example.com/cb?api_key=[REDACTED]"),
+        (_join("https://ptb.discord.com/api/", "v10/webhooks/123456/", sec), "https://ptb.discord.com/api/v10/webhooks/[REDACTED]"),
+        # [REDACTED] slash/space/double-slash & slash-only/@-slash smuggling
+        (_join("https://[REDACTED]@/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://[REDACTED]/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://[REDACTED]:/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("[REDACTED]@/", sec, "@example.com"), "[REDACTED]@example.com"),
+        (_join("https://[REDACTED]%40%2F", sec, "%40example.com/a"), "https://[REDACTED]%40example.com/a"),
+        (_join("token=", "[REDACTED] ", sec), "token=[REDACTED]"),
+        (_join("Bea", "rer [REDACTED] ", sec), "Bea" + "rer [REDACTED]"),
+        (_join("--tok", "en [REDACTED] ", sec), "--token [REDACTED]"),
+        (_join("https://[REDACTED] ", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://[REDACTED]%20", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("// [REDACTED] ", sec, "@example.com/a"), "//[REDACTED]@example.com/a"),
+        (_join("// [REDACTED]", sec, "@example.com/a"), "//[REDACTED]@example.com/a"),
+        (_join("Bea", "rer // [REDACTED] ", sec), "Bea" + "rer [REDACTED]"),
+        (_join("// [REDACTED] ", sec), "//[REDACTED]"),
+        (_join("//[REDACTED] ", sec, "@example.com/a"), "//[REDACTED]@example.com/a"),
+        (_join("Bea", "rer //[REDACTED] ", sec), "Bea" + "rer [REDACTED]"),
+        (_join("//[REDACTED] ", sec), "//[REDACTED]"),
+        (_join("token=", "// [REDACTED] ", sec), "token=[REDACTED]"),
+        (_join("url=", "// [REDACTED] ", sec, "@example.com/a"), "url=//[REDACTED]@example.com/a"),
+        (_join("token=", "//[REDACTED] ", sec), "token=[REDACTED]"),
+        (_join("url=", "//[REDACTED] ", sec, "@example.com/a"), "url=//[REDACTED]@example.com/a"),
+        (_join("token=", "[[REDACTED]] ", sec), "token=[REDACTED]"),
+        (_join("https://", sec, ":/@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://al", "ice:/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join(sec, ":/@example.com"), "[REDACTED]@example.com"),
+        (_join("https:///", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("al", "ice:/", sec, "@example.com"), "[REDACTED]@example.com"),
+        (_join("https://al", "ice@/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("https://al", "ice%40%2F", sec, "%40example.com/a"), "https://[REDACTED]%40example.com/a"),
+        (_join("al", "ice@/", sec, "@example.com"), "[REDACTED]@example.com"),
+        (_join("url=al", "ice@/", sec, "@example.com"), "url=[REDACTED]@example.com"),
+        (_join("cu", "rl -u ", "// [REDACTED] ", sec), "curl -u [REDACTED]"),
+        (_join("cu", "rl --us", "er //[REDACTED] ", sec), "curl --user [REDACTED]"),
     ]
     for raw, expected in cases:
         once = history._sanitize_diagnostic(raw)
@@ -433,6 +568,9 @@ def test_sanitizer_preserves_benign_strings():
         "ssh://git@github.com/org/repo.git",
         "https://example.com/path",
         "https://example.com/@alice/post",
+        "https://example.com:8080/@alice/post",
+        "https://example.com/users/alice@example.com/profile",
+        "file:///var/tmp/doc",
         "mailto:alice@example.com",
         "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "ghcr.io/org/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -440,6 +578,12 @@ def test_sanitizer_preserves_benign_strings():
         "python -u script.py",
         "adb --user 0",
         "[REDACTED]",
+        "error using Bearer [REDACTED] for call",
+        "got Basic [REDACTED] failure",
+        "token=[REDACTED] ok=1",
+        "// [REDACTED] failed",
+        "https://[REDACTED]@example.com/a",
+        "https://[REDACTED]/path",
     ]
     for text in benign:
         assert history._sanitize_diagnostic(text) == text
@@ -457,9 +601,12 @@ def test_sanitizer_adversarial_probes_are_linear_and_idempotent():
         "Basic*8k": _join("Ba", "sic ") * 8_000,
         "Basic_tight_8k": _join("Ba", "sic") * 8_000,
         "50k_json_esc": _join('{"api_key":"', '\\"' * 25_000, '"}'),
+        "50k_query": _join("https://example.com/p?", "a=1&" * 12_500),
+        "50k_cli_u": _join("cu", "rl -u ", "a" * 50_000),
         "enc_https_bare_at_50k": _join("https%3A%2F%2F", "a" * 50_000, "@"),
         "enc_https_bare_at_100k": _join("https%3A%2F%2F", "a" * 100_000, "@"),
         "enc2_https_bare_at_50k": _join("https%253A%252F%252F", "a" * 50_000, "%2540"),
+        "enc_https_bare_at_red_50k": _join("https%3A%2F%2F", "[REDACTED]" * 5_000, "@"),
         "https_ats_up_4k": _join("https://", "u:p@" * 4_000, "host"),
         "https_ats_up_8k": _join("https://", "u:p@" * 8_000, "host"),
         "http_ats_up_4k": _join("http://", "u:p@" * 4_000, "host"),
@@ -467,6 +614,13 @@ def test_sanitizer_adversarial_probes_are_linear_and_idempotent():
         "dbl_bracket_red": "[[REDACTED]]",
         "eq_dbl_open_50k": _join("token=", "[[" * 25_000),
         "eq_dbl_open_bare_50k": _join("=", "[[" * 25_000),
+        "colon_dbl_open_50k": _join("token: ", "[[" * 25_000),
+        "50k_eq": "=" * 50_000,
+        "50k_colon": ":" * 50_000,
+        "50k_red_smug": "[REDACTED] " * 5_000,
+        "50k_red_smug_slash": "//[REDACTED] " * 4_000,
+        "50k_at_slash": _join("https://", "a@/" * 16_000, "host"),
+        "50k_colon_slash": _join("https://", "a:/" * 16_000, "host"),
         "nested_uri_bomb": _join("https://", "u:p@" * 2_000, "https://", "a:b@" * 2_000, "host"),
     }
     # Warm up bytecode / imports before timing.
@@ -485,3 +639,4 @@ def test_sanitizer_adversarial_probes_are_linear_and_idempotent():
     assert history._sanitize_diagnostic(probes["http_ats_up_8k"]) == "http://[REDACTED]@host"
     assert history._sanitize_diagnostic(probes["enc_https_bare_at_50k"]) == "https%3A%2F%2F[REDACTED]@"
     assert history._sanitize_diagnostic(probes["enc2_https_bare_at_50k"]) == "https%253A%252F%252F[REDACTED]%2540"
+    assert history._sanitize_diagnostic(probes["enc_https_bare_at_red_50k"]) == "https%3A%2F%2F[REDACTED]@"
