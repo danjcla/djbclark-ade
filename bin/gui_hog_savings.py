@@ -99,13 +99,16 @@ def validate_path(value: object, *, label: str = "path") -> str:
 
 
 def validate_home_env() -> str | None:
-    """Validate HOME if set in os.environ (rejects StrSub and Cc/Cf/Cs/Zl/Zp characters)."""
+    """Validate HOME if set in os.environ (requires exact absolute str without Cc/Cf/Cs/Zl/Zp characters)."""
     if "HOME" not in os.environ:
         return None
     home = os.environ["HOME"]
     if type(home) is not str:
         raise ValueError("HOME must be an exact str")
-    return validate_path(home, label="HOME")
+    validated = validate_path(home, label="HOME")
+    if not os.path.isabs(validated):
+        raise ValueError("HOME must be an absolute path")
+    return validated
 
 
 def _validate_filename(name: object) -> str:
@@ -474,7 +477,7 @@ _SECRET_KEY_ALT = (
     rf"|password|passwd|pwd|passphrase"
     rf"|apikey|api{_EUS}key|api-key"
     rf"|credentials?|signature|sig"
-    rf"|token|secret|jwt|bearer|auth"
+    rf"|token|secret|jwt|bearer|auth|key"
     rf"|set{_ESEP}cookie|cookie"
     rf"|connect{_ESEP}sid|jsessionid|phpsessid|aspsessionid|session{_ESEP}id|sessionid|session|sid)"
 )
@@ -492,6 +495,11 @@ _PCT_ENCODED_SLASH_RE = re.compile(r"%(?:25)?2[fF]")
 _PCT_ENCODED_COLON_RE = re.compile(r"%(?:25)?3[aA]")
 _AUTH_SCHEME_TOK_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?P<scheme>Bearer|Basic)[ \t]+(?P<val>\[REDACTED\][^\s,;\"'<>]*|[^\s,;\"'<>]+)(?P<tail>(?:[ \t]+[^\s,;\"'<>:=]+)*)",
+    re.IGNORECASE,
+)
+_HAWK_PARAM_NAMES = frozenset({"id", "ts", "nonce", "mac", "ext", "hash", "dlg", "app", "payload"})
+_HAWK_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])Hawk[ \t]+(?:\[REDACTED\][ \t]*,[ \t]*)?(?=(?:id|ts|nonce|mac|ext|hash|dlg|app|payload)[ \t]*=)",
     re.IGNORECASE,
 )
 _SLACK_HOOK_RE = re.compile(
@@ -601,6 +609,18 @@ def _consume_redacted_trailing_brackets(s: str, p: int, keep_one_close: bool) ->
     return end
 
 
+def _is_next_kv_word(s: str, pos: int, n: int) -> bool:
+    wm = _KV_WORD_EQ_RE.match(s, pos)
+    if wm is None:
+        return False
+    word = wm.group(0).rstrip(" \t:=").casefold()
+    if word in _AUTH_PARAM_NAMES:
+        return False
+    if wm.group(0).endswith("=") and (wm.end() >= n or s[wm.end()] in " \t\r\n=,;}]"):
+        return False
+    return True
+
+
 def _redact_auth_headers(s: str) -> str:
     n = len(s)
     out: list[str] = []
@@ -628,7 +648,9 @@ def _redact_auth_headers(s: str) -> str:
         if p >= n:
             cursor = p
             break
+        keep_close = brackets.has_open(m.start())
         bs = _count_leading_backslashes(s, p)
+        stop_outer_quote = ""
         if p + bs < n and s[p + bs] in "\"'":
             quote = s[p + bs]
             opener_end = p + bs + 1
@@ -637,17 +659,49 @@ def _redact_auth_headers(s: str) -> str:
             out.append(_REDACTED)
             if after_close > _content_end:
                 out.append(s[_content_end:after_close])
-            cursor = after_close
-            continue
-        keep_close = brackets.has_open(m.start())
+            p = after_close
+            while p < n and s[p] in " \t":
+                p += 1
+            if p >= n or s[p] in ";{}" or (bs > 0 and s[p] == quote):
+                cursor = after_close
+                continue
+            if s[p] == ",":
+                q = p + 1
+                while q < n and s[q] in " \t":
+                    q += 1
+                im = _IDENT_RE.match(s, q)
+                if im is None:
+                    cursor = after_close
+                    continue
+                r = im.end()
+                while r < n and s[r] in " \t":
+                    r += 1
+                if r >= n or s[r] not in ":=" or im.group(0).casefold() not in _AUTH_PARAM_NAMES:
+                    cursor = after_close
+                    continue
+                out.append(s[after_close:q])
+                p = q
+            else:
+                if (keep_close and s[p] == "]") or _is_next_kv_word(s, p, n):
+                    cursor = after_close
+                    continue
+                out.append(s[after_close:p])
+            stop_outer_quote = quote if bs > 0 else ""
         val_start = p
         while p < n:
             if s.startswith(_REDACTED, p):
                 p = _consume_redacted_trailing_brackets(s, p, keep_close)
                 continue
             ch = s[p]
-            if ch in ";{}":
+            if ch in ";{}" or (stop_outer_quote and ch == stop_outer_quote):
                 break
+            if stop_outer_quote and ch == "\\":
+                run = _count_leading_backslashes(s, p)
+                if p + run < n and s[p + run] == stop_outer_quote:
+                    p += run + 1
+                    continue
+                p += run
+                continue
             if ch == "]":
                 if keep_close:
                     break
@@ -674,11 +728,8 @@ def _redact_auth_headers(s: str) -> str:
                 q = p + 1
                 while q < n and s[q] in " \t":
                     q += 1
-                wm = _KV_WORD_EQ_RE.match(s, q)
-                if wm is not None:
-                    word = wm.group(0).rstrip(" \t:=").casefold()
-                    if word not in _AUTH_PARAM_NAMES:
-                        break
+                if q >= n or s[q] in ";{}" or (stop_outer_quote and s[q] == stop_outer_quote) or _is_next_kv_word(s, q, n):
+                    break
                 p = q
                 continue
             p += 1
@@ -982,6 +1033,66 @@ def _redact_bearer_basic(s: str) -> str:
     return _AUTH_SCHEME_TOK_RE.sub(_repl, s)
 
 
+def _redact_hawk_tokens(s: str) -> str:
+    if "=" not in s or "hawk" not in s.lower():
+        return s
+    n = len(s)
+    out: list[str] = []
+    cursor = 0
+    brackets = _BracketTracker(s)
+    while cursor < n:
+        m = _HAWK_RE.search(s, cursor)
+        if m is None:
+            out.append(s[cursor:])
+            break
+        prefix_end = m.start() + 4
+        while prefix_end < m.end() and s[prefix_end] in " \t":
+            prefix_end += 1
+        out.append(s[cursor:prefix_end])
+        p = m.end()
+        keep_close = brackets.has_open(m.start())
+        while p < n:
+            im = _IDENT_RE.match(s, p)
+            if im is None or im.group(0).casefold() not in _HAWK_PARAM_NAMES:
+                break
+            q = im.end()
+            while q < n and s[q] in " \t":
+                q += 1
+            if q >= n or s[q] != "=":
+                break
+            p = q + 1
+            while p < n and s[p] in " \t":
+                p += 1
+            if p < n:
+                bs = _count_leading_backslashes(s, p)
+                if p + bs < n and s[p + bs] in "\"'":
+                    _, p = _scan_quoted_end(s, p + bs + 1, bs, s[p + bs])
+                else:
+                    while p < n and s[p] not in " \t\r\n,;}\"'":
+                        if s[p] == "]" and keep_close:
+                            break
+                        p += 1
+            q = p
+            while q < n and s[q] in " \t":
+                q += 1
+            if q < n and s[q] == ",":
+                r = q + 1
+                while r < n and s[r] in " \t":
+                    r += 1
+                nm = _IDENT_RE.match(s, r)
+                if nm is not None and nm.group(0).casefold() in _HAWK_PARAM_NAMES:
+                    u = nm.end()
+                    while u < n and s[u] in " \t":
+                        u += 1
+                    if u < n and s[u] == "=":
+                        p = r
+                        continue
+            break
+        out.append(_REDACTED)
+        cursor = p
+    return "".join(out)
+
+
 def _redact_slack_hooks(s: str) -> str:
     out: list[str] = []
     cursor = 0
@@ -1015,6 +1126,7 @@ def sanitize_diagnostic(text: object, limit: int | None = None) -> str:
     s = _strip_controls(raw)
     s = _PEM_RE.sub(_REDACTED, s)
     s = _redact_auth_headers(s)
+    s = _redact_hawk_tokens(s)
     s = _redact_scheme_url_userinfo(s)
     s = _redact_bare_userinfo(s)
     s = _redact_kv_entries(s)

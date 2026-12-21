@@ -635,6 +635,10 @@ def test_exact_type_numeric_and_path_home_validation(monkeypatch):
     monkeypatch.setattr(os, "environ", {"HOME": _SubStr("/tmp/ok")})
     with pytest.raises(ValueError):
         sv.validate_home_env()
+    for rel_home in ("relative/path", "./home", "../home", "~"):
+        monkeypatch.setattr(os, "environ", {"HOME": rel_home})
+        with pytest.raises(ValueError):
+            sv.validate_home_env()
     monkeypatch.undo()
     monkeypatch.setenv("HOME", "/tmp/clean-home")
     assert sv.validate_home_env() == "/tmp/clean-home"
@@ -812,6 +816,14 @@ def test_sanitizer_adversarial_50k_to_66k_inputs_stay_linear():
         ("tok_repeat", "token=a " * 8000),
         ("tok_eq_dbl", "token=//a " * 6000),
         ("bracket_tok", "[" * 30000 + "token=a" + "]" * 30000),
+        ("https_bare_at_50k", "https://@" * 5555),
+        ("https_a_at_50k", "https://a@" * 5000),
+        ("https_ats_50k", "https://" + "@" * 50000),
+        ("https_ats_up_4k", "https://u:p@" * 4000),
+        ("q_key_50k", "?key=a&" * 7142),
+        ("key_eq_50k", "key=" * 12500),
+        ("auth_quote_50k", 'Authorization: "[REDACTED]" ' * 1785),
+        ("hawk_rep_50k", "Hawk id=1," * 5000),
     ]
     assert len(adv_inputs) >= 18
     for name, payload in adv_inputs:
@@ -819,3 +831,77 @@ def test_sanitizer_adversarial_50k_to_66k_inputs_stay_linear():
         sv.sanitize_diagnostic(payload)
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.1, f"{name} took {elapsed:.4f}s (len={len(payload)})"
+
+    # Linear scaling checks at 2x size (50k -> 100k, 4k -> 8k) for https_ats variants.
+    for name, small, large in (
+        ("https_bare_at", "https://@" * 5555, "https://@" * 11111),
+        ("https_a_at", "https://a@" * 5000, "https://a@" * 10000),
+        ("https_ats", "https://" + "@" * 50000, "https://" + "@" * 100000),
+        ("https_ats_up", "https://u:p@" * 4000, "https://u:p@" * 8000),
+    ):
+        t0 = time.perf_counter()
+        sv.sanitize_diagnostic(small)
+        t_small = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        sv.sanitize_diagnostic(large)
+        t_large = time.perf_counter() - t0
+        assert t_small < 0.1, f"{name} small took {t_small:.4f}s"
+        assert t_large <= max(0.05, t_small * 3.0), f"{name} non-linear: {t_small:.4f}s -> {t_large:.4f}s"
+
+
+def test_sanitizer_wave2_q_key_auth_quote_and_hawk_regressions():
+    s = sv.sanitize_diagnostic
+    probes = [
+        ("q_key_plain", _join("https://ex.test/a?", "k", "ey=", "W2_KEY_01", "&ok=1"), "W2_KEY_01"),
+        ("q_key_amp", _join("https://ex.test/a?x=1&", "k", "ey=", "W2_KEY_02"), "W2_KEY_02"),
+        ("q_key_pct1", _join("https://ex.test/a%3F", "k", "ey%3D", "W2_KEY_03", "%26ok%3D1"), "W2_KEY_03"),
+        ("q_key_pct2", _join("https://ex.test/a%253F", "k", "ey%253D", "W2_KEY_04", "%2526ok%253D1"), "W2_KEY_04"),
+        ("q_key_semi", _join("https://ex.test/a;", "k", "ey=", "W2_KEY_05", ";ok=1"), "W2_KEY_05"),
+        ("q_key_json", _join('{"k', 'ey":"', "W2_KEY_06", '"}'), "W2_KEY_06"),
+        ("auth_quote_sp", _join("Authorization: ", '"[REDACTED]"', " ", "W2_SMUG_01"), "W2_SMUG_01"),
+        ("auth_quote_sq", _join("Authorization: ", "'[REDACTED]'", " ", "W2_SMUG_02"), "W2_SMUG_02"),
+        ("auth_quote_multi", _join("Authorization: ", '"[REDACTED]"', " ", "W2_SMUG_03A", " ", "W2_SMUG_03B"), "W2_SMUG_03B"),
+        ("auth_quote_json", _join('{"Authorization": ', '"[REDACTED]"', " ", "W2_SMUG_04", "}"), "W2_SMUG_04"),
+        ("auth_quote_q2", _join("Authorization: ", '"[REDACTED]"', ' "', "W2_SMUG_05", '"'), "W2_SMUG_05"),
+        ("auth_quote_esc", _join("Authorization: ", '\\"[REDACTED]\\"', " ", "W2_SMUG_06"), "W2_SMUG_06"),
+        ("auth_quote_msg", _join('{"msg": "Authorization: ', '\\"[REDACTED]\\"', " ", "W2_SMUG_07", '", "ok": 1}'), "W2_SMUG_07"),
+        ("auth_quote_msg_q2", _join('{"msg": "Authorization: ', '\\"[REDACTED]\\"', ' \\"', "W2_SMUG_08", '\\"", "ok": 1}'), "W2_SMUG_08"),
+        ("pauth_quote_sp", _join("Proxy-Authorization: ", '"[REDACTED]"', " ", "W2_SMUG_09"), "W2_SMUG_09"),
+        ("auth_quote_nosp", _join("Authorization: ", '"[REDACTED]"', "W2_SMUG_10"), "W2_SMUG_10"),
+        ("auth_quote_br", _join("Authorization: ", '"[REDACTED]"', " [REDACTED]] ", "W2_SMUG_11"), "W2_SMUG_11"),
+        ("auth_quote_mac", _join("Authorization: ", '"[REDACTED]"', ', mac="', "W2_SMUG_12", '"'), "W2_SMUG_12"),
+        ("auth_quote_nl", _join("Authorization: ", '"[REDACTED]"', "\n", "W2_SMUG_13"), "W2_SMUG_13"),
+        ("auth_basic_pad", _join("Authorization: ", "Basic ", "W2Jhc2lj", "LXBhZA=="), "W2Jhc2ljLXBhZA=="),
+        ("st_hawk_full", _join('Hawk id="H1", ts="1", nonce="N", mac="', "W2_HAWK_01", '"'), "W2_HAWK_01"),
+        ("st_hawk_bare", _join("Hawk id=H1, ts=1, nonce=N, mac=", "W2_HAWK_02"), "W2_HAWK_02"),
+        ("st_hawk_json", _join('{"h": "Hawk id=\\"H1\\", mac=\\"', "W2_HAWK_03", '\\""}'), "W2_HAWK_03"),
+        ("st_hawk_red", _join('Hawk [REDACTED], mac="', "W2_HAWK_04", '"'), "W2_HAWK_04"),
+        ("st_hawk_kv_mac", _join('Hawk id="H1", mac="', "k", "ey=", "W2_HAWK_06", '"'), "W2_HAWK_06"),
+    ]
+    for name, inp, secret in probes:
+        out = s(inp)
+        assert secret not in out, f"{name} leaked: {out!r}"
+        assert s(out) == out, f"{name} not idempotent: {out!r}"
+        assert "]]" not in out, f"{name} doubled bracket: {out!r}"
+
+    # Verify outer JSON/kv/prose structure is preserved while redacting trailing tokens.
+    preserved = [
+        (_join('{"Authorization": "[REDACTED]", ', '"other": "ok"}'), _join('{"Authorization": "[REDACTED]", ', '"other": "ok"}')),
+        (_join('{"msg": "Authorization: \\"[REDACTED]\\"", ', '"ok": 1}'), _join('{"msg": "Authorization: \\"[REDACTED]\\"", ', '"ok": 1}')),
+        ('Authorization: "[REDACTED]" ok=1', 'Authorization: "[REDACTED]" ok=1'),
+        ('Authorization: "[REDACTED]", user=alice', 'Authorization: "[REDACTED]", user=alice'),
+        ('Authorization: "[REDACTED]" Next: val', 'Authorization: "[REDACTED]" Next: val'),
+        ('log[Authorization: "[REDACTED]"]', 'log[Authorization: "[REDACTED]"]'),
+        ('Hawk is a bird', 'Hawk is a bird'),
+        ('public_key=abc monkey=1 key_name=foo', 'public_key=abc monkey=1 key_name=foo'),
+    ]
+    for inp, want in preserved:
+        got = s(inp)
+        assert got == want, f"mutated {inp!r} -> {got!r}"
+        assert s(got) == got
+    assert s(_join("log[https://ex.test/?", "k", "ey=", "W2_KEY_07", "]")) == "log[https://ex.test/?key=[REDACTED]]"
+    assert s(s(_join("log[https://ex.test/?", "k", "ey=", "W2_KEY_07", "]"))) == "log[https://ex.test/?key=[REDACTED]]"
+    assert s(_join('log[Hawk id="H1", mac="', "W2_HAWK_05", '"]')) == "log[Hawk [REDACTED]]"
+    assert s(s(_join('log[Hawk id="H1", mac="', "W2_HAWK_05", '"]'))) == "log[Hawk [REDACTED]]"
+    assert s(_join('log[Authorization: "[REDACTED]" ', "W2_SMUG_BR", "]")) == 'log[Authorization: "[REDACTED]" [REDACTED]]'
+    assert s(_join('{"msg": "Authorization: \\"[REDACTED]\\" ', "W2_SMUG_MSG", '", "ok": 1}')) == '{"msg": "Authorization: \\"[REDACTED]\\" [REDACTED]", "ok": 1}'
