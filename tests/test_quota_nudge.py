@@ -299,6 +299,28 @@ def _build_sanitizer_cases() -> list[tuple[str, str, str]]:
         ("eq_uri_q_otp_next", _join("next=https://", host, "/v?o", "tp=", tok, "&ok=1"), tok),
         ("eq_uri_q_otp_pct1", _join("next=https%3A%2F%2F", host, "%2Fv%3Fo", "tp%3D", tok, "%26ok%3D1"), tok),
         ("eq_uri_q_otp_pct2", _join("next%3Dhttps%253A%252F%252F", host, "%252Fv%253Fo", "tp%253D", tok), tok),
+        # Wave 3 regressions (--oauth2-bearer, @/ smuggling, Discord webhook & 19-char p1, PuTTY PPK)
+        ("cli_oauth2_bearer_flag", _join("cu", "rl --oauth2-", "bearer ", tok, " https://", host), tok),
+        ("cli_oauth2_bearer_eq", _join("cu", "rl --oauth2-", "bearer=", tok, " https://", host), tok),
+        ("cli_oauth2_bearer_quoted", _join("cu", "rl --oauth2-", 'bearer "', tok, '" https://', host), tok),
+        ("red_smug_at_slash_chain", _join("https://[REDACTED]@/", tok, "@", host, "/a"), tok),
+        ("red_smug_at_slash_dbl", _join("https://[REDACTED]@//", tok, "@", host, "/a"), tok),
+        ("red_smug_at_slash_u_pw", _join("https://", user, ":", pw, "@/", tok, "@", host, "/a"), tok),
+        ("red_smug_at_slash_pct1", _join("https%3A%2F%2F[REDACTED]%40%2F", tok, "%40", host, "%2Fa"), tok),
+        ("red_smug_at_slash_pct2", _join("https%253A%252F%252F[REDACTED]%2540%252F", tok, "%2540", host, "%252Fa"), tok),
+        ("red_smug_at_slash_bare", _join("[REDACTED]@/", tok, "@", host, "/a"), tok),
+        ("red_smug_at_slash_bare_pct1", _join("[REDACTED]%40%2F", tok, "%40", host), tok),
+        ("red_smug_at_slash_bare_pct2", _join("[REDACTED]%2540%252F", tok, "%2540", host), tok),
+        ("red_smug_at_slash_mid", _join("https://[REDACTED]@/", tok, "@/other@", host, "/a"), tok),
+        ("pfx_disc_wh", _join("https://", "discord.", "com/api/", "webhooks/", "123456789012345678/", tok, "12345"), tok),
+        ("pfx_disc_wh_v10", _join("https://", "ptb.discord.", "com/api/v10/", "webhooks/", "123456789012345678/", tok, "12345"), tok),
+        ("pfx_disc_wh_pct1", _join("https%3A%2F%2F", "discordapp.", "com%2Fapi%2F", "webhooks%2F", "123456789012345678%2F", tok, "12345"), tok),
+        ("pfx_disc_wh_pct2", _join("https%253A%252F%252F", "canary.discord.", "com%252Fapi%252F", "webhooks%252F", "123456789012345678%252F", tok, "12345"), tok),
+        ("putty_ppk_full", _join("PuTTY-User-Key-", "File-3: ssh-rsa\nEncryption: none\nPrivate-Lines: 1\n", tok, "\nPrivate-MAC: deadbeef\nnext: ok"), tok),
+        ("putty_ppk_crlf", _join("PuTTY-User-Key-", "File-3: ssh-rsa\r\nPrivate-Lines: 1\r\n", tok, "\r\nPrivate-MAC: deadbeef\r\nnext: ok"), tok),
+        ("putty_ppk_trunc", _join("PuTTY-User-Key-", "File-2: ssh-rsa\nPrivate-Lines: 1\n", tok), tok),
+        ("pfx_discord_p1_19", _join("err ", "MT", "IzND", "U2Nz", "g5MG", "EyMz", "Q.", "AbCd", "Ef.", "GhIj", "KlMn", "OpQr", "StUv", "WxYz", "0123", "4567", "89ab"), "GhIjKlMnOpQr"),
+        ("pfx_discord_p1_26_O", _join("err ", "OT", "IzND", "U2Nz", "g5MG", "EyMz", "Q1Nj", "c4OT", ".", "AbCd", "Ef.", "GhIj", "KlMn", "OpQr", "StUv", "WxYz", "0123", "456"), "GhIjKlMnOpQr"),
     ]
 
 
@@ -312,7 +334,7 @@ def test_sanitizer_all_core_and_extra_classes_and_idempotency():
         assert "[[" not in once, f"{case_id}: double bracket in {once!r}"
         if case_id in ("obs_fold_3", "obs_fold_cookie_3", "multiline_auth_no_sp", "crlf_hdr", "red_smug_hdr"):
             assert "X-Ok: 1" in once, f"{case_id}: dropped trailing header in {once!r}"
-        if case_id.startswith("yaml_block_secret"):
+        if case_id.startswith("yaml_block_secret") or case_id in ("putty_ppk_full", "putty_ppk_crlf"):
             assert "next: ok" in once, f"{case_id}: dropped trailing YAML key in {once!r}"
         if case_id == "uri_user_only_at_pct1":
             assert once.startswith("https%3A%2F%2F[REDACTED]%40"), once
@@ -334,6 +356,8 @@ def test_sanitizer_preserves_clean_values():
         ("git_ssh_url", "git+ssh://git@github.com/org/repo.git"),
         ("at_handle", "https://example.com/@alice/post"),
         ("red_at_handle", "https://[REDACTED]/@alice/post"),
+        ("red_at_slash_email", "https://[REDACTED]@/p max@example.com"),
+        ("oauth2_bearer_red", _join("cu", "rl --oauth2-", "bearer [REDACTED] https://example.com")),
         ("exit_code", "exit code=0 status=ok"),
         ("adb_user", "adb --user 0 shell id"),
         ("proxy_user_only", _join("cu", "rl --proxy-", "user alice https://example.com")),
@@ -374,6 +398,8 @@ def test_sanitizer_linear_performance_on_large_probes():
         ("ansi_50k", "\x1b[" + "0" * 50_000),
         ("dbl_slash_red_50k", "//[REDACTED] " * 4_000),
         ("pem_open_50k", _join("-----BEG", "IN ") * 4_500),
+        ("putty_open_50k", _join("PuTTY-User-Key-", "File-") * 2_500),
+        ("disc_wh_50k", _join("discord.", "com/api/", "webhooks/") * 2_000),
         ("ws_100k", " " * 100_000),
     ]
     for label, payload in probes:
@@ -386,12 +412,18 @@ def test_sanitizer_linear_performance_on_large_probes():
 def test_sanitizer_linear_scaling_uri_redos_probes():
     pairs = [
         ("https_bare_at", "https://@" * (50_000 // 9), "https://@" * (100_000 // 9)),
+        ("https_bare_at_red", "https://[REDACTED]@" * (50_000 // 19), "https://[REDACTED]@" * (100_000 // 19)),
         ("https_a_at", "https://a@" * 5_000, "https://a@" * 10_000),
         ("https_ats", "https://" + "@" * 50_000, "https://" + "@" * 100_000),
         ("https_ats_up_4k_8k", "https://u:p@" * 4_000, "https://u:p@" * 8_000),
         ("http_ats_up_4k_8k", "http://u:p@" * 4_000, "http://u:p@" * 8_000),
         ("enc_https_bare_at", "https%3A%2F%2F%40" * (50_000 // 17), "https%3A%2F%2F%40" * (100_000 // 17)),
+        ("enc_https_bare_at_red", "https%3A%2F%2F[REDACTED]%40" * (50_000 // 27), "https%3A%2F%2F[REDACTED]%40" * (100_000 // 27)),
         ("enc2_https_bare_at", "https%253A%252F%252F%2540" * (50_000 // 25), "https%253A%252F%252F%2540" * (100_000 // 25)),
+        ("enc2_https_bare_at_red", "https%253A%252F%252F[REDACTED]%2540" * (50_000 // 35), "https%253A%252F%252F[REDACTED]%2540" * (100_000 // 35)),
+        ("https_red_ws_slash", "https://[REDACTED]" * 1_000 + "a[REDACTED] " * 1_000, "https://[REDACTED]" * 2_000 + "a[REDACTED] " * 2_000),
+        ("https_red_at_ws_slash", "https://[REDACTED]@" * 1_000 + "a[REDACTED] " * 1_000, "https://[REDACTED]@" * 2_000 + "a[REDACTED] " * 2_000),
+        ("https_red_at_slash_a", "https://[REDACTED]@/a" * 2_500, "https://[REDACTED]@/a" * 5_000),
         ("api_spaces_50k", "api" + " " * 50_000 + ":", "api" + " " * 100_000 + ":"),
         ("yaml_pipe_50k", _join("sec", "ret: |\n") * 5_000, _join("sec", "ret: |\n") * 10_000),
     ]
