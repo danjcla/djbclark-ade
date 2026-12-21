@@ -69,10 +69,12 @@ _PEM_DASHES = _join("-", "-", "-", "-", "-")
 _HDR_NAME_PATTERN = (
     r"(?:proxy-authorization|authorization|www-authenticate|proxy-authenticate|"
     r"set-cookie|cookie|x-api-key|x-auth-token|api-key|auth-token|"
-    r"x-[a-z0-9_-]{0,64}(?:token|key|secret|auth|cookie|signature|credential)|"
+    r"x-[a-z0-9_-]{0,64}(?:token|key|secret|auth|cookie|signature|credential)(?:-\d{1,4})?|"
+    r"private[_-]?token|api[_-]?token|bot[_-]?token|oauth[_-]?token|"
+    r"csrf[_-]?token|xsrf[_-]?token|service[_-]?token|bearer[_-]?token|"
     r"access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|"
-    r"client[_-]?secret|private[_-]?key|secret[_-]?key|api[_-]?key|apikey|"
-    r"password|passwd|secret|token)"
+    r"client[_-]?secret|hmac[_-]?secret|private[_-]?key|secret[_-]?key|"
+    r"api[_-]?key|apikey|password|passwd|pwd|secret|token)"
 )
 _JSON_ESC_HDR_RE = re.compile(
     r'\\"(?P<k>' + _HDR_NAME_PATTERN + r')\\"\s*:\s*\\"',
@@ -85,7 +87,11 @@ _JSON_HDR_RE = re.compile(
 _RAW_HDR_NAMES = (
     r"(?:proxy-authorization|authorization|www-authenticate|proxy-authenticate|"
     r"set-cookie|cookie|x-api-key|x-auth-token|api-key|auth-token|"
-    r"x-[a-z0-9_-]{0,64}(?:token|key|secret|auth|cookie|signature|credential))"
+    r"private[_-]?token|api[_-]?token|access[_-]?token|refresh[_-]?token|"
+    r"id[_-]?token|session[_-]?token|auth[_-]?token|bot[_-]?token|oauth[_-]?token|"
+    r"csrf[_-]?token|xsrf[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|"
+    r"api[_-]?key|apikey|"
+    r"x-[a-z0-9_-]{0,64}(?:token|key|secret|auth|cookie|signature|credential)(?:-\d{1,4})?)"
 )
 _RAW_HDR_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?P<h>" + _RAW_HDR_NAMES + r")\s*:\s*",
@@ -120,41 +126,56 @@ _BASIC_TOK_RE = re.compile(
 
 _DELIM_PAT = r"(?:[?&#;]|%(?:25)?(?:3f|26|23|3b))"
 _EQ_PAT = r"(?:=|%(?:25)?3d)"
-_SEP_US_PAT = r"(?:[_-]|%(?:25)?5f)"
+_SEP_US_PAT = r"(?:[_-]|%(?:25)?(?:5f|2d))"
 _BOUND_KEYS = (
     r"api" + _SEP_US_PAT + r"key|apikey|x" + _SEP_US_PAT + r"api" + _SEP_US_PAT + r"key|"
+    r"private" + _SEP_US_PAT + r"token|api" + _SEP_US_PAT + r"token|"
     r"access" + _SEP_US_PAT + r"token|accesstoken|"
     r"auth" + _SEP_US_PAT + r"token|authtoken|"
     r"refresh" + _SEP_US_PAT + r"token|id" + _SEP_US_PAT + r"token|"
     r"session" + _SEP_US_PAT + r"token|client" + _SEP_US_PAT + r"secret|"
     r"secret" + _SEP_US_PAT + r"key|private" + _SEP_US_PAT + r"key|"
-    r"x" + _SEP_US_PAT + r"amz" + _SEP_US_PAT + r"(?:signature|security" + _SEP_US_PAT + r"token|credential)|"
-    r"x" + _SEP_US_PAT + r"goog" + _SEP_US_PAT + r"(?:signature|credential)|"
-    r"oauth" + _SEP_US_PAT + r"(?:token|signature|consumer" + _SEP_US_PAT + r"key)|"
+    r"x" + _SEP_US_PAT + r"amz" + _SEP_US_PAT + r"(?:signature|sig|security" + _SEP_US_PAT + r"token|credential)|"
+    r"x" + _SEP_US_PAT + r"goog" + _SEP_US_PAT + r"(?:signature|sig|credential|api" + _SEP_US_PAT + r"key)|"
+    r"x" + _SEP_US_PAT + r"hub" + _SEP_US_PAT + r"signature(?:" + _SEP_US_PAT + r"256)?|"
+    r"oauth" + _SEP_US_PAT + r"(?:token|signature|code|consumer" + _SEP_US_PAT + r"key)|"
+    r"auth(?:orization)?" + _SEP_US_PAT + r"code|authcode|"
+    r"otp" + _SEP_US_PAT + r"code|mfa" + _SEP_US_PAT + r"code|"
+    r"verification" + _SEP_US_PAT + r"code|one" + _SEP_US_PAT + r"time" + _SEP_US_PAT + r"(?:password|code)|"
+    r"hmac" + _SEP_US_PAT + r"(?:signature|sig|secret|token|key)|"
+    r"bearer" + _SEP_US_PAT + r"token|"
     r"csrf" + _SEP_US_PAT + r"token|csrftoken|xsrf" + _SEP_US_PAT + r"token|"
     r"session" + _SEP_US_PAT + r"id|jsessionid|phpsessid|sessionid|"
     r"password|passwd|pwd|secret|token|authorization|bearer|jwt|set" + _SEP_US_PAT + r"cookie|cookie|"
-    r"credentials?|key|code|auth|pass|sig|signature|sid|session|csrf|xsrf"
+    r"credentials?|key|code|auth|pass|sig|signature|sid|session|csrf|xsrf|totp|hotp|otp|hmac"
 )
 _BARE_KEYS = (
     r"api" + _SEP_US_PAT + r"key|apikey|x" + _SEP_US_PAT + r"api" + _SEP_US_PAT + r"key|"
+    r"private" + _SEP_US_PAT + r"token|api" + _SEP_US_PAT + r"token|"
     r"access" + _SEP_US_PAT + r"token|accesstoken|"
     r"auth" + _SEP_US_PAT + r"token|authtoken|"
     r"refresh" + _SEP_US_PAT + r"token|id" + _SEP_US_PAT + r"token|"
     r"session" + _SEP_US_PAT + r"token|client" + _SEP_US_PAT + r"secret|"
     r"secret" + _SEP_US_PAT + r"key|private" + _SEP_US_PAT + r"key|"
-    r"x" + _SEP_US_PAT + r"amz" + _SEP_US_PAT + r"(?:signature|security" + _SEP_US_PAT + r"token|credential)|"
-    r"x" + _SEP_US_PAT + r"goog" + _SEP_US_PAT + r"(?:signature|credential)|"
-    r"oauth" + _SEP_US_PAT + r"(?:token|signature|consumer" + _SEP_US_PAT + r"key)|"
-    r"jsessionid|phpsessid|password|passwd|pwd|secret|token|authorization|bearer|jwt"
+    r"x" + _SEP_US_PAT + r"amz" + _SEP_US_PAT + r"(?:signature|sig|security" + _SEP_US_PAT + r"token|credential)|"
+    r"x" + _SEP_US_PAT + r"goog" + _SEP_US_PAT + r"(?:signature|sig|credential|api" + _SEP_US_PAT + r"key)|"
+    r"oauth" + _SEP_US_PAT + r"(?:token|signature|code|consumer" + _SEP_US_PAT + r"key)|"
+    r"auth(?:orization)?" + _SEP_US_PAT + r"code|authcode|"
+    r"otp" + _SEP_US_PAT + r"code|mfa" + _SEP_US_PAT + r"code|"
+    r"hmac" + _SEP_US_PAT + r"(?:signature|sig|secret|token|key)|"
+    r"jsessionid|phpsessid|password|passwd|pwd|secret|token|authorization|bearer|jwt|totp|hotp|otp|hmac"
 )
 _URI_SEP_RE = re.compile(r"[ \t\"'`<>;,)}\\?#]|%(?:25)?(?:3f|23|3b)", re.IGNORECASE)
 _KV_STOP_RE = re.compile(r"[ \t&?#;\"'`<>,)}]|%(?:25)?(?:3f|26|23|3b)", re.IGNORECASE)
 _BEARER_STOP_NOBR_RE = re.compile(r"[ \t,;)}\\]")
 _CLI_STOP_RE = re.compile(r"[ \t,;\"'`<>)}]")
-_KEY_HINT_RE = re.compile(
-    r"(?:api|token|secret|pass|pwd|auth|bearer|jwt|sess|sid|cookie|cred|key|code|sig|csrf|xsrf)",
-    re.IGNORECASE,
+_KEY_HINTS = (
+    "api", "token", "secret", "pass", "pwd", "auth", "bearer", "jwt",
+    "sess", "sid", "cookie", "cred", "key", "code", "sig", "csrf",
+    "xsrf", "otp", "hmac",
+)
+_RAW_HDR_HINTS = (
+    "auth", "cookie", "key", "token", "secret", "signature", "credential",
 )
 _DELIM_KV_RE = re.compile(
     r"(?P<p>" + _DELIM_PAT + r"(?:" + _BOUND_KEYS + r")" + _EQ_PAT + r")",
@@ -165,13 +186,64 @@ _BARE_KV_RE = re.compile(
     re.IGNORECASE,
 )
 _CLI_FLAG_NAMES = (
-    r"(?:api[-_]key|apikey|access[-_]token|auth[-_]token|refresh[-_]token|"
+    r"(?:api[-_]key|apikey|api[-_]token|private[-_]token|"
+    r"access[-_]token|auth[-_]token|refresh[-_]token|"
     r"id[-_]token|session[-_]token|client[-_]secret|secret[-_]key|private[-_]key|"
-    r"password|passwd|secret|token|bearer|cookie)"
+    r"proxy[-_]user|user|proxy[-_]authorization|authorization|"
+    r"password|passwd|pwd|secret|token|bearer|cookie)"
 )
 _CLI_FLAG_RE = re.compile(
     r"(?:(?<=^)|(?<=[\s\"'(,]))(?P<f>--" + _CLI_FLAG_NAMES + r")(?P<sep>=|\s+)",
     re.IGNORECASE,
+)
+_CLI_SHORT_CREDS_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s\"'(,=]))(?P<f>-[uU])(?P<sep>=|[ \t]+)?",
+)
+_YAML_KV_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?P<k>[A-Za-z0-9][A-Za-z0-9_-]{0,63}):[ \t]*",
+)
+_YAML_SENSITIVE_KEY_RE = re.compile(
+    r"(?:^|[_-])(?:api[_-]?key|apikey|api[_-]?token|private[_-]?token|"
+    r"access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|"
+    r"bot[_-]?token|oauth[_-]?token|csrf[_-]?token|xsrf[_-]?token|service[_-]?token|"
+    r"bearer[_-]?token|client[_-]?secret|hmac[_-]?secret|secret[_-]?key|private[_-]?key|"
+    r"access[_-]?key|signing[_-]?key|encryption[_-]?key|master[_-]?key|"
+    r"password|passwd|pwd|secret|token)$",
+    re.IGNORECASE,
+)
+_YAML_BLOCK_SCALARS = frozenset({"|", "|-", "|+", ">", ">-", ">+"})
+_SMUG_HARD_STOP_RE = re.compile(
+    r"[\"'`<>;,(){}\\?#=]|://|%(?:25)?(?:3a%2f%2f|3f|23|3b)",
+    re.IGNORECASE,
+)
+_SMUG_AT_TOK_STOP_RE = re.compile(
+    r"[ \t\"'`<>;,(){}\\?#=]|://|%(?:25)?(?:3a%2f%2f|3f|23|3b)",
+    re.IGNORECASE,
+)
+_SMUG_SKIP_RE = re.compile(
+    r"(?:[ \t]|%20|%09|:|/|%(?:25)?(?:2f|3a)|\[\[redacted\]\]|\[redacted\])+",
+    re.IGNORECASE,
+)
+_SMUG_WS_RE = re.compile(r"(?:[ \t]|%20|%09)+", re.IGNORECASE)
+_SMUG_RED_ONLY_RE = re.compile(r"\[\[redacted\]\]|\[redacted\]", re.IGNORECASE)
+_SMUG_OPENER_RAW_RE = re.compile(
+    r"//[ \t]*(?P<red>(?:[a-z0-9._-]{1,64}:)?\[{1,2}redacted\]{1,2})(?!@(?!/|@|\[))"
+)
+_SMUG_OPENER_AND_RED_RE = re.compile(
+    r"(?P<op>://|%(?:25)?3a%2f%2f|//|%(?:25)?2f%2f)"
+    r"(?P<ws>(?:[ \t]|%20|%09)*)"
+    r"(?P<red>(?:[a-z0-9._-]{1,64}:)?(?:\[\[redacted\]\]|\[redacted\]))"
+    r"(?!@(?!/|%2f|%252f|@|%40|%2540|\[{1,2}redacted\]{1,2}))"
+    r"(?!%40(?!/|%2f|%252f|@|%40|%2540|\[{1,2}redacted\]{1,2}))"
+    r"(?!%2540(?!/|%2f|%252f|@|%40|%2540|\[{1,2}redacted\]{1,2}))"
+)
+_SMUG_REV_RED_AT_RE = re.compile(
+    r"(?P<op>://|%(?:25)?3a%2f%2f|//|%(?:25)?2f%2f)"
+    r"(?P<ws>(?:[ \t]|%20|%09)*)"
+    r"(?P<tok>[^ \t/\"'`<>;,(){}\\?#=]+)"
+    r"(?:[ \t]|%20|%09)+"
+    r"(?P<red>\[\[redacted\]\]|\[redacted\])"
+    r"(?=@|%40|%2540)"
 )
 
 _TOKEN_PREFIX_PATTERNS = (
@@ -291,6 +363,8 @@ def _validate_home(value: object) -> str:
         raise ValueError("HOME must be a non-empty control-free exact string")
     if not os.path.isabs(value):
         raise ValueError("HOME must be an absolute path")
+    if ".." in value.split("/"):
+        raise ValueError("HOME must not contain parent directory segments")
     return value
 
 
@@ -552,7 +626,8 @@ def _redact_headers_and_schemes(text: str) -> str:
             n = len(text)
     # Unquoted HTTP headers (newline already folded to space in Pass 0).
     if ":" in text:
-        m = _RAW_HDR_RE.search(text)
+        low_hdr = text.lower()
+        m = _RAW_HDR_RE.search(text) if any(h in low_hdr for h in _RAW_HDR_HINTS) else None
         if m is not None:
             val_start = m.end()
             if val_start < n:
@@ -750,9 +825,10 @@ def _redact_uri_credentials(text: str) -> str:
         pos = 0
         scan_pos = 0
         open_cache: dict[str, int] = {}
-        bound_cache: dict[str, int] = {}
+        bound_cache = open_cache
         at_cache: dict[str, int] = {}
         sep_cache = [-1]
+        single_at = at_needles[0] if len(at_needles) == 1 else ""
         changed = False
         while scan_pos < n:
             idx, needle = _next_uri_opener(low, scan_pos, open_needles, open_cache)
@@ -777,17 +853,34 @@ def _redact_uri_credentials(text: str) -> str:
             b_needles = proto_bound_needles if is_proto_rel else scheme_bound_needles
             limit = _next_scheme_boundary(low, open_end, b_needles, bound_cache)
             end = _find_uri_sep(low, open_end, limit, sep_cache)
-            next_at = -1
-            for nd in at_needles:
-                aidx = _cached_find(low, nd, open_end, at_cache)
-                if aidx != -1 and aidx < end and (next_at == -1 or aidx < next_at):
-                    next_at = aidx
+            if single_at:
+                next_at = _cached_find(low, single_at, open_end, at_cache)
+                if next_at >= end:
+                    next_at = -1
+            else:
+                next_at = -1
+                for nd in at_needles:
+                    aidx = _cached_find(low, nd, open_end, at_cache)
+                    if aidx != -1 and aidx < end and (next_at == -1 or aidx < next_at):
+                        next_at = aidx
             if next_at != -1:
-                last_at = _has_any_in_range(low, open_end, end, at_needles)
+                last_at = (
+                    low.rfind(single_at, next_at, end)
+                    if single_at
+                    else _has_any_in_range(low, open_end, end, at_needles)
+                )
                 userinfo = text[open_end:last_at]
                 user_low = low[open_end:last_at]
-                has_colon = any(c in user_low for c in colon_needles)
-                has_slash = any(s in user_low for s in slash_needles)
+                has_colon = False
+                for cnd in colon_needles:
+                    if cnd in user_low:
+                        has_colon = True
+                        break
+                has_slash = False
+                for snd in slash_needles:
+                    if snd in user_low:
+                        has_slash = True
+                        break
                 should_redact = has_colon or not has_slash
                 if should_redact and not has_colon and not is_proto_rel and user_low == "git" and _scheme_is_ssh(low, idx):
                     should_redact = False
@@ -802,7 +895,213 @@ def _redact_uri_credentials(text: str) -> str:
             text = "".join(out)
             low = text.lower()
     # Bare user:pass@host and user:pass@/ (raw and pct1/pct2 encoded), preserving git@host:repo and emails.
-    return _redact_bare_userinfo(text, low)
+    new_text = _redact_bare_userinfo(text, low)
+    return _redact_smuggled_uri_redacted(new_text, low if new_text is text else None)
+
+
+def _next_smug_hard_stop(low: str, start: int, ref: list[int]) -> int:
+    if ref[0] >= start:
+        return ref[0]
+    hm = _SMUG_HARD_STOP_RE.search(low, start)
+    pos = len(low) if hm is None else hm.start()
+    ref[0] = pos
+    return pos
+
+
+def _next_smug_tok_stop(low: str, start: int, limit: int, ref: list[int]) -> int:
+    if ref[0] >= start:
+        return min(ref[0], limit)
+    tm = _SMUG_AT_TOK_STOP_RE.search(low, start)
+    pos = len(low) if tm is None else tm.start()
+    ref[0] = pos
+    return min(pos, limit)
+
+
+def _find_next_at_cached(
+    low: str,
+    start: int,
+    end: int,
+    at_needles: tuple[str, ...],
+    at_cache: dict[str, int],
+) -> tuple[int, str]:
+    best = -1
+    best_nd = ""
+    for nd in at_needles:
+        idx = _cached_find(low, nd, start, at_cache)
+        if idx != -1 and idx < end and (best == -1 or idx < best or (idx == best and len(nd) > len(best_nd))):
+            best = idx
+            best_nd = nd
+    return best, best_nd
+
+
+def _scan_smug_at_end(
+    low: str,
+    start: int,
+    limit: int,
+    at_needles: tuple[str, ...],
+    at_cache: dict[str, int],
+    tok_stop_ref: list[int],
+) -> tuple[int, int]:
+    """Scan forward from a `[REDACTED]` URI segment to its closing `@` / `%40` / `%2540` in O(N)."""
+    j = start
+    last_at = -1
+    first_pass = True
+    while j < limit:
+        sm = _SMUG_SKIP_RE.match(low, j, limit)
+        if sm is not None:
+            j = sm.end()
+        if j >= limit:
+            break
+        at_idx, at_nd = _find_next_at_cached(low, j, limit, at_needles, at_cache)
+        if at_idx == j:
+            last_at = at_idx
+            j = at_idx + len(at_nd)
+            if j < limit and (
+                low.startswith(("/", "%2f", "%252f", "@", "%40", "%2540"), j)
+                or _SMUG_RED_ONLY_RE.match(low, j, limit) is not None
+            ):
+                first_pass = False
+                continue
+            return last_at, j
+        tok_end = _next_smug_tok_stop(low, j, limit, tok_stop_ref)
+        if tok_end == j:
+            return last_at, j
+        if at_idx != -1 and at_idx < tok_end:
+            last_at = at_idx
+            j = at_idx + len(at_nd)
+            while j < tok_end:
+                nxt_at, nxt_nd = _find_next_at_cached(low, j, tok_end, at_needles, at_cache)
+                if nxt_at == -1:
+                    break
+                last_at = nxt_at
+                j = nxt_at + len(nxt_nd)
+            if j < limit and (
+                low.startswith(("/", "%2f", "%252f", "@", "%40", "%2540"), j)
+                or _SMUG_RED_ONLY_RE.match(low, j, limit) is not None
+            ):
+                first_pass = False
+                continue
+            return last_at, j
+        if first_pass:
+            ws_m = _SMUG_WS_RE.match(low, tok_end, limit)
+            if ws_m is not None and ws_m.end() < limit:
+                next_at, next_nd = _find_next_at_cached(low, ws_m.end(), limit, at_needles, at_cache)
+                if next_at == ws_m.end():
+                    last_at = next_at
+                    j = next_at + len(next_nd)
+                    return last_at, j
+            return -1, tok_end
+        return last_at, j
+    return last_at, j
+
+
+def _redact_smuggled_uri_redacted(text: str, low: str | None = None) -> str:
+    """Close `[REDACTED]` double-slash and spaced smuggling around URI authorities in O(N)."""
+    if low is None:
+        low = text.lower()
+    if "redacted]" not in low:
+        return text
+    has_pct = "%" in low
+    at_needles = tuple(nd for nd in ("@", "%40", "%2540") if nd in low) if has_pct else (("@",) if "@" in low else ())
+    if not at_needles:
+        return text
+    has_opener = (
+        any(nd in low for nd in ("://", "%3a%2f%2f", "%253a%252f%252f", "//", "%2f%2f", "%252f%252f"))
+        if has_pct
+        else "//" in low
+    )
+    if has_opener:
+        out: list[str] = []
+        pos = 0
+        at_cache: dict[str, int] = {}
+        hard_stop_ref = [-1]
+        tok_stop_ref = [-1]
+        changed = False
+        open_re = _SMUG_OPENER_AND_RED_RE if has_pct else _SMUG_OPENER_RAW_RE
+        for m in open_re.finditer(low):
+            if m.start() < pos:
+                continue
+            ws_end = m.start("red")
+            red_end = m.end("red")
+            limit = _next_smug_hard_stop(low, red_end, hard_stop_ref)
+            at_pos, _ = _scan_smug_at_end(low, red_end, limit, at_needles, at_cache, tok_stop_ref)
+            if at_pos != -1 and text[ws_end:at_pos] != "[REDACTED]":
+                out.append(text[pos:ws_end])
+                out.append("[REDACTED]")
+                pos = at_pos
+                changed = True
+        if changed:
+            out.append(text[pos:])
+            text = "".join(out)
+            low = text.lower()
+        has_rev_red_at = any(
+            nd in low for nd in (
+                "[redacted]@", "[redacted]%40", "[redacted]%2540",
+                "[[redacted]]@", "[[redacted]]%40", "[[redacted]]%2540",
+            )
+        )
+        if has_rev_red_at:
+            out = []
+            pos = 0
+            at_cache = {}
+            hard_stop_ref = [-1]
+            tok_stop_ref = [-1]
+            changed = False
+            for m in _SMUG_REV_RED_AT_RE.finditer(low):
+                if m.start() < pos:
+                    continue
+                if "%2f" in m.group("tok"):
+                    continue
+                ws_end = m.start("tok")
+                red_end = m.end("red")
+                limit = _next_smug_hard_stop(low, red_end, hard_stop_ref)
+                at_pos, _ = _scan_smug_at_end(low, red_end, limit, at_needles, at_cache, tok_stop_ref)
+                if at_pos != -1:
+                    out.append(text[pos:ws_end])
+                    out.append("[REDACTED]")
+                    pos = at_pos
+                    changed = True
+            if changed:
+                out.append(text[pos:])
+                text = "".join(out)
+                low = text.lower()
+    # Pattern B: `[REDACTED]//secret@host` or `[REDACTED]/secret@host` (also `[[REDACTED]]`).
+    if any(nd in low for nd in ("redacted]/", "redacted]%2f", "redacted]%252f", "redacted]]/", "redacted]]%2f", "redacted]]%252f")):
+        n = len(text)
+        out = []
+        pos = 0
+        scan_pos = 0
+        red_cache: dict[str, int] = {}
+        at_cache = {}
+        hard_stop_ref = [-1]
+        tok_stop_ref = [-1]
+        changed = False
+        while scan_pos < n:
+            ridx = _cached_find(low, "[redacted]", scan_pos, red_cache)
+            if ridx == -1:
+                break
+            red_start = ridx
+            red_end = ridx + 10
+            if ridx > 0 and low[ridx - 1] == "[" and ridx + 10 < n and low[ridx + 10] == "]":
+                red_start = ridx - 1
+                red_end = ridx + 11
+            if low.startswith(("/", "%2f", "%252f"), red_end):
+                limit = _next_smug_hard_stop(low, red_end, hard_stop_ref)
+                at_pos, resume = _scan_smug_at_end(low, red_end, limit, at_needles, at_cache, tok_stop_ref)
+                if at_pos != -1:
+                    out.append(text[pos:red_start])
+                    out.append("[REDACTED]")
+                    pos = at_pos
+                    changed = True
+                    scan_pos = max(resume, red_end)
+                    continue
+                scan_pos = max(resume, red_end)
+                continue
+            scan_pos = red_end
+        if changed:
+            out.append(text[pos:])
+            text = "".join(out)
+    return text
 
 
 def _redact_bare_userinfo(text: str, low: str) -> str:
@@ -887,7 +1186,8 @@ def _redact_kv_and_flags(text: str) -> str:
     if not n:
         return text
     low = text.lower()
-    if ("=" in text or "%3d" in low or "%253d" in low) and _KEY_HINT_RE.search(low) is not None:
+    has_key_hint = any(h in low for h in _KEY_HINTS)
+    if has_key_hint and ("=" in text or "%3d" in low or "%253d" in low):
         for pat in (_DELIM_KV_RE, _BARE_KV_RE):
             out: list[str] = []
             pos = 0
@@ -938,6 +1238,101 @@ def _redact_kv_and_flags(text: str) -> str:
             if not val or val == "[REDACTED]":
                 continue
             if sep != "=" and val.startswith("--") and len(val) > 2 and val[2].isalpha():
+                continue
+            out.append(text[pos:vs] + "[REDACTED]")
+            pos = ve
+        if pos:
+            out.append(text[pos:])
+            text = "".join(out)
+            n = len(text)
+    if "-u" in text or "-U" in text:
+        out = []
+        pos = 0
+        open_end_ref = [0]
+        for m in _CLI_SHORT_CREDS_RE.finditer(text):
+            if m.start() < pos:
+                continue
+            vs = m.end()
+            if vs >= n:
+                continue
+            sep = m.group("sep")
+            if text[vs] in ('"', "'"):
+                q = text[vs]
+                ve = _scan_quoted_end(text, vs + 1, q, escaped=False)
+                val = text[vs + 1:ve]
+                val_low = val.lower()
+                is_red_smug = (
+                    (val_low.startswith("[redacted]") and val != "[REDACTED]")
+                    or (val_low.startswith("[[redacted]]") and val != "[[REDACTED]]")
+                )
+                if (":" in val and not val_low.startswith(("http://", "https://"))) or is_red_smug:
+                    out.append(text[pos:vs + 1] + "[REDACTED]" + (q if ve < n else ""))
+                    pos = ve + 1 if ve < n else n
+                continue
+            ve = _scan_value_end_with_brackets(text, vs, _CLI_STOP_RE, open_end_ref)
+            val = text[vs:ve]
+            if not val or val == "[REDACTED]":
+                continue
+            if sep != "=" and val.startswith("--") and len(val) > 2 and val[2].isalpha():
+                continue
+            if sep is None and val.startswith("rl:"):
+                continue
+            val_low = val.lower()
+            is_red_smug = (
+                (val_low.startswith("[redacted]") and val != "[REDACTED]")
+                or (val_low.startswith("[[redacted]]") and val != "[[REDACTED]]")
+            )
+            if (":" in val and not val_low.startswith(("http://", "https://"))) or is_red_smug:
+                out.append(text[pos:vs] + "[REDACTED]")
+                pos = ve
+        if pos:
+            out.append(text[pos:])
+            text = "".join(out)
+            n = len(text)
+    if has_key_hint and ":" in text:
+        out = []
+        pos = 0
+        open_end_ref = [0]
+        for m in _YAML_KV_RE.finditer(text):
+            if m.start() < pos:
+                continue
+            if not _YAML_SENSITIVE_KEY_RE.search(m.group("k")):
+                continue
+            vs = m.end()
+            if vs >= n:
+                continue
+            if text.startswith("//", vs):
+                continue
+            if text[vs] in ('"', "'"):
+                q = text[vs]
+                ve = _scan_quoted_end(text, vs + 1, q, escaped=False)
+                val = text[vs + 1:ve]
+                if val and val != "[REDACTED]":
+                    out.append(text[pos:vs + 1] + "[REDACTED]" + (q if ve < n else ""))
+                    pos = ve + 1 if ve < n else n
+                continue
+            if text.startswith('\\"', vs):
+                ve = _scan_quoted_end(text, vs + 2, '"', escaped=True)
+                val = text[vs + 2:ve]
+                if val and val != "[REDACTED]":
+                    out.append(text[pos:vs + 2] + "[REDACTED]" + ('\\"' if ve < n else ""))
+                    pos = ve + 2 if ve < n else n
+                continue
+            ve = _scan_value_end_with_brackets(text, vs, _CLI_STOP_RE, open_end_ref)
+            val = text[vs:ve]
+            if not val or val == "[REDACTED]":
+                continue
+            if len(val) <= 65 and val.endswith(":") and _YAML_SENSITIVE_KEY_RE.search(val[:-1]):
+                continue
+            if val in _YAML_BLOCK_SCALARS and ve < n:
+                ws = ve
+                while ws < n and text[ws] in " \t":
+                    ws += 1
+                if ws < n:
+                    ve2 = _scan_value_end_with_brackets(text, ws, _CLI_STOP_RE, open_end_ref)
+                    if ve2 > ws and text[ws:ve2] != "[REDACTED]":
+                        out.append(text[pos:ws] + "[REDACTED]")
+                        pos = ve2
                 continue
             out.append(text[pos:vs] + "[REDACTED]")
             pos = ve
