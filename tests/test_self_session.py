@@ -3986,7 +3986,7 @@ def test_the_window_advice_follows_a_new_local_successor_to_its_own_workspace(se
     info = settle(service, native, record, path)['lead_window']
     assert info['state'] == state and info['name'] == window  # WS2 (the successor's), not WS (the predecessor's, gone)
     if state == 'rename-advised':
-        assert info['command'] == f'{WORKER_RUN} rename-lead --lead {SUCC} --window-middle fork-release-alerts'
+        assert info['command'] == f'{WORKER_RUN} rename-lead --lead {SUCC}'
         assert 'reason' not in info
 
 
@@ -3999,7 +3999,7 @@ def test_an_unreadable_new_local_window_still_gets_the_rename_advice(setup, cont
         (agents / (SUCC + '.json')).write_text(content)
     info = settle(service, native, record, path)['lead_window']
     assert info == {'state': 'rename-advised', 'reason': 'successor-window-unresolved',
-                    'command': f'{WORKER_RUN} rename-lead --lead {SUCC} --window-middle fork-release-alerts'}
+                    'command': f'{WORKER_RUN} rename-lead --lead {SUCC}'}
 
 
 DECOY = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
@@ -6392,7 +6392,7 @@ def test_reconcile_successor_archived_renames_tab_and_preserves_archived_true(se
     native.rows[PRED]['Name'] = 'Dann VPS 9 (keeper)'
     record = service.handoff(checkpoint, quiesced=True)
     path = Path(record['record'])
-    assert native.rows[SUCC]['Name'] == 'Dann VPS 9 (keeper)'
+    assert native.rows[SUCC]['Name'] == 'LEAD Dann VPS 9 (keeper)'
 
     # Simulate the unacknowledged successor being archived externally before accept.
     native.rows[SUCC]['Archived'] = True
@@ -6403,7 +6403,7 @@ def test_reconcile_successor_archived_renames_tab_and_preserves_archived_true(se
     assert reconciled['abandoned_successor_rename']['state'] == 'ok'
     assert reconciled['abandoned_successor_rename']['reason'] == 'renamed'
     assert reconciled['abandoned_successor_rename']['archived'] is True
-    expected = 'ABANDONED Dann VPS 9 (keeper) (never accepted)'
+    expected = 'ABANDONED LEAD Dann VPS 9 (keeper) (never accepted)'
     assert native.rows[SUCC]['Name'] == expected
     assert native.rows[SUCC]['Archived'] is True
 
@@ -6486,12 +6486,12 @@ def test_handoff_superseding_legacy_successor_archived_renames_dead_successor(se
     service.runner = _with_replacement_succ(native, succ2)
     new_rec = service.handoff(checkpoint, quiesced=True)
     assert new_rec['successor'] == succ2
-    assert native.rows[SUCC]['Name'] == 'ABANDONED Dann VPS 9 (keeper) (never accepted)'
+    assert native.rows[SUCC]['Name'] == 'ABANDONED LEAD Dann VPS 9 (keeper) (never accepted)'
     assert native.rows[SUCC]['Archived'] is True
     assert new_rec['abandoned_attempts'][-1]['rename']['state'] == 'ok'
     assert new_rec['abandoned_attempts'][-1]['rename']['reason'] == 'renamed'
-    # New successor inherits clean original title, never an ABANDONED prefix.
-    assert native.rows[succ2]['Name'] == 'Dann VPS 9 (keeper)'
+    # New successor inherits clean original title with LEAD prefix, never an ABANDONED prefix.
+    assert native.rows[succ2]['Name'] == 'LEAD Dann VPS 9 (keeper)'
 
 
 def test_handoff_superseding_retry_ready_renames_live_unaccepted_successor(setup):
@@ -6505,7 +6505,7 @@ def test_handoff_superseding_retry_ready_renames_live_unaccepted_successor(setup
     path = Path(record['record'])
     first_succ = record['successor']
     assert native.rows[first_succ]['Archived'] is False
-    assert native.rows[first_succ]['Name'] == 'Dann VPS 9 (keeper)'
+    assert native.rows[first_succ]['Name'] == 'LEAD Dann VPS 9 (keeper)'
 
     # Mark first turn failed and retry onto a second successor.
     record['status'] = 'first-turn-failed'
@@ -6518,7 +6518,7 @@ def test_handoff_superseding_retry_ready_renames_live_unaccepted_successor(setup
 
     retried = service.retry(path)
     assert retried['successor'] == succ2
-    assert native.rows[first_succ]['Name'] == 'ABANDONED Dann VPS 9 (keeper) (never accepted)'
+    assert native.rows[first_succ]['Name'] == 'ABANDONED LEAD Dann VPS 9 (keeper) (never accepted)'
     assert native.rows[first_succ]['Archived'] is False
     assert retried['attempts'][-1]['rename']['state'] == 'ok'
 
