@@ -453,6 +453,37 @@ def test_diagnostic_sanitizer_redacts_secrets_and_is_idempotent() -> None:
             assert needle not in out, f"leaked {needle!r} in {out!r} (from {raw!r})"
 
 
+def test_diagnostic_sanitizer_double_bracket_smuggling_exact_and_idempotent() -> None:
+    s = cat._sanitize_diagnostic
+    secret = _join("s3cr3t", "Z9xQ7mK2p")
+    cases = [
+        (_join("Bear", "er ", "[[REDACTED]] ", secret), "Bearer [REDACTED]"),
+        (_join("Bas", "ic ", "[[REDACTED]] ", secret), "Basic [REDACTED]"),
+        (_join("tok", "en=", "[[REDACTED]] ", secret), "token=[REDACTED]"),
+        (_join("Bear", "er ", "[[REDACTED]] ", secret, " for call"), "Bearer [REDACTED] for call"),
+        (_join("Bas", "ic ", "[[REDACTED]] ", secret, " failure"), "Basic [REDACTED] failure"),
+        (_join("tok", "en=", "[[REDACTED]] ", secret, " ok=1"), "token=[REDACTED] ok=1"),
+        (_join("tok", "en=", "[[REDACTED]] ", secret, "&ok=1"), "token=[REDACTED]&ok=1"),
+        (_join("Bear", "er ", "[redacted] ", secret), "Bearer [REDACTED]"),
+        (_join("Bas", "ic ", "[redacted] ", secret), "Basic [REDACTED]"),
+        (_join("Bear", "er ", "[[REDACTED] ", secret), "Bearer [REDACTED]"),
+        (_join("Bas", "ic ", "[[REDACTED] ", secret), "Basic [REDACTED]"),
+        (_join("Bear", "er ", "[REDACTED] [REDACTED] ", secret), "Bearer [REDACTED]"),
+        (_join("Bas", "ic ", "[REDACTED] [REDACTED] ", secret), "Basic [REDACTED]"),
+        (_join("tok", "en=", "[REDACTED] [REDACTED] ", secret), "token=[REDACTED]"),
+        (_join("[", "Bear", "er ", "[[REDACTED]] ", secret, "]"), "[Bearer [REDACTED]]"),
+        (_join("Bear", "er ", "[[REDACTED]]", " for call"), "Bearer [REDACTED] for call"),
+        (_join("Bas", "ic ", "[[REDACTED]]", " failure"), "Basic [REDACTED] failure"),
+        (_join('["', "[REDACTED]", '"]'), '["[REDACTED]"]'),
+        (_join("[", "Bear", "er ", "[REDACTED]]"), "[Bearer [REDACTED]]"),
+    ]
+    for raw, expected in cases:
+        out = s(raw)
+        assert out == expected, f"unexpected output: {raw!r} -> {out!r} (expected {expected!r})"
+        assert s(out) == out, f"non-idempotent: {raw!r} -> {out!r} -> {s(out)!r}"
+        assert secret not in out
+
+
 def test_diagnostic_sanitizer_preserves_benign_strings() -> None:
     benign = [
         "ssh://git@github.com/org/repo.git",
@@ -468,6 +499,8 @@ def test_diagnostic_sanitizer_preserves_benign_strings() -> None:
         "python -u script.py",
         "adb --user 0",
         "value is [REDACTED]",
+        '["[REDACTED]"]',
+        "[Bearer [REDACTED]]",
         "@scope/pkg@1.0.0",
     ]
     for text in benign:
@@ -489,6 +522,9 @@ def test_diagnostic_sanitizer_linear_timing_probes() -> None:
         "\x9d" * 50_000 + "\x1bx",
         "\x90" * 50_000 + "\x1bx",
         "[" * 50_000 + "REDACTED" + "]" * 50_000,
+        _join("Bear", "er ") + "[" * 25_000 + "REDACTED" + "]" * 25_000 + " " + _join("s3cr3t", "Z9xQ7mK2p"),
+        _join("Bear", "er ") + "[[REDACTED]] " * 3_800 + _join("s3cr3t", "Z9xQ7mK2p"),
+        _join("Bear", "er ") + "[REDACTED] " + "a1 " * 16_000,
         "-----BEGIN " * 5_000,
         "-----BEGIN KEY-----" * 5_000,
         "https://" + "u:p@" * 4_000 + "host/path",

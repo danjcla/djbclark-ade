@@ -52,6 +52,11 @@ _HAWK_KV_RE = re.compile(r"^(?:id|ts|nonce|mac|ext|app|dlg)=", re.IGNORECASE)
 _SCHEME_NAME_RE = re.compile(r"[a-z][a-z0-9+.-]{0,31}\Z")
 _SMUG_KEY_EQ_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*=[^=]")
 _SMUG_PLAIN_WORD_RE = re.compile(r"[A-Za-z][a-z]*\.?\Z")
+_SMUG_CHUNK_RE = re.compile(r"[^ \t\n\"',;)\]}>&#\[%]+")
+_SMUG_ALPHA_RE = re.compile(r"[A-Za-z]")
+_SMUG_SYM_OR_DIGIT_RE = re.compile(r"[0-9_+/%:=]")
+_SMUG_UPPER_RE = re.compile(r"[A-Z]")
+_SMUG_LOWER_RE = re.compile(r"[a-z]")
 
 # Header and YAML/JSON secret keys; spaces inside names are bounded to prevent ReDoS.
 _HEADER_NAMES = (
@@ -309,16 +314,15 @@ def _is_hard_tail_delim(folded: str, i: int, n: int) -> bool:
 
 
 def _is_smuggled_token(tok: str, *, at_delim: bool, allow_plain_at_delim: bool) -> bool:
-    if not tok or tok.endswith(":"):
+    if not tok or tok[-1] == ":":
         return False
-    low = tok.lower()
-    if low.startswith(("-", "/", "http://", "https://", "ssh://", "git://", "mailto:", "ftp://")):
+    if tok[0] in ("-", "/"):
         return False
-    if ":" in tok and low.partition(":")[0] in _BENIGN_SCHEMES:
+    if ":" in tok and tok.partition(":")[0].lower() in _BENIGN_SCHEMES:
         return False
-    if _SMUG_KEY_EQ_RE.match(tok):
+    if "=" in tok and _SMUG_KEY_EQ_RE.match(tok):
         return False
-    if "redacted" in low:
+    if ("r" in tok or "R" in tok) and "redacted" in tok.lower():
         return True
     if tok.isdigit():
         return False
@@ -326,6 +330,12 @@ def _is_smuggled_token(tok: str, *, at_delim: bool, allow_plain_at_delim: bool) 
         return True
     if _SMUG_PLAIN_WORD_RE.match(tok):
         return False
+    if tok.isascii():
+        if _SMUG_ALPHA_RE.search(tok) is None:
+            return False
+        if _SMUG_SYM_OR_DIGIT_RE.search(tok) is not None:
+            return True
+        return _SMUG_UPPER_RE.search(tok, 1) is not None and _SMUG_LOWER_RE.search(tok) is not None
     if not any(c.isalpha() for c in tok):
         return False
     has_digit = any(c.isdigit() for c in tok)
@@ -336,39 +346,52 @@ def _is_smuggled_token(tok: str, *, at_delim: bool, allow_plain_at_delim: bool) 
 def _scan_smuggled_tail_end(
     text: str, folded: str, after_red: int, *, allow_plain_at_delim: bool, stop_chars: str,
 ) -> int:
-    """Return end index of a smuggled token following `[REDACTED]<hws>`, or after_red."""
+    """Return end index of smuggled token(s) following `[REDACTED]<hws>`, or after_red."""
     n = len(text)
-    sp = _skip_hws_or_pct_space(folded, after_red, n)
-    if sp == after_red or sp >= n or folded[sp] in "\n,;\"'()]}{<>":
-        return after_red
-    if folded[sp] == "[" and not _redacted_marker_len(folded, sp):
-        return after_red
-    j = sp
-    while j < n:
-        ch = folded[j]
-        if ch == "[":
-            mlen = _redacted_marker_len(folded, j)
-            if mlen:
-                j += mlen
+    cur = after_red
+    while True:
+        sp = _skip_hws_or_pct_space(folded, cur, n)
+        if sp == cur or sp >= n or folded[sp] in "\n,;\"'()]}{<>":
+            return cur
+        if folded[sp] == "[" and not _redacted_marker_len(folded, sp):
+            return cur
+        j = sp
+        while j < n:
+            m_chunk = _SMUG_CHUNK_RE.match(folded, j)
+            if m_chunk is not None:
+                j = m_chunk.end()
+                if j >= n:
+                    break
+            ch = folded[j]
+            if ch == "[":
+                mlen = _redacted_marker_len(folded, j)
+                if mlen:
+                    j += mlen
+                    continue
+                j += 1
                 continue
-        if ch in stop_chars:
-            break
-        if ch == "%" and (
-            _encoded_stop_len(folded, j)
-            or folded.startswith(("%26", "%3b", "%23", "%2526", "%253b", "%2523"), j)
+            if ch in stop_chars:
+                break
+            if ch == "%":
+                if (
+                    _encoded_stop_len(folded, j)
+                    or folded.startswith(("%26", "%3b", "%23", "%2526", "%253b", "%2523"), j)
+                ):
+                    break
+                j += 1
+                continue
+            j += 1
+        if j == sp:
+            return cur
+        tok = text[sp:j]
+        if _is_smuggled_token(
+            tok,
+            at_delim=_is_hard_tail_delim(folded, j, n),
+            allow_plain_at_delim=allow_plain_at_delim,
         ):
-            break
-        j += 1
-    if j == sp:
-        return after_red
-    tok = text[sp:j]
-    if _is_smuggled_token(
-        tok,
-        at_delim=_is_hard_tail_delim(folded, j, n),
-        allow_plain_at_delim=allow_plain_at_delim,
-    ):
-        return j
-    return after_red
+            cur = j
+            continue
+        return cur
 
 
 def _redact_pem_der(text: str, folded: str) -> str:
@@ -752,7 +775,8 @@ def _redact_standalone_schemes(text: str, folded: str) -> str:
                 continue
             # Only swallow secret-shaped smuggled tokens after `Bearer [REDACTED] `, preserving prose like `for call`.
             tail_end = end
-            if text.startswith("[REDACTED]", val_start) and end == val_start + 10:
+            red_len = _redacted_marker_len(folded, val_start)
+            if red_len and end == val_start + red_len:
                 tail_end = _scan_smuggled_tail_end(
                     text,
                     folded,
@@ -783,7 +807,8 @@ def _redact_standalone_schemes(text: str, folded: str) -> str:
                     break
                 end += 1
             tok = text[val_start:end]
-            if tok == "[REDACTED]":
+            red_len = _redacted_marker_len(folded, val_start)
+            if red_len and end == val_start + red_len:
                 tail_end = _scan_smuggled_tail_end(
                     text,
                     folded,
@@ -791,7 +816,7 @@ def _redact_standalone_schemes(text: str, folded: str) -> str:
                     allow_plain_at_delim=False,
                     stop_chars=" \t\n\"',;)]}>&#",
                 )
-                if tail_end > end:
+                if tail_end > end or tok != "[REDACTED]":
                     out.append(text[pos:val_start])
                     out.append("[REDACTED]")
                     pos = tail_end
@@ -1424,6 +1449,7 @@ def _sanitize_diagnostic(text: str) -> str:
     s = _strip_controls_pre_fold(text)
     folded = s.translate(_ASCII_LOWER_TRANS)
     for stage in (
+        _collapse_double_redacted,
         _redact_pem_der,
         _redact_headers_and_kv,
         _redact_standalone_schemes,
