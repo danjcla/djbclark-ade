@@ -6,14 +6,20 @@ All fixtures live in tmp_path with no dependency on the live $HOME or remote hos
 """
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
+import signal
+import stat as stat_mod
 import subprocess
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import yaml
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "skills" / "model-routing" / "scripts" / "chains-check.py"
@@ -194,14 +200,6 @@ def test_ssh_fallback_rejects_unsafe_host(bad_host, monkeypatch):
 # Hardening tests (dual-scanner safe: synthetic secrets assembled via _join)
 # ---------------------------------------------------------------------------
 
-import errno  # noqa: E402
-import signal  # noqa: E402
-import stat as stat_mod  # noqa: E402
-import time  # noqa: E402
-from types import SimpleNamespace  # noqa: E402
-
-import yaml  # noqa: E402
-
 
 def _join(*parts: str) -> str:
     return "".join(parts)
@@ -277,6 +275,15 @@ def test_safe_read_text_rejects_symlinks_fifo_dir_oversize_utf8_nul_and_dotdot(t
     sym_leaf.symlink_to(real)
     with pytest.raises(OSError):
         mod._safe_read_text(sym_leaf, max_bytes=1024)
+
+    # Hardlinked leaf rejected (`st_nlink != 1`).
+    hard_src = tmp_path / "hard_src.yaml"
+    hard_src.write_text("ok: true\n", encoding="utf-8")
+    hard_leaf = tmp_path / "hard.yaml"
+    os.link(hard_src, hard_leaf)
+    with pytest.raises(OSError) as exc_hard:
+        mod._safe_read_text(hard_leaf, max_bytes=1024)
+    assert exc_hard.value.errno == errno.EMLINK
 
     # Symlinked parent directory rejected (even when optional=True).
     real_dir = tmp_path / "rdir"
@@ -379,6 +386,7 @@ def test_macos_root_alias_checks(monkeypatch):
         '{"x":-Infinity}',
         '{"x":1e999}',
         '{"x":1e-999}',
+        '{"x":' + "9" * 200 + "}",
         '{"x":' + "9" * 4301 + "}",
         "[" * 200 + "]" * 200,
         '{"a":"\\uD800"}',
@@ -457,6 +465,7 @@ def test_yaml_preparse_rejects_bad_inputs_without_calling_load(payload, monkeypa
         "a: .inf\n",
         "a: -.inf\n",
         "a: 1.0e+999\n",
+        "a: " + "9" * 200 + "\n",
         "a: " + "9" * 4301 + "\n",
         "[1, 2]: bad\n",
         "<<: {a: 1}\n",
@@ -602,6 +611,18 @@ def test_ssh_read_text_rejects_bad_relpath_and_sanitizes_stderr(monkeypatch):
     with pytest.raises(ValueError):
         mod._ssh_read_text("bigmac", "-f")
 
+    seen_argvs: list[list[str]] = []
+
+    def capture_ok(argv, **_kw):
+        seen_argvs.append(argv)
+        return 0, "ok", ""
+
+    monkeypatch.setattr(mod, "_run_bounded_subprocess", capture_ok)
+    assert mod._ssh_read_text("bigmac", ".hermes/config.yaml") == "ok"
+    assert mod._ssh_read_text("bigmac", "dir/a;id") == "ok"
+    assert seen_argvs[0][-3:] == ["cat", "--", ".hermes/config.yaml"]
+    assert seen_argvs[1][-3:] == ["cat", "--", "'dir/a;id'"]
+
     secret_val = _join("sk-", "ant-", "api03-1234567890abcdef")
     auth_hdr = _join("Authorization: ", "Bear", "er ", secret_val)
 
@@ -625,6 +646,7 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
     tok_anth = _join("sk-", "ant-", "api03-ABCDEF1234567890")
     tok_oai = _join("sk-", "proj-", "ABCDEFGH12345678901234")
     tok_gh = _join("ghp_", "AbCdEfGhIjKlMnOpQrStUvWx")
+    tok_gh_pat = _join("github_", "pat_", "11ABCDEFG1234567890abcde")
     tok_slk = _join("xox", "b-", "1234567890-abcdef")
     tok_gl = _join("glp", "at-", "abcdefgh1234567890")
     tok_hf = _join("hf_", "AbCdEfGhIjKlMnOpQrStUvWx")
@@ -636,22 +658,61 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
     tok_str = _join("sk_", "live_", "1234567890abcdefghij")
     tok_jwt = _join("eyJhbGciOi", "JIUzI1NiJ9", ".eyJzdWIiOi", "IxMjM0NTY3ODkwIn0", ".dozjgNryP4", "J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U")
     tok_disc = _join("MTIzNDU2Nzg5MDEyMzQ1Njc4", ".GabcDE.", "abcdefghijklmnopqrstuvwxyz1234")
+    tok_disc19 = _join("M", "a" * 18, ".GabcDE.", "b" * 32)
     tok_mfa = _join("mfa.", "abcdefghijklmnopqrstuvwxyz1234")
     der_blob = _join("MIIE", "owIBAAKCAQEA", "0" * 32)
     slack_wh = _join("https://", "hooks.slack.com/", "services/", "T00000000/", "B00000000/", "XXXXXXXXXXXXXXXX")
+    disc_wh = _join("https://", "discord.com/", "api/v10/", "webhooks/", "1234567890/", "AbCdEfGhIjKlMnOpQrStUvWx")
     pem_block = _join("-----BEGIN ", "PRIVATE KEY-----\nMIIEvgIBADAN\n-----END ", "PRIVATE KEY-----")
     pem_bare = _join("-----BEGIN ", "RSA PRIVATE KEY-----\nMIIEowIBAAK")
     pass_val = _join("sup3r", "S3cr3tVal")
     user_pass = _join("alice", ":", pass_val)
+    pem_pgp_trunc = _join("-----BEGIN ", "PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBF", pass_val)
+    ppk_v2 = _join(
+        "PuTTY-User-",
+        "Key-File-2: ssh-rsa\nEncryption: none\nComment: test\nPublic-Lines: 1\nAAAAB3Nza\n",
+        "Private-",
+        "Lines: 1\n",
+        pass_val,
+        "AAAA\nPrivate-",
+        "MAC: ",
+        "01234567",
+        pass_val,
+    )
+    ppk_v3 = _join(
+        "PuTTY-User-",
+        "Key-File-3: ssh-ed25519\nEncryption: aes256-cbc\nKey-Derivation: Argon2id\n",
+        "Argon2-",
+        "Salt: ",
+        "deadbeef",
+        pass_val,
+        "\nPublic-Lines: 1\nAAAAC3Nza\nPrivate-",
+        "Lines: 1\n",
+        pass_val,
+        "BBBB\nPrivate-",
+        "MAC: ",
+        "fedcba98",
+        pass_val,
+    )
+    ppk_trunc = _join("PuTTY-User-", "Key-File-2: ssh-rsa\nEncryption: none\nPrivate-", "Lines: 1\n", pass_val, "AAAA")
+    ppk_json = _join('"PuTTY-User-', "Key-File-2: ssh-rsa\\nEncryption: none\\nPrivate-", "Lines: 1\\n", pass_val, "\\nPrivate-", "MAC: ", '0123"')
+    ppk_standalone = _join("Private-", "Lines: 1\n", pass_val, "AAAA\nPrivate-", "MAC: ", "0123", pass_val)
 
     cases: list[tuple[str, str]] = [
         # ANSI / C1 / controls
         ("\x1b[31merr\x1b[0m\x9b32mok\x1b]0;title\x07\x1b/def\x80\u200b\u2028\u2029\x7f", "\x1b"),
         ("\x1bP1;2dcs\x1b\\after", "dcs"),
-        # PEM / DER
+        # PEM / PGP / PuTTY PPK / DER
         (pem_block, "MIIEvgIBADAN"),
         (pem_bare, "MIIEowIBAAK"),
+        (pem_pgp_trunc, pass_val),
+        (ppk_v2, pass_val),
+        (ppk_v3, pass_val),
+        (ppk_trunc, pass_val),
+        (ppk_json, pass_val),
+        (ppk_standalone, pass_val),
         (der_blob, der_blob),
+        (_join("key=", der_blob), der_blob),
         # HTTP headers (multi-space, obs-fold, multiline, CRLF, quoted, JSON-escaped)
         (_join("API  Key: ", pass_val), pass_val),
         (_join("Authorization: ", "Bear", "er ", tok_anth, "\r\n  ", pass_val), pass_val),
@@ -661,16 +722,20 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
         (_join("private-token: ", pass_val), pass_val),
         (_join("Cookie: sid=", pass_val), pass_val),
         (_join("curl -H \"API  Key: ", pass_val, "\" https://example.com"), pass_val),
-        (_join("{\\" , '"Authorization": "Bea', 'rer ', pass_val, '"}'), pass_val),
-        (_join('\\"', 'Authorization\\"', ': \\"Bea', 'rer ', pass_val, '\\"'), pass_val),
-        (_join('msg="Authorization: Bea', 'rer ', pass_val, '\\n  fold', pass_val, '\\nNext: ok"'), pass_val),
+        (_join("cu", "rl -H ", "X-API-Key:", pass_val, " https://example.com"), pass_val),
+        (_join("{\\", '"Authorization": "Bea', "rer ", pass_val, '"}'), pass_val),
+        (_join('\\"', 'Authorization\\"', ': \\"Bea', "rer ", pass_val, '\\"'), pass_val),
+        (_join('msg="Authorization: Bea', "rer ", pass_val, "\\n  fold", pass_val, '\\nNext: ok"'), pass_val),
         # Standalone auth schemes
         (_join("Bea", "rer ", pass_val), pass_val),
         (_join("Ba", "sic ", "dXNlcjp", "wYXNz"), "wYXNz"),
-        (_join("Digest username=\"alice\", response=\"", pass_val, "\""), pass_val),
-        (_join("Hawk id=\"a\", mac=\"", pass_val, "\""), pass_val),
+        (_join('Digest username="alice", response="', pass_val, '"'), pass_val),
+        (_join('Hawk id="a", mac="', pass_val, '"'), pass_val),
         (_join("AWS4-HMAC-SHA256 Credential=AKIA/2026, Signature=", pass_val), pass_val),
-        # YAML block scalars
+        # YAML keys & block scalars (incl. api_token)
+        (_join("api_", "token: ", pass_val), pass_val),
+        (_join("auth:\n  api_", "token: ", pass_val, "\n  provider: ok"), pass_val),
+        (_join("api_", "token: |\n  ", pass_val, "\nprovider: ok\n"), pass_val),
         (_join("api_key: |\n  ", pass_val, "\n  more_secret\nprovider: ok\n"), pass_val),
         (_join("api_key: |-\n  ", pass_val, "\nprovider: ok\n"), pass_val),
         (_join("api_key: |+\n  ", pass_val, "\nprovider: ok\n"), pass_val),
@@ -682,6 +747,10 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
         (_join("https://example.com/cb?auth_code=", pass_val, "&hmac=", pass_val), pass_val),
         (_join("https://example.com/cb?x_goog_sig=", pass_val), pass_val),
         (_join("https://example.com/cb?code=", pass_val), pass_val),
+        (_join("https://example.com/cb?key=", pass_val), pass_val),
+        (_join("url=https://example.com/auth?otp=", pass_val), pass_val),
+        (_join("url=https://example.com/auth?token=", pass_val), pass_val),
+        (_join("https://example.com/cb;jsessionid=", pass_val, "?a=1"), pass_val),
         (_join("https://example.com/cb;jsessionid=", pass_val, "#token=", pass_val), pass_val),
         (_join("https://example.com/cb?next=https://evil.example/", pass_val), pass_val),
         (_join("redirect=//", user_pass, "@example.com/p"), pass_val),
@@ -695,25 +764,67 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
         (_join("https%3A%2F%2F", "alice%3A", pass_val, "%40example.com%2Fp"), pass_val),
         (_join("https%253A%252F%252F", "alice%253A", pass_val, "%2540example.com%252Fp"), pass_val),
         (_join("conn ", user_pass, "@db.internal:5432"), pass_val),
-        # Bracket / [REDACTED] smuggling
+        # Bracket / [REDACTED] / slash / @/ smuggling (Wave 2 regressions)
+        (_join("tok", "en=[[REDACTED]]", pass_val), pass_val),
+        (_join("tok", "en=[[[REDACTED]]]", pass_val), pass_val),
+        (_join("tok", "en=[[REDACTED]] ", pass_val), pass_val),
+        (_join("tok", "en=[[REDACTED]", pass_val), pass_val),
         (_join("https://[REDACTED]:", pass_val, "@example.com/"), pass_val),
+        (_join("https://[REDACTED]", pass_val, "@example.com/a"), pass_val),
+        (_join("https://[REDACTED]/", pass_val, "@example.com/a"), pass_val),
+        (_join("https://[REDACTED]//", pass_val, "@example.com/a"), pass_val),
+        (_join("https://[REDACTED]", pass_val, "%40example.com/a"), pass_val),
+        (_join("https%3A%2F%2F[REDACTED]", pass_val, "%40example.com%2Fa"), pass_val),
+        (_join("https://%5BREDACTED%5D/", pass_val, "@example.com/a"), pass_val),
+        (_join("https%3A%2F%2F%5BREDACTED%5D%2F", pass_val, "%40example.com%2Fa"), pass_val),
+        (_join("tok", "en=[REDACTED] ", pass_val), pass_val),
+        (_join("tok", "en=[REDACTED]  ", pass_val), pass_val),
+        (_join("https://example.com/?tok", "en=[REDACTED] ", pass_val), pass_val),
+        (_join("https://example.com/?tok", "en=[REDACTED] ", pass_val, "&x=1"), pass_val),
+        (_join("https://[REDACTED] ", pass_val, "@example.com/a"), pass_val),
+        (_join("https://[REDACTED]  ", pass_val, "@example.com/a"), pass_val),
+        (_join("//[REDACTED] ", pass_val, "@example.com/a"), pass_val),
+        (_join("// [REDACTED] ", pass_val, "@example.com/a"), pass_val),
+        (_join("//[REDACTED] ", pass_val), pass_val),
+        (_join("// [REDACTED] ", pass_val), pass_val),
+        (_join("https://[REDACTED] ", pass_val), pass_val),
+        (_join("url=//[REDACTED] ", pass_val, "@example.com/a"), pass_val),
+        (_join("tok", "en=//[REDACTED] ", pass_val), pass_val),
+        (_join("tok", "en=//[REDACTED]  ", pass_val), pass_val),
+        (_join("tok", "en=//[REDACTED]", pass_val), pass_val),
+        (_join("https://", pass_val, ":/@example.com/a"), pass_val),
+        (_join("https://alice:/", pass_val, "@example.com/a"), pass_val),
+        (_join("https:///", pass_val, "@example.com/a"), pass_val),
+        (_join("alice:/", pass_val, "@example.com"), pass_val),
+        (_join(pass_val, ":/@example.com"), pass_val),
+        (_join("https://alice@/", pass_val, "@example.com/a"), pass_val),
+        (_join("alice@/", pass_val, "@example.com"), pass_val),
+        (_join("[REDACTED]:", pass_val, "@example.com"), pass_val),
+        (_join("[REDACTED]@/", pass_val, "@example.com"), pass_val),
         (_join("Bea", "rer [REDACTED]", pass_val), pass_val),
+        (_join("Bea", "rer [[REDACTED]]", pass_val), pass_val),
         ("[[REDACTED]]", "[[REDACTED]]"),
         ("[[[REDACTED]]]", "[[REDACTED]]"),
-        # CLI flags
-        (_join("tool --token ", pass_val), pass_val),
-        (_join("tool --bearer=", pass_val), pass_val),
-        (_join("tool --api-key ", pass_val), pass_val),
-        (_join("tool --password ", pass_val), pass_val),
-        (_join("tool --user ", user_pass), pass_val),
-        (_join("tool --proxy-user ", user_pass), pass_val),
+        # CLI flags (incl. --oauth2-bearer= and leading-flag form)
+        (_join("tool --tok", "en ", pass_val), pass_val),
+        (_join("tool --bear", "er=", pass_val), pass_val),
+        (_join("cu", "rl --oauth2-", "bearer=", pass_val, " https://example.com"), pass_val),
+        (_join("cu", "rl --oauth2-", "bearer ", pass_val, " https://example.com"), pass_val),
+        (_join("--oauth2-", "bearer=", pass_val), pass_val),
+        (_join('["cu', 'rl", "--oauth2-', "bearer=", pass_val, '"]'), pass_val),
+        (_join("tool --api-", "key ", pass_val), pass_val),
+        (_join("tool --pass", "word ", pass_val), pass_val),
+        (_join("tool --us", "er ", user_pass), pass_val),
+        (_join("tool --proxy-", "user ", user_pass), pass_val),
         (_join("cu", "rl -u ", user_pass, " https://example.com"), pass_val),
         (_join("cu", "rl -sS -U ", user_pass, " https://example.com"), pass_val),
         (_join("cu", "rl -u", user_pass, " https://example.com"), pass_val),
+        (_join("tool -u", user_pass, " https://example.com"), pass_val),
         # Token prefixes
         (tok_anth, tok_anth),
         (tok_oai, tok_oai),
         (tok_gh, tok_gh),
+        (tok_gh_pat, tok_gh_pat),
         (tok_slk, tok_slk),
         (tok_gl, tok_gl),
         (tok_hf, tok_hf),
@@ -725,8 +836,10 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
         (tok_str, tok_str),
         (tok_jwt, tok_jwt),
         (tok_disc, tok_disc),
+        (tok_disc19, tok_disc19),
         (tok_mfa, tok_mfa),
         (slack_wh, "XXXXXXXXXXXXXXXX"),
+        (disc_wh, "AbCdEfGhIjKlMnOpQrStUvWx"),
     ]
 
     for raw, forbidden in cases:
@@ -735,10 +848,16 @@ def test_sanitizer_redacts_all_secret_classes_and_is_idempotent():
         assert forbidden not in once, f"leaked {forbidden!r} in {once!r}"
         assert once == twice, f"not idempotent: {once!r} != {twice!r}"
 
-    # Verify ANSI / escaped / YAML sibling preservation details.
+    # Verify ANSI / escaped / YAML sibling / exact-bracket outputs.
     assert "/def" in s("\x1b/def")
     assert "provider: ok" in s(_join("api_key: |\n  ", pass_val, "\nprovider: ok\n"))
+    assert "provider: ok" in s(_join("auth:\n  api_", "token: ", pass_val, "\n  provider: ok"))
     assert s("[[REDACTED]]") == "[REDACTED]"
+    assert s(_join("tok", "en=[[REDACTED]]", pass_val)) == "token=[REDACTED]"
+    assert s(_join("tok", "en=//[REDACTED] ", pass_val)) == "token=[REDACTED]"
+    assert s(_join("https://alice@/", pass_val, "@example.com/a")) == "https://[REDACTED]@example.com/a"
+    assert s(_join("[REDACTED]:", pass_val, "@example.com")) == "[REDACTED]@example.com"
+    assert s(_join("https://example.com/cb;jsessionid=", pass_val, "?a=1")) == "https://example.com/cb;jsessionid=[REDACTED]?a=1"
 
 
 def test_sanitizer_preserves_benign_strings():
@@ -748,6 +867,7 @@ def test_sanitizer_preserves_benign_strings():
         "git@github.com:owner/repo.git",
         "https://example.com/clean/path",
         "https://example.com/@alice/post",
+        "https://example.com:8080/@alice/post",
         "https:\\/\\/example.com\\/@alice\\/post",
         "mailto:alice@example.com",
         "ghcr.io/org/image@sha256:0123456789abcdef0123456789abcdef",
@@ -759,6 +879,14 @@ def test_sanitizer_preserves_benign_strings():
         '["[REDACTED]"]',
         "// [REDACTED]",
         "Digest sha256:abcdef0123456789",
+        "error using Bearer [REDACTED] for call",
+        "got Basic [REDACTED] failure",
+        "token=[REDACTED] for call",
+        "token=[REDACTED] status=ok",
+        "https://[REDACTED]/clean/path",
+        "https://[REDACTED]@example.com/a",
+        "file:///etc/hosts",
+        "file:///@alice/file",
         "xai-oauth / grok-4.7",
         "cline2 / cline-pass/glm-5.3-flash",
     ]
@@ -775,14 +903,21 @@ def test_sanitizer_linear_time_probes():
         "100k_basic": _join("Ba", "sic ", "A" * 100_000),
         "Basic*8k": _join("Ba", "sic ") * 8_000,
         "50k_json_esc": _join('{"x":"', '\\"' * 25_000, '"}'),
+        "50k_query": _join("?", "a=1&" * 12_500),
+        "50k_eq": "a=" * 25_000,
+        "50k_colon": "a:" * 25_000,
+        "50k_cli_u": _join("cu", "rl ", "-u " * 16_666),
         "enc_https_bare_at_50k": _join("https%3A%2F%2F", "a" * 50_000, "@"),
         "enc_https_bare_at_100k": _join("https%3A%2F%2F", "a" * 100_000, "@"),
+        "enc_https_bare_at_red_50k": _join("https%3A%2F%2F", "[REDACTED]" * 5_000, "%40"),
         "enc2_https_bare_at_50k": _join("https%253A%252F%252F", "a" * 50_000, "@"),
         "https_ats_up_4k": _join("https://", _join("u", ":", "p", "@") * 4_000, "example.com/p"),
         "https_ats_up_8k": _join("https://", _join("u", ":", "p", "@") * 8_000, "example.com/p"),
         "http_ats_up_4k": _join("http://", _join("u", ":", "p", "@") * 4_000, "example.com/p"),
         "http_ats_up_8k": _join("http://", _join("u", ":", "p", "@") * 8_000, "example.com/p"),
+        "paren_dbl_slash_4k": _join("(//" * 4_000, "a@b"),
         "eq_dbl_open_50k": _join("k=", "[" * 50_000, "REDACTED]]"),
+        "50k_red_smug": _join("https://[REDACTED] " * 2_500, "@"),
         "nested_uri_bomb": _join("https://a.example/?u=" * 500, "https://", _join("u", ":", "p"), "@b.example/"),
         "nested_uri_repeat": _join("https://" * 1_000, _join("u", ":", "p"), "@b.example/"),
         "nested_uri_pct": _join("https%3A%2F%2F" * 1_000, "u%3Ap%40b.example"),
