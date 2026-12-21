@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import importlib.util
 import io
 import json
@@ -15,6 +16,7 @@ import time
 import types
 import unittest
 from unittest import mock
+import warnings
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "bin" / "ade_coord_wake_once.py"
@@ -74,10 +76,18 @@ class WakeOnceTests(unittest.TestCase):
         self.root = Path(self._tmp.name).resolve()
 
     def _run_main(self, argv: list[str], env: dict[str, str] | None = None):
+        # Flush leaked sqlite3 connections from earlier test modules (e.g. Python 3.14 GC).
+        gc.collect()
         stdout = io.StringIO()
         stderr = io.StringIO()
         ctx = mock.patch.dict(os.environ, env, clear=False) if env is not None else contextlib.nullcontext()
-        with ctx, contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        with (
+            ctx,
+            warnings.catch_warnings(),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            warnings.filterwarnings("ignore", category=ResourceWarning, message=r".*sqlite3\.Connection.*")
             rc = self.mod.main(argv)
         return rc, stdout.getvalue(), stderr.getvalue()
 
@@ -492,6 +502,32 @@ class WakeOnceTests(unittest.TestCase):
             ("trail_q_dot_space", _join("https://h/?tok", "en=", s1, ". ", s2), [s1, s2]),
             ("trail_q_space", _join("tok", "en=", s1, "? ", s2), [s1, s2]),
             ("digest", _join('Digest username="alice", response="', s1, '", nonce="', s2, '"'), ["alice", s1, s2]),
+            ("digest_hdr", _join("Authori", "zation: Di", 'gest username="a", response="', s1, '"'), [s1]),
+            ("digest_hdr_crlf", _join("ok\r\nAuthori", "zation: Di", 'gest username="a", response="', s1, '"'), [s1]),
+            ("digest_hdr_json_esc", _join('{"h": "Authori', "zation: Di", 'gest username=\\"a\\", response=\\"', s1, '\\""}'), [s1]),
+            ("digest_unquoted", _join("Authori", "zation: Di", "gest username=a, response=", s1), [s1]),
+            ("digest_unclosed", _join("Authori", "zation: Di", 'gest username="', s1), [s1]),
+            ("discord_rel", _join("/api/", "v9/", "webhooks/", "123456789012345678/", s1), ["123456789012345678", s1]),
+            ("discord_rel_unv", _join("/api/", "webhooks/", "123456789012345678/", s1), ["123456789012345678", s1]),
+            ("discord_rel_pct", _join("%2fapi%2f", "v9%2f", "webhooks%2f", "123456789012345678%2f", s1), ["123456789012345678", s1]),
+            ("red_smug_tok_sp", _join("tok", "en=[REDACTED] ", s1), [s1]),
+            ("red_smug_tok_sp_multi", _join("tok", "en=[REDACTED] ", s1, " [REDACTED] ", s2), [s1, s2]),
+            ("red_smug_tok_sp_bearer", _join("Bear", "er [REDACTED] ", s1), [s1]),
+            ("red_smug_tok_sp_uri", _join("https://h//tok", "en=[REDACTED] https://example.com/?a=", s1), [s1]),
+            ("red_smug_tok_sp_uri_path", _join("https://h/api/[REDACTED] ", s1), [s1]),
+            ("eq_dbl_slash_red_red_sp", _join("k=//[REDACTED] [REDACTED] ", s1), [s1]),
+            ("eq_dbl_slash_red_red_sp_tok", _join("tok", "en=//[REDACTED] [REDACTED] ", s1), [s1]),
+            ("eq_dbl_slash_red_red_sp_pct", _join("k=%252f%252f[REDACTED] [REDACTED] ", s1), [s1]),
+            ("cli_u_spaced_nocol", _join("tool ", "-u ", "alice ", s1, " https://example.com"), [s1]),
+            ("cli_u_spaced_empty_u", _join("tool ", "-u ", ": ", s1), [s1]),
+            ("cli_u_spaced_attached_u", _join("tool ", "-u", "alice: ", s1), [s1]),
+            ("cli_u_spaced_q_pw", _join("tool ", "-u ", 'alice: "', s1, '"'), [s1]),
+            ("cli_u_spaced_q_both", _join("tool ", "-u ", '"alice": "', s1, '"'), [s1]),
+            ("https_sp_at_trail", _join("https:// ", s1, " @example.com/a"), [s1]),
+            ("https_sp_at_user_col_sp", _join("https://user: ", s1, "@example.com/a"), [s1]),
+            ("https_sp_at_enc2", _join("https://user%253a ", s1, "%2540example.com/a"), [s1]),
+            ("https_sp_at_rep", _join("https:// ", "a @ " * 8), []),
+            ("https_bare_at_rep", "https://a@b https://a@b ", []),
             ("ansi_osc", _join("\x1b]0;evil\x07ok\x1b[31mred\x1b[0m\u202ebidi\x00\ud800"), ["\x1b", "\u202e", "\x00", "\ud800", "evil"]),
             ("c1_osc", _join("\x9d0;title\x9cok\x9b31m"), ["\x9d", "\x9c", "\x9b", "title"]),
             ("brackets_collapse", _join("[[REDACTED]][REDACTED] ", s1), []),
@@ -509,10 +545,17 @@ class WakeOnceTests(unittest.TestCase):
             "missing Authorization header",
             "error: invalid role_id foo_bar-1",
             "bearer of good news",
+            "the bearer token arrived safely",
+            "the bearer token was accepted safely",
             "token is invalid",
+            "git push -u origin main",
+            "TOKEN_TTL=3600 max_tokens=1024",
             "mailto:user@example.com",
+            "see https://example.com or mail alice@example.com",
         ):
             self.assertNotIn("[REDACTED]", self.mod._sanitize_diag(benign))
+        self.assertEqual(self.mod._sanitize_diag("the bearer token arrived safely"), "the bearer token arrived safely")
+        self.assertEqual(self.mod._sanitize_diag("git push -u origin main"), "git push -u origin main")
 
     def test_sanitizer_linear_timing_50k(self) -> None:
         shapes = [
