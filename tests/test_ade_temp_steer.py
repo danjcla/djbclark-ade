@@ -457,7 +457,7 @@ def test_state_file_path_and_env_validation(tmp_path: Path, monkeypatch) -> None
         assert ts.is_enabled(env=env_bad_h)[0] is False
 
     # Sanitized error message on invalid state path containing ANSI + URI creds.
-    secret_tok = "TopSecretVal99"
+    secret_tok = _join("Top", "Sec", "ret", "Val", "99")
     bad_uri_path = _join("bad\x1b[31mhttps://op:", secret_tok, "@example.invalid/s.json")
     with pytest.raises(ValueError) as exc_info:
         ts.state_file_path(env={ts.ENV_STATE_FILE: bad_uri_path})
@@ -987,3 +987,131 @@ def test_sanitize_diag_secrets_ansi_preserve_idempotency_and_timing() -> None:
     # Confirm large URI probes actually redact credentials rather than merely finishing fast.
     assert sn(_join("https://u:", "/" * 60000, "@h")) == "https://[REDACTED]@h"
     assert sn(_join("https://a:b/" * 5499, "https://u", ":", "p@h")) == "https://a:b/" * 5499 + "https://[REDACTED]@h"
+
+
+def test_sanitize_diag_wave2_vectors_smuggling_and_json_preparse() -> None:
+    from unittest.mock import patch
+    import pytest
+
+    def sn(x: str) -> str:
+        return ts.sanitize_diag(x, limit=None)
+
+    tok_a = _join("Zx9", "Qm7", "Kv4", "Lp2", "Rw8")
+    tok_b = _join("Ab3", "Cd5", "Ef7", "Gh9")
+    auth_h = _join("Auth", "orization: ")
+    pauth_h = _join("Proxy-Auth", "orization: ")
+    bea = _join("Bea", "rer ")
+    hwk = _join("Ha", "wk ")
+    j_auth = _join('{"Auth', 'orization": "')
+    ej_auth = _join(r'{\"Auth', r'orization\": \"')
+    red = _join("[", "RED", "ACTED", "]")
+
+    leak_cases = [
+        # 11 core secret vectors
+        ("at_slash_bare", _join("u:", tok_a, "@s/w@evil.example.invalid/p"), [tok_a]),
+        ("at_slash_bare_pct", _join("u%3A", tok_a, "%40s%2Fw%40evil.example.invalid/p"), [tok_a]),
+        ("q_pct5f", _join("https://h.invalid/p?x=1&access%5F", "token=", tok_a), [tok_a]),
+        ("q_pct255f", _join("https://h.invalid/p?x=1&access%255F", "token=", tok_a), [tok_a]),
+        ("q_api_pct2d", _join("https://h.invalid/p?x=1&api%2D", "key=", tok_a), [tok_a]),
+        ("matrix_jsess", _join("https://h.invalid/app;jse", "ssionid=", tok_a), [tok_a]),
+        ("bare_q_acc_pct", _join("q=1%26access%5F", "token%3D", tok_a), [tok_a]),
+        ("bare_q_acc_pct2", _join("q=1%2526access%255F", "token%253D", tok_a), [tok_a]),
+        ("auth_quoted", _join(auth_h, '"quoted \\"', tok_a, '\\" val"'), [tok_a]),
+        ("auth_json_esc", _join(j_auth, bea, '\\"', tok_a, '\\"", "ok": 1}'), [tok_a]),
+        ("auth_json_esc2", _join(ej_auth, bea, r'\\\"', tok_a, r'\\\"\", \"ok\": 1}'), [tok_a]),
+        ("auth_hawk", _join(auth_h, hwk, 'id="id1", ts="1", nonce="n1", mac="', tok_a, '"'), [tok_a, "id1"]),
+        ("auth_custom", _join(auth_h, "Custom ", tok_a), [tok_a]),
+        ("auth_custom_params", _join(auth_h, 'CustomScheme realm="x", to', 'ken="', tok_a, '"'), [tok_a]),
+        ("pauth_hawk", _join(pauth_h, hwk, 'id="id1", ts="1", nonce="n1", mac="', tok_a, '"'), [tok_a, "id1"]),
+        ("pauth_custom", _join(pauth_h, "Custom ", tok_a), [tok_a]),
+        ("st_hawk", _join(hwk, 'id="id1", ts="1", nonce="n1", mac="', tok_a, '"'), [tok_a, "id1"]),
+        ("pct20_scheme", _join("https://h.invalid/?a=1&next=a%20https%3A%2F%2Fu%3A", tok_a, "%40other.invalid"), [tok_a]),
+        # 4 eq_dbl_slash vectors
+        ("eq_dbl_slash_url", _join("https://h.invalid/?next=//u:", tok_a, "@other.invalid/p"), [tok_a]),
+        ("eq_dbl_slash_next", _join("next=//u:", tok_a, "@other.invalid/p"), [tok_a]),
+        ("eq_dbl_slash_bare", _join("redirect=//", tok_a, "@other.invalid/p"), [tok_a]),
+        ("eq_dbl_slash_bare_tok", _join("to", "ken=//", tok_a), [tok_a]),
+        # 8 [REDACTED] smuggling vectors (+ variants)
+        ("red_smug_auth", _join(auth_h, bea, red, " ", tok_a), [tok_a]),
+        ("red_smug_bare_auth", _join(bea, red, " ", tok_a), [tok_a]),
+        ("red_smug_scheme", _join(red, "://u:", tok_a, "@example.invalid/p"), [tok_a]),
+        ("red_smug_pauth", _join(pauth_h, red, " ", tok_a), [tok_a]),
+        ("red_smug_pauth_bea", _join(pauth_h, bea, red, " ", tok_a), [tok_a]),
+        ("red_smug_json_auth", _join(j_auth, bea, red, " ", tok_a, '", "ok": 1}'), [tok_a]),
+        ("red_smug_json_esc", _join(ej_auth, bea, red, " ", tok_a, r'\"}'), [tok_a]),
+        ("red_smug_dbl_slash", _join("https://h.invalid/?next=", red, "//u:", tok_a, "@other.invalid/p"), [tok_a]),
+        ("red_smug_dbl_slash2", _join("https://", red, "//", tok_a, "@other.invalid/p"), [tok_a]),
+        ("red_smug_next_at", _join("https://h.invalid/?next=", red, "@u:", tok_a, "@other.invalid/p"), [tok_a]),
+        ("red_smug_next_at_nocolon", _join("https://h.invalid/?next=", red, "@", tok_a, "@other.invalid/p"), [tok_a]),
+        ("red_smug_next_at_rev", _join("https://h.invalid/?next=", tok_a, "@", red, "@other.invalid/p"), [tok_a]),
+        ("red_smug_next_at_user", _join("https://h.invalid/?next=u:", tok_b, "@", red, "@other.invalid/p"), [tok_b]),
+        ("red_smug_auth_quote", _join(auth_h, '"', red, '" ', tok_a), [tok_a]),
+        ("red_smug_bare_quote", _join(bea, '"', red, '" ', tok_a), [tok_a]),
+        ("red_smug_dbl_brack", _join("[", red, "] to", "ken=", tok_a), [tok_a]),
+        ("red_smug_dbl_brack_scheme", _join("[", red, "]://u:", tok_a, "@example.invalid/p"), [tok_a]),
+        ("red_smug_chain_at", _join("a@b@c@", red, "@h.invalid"), ["a@b"]),
+    ]
+    for name, inp, forbidden in leak_cases:
+        out = sn(inp)
+        for bad in forbidden:
+            assert bad not in out, (name, bad, out)
+        if "]]" not in inp:
+            assert "]]" not in out, (name, out)
+        assert sn(out) == out, (name, out, sn(out))
+
+    assert sn(_join(j_auth, bea, '\\"', tok_a, '\\"", "ok": 1}')) == _join('{"Auth', 'orization": "', red, '", "ok": 1}')
+    assert sn(_join(auth_h, red, " Status: 401")) == _join(auth_h, red, " Status: 401")
+    assert sn(_join(auth_h, bea, red, " ok")) == _join(auth_h, red, " ok")
+    assert sn(_join('{"Auth', 'orization": null, "ok": 1}')) == _join('{"Auth', 'orization": null, "ok": 1}')
+
+    for pres in (
+        "https://[2001:db8::1]/@alice",
+        "https://[2001:db8::1]:8080/@alice",
+        "alice@example.invalid",
+        "mailto:alice@example.invalid",
+        "git@github.com:org/repo.git",
+        "/srv/alice@corp/file",
+    ):
+        assert sn(pres) == pres, pres
+        assert sn(sn(pres)) == pres, pres
+
+    # Verify iterative pre-parse JSON gates fire BEFORE json.loads (loads == 0).
+    preparse_reject = [
+        ("depth_65", "[" * 65 + "]" * 65, 0),
+        ("depth_65_obj", '{"a":' * 65 + "1" + "}" * 65, 0),
+        ("surr_hi", r'"\uD800"', 0),
+        ("surr_lo", r'"\uDC00"', 0),
+        ("surr_end", r'"\uDFFF"', 0),
+        ("surr_pair", r'"\uD800\uDC00"', 0),
+        ("surr_key", r'{"\uD800": 1}', 0),
+        ("surr_raw", '"\ud800"', 0),
+        ("float_1e309", '{"x": 1e309}', 0),
+        ("float_neg_1e309", '{"x": -1e309}', 0),
+        ("float_1e400", '{"x": 1e400}', 0),
+        ("nan", '{"x": NaN}', 0),
+        ("inf", '{"x": Infinity}', 0),
+        ("neg_inf", '{"x": -Infinity}', 0),
+        ("int_4301", '{"x": ' + "1" * 4301 + "}", 0),
+        ("node_bomb", "[" + ",".join(["0"] * (ts.MAX_JSON_NODES + 1)) + "]", 0),
+        ("bom", '\ufeff{"ok": true}', 0),
+        ("dup_key", '{"a": 1, "a": 2}', 1),
+    ]
+    real_loads = json.loads
+    for name, payload, max_loads in preparse_reject:
+        calls = 0
+
+        def _spy(*args, _real=real_loads, **kwargs):
+            nonlocal calls
+            calls += 1
+            return _real(*args, **kwargs)
+
+        with patch.object(json, "loads", side_effect=_spy):
+            with pytest.raises(ValueError):
+                ts._loads_json_strict(payload)
+        assert calls <= max_loads, (name, calls, max_loads)
+
+    assert ts._loads_json_strict("[" * 64 + "]" * 64) is not None
+    assert ts._loads_json_strict(r'"\\uD800"') == r"\uD800"
+    assert ts._loads_json_strict('{"x": ' + "1" * 4300 + "}")["x"] == int("1" * 4300)
+    assert ts._loads_json_strict('{"x": 1e308}')["x"] == 1e308
+    assert ts._loads_json_strict('{"x": "NaN Infinity -Infinity"}')["x"] == "NaN Infinity -Infinity"
