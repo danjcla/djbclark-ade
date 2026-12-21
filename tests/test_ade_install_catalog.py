@@ -746,3 +746,20 @@ def test_validation_error_messages_sanitize_hostile_values() -> None:
             path=Path("a.toml"),
         )
     assert tok not in str(exc4.value)
+
+
+def test_component_summary_allows_controls_but_enforces_exact_str() -> None:
+    cat.validate_catalog_semantics(
+        {"component": [_valid_component(summary="Tool \x1b]52;c;eA==\x07A")]},
+        path=Path("x.toml"),
+    )
+    cat.validate_catalog_semantics(
+        {"component": [_valid_component(summary='fixture\n[[key]]\nname="FAKE"\n')]},
+        path=Path("x.toml"),
+    )
+    for bad_summary in (123, True, [], _SubStr("Tool A")):
+        with pytest.raises(cat.CatalogValidationError, match="summary must be a string"):
+            cat.validate_catalog_semantics(
+                {"component": [_valid_component(summary=bad_summary)]},
+                path=Path("x.toml"),
+            )

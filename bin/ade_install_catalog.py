@@ -1784,6 +1784,7 @@ def _check_container_bounds(obj: Any, *, label: str) -> None:
 
 def _validate_optional_str_field(
     row: dict[str, Any], *, field: str, label: str, require_nonempty: bool = False,
+    allow_controls: bool = False,
 ) -> None:
     val = row.get(field)
     if val is None:
@@ -1792,7 +1793,7 @@ def _validate_optional_str_field(
         raise CatalogValidationError(f"{label}.{field} must be a string")
     if require_nonempty and not val.strip():
         raise CatalogValidationError(f"{label}.{field} must be a non-empty string")
-    if _has_disallowed_control(val):
+    if not allow_controls and _has_disallowed_control(val):
         raise CatalogValidationError(f"{label}.{field}: control characters refused")
 
 
@@ -2022,7 +2023,11 @@ def validate_catalog_semantics(
             )
         _validate_choice_field(row, cls=cls, label=label, noun="components")
         for field in ("install", "update", "probe", "summary", "source", "presence", "notes"):
-            _validate_optional_str_field(row, field=field, label=f"{path_diag}: component[{i}]")
+            # component.summary may carry newlines or legacy escapes; display callers sanitize via _printable.
+            _validate_optional_str_field(
+                row, field=field, label=f"{path_diag}: component[{i}]",
+                allow_controls=(field == "summary"),
+            )
         _validate_platforms(row, label=label)
         _validate_argv_field(row, field="install_argv", path=path, index=i)
         _validate_argv_field(row, field="update_argv", path=path, index=i)
