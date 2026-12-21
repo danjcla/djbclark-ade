@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import importlib
 import json
 import os
 import shutil
@@ -23,8 +24,8 @@ CLI = BIN / "ade-cloud-inbox"
 if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 
-import ade_cloud_inbox as inbox  # noqa: E402
-import ade_sign  # noqa: E402
+inbox = importlib.import_module("ade_cloud_inbox")
+ade_sign = importlib.import_module("ade_sign")
 
 LEAD_UUID = "8a6b7d37-879c-4d6c-9c03-b6fabadd49c0"
 VALID_INBOX_ID = "0123456789abcdef01234567"
@@ -143,6 +144,15 @@ def test_default_inbox_db_validates_home_and_override_env(tmp_path: Path) -> Non
     with _env_override(ADE_CLOUD_INBOX_DB=str(good_override), HOME=str(good_home)):
         assert inbox.default_inbox_db() == good_override
 
+    home_4096 = "/" + ("a" * 4095)
+    with _env_override(ADE_CLOUD_INBOX_DB=None, HOME=home_4096):
+        assert inbox.default_inbox_db() == Path(home_4096) / ".local" / "state" / "djbclark-ade" / "cloud-inbox" / "inbox.db"
+
+    home_utf8_ok = "/" + ("\u00e9" * 2047)
+    assert len(home_utf8_ok.encode("utf-8")) == 4095
+    with _env_override(ADE_CLOUD_INBOX_DB=None, HOME=home_utf8_ok):
+        assert inbox.default_inbox_db() == Path(home_utf8_ok) / ".local" / "state" / "djbclark-ade" / "cloud-inbox" / "inbox.db"
+
     for bad_home in (
         None,
         "",
@@ -150,6 +160,9 @@ def test_default_inbox_db_validates_home_and_override_env(tmp_path: Path) -> Non
         "relative/path",
         f" {good_home}",
         f"{good_home} ",
+        "/" + ("a" * 4096),
+        "/" + ("a" * 5000),
+        "/" + ("\u00e9" * 2048),
         "/tmp/a/../b",
         "/tmp/a\\..\\b",
         "/tmp/bad\tdir",
@@ -166,6 +179,11 @@ def test_default_inbox_db_validates_home_and_override_env(tmp_path: Path) -> Non
         with _env_override(ADE_CLOUD_INBOX_DB=None, HOME=bad_home):
             with pytest.raises(inbox.CloudInboxError):
                 inbox.default_inbox_db()
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(inbox.os, "environ", {"HOME": "/tmp/\ud800"})
+        with pytest.raises(inbox.CloudInboxError, match="control"):
+            inbox.default_inbox_db()
 
     for bad_override in (
         "   ",
@@ -534,7 +552,7 @@ def test_exact_type_checks_reject_bool_subclasses_and_trailing_newline(tmp_path:
 
     for bad_limit in (True, False, 0, -5, 1.5, "10", _IntSub(5)):
         with pytest.raises(inbox.CloudInboxError):
-            inbox.list_messages(limit=bad_limit, inbox_db=db_path)  # noqa: F841
+            inbox.list_messages(limit=bad_limit, inbox_db=db_path)
 
     for bad_bool in (1, 0, "true", None):
         with pytest.raises(inbox.CloudInboxError):
@@ -848,10 +866,143 @@ def test_sanitizer_preserves_benign_strings() -> None:
         f"error using {_join('Bear', 'er')} [REDACTED] for call",
         f"got {_join('Bas', 'ic')} [REDACTED] failure",
         "[REDACTED]",
+        _join("API ", "Key", " is missing"),
+        _join("api", "key", " not configured"),
+        _join("X-API-", "Key", " header"),
+        "https://@example.com/ok",
     ]
     for text in benign:
         assert san(text) == text, f"benign altered: {text!r} -> {san(text)!r}"
         assert san(san(text)) == text
+
+
+def test_sanitizer_wave2_smuggling_nocolon_uri_and_idempotency() -> None:
+    san = inbox.sanitize_diagnostic
+    sec = _join("Zx9", "Qv7", "Kp2", "Rm4")
+    sec_low = _join("sec", "ret", "val", "ue")
+    sec_hex = _join("01234567", "89abcdef", "01234567", "89abcdef")
+
+    bearer = _join("Bear", "er")
+    basic = _join("Bas", "ic")
+    digest = _join("Dig", "est")
+    hawk = _join("Ha", "wk")
+
+    # at_slash_bare_uri pass-1 redaction + idempotency + bare @/ + percent-encoded variants
+    assert _assert_sanitized_idempotent(
+        _join("https://alice@/", sec, "@example.com/a"), sec
+    ) == "https://[REDACTED]@example.com/a"
+    assert _assert_sanitized_idempotent(
+        _join("https%3A%2F%2Falice%40%2F", sec, "%40example.com%2Fa"), sec
+    ) == "https%3A%2F%2F[REDACTED]%40example.com%2Fa"
+    assert _assert_sanitized_idempotent(
+        _join("alice@/", sec, "@example.com/a"), sec
+    ) == "[REDACTED]@example.com/a"
+    assert _assert_sanitized_idempotent(
+        _join("alice", ":", "pw@/", sec, "@example.com/a"), sec
+    ) == "[REDACTED]@example.com/a"
+    assert _assert_sanitized_idempotent(
+        _join("[REDACTED]@/", sec, "@example.com/a"), sec
+    ) == "[REDACTED]@example.com/a"
+    assert _assert_sanitized_idempotent(
+        _join("https://[[REDACTED]]/", sec, "@example.com/a"), sec
+    ) == "https://[REDACTED]@example.com/a"
+
+    # slash_only_pw variants (colon, empty, bare, backslash, embedded secret, non-known scheme)
+    slash_cases = [
+        _join("https://", sec, ":/:@example.com"),
+        _join("https://", sec, "/:@example.com"),
+        _join("https://", sec, ":\\/@example.com"),
+        _join("https://alice:", sec, "/@example.com"),
+        _join("https://alice:/", sec, "@example.com"),
+        _join("https://alice:/", sec, "/@example.com"),
+        _join("https://:", sec, "/@example.com"),
+        _join("https://", sec, "://:@example.com"),
+        _join("https://", sec, ":///:@example.com"),
+        _join("https%3A%2F%2Falice%3A%2F", sec, "%40example.com"),
+        _join("https%3A%2F%2Falice%3A", sec, "%2F%40example.com"),
+        _join(sec, ":/@example.com"),
+        _join(sec, "://@example.com"),
+        _join(sec, ":///@example.com"),
+        _join(sec, ":@example.com"),
+        _join(":/", sec, "@example.com"),
+        _join("alice:/", sec, "@example.com"),
+        _join("alice:", sec, "/@example.com"),
+        _join("url=", sec, ":/@example.com"),
+    ]
+    for sample in slash_cases:
+        _assert_sanitized_idempotent(sample, sec)
+    for bare_alice in (
+        _join("alice", ":/@example.com"),
+        _join("alice", "://@example.com"),
+        _join("alice", ":///@example.com"),
+        _join("alice", ":/:@example.com"),
+        _join("alice", "::/@example.com"),
+        _join("https://alice", ":/:@example.com"),
+    ):
+        out = _assert_sanitized_idempotent(bare_alice, _join("al", "ice"))
+        assert "example.com" in out
+
+    # All 29 smuggling / bracket / double-slash / nocolon header / CLI bearer cases
+    vectors = [
+        (_join("to", "ken=[REDACTED] ", sec), sec),
+        (_join("to", "ken=[REDACTED] ", sec_hex), sec_hex),
+        (_join("https://example.com?to", "ken=[REDACTED] ", sec, "&ok=1"), sec),
+        (_join("to", "ken=[REDACTED]", sec), sec),
+        (_join("[[REDACTED]] ", sec), sec),
+        (_join("[[REDACTED]] ", sec_low), sec_low),
+        (_join(bearer, " [[REDACTED]] ", sec), sec),
+        (_join(bearer, " [[REDACTED]] ", sec_low), sec_low),
+        (_join(bearer, " [[[REDACTED]]] ", sec), sec),
+        (_join(bearer, " [REDACTED] ", sec), sec),
+        (_join(bearer, " [REDACTED]", sec), sec),
+        (_join(bearer, " [REDACTED] [REDACTED] ", sec), sec),
+        (_join(bearer, " [REDACTED] [REDACTED] ", sec_low), sec_low),
+        (_join(bearer, " [REDACTED] [REDACTED] [REDACTED] ", sec), sec),
+        (_join(bearer, " // [REDACTED] ", sec), sec),
+        (_join(basic, " [[REDACTED]] ", sec), sec),
+        (_join(digest, " [[REDACTED]] ", sec), sec),
+        (_join(digest, ' [[REDACTED]] username="a", response="', sec, '"'), sec),
+        (_join(hawk, ' [[REDACTED]] id="a", mac="', sec, '"'), sec),
+        (_join("// [REDACTED] ", sec), sec),
+        (_join("//[REDACTED] ", sec), sec),
+        (_join("// [REDACTED] ", sec_low), sec_low),
+        (_join("to", "ken=// [REDACTED] ", sec), sec),
+        (_join("to", "ken=//[REDACTED] ", sec), sec),
+        (_join("to", "ken=// [REDACTED] [REDACTED] ", sec), sec),
+        (_join("to", "ken=// [REDACTED] ", sec, " [REDACTED]"), sec),
+        (_join("to", "ken=[[REDACTED]] [REDACTED] ", sec), sec),
+        (_join("//to", "ken=[REDACTED] ", sec), sec),
+        (_join("API-", "Key ", sec), sec),
+        (_join("api_", "key ", sec), sec),
+        (_join("API ", "Key ", sec), sec),
+        (_join("API-", "Key ", sec_low), sec_low),
+        (_join("api", "key ", sec), sec),
+        (_join("X-API-", "Key ", sec), sec),
+        (_join("cu", 'rl -H "X-API-', "Key ", sec, '" https://example.com'), sec),
+        (_join("X-API-", "Key [REDACTED]", sec), sec),
+        (_join("tool --bear", "er [[REDACTED]] ", sec), sec),
+        (_join("tool --bear", "er=[[REDACTED]] ", sec), sec),
+        (_join("tool --bear", "er // [REDACTED] ", sec), sec),
+        (_join("tool --bear", "er // [REDACTED] [REDACTED] ", sec), sec),
+        (_join("tool --bear", "er [REDACTED]", sec), sec),
+        (_join("tool --bear", "er [REDACTED] [REDACTED] ", sec_low), sec_low),
+    ]
+    for raw, secret in vectors:
+        _assert_sanitized_idempotent(raw, secret)
+
+    # Confirm idempotency on tricky multi-word tails after smuggling prefixes
+    for tricky in (
+        "// [REDACTED] foo bar",
+        "[[REDACTED]] foo bar",
+        _join(bearer, " [REDACTED] foo bar"),
+        _join(bearer, " [REDACTED] ", sec, " retrying"),
+        _join("to", "ken=// [REDACTED] foo bar"),
+        _join("to", "ken=[REDACTED] foo bar"),
+        _join("https://alice@/", sec, "@example.com/@bob"),
+        _join("to", "ken=[REDACTED] ", "key=", sec),
+    ):
+        o1 = san(tricky)
+        assert san(o1) == o1, f"not idempotent: {tricky!r} -> {o1!r} -> {san(o1)!r}"
 
 
 def test_sanitizer_linear_time_probes_under_60ms() -> None:
@@ -876,6 +1027,16 @@ def test_sanitizer_linear_time_probes_under_60ms() -> None:
         "eq_dbl_open_50k": "x=//" + "a" * 50_000,
         "eq_dbl_open_50k_at": "x=//" * 12_500 + "@",
         "nested_uri_bomb": "https://" * 4_000 + _join("u", ":", "p", "@") + "example.com",
+        "https_ats_sp_8k": "https://" + "a@ " * 8_000,
+        "open_brack_50k": "[" * 50_000,
+        "open_brack_red_50k": "[" * 25_000 + "REDACTED" + "]" * 25_000,
+        "dbl_slash_red_8k": "// [REDACTED] " * 8_000,
+        "dbl_brack_red_8k": "[[REDACTED]] " * 8_000,
+        "bare_at_slash_10k": "a@/" * 10_000,
+        "bare_at_slash_sp_10k": "a@/b " * 10_000,
+        "bare_creds_slash_10k": "a:b/c " * 10_000 + "@x",
+        "sop_chain_25k": "https://a:b/" + "c/" * 25_000 + "@x",
+        "nocolon_sp_50k": _join("X-API-", "Key") + " " * 50_000,
     }
     san("warmup")
     for name, payload in probes.items():
