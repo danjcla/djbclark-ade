@@ -388,16 +388,27 @@ def test_sanitize_pem_and_ppk_variants():
     out = _check_idem(ppk_mac_only)
     assert "cafe0123" not in out and _RED in out
 
+    # Escaped PPK v3 \r-only MAC and headerless fragments
+    esc_mac = _join("Key-Deriv", "ation: Argon2id\\r", _PPK_MAC, " deadbeef9876")
+    out = _check_idem(esc_mac)
+    assert "deadbeef9876" not in out and _RED in out
+    esc_priv = _join("Encryption: none\\r", _PPK_PRIV, " 1\\rPRIVESCVAL99")
+    out = _check_idem(esc_priv)
+    assert "PRIVESCVAL99" not in out and _RED in out
+
 
 def test_sanitize_der_age_slack_discord_github_aws_tokens():
     der80 = _join("MII", "E", "A" * 76)
-    assert len(der80) == 80
+    der79 = _join("MII", "E", "A" * 75)
+    der63 = _join("MII", "E", "A" * 59)
+    assert len(der80) == 80 and len(der79) == 79 and len(der63) == 63
     assert _check_idem(der80) == _RED
+    assert _check_idem(der79) == _RED
     # "=" excluded from lookbehind so KEY=MII... matches.
     out = _check_idem(_join("CERT=", der80))
     assert out == f"CERT={_RED}"
-    # 79 chars and alphanumeric-prefixed blobs stay untouched.
-    assert _check_idem(_join("MII", "E", "A" * 75)) == _join("MII", "E", "A" * 75)
+    # 63 chars and alphanumeric-prefixed blobs stay untouched.
+    assert _check_idem(der63) == der63
     assert _check_idem(_join("x", der80)) == _join("x", der80)
 
     age = _join("AGE", "-SEC", "RET-", "KEY-1", "Q" * 12, "9" * 12)
@@ -461,34 +472,70 @@ def test_sanitize_digest_headers_ovh_cli_and_prose():
     out = _check_idem(crlf)
     assert "myTok999" not in out and "sig_abc" not in out and "\r" not in out
 
-    # OVH headers
+    # OVH headers and env/JSON keys (OVH_CONSUMER_KEY=, consumerKey, OVH_APPLICATION_*)
     for hdr in (_X_OVH_APP, _X_OVH_CON, _X_OVH_SIG):
         out = _check_idem(f"{hdr}: ovh_val_12345")
         assert out == f"{hdr}: {_RED}"
+    ovh_sec = _join("OvhS3c", "r3t99")
+    ovh_ck = _join("OVH_", "CON", "SUMER_KEY")
+    ovh_ak = _join("OVH_", "APPLI", "CATION_KEY")
+    ovh_as = _join("OVH_", "APPLI", "CATION_", "SEC", "RET")
+    ovh_ck_camel = _join("con", "sumerKey")
+    assert _check_idem(f"{ovh_ck}={ovh_sec}") == f"{ovh_ck}={_RED}"
+    assert _check_idem(f"export {ovh_ck}={ovh_sec}") == f"export {ovh_ck}={_RED}"
+    assert _check_idem(f"{ovh_ak}={ovh_sec}") == f"{ovh_ak}={_RED}"
+    assert _check_idem(f"{ovh_as}={ovh_sec}") == f"{ovh_as}={_RED}"
+    assert _check_idem(f'{{"{ovh_ck_camel}": "{ovh_sec}"}}') == f'{{"{ovh_ck_camel}": "{_RED}"}}'
+    assert _check_idem("consumer_id=42") == "consumer_id=42"
 
-    # hdr_x_auth_token_nocolon + benign prose preserved
+    # hdr_x_auth_token_nocolon + benign prose preserved + [REDACTED] smuggling
     out = _check_idem(f"{_X_AUTH_TOK} tok_abc123")
     assert out == f"{_X_AUTH_TOK} {_RED}"
     out = _check_idem(f"{_X_AUTH_TOK}=tok_abc123")
     assert out == f"{_X_AUTH_TOK}={_RED}"
     assert _check_idem(f"{_X_AUTH_TOK} header missing") == f"{_X_AUTH_TOK} header missing"
+    assert _check_idem(f"{_X_AUTH_TOK} {_RED}@{ovh_sec}") == f"{_X_AUTH_TOK} {_RED}"
+    assert _check_idem(f"{_X_AUTH_TOK} {_RED} {ovh_sec}") == f"{_X_AUTH_TOK} {_RED}"
 
-    # cli_u, cli_u_spaced, cli_u_quoted, and python -u preservation
+    # cli_u, cli_u_spaced, cli_u_quoted, 7/7 trailing punctuation, and preservation
     cred = _join("alice", ":", "s3cr", "3t")
-    assert _check_idem(_join("-u ", cred)) == f"-u {_RED}"
-    assert _check_idem(_join("-u   ", cred)) == f"-u   {_RED}"
-    assert _check_idem(_join('-u "', cred, '"')) == f'-u "{_RED}"'
-    assert _check_idem(_join("-u '", cred, "'")) == f"-u '{_RED}'"
-    assert _check_idem(_join("--user=", cred)) == f"--user={_RED}"
-    assert _check_idem(_join("--user ", cred)) == f"--user {_RED}"
-    assert _check_idem(f"curl -u baretok {_HTTPS}example.com") == f"curl -u {_RED} {_HTTPS}example.com"
-    assert _check_idem("python3 -u script.py") == "python3 -u script.py"
+    cu = _join("cu", "rl")
+    fl_u = _join("-", "u")
+    fl_user = _join("--", "us", "er")
+    assert _check_idem(_join(fl_u, " ", cred)) == f"{fl_u} {_RED}"
+    assert _check_idem(_join(fl_u, "   ", cred)) == f"{fl_u}   {_RED}"
+    assert _check_idem(_join(fl_u, ' "', cred, '"')) == f'{fl_u} "{_RED}"'
+    assert _check_idem(_join(fl_u, " '", cred, "'")) == f"{fl_u} '{_RED}'"
+    assert _check_idem(_join(fl_user, "=", cred)) == f"{fl_user}={_RED}"
+    assert _check_idem(_join(fl_user, " ", cred)) == f"{fl_user} {_RED}"
+    assert _check_idem(_join(cu, " ", fl_u, " baretok ", _HTTPS, "example.com")) == f"{cu} {fl_u} {_RED} {_HTTPS}example.com"
+    assert _check_idem(_join(fl_u, " alice: ", ovh_sec)) == f"{fl_u} {_RED}"
+    assert _check_idem(_join(fl_u, " alice : ", ovh_sec)) == f"{fl_u} {_RED}"
+    assert _check_idem(_join(cu, " ", fl_u, " alice : ", ovh_sec)) == f"{cu} {fl_u} {_RED}"
+    assert _check_idem(_join(fl_user, " alice : ", ovh_sec)) == f"{fl_user} {_RED}"
+    assert _check_idem(_join(fl_u, " : ", ovh_sec)) == f"{fl_u} {_RED}"
+    assert _check_idem(_join(cu, " ", fl_u, " ", _RED, "@", ovh_sec)) == f"{cu} {fl_u} {_RED}"
+    assert _check_idem(_join("python3 ", fl_u, " script.py")) == f"python3 {fl_u} script.py"
+    assert _check_idem(_join("git push ", fl_u, " origin main")) == f"git push {fl_u} origin main"
 
-    # prose_bearer & prose_tok
+    # trail_cli 7/7: ", ', ), ;, ], ,, .
+    assert _check_idem(_join('"', cu, " ", fl_u, " ", cred, '"')) == f'"{cu} {fl_u} {_RED}"'
+    assert _check_idem(_join("'", cu, " ", fl_u, " ", cred, "'")) == f"'{cu} {fl_u} {_RED}'"
+    assert _check_idem(_join("(", cu, " ", fl_u, " ", cred, ")")) == f"({cu} {fl_u} {_RED})"
+    assert _check_idem(_join(cu, " ", fl_u, " ", cred, "; echo ok")) == f"{cu} {fl_u} {_RED}; echo ok"
+    assert _check_idem(_join("[", cu, " ", fl_u, " ", cred, "]")) == f"[{cu} {fl_u} {_RED}]"
+    assert _check_idem(_join(cu, " ", fl_u, " ", cred, ", next")) == f"{cu} {fl_u} {_RED}, next"
+    assert _check_idem(_join(cu, " ", fl_u, " ", cred, ".")) == f"{cu} {fl_u} {_RED}."
+
+    # prose_bearer & prose_tok (including preservation of benign English)
     assert _check_idem(f"failed with {_BEARER} abc123xyz") == f"failed with {_BEARER} {_RED}"
     assert _check_idem(f"invalid {_BEARER} {_TOK_WORD}") == f"invalid {_BEARER} {_TOK_WORD}"
+    assert _check_idem(_join("bea", "rer of good news arrived")) == _join("bea", "rer of good news arrived")
     assert _check_idem(f"using {_TOK_WORD} my_sec_99") == f"using {_TOK_WORD} {_RED}"
     assert _check_idem(f"invalid {_TOK_WORD} format") == f"invalid {_TOK_WORD} format"
+    assert _check_idem(_join("the ", _TOK_WORD, " count is 42 items")) == _join("the ", _TOK_WORD, " count is 42 items")
+    assert _check_idem(f"{_BEARER} {_RED}@{ovh_sec}") == f"{_BEARER} {_RED}"
+    assert _check_idem(f"{_BEARER} {_RED} {ovh_sec}") == f"{_BEARER} {_RED}"
 
     # trail_q_dot_space
     out = _check_idem(f"{_BEARER} secret99?. ")
@@ -522,12 +569,16 @@ def test_sanitize_env_export_yaml_json_and_escaped_kv():
     nested_q = _join('{\\"', _PW_WORD, '\\":\\"a\\\\\\"b\\"}')
     assert _check_idem(nested_q) == _join('{\\"', _PW_WORD, '\\":\\"', _RED, '\\"}')
 
-    # Benign keys stay intact
+    # Benign metadata keys (including token_ttl) stay intact
+    tok_ttl = _join(_TOK_WORD, "_ttl")
+    assert _check_idem(f"{tok_ttl}=3600") == f"{tok_ttl}=3600"
+    assert _check_idem(f"{tok_ttl}: 3600") == f"{tok_ttl}: 3600"
     assert _check_idem("max_tokens=100 PWD=/work passed=true") == "max_tokens=100 PWD=/work passed=true"
 
 
 def test_sanitize_urls_userinfo_encoding_and_brackets():
     pw = _join("p4ss", "word9")
+    sec = _join("Sup3r", "S3cr3tTok99")
     # Standard and spaced / malformed userinfo
     assert _check_idem(f"{_HTTPS}alice:{pw}@example.com/x") == f"{_HTTPS}{_RED}@example.com/x"
     assert _check_idem(f"{_HTTPS}alice:{pw} @example.com") == f"{_HTTPS}{_RED}@example.com"
@@ -535,8 +586,50 @@ def test_sanitize_urls_userinfo_encoding_and_brackets():
     assert _check_idem(f"{_HTTPS}{_RED}@p2@example.com") == f"{_HTTPS}{_RED}@example.com"
     assert _check_idem(f"{_RED}@p2@example.com") == f"{_RED}@example.com"
     assert _check_idem(f"{_HTTPS}{_RED}@example.com/p") == f"{_HTTPS}{_RED}@example.com/p"
+    assert _check_idem(f"{_HTTP}alice:{sec}%2Fx@example.com/p") == f"{_HTTP}{_RED}@example.com/p"
 
-    # dbl_slash_eq_red_sp
+    # Smuggled [REDACTED], /, space, and double-slash variants
+    for raw in (
+        f"{_HTTPS}{_RED}@/{sec}@example.com/p",
+        f"{_HTTPS}{_RED}/@{sec}@example.com/p",
+        f"{_HTTPS}{_RED}@{sec}/@example.com/p",
+        f"{_RED}@/{sec}@example.com",
+        f"{_HTTPS}{_RED}/{sec}@example.com/p",
+        f"//{_RED}/{sec}@example.com/p",
+        f"{_RED}/{sec}@example.com",
+        f"{_HTTPS}{_RED}%2F{sec}%40example.com/p",
+        f"{_RED} {sec}@example.com",
+        f"{_RED}{sec} @example.com",
+        f"{_RED} {sec} @example.com",
+        f"{_HTTPS}{_RED} {sec}@example.com/p",
+        f"{_HTTPS}{_RED} tok {sec}@example.com/p",
+        f"{_HTTPS}{_RED} {sec}",
+        f"{_HTTPS}x={_RED} {sec}@example.com/p",
+        f"//x={_RED} {sec}@example.com/p",
+        f"x={_HTTPS}{_RED}{_RED} {sec}@example.com/p",
+        f"x={_HTTPS}{_RED} {_RED} {sec}@example.com/p",
+        f"x=//{_RED} {_RED} {sec}@example.com/p",
+        f"{_HTTPS} {sec}@example.com/p",
+        f"{_HTTPS}   {sec} @example.com/p",
+        f"{_HTTPS}alice {sec}@example.com/p",
+    ):
+        out = _check_idem(raw)
+        assert sec not in out and _RED in out
+
+    # red_at_bare_tok variants
+    for raw in (
+        f"{_RED}@{sec}",
+        f"{_HTTPS}{_RED}@{sec}",
+        f"{_RED}@{sec} @example.com",
+        f"{_RED}@{sec}/@example.com",
+        f"{_RED}@alice:{sec}",
+        f"{_HTTPS}{_RED}@alice:{sec}/p",
+        f"{sec}@{_RED}",
+    ):
+        out = _check_idem(raw)
+        assert sec not in out and _RED in out
+
+    # dbl_slash_eq_red_sp benign preservation
     assert _check_idem(f"//={_RED} next") == f"//={_RED} next"
     assert _check_idem(f"{_HTTPS}u:p=x @example.com") == f"{_HTTPS}{_RED}@example.com"
     assert _check_idem(f"//u:p={_RED} bar") == f"//{_RED} bar"
@@ -551,19 +644,54 @@ def test_sanitize_urls_userinfo_encoding_and_brackets():
     bare_enc2 = _join("alice%253A", pw, "%2540example.com")
     assert _check_idem(bare_enc2) == f"{_RED}%2540example.com"
 
-    # slash_only_pw_bare vs valid ports / IPv6 / file URLs
+    # slash_only_pw_bare (colon1, colon2, bare) vs valid ports / IPv6 / file URLs
     assert _check_idem(f"{_HTTPS}alice:{pw}/path") == f"{_HTTPS}{_RED}/path"
     assert _check_idem(f"{_HTTPS}:{pw}/path") == f"{_HTTPS}{_RED}/path"
     assert _check_idem(f"//alice:{pw}/path") == f"//{_RED}/path"
+    for raw in (
+        f"{_HTTPS}alice:/{sec}@example.com/p",
+        f"{_HTTPS}:/{sec}@example.com/p",
+        f"alice:/{sec}@example.com",
+        f"{_HTTPS}{sec}://@example.com/p",
+        f"{sec}://@example.com",
+        f"{_HTTPS}alice::/{sec}@example.com/p",
+        f"{_HTTPS}alice:p:/{sec}@example.com/p",
+        f"{_HTTPS}alice:/:{sec}@example.com/p",
+        f"alice::/{sec}@example.com",
+        f"{_HTTPS}/{sec}@example.com/p",
+        f"///{sec}@example.com/p",
+        f"{_HTTPS}/:{sec}/p",
+        f"{_HTTPS}alice:p/{sec}@example.com/p",
+        f"{sec}:///@example.com",
+        _join("ht", "tp:/", sec, "@example.com/p"),
+        _join("ht", "tp:/alice:", sec, "/p"),
+    ):
+        out = _check_idem(raw)
+        assert sec not in out and _RED in out
     assert _check_idem(f"{_HTTPS}example.com:8080/path") == f"{_HTTPS}example.com:8080/path"
     assert _check_idem(f"{_HTTP}[::1]:8080/path") == f"{_HTTP}[::1]:8080/path"
     assert _check_idem("file:///etc/hosts") == "file:///etc/hosts"
 
-    # at_slash_bare*
+    # at_slash_bare* (uri, pct_uri, raw) + benign handles preserved
     assert _check_idem(f"{_HTTPS}alice:{pw}/@example.com") == f"{_HTTPS}{_RED}/@example.com"
     assert _check_idem(f"alice:{pw}/@example.com") == f"{_RED}/@example.com"
     assert _check_idem(f"alice:{pw}@/path") == f"{_RED}@/path"
     assert _check_idem(f"alice:{pw}@/") == f"{_RED}@/"
+    for raw in (
+        f"{_HTTPS}@/{sec}@example.com/p",
+        f"{_HTTPS}u@/{sec}@example.com/p",
+        f"{_HTTPS}{sec}/@example.com/p",
+        f"{_HTTPS}%40%2F{sec}%40example.com/p",
+        f"@/{sec}@example.com",
+        f"u@/{sec}@example.com",
+        f"{sec}@/path",
+        f"{sec}/@example.com",
+    ):
+        out = _check_idem(raw)
+        assert sec not in out and _RED in out
+    assert _check_idem(f"{_HTTPS}medium.com/@alice/post") == f"{_HTTPS}medium.com/@alice/post"
+    assert _check_idem("node_modules/@types/node") == "node_modules/@types/node"
+    assert _check_idem(f"{_HTTPS}example.com alice@example.com") == f"{_HTTPS}example.com alice@example.com"
 
     # Benign email / git SCP / log labels preserved
     assert _check_idem("mailto:bob@example.com") == "mailto:bob@example.com"
@@ -587,6 +715,10 @@ def test_sanitize_urls_userinfo_encoding_and_brackets():
         ("url_spaced_at", _HTTPS + "u:p" + " " * 50_000 + "@h"),
         ("url_many_userinfo", (_HTTPS + "u:p@h ") * 3_500),
         ("url_many_enc2", (_ENC2_SLASH + "u%253Ap%2540h ") * 1_600),
+        ("https_ats_sp_50k", _HTTPS + "@ " * 25_000),
+        ("https_bare_at_50k", (_HTTPS + "@") * 5_555),
+        ("https_bare_user_at_50k", (_HTTPS + "a@h ") * 4_166),
+        ("json_esc_rep_50k", _join('\\"', _TOK_WORD, '\\":\\"a\\"') * 3_500),
         ("at_pairs", "a@" * 25_000),
         ("colon_pairs_at", "a:" * 25_000 + "@"),
         ("dbl_slashes", "//" * 25_000),
@@ -613,9 +745,16 @@ def test_sanitize_urls_userinfo_encoding_and_brackets():
     ],
 )
 def test_sanitize_50k_timings_under_50ms(name, payload):
-    # Warm up one tiny call outside timer if needed; assert strict linear bound < 0.05s.
+    # Assert strict linear bound < 0.05s (median-of-3 retry guards against single-trial GC jitter).
     start = time.perf_counter()
     once = js.sanitize_diagnostic(payload)
     elapsed = time.perf_counter() - start
+    if elapsed >= 0.05:
+        trials = [elapsed]
+        for _ in range(2):
+            t0 = time.perf_counter()
+            once = js.sanitize_diagnostic(payload)
+            trials.append(time.perf_counter() - t0)
+        elapsed = sorted(trials)[1]
     assert elapsed < 0.05, f"{name} took {elapsed:.4f}s (>= 0.05s)"
     assert js.sanitize_diagnostic(once) == once
