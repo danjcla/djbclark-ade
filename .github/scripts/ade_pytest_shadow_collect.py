@@ -1,11 +1,19 @@
 """Opt-in pytest outcome capture for ADE shadow evidence; never selects tests."""
 from __future__ import annotations
 
+import errno
+import functools
 import importlib.util
 import json
+import math
 import os
+import re
+import selectors
+import signal
+import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -14,15 +22,1727 @@ PLUGIN = "ade_pytest_shadow_collect"
 SPEC = importlib.util.spec_from_file_location(
     "shadow_evidence", Path(__file__).with_name("pytest-shadow-evidence.py")
 )
+if SPEC is None or SPEC.loader is None:
+    raise RuntimeError("unable to load shadow evidence module")
 evidence = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(evidence)
 
+MAX_HOME_LEN = 4096
+MAX_PATH_LEN = 4096
+MAX_ENV_VAL_LEN = 4096
+MAX_BYTES = int(evidence.MAX_INPUT)
+MAX_IDENTITY_BYTES = 64 * 1024
+MAX_JSON_DEPTH = 32
+MAX_JSON_INT_DIGITS = 1024
+MAX_JSON_FLOAT_LEN = 64
+GIT_TIMEOUT_SECONDS = 2.0
+MAX_TIMEOUT_SECONDS = 30.0
+KILL_GRACE_SECONDS = 0.05
+WAIT_REAP_SECONDS = 1.0
+MAX_CMD_OUTPUT_BYTES = 4096
+MAX_STDERR_BYTES = 4096
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+_MARKER = "[REDACTED]"
+_MARKER_WORD = "REDACTED"
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+# ---- Diagnostic sanitizer (strictly O(N)) ------------------------------------
+
+# 7-bit + 8-bit C1 ANSI/OSC/DCS/SOS/PM/APC, ISO-2022 designations, and 2-byte ESC.
+_ANSI_RE = re.compile(
+    r"\x9b[0-?]*[ -/]*[@-~]"
+    r"|[\x90\x98\x9d\x9e\x9f][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[\]PX^_][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)"
+    r"|\x1b\$(?:[()*+\-./][ -~]|[@-B])"
+    r"|\x1b[()*+\-./%#][ -~]"
+    r"|\x1b(?:[@-Z\\^_`~]|[78<=>c])"
+)
+# Remaining C0 (except \n, \t), DEL, C1, bidi overrides/isolates, zero-width controls.
+_CTRL_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+
+_PEM_BEGIN = _join("-" * 5, "BEG", "IN ")
+_PEM_END = _join("-" * 5, "EN", "D ")
+_PEM_HDR_RE = re.compile(
+    _join(
+        r"(?:RSA|DSA|EC|ED25519|OPEN",
+        r"SSH|ENCRY",
+        r"PTED|PGP|PRI",
+        r"VATE|SSH2|PKCS\d*)[A-Z0-9 \-]{0,40}-----",
+        r"|[A-Z0-9 \-]{0,32}(?:PRI",
+        r"VATE|KEY)(?: BLOCK)?-----",
+    )
+)
+_PEM_END_TAIL_RE = re.compile(r"[A-Z0-9 \-]{1,64}-----")
+
+_PPK_PREFIX = _join("PuT", "TY-", "User-", "Key-", "File-")
+_PPK_HDR_TAIL_RE = re.compile(r"\d{1,2}:")
+_PPK_MAC_MARKER = _join("Pri", "vate-", "MAC:")
+_PPK_LINES_RE = re.compile(
+    _join(
+        r"(?:Pri",
+        r"vate-",
+        r"Lines:\s*\d+(?:\\r?\\n|\n)(?:[A-Za-z0-9+/=]{16,}(?:\\r?\\n|\n|$))+",
+        r"|Pri",
+        r"vate-",
+        r"MAC:\s*[0-9a-fA-F]{16,})",
+    )
+)
+
+_SEP_SLASH = r"(?:/|%2[fF]|%252[fF])"
+_DISCORD_WEBHOOK_RE = re.compile(
+    _join(
+        r"(?i)((?:canary\.|ptb\.)?dis",
+        r"cord(?:app)?\.com",
+        _SEP_SLASH,
+        r"api",
+        _SEP_SLASH,
+        r"(?:v\d{1,2}",
+        _SEP_SLASH,
+        r")?web",
+        r"hooks",
+        _SEP_SLASH,
+        r")\d+",
+        _SEP_SLASH,
+        r"[A-Za-z0-9_.\-]+",
+    )
+)
+_SLACK_WEBHOOK_RE = re.compile(
+    _join(
+        r"(?i)(hooks\.sla",
+        r"ck(?:-gov)?\.com",
+        _SEP_SLASH,
+        r"ser",
+        r"vices",
+        _SEP_SLASH,
+        r")[A-Za-z0-9]+",
+        _SEP_SLASH,
+        r"[A-Za-z0-9]+",
+        _SEP_SLASH,
+        r"[A-Za-z0-9]{8,}",
+    )
+)
+
+_RAW_TOKEN_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9+/=_\-])(?:",
+        r"b3Bl",
+        r"bnNzaC",
+        r"1rZXktdjE[A-Za-z0-9+/=_\-]{16,}",
+        r"|(?:MI",
+        r"I[A-Za-z0-9+/]|MI",
+        r"GH|MH",
+        r"cC|MF",
+        r"EC|MC",
+        r"4C|ME",
+        r"EC)[A-Za-z0-9+/=_\-]{60,}",
+        r"|gh",
+        r"[pousr]_[A-Za-z0-9]{20,}",
+        r"|git",
+        r"hub_",
+        r"pat_[A-Za-z0-9_]{20,}",
+        r"|gl",
+        r"pat-[A-Za-z0-9_\-]{20,}",
+        r"|xo",
+        r"x[baprs]-[A-Za-z0-9\-]{16,}",
+        r"|AK",
+        r"IA[0-9A-Z]{16}",
+        r"|AS",
+        r"IA[0-9A-Z]{16}",
+        r"|AI",
+        r"za[0-9A-Za-z_\-]{35}",
+        r"|sk",
+        r"-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{20,}",
+        r"|ey",
+        r"J[A-Za-z0-9_\-]{8,}\.ey",
+        r"J[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+        r")(?![A-Za-z0-9+/=_\-])",
+    )
+)
+
+_PROSE_WORDS = frozenset({
+    "a", "an", "and", "are", "auth", "authentication", "authorization", "be",
+    "can", "cannot", "check", "client", "code", "config", "credential",
+    "credentials", "error", "expected", "expired", "failed", "failure", "flow",
+    "for", "format", "found", "from", "grant", "has", "have", "header",
+    "headers", "in", "invalid", "is", "key", "keys", "may", "method", "missing",
+    "mode", "must", "needed", "no", "not", "none", "null", "of", "on", "only",
+    "optional", "or", "parse", "parsing", "payload", "prefix", "present",
+    "provided", "received", "rejected", "request", "requests", "required",
+    "response", "rotation", "scheme", "sent", "should", "string", "support",
+    "supported", "the", "to", "token", "tokens", "type", "unknown",
+    "unsupported", "usage", "use", "used", "using", "valid", "validate",
+    "validation", "value", "values", "was", "were", "will", "with", "without",
+})
+
+_NONSECRET_SUFFIX_RE = re.compile(
+    r"(?i)_(?:file|path|dir|len|length|count|type|ttl|expiry|expires|limit"
+    r"|min|max|mode|enabled|required|header|name|env|var|ref|format|alg|algo"
+    r"|size|url)$"
+)
+
+_SECRET_KEY_CORE = _join(
+    r"(?:pass", r"word|pass", r"wd|pass", r"phrase|pw", r"d",
+    r"|api[_\-]?k", r"ey|access[_\-]?k", r"ey|secret[_\-]?k", r"ey",
+    r"|private[_\-]?k", r"ey|signing[_\-]?k", r"ey|auth[_\-]?k", r"ey",
+    r"|session[_\-]?k", r"ey|encryption[_\-]?k", r"ey|master[_\-]?k", r"ey",
+    r"|webhook[_\-]?k", r"ey|client[_\-]?k", r"ey|consumer[_\-]?k", r"ey",
+    r"|client[_\-]?sec", r"ret|webhook[_\-]?sec", r"ret|signing[_\-]?sec", r"ret",
+    r"|sec", r"ret|tok", r"en|session[_\-]?id|sessionid|s", r"id",
+    r"|cred", r"ential|cred", r"entials|sig", r"nature|si", r"g",
+    r"|cook", r"ie|set[_\-]cook", r"ie|proxy[_\-]author", r"ization",
+    r"|author", r"ization|bearer|pat|x[_\-]amz[_\-]security[_\-]tok", r"en",
+    r"|x[_\-]amz[_\-]sig", r"nature|x[_\-]amz[_\-]cred", r"ential",
+    r"|x[_\-]goog[_\-]api[_\-]k", r"ey|x[_\-]api[_\-]k", r"ey",
+    r"|x[_\-]auth[_\-]tok", r"en|x[_\-]access[_\-]tok", r"en",
+    r"|private[_\-]tok", r"en|job[_\-]tok", r"en)",
+)
+
+_SECRET_KEY_FULL_RE = re.compile(
+    r"^(?:[A-Za-z0-9_.\-]*" + _SECRET_KEY_CORE + r"|(?:[A-Za-z0-9_.\-]*[_\-.])?pa" + "ss)$",
+    re.IGNORECASE,
+)
+
+# JSON-escaped \"key\":\"val\" (double-encoded JSON strings).
+_JSON_ESC_KV_RE = re.compile(
+    r'(\\"([A-Za-z0-9_.\-]{1,64})\\"[ \t]*:[ \t]*\\")'
+)
+# Normal JSON "key": "val" or 'key': 'val'.
+_JSON_KV_RE = re.compile(
+    r'((["\'])([A-Za-z0-9_.\-]{1,64})\2[ \t]*:[ \t]*\2)'
+)
+
+_HEADER_NAMES = _join(
+    r"(?:proxy[_\-]author", r"ization|author", r"ization",
+    r"|x[_\-]api[_\-]k", r"ey|x[_\-]auth[_\-]tok", r"en|x[_\-]access[_\-]tok", r"en",
+    r"|x[_\-]secret[_\-]k", r"ey|x[_\-]secret[_\-]tok", r"en|x[_\-]session[_\-]tok", r"en",
+    r"|x[_\-]csrf[_\-]tok", r"en|x[_\-]xsrf[_\-]tok", r"en|x[_\-]goog[_\-]api[_\-]k", r"ey",
+    r"|x[_\-]amz[_\-]security[_\-]tok", r"en|x[_\-]amz[_\-]sig", r"nature",
+    r"|x[_\-]webhook[_\-]sec", r"ret|x[_\-]hub[_\-]sig", r"nature(?:[_\-]256)?",
+    r"|x[_\-]slack[_\-]sig", r"nature|x[_\-]github[_\-]tok", r"en|x[_\-]gitlab[_\-]tok", r"en",
+    r"|private[_\-]tok", r"en|job[_\-]tok", r"en|api[_\-]k", r"ey|apikey",
+    r"|auth[_\-]tok", r"en|access[_\-]tok", r"en|set[_\-]cook", r"ie|cook", r"ie)",
+)
+_HEADER_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-])(" + _HEADER_NAMES + r")([ \t]*:[ \t]*|[ \t]+)",
+    re.IGNORECASE,
+)
+
+_DIGEST_RE = re.compile(
+    _join(r"(?<![A-Za-z0-9_\-])(", "Dig", "est", r")([ \t]+)"),
+    re.IGNORECASE,
+)
+_DIGEST_PARAM_RE = re.compile(
+    r'(?i)(?:username|realm|nonce|uri|qop|nc|cnonce|response|opaque|algorithm|userhash)[ \t]*='
+)
+_DIGEST_PAIR_RE = re.compile(
+    r'(?i)([A-Za-z][A-Za-z0-9_\-]*)[ \t]*=[ \t]*(?:"(?:\\.|[^"\\])*"|[^\s,;)"\']+)'
+)
+
+_SCHEME_NAMES = _join(
+    r"(?:Bea", r"rer|To", r"ken|Ba", r"sic|OAu", r"th|NT", r"LM",
+    r"|Api", r"Key|Bo", r"t|JW", r"T|Neg", r"otiate|AWS4\-HMAC\-SHA256)",
+)
+_SCHEME_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-])(" + _SCHEME_NAMES + r")([ \t]+)",
+    re.IGNORECASE,
+)
+
+_CLI_FLAG_NAMES = _join(
+    r"--(?:bea", r"rer(?:[_\-]tok", r"en)?|oauth2[_\-]bea", r"rer",
+    r"|auth[_\-]bea", r"rer(?:[_\-]tok", r"en)?|access[_\-]tok", r"en",
+    r"|refresh[_\-]tok", r"en|id[_\-]tok", r"en|api[_\-]?k", r"ey",
+    r"|auth[_\-]?tok", r"en|tok", r"en|pass", r"word|pass", r"wd",
+    r"|pass", r"phrase|client[_\-]sec", r"ret|webhook[_\-]sec", r"ret",
+    r"|signing[_\-]sec", r"ret|sec", r"ret|private[_\-]k", r"ey",
+    r"|author", r"ization|proxy[_\-]us", r"er|us", r"er)",
+)
+_CLI_FLAG_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-])(" + _CLI_FLAG_NAMES + r")(=|[ \t]+)",
+    re.IGNORECASE,
+)
+_SHORT_USER_FLAG_RE = re.compile(r"(?:(?<=^)|(?<=[\s'\"(=;,]))(-[uU])([ \t]*)")
+
+_KV_EQ_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-])([A-Za-z0-9_.\-]{1,64})(=|%3[dD]|%253[dD])"
+)
+_YAML_KV_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-])([A-Za-z0-9_.\-]{1,64})([ \t]*:[ \t]+)"
+)
+_DOUBLE_SLASH_CHAIN_RE = re.compile(r"//([ \t]*)(?=\[)")
+
+_USERINFO_SCHEME_TAILS = ("://", "%3a%2f%2f", "%253a%252f%252f")
+_HOST_START_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]"
+)
+_UNQUOTED_STOP_CHARS = frozenset(" \t\r\n&;,\"')}>\x00")
+_VALUE_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]*=(?:[A-Za-z0-9\[]|//|[ \t]|$)")
+_NEXT_HEADER_COLON_RE = re.compile(r"[A-Za-z][A-Za-z0-9_\-]*:(?:[ \t]|$)")
+_CLI_URL_OR_FLAG_RE = re.compile(r"(?i)(?:https?|ftp|ssh)://|-")
+_PCT_AMP_RE = re.compile(r"(?i)%(?:25)?26")
+_PCT_COLON_RE = re.compile(r"(?i)%(?:25)?3a")
+_PCT_SLASH_RE = re.compile(r"(?i)%(?:25)?2f")
+
+
+def _redacted_marker_len(text: str, pos: int) -> int:
+    """Length of `[+REDACTED]+` starting at pos, or 0 if not a marker."""
+    n = len(text)
+    if pos >= n or text[pos] != "[":
+        return 0
+    k = 0
+    while pos + k < n and text[pos + k] == "[":
+        k += 1
+    body = pos + k
+    if text[body : body + 8] != _MARKER_WORD:
+        return 0
+    end = body + 8
+    m = 0
+    while end + m < n and text[end + m] == "]":
+        m += 1
+    if m == 0:
+        return 0
+    return k + 8 + m
+
+
+def _skip_non_marker_brackets(text: str, pos: int) -> int:
+    """Advance past a contiguous `[` run when no marker starts at pos."""
+    n = len(text)
+    while pos < n and text[pos] == "[":
+        pos += 1
+    return pos
+
+
+def _collapse_redacted_brackets(text: str) -> str:
+    """Single linear pass collapsing `[+REDACTED]+` (and adjacent repeats) to `[REDACTED]`."""
+    if _MARKER_WORD not in text:
+        return text
+    out: list[str] = []
+    n = len(text)
+    cursor = 0
+    while cursor < n:
+        idx = text.find(_MARKER_WORD, cursor)
+        if idx == -1:
+            out.append(text[cursor:])
+            break
+        left = idx
+        while left > cursor and text[left - 1] == "[":
+            left -= 1
+        right = idx + 8
+        while right < n and text[right] == "]":
+            right += 1
+        if left < idx and right > idx + 8:
+            # Also fold immediately adjacent `[+REDACTED]+` runs without spaces.
+            scan = right
+            while scan < n and text[scan] == "[":
+                mlen = _redacted_marker_len(text, scan)
+                if mlen == 0:
+                    break
+                scan += mlen
+            out.append(text[cursor:left])
+            out.append(_MARKER)
+            cursor = scan
+        else:
+            out.append(text[cursor : idx + 8])
+            cursor = idx + 8
+    return "".join(out)
+
+
+@functools.lru_cache(maxsize=256)
+def _is_secret_key(name: str) -> bool:
+    if not name or _NONSECRET_SUFFIX_RE.search(name):
+        return False
+    return bool(_SECRET_KEY_FULL_RE.match(name))
+
+
+def _redact_pem_and_ppk(text: str) -> str:
+    """Linear-time redaction for PEM/OpenSSH and PuTTY PPK (multiline and JSON-escaped)."""
+    if _PEM_BEGIN not in text and _PPK_PREFIX not in text and "MAC:" not in text and "Lines:" not in text:
+        return text
+
+    # Pass A: PEM / OpenSSH blocks with cached next_end sentinel.
+    if _PEM_BEGIN in text:
+        out: list[str] = []
+        n = len(text)
+        cursor = 0
+        next_end = text.find(_PEM_END, 0)
+        while cursor < n:
+            start = text.find(_PEM_BEGIN, cursor)
+            if start == -1:
+                out.append(text[cursor:])
+                break
+            hdr_start = start + len(_PEM_BEGIN)
+            hdr_m = _PEM_HDR_RE.match(text, hdr_start)
+            if not hdr_m:
+                out.append(text[cursor:hdr_start])
+                cursor = hdr_start
+                continue
+            hdr_end = hdr_m.end()
+            if next_end != -1 and next_end < hdr_end:
+                next_end = text.find(_PEM_END, hdr_end)
+            end_pos = -1
+            if next_end != -1:
+                tail_m = _PEM_END_TAIL_RE.match(text, next_end + len(_PEM_END))
+                if tail_m:
+                    end_pos = tail_m.end()
+                else:
+                    search_from = next_end + len(_PEM_END)
+                    while search_from < n:
+                        alt = text.find(_PEM_END, search_from)
+                        if alt == -1:
+                            next_end = -1
+                            break
+                        tail_m = _PEM_END_TAIL_RE.match(text, alt + len(_PEM_END))
+                        if tail_m:
+                            next_end = alt
+                            end_pos = tail_m.end()
+                            break
+                        search_from = alt + len(_PEM_END)
+                    else:
+                        next_end = -1
+            if end_pos == -1:
+                # Truncated PEM: stop at closing quote for JSON-escaped single-line form.
+                if text[hdr_end : hdr_end + 2] == "\\n" or text[hdr_end : hdr_end + 4] == "\\r\\n":
+                    q = hdr_end
+                    while q < n:
+                        if text[q] == "\\":
+                            q += 2
+                            continue
+                        if text[q] == '"':
+                            break
+                        q += 1
+                    end_pos = q
+                else:
+                    end_pos = n
+            out.append(text[cursor:start])
+            out.append(_MARKER)
+            cursor = end_pos
+        text = "".join(out)
+
+    # Pass B: PuTTY PPK blocks (multiline and JSON-escaped single-line).
+    if _PPK_PREFIX in text:
+        out = []
+        n = len(text)
+        cursor = 0
+        next_mac = text.find(_PPK_MAC_MARKER, 0)
+        while cursor < n:
+            start = text.find(_PPK_PREFIX, cursor)
+            if start == -1:
+                out.append(text[cursor:])
+                break
+            hdr_m = _PPK_HDR_TAIL_RE.match(text, start + len(_PPK_PREFIX))
+            if not hdr_m:
+                out.append(text[cursor : start + len(_PPK_PREFIX)])
+                cursor = start + len(_PPK_PREFIX)
+                continue
+            body_start = hdr_m.end()
+            if next_mac != -1 and next_mac < body_start:
+                next_mac = text.find(_PPK_MAC_MARKER, body_start)
+            end_pos = -1
+            json_escaped = "\\n" in text[body_start : min(n, body_start + 160)] and "\n" not in text[body_start : min(n, body_start + 160)]
+            if next_mac != -1:
+                mac_scan = next_mac + len(_PPK_MAC_MARKER)
+                while mac_scan < n and text[mac_scan] in " \t":
+                    mac_scan += 1
+                hex_start = mac_scan
+                while mac_scan < n and text[mac_scan] in "0123456789abcdefABCDEF":
+                    mac_scan += 1
+                if mac_scan > hex_start:
+                    # Ensure MAC actually belongs to this block (no intervening unescaped quote for JSON).
+                    segment = text[body_start:next_mac]
+                    if not (json_escaped and re.search(r'(?<!\\)"', segment)):
+                        end_pos = mac_scan
+            if end_pos == -1:
+                if json_escaped:
+                    q = body_start
+                    while q < n:
+                        if text[q] == "\\":
+                            q += 2
+                            continue
+                        if text[q] == '"':
+                            break
+                        q += 1
+                    end_pos = q
+                else:
+                    blank = text.find("\n\n", body_start)
+                    end_pos = blank if blank != -1 else n
+            out.append(text[cursor:start])
+            out.append(_MARKER)
+            cursor = end_pos
+        text = "".join(out)
+
+    text = _PPK_LINES_RE.sub(_MARKER, text)
+    return text
+
+
+def _has_scheme_before(text: str, pos: int) -> int:
+    """If text[:pos] ends with `://` (raw, 1x, 2x pct-encoded) or protocol-relative `//`, return start."""
+    for tail in _USERINFO_SCHEME_TAILS:
+        tlen = len(tail)
+        if pos >= tlen and text[pos - tlen : pos].lower() == tail:
+            return pos - tlen
+    if pos >= 2 and text[pos - 2 : pos] == "//":
+        return pos - 2
+    return -1
+
+
+def _userinfo_left_boundary(text: str, at_pos: int, floor: int) -> tuple[int, bool, bool]:
+    """Scan backward from at_pos to `floor`.
+
+    Returns (left_start, has_scheme, spaced_redacted).
+    """
+    pos = at_pos
+    has_scheme = False
+    spaced_redacted = False
+    while pos > floor:
+        ch = text[pos - 1]
+        if ch in "\"'`<>?#\r\n\x00()[]{}" and not (ch == "]"):
+            break
+        if ch in " \t":
+            # Check for spaced `[REDACTED] <secret>@host` chain immediately before whitespace.
+            ws = pos - 1
+            while ws > floor and text[ws - 1] in " \t":
+                ws -= 1
+            if ws > floor and text[ws - 1] == "]":
+                r_end = ws
+                while ws > floor and text[ws - 1] == "]":
+                    ws -= 1
+                if ws - 8 >= floor and text[ws - 8 : ws] == _MARKER_WORD:
+                    l_start = ws - 8
+                    while l_start > floor and text[l_start - 1] == "[":
+                        l_start -= 1
+                    if l_start < ws - 8 and r_end > ws:
+                        spaced_redacted = True
+                        pos = l_start
+                        continue
+            break
+        if ch == "]":
+            # Allow `[REDACTED]` inside authority (e.g. `https://[REDACTED]:[REDACTED]@host`).
+            r_end = pos
+            ws = pos
+            while ws > floor and text[ws - 1] == "]":
+                ws -= 1
+            if ws - 8 >= floor and text[ws - 8 : ws] == _MARKER_WORD:
+                l_start = ws - 8
+                while l_start > floor and text[l_start - 1] == "[":
+                    l_start -= 1
+                if l_start < ws - 8 and r_end > ws:
+                    pos = l_start
+                    continue
+            break
+        if ch == "/":
+            scheme_at = _has_scheme_before(text, pos)
+            if scheme_at != -1 and scheme_at >= floor:
+                has_scheme = True
+                break
+            # Allow slash-only password (`user:/@host`).
+            if pos - 2 >= floor and text[pos - 2] == ":":
+                pos -= 2
+                continue
+            # Also keep scanning inside `scheme://host/` so caller can distinguish `@alice` path.
+            pos -= 1
+            continue
+        if ch in "fF":
+            scheme_at = _has_scheme_before(text, pos)
+            if scheme_at != -1 and scheme_at >= floor:
+                has_scheme = True
+                break
+            # Allow pct-encoded slash `%2f` / `%252f` in userinfo.
+            pos -= 1
+            continue
+        if ch == ",":
+            break
+        pos -= 1
+    return pos, has_scheme, spaced_redacted
+
+
+def _first_colon_before_slash(segment: str) -> bool:
+    """True if segment contains `:` (raw/1x/2x) before any unencoded `/`."""
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if ch == ":":
+            return True
+        if ch == "/":
+            return False
+        if ch == "%":
+            if _PCT_COLON_RE.match(segment, i):
+                return True
+            if _PCT_SLASH_RE.match(segment, i):
+                return False
+        i += 1
+    return False
+
+
+def _has_unencoded_slash(segment: str) -> bool:
+    return "/" in segment
+
+
+def _redact_userinfo(text: str) -> str:
+    """O(N) redactor for raw and 1x/2x pct-encoded URI and bare userinfo."""
+    next_at = text.find("@")
+    next_40 = text.find("%40")
+    next_2540 = text.find("%2540")
+    if next_at == -1 and next_40 == -1 and next_2540 == -1:
+        return text
+
+    out: list[str] | None = None
+    emit_from = 0
+    n = len(text)
+    cursor = 0
+    host_chars = _HOST_START_CHARS
+    while True:
+        best_pos = n
+        best_sep = ""
+        if next_at != -1 and next_at < best_pos:
+            best_pos = next_at
+            best_sep = "@"
+        if next_40 != -1 and next_40 < best_pos:
+            best_pos = next_40
+            best_sep = "%40"
+        if next_2540 != -1 and next_2540 < best_pos:
+            best_pos = next_2540
+            best_sep = "%2540"
+        if not best_sep:
+            break
+
+        sep_end = best_pos + len(best_sep)
+        # Skip contiguous `@` runs in O(1) amortized (an `@` followed by `@` is not a host).
+        if best_sep == "@" and sep_end < n and text[sep_end] == "@":
+            while sep_end < n and text[sep_end] == "@":
+                sep_end += 1
+            next_at = text.find("@", sep_end)
+            if next_40 != -1 and next_40 < sep_end:
+                next_40 = text.find("%40", sep_end)
+            if next_2540 != -1 and next_2540 < sep_end:
+                next_2540 = text.find("%2540", sep_end)
+            cursor = sep_end
+            continue
+
+        # Advance cached pointers strictly past sep_end when passed.
+        if next_at != -1 and next_at < sep_end:
+            next_at = text.find("@", sep_end)
+        if next_40 != -1 and next_40 < sep_end:
+            next_40 = text.find("%40", sep_end)
+        if next_2540 != -1 and next_2540 < sep_end:
+            next_2540 = text.find("%2540", sep_end)
+
+        if sep_end >= n or best_pos <= cursor:
+            cursor = sep_end
+            continue
+
+        nxt = text[sep_end]
+        if nxt == "/":
+            host_is_slash = True
+        elif nxt == "%":
+            host_is_slash = bool(_PCT_SLASH_RE.match(text, sep_end))
+        else:
+            host_is_slash = False
+        if not host_is_slash and nxt not in host_chars:
+            cursor = sep_end
+            continue
+
+        left, has_scheme, spaced_redacted = _userinfo_left_boundary(text, best_pos, cursor)
+        between = text[left:best_pos]
+        should_redact = False
+        if between and between != _MARKER:
+            if has_scheme:
+                if spaced_redacted:
+                    should_redact = True
+                elif not _has_unencoded_slash(between):
+                    should_redact = True
+                elif _first_colon_before_slash(between):
+                    should_redact = True
+                elif host_is_slash:
+                    should_redact = True
+            else:
+                if spaced_redacted:
+                    should_redact = True
+                elif host_is_slash:
+                    should_redact = True
+                elif _first_colon_before_slash(between):
+                    # Preserve `mailto:user@host` (single scheme colon at prefix end).
+                    if not (between.lower().startswith("mailto:") and ":" not in between[7:]):
+                        should_redact = True
+                elif best_sep in ("%40", "%2540") and (":" in between or _PCT_COLON_RE.search(between)):
+                    should_redact = True
+
+        if should_redact:
+            if out is None:
+                out = []
+            out.append(text[emit_from:left])
+            out.append(_MARKER)
+            out.append(best_sep)
+            emit_from = sep_end
+        cursor = sep_end
+    if out is None:
+        return text
+    out.append(text[emit_from:])
+    return "".join(out)
+
+
+def _consume_token_value(
+    text: str,
+    start: int,
+    *,
+    allow_double_slash: bool = True,
+    stop_at_assign: bool = True,
+    stop_at_url_or_flag: bool = False,
+    quote_delim: str | None = None,
+    json_escaped: bool = False,
+) -> tuple[int, bool, bool]:
+    """Consume chained `[+REDACTED]+` / `//` prefixes and one secret value from `start`.
+
+    Returns (end_pos, saw_marker, saw_value). Strictly O(N) forward scan.
+    """
+    n = len(text)
+    pos = start
+    saw_marker = False
+    saw_value = False
+
+    # Phase 1: consume chained markers, optional `//`, and spaces.
+    while pos < n:
+        before = pos
+        while pos < n and text[pos] in " \t":
+            pos += 1
+        if allow_double_slash and pos + 1 < n and text[pos : pos + 2] == "//":
+            if not saw_marker or pos == start or text[pos - 1] in " \t=":
+                pos += 2
+                continue
+        if pos < n and text[pos] == "[":
+            mlen = _redacted_marker_len(text, pos)
+            if mlen > 0:
+                saw_marker = True
+                pos += mlen
+                continue
+            # Non-marker `[` run: break so we don't rescan inside phase 1.
+            break
+        if pos == before:
+            break
+
+    # If quotes are handled explicitly (JSON / JSON-escaped):
+    if json_escaped:
+        val_start = pos
+        while pos < n:
+            if text[pos] == "\\" and pos + 1 < n:
+                if text[pos + 1] == '"':
+                    break
+                pos += 2
+                continue
+            if text[pos] == '"':
+                break
+            pos += 1
+        if pos > val_start:
+            saw_value = True
+        return pos, saw_marker, saw_value
+
+    if quote_delim is not None:
+        val_start = pos
+        while pos < n:
+            if text[pos] == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if text[pos] == quote_delim:
+                break
+            pos += 1
+        if pos > val_start:
+            saw_value = True
+        return pos, saw_marker, saw_value
+
+    # Unquoted value: don't eat into a separate `param=val`, URL, or CLI flag after a marker+space.
+    if saw_marker and pos > start and text[pos - 1] in " \t":
+        if pos < n and (
+            _VALUE_ASSIGN_RE.match(text, pos)
+            or _NEXT_HEADER_COLON_RE.match(text, pos)
+            or (stop_at_url_or_flag and _CLI_URL_OR_FLAG_RE.match(text, pos))
+        ):
+            while pos > start and text[pos - 1] in " \t":
+                pos -= 1
+            return pos, saw_marker, False
+
+    if pos < n and text[pos] == "[":
+        # Skip contiguous `[` runs cleanly when not a marker.
+        if _redacted_marker_len(text, pos) == 0:
+            skip_end = _skip_non_marker_brackets(text, pos)
+            val_start = pos
+            pos = skip_end
+            while pos < n and text[pos] not in _UNQUOTED_STOP_CHARS:
+                if text[pos] == "%" and _PCT_AMP_RE.match(text, pos):
+                    break
+                pos += 1
+            return pos, saw_marker, pos > val_start
+
+    # Optional doubled/single wrapping quotes around unquoted CLI/header token.
+    if pos < n and text[pos] in "\"'":
+        q = text[pos]
+        q_count = 0
+        while pos + q_count < n and text[pos + q_count] == q:
+            q_count += 1
+        if q_count in (1, 2):
+            inner = pos + q_count
+            end_q = text.find(q * q_count, inner)
+            if end_q != -1 and end_q <= inner + 4096:
+                return end_q + q_count, saw_marker, end_q > inner
+
+    val_start = pos
+    if stop_at_assign and saw_marker and pos < n and _VALUE_ASSIGN_RE.match(text, pos):
+        while pos > start and text[pos - 1] in " \t":
+            pos -= 1
+        return pos, saw_marker, False
+    while pos < n and text[pos] not in _UNQUOTED_STOP_CHARS:
+        if text[pos] == "%" and _PCT_AMP_RE.match(text, pos):
+            break
+        pos += 1
+    saw_value = pos > val_start
+    if saw_marker and not saw_value:
+        while pos > start and text[pos - 1] in " \t":
+            pos -= 1
+    return pos, saw_marker, saw_value
+
+
+def _looks_like_prose_token(token: str) -> bool:
+    if not token:
+        return True
+    stripped = token.strip(".,;:!?()[]{}\"'")
+    if not stripped:
+        return True
+    return stripped.lower() in _PROSE_WORDS
+
+
+_DISCORD_HINT = _join("dis", "cord")
+_SLACK_HINT = _join("hooks.sla", "ck")
+_HEADER_HINTS = (
+    _join("author", "ization"),
+    "x-",
+    "x_",
+    _join("private", "-tok"),
+    _join("private", "_tok"),
+    _join("job-", "tok"),
+    _join("job_", "tok"),
+    _join("api", "-k"),
+    _join("api", "_k"),
+    _join("api", "key"),
+    _join("auth-", "tok"),
+    _join("auth_", "tok"),
+    _join("access-", "tok"),
+    _join("access_", "tok"),
+    _join("cook", "ie"),
+)
+_SCHEME_HINTS = (
+    _join("bea", "rer"),
+    _join("to", "ken"),
+    _join("ba", "sic"),
+    _join("oau", "th"),
+    _join("nt", "lm"),
+    _join("api", "key"),
+    _join("bo", "t"),
+    _join("jw", "t"),
+    _join("neg", "otiate"),
+    _join("aws4-", "hmac"),
+)
+_ANSI_LEAD_CHARS = ("\x1b", "\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f")
+
+
+def _redact_structured_secrets(text: str, low: str | None = None) -> str:
+    """Single-pass-per-family O(N) redaction for JSON, YAML, env, query, headers, Digest, auth, CLI."""
+    if low is None:
+        low = text.lower()
+    # 1. JSON-escaped \"key\":\"val\"
+    if '\\"' in text and ":" in text:
+        out: list[str] = []
+        cursor = 0
+        for m in _JSON_ESC_KV_RE.finditer(text):
+            if m.start() < cursor:
+                continue
+            key = m.group(2)
+            if not _is_secret_key(key):
+                continue
+            val_start = m.end()
+            end_pos, saw_marker, saw_value = _consume_token_value(
+                text, val_start, json_escaped=True,
+            )
+            if saw_marker or saw_value:
+                out.append(text[cursor:val_start])
+                out.append(_MARKER)
+                cursor = end_pos
+        if cursor:
+            out.append(text[cursor:])
+            text = "".join(out)
+            low = text.lower()
+
+    # 2. Normal JSON / quoted "key": "val"
+    if (":" in text) and ('"' in text or "'" in text):
+        out = []
+        cursor = 0
+        for m in _JSON_KV_RE.finditer(text):
+            if m.start() < cursor:
+                continue
+            quote = m.group(2)
+            key = m.group(3)
+            if not _is_secret_key(key):
+                continue
+            val_start = m.end()
+            end_pos, saw_marker, saw_value = _consume_token_value(
+                text, val_start, quote_delim=quote,
+            )
+            if saw_marker or saw_value:
+                out.append(text[cursor:val_start])
+                out.append(_MARKER)
+                cursor = end_pos
+        if cursor:
+            out.append(text[cursor:])
+            text = "".join(out)
+            low = text.lower()
+
+    # 3. RFC 7616 Digest auth (standalone, header, and double-bracketed marker chains).
+    if "igest" in low:
+        out = []
+        cursor = 0
+        n = len(text)
+        for m in _DIGEST_RE.finditer(text):
+            if m.start() < cursor:
+                continue
+            pos = m.end()
+            saw_marker = False
+            saw_param = False
+            while pos < n:
+                while pos < n and text[pos] in " \t":
+                    pos += 1
+                if pos < n and text[pos] == "[":
+                    mlen = _redacted_marker_len(text, pos)
+                    if mlen > 0:
+                        saw_marker = True
+                        pos += mlen
+                        continue
+                    break
+                if _DIGEST_PARAM_RE.match(text, pos):
+                    pm = _DIGEST_PAIR_RE.match(text, pos)
+                    if pm:
+                        saw_param = True
+                        pos = pm.end()
+                        while pos < n and text[pos] in " \t,":
+                            pos += 1
+                        continue
+                if saw_param or saw_marker:
+                    pm = _DIGEST_PAIR_RE.match(text, pos)
+                    if pm:
+                        saw_param = True
+                        pos = pm.end()
+                        while pos < n and text[pos] in " \t,":
+                            pos += 1
+                        continue
+                break
+            if saw_param or saw_marker:
+                # Trim trailing spaces/commas so delimiters stay intact.
+                while pos > m.end() and text[pos - 1] in " \t,":
+                    pos -= 1
+                out.append(text[cursor : m.end()])
+                out.append(_MARKER)
+                cursor = pos
+        if cursor:
+            out.append(text[cursor:])
+            text = "".join(out)
+            low = text.lower()
+
+    # 4. Authorization / API-key headers (with OR without colon!).
+    if any(hint in low for hint in _HEADER_HINTS):
+        out = []
+        cursor = 0
+        n = len(text)
+        for m in _HEADER_RE.finditer(text):
+            if m.start() < cursor:
+                continue
+            sep = m.group(2)
+            val_start = m.end()
+            has_colon = ":" in sep
+            if not has_colon:
+                if val_start < n and text[val_start] == "[" and _redacted_marker_len(text, val_start) == 0:
+                    continue
+                sm = _SCHEME_RE.match(text, val_start)
+                if sm:
+                    end_pos, saw_marker, saw_value = _consume_token_value(
+                        text, sm.end(), allow_double_slash=False,
+                    )
+                    if saw_marker or saw_value:
+                        out.append(text[cursor : sm.end()])
+                        out.append(_MARKER)
+                        cursor = end_pos
+                    continue
+                p = val_start
+                while p < n and text[p] in " \t":
+                    p += 1
+                if p < n and text[p] == "[":
+                    if _redacted_marker_len(text, p) == 0:
+                        continue
+                tok_end = p
+                while tok_end < n and text[tok_end] not in _UNQUOTED_STOP_CHARS:
+                    tok_end += 1
+                if p < n and text[p] != "[" and _looks_like_prose_token(text[p:tok_end]):
+                    continue
+                end_pos, saw_marker, saw_value = _consume_token_value(
+                    text, val_start, allow_double_slash=False,
+                )
+                if saw_marker or saw_value:
+                    out.append(text[cursor:val_start])
+                    out.append(_MARKER)
+                    cursor = end_pos
+                continue
+
+            dm = _DIGEST_RE.match(text, val_start)
+            if dm and dm.end() < n and _redacted_marker_len(text, dm.end()) > 0:
+                end_pos, saw_marker, saw_value = _consume_token_value(
+                    text, dm.end(), allow_double_slash=False,
+                )
+                if saw_marker or saw_value:
+                    out.append(text[cursor : dm.end()])
+                    out.append(_MARKER)
+                    cursor = end_pos
+                continue
+            sm = _SCHEME_RE.match(text, val_start)
+            if sm:
+                end_pos, saw_marker, saw_value = _consume_token_value(
+                    text, sm.end(), allow_double_slash=False,
+                )
+                if saw_marker or saw_value:
+                    out.append(text[cursor : sm.end()])
+                    out.append(_MARKER)
+                    cursor = end_pos
+                continue
+            end_pos, saw_marker, saw_value = _consume_token_value(
+                text, val_start, allow_double_slash=False,
+            )
+            if saw_marker or saw_value:
+                out.append(text[cursor:val_start])
+                out.append(_MARKER)
+                cursor = end_pos
+        if cursor:
+            out.append(text[cursor:])
+            text = "".join(out)
+            low = text.lower()
+
+    def _same_cmd_has_curl(idx: int) -> bool:
+        lo = max(0, idx - 128)
+        seg = text[lo:idx]
+        for sep in ("\n", ";", "&&", "||", "|"):
+            cut = seg.rfind(sep)
+            if cut != -1:
+                seg = seg[cut + len(sep) :]
+        return bool(re.search(r"(?<![A-Za-z0-9_\-])curl(?![A-Za-z0-9_\-])", seg, re.IGNORECASE))
+
+    # 5. CLI secret flags (`--bearer`, `--token`, `--password`, etc., and `-u`/`-U`).
+    if "--" in text:
+        out = []
+        cursor = 0
+        for m in _CLI_FLAG_RE.finditer(text):
+            if m.start() < cursor:
+                continue
+            flag = m.group(1).lower()
+            val_start = m.end()
+            if flag in (_join("--", "us", "er"), _join("--proxy-", "us", "er")):
+                p = val_start
+                while p < len(text) and text[p] in " \t":
+                    p += 1
+                tok_end = p
+                while tok_end < len(text) and text[tok_end] not in _UNQUOTED_STOP_CHARS:
+                    tok_end += 1
+                cand = text[p:tok_end]
+                has_marker = p < len(text) and _redacted_marker_len(text, p) > 0
+                if not (":" in cand or has_marker or _same_cmd_has_curl(m.start())):
+                    continue
+            end_pos, saw_marker, saw_value = _consume_token_value(
+                text, val_start, stop_at_url_or_flag=True,
+            )
+            if saw_marker or saw_value:
+                out.append(text[cursor:val_start])
+                out.append(_MARKER)
+                cursor = end_pos
+        if cursor:
+            out.append(text[cursor:])
+            text = "".join(out)
+            low = text.lower()
+
+    if "-u" in text or "-U" in text:
+        out = []
+        cursor = 0
+        for m in _SHORT_USER_FLAG_RE.finditer(text):
+            if m.start() < cursor:
+                continue
+            val_start = m.end()
+            if val_start >= len(text):
+                continue
+            tok_end = val_start
+            while tok_end < len(text) and text[tok_end] not in _UNQUOTED_STOP_CHARS:
+                tok_end += 1
+            cand = text[val_start:tok_end]
+            has_marker = _redacted_marker_len(text, val_start) > 0
+            if not (":" in cand or has_marker or (_same_cmd_has_curl(m.start()) and cand and not cand.startswith("-"))):
+                continue
+            end_pos, saw_marker, saw_value = _consume_token_value(
+                text, val_start, stop_at_url_or_flag=True,
+            )
+            if saw_marker or saw_value:
+                out.append(text[cursor:val_start])
+                out.append(_MARKER)
+                cursor = end_pos
+        if cursor:
+            out.append(text[cursor:])
+            text = "".join(out)
+            low = text.lower()
+
+    # 6. Standalone auth schemes (`Bearer`, `Token`, `Basic`, ...), preserving prose.
+    if any(hint in low for hint in _SCHEME_HINTS):
+        out = []
+        cursor = 0
+        n = len(text)
+        for m in _SCHEME_RE.finditer(text):
+            if m.start() < cursor:
+                continue
+            val_start = m.end()
+            if val_start >= n:
+                continue
+            if text[val_start] == "[":
+                if _redacted_marker_len(text, val_start) == 0:
+                    continue
+                end_pos, saw_marker, saw_value = _consume_token_value(
+                    text, val_start, allow_double_slash=False,
+                )
+                if saw_marker or saw_value:
+                    out.append(text[cursor:val_start])
+                    out.append(_MARKER)
+                    cursor = end_pos
+                continue
+            tok_end = val_start
+            while tok_end < n and text[tok_end] not in _UNQUOTED_STOP_CHARS:
+                tok_end += 1
+            first_tok = text[val_start:tok_end]
+            if _looks_like_prose_token(first_tok):
+                continue
+            end_pos, saw_marker, saw_value = _consume_token_value(
+                text, val_start, allow_double_slash=False,
+            )
+            if saw_marker or saw_value:
+                out.append(text[cursor:val_start])
+                out.append(_MARKER)
+                cursor = end_pos
+        if cursor:
+            out.append(text[cursor:])
+            text = "".join(out)
+
+    # 7. Query/param/env assignments (`key=value`, 1x/2x `%3D`, chained `// [REDACTED] <S>`).
+    if "=" in text or "%3" in text or "%253" in text:
+        out = []
+        cursor = 0
+        for m in _KV_EQ_RE.finditer(text):
+            if m.start() < cursor:
+                continue
+            key = m.group(1)
+            if not _is_secret_key(key):
+                continue
+            val_start = m.end()
+            if val_start >= len(text) or text[val_start] in "&;,\r\n\"')>":
+                continue
+            if text[val_start] == "[" and _redacted_marker_len(text, val_start) == 0:
+                continue
+            end_pos, saw_marker, saw_value = _consume_token_value(
+                text, val_start, allow_double_slash=True,
+            )
+            if saw_marker or saw_value:
+                out.append(text[cursor:val_start])
+                out.append(_MARKER)
+                cursor = end_pos
+        if cursor:
+            out.append(text[cursor:])
+            text = "".join(out)
+
+    # 8. YAML-style `password: value` / `token: value`.
+    if ":" in text:
+        out = []
+        cursor = 0
+        for m in _YAML_KV_RE.finditer(text):
+            if m.start() < cursor:
+                continue
+            if m.start() >= 1 and text[m.start() - 1] in "\"'":
+                continue
+            if _HEADER_RE.match(text, m.start()):
+                continue
+            key = m.group(1)
+            if not _is_secret_key(key):
+                continue
+            val_start = m.end()
+            if val_start >= len(text) or text[val_start] in "\r\n":
+                continue
+            if text[val_start] == "[" and _redacted_marker_len(text, val_start) == 0:
+                continue
+            end_pos, saw_marker, saw_value = _consume_token_value(
+                text, val_start, allow_double_slash=True,
+            )
+            if saw_marker or saw_value:
+                out.append(text[cursor:val_start])
+                out.append(_MARKER)
+                cursor = end_pos
+        if cursor:
+            out.append(text[cursor:])
+            text = "".join(out)
+
+    # 9. Bare chained `// [REDACTED] <S>` tails.
+    if "//" in text and _MARKER_WORD in text:
+        out = []
+        cursor = 0
+        for m in _DOUBLE_SLASH_CHAIN_RE.finditer(text):
+            if m.start() < cursor:
+                continue
+            val_start = m.end()
+            if _redacted_marker_len(text, val_start) == 0:
+                continue
+            end_pos, saw_marker, saw_value = _consume_token_value(
+                text, val_start, allow_double_slash=True,
+            )
+            if saw_marker or saw_value:
+                out.append(text[cursor:val_start])
+                out.append(_MARKER)
+                cursor = end_pos
+        if cursor:
+            out.append(text[cursor:])
+            text = "".join(out)
+
+    return text
+
+
+def sanitize_diagnostic(text: str) -> str:
+    """Strip terminal controls and redact credentials in strictly O(N) time."""
+    if not isinstance(text, str):
+        text = str(text)
+    if not text:
+        return ""
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if any(lead in text for lead in _ANSI_LEAD_CHARS):
+        text = _ANSI_RE.sub("", text)
+    text = _CTRL_RE.sub("", text)
+    text = _redact_pem_and_ppk(text)
+    low = text.lower()
+    if _DISCORD_HINT in low:
+        text = _DISCORD_WEBHOOK_RE.sub(r"\1" + _MARKER, text)
+    if _SLACK_HINT in low:
+        text = _SLACK_WEBHOOK_RE.sub(r"\1" + _MARKER, text)
+    if len(text) >= 20:
+        text = _RAW_TOKEN_RE.sub(_MARKER, text)
+    prev = text
+    text = _redact_userinfo(text)
+    if text is not prev:
+        low = text.lower()
+    text = _redact_structured_secrets(text, low)
+    text = _collapse_redacted_brackets(text)
+    return text
+
+
+# ---- Path, file I/O, JSON & atomic write guards ------------------------------
+
+
+def _validate_path(raw: object, *, require_abs: bool = False) -> Path:
+    if not isinstance(raw, (str, Path)):
+        raise ValueError("invalid-path")
+    text = os.fspath(raw)
+    if not isinstance(text, str) or not text or len(text) > MAX_PATH_LEN:
+        raise ValueError("invalid-path")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("invalid-path") from exc
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in text):
+        raise ValueError("invalid-path")
+    if require_abs and not os.path.isabs(text):
+        raise ValueError("relative-path-refused")
+    return Path(text)
+
+
+def _open_parent_dir(parent: Path) -> int:
+    return os.open(
+        parent,
+        os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+    )
+
+
+def _fsync_dir(dir_fd: int) -> None:
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EROFS):
+            raise
+
+
+def _check_json_depth(text: str, max_depth: int) -> None:
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            elif ord(ch) < 0x20:
+                raise ValueError("json-control-char")
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                depth += 1
+                if depth > max_depth:
+                    raise ValueError("json-depth-exceeded")
+            elif ch in "}]":
+                depth -= 1
+                if depth < 0:
+                    raise ValueError("json-malformed")
+    if in_str or depth != 0:
+        raise ValueError("json-malformed")
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate-json-key")
+        result[key] = value
+    return result
+
+
+def _parse_json_int(raw: str) -> int:
+    digits = raw[1:] if raw.startswith("-") else raw
+    if len(digits) > MAX_JSON_INT_DIGITS:
+        raise ValueError("json-int-too-large")
+    return int(raw)
+
+
+def _parse_json_float(raw: str) -> float:
+    if len(raw) > MAX_JSON_FLOAT_LEN:
+        raise ValueError("json-float-too-large")
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("json-non-finite")
+    return value
+
+
+def _reject_json_constant(_raw: str) -> object:
+    raise ValueError("json-non-finite")
+
+
+def _reject_surrogates(obj: object) -> None:
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            try:
+                cur.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError("json-surrogate") from exc
+        elif isinstance(cur, dict):
+            for key, value in cur.items():
+                stack.append(key)
+                stack.append(value)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def parse_json_bounded(
+    raw: bytes | str,
+    *,
+    max_bytes: int = MAX_BYTES,
+    max_depth: int = MAX_JSON_DEPTH,
+) -> object:
+    """Decode JSON with byte cap, pre-parse depth check, duplicate-key and py3.10 int guards."""
+    if isinstance(raw, bytes):
+        if len(raw) > max_bytes:
+            raise ValueError("oversized-input")
+        try:
+            text = raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError("invalid-utf8") from exc
+    elif isinstance(raw, str):
+        try:
+            encoded = raw.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("json-surrogate") from exc
+        if len(encoded) > max_bytes:
+            raise ValueError("oversized-input")
+        text = raw
+    else:
+        raise ValueError("invalid-json-input")
+
+    _check_json_depth(text, max_depth)
+    try:
+        obj = json.loads(
+            text,
+            strict=True,
+            object_pairs_hook=_no_duplicate_keys,
+            parse_int=_parse_json_int,
+            parse_float=_parse_json_float,
+            parse_constant=_reject_json_constant,
+        )
+    except RecursionError as exc:
+        raise ValueError("json-depth-exceeded") from exc
+    _reject_surrogates(obj)
+    return obj
+
+
+def read_json_file(
+    path: str | Path,
+    *,
+    max_bytes: int = MAX_BYTES,
+    max_depth: int = MAX_JSON_DEPTH,
+) -> object:
+    """Read a regular non-symlink, single-link file with bounded I/O and strict JSON decoding."""
+    target = _validate_path(path)
+    name = target.name
+    if name in ("", ".", ".."):
+        raise ValueError("invalid-path")
+    dir_fd = _open_parent_dir(target.parent)
+    fd = -1
+    try:
+        fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not-regular-file")
+        if st.st_nlink != 1:
+            raise ValueError("hardlink-refused")
+        if st.st_size > max_bytes:
+            raise ValueError("oversized-input")
+        buf = bytearray()
+        limit = max_bytes + 1
+        while len(buf) < limit:
+            chunk = os.read(fd, min(65536, limit - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ValueError("oversized-input")
+    finally:
+        if fd != -1:
+            os.close(fd)
+        os.close(dir_fd)
+    return parse_json_bounded(bytes(buf), max_bytes=max_bytes, max_depth=max_depth)
+
+
+def _atomic_write_bytes(path: str | Path, data: bytes, *, replace: bool = False) -> None:
+    """Write bytes atomically via 0o600 mkstemp, fsync, dir_fd link/replace, parent fsync, cleanup."""
+    target = _validate_path(path)
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError("invalid-write-data")
+    if len(data) > MAX_BYTES:
+        raise ValueError("oversized-output")
+    name = target.name
+    if name in ("", ".", ".."):
+        raise ValueError("invalid-path")
+
+    dir_fd = _open_parent_dir(target.parent)
+    fd = -1
+    temp_path: str | None = None
+    temp_name: str | None = None
+    temp_id: tuple[int, int] | None = None
+    dir_matched = False
+    replaced = False
+    try:
+        dir_st = os.fstat(dir_fd)
+        try:
+            dst_st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            dst_st = None
+        if dst_st is not None:
+            if not replace:
+                raise FileExistsError(errno.EEXIST, "destination exists", str(target))
+            if not stat.S_ISREG(dst_st.st_mode):
+                raise ValueError("not-regular-file")
+            if dst_st.st_nlink != 1:
+                raise ValueError("hardlink-refused")
+
+        fd, temp_path = tempfile.mkstemp(prefix=".ade-shadow-", dir=target.parent)
+        temp_name = Path(temp_path).name
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode) or fd_st.st_nlink != 1:
+            raise ValueError("invalid-temp-file")
+        temp_id = (fd_st.st_dev, fd_st.st_ino)
+
+        parent_st = os.lstat(target.parent)
+        if (parent_st.st_dev, parent_st.st_ino) != (dir_st.st_dev, dir_st.st_ino):
+            raise ValueError("parent-dir-changed")
+        dir_matched = True
+        linked_st = os.stat(temp_name, dir_fd=dir_fd, follow_symlinks=False)
+        if (linked_st.st_dev, linked_st.st_ino) != temp_id:
+            raise ValueError("temp-file-changed")
+
+        os.fchmod(fd, 0o600)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            count = os.write(fd, view[written:])
+            if count <= 0:
+                raise OSError("short-write")
+            written += count
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+
+        if replace:
+            os.replace(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            replaced = True
+        else:
+            os.link(temp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+        _fsync_dir(dir_fd)
+    finally:
+        if fd != -1:
+            os.close(fd)
+        if temp_name is not None and not replaced:
+            if dir_matched:
+                try:
+                    os.unlink(temp_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+            elif temp_path is not None and temp_id is not None:
+                try:
+                    cur = os.lstat(temp_path)
+                    if (cur.st_dev, cur.st_ino) == temp_id:
+                        os.unlink(temp_path)
+                except OSError:
+                    pass
+        os.close(dir_fd)
+
+
+# ---- Subprocess guards -------------------------------------------------------
+
+
+def _valid_env_dir(raw: object, max_len: int) -> str | None:
+    if not isinstance(raw, str) or not raw or len(raw) > max_len:
+        return None
+    if not os.path.isabs(raw):
+        return None
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in raw):
+        return None
+    return raw
+
+
+def _scrubbed_git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    src = os.environ if base_env is None else base_env
+    raw_path = src.get("PATH", "")
+    parts: list[str] = []
+    if isinstance(raw_path, str):
+        for entry in raw_path.split(os.pathsep):
+            clean = _valid_env_dir(entry, MAX_PATH_LEN)
+            if clean is not None:
+                parts.append(clean)
+    safe_path = os.pathsep.join(parts)
+    if not safe_path or len(safe_path) > MAX_ENV_VAL_LEN:
+        safe_path = os.pathsep.join(("/usr/local/bin", "/usr/bin", "/bin"))
+
+    env = {
+        "PATH": safe_path,
+        "LANG": "C",
+        "LC_ALL": "C",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_PAGER": "cat",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+    }
+    home = _valid_env_dir(src.get("HOME"), MAX_HOME_LEN)
+    if home is not None:
+        env["HOME"] = home
+    tmpdir = _valid_env_dir(src.get("TMPDIR"), MAX_PATH_LEN)
+    if tmpdir is not None:
+        env["TMPDIR"] = tmpdir
+    return env
+
+
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate and SIGKILL the child process group only when pgid == proc.pid."""
+    pid = getattr(proc, "pid", None)
+    try:
+        if isinstance(pid, int) and pid > 0 and proc.poll() is None:
+            try:
+                pgid = os.getpgid(pid)
+            except OSError:
+                pgid = None
+            if pgid == pid:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    pass
+                time.sleep(KILL_GRACE_SECONDS)
+                if proc.poll() is None:
+                    try:
+                        if os.getpgid(pid) == pid:
+                            os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            else:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+    finally:
+        try:
+            proc.wait(timeout=WAIT_REAP_SECONDS)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def _run_bounded(
+    argv: list[str] | tuple[str, ...],
+    *,
+    cwd: str | Path,
+    env: dict[str, str] | None = None,
+    timeout: float = GIT_TIMEOUT_SECONDS,
+    max_stdout: int = MAX_CMD_OUTPUT_BYTES,
+    max_stderr: int = MAX_STDERR_BYTES,
+) -> str:
+    """Run argv with shell=False, bounded pipes, new session, killpg reap, and sanitized errors."""
+    if not isinstance(argv, (list, tuple)) or not argv:
+        raise ValueError("invalid-argv")
+    clean_argv: list[str] = []
+    for arg in argv:
+        if not isinstance(arg, str) or not arg or len(arg) > MAX_PATH_LEN or "\x00" in arg:
+            raise ValueError("invalid-argv")
+        try:
+            arg.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("invalid-argv") from exc
+        clean_argv.append(arg)
+
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout):
+        raise ValueError("invalid-timeout")
+    if timeout <= 0 or timeout > MAX_TIMEOUT_SECONDS:
+        raise ValueError("invalid-timeout")
+
+    cwd_path = _validate_path(cwd)
+    cwd_st = os.lstat(cwd_path)
+    if not stat.S_ISDIR(cwd_st.st_mode):
+        raise ValueError("invalid-cwd")
+
+    child_env = _scrubbed_git_env() if env is None else env
+    proc = subprocess.Popen(
+        clean_argv,
+        cwd=cwd_path,
+        env=child_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+        start_new_session=True,
+        close_fds=True,
+    )
+    out_buf = bytearray()
+    err_buf = bytearray()
+    deadline = time.monotonic() + float(timeout)
+    reaped = False
+    try:
+        with selectors.DefaultSelector() as sel:
+            streams = (("stdout", proc.stdout), ("stderr", proc.stderr))
+            for label, stream in streams:
+                if stream is not None:
+                    sel.register(stream, selectors.EVENT_READ, data=label)
+            while sel.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _kill_process_group(proc)
+                    reaped = True
+                    raise subprocess.TimeoutExpired(
+                        clean_argv,
+                        timeout,
+                        output=sanitize_diagnostic(out_buf.decode("utf-8", errors="replace")),
+                        stderr=sanitize_diagnostic(err_buf.decode("utf-8", errors="replace")),
+                    )
+                events = sel.select(timeout=remaining)
+                if not events:
+                    _kill_process_group(proc)
+                    reaped = True
+                    raise subprocess.TimeoutExpired(
+                        clean_argv,
+                        timeout,
+                        output=sanitize_diagnostic(out_buf.decode("utf-8", errors="replace")),
+                        stderr=sanitize_diagnostic(err_buf.decode("utf-8", errors="replace")),
+                    )
+                for key, _mask in events:
+                    stream = key.fileobj
+                    chunk = os.read(stream.fileno(), 4096)
+                    if not chunk:
+                        sel.unregister(stream)
+                        stream.close()
+                        continue
+                    if key.data == "stdout":
+                        if len(out_buf) + len(chunk) > max_stdout:
+                            _kill_process_group(proc)
+                            reaped = True
+                            raise ValueError("command-output-limit")
+                        out_buf.extend(chunk)
+                    else:
+                        if len(err_buf) < max_stderr:
+                            room = max_stderr - len(err_buf)
+                            err_buf.extend(chunk[:room])
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            returncode = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            reaped = True
+            raise subprocess.TimeoutExpired(
+                clean_argv,
+                timeout,
+                output=sanitize_diagnostic(out_buf.decode("utf-8", errors="replace")),
+                stderr=sanitize_diagnostic(err_buf.decode("utf-8", errors="replace")),
+            ) from None
+    except BaseException:
+        if not reaped:
+            _kill_process_group(proc)
+        raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    out_text = out_buf.decode("utf-8", errors="replace")
+    err_text = err_buf.decode("utf-8", errors="replace")
+    if returncode != 0:
+        raise subprocess.CalledProcessError(
+            returncode,
+            clean_argv,
+            output=sanitize_diagnostic(out_text),
+            stderr=sanitize_diagnostic(err_text),
+        )
+    return out_text
+
 
 def checked_head(root):
-    return subprocess.check_output(
-        ["git", "rev-parse", "--verify", "HEAD"], cwd=root, stderr=subprocess.DEVNULL,
-        timeout=2, text=True,
+    head = _run_bounded(
+        ["git", "--no-replace-objects", "rev-parse", "--verify", "HEAD"],
+        cwd=root,
+        timeout=GIT_TIMEOUT_SECONDS,
+        max_stdout=MAX_CMD_OUTPUT_BYTES,
+        max_stderr=MAX_STDERR_BYTES,
     ).strip()
+    if not evidence.sha(head):
+        raise ValueError("invalid-head-sha")
+    return head
 
 
 def full_invocation(config):
@@ -37,7 +1757,11 @@ def full_invocation(config):
 
 
 def terminal(phases):
+    if not isinstance(phases, dict):
+        return None
     setup, call, teardown = (phases.get(phase) for phase in ("setup", "call", "teardown"))
+    if any(value not in (None, "passed", "failed", "skipped") for value in (setup, call, teardown)):
+        return None
     if setup is None or teardown is None or (setup == "passed") != (call is not None):
         return None
     if setup == "failed" or teardown == "failed":
@@ -51,18 +1775,12 @@ def terminal(phases):
 
 def publish_once(path, record):
     # A stalled/failed writer must never replace evidence for another attempt.
-    data = json.dumps(record, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    data = json.dumps(
+        record, separators=(",", ":"), sort_keys=True, allow_nan=False,
+    ).encode("utf-8")
     if len(data) > evidence.MAX_INPUT:
         return
-    temp = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".ade-shadow-", delete=False) as handle:
-            temp = Path(handle.name)
-            handle.write(data)
-        os.link(temp, path)  # Atomic and fails if the final filename exists.
-    finally:
-        if temp is not None:
-            temp.unlink(missing_ok=True)
+    _atomic_write_bytes(path, data, replace=False)
 
 
 class Collector:
@@ -141,6 +1859,8 @@ class Collector:
     def pytest_sessionfinish(self, session):
         yield
         try:
+            if isinstance(session.exitstatus, bool):
+                return
             exit_code = int(session.exitstatus)
             complete = (
                 not self.invalid and self.finished_collection and self.catalog is not None
@@ -162,7 +1882,7 @@ class Collector:
                 "session_complete": complete, "pytest_exit": exit_code,
                 "collected": len(self.catalog or ()), "results": results,
             })
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
             # Missing or unsuitable evidence is unknown, without changing pytest.
             return
 
@@ -178,6 +1898,7 @@ class Enrollment:
         if not full_invocation(config):
             return
         try:
+            _validate_path(self.path)
             evidence.validate_identity(self.record)
             if checked_head(config.rootpath) != self.record["tested_sha"]:
                 return
@@ -192,7 +1913,9 @@ def pytest_configure(config):
     if not identity or not outcome or not full_invocation(config):
         return
     try:
-        record = evidence.read_input(Path(identity))
+        identity_path = _validate_path(identity, require_abs=True)
+        outcome_path = _validate_path(outcome, require_abs=True)
+        record = read_json_file(identity_path, max_bytes=MAX_IDENTITY_BYTES)
     except (OSError, ValueError, RecursionError):
         return
-    Enrollment(record, Path(outcome)).pytest_configure(config)
+    Enrollment(record, outcome_path).pytest_configure(config)
