@@ -568,6 +568,15 @@ def _secret_samples() -> list[tuple[str, str, str]]:
         ("q_encoded_2x", f"https://example.com/?x=1%253Fcode%253D{pw}%2526y=2", pw),
         ("matrix_param", f"https://example.com/app;jsessionid={pw}", pw),
         ("fragment_param", f"https://example.com/cb#access_token={pw}", pw),
+        ("url_eq_q_otp", _join("url=https://example.com/auth?otp", "=", s_tok), s_tok),
+        ("url_eq_q_token", _join("url=https://example.com/auth?token", "=", s_tok), s_tok),
+        ("redirect_eq_q_api_key", _join("redirect=https://example.com/cb?api_key", "=", s_tok), s_tok),
+        ("href_eq_q_password", _join("href=https://example.com/v1?password", "=", s_tok, "&x=1"), s_tok),
+        ("url_eq_q_token_next", _join("url=https://example.com/v1?token", "=", s_tok, "&next=ok"), s_tok),
+        ("url_eq_q_key", _join("url=https://example.com/auth?key", "=", s_tok), s_tok),
+        ("url_eq_frag_token", _join("url=https://example.com/auth#access_token", "=", s_tok), s_tok),
+        ("url_eq_matrix_jsess", _join("url=https://example.com/app;jsessionid", "=", s_tok), s_tok),
+        ("secret_val_with_qmark", _join("password", "=", "Sup3r?", s_tok), s_tok),
         ("bare_otp", f"otp={pw} status=ok", pw),
         ("kv_eq_authorization", f"authorization={s_tok}", s_tok),
         ("kv_eq_authorization_q", f'authorization="{s_tok}"', s_tok),
@@ -663,6 +672,52 @@ def test_sanitizer_exact_wave2_regressions() -> None:
     assert qn._sanitize_diag(f"got Basic {b64} failure") == "got Basic [REDACTED] failure"
 
 
+def test_sanitizer_exact_wave3_url_param_regressions() -> None:
+    s_tok = _join("s3cr", "3tZ9x", "Q7mK2p")
+    cases = [
+        (
+            _join("url=https://example.com/auth?otp", "=", s_tok),
+            "url=https://example.com/auth?otp=[REDACTED]",
+        ),
+        (
+            _join("url=https://example.com/auth?token", "=", s_tok),
+            "url=https://example.com/auth?token=[REDACTED]",
+        ),
+        (
+            _join("redirect=https://example.com/cb?api_key", "=", s_tok),
+            "redirect=https://example.com/cb?api_key=[REDACTED]",
+        ),
+        (
+            _join("href=https://example.com/v1?password", "=", s_tok, "&x=1"),
+            "href=https://example.com/v1?password=[REDACTED]&x=1",
+        ),
+        (
+            _join("url=https://example.com/v1?token", "=", s_tok, "&next=ok"),
+            "url=https://example.com/v1?token=[REDACTED]&next=[REDACTED]",
+        ),
+        (
+            _join("url=https://example.com/auth?key", "=", s_tok),
+            "url=https://example.com/auth?key=[REDACTED]",
+        ),
+        (
+            _join("url=https://example.com/auth#access_token", "=", s_tok),
+            "url=https://example.com/auth#access_token=[REDACTED]",
+        ),
+        (
+            _join("url=https://example.com/app;jsessionid", "=", s_tok),
+            "url=https://example.com/app;jsessionid=[REDACTED]",
+        ),
+        (
+            _join("password", "=", "Sup3r?", s_tok),
+            "password=[REDACTED]",
+        ),
+    ]
+    for raw, expected in cases:
+        once = qn._sanitize_diag(raw)
+        assert once == expected, f"{raw!r} -> {once!r} != {expected!r}"
+        assert qn._sanitize_diag(once) == once
+
+
 def test_sanitizer_strips_ansi_c1_and_controls_preserving_nl_tab() -> None:
     pw = _join("Secr3t", "Tok!")
     raw = f"\x1b]0;title\x07\x1b[31mBe\x1b[0marer \u200b{pw}\x9b32m\tline1\r\n\u202e\u2028line2\x00"
@@ -681,6 +736,9 @@ def test_sanitizer_strips_ansi_c1_and_controls_preserving_nl_tab() -> None:
 @pytest.mark.parametrize("benign", [
     "git@github.com:org/repo.git",
     "https://example.com/path?foo=bar&page=2",
+    "url=https://example.com/path?foo=bar&page=2",
+    "redirect=https://example.com/cb?page=1&sort=asc",
+    "href=https://example.com/v1#section",
     "https://example.com/@alice",
     "https://example.com/@alice/post",
     "https://example.com:8443/@alice",
@@ -698,6 +756,7 @@ def test_sanitizer_strips_ansi_c1_and_controls_preserving_nl_tab() -> None:
     "error using Bearer [REDACTED] for call",
     "got Basic [REDACTED] failure",
     "token=[REDACTED] status=ok",
+    "token = status=ok [ok]",
     "https://[REDACTED]@example.com/@alice",
     "1. Claude quota watch: no Fable or Opus Agent-tool sub-agents.\n2. Run `aiuse --available --json`.",
 ])

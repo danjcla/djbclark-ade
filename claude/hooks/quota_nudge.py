@@ -289,10 +289,6 @@ _QUERY_ONLY_PARAM_SET = frozenset({
     "session", "pass", "pin", "auth", "cookie", "credential", "csrf", "xsrf",
     "jwt", "bearer", "sid", "key", "code", "next",
 })
-_PARAM_EQ_FAST_SUB_RE = re.compile(
-    r"(?:(?P<pre>[?&;#])|(?<![A-Za-z0-9]))"
-    r"(?P<key>[A-Za-z][A-Za-z0-9_-]{2,31})(?P<eq>[ \t]*=)(?P<sp>[ \t]*)(?P<val>[^\s&#;\"'<>(){}\[\]\\]+)"
-)
 _PARAM_EQ_FAST_RE = re.compile(
     r"(?<![A-Za-z0-9])(?P<key>[A-Za-z][A-Za-z0-9_-]{2,31})(?P<eq>[ \t]*=)"
 )
@@ -1726,47 +1722,18 @@ def _classify_param_key(key_low: str) -> int:
     return 0
 
 
-def _fast_param_sub(m: re.Match[str]) -> str:
-    key = m.group("key")
-    key_low = key.lower()
-    if key_low in _BARE_PARAM_SET:
-        sp = m.group("sp")
-        if sp:
-            val = m.group("val")
-            if val.startswith("-") or "=" in val:
-                return m.group(0)
-        return f"{m.group('pre') or ''}{key}{m.group('eq')}{sp}{_REDACTED}"
-    key_cls = _classify_param_key(key_low)
-    if key_cls == 0:
-        return m.group(0)
-    sp = m.group("sp")
-    if key_cls == 2:
-        if sp:
-            val = m.group("val")
-            if val.startswith("-") or "=" in val:
-                return m.group(0)
-        return f"{m.group('pre') or ''}{key}{m.group('eq')}{sp}{_REDACTED}"
-    if sp:
-        return m.group(0)
-    pre = m.group("pre")
-    if pre is not None or m.group("val").startswith("//"):
-        return f"{pre or ''}{key}{m.group('eq')}{_REDACTED}"
-    return m.group(0)
-
-
 def _redact_query_and_bare_params(text: str) -> str:
     has_eq = "=" in text
     has_pct = "%" in text
     if not has_eq and not has_pct:
         return text
-    if not has_pct and "[" not in text and '"' not in text and "'" not in text:
-        return _PARAM_EQ_FAST_SUB_RE.sub(_fast_param_sub, text)
     text_low = text.translate(_ASCII_LOWER) if has_pct else ""
     if has_pct and not has_eq and "%3d" not in text_low and "%253d" not in text_low:
         return text
 
     n = len(text)
     has_bracket = "[" in text
+    has_quote = '"' in text or "'" in text
     stop_cache = _RegexStopCache(text, _PARAM_STOP_RE)
     finder = _NeedleFinder(text_low, _PARAM_STOP_NEEDLES, gate_char="%") if has_pct else None
     pattern = _PARAM_EQ_PCT_RE if has_pct else _PARAM_EQ_FAST_RE
@@ -1799,39 +1766,46 @@ def _redact_query_and_bare_params(text: str) -> str:
                     continue
         else:
             # For bare params, allow spaces after '=' when followed by a value or [REDACTED]secret.
-            if text[val_start] in " \t" and m.group("eq").endswith("="):
+            if text[val_start] in " \t":
+                if not m.group("eq").endswith("="):
+                    continue
                 sp = val_start
                 while sp < n and text[sp] in " \t":
                     sp += 1
-                if sp < n and text[sp] not in "\n\r-&;#":
+                if sp >= n or text[sp] in "\n\r-&;#":
+                    continue
+                if text.startswith(_REDACTED, sp) or text[sp] in ('"', "'", "\\"):
+                    val_start = sp
+                else:
                     tok_end = stop_cache.next_start(sp)
-                    if text.startswith(_REDACTED, sp) or (
-                        tok_end > sp and "=" not in text[sp:tok_end]
-                    ) or text[sp] in ('"', "'", "\\"):
+                    if tok_end > sp and "=" not in text[sp:tok_end]:
                         val_start = sp
+                    else:
+                        continue
 
         # Handle quoted param values (e.g., authorization="secret", token='secret').
-        if text.startswith('\\"', val_start):
-            end = _scan_quoted(text, val_start, '\\"')
-            closed = end <= n and text.endswith('\\"', val_start, end)
-            inner = text[val_start + 2:(end - 2 if closed else end)]
-            if inner == _REDACTED:
+        if has_quote:
+            if text.startswith('\\"', val_start):
+                end = _scan_quoted(text, val_start, '\\"')
+                closed = end <= n and text.endswith('\\"', val_start, end)
+                inner = text[val_start + 2:(end - 2 if closed else end)]
+                if inner == _REDACTED:
+                    continue
+                out.append(text[pos:val_start])
+                out.append(f'\\"{_REDACTED}\\"' if closed else f'\\"{_REDACTED}')
+                pos = end
                 continue
-            out.append(text[pos:val_start])
-            out.append(f'\\"{_REDACTED}\\"' if closed else f'\\"{_REDACTED}')
-            pos = end
-            continue
-        if text[val_start] in ('"', "'"):
-            q = text[val_start]
-            end = _scan_quoted(text, val_start, q)
-            closed = end <= n and text.endswith(q, val_start, end)
-            inner = text[val_start + 1:(end - 1 if closed else end)]
-            if inner == _REDACTED:
+            if text[val_start] in ('"', "'"):
+                q = text[val_start]
+                end = _scan_quoted(text, val_start, q)
+                closed = end <= n and text.endswith(q, val_start, end)
+                inner = text[val_start + 1:(end - 1 if closed else end)]
+                if inner == _REDACTED:
+                    continue
+                out.append(text[pos:val_start])
+                out.append(f"{q}{_REDACTED}{q}" if closed else f"{q}{_REDACTED}")
+                pos = end
                 continue
-            out.append(text[pos:val_start])
-            out.append(f"{q}{_REDACTED}{q}" if closed else f"{q}{_REDACTED}")
-            pos = end
-            continue
 
         raw_end = stop_cache.next_start(val_start)
         if finder is not None:
