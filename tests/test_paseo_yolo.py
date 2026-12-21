@@ -203,3 +203,360 @@ def test_unenrolled_hermes_profile_refused_even_with_positive_catalog_evidence(p
     row = catalog(provider, HERMES_PROFILE_MODES)
     row["modes"][2]["isUnattended"] = True
     assert y.plan_unattended_config(provider, row, controls=AUTO_ACCEPT_CONTROL)["status"] == "unavailable"
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+class _EvilStr(str):
+    pass
+
+
+class _EvilDict(dict):
+    pass
+
+
+class _EvilList(list):
+    pass
+
+
+def test_exact_type_and_unhashable_validation_rejects_subclasses():
+    cat = catalog("claude", ["bypassPermissions", "plan"])
+    snap = snapshot("claude", "bypassPermissions")
+    plan = y.plan_unattended_config("claude", cat)
+
+    assert y.provider_id(_EvilStr("claude")) == ""
+    assert y.yolo_mode(_EvilStr("claude")) is None
+    assert y.has_label_modes(_EvilStr("Default, Full access")) is False
+    with pytest.raises(y.ModeUnavailable):
+        y.resolve_launch_mode(_EvilStr("claude"))
+    with pytest.raises(y.ModeUnavailable):
+        y.resolve_launch_mode("claude", requested=_EvilStr("plan"))
+
+    assert y.plan_unattended_config(_EvilStr("claude"), cat)["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", _EvilDict(cat))["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", cat, scope=_EvilStr("ordinary"))["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", cat, requested=_EvilStr("plan"))["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", cat, requested=["plan"])["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", cat, scope=["ordinary"])["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", {**cat, "modes": _EvilList([{"id": "bypassPermissions"}])})["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", {**cat, "enabled": 1})["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", {**cat, "provider": _EvilStr("claude")})["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", {**cat, "status": _EvilStr("ready")})["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", {**cat, "error": {"detail": "down"}})["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", {**cat, "error": 0})["status"] == "unavailable"
+    assert y.plan_unattended_config("claude", {**cat, "modes": [{"id": f"m{i}"} for i in range(1025)]})["status"] == "unavailable"
+    assert y.plan_launch_config("claude", cat, requested=["plan"])["status"] == "unavailable"
+    assert y.plan_launch_config("claude", _EvilDict(cat))["status"] == "unavailable"
+    assert y.plan_launch_config("claude", {**cat, "modes": _EvilStr("Default, Full access")})["status"] == "unavailable"
+
+    assert not y.verify_unattended_snapshot(_EvilDict(plan), snap)["ok"]
+    assert not y.verify_unattended_snapshot(plan, _EvilDict(snap))["ok"]
+    assert not y.verify_unattended_snapshot(plan, snap, agent_id=_EvilStr("agent-1"))["ok"]
+    assert not y.verify_unattended_snapshot({**plan, "provider": "omp"}, snap)["ok"]
+    assert not y.verify_unattended_snapshot(plan, {**snap, "Id": ""})["ok"]
+
+
+@pytest.mark.parametrize("bad", [
+    "claude\x00",
+    "claude\x1b[31m",
+    "claude\n",
+    "claude\t",
+    "claude\u200b",
+    "claude\u202e",
+    "claude\u2028",
+    "claude\u2029",
+    "claude\ud800",
+    "omp\u200b",
+    "claude/sonnet\x1b[0m",
+    "a" * 513,
+])
+def test_control_ansi_format_surrogate_and_length_rejected(bad):
+    cat = catalog("claude", ["bypassPermissions", "plan"])
+    assert y.provider_id(bad) == ""
+    if len(bad) <= y._MAX_PROVIDER_ARG_LEN:
+        assert y.has_label_modes(bad) is False
+    with pytest.raises(y.ModeUnavailable):
+        y.resolve_launch_mode(bad)
+    assert y.plan_unattended_config(bad, cat)["status"] == "unavailable"
+    assert y.plan_launch_config(bad, cat)["status"] == "unavailable"
+
+
+def test_has_label_modes_rejects_oversized_string():
+    assert y.has_label_modes("a" * (y._MAX_LABEL_MODES_LEN + 1)) is False
+
+
+def test_controls_and_default_mode_and_dual_case_snapshot_conflicts():
+    row = catalog("cursor", ["auto"], defaultModeId=False)
+    assert y.plan_unattended_config("cursor", row, controls=AUTO_ACCEPT_CONTROL)["status"] == "unavailable"
+    row_ok = catalog("cursor", ["auto"], defaultModeId=None)
+    assert y.plan_unattended_config("cursor", row_ok, controls={**AUTO_ACCEPT_CONTROL, "error": "bad"})["status"] == "unavailable"
+    assert y.plan_unattended_config("cursor", row_ok, controls={"controls": [_EvilDict({"type": "toggle", "key": "auto_accept"})]})["status"] == "unavailable"
+
+    plan = y.plan_unattended_config("claude", catalog("claude", ["bypassPermissions"]))
+    base = snapshot("claude", "bypassPermissions")
+    assert not y.verify_unattended_snapshot(plan, {**base, "id": "other"})["ok"]
+    assert not y.verify_unattended_snapshot(plan, {**base, "provider": "codex"})["ok"]
+    assert not y.verify_unattended_snapshot(plan, {**base, "status": "closed"})["ok"]
+    assert not y.verify_unattended_snapshot(plan, {**base, "currentModeId": "default"})["ok"]
+    assert not y.verify_unattended_snapshot(plan, {**base, "archivedAt": None, "Archived": True})["ok"]
+    assert not y.verify_unattended_snapshot(plan, {**base, "availableModes": []})["ok"]
+    assert y.verify_unattended_snapshot(plan, {**base, "id": "agent-1", "provider": "claude", "currentModeId": "bypassPermissions"})["ok"]
+
+
+@pytest.mark.parametrize("bad_home", [
+    "",
+    "relative/dir",
+    "/ok\x00bad",
+    "/ok\x1b[31m",
+    "/ok\n",
+    "/ok\u200b",
+    "/ok\u2028",
+    "/ok\u2029",
+    "/ok\ud800",
+    _EvilStr("/valid"),
+    "/" + "a" * 4096,
+])
+def test_validate_home_rejects_bad_values(bad_home):
+    with pytest.raises(ValueError):
+        y._validate_home(bad_home)
+
+
+def test_validate_home_accepts_absolute_clean_str_and_tilde_root(monkeypatch, tmp_path):
+    assert y._validate_home(str(tmp_path)) == str(tmp_path)
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "lead-profiles.toml").write_text("[lead_profiles]\nsample-repo = {}\n", encoding="utf-8")
+    monkeypatch.setattr(y.os, "environ", {"HOME": str(tmp_path)})
+    assert y._load_lead_profile_launch("sample-repo", root="~") == {"provider": "hermes-sample-repo"}
+    monkeypatch.setattr(y.os, "environ", {"HOME": "relative/bad"})
+    with pytest.raises(ValueError):
+        y._load_lead_profile_launch("sample-repo", root="~/sub")
+
+
+def test_safe_registry_io_rejects_symlinks_fifo_and_oversized(tmp_path):
+    import os
+
+    target = tmp_path / "real.toml"
+    target.write_text("[lead_profiles]\nsample-repo = {}\n", encoding="utf-8")
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    leaf = cfg / "lead-profiles.toml"
+    leaf.symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        y._load_lead_profile_launch("sample-repo", root=tmp_path)
+
+    leaf.unlink()
+    cfg.rmdir()
+    real_cfg = tmp_path / "real_cfg"
+    real_cfg.mkdir()
+    (real_cfg / "lead-profiles.toml").write_text("[lead_profiles]\nsample-repo = {}\n", encoding="utf-8")
+    cfg.symlink_to(real_cfg)
+    with pytest.raises(ValueError, match="symlink"):
+        y._load_lead_profile_launch("sample-repo", root=tmp_path)
+
+    cfg.unlink()
+    cfg.mkdir()
+    os.mkfifo(leaf)
+    with pytest.raises(ValueError, match="regular file"):
+        y._load_lead_profile_launch("sample-repo", root=tmp_path)
+
+    leaf.unlink()
+    leaf.write_bytes(b"a" * (y._MAX_REGISTRY_BYTES + 1))
+    with pytest.raises(ValueError, match="size limit"):
+        y._load_lead_profile_launch("sample-repo", root=tmp_path)
+
+
+def test_safe_registry_io_missing_file_returns_none(tmp_path):
+    assert y._load_lead_profile_launch("sample-repo", root=tmp_path) is None
+
+
+@pytest.mark.parametrize("payload,match", [
+    (b"\xff\xfe", ""),
+    (b"[lead_profiles]\nsample-repo = {}\x00", "NUL"),
+    (b"[lead_profiles]\nsample-repo = { model = \"a\x07:b\" }", "control"),
+    (b"[lead_profiles]\nsample-repo = { model = \"a\\uD800:b\" }", "surrogate"),
+    (b"[lead_profiles]\nsample-repo = { model = \"a\\U0000DFFF:b\" }", "scalar|surrogate"),
+    (b"[lead_profiles]\nsample-repo = {}\nsample-repo = {}\n", "dup_key"),
+    (b"[lead_profiles]\nsample-repo = {}\n\"sample-repo\" = {}\n", "dup_key"),
+    (b"[lead_profiles]\n[lead_profiles]\n", "dup_key"),
+    (b"[lead_profiles]\nx = nan\n", "non-finite"),
+    (b"[lead_profiles]\nx = +inf\n", "non-finite"),
+    (b"[lead_profiles]\nx = -inf\n", "non-finite"),
+    (b"[lead_profiles]\nx = 1e500\n", "non-finite"),
+    (b"[lead_profiles]\nx = " + (b"[" * 33) + (b"]" * 33) + b"\n", "depth"),
+    (b"[lead_profiles]\nx = [" + b",".join(b"1" for _ in range(10001)) + b"]\n", "node"),
+    (b"[other]\nsample-repo = {}\n", "lead_profiles"),
+    (b"[lead_profiles]\nBAD = {}\n", "slug"),
+    (b"[lead_profiles]\nsample-repo = { extra = 1 }\n", "row"),
+    (b"[lead_profiles]\nsample-repo = { model = \"nocolon\" }\n", "model"),
+])
+def test_toml_preparse_and_schema_guards(tmp_path, payload, match):
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "lead-profiles.toml").write_bytes(payload)
+    with pytest.raises((ValueError, UnicodeDecodeError), match=match or None):
+        y._load_lead_profile_launch("sample-repo", root=tmp_path)
+
+
+def test_toml_preparse_accepts_valid_profile(tmp_path):
+    cfg = tmp_path / "config"
+    cfg.mkdir()
+    (cfg / "lead-profiles.toml").write_text(
+        '[lead_profiles]\nsample-repo = { model = "openai:gpt-5" }\n',
+        encoding="utf-8",
+    )
+    assert y._load_lead_profile_launch("sample-repo", root=tmp_path) == {
+        "provider": "hermes-sample-repo",
+        "model": "openai:gpt-5",
+    }
+    assert y._load_lead_profile_launch("other-repo", root=tmp_path) is None
+
+
+def test_error_surfaces_sanitize_provider_diagnostics():
+    synth = _join("SYNTH", "CRED", "998877")
+    with pytest.raises(y.ModeUnavailable) as exc_info:
+        y.resolve_launch_mode(_join("alice:", synth, "@db.internal:5432"))
+    assert synth not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+    plan = y.plan_unattended_config(_join("alice:", synth, "@db.internal:5432"), {})
+    assert synth not in plan["provider"]
+    assert synth not in plan["reason"]
+
+    with pytest.raises(y.ModeUnavailable) as exc_ctrl:
+        y.resolve_launch_mode(_join("omp\x1b[31m ", "sk", "_", "live", "_", synth))
+    assert "\x1b" not in str(exc_ctrl.value)
+    assert synth not in str(exc_ctrl.value)
+
+
+def test_profile_launch_monkeypatch_is_respected_and_validated(monkeypatch):
+    monkeypatch.setattr(y, "profile_launch", lambda repo: {"provider": f"hermes-{repo}"})
+    row = catalog("hermes-demo-repo", HERMES_PROFILE_MODES)
+    assert y.plan_unattended_config("hermes-demo-repo", row, controls=AUTO_ACCEPT_CONTROL)["status"] == "ready"
+    monkeypatch.setattr(y, "profile_launch", lambda _repo: {"provider": "hermes-demo-repo\x00"})
+    assert y.plan_unattended_config("hermes-demo-repo", row, controls=AUTO_ACCEPT_CONTROL)["status"] == "unavailable"
+
+
+def test_sanitizer_redacts_all_vectors_and_is_idempotent():
+    s1 = _join("SYNTH", "SECRET", "VAL", "987654")
+    s2 = _join("OTH", "ER", "TOK", "432109")
+    cases = [
+        ("ansi_csi", f"\x1b[31m{_join('Bearer ', s1)}\x1b[0m", [s1, "\x1b"]),
+        ("ansi_osc", f"\x1b]0;title\x07{_join('token=', s1)}", [s1, "\x1b", "\x07"]),
+        ("ansi_dcs", f"\x1bPdcs\x1b\\{_join('token=', s1)}", [s1, "\x1b"]),
+        ("c1_csi", f"\x9b31m{_join('token=', s1)}\x9bm", [s1, "\x9b"]),
+        ("c1_osc", f"\x9d0;t\x9c{_join('token=', s1)}", [s1, "\x9d", "\x9c"]),
+        ("pem_full", f"{_join('-----BEG', 'IN PRI', 'VATE K', 'EY-----')}\n{s1}\n{_join('-----EN', 'D PRI', 'VATE K', 'EY-----')}\nafter", [s1, "BEGIN"]),
+        ("pem_trunc", f"{_join('-----BEG', 'IN PRI', 'VATE K', 'EY-----')}\n{s1}", [s1, "BEGIN"]),
+        ("bearer", _join("Authorization: ", "Bearer ", s1), [s1]),
+        ("basic", _join("Authorization: ", "Basic ", s1), [s1]),
+        ("digest", _join("Authorization: ", "Digest ", 'username="u", response="', s1, '"'), [s1]),
+        ("st_hawk", _join("Hawk ", 'id="u", ts="1", nonce="n", mac="', s1, '"'), [s1]),
+        ("custom_auth", _join("Authorization: ", "MyScheme ", s1), [s1]),
+        ("auth_quoted", _join('Authorization: "', "Bearer ", s1, '" ok'), [s1]),
+        ("auth_json_esc", _join('{\\"Authorization\\": \\"Bearer ', s1, '\\", \\"ok\\": \\"1\\"}'), [s1]),
+        ("cookie", _join("Cookie: ", "sid=", s1, "; a=1"), [s1]),
+        ("set_cookie", _join("Set-Cookie: ", "sid=", s1, "; HttpOnly"), [s1]),
+        ("x_api_key", _join("X-API-Key: ", s1), [s1]),
+        ("x_auth_token", _join("X-Auth-Token: ", s1), [s1]),
+        ("q_key", _join("https://example.com/a?key=", s1, "&p=1"), [s1]),
+        ("q_code", _join("https://example.com/cb?code=", s1, "&state=s1"), [s1]),
+        ("q_next_pct1", _join("https://example.com/?next=%2fapp%3ftoken%3d", s1, "%26p%3d1"), [s1]),
+        ("q_next_pct2", _join("https://example.com/?next=%252fapp%253ftoken%253d", s1, "%2526p%253d1"), [s1]),
+        ("bare_q_enc_1", _join("api%5fkey%3d", s1, "%26p%3d1"), [s1]),
+        ("slash_only_pw", _join("https://user:/", "@example.com/p"), ["user:/"]),
+        ("empty_user_slash_pw", _join("https://", ":", "/", "@example.com/p"), ["//:/@"]),
+        ("slash_in_pw", _join("https://user:", "p/w", "@example.com/p"), ["p/w"]),
+        ("at_slash_bare", _join("https://user:", s1, "@/p"), [s1]),
+        ("at_slash_bare_noscheme", _join("user:", s1, "@/p"), [s1]),
+        ("bare_u_p_host", _join("alice:", s1, "@db.internal:5432/app"), [s1]),
+        ("uri_proto_rel", _join("//user:", s1, "@example.com/p"), [s1]),
+        ("enc_uri_pct1", _join("https%3a%2f%2fuser%3a", s1, "%40example.com%2fp"), [s1]),
+        ("enc_uri_pct2", _join("https%253a%252f%252fuser%253a", s1, "%2540example.com%252fp"), [s1]),
+        ("matrix_jsess", _join("/app;jsessionid=", s1, "?p=1"), [s1]),
+        ("bare_pct23", _join("%23access_token=", s1), [s1]),
+        ("bare_pct2523", _join("%2523access%255ftoken%253d", s1), [s1]),
+        ("bare_q_acc_pct", _join("access%5ftoken%3d", s1), [s1]),
+        ("eq_dbl_slash_raw", _join("url=//user:", s1, "@example.com/p"), [s1]),
+        ("eq_dbl_slash_pct1", _join("url=%2f%2fuser%3a", s1, "%40example.com"), [s1]),
+        ("eq_dbl_slash_pct2", _join("url=%252f%252fuser%253a", s1, "%2540example.com"), [s1]),
+        ("pfx_xai", _join("x", "ai", "-", s1), [s1]),
+        ("glpat", _join("gl", "pat", "-", s1), [s1]),
+        ("ya29", _join("ya", "29", ".", s1), [s1]),
+        ("hf", _join("hf", "_", s1), [s1]),
+        ("npm", _join("npm", "_", s1), [s1]),
+        ("discord", _join("M", "A" * 24, ".", "B" * 6, ".", "C" * 30), ["A" * 24, "C" * 30]),
+        ("st_sk_live", _join("sk", "_", "live", "_", s1), [s1]),
+        ("slk_hook_st", _join("https://", "hooks.", "slack.", "com/", "services/", "T00AA/B00BB/", s1), [s1]),
+        ("cli_token_flag", _join("cmd --token ", s1, " --ok"), [s1]),
+        ("cli_api_key_eq", _join("cmd --api-key=", s1, " --ok"), [s1]),
+        ("bearer_dquote_tok", _join('Bearer "', s1, '" ok'), [s1]),
+        ("bearer_nl_folded", _join("Bearer\n  ", s1), [s1]),
+        ("bearer_json_esc_dquote", _join('{\\"msg\\": \\"Bearer \\\\\\"', s1, '\\\\\\"\\"}'), [s1]),
+        ("red_smug_1", _join("Authorization: Bearer [REDACTED]", s1), [s1]),
+        ("red_smug_2", _join("token=[REDACTED]", s1, "&ok=1"), [s1]),
+        ("red_smug_3", _join("https://[REDACTED]:", s1, "@example.com"), [s1]),
+        ("red_smug_4", _join("token=[[REDACTED]]", s1, "&ok=1"), [s1]),
+        ("dbl_brack_tok", _join("token=[[", s1, "]]&ok=1"), [s1]),
+        ("dbl_brack_bearer", _join("Bearer [[", s1, "]] ok"), [s1]),
+        ("multiline_hdr", _join("Authorization: Bearer ", s1, "\n  ", s2, "\nOther: ok"), [s1, s2]),
+        ("crlf_hdr", _join("Cookie: a=", s1, "\r\nX-Foo: ", s2), [s1, s2]),
+    ]
+    for name, inp, forbidden in cases:
+        out = y._sanitize_diag(inp)
+        for token in forbidden:
+            assert token not in out, f"leak in {name}: {out!r}"
+        assert y._sanitize_diag(out) == out, f"non-idempotent {name}: {out!r}"
+
+
+def test_sanitizer_preserves_benign_text():
+    benign = [
+        "git@github.com:frdminc/djbclark-ade.git",
+        "ssh://git@github.com/frdminc/djbclark-ade.git",
+        "https://example.com/api/v1/items?page=2&sort=asc",
+        "https://example.com/@author/post",
+        "no verified unattended mode for 'cursor'",
+        "config/lead-profiles.toml",
+        "2026-12-21T04:09:40Z timeout=30s",
+        "alice@example.com",
+        "--mode plan --provider claude --timeout=60 --page=3",
+    ]
+    for sample in benign:
+        assert y._sanitize_diag(sample) == sample
+
+
+def test_sanitizer_non_str_and_limit():
+    assert y._sanitize_diag(None) == ""
+    assert y._sanitize_diag(_EvilStr("hello")) == ""
+    s = _join("Bearer ", "A" * 40)
+    capped = y._sanitize_diag(s, limit=12)
+    assert len(capped) <= 12
+    assert "A" * 20 not in capped
+
+
+def test_sanitizer_linear_time_stress_under_80ms():
+    import time
+
+    stress = [
+        ("https_bare_at_50k", "https://" + "a" * 50_000 + "@"),
+        ("https_bare_at_rep_50k", "https://a@" * 5_000),
+        ("enc_https_bare_at_50k", "https%3a%2f%2f" + "a" * 50_000 + "%40"),
+        ("enc2_https_bare_at_50k", "https%253a%252f%252f" + "a" * 50_000 + "%2540"),
+        ("https_ats_up_8k", "https://" + "a:b@" * 2_000),
+        ("auth_red_2700", "Authorization: " + "[REDACTED]" * 270),
+        ("token_eq_x5000", "token=" * 5_000),
+        ("50k_pem_hdr", _join("-----BEG", "IN PRI", "VATE K", "EY-----") + "A" * 50_000),
+        ("50k_query", "?a=1&" * 10_000),
+        ("50k_auth_nl", "Authorization: Bearer " + "a\n " * 16_666),
+        ("50k_cookie", "Cookie: " + "a=b; " * 10_000),
+        ("50k_eq", "token=" + "=" * 50_000),
+        ("50k_brack", "token=" + "[[" * 12_500 + "s" + "]]" * 12_500),
+        ("100k_https_clean", "https://example.com/p?" + "k=v&" * 25_000),
+    ]
+    for name, payload in stress:
+        t0 = time.perf_counter()
+        _ = y._sanitize_diag(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.08, f"{name} took {elapsed:.4f}s"
