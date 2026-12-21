@@ -10,6 +10,7 @@ import math
 import os
 import re
 import selectors
+import signal
 import stat
 import subprocess
 import tempfile
@@ -52,11 +53,13 @@ def _join(*parts: str) -> str:
 
 
 _REDACT = _join("[RED", "ACTED]")
-_REDACT_TOK = r"\[+RED" + r"ACTED\]+"
+_REDACT_TOK = _join(r"\[{1,8}RED", r"ACTED\]{1,8}")
+_REDACT_WORD_RE = re.compile(_join("RED", "ACTED"), re.IGNORECASE)
 _ANSI_RE = re.compile(
     r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)"
     r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)"
     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[()*+\-./%#][0-~]"
     r"|\x1b[@-Z\\-_]"
     r"|\x1b"
 )
@@ -81,7 +84,8 @@ _ENC_EQ = r"(?:=|%3[dD]|%253[dD])"
 _ENC_WS = r"(?:[ \t]|%20|%2520)"
 _ENC_LBR = r"(?:\[|%5[bB]|%255[bB])"
 _ENC_RBR = r"(?:\]|%5[dD]|%255[dD])"
-_ENC_REDACT = _join(_ENC_LBR, "{1,4}RED", "ACTED", _ENC_RBR, "{1,4}")
+_ENC_REDACT = _join(_ENC_LBR, r"{1,8}RED", "ACTED", _ENC_RBR, r"{1,8}")
+_ENC_REDACT_RE = re.compile(_ENC_REDACT, re.IGNORECASE)
 _WEBHOOK_RE = re.compile(
     _join(
         r"(https?", _ENC_SEP, r"(?:",
@@ -107,15 +111,48 @@ _SPACED_REDACTED_AT_RE = re.compile(
     )
 )
 _BARE_SKIP_USERS = frozenset({
-    "mailto", "tel", "sip", "sips", "xmpp", "news", "urn",
+    "mailto", "tel", "sip", "sips", "xmpp", "news", "urn", "file",
     "email", "from", "to", "cc", "bcc", "reply-to", "author", "contact",
 })
+_SMUGGLE_STOP = (
+    r"(?!(?:(?:ok|failed|error|invalid|expired|missing|denied|rejected|unauthorized|"
+    r"forbidden|timeout|returned|received|for|from|with|on|in|at|line|file|not|is|was)"
+    r"(?=[\s,;)'\"}\]]|%(?:20|2520|26|2526|23|2523|3[bB]|253[bB])|$)|(?:https?|ftp|ssh)://))"
+)
+_HDR_SMUGGLE_CHUNK = r"(?:[^\s,;)'\"}\]\\]+|\\(?!\"))+"
+_PARAM_VAL_CHUNK = r"(?:[^\s&;#)'\"}\],%\\]+|%(?!26|2526|23|2523|3[bB]|253[bB])|\\(?!\"))+"
+_PARAM_SMUGGLE_CHUNK = r"(?:[^\s&;#)'\"}\],%\\]+|%(?!20|2520|26|2526|23|2523|3[bB]|253[bB])|\\(?!\"))+"
+_SLASH_SMUGGLE_CHUNK = r"(?:[^\s?#&,;)'\"}\]%\\]+|%(?!20|2520|26|2526|23|2523|3[bB]|253[bB])|\\(?!\"))+"
+_HDR_SMUGGLE_TAIL = _join(
+    r"(?:", _REDACT_TOK,
+    r"|[ \t]+(?:(?://[ \t]*)?", _REDACT_TOK, r"|", _SMUGGLE_STOP, _HDR_SMUGGLE_CHUNK, r"))*"
+)
+_HDR_SMUGGLE_VAL = _join(r"(?://[ \t]*)?", _REDACT_TOK, _HDR_SMUGGLE_TAIL)
+_ENC_SMUGGLE_TAIL = _join(
+    r"(?:", _ENC_REDACT,
+    r"|", _ENC_WS, r"+(?:(?:", _ENC_SLASH, _ENC_SLASH, _ENC_WS, r"*)?", _ENC_REDACT,
+    r"|", _SMUGGLE_STOP, _PARAM_SMUGGLE_CHUNK, r"))*"
+)
+_ENC_SMUGGLE_VAL = _join(r"(?:", _ENC_SLASH, _ENC_SLASH, _ENC_WS, r"*)?", _ENC_REDACT, _ENC_SMUGGLE_TAIL)
+_ENC_SMUGGLE_EQ_VAL = _join(_ENC_WS, r"*", _ENC_SMUGGLE_VAL)
+_SLASH_SMUGGLE_TAIL = _join(
+    r"(?:", _ENC_REDACT,
+    r"|", _ENC_WS, r"+(?:(?:", _ENC_SLASH, _ENC_SLASH, _ENC_WS, r"*)?", _ENC_REDACT,
+    r"|", _SMUGGLE_STOP, _SLASH_SMUGGLE_CHUNK, r"))*"
+)
+_HDR_ENC_SMUGGLE_CHUNK = r"(?:[^\s,;)'\"}\]%\\]+|%(?!20|2520|26|2526|23|2523|3[bB]|253[bB])|\\(?!\"))+"
+_HDR_ENC_SMUGGLE_TAIL = _join(
+    r"(?:", _ENC_REDACT,
+    r"|", _ENC_WS, r"+(?:(?:", _ENC_SLASH, _ENC_SLASH, _ENC_WS, r"*)?", _ENC_REDACT,
+    r"|", _SMUGGLE_STOP, _HDR_ENC_SMUGGLE_CHUNK, r"))*"
+)
+_HDR_ENC_SMUGGLE_VAL = _join(r"(?:", _ENC_SLASH, _ENC_SLASH, _ENC_WS, r"*)?", _ENC_REDACT, _HDR_ENC_SMUGGLE_TAIL)
 _DIGEST_PARAM = _join(r"[A-Za-z][A-Za-z0-9_-]*[ \t]*=[ \t]*(?:\"[^\"\n]*\"|[^\s,\"\n]+)")
 _DIGEST_RE = re.compile(
     _join(
         r"\b(Dig", r"est)([ \t]+)(?:",
         _DIGEST_PARAM, r"(?:[ \t]*,[ \t]*", _DIGEST_PARAM, r")*",
-        r"|", _REDACT_TOK, r"(?:[ \t]+[^\s,\"\n]+)?)"
+        r"|", _REDACT_TOK, r"(?:", _REDACT_TOK, r"|\"[^\"\n]*\"|[ \t]+(?:", _REDACT_TOK, r"|", _DIGEST_PARAM, r"|\"[^\"\n]*\"|", _SMUGGLE_STOP, r"[^\s,\"\n]+))*)"
     ),
     re.IGNORECASE,
 )
@@ -129,29 +166,28 @@ _BENIGN_HEADER_WORDS = (
     r"(?:header|missing|required|invalid|empty|unset|is|was|not|value|"
     r"configured|provided|found|must|should|cannot|failed|error|denied|expired|check|needed)\b"
 )
-_SMUGGLE_STOP = r"(?!(?:ok|failed|error|invalid|expired|missing|denied|rejected|unauthorized|forbidden|timeout|returned|received|for|from|with|on|in|at|line|file|not|is|was)(?=[\s,;)'\"}\]]|$))"
 _AUTH_HEADER_COLON_RE = re.compile(
     _join(
-        r"(?<![A-Za-z0-9_-])(", _AUTH_HEADER_NAMES, r")((?:[ \t]*", _ENC_COLON, r"[ \t]*|[ \t]*=[ \t]*)(?:", _ENC_WS, r")*)",
-        r"(?:(", _AUTH_SCHEME_NAMES, r")(", _ENC_WS, r"+)(?:", _REDACT_TOK, r"(?:", _ENC_WS, r"+", _SMUGGLE_STOP, r"[^\s,;)'\"}\]]+)*|[^\s,;)'\"}\]]+)",
-        r"|", _REDACT_TOK, r"(?:", _ENC_WS, r"+", _SMUGGLE_STOP, r"[^\s,;)'\"}\]]+)*",
-        r"|[^\s,;)'\"}\]]+)"
+        r"(?<![A-Za-z0-9_-])(", _AUTH_HEADER_NAMES, r")((?:[ \t]*", _ENC_COLON, r"|[ \t]*=)", _ENC_WS, r"*)",
+        r"(?:(", _AUTH_SCHEME_NAMES, r")(", _ENC_WS, r"+)(?:", _HDR_ENC_SMUGGLE_VAL, r"|", _HDR_ENC_SMUGGLE_CHUNK, r")",
+        r"|", _HDR_ENC_SMUGGLE_VAL,
+        r"|", _HDR_ENC_SMUGGLE_CHUNK, r")"
     ),
     re.IGNORECASE,
 )
 _AUTH_HEADER_NOCOLON_RE = re.compile(
     _join(
         r"(?<![A-Za-z0-9_-])(", _AUTH_HEADER_NAMES, r")([ \t]+)(?:",
-        r"(", _AUTH_SCHEME_NAMES, r")([ \t]+)(?:", _REDACT_TOK, r"(?:[ \t]+", _SMUGGLE_STOP, r"[^\s,;)'\"}\]]+)*|[^\s,;)'\"}\]]+)",
-        r"|", _REDACT_TOK, r"(?:[ \t]+", _SMUGGLE_STOP, r"[^\s,;)'\"}\]]+)*",
-        r"|(?!", _BENIGN_HEADER_WORDS, r")[^\s,;)'\"}\]]+)"
+        r"(", _AUTH_SCHEME_NAMES, r")([ \t]+)(?:", _HDR_SMUGGLE_VAL, r"|", _HDR_SMUGGLE_CHUNK, r")",
+        r"|", _HDR_SMUGGLE_VAL,
+        r"|(?!", _BENIGN_HEADER_WORDS, r")", _HDR_SMUGGLE_CHUNK, r")"
     ),
     re.IGNORECASE,
 )
 _COOKIE_HEADER_RE = re.compile(
     _join(
         r"(?<![A-Za-z0-9_-])(", _COOKIE_HEADER_NAMES, r")",
-        r"(?:([ \t]*:[ \t]*)[^\n]+|([ \t]+)(?:[A-Za-z0-9_.-]+=[^\n]+|", _REDACT_TOK, r"(?:[ \t]+", _SMUGGLE_STOP, r"[^\s,;)'\"}\]]+)*))"
+        r"(?:([ \t]*:[ \t]*)[^\n]+|([ \t]+)(?:[A-Za-z0-9_.-]+=[^\n]+|", _HDR_SMUGGLE_VAL, r"))"
     ),
     re.IGNORECASE,
 )
@@ -171,22 +207,27 @@ _API_KEY_NAMES = _join(
 _API_KEY_COLON_RE = re.compile(
     _join(
         r"(?<![A-Za-z0-9_-])(", _API_KEY_NAMES, r")([ \t]*[:=][ \t]*)(?:",
-        _REDACT_TOK, r"(?:[ \t]+", _SMUGGLE_STOP, r"[^\s,;)'\"}\]]+)*|\"[^\"\n]*\"|'[^'\n]*'|[^\s,;)'\"}\]]+)"
+        _HDR_SMUGGLE_VAL, r"|\"[^\"\n]*\"|'[^'\n]*'|", _HDR_SMUGGLE_CHUNK, r")"
     ),
     re.IGNORECASE,
 )
 _API_KEY_NOCOLON_RE = re.compile(
     _join(
         r"(?<![A-Za-z0-9_-])(", _API_KEY_NAMES, r")([ \t]+)(?:",
-        _REDACT_TOK, r"(?:[ \t]+", _SMUGGLE_STOP, r"[^\s,;)'\"}\]]+)*|(?!", _BENIGN_HEADER_WORDS, r")[^\s,;)'\"}\]]+)"
+        _HDR_SMUGGLE_VAL, r"|(?!", _BENIGN_HEADER_WORDS, r")", _HDR_SMUGGLE_CHUNK, r")"
     ),
     re.IGNORECASE,
 )
-_BEARER_VAL_STOP = r"(?:[^\s,;)'\"}\]%]+|%(?!26|2526|23|2523|3[bB]|253[bB]|20|2520))+"
+_BEARER_PROSE_STOP = (
+    r"(?!(?:of|is|was|are|were|has|had|can|may|must|should|will|would|could|not|no|"
+    r"for|from|with|to|in|on|at|by|as|or|and|but|the|a|an|that|this|header|scheme|"
+    r"missing|required|invalid|empty|unset|expired|denied|failed|error|check|needed|"
+    r"provided|found|configured|present|absent|enabled|disabled)\b(?![./+=:@-]))"
+)
 _BEARER_RE = re.compile(
     _join(
         r"(?<![A-Za-z0-9_-])(", "Bea", "rer|", "OA", "uth|", "Api", "Key",
-        r")(", _ENC_WS, r"+)(?:", _ENC_REDACT, r"(?:", _ENC_WS, r"+", _SMUGGLE_STOP, _BEARER_VAL_STOP, r")*|", _BEARER_VAL_STOP, r")"
+        r")(", _ENC_WS, r"+)(?:", _HDR_ENC_SMUGGLE_VAL, r"|", _BEARER_PROSE_STOP, _HDR_ENC_SMUGGLE_CHUNK, r")"
     ),
     re.IGNORECASE,
 )
@@ -194,7 +235,7 @@ _TOKEN_BASIC_CS_RE = re.compile(
     _join(
         r"(?<![A-Za-z0-9_-])(", "(?i:", "To", "ken|", "Ba", "sic)",
         r")(", _ENC_WS, r"+)(?:",
-        _ENC_REDACT, r"(?:", _ENC_WS, r"+", _SMUGGLE_STOP, _BEARER_VAL_STOP, r")*",
+        _HDR_ENC_SMUGGLE_VAL,
         r"|(?=[A-Za-z0-9+/=._-]*[0-9+/=._-])[A-Za-z0-9+/=._-]{6,}",
         r"|(?=[A-Za-z0-9+/=._-]*[A-Z])(?=[A-Za-z0-9+/=._-]*[a-z])[A-Za-z0-9+/=._-]{6,}",
         r"|[A-Z0-9+/=]{12,})"
@@ -206,78 +247,122 @@ _CLI_FLAG_NAMES = _join(
     "--", "client-secret|", "--", "private-key|", "--", "refresh-token|", "--", "id-token|",
     "--", "session-token|", "--", "pass", "word|", "--", "pass", "wd|", "--", "pass|",
     "--", "pwd|", "--", "sec", "ret|", "--", "bea", "rer|", "--", "to", "ken|",
-    "--", "auth|", "--", "coo", "kie",
+    "--", "auth|", "--", "coo", "kie|", "--", "proxy-user|", "--", "user",
     ")"
-)
-_SMUGGLE_VAL = _join(
-    "(?:", _ENC_WS, r"*", _ENC_SLASH, _ENC_SLASH, ")?",
-    _ENC_WS, r"*", _ENC_REDACT, r"(?:", _ENC_WS, r"+", _SMUGGLE_STOP, r"[^\s&;#)'\"}\]]+)*"
 )
 _CLI_FLAG_RE = re.compile(
     _join(
         r"(?<![A-Za-z0-9_-])(", _CLI_FLAG_NAMES, r")",
-        r"(?:(", _ENC_EQ, r")(?:", _SMUGGLE_VAL, r"|\"[^\"\n]*\"|'[^'\n]*'|(?:[^\s&;#)'\"}\],%]+|%(?!26|2526|23|2523|3[bB]|253[bB]))+)",
-        r"|([ \t]+)(?:", _SMUGGLE_VAL, r"|\"[^\"\n]*\"|'[^'\n]*'|(?!-)[^\s&;#)'\"}\],]+))"
+        r"(?:(", _ENC_EQ, r")(?:", _ENC_SMUGGLE_EQ_VAL, r"|\"[^\"\n]*\"|'[^'\n]*'|", _PARAM_VAL_CHUNK, r")",
+        r"|([ \t]+)(?:", _ENC_SMUGGLE_VAL, r"|\"[^\"\n]*\"|'[^'\n]*'|(?!-)", _PARAM_VAL_CHUNK, r"))"
     ),
     re.IGNORECASE,
 )
-_PARAM_NAMES = _join(
+_CLI_FLAG_U_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_-])(-[uU])([ \t]*)(?:",
+        r"\"(?:[^\"\n:]*:[^\"\n]*|", _REDACT_TOK, r"[^\"\n]*)\"",
+        r"|'(?:[^'\n:]*:[^'\n]*|", _REDACT_TOK, r"[^'\n]*)'",
+        r"|[^\s\"'&:;|)]+", _ENC_COLON, r"(?:", _ENC_SMUGGLE_VAL, r"|[^\s\"'&;)|]+)",
+        r"|", _ENC_SMUGGLE_VAL, r")"
+    )
+)
+_STRONG_PARAM_NAMES = _join(
     "(?:",
-    "access_", "token|", "access-", "token|",
-    "auth_", "token|", "auth-", "token|", "authori", "zation|",
-    "api_", "key|", "api-", "key|", "api", "key|",
-    "client_", "secret|", "client-", "secret|",
-    "id_", "token|", "id-", "token|",
-    "private_", "key|", "private-", "key|", "private_", "token|",
-    "refresh_", "token|", "refresh-", "token|",
-    "oauth_", "token|", "session_", "id|", "session-", "id|", "session", "id|", "session|",
-    "pass", "word|", "pass", "wd|", "pass|", "pwd|",
-    "sec", "ret|", "cred", "entials?|", "sig", "nature|", "sig|",
-    "x-amz-", "credential|", "x-amz-security-", "token|", "x-amz-", "signature|",
-    "x-goog-", "credential|", "x-goog-", "signature|",
-    "aws_access_key_", "id|", "aws_secret_access_", "key|", "aws_session_", "token|",
-    "sharedaccess", "signature|", "csrf", "token|", "csrf|", "xsrf|",
-    "bea", "rer|", "to", "ken|", "auth|", "key|", "code|", "jwt|", "pat|",
-    "coo", "kie|", "set-", "cookie|", "sas",
+    "access_", "token|access-", "token|",
+    "auth_", "token|auth-", "token|authori", "zation|",
+    "api_", "key|api-", "key|api", "key|",
+    "client_", "secret|client-", "secret|",
+    "id_", "token|id-", "token|",
+    "private_", "key|private-", "key|private_", "token|",
+    "refresh_", "token|refresh-", "token|",
+    "oauth_", "token|session_", "token|session-", "token|",
+    "pass", "word|pass", "wd|pass", "phrase|pwd|",
+    "sec", "ret|cred", "entials?|sig", "nature|",
+    "bea", "rer|to", "ken|coo", "kie|set-", "cookie|sas",
     ")"
 )
-_PARAM_VAL_CHUNK = r"(?:[^\s&;#)'\"}\],%]+|%(?!26|2526|23|2523|3[bB]|253[bB]))+"
+_STRICT_PARAM_NAMES = _join(
+    "(?:",
+    "session_", "id|session-", "id|session", "id|session|",
+    "pass|auth|key|code|jwt|pat|sig|",
+    "x-amz-", "credential|x-amz-security-", "token|x-amz-", "signature|",
+    "x-goog-", "credential|x-goog-", "signature|",
+    "aws_access_key_", "id|aws_secret_access_", "key|aws_session_", "token|",
+    "sharedaccess", "signature|csrf", "token|csrf|xsrf",
+    ")"
+)
+_PARAM_NAME_BOUNDARY = _join(
+    r"(?:(?:(?<![A-Za-z0-9_])|(?<=_)|(?<=-))", _STRONG_PARAM_NAMES,
+    r"|(?<![A-Za-z0-9_])", _STRICT_PARAM_NAMES, r")"
+)
 _PARAM_SECRET_RAW_RE = re.compile(
     _join(
-        r"(?<![A-Za-z0-9_])(", _PARAM_NAMES, r")=(?:",
-        _SMUGGLE_VAL,
+        r"(", _PARAM_NAME_BOUNDARY, r")=(?:",
+        _ENC_SMUGGLE_EQ_VAL,
         r"|[ \t]+", _PARAM_VAL_CHUNK,
         r"|", _PARAM_VAL_CHUNK, r")"
     ),
     re.IGNORECASE,
 )
+_PARAM_NAME_ENC_BOUNDARY = _join(
+    r"(?:(?:(?<![A-Za-z0-9_])|(?<=_)|(?<=-)|(?<=%26)|(?<=%3[fF])|(?<=%3[bB])|(?<=%2[fF])",
+    r"|(?<=%2526)|(?<=%253[fF])|(?<=%253[bB])|(?<=%252[fF]))", _STRONG_PARAM_NAMES,
+    r"|(?:(?<![A-Za-z0-9_])|(?<=%26)|(?<=%3[fF])|(?<=%3[bB])|(?<=%2[fF])",
+    r"|(?<=%2526)|(?<=%253[fF])|(?<=%253[bB])|(?<=%252[fF]))", _STRICT_PARAM_NAMES, r")"
+)
 _PARAM_SECRET_RE = re.compile(
     _join(
-        r"(?:(?<![A-Za-z0-9_])|(?<=%26)|(?<=%3[fF])|(?<=%3[bB])|(?<=%2[fF])",
-        r"|(?<=%2526)|(?<=%253[fF])|(?<=%253[bB])|(?<=%252[fF]))",
-        r"(", _PARAM_NAMES, r")(", _ENC_EQ, r")(?:",
-        _SMUGGLE_VAL,
+        r"(", _PARAM_NAME_ENC_BOUNDARY, r")(", _ENC_EQ, r")(?:",
+        _ENC_SMUGGLE_EQ_VAL,
         r"|", _ENC_WS, r"+", _PARAM_VAL_CHUNK,
         r"|", _PARAM_VAL_CHUNK, r")"
     ),
     re.IGNORECASE,
 )
-_JSON_SECRET_RE = re.compile(
+_KV_STRONG_NAMES = _join(
+    "(?:",
+    "access_", "token|access-", "token|auth_", "token|auth-", "token|",
+    "api_", "key|api-", "key|api", "key|",
+    "client_", "secret|client-", "secret|id_", "token|id-", "token|",
+    "private_", "key|private-", "key|private_", "token|",
+    "refresh_", "token|refresh-", "token|oauth_", "token|",
+    "session_", "token|session-", "token|",
+    "pass", "word|pass", "wd|pass", "phrase|pwd|",
+    "sec", "ret|cred", "entials?|to", "ken",
+    ")"
+)
+_KV_COLON_RE = re.compile(
     _join(
-        r"(\"(?:",
-        "access_", "token|access-", "token|auth_", "token|auth-", "token|",
-        "authori", "zation|api_", "key|api-", "key|api", "key|",
-        "client_", "secret|client-", "secret|id_", "token|id-", "token|",
-        "private_", "key|private-", "key|private_", "token|",
-        "refresh_", "token|refresh-", "token|session_", "token|session-", "token|",
-        "pass", "word|pass", "wd|sec", "ret|cred", "entials?|",
-        "to", "ken|coo", "kie|set-", "cookie|x-api-", "key|x-auth-", "token",
-        r")\"[ \t]*:[ \t]*\")[^\"\n]*(\")"
+        r"(?:(?<![A-Za-z0-9_])|(?<=_)|(?<=-))(", _KV_STRONG_NAMES, r")([ \t]*:[ \t]*)(?:",
+        _HDR_SMUGGLE_VAL,
+        r"|\\{1,4}\"[^\"\n\\]*\\{1,4}\"|\"[^\"\n]*\"|'[^'\n]*'|",
+        _HDR_SMUGGLE_CHUNK, r")"
+    ),
+    re.IGNORECASE,
+)
+_JSON_KEY_NAMES = _join(
+    "(?:",
+    "access_", "token|access-", "token|auth_", "token|auth-", "token|authori", "zation|",
+    "api_", "key|api-", "key|api", "key|api_", "token|api-", "token|",
+    "client_", "secret|client-", "secret|id_", "token|id-", "token|",
+    "private_", "key|private-", "key|private_", "token|",
+    "refresh_", "token|refresh-", "token|session_", "token|session-", "token|",
+    "oauth_", "token|pass", "word|pass", "wd|pass", "phrase|pwd|",
+    "sec", "ret|cred", "entials?|to", "ken|coo", "kie|set-", "cookie|",
+    "x-api-", "key|x-auth-", "token|bea", "rer|sas|sig", "nature|",
+    "aws_access_key_", "id|aws_secret_access_", "key|aws_session_", "token|",
+    "csrf_", "token|xsrf_", "token",
+    ")"
+)
+_JSON_KEY_OPEN_RE = re.compile(
+    _join(
+        r"(\\{0,8}\")(?:[A-Za-z0-9_-]{0,64}[_-])?", _JSON_KEY_NAMES, r"\1[ \t]*:[ \t]*\1"
     ),
     re.IGNORECASE,
 )
 _SLASH_SMUGGLE_RE = re.compile(
-    _join(r"(", _ENC_SLASH, _ENC_SLASH, r")", _ENC_WS, r"*", _ENC_REDACT, r"(?:", _ENC_WS, r"+", _SMUGGLE_STOP, r"[^\s?#&,;)'\"}\]]+)*")
+    _join(r"(", _ENC_SLASH, _ENC_SLASH, r")", _ENC_WS, r"*", _ENC_REDACT, _SLASH_SMUGGLE_TAIL)
 )
 _TOKEN_PREFIX_RE = re.compile(
     _join(
@@ -344,6 +429,38 @@ def _redact_key_blocks(text: str) -> str:
     return _PPK_TAIL_RE.sub(_REDACT, text)
 
 
+def _pick_userinfo_at(auth_part: str) -> re.Match[str] | None:
+    at_matches = list(_AT_RE.finditer(auth_part))
+    if not at_matches:
+        return None
+    # Pick rightmost @ before host slash, unless slash is part of an empty
+    # authority, redacted/at-slash smuggling, or a non-port password.
+    first_slash = _SLASH_RE.search(auth_part)
+    if first_slash is None:
+        return at_matches[-1]
+    before_slash = [m for m in at_matches if m.start() < first_slash.start()]
+    if before_slash:
+        if before_slash[-1].end() == first_slash.start() and len(at_matches) > len(before_slash):
+            return at_matches[-1]
+        return before_slash[-1]
+    after_slash = at_matches[-1]
+    if first_slash.start() == 0:
+        return after_slash
+    if _ENC_REDACT_RE.fullmatch(auth_part[:first_slash.start()]):
+        return after_slash
+    userinfo = auth_part[:after_slash.start()]
+    col = _COLON_RE.search(userinfo)
+    if col is not None:
+        pw_prefix = userinfo[col.end():]
+        if not re.fullmatch(r"\d+(?:/|%2[fF]|%252[fF])", pw_prefix):
+            return after_slash
+    elif all(ch in "/" for ch in userinfo) and userinfo:
+        return after_slash
+    elif _SLASH_RE.sub("", userinfo) == "" and userinfo:
+        return after_slash
+    return None
+
+
 def _redact_userinfo_segment(seg: str) -> str:
     if _AT_RE.search(seg) is None:
         return seg
@@ -355,31 +472,7 @@ def _redact_userinfo_segment(seg: str) -> str:
         auth_end = qh.start() if qh is not None else len(rest)
         auth_part = rest[:auth_end]
         tail = rest[auth_end:]
-        at_matches = list(_AT_RE.finditer(auth_part))
-        if not at_matches:
-            return seg
-        # Pick rightmost @ before host slash, unless slash is part of a
-        # slash-only/non-port password (e.g. user:/@host, user:///@host, user:p/w@host).
-        chosen = None
-        first_slash = _SLASH_RE.search(auth_part)
-        if first_slash is None:
-            chosen = at_matches[-1]
-        else:
-            before_slash = [m for m in at_matches if m.start() < first_slash.start()]
-            if before_slash:
-                chosen = before_slash[-1]
-            else:
-                after_slash = at_matches[-1]
-                userinfo = auth_part[:after_slash.start()]
-                col = _COLON_RE.search(userinfo)
-                if col is not None:
-                    pw_prefix = userinfo[col.end():]
-                    if not re.fullmatch(r"\d+(?:/|%2[fF]|%252[fF])", pw_prefix):
-                        chosen = after_slash
-                elif all(ch in "/" for ch in userinfo) and userinfo:
-                    chosen = after_slash
-                elif _SLASH_RE.sub("", userinfo) == "" and userinfo:
-                    chosen = after_slash
+        chosen = _pick_userinfo_at(auth_part)
         if chosen is not None and chosen.start() > 0:
             return prefix + _REDACT + auth_part[chosen.start():] + tail
         return seg
@@ -390,14 +483,12 @@ def _redact_userinfo_segment(seg: str) -> str:
         auth_end = qh.start() if qh is not None else len(rest)
         auth_part = rest[:auth_end]
         tail = rest[auth_end:]
-        first_slash = _SLASH_RE.search(auth_part)
-        bound = first_slash.start() if first_slash is not None else len(auth_part)
-        at_matches = [m for m in _AT_RE.finditer(auth_part, 0, bound)]
-        if at_matches and at_matches[-1].start() > 0:
-            return "//" + _REDACT + auth_part[at_matches[-1].start():] + tail
+        chosen = _pick_userinfo_at(auth_part)
+        if chosen is not None and chosen.start() > 0:
+            return "//" + _REDACT + auth_part[chosen.start():] + tail
         return seg
 
-    # Bare userinfo: user:pass@host (raw or 1x/2x pct-encoded).
+    # Bare userinfo: user:pass@host or @/-smuggled user@/<secret>@host (raw or 1x/2x pct-encoded).
     qh = _Q_HASH_RE.search(seg)
     head = seg[:qh.start()] if qh is not None else seg
     tail = seg[qh.start():] if qh is not None else ""
@@ -406,12 +497,24 @@ def _redact_userinfo_segment(seg: str) -> str:
     at_matches = list(_AT_RE.finditer(head))
     if not at_matches:
         return seg
+    if first_slash is not None and len(at_matches) >= 2:
+        before_slash = [m for m in at_matches if m.start() < slash_pos]
+        if (before_slash and before_slash[-1].end() == slash_pos
+                and at_matches[-1].start() > slash_pos):
+            return _REDACT + head[at_matches[-1].start():] + tail
     chosen = None
     for m in reversed(at_matches):
         if m.start() <= slash_pos:
             chosen = m
             break
     if chosen is None:
+        if first_slash is not None:
+            col = _COLON_RE.search(head, 0, slash_pos)
+            if col is not None and col.start() > 0 and col.end() == slash_pos:
+                user = head[:col.start()]
+                if (re.fullmatch(r"[A-Za-z0-9._%+~-]+", user)
+                        and user.lower() not in _BARE_SKIP_USERS):
+                    return _REDACT + head[at_matches[-1].start():] + tail
         return seg
     userinfo = head[:chosen.start()]
     col = _COLON_RE.search(userinfo)
@@ -439,6 +542,85 @@ def _redact_userinfo(text: str) -> str:
         pos = sep.end()
     if pos < len(text):
         out.append(_redact_userinfo_segment(text[pos:]))
+    return "".join(out)
+
+
+def _redact_json_kv(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _JSON_KEY_OPEN_RE.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:m.end()])
+        out.append(_REDACT)
+        delim = m.group(1)
+        bs_needed = len(delim) - 1
+        nl = text.find("\n", m.end())
+        line_end = n if nl == -1 else nl
+        i = m.end()
+        closed = False
+        while i < line_end:
+            ch = text[i]
+            if ch == "\\":
+                j = i
+                while j < line_end and text[j] == "\\":
+                    j += 1
+                bs_count = j - i
+                if j < line_end and text[j] == '"':
+                    if (bs_needed == 0 and bs_count % 2 == 0) or (bs_needed > 0 and bs_count == bs_needed):
+                        out.append(delim)
+                        pos = j + 1
+                        closed = True
+                        break
+                    i = j + 1
+                    continue
+                i = j
+                continue
+            if ch == '"':
+                if bs_needed == 0:
+                    out.append(delim)
+                    pos = i + 1
+                    closed = True
+                    break
+                pos = i
+                closed = True
+                break
+            i += 1
+        if not closed:
+            pos = line_end
+    return "".join(out)
+
+
+def _collapse_redact_brackets(text: str) -> str:
+    if "redacted" not in text.lower():
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    for m in _REDACT_WORD_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        left = m.start()
+        while left > pos and text[left - 1] == "[":
+            left -= 1
+        right = m.end()
+        while right < n and text[right] == "]":
+            right += 1
+        lcount = m.start() - left
+        rcount = right - m.end()
+        if lcount >= 2 and rcount >= 2:
+            reduce_by = min(lcount, rcount) - 1
+            out.append(text[pos:left])
+            out.append("[" * (lcount - reduce_by))
+            out.append(text[m.start():m.end()])
+            out.append("]" * (rcount - reduce_by))
+            pos = right
+    if pos == 0:
+        return text
+    out.append(text[pos:])
     return "".join(out)
 
 
@@ -479,7 +661,8 @@ def _truncate_sanitized(text: str, max_len: int) -> str:
 
 _TOKEN_PREFIX_MARKERS = ("_", "-", ".", "AK", "AS", "AG", "AI", "AR", "AN")
 _API_KEY_MARKERS = ("-key", "-token", "-id", "-signature", "-credential")
-_JSON_KEY_MARKERS = ("key", "token", "secret", "pass", "auth", "cookie", "cred")
+_KV_KEY_MARKERS = ("pass", "pwd", "secret", "token", "key", "cred")
+_JSON_KEY_MARKERS = ("key", "token", "secret", "pass", "pwd", "auth", "cookie", "cred", "bearer", "sas", "sig")
 _KEY_BLOCK_MARKERS = ("-----", _join("putty-user-", "key"), _join("private-", "lines"), _join("private-", "mac"))
 
 
@@ -533,16 +716,21 @@ def sanitize_diagnostic(text: object, max_len: int | None = MAX_DIAG) -> str:
         s = _TOKEN_BASIC_CS_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACT}", s)
     if "--" in s:
         s = _CLI_FLAG_RE.sub(_cli_flag_sub, s)
+    if "-u" in s or "-U" in s:
+        s = _CLI_FLAG_U_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACT}", s)
     if has_pct and ("%3d" in low or "%253d" in low or "=" in s):
         s = _PARAM_SECRET_RE.sub(_param_secret_sub, s)
     elif "=" in s:
         s = _PARAM_SECRET_RAW_RE.sub(lambda m: f"{m.group(1)}={_REDACT}", s)
     if '"' in s and ":" in s and any(tok in low for tok in _JSON_KEY_MARKERS):
-        s = _JSON_SECRET_RE.sub(lambda m: f"{m.group(1)}{_REDACT}{m.group(2)}", s)
+        s = _redact_json_kv(s)
+    if ":" in s and any(tok in low for tok in _KV_KEY_MARKERS):
+        s = _KV_COLON_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACT}", s)
     if "redacted" in low and ("//" in s or (has_pct and ("%2f%2f" in low or "%252f%252f" in low))):
         s = _SLASH_SMUGGLE_RE.sub(lambda m: f"{m.group(1)}{_REDACT}", s)
     if any(tok in s for tok in _TOKEN_PREFIX_MARKERS):
         s = _TOKEN_PREFIX_RE.sub(_REDACT, s)
+    s = _collapse_redact_brackets(s)
     if max_len is not None:
         return _truncate_sanitized(s, max_len)
     return s
@@ -678,6 +866,19 @@ def _read_json_input(path, max_bytes: int = evidence.MAX_INPUT, max_depth: int =
     return parsed
 
 
+def _fsync_dir(parent: Path) -> None:
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+            raise
+    finally:
+        os.close(dir_fd)
+
+
 def _write_private_json_exclusive(path, payload_obj) -> None:
     target = _validate_cli_path(path, "invalid-path")
     raw = os.fspath(target)
@@ -700,6 +901,12 @@ def _write_private_json_exclusive(path, payload_obj) -> None:
             os.link(tmp_path, target, follow_symlinks=False)
         else:
             os.link(tmp_path, target)
+        try:
+            os.unlink(tmp_path)
+            tmp_path = None
+        except OSError:
+            pass
+        _fsync_dir(parent)
     except OSError as exc:
         if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
             flags = (
@@ -713,6 +920,7 @@ def _write_private_json_exclusive(path, payload_obj) -> None:
                 out.write(encoded)
                 out.flush()
                 os.fsync(out.fileno())
+            _fsync_dir(parent)
             return
         raise
     finally:
@@ -723,6 +931,23 @@ def _write_private_json_exclusive(path, payload_obj) -> None:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    if hasattr(os, "killpg") and hasattr(os, "getpgid"):
+        try:
+            pgid = os.getpgid(proc.pid)
+            if pgid == proc.pid:
+                os.killpg(pgid, signal.SIGKILL)
+                return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def git(root, args, limit, deadline=None):
@@ -742,7 +967,7 @@ def git(root, args, limit, deadline=None):
     proc = subprocess.Popen(
         ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", *cleaned],
         cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env=env, shell=False, close_fds=True,
+        env=env, shell=False, close_fds=True, start_new_session=(os.name == "posix"),
     )
     try:
         need(proc.stdout is not None and proc.stderr is not None, "git-failed")
@@ -794,11 +1019,8 @@ def git(root, args, limit, deadline=None):
                     stream.close()
                 except OSError:
                     pass
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        if proc.returncode is None:
+            _kill_process_group(proc)
             try:
                 proc.wait(timeout=1)
             except (OSError, subprocess.TimeoutExpired):

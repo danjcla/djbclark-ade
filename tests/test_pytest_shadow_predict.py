@@ -346,6 +346,7 @@ class HardeningTests(unittest.TestCase):
                 [sys.executable, "-c", f"import sys; sys.stderr.write({child_err!r}); sys.exit(1)"],
                 stdin=kwargs["stdin"], stdout=kwargs["stdout"], stderr=kwargs["stderr"],
                 cwd=kwargs["cwd"], env=kwargs["env"], shell=kwargs["shell"], close_fds=kwargs["close_fds"],
+                start_new_session=kwargs["start_new_session"],
             )
 
         with patch.object(subprocess, "Popen", side_effect=fake_popen):
@@ -356,6 +357,7 @@ class HardeningTests(unittest.TestCase):
         self.assertFalse(seen["kwargs"]["shell"])
         self.assertEqual(seen["kwargs"]["stdin"], subprocess.DEVNULL)
         self.assertTrue(seen["kwargs"]["close_fds"])
+        self.assertEqual(seen["kwargs"]["start_new_session"], os.name == "posix")
         self.assertEqual(seen["kwargs"]["env"]["GIT_TERMINAL_PROMPT"], "0")
         self.assertEqual(seen["kwargs"]["env"]["GIT_OPTIONAL_LOCKS"], "0")
         self.assertIn("core.fsmonitor=false", seen["cmd"])
@@ -365,6 +367,7 @@ class HardeningTests(unittest.TestCase):
                 [sys.executable, "-c", "import time; time.sleep(5)"],
                 stdin=kwargs["stdin"], stdout=kwargs["stdout"], stderr=kwargs["stderr"],
                 cwd=kwargs["cwd"], env=kwargs["env"], shell=kwargs["shell"], close_fds=kwargs["close_fds"],
+                start_new_session=kwargs["start_new_session"],
             )
 
         t0 = time.monotonic()
@@ -373,6 +376,71 @@ class HardeningTests(unittest.TestCase):
                 predictor.git(self.root, ["status"], 1024, deadline=time.monotonic() + 0.15)
         self.assertEqual(str(ctx.exception), "git-timeout")
         self.assertLess(time.monotonic() - t0, 1.5)
+
+    def test_private_write_fsyncs_parent_dir_on_link_and_fallback(self):
+        import errno
+
+        dir_fsyncs = []
+        real_fsync = os.fsync
+
+        def spy_fsync(fd):
+            mode = os.fstat(fd).st_mode
+            if (mode & 0o170000) == 0o040000:
+                dir_fsyncs.append(fd)
+            return real_fsync(fd)
+
+        target_link = self.root / "plan_link.json"
+        with patch.object(os, "fsync", side_effect=spy_fsync):
+            predictor._write_private_json_exclusive(target_link, {"plan": "full"})
+        self.assertEqual(len(dir_fsyncs), 1)
+        self.assertEqual(target_link.stat().st_mode & 0o777, 0o600)
+
+        dir_fsyncs.clear()
+        target_fallback = self.root / "plan_fallback.json"
+        with (
+            patch.object(os, "link", side_effect=OSError(errno.ENOSYS, "not supported")),
+            patch.object(os, "fsync", side_effect=spy_fsync),
+        ):
+            predictor._write_private_json_exclusive(target_fallback, {"plan": "select"})
+        self.assertEqual(len(dir_fsyncs), 1)
+        self.assertEqual(target_fallback.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(self.root.glob(".shadow-plan-*.tmp")), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups required")
+    def test_git_timeout_kills_grandchild_process_group(self):
+        pid_file = self.root / "grandchild.pid"
+        child_code = (
+            "import pathlib, subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); "
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8'); "
+            "sys.exit(0)"
+        )
+        real_popen = subprocess.Popen
+
+        def spawning_popen(_cmd, **kwargs):
+            return real_popen(
+                [sys.executable, "-c", child_code],
+                stdin=kwargs["stdin"], stdout=kwargs["stdout"], stderr=kwargs["stderr"],
+                cwd=kwargs["cwd"], env=kwargs["env"], shell=kwargs["shell"], close_fds=kwargs["close_fds"],
+                start_new_session=kwargs["start_new_session"],
+            )
+
+        with patch.object(subprocess, "Popen", side_effect=spawning_popen):
+            with self.assertRaises(predictor.evidence.EvidenceError) as ctx:
+                predictor.git(self.root, ["status"], 1024, deadline=time.monotonic() + 0.25)
+        self.assertEqual(str(ctx.exception), "git-timeout")
+        self.assertTrue(pid_file.exists())
+        gc_pid = int(pid_file.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 1.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(gc_pid, 0)
+                time.sleep(0.02)
+            except ProcessLookupError:
+                alive = False
+                break
+        self.assertFalse(alive, f"grandchild pid {gc_pid} survived timeout")
 
     def test_diff_paths_and_spacing_reject_controls_and_surrogates(self):
         for raw in (MOD + b"-leading\0", MOD + b"\xff\xfe\0", MOD + "a\u202eb".encode("utf-8") + b"\0", "text"):
@@ -466,12 +534,59 @@ class HardeningTests(unittest.TestCase):
             ("pfx_whsec", j("wh", "sec_", "abc123def456"), ["abc123def456"]),
             ("pfx_hf", j("hf", "_", "abcdefghij12345678"), ["abcdefghij12345678"]),
             ("pfx_jwt", j("ey", "JhbGciOiJIUzI1NiJ9.", "ey", "JzdWIiOiIxMjM0NTY3ODkwIn0.sig123"), ["sig123"]),
+            ("cli_u", j("cu", "rl -u ", "alice:", secret, " https://example.com/"), [secret, "alice:"]),
+            ("cli_u_nosp", j("cu", "rl -u", "alice:", secret, " https://example.com/"), [secret, "alice:"]),
+            ("cli_u_quoted", j("cu", 'rl -u "alice:', secret, '" https://example.com/'), [secret, "alice:"]),
+            ("cli_user_long", j("cu", "rl --", "user ", "alice:", secret, " https://example.com/"), [secret, "alice:"]),
+            ("cli_u_smuggle", j("cu", "rl -u alice://", red, " ", secret, " https://example.com/"), [secret, "alice:"]),
+            ("env_tok", j("API_", "TOK", "EN=", secret), [secret]),
+            ("env_pw", j("DB_", "PASS", "WORD=", secret), [secret]),
+            ("env_sec", j("APP_", "SEC", "RET=", secret), [secret]),
+            ("yaml_pw", j("pass", "word: ", secret), [secret]),
+            ("yaml_pw_quoted", j("pass", 'word: "', secret, '"'), [secret]),
+            ("yaml_pw_sq", j("pass", "word: '", secret, "'"), [secret]),
+            ("yaml_tok", j("to", "ken: ", secret), [secret]),
+            ("yaml_api_key", j("api_", "key: ", secret), [secret]),
+            ("yaml_env_pw", j("DB_", "PASS", "WORD: ", secret), [secret]),
+            ("json_esc_kv", j('{\\"to', 'ken\\": \\"', secret, '\\"}'), [secret]),
+            ("json_esc_kv_2", j('{\\\\"to', 'ken\\\\": \\\\"', secret, '\\\\"}'), [secret]),
+            ("json_esc_inner_q", j('{\\"to', 'ken\\": \\"ab\\\\\\"', secret, '\\"}'), [secret]),
+            ("json_esc_pw", j('{\\"pass', 'word\\": \\"', secret, '\\"}'), [secret]),
+            ("red_smug_at_slash", j("https://", red, "@/", secret, "@example.com/a"), [secret]),
+            ("red_smug_slash", j("https://", red, "/", secret, "@example.com/a"), [secret]),
+            ("red_smug_pct_slash", j("https://", red, "%2F", secret, "@example.com/a"), [secret]),
+            ("red_smug_pct2_slash", j("https://", red, "%252F", secret, "@example.com/a"), [secret]),
+            ("eq_dbl_slash_red_red_sp", j("to", "ken=//", red, " ", red, " ", secret), [secret]),
+            ("eq_dbl_slash_red_sp_red", j("to", "ken=//", red, " ", red), []),
+            ("eq_dbl_bracket_red_red", j("to", "ken=[", red, "] [", red, "] ", secret), [secret]),
+            ("eq_dbl_bracket_red_red_nosp", j("to", "ken=[", red, "][", red, "] ", secret), [secret]),
+            ("slash_only_pw_bare", j("https:///", secret, "@example.com/a"), [secret]),
+            ("slash_only_pw_pct", j("https://%2F", secret, "@example.com/a"), [secret]),
+            ("at_slash_bare_uri", j("https://user@/", secret, "@example.com/a"), [secret]),
+            ("at_slash_bare_uri_empty", j("https://@/", secret, "@example.com/a"), [secret]),
+            ("at_slash_bare_pct_uri", j("https://", red, "@%2F", secret, "@example.com/a"), [secret]),
+            ("at_slash_bare_raw", j("user@/", secret, "@example.com/a"), [secret]),
+            ("at_slash_bare_raw_empty", j("@/", secret, "@example.com/a"), [secret]),
+            ("at_slash_bare_raw_pct", j("user%40%2F", secret, "%40example.com%2Fa"), [secret]),
+            ("bare_colon_slash", j("alice:/", secret, "@example.com"), [secret]),
+            ("bearer_chain_3", j("Authori", "zation: ", "Bea", "rer ", red, " ", red, " ", red, " ", secret), [secret]),
+            ("bearer_chain_3_dbl", j("Authori", "zation: ", "Bea", "rer [", red, "] [", red, "] ", red, " ", secret), [secret]),
+            ("cli_bearer_dbl_slash_red", j('--header "Authori', 'zation: ', 'Bea', 'rer // ', red, ' ', secret, '"'), [secret]),
+            ("cli_bearer_dbl_slash_red_red", j('--header "Authori', 'zation: ', 'Bea', 'rer //', red, ' ', red, ' ', secret, '"'), [secret]),
+            ("cli_bearer_dbl_slash_dbl_brack", j('--header "Authori', 'zation: ', 'Bea', 'rer //[', red, '] [', red, '] ', secret, '"'), [secret]),
+            ("digest_quoted_smug", j("Dig", "est [", red, ']"', secret, '"'), [secret]),
+            ("esc_charset", "hello\x1b(Bworld", ["\x1b", "(B"]),
+            ("esc_charset_alt", "hello\x1b)0world", ["\x1b", ")0"]),
+            ("esc_charset_g2", "hello\x1b*Aworld", ["\x1b", "*A"]),
+            ("esc_charset_g3", "hello\x1b+Bworld", ["\x1b", "+B"]),
+            ("bidi_rlo", "a\u202eb", ["\u202e"]),
         ]
         for name, inp, forbidden in probes:
             out1 = predictor.sanitize_diagnostic(inp, max_len=None)
             out2 = predictor.sanitize_diagnostic(out1, max_len=None)
             with self.subTest(probe=name):
                 self.assertEqual(out1, out2)
+                self.assertNotIn("]]", out1)
                 for bad in forbidden:
                     self.assertNotIn(bad, out1)
 
@@ -491,10 +606,26 @@ class HardeningTests(unittest.TestCase):
             "See --token-file docs for details",
             "The keyword monkey=banana is benign",
             "git diff failed on path/to/file.py: line 12",
+            "rate limit token is exhausted",
+            "the bearer of good news arrived",
+            "python -u script.py",
+            "git diff -U3 foo:bar",
+            "git add -u",
         ]
         for text in benign:
             with self.subTest(benign=text):
                 self.assertEqual(predictor.sanitize_diagnostic(text, max_len=None), text)
+
+        for inp, kept in (
+            (j("cu", "rl -u alice:", secret, " https://example.com/"), "https://example.com/"),
+            (j("cu", "rl --", "to", "ken ", secret, " https://example.com/"), "https://example.com/"),
+            (j("cu", "rl --", "user alice:", secret, " https://example.com/"), "https://example.com/"),
+        ):
+            out1 = predictor.sanitize_diagnostic(inp, max_len=None)
+            out2 = predictor.sanitize_diagnostic(out1, max_len=None)
+            self.assertNotIn(secret, out1)
+            self.assertIn(kept, out1)
+            self.assertEqual(out1, out2)
 
         self.assertEqual(predictor.sanitize_diagnostic(b"bad\xffbytes " + j("Bea", "rer ").encode() + secret.encode()), "bad\ufffdbytes " + j("Bea", "rer ") + red)
         truncated = predictor.sanitize_diagnostic("abcd " + red + " tail", max_len=12)
@@ -513,7 +644,12 @@ class HardeningTests(unittest.TestCase):
             ("digest_spam", "Digest " * 28000),
             ("ansi_spam", "\x1b[" * 90000),
             ("brackets", "[" * 90000),
+            ("colon_dbl_open", "token:" + "[[" * 25000),
+            ("eq_dbl_open", "token=" + "[[" * 25000),
+            ("https_ats_sp", "https://" + "@ " * 4000),
+            ("cli_u_spam", "curl -u " + "a:" * 25000),
             ("json_spam", '{"a":"b"},' * 20000),
+            ("json_esc_spam", r'{\"to' + r'ken\":\"a\",' * 3000),
         ):
             t0 = time.perf_counter()
             predictor.sanitize_diagnostic(sample, max_len=None)
