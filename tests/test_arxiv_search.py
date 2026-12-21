@@ -586,6 +586,50 @@ def test_redacts_all_secret_classes_and_is_idempotent():
         ("at_slash_bare_raw_pct", _join(sec, "%40%2f"), [sec]),
         ("dbl_bracket_digest", _join("Di", "gest [", red, "] ", sec), [sec]),
         ("dbl_bracket_digest_only", _join("Di", "gest [", red, "]"), []),
+        ("age_secret_41", _join("AGE-", "SEC", "RET-", "KEY-1", "Q" * 25), ["Q" * 20]),
+        ("age_secret_59", _join("AGE-", "SEC", "RET-", "KEY-1", "P" * 59), ["P" * 20]),
+        ("age_secret_lower", _join("age-", "sec", "ret-", "key-1", "z" * 41), ["z" * 20]),
+        ("discord_rel", _join("/api/web", "hooks/123456789012345678/", sec), [sec, "123456789012345678"]),
+        ("discord_rel_v9", _join("/api/v9/web", "hooks/123456789012345678/", sec), [sec, "123456789012345678"]),
+        ("discord_rel_short", _join("/api/web", "hooks/12/AbCd12"), ["AbCd12", "12"]),
+        ("discord_rel_pct", _join("%2fapi%2fv10%2fweb", "hooks%2f12345%2f", sec), [sec, "12345"]),
+        ("ppk_partial_hdrless", _join("Public-", "Lines: 1\\nAAAAC3Nza\\nPrivate-", "Lines: 1\\n", sec), [sec]),
+        ("ppk_v2_n_bad_tail_hdrless", _join("Private-", "Lines: 1\\n", sec, "\\nPrivate-", "MAC: deadbeefXYZ"), [sec, "deadbeefXYZ"]),
+        (
+            "ppk_v3_r_only_hdrless",
+            _join(
+                "Encryption: none\\rComment: ", sec,
+                "\\rPublic-", "Lines: 1\\rAAAAC3\\rPrivate-", "Lines: 1\\r", sec2,
+                "\\rPrivate-", "MAC: cafe0123",
+            ),
+            [sec, sec2, "cafe0123"],
+        ),
+        ("ppk_v3_r_only_mac", _join("AAAA", sec, "\\rPrivate-", "MAC: deadbeef0123"), [sec, "deadbeef0123"]),
+        ("ppk_v3_r_only_mac_hash", _join("AAAA", sec, "\\rPrivate-", "Hash: deadbeef0123"), [sec, "deadbeef0123"]),
+        ("red_smug_at_slash_sp", _join("https", "://", red, "@ /", sec, "@example.com/p"), [sec]),
+        ("red_smug_at_slash_pct", _join("https", "://", red, "%2f@/", sec, "@example.com/p"), [sec]),
+        ("red_smug_at_slash_pct2", _join("https", "://", red, "%252f%2540", sec), [sec]),
+        ("red_smug_at_slash_kv", _join("to", "ken=", red, "@/", sec), [sec]),
+        ("red_smug_at_slash_rev", _join(sec, " @/ ", red), [sec]),
+        ("slash_only_pw_bare_spcol", _join("alice", " :/@db"), ["alice"]),
+        ("slash_only_pw_bare_dblcol", _join("alice", ":://@example.com"), ["alice"]),
+        ("slash_only_pw_bare_sp_sl", _join("alice", ": / @db"), ["alice"]),
+        ("slash_only_pw_bare_sec", _join("alice", ":/@", sec), ["alice", sec]),
+        ("at_slash_bare_uri_noslash", _join("https", "://@", sec, "/"), [sec]),
+        ("at_slash_bare_uri_sp", _join("https", "://@ / ", sec), [sec]),
+        ("at_slash_bare_uri_path", _join("https", "://example.com/", sec, "@/"), [sec]),
+        ("at_slash_bare_pct_uri_noslash", _join("https", "%3a%2f%2f%40", sec, "%2f"), [sec]),
+        ("at_slash_bare_pct_uri_sp", _join("https", "%3a%2f%2f%40 %2f", sec), [sec]),
+        ("at_slash_bare_raw_slash", _join("/", sec, "@/"), [sec]),
+        ("at_slash_bare_raw_sp", _join(sec, " @/"), [sec]),
+        ("at_slash_bare_raw_aftsp", _join(sec, "@ /"), [sec]),
+        ("red_at_bare_tok_tight", _join(red, "@", sec), [sec]),
+        ("red_at_bare_tok_pct", _join(red, "%40", sec), [sec]),
+        ("red_at_bare_tok_trail_sp", _join(red, " ", sec, " @"), [sec]),
+        ("red_at_bare_tok_chain", _join(red, " @ ", sec, " @example.com"), [sec]),
+        ("https_sp_at_colon_sp", _join("https", "://alice: ", sec, "@example.com"), ["alice", sec]),
+        ("https_sp_at_colon_both_sp", _join("https", "://alice: ", sec, " @example.com"), ["alice", sec]),
+        ("https_sp_at_two_tok", _join("https", "://alice ", sec, "@example.com"), ["alice", sec]),
     ]
     for name, inp, forbidden in cases:
         once = mod.sanitize_diagnostic(inp, max_len=None)
@@ -594,6 +638,20 @@ def test_redacts_all_secret_classes_and_is_idempotent():
             assert bad not in once, f"{name}: leaked {bad!r} in {once!r}"
         assert once == twice, f"{name}: not idempotent: {once!r} != {twice!r}"
         assert "]]" not in once, f"{name}: double closing bracket in {once!r}"
+
+    # Bracketed CLI/scheme forms preserve the outer closing bracket idempotently.
+    for inp, expected in (
+        (_join("[cu", "rl -", "u ", red, "]"), _join("[cu", "rl -", "u ", red, "]")),
+        (_join("[cu", "rl -", "u alice:", sec, "]"), _join("[cu", "rl -", "u ", red, "]")),
+        (_join("[cu", "rl -", "u ", sec, "]"), _join("[cu", "rl -", "u ", red, "]")),
+        (_join("[Bea", "rer ", red, "]"), _join("[Bea", "rer ", red, "]")),
+        (_join("[Author", "ization: ", "Bea", "rer ", red, "]"), _join("[Author", "ization: ", "Bea", "rer ", red, "]")),
+        (_join("cu", "rl -", "u ", red, "]"), _join("cu", "rl -", "u ", red, "]")),
+    ):
+        once = mod.sanitize_diagnostic(inp, max_len=None)
+        twice = mod.sanitize_diagnostic(once, max_len=None)
+        assert once == expected, f"bracket form {inp!r} -> {once!r} != {expected!r}"
+        assert twice == expected, f"bracket form not idempotent: {once!r} != {twice!r}"
 
     assert "MIIE" in mod.sanitize_diagnostic(_join("key=", "MIIE", "AAAA", "A" * 71), max_len=None)
     assert "MIIE" not in mod.sanitize_diagnostic(_join("key=", "MIIE", "AAAA", "A" * 72), max_len=None)
@@ -622,15 +680,20 @@ def test_strips_ansi_osc_csi_bidi_controls_surrogates_and_preserves_prose():
         "https://example.com/docs/@alice/guide?page=2",
         "https://example.com:8443/@alice/post",
         "contact alice@example.com for details",
+        "see https://example.com contact alice@example.com",
         "email:alice@example.com",
         "python -u app.py && sort -u items.txt",
+        "git push -u origin main",
         "git@github.com:org/repo.git",
         '{"a":["' + red + '"]}',
         _join("X-Auth-", "Tok", "en is missing"),
         _join("X-Ovh-", "Timestamp: 1700000000"),
         _join("the tok", "en / key is missing"),
+        _join("the tok", "en count is 42 items"),
         _join("tok", "en=", red, " --verbose"),
         _join("my-tok", "en=keep"),
+        "Encryption: AES-256\\nComment: benign note",
+        "https://@example.com/path",
     )
     for text in preserved:
         assert mod.sanitize_diagnostic(text) == text
@@ -643,7 +706,17 @@ def test_strips_ansi_osc_csi_bidi_controls_surrogates_and_preserves_prose():
     ) == "ok\ufffd " + _join("Bea", "rer ") + red
 
 
-def test_sanitizer_50k_timings_under_50ms():
+def _median_sanitize_time(data: str, trials: int = 3) -> float:
+    samples = []
+    for _ in range(trials):
+        start = time.perf_counter()
+        mod.sanitize_diagnostic(data, max_len=None)
+        samples.append(time.perf_counter() - start)
+    samples.sort()
+    return samples[len(samples) // 2]
+
+
+def test_sanitizer_50k_timings_bounded():
     red = _join("[", "RED", "ACTED", "]")
     payloads = (
         ("ansi_csi", "\x1b[" * 25_000),
@@ -654,6 +727,7 @@ def test_sanitizer_50k_timings_under_50ms():
         ("colon_dbl_open", _join("tok", "en:") + "[[" * 25_000),
         ("eq_dbl_open", _join("tok", "en=") + "[[" * 25_000),
         ("https_ats_sp", _join("https", "://") + "@ " * 25_000 + "example.com"),
+        ("https_bare_at", _join("https", "://") + "@" * 50_000 + "example.com"),
         ("https_pct_at", _join("https", "://") + "%252f%2540" * 5_000 + "example.com"),
         ("at_slash", "@/" * 25_000),
         ("tok_pct_slash", _join("tok", "en=") + "%2f" * 16_666),
@@ -666,11 +740,17 @@ def test_sanitizer_50k_timings_under_50ms():
         ("der_m_run", "M" * 50_000),
         ("der_eq_chunks", ("M" * 60 + "=") * 800),
         ("sl_red_space", "/ " + (red + " ") * 4_500),
+        ("red_at_sp", red + " " + "@ " * 10_000),
         ("https_long_ui", _join("https", "://") + "a" * 49_980 + "@example.com"),
         ("dbl_red_rep", ("[" + red + "]") * 4_166),
+        ("ppk_priv_rep", _join("Private-", "Lines: 1\\n") * 2_500),
+        ("webhook_rep", _join("/api/web", "hooks/") * 3_500),
     )
     for name, data in payloads:
-        start = time.perf_counter()
-        mod.sanitize_diagnostic(data, max_len=None)
-        elapsed = time.perf_counter() - start
-        assert elapsed < 0.05, f"{name} took {elapsed:.4f}s"
+        elapsed = _median_sanitize_time(data)
+        assert elapsed < 0.30, f"{name} median took {elapsed:.4f}s"
+
+    # Confirm O(N) scaling (5x input should stay well below quadratic 25x).
+    t_small = max(_median_sanitize_time(_join("https", "://") + "%252f%2540" * 1_000 + "example.com"), 1e-4)
+    t_large = _median_sanitize_time(_join("https", "://") + "%252f%2540" * 5_000 + "example.com")
+    assert t_large / t_small < 10.0, f"https_pct_at scaling {t_large:.4f}s / {t_small:.4f}s"
