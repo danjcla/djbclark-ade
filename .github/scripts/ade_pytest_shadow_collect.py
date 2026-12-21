@@ -92,12 +92,14 @@ _PPK_HDR_TAIL_RE = re.compile(r"\d{1,2}:")
 _PPK_MAC_MARKER = _join("Pri", "vate-", "MAC:")
 _PPK_LINES_RE = re.compile(
     _join(
-        r"(?:Pri",
+        r"(?:(?:Pri",
+        r"vate|Pub",
+        r"lic)-",
+        r"Lines:\s*\d+(?:\\r\\n|\\r|\\n|\n)(?:[A-Za-z0-9+/=_\-]{8,}(?:\\r\\n|\\r|\\n|\n|$))+",
+        r"|(?:(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{12,}(?:\\r\\n|\\r|\\n|\n))?",
+        r"Pri",
         r"vate-",
-        r"Lines:\s*\d+(?:\\r?\\n|\n)(?:[A-Za-z0-9+/=]{16,}(?:\\r?\\n|\n|$))+",
-        r"|Pri",
-        r"vate-",
-        r"MAC:\s*[0-9a-fA-F]{16,})",
+        r"MAC:\s*[0-9a-fA-F]{8,})",
     )
 )
 
@@ -106,6 +108,22 @@ _DISCORD_WEBHOOK_RE = re.compile(
     _join(
         r"(?i)((?:canary\.|ptb\.)?dis",
         r"cord(?:app)?\.com",
+        _SEP_SLASH,
+        r"api",
+        _SEP_SLASH,
+        r"(?:v\d{1,2}",
+        _SEP_SLASH,
+        r")?web",
+        r"hooks",
+        _SEP_SLASH,
+        r")\d+",
+        _SEP_SLASH,
+        r"[A-Za-z0-9_.\-]+",
+    )
+)
+_DISCORD_REL_WEBHOOK_RE = re.compile(
+    _join(
+        r"(?i)(",
         _SEP_SLASH,
         r"api",
         _SEP_SLASH,
@@ -167,12 +185,16 @@ _RAW_TOKEN_RE = re.compile(
         r"|ey",
         r"J[A-Za-z0-9_\-]{8,}\.ey",
         r"J[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+        r"|AG",
+        r"E-SEC",
+        r"RET-K",
+        r"EY-1[0-9A-Z]{20,}",
         r")(?![A-Za-z0-9+/_\-])",
     )
 )
 
 _PROSE_WORDS = frozenset({
-    "a", "after", "again", "already", "an", "and", "are", "auth", "authentication",
+    "a", "after", "again", "already", "an", "and", "are", "arrived", "auth", "authentication",
     "authorization", "be", "before", "bucket", "can", "cannot", "check", "client",
     "code", "config", "count", "credential", "credentials", "denied", "disabled",
     "done", "empty", "enabled", "error", "exceeded", "expected", "expired", "failed",
@@ -184,7 +206,7 @@ _PROSE_WORDS = frozenset({
     "passed", "payload", "pending", "prefix", "present", "provided", "rate",
     "received", "refresh", "rejected", "removed", "renewed", "replaced", "request",
     "requests", "required", "reset", "response", "retry", "revoked", "rotated",
-    "rotation", "saved", "scheme", "scope", "scopes", "sent", "should", "skipped",
+    "rotation", "safely", "saved", "scheme", "scope", "scopes", "sent", "should", "skipped",
     "state", "status", "still", "stored", "string", "support", "supported", "the",
     "there", "timeout", "to", "token", "tokens", "type", "unavailable", "undefined",
     "unknown", "unsupported", "updated", "usage", "use", "used", "using", "valid",
@@ -291,7 +313,7 @@ _KV_EQ_RE = re.compile(
 _YAML_KV_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-])([A-Za-z0-9_.\-]{1,64})([ \t]*:(?:[ \t]+|(?=\[)))"
 )
-_DOUBLE_SLASH_CHAIN_RE = re.compile(r"//([ \t]*)(?=\[)")
+_DOUBLE_SLASH_CHAIN_RE = re.compile(r"//([ \t]*(?:=[ \t]*)?)(?=\[)")
 
 _USERINFO_SCHEME_TAILS = ("://", "%3a%2f%2f", "%253a%252f%252f")
 _URI_SCHEMES = frozenset({
@@ -481,7 +503,8 @@ def _redact_pem_and_ppk(text: str) -> str:
             if next_mac != -1 and next_mac < body_start:
                 next_mac = text.find(_PPK_MAC_MARKER, body_start)
             end_pos = -1
-            json_escaped = "\\n" in text[body_start : min(n, body_start + 160)] and "\n" not in text[body_start : min(n, body_start + 160)]
+            hdr_window = text[body_start : min(n, body_start + 160)]
+            json_escaped = ("\\n" in hdr_window or "\\r" in hdr_window) and "\n" not in hdr_window
             if next_mac != -1:
                 mac_scan = next_mac + len(_PPK_MAC_MARKER)
                 while mac_scan < n and text[mac_scan] in " \t":
@@ -618,15 +641,17 @@ def _userinfo_left_boundary(
                         spaced_redacted = True
                         pos = l_start
                         continue
-            # Allow slash-only password with whitespace around `/` (e.g. `user: /@host`, `user:/ @host`, `user: / @host`).
-            if pos == at_pos and ws > floor and text[ws - 1] == "/":
+            # Allow slash-only password with whitespace around `/` (e.g. `user: /@host`, `user:/ @host`, `user:/ <S>@host`).
+            if ws > floor and text[ws - 1] == "/":
                 sl = ws - 1
                 while sl > floor and text[sl - 1] == "/":
                     sl -= 1
                 pre_sl = sl
                 while pre_sl > floor and text[pre_sl - 1] in " \t":
                     pre_sl -= 1
-                if pre_sl > floor and text[pre_sl - 1] == ":":
+                if pre_sl > floor and text[pre_sl - 1] == ":" and (
+                    ws - sl == 1 or not _is_known_scheme_before(text, pre_sl - 1)
+                ):
                     pos = pre_sl - 1
                     continue
             if pos < at_pos and text[pos] == "/" and ws > floor and text[ws - 1] == ":":
@@ -1027,26 +1052,59 @@ def _consume_token_value(
     pos = start
     saw_marker = False
     saw_value = False
+    last_marker_end = -1
+    skipped_single_slash = False
 
-    # Phase 1: consume chained markers, optional `//`, and spaces.
+    # Phase 1: consume chained markers, optional `/` / `//` (raw, 1x/2x pct-encoded), and spaces.
     while pos < n:
         before = pos
         while pos < n and text[pos] in " \t":
             pos += 1
-        if allow_double_slash and pos + 1 < n and text[pos : pos + 2] == "//":
-            if not saw_marker or pos == start or text[pos - 1] in " \t=]/":
-                pos += 2
-                continue
+        if pos < n and text[pos] in "/%":
+            sl = _match_slash_len(text, pos)
+            if sl > 0:
+                after_sl = pos + sl
+                sl2 = _match_slash_len(text, after_sl) if after_sl < n else 0
+                if sl2 > 0 and (allow_double_slash or saw_marker):
+                    if not saw_marker or pos == start or text[pos - 1] in " \t=]/":
+                        pos = after_sl + sl2
+                        continue
+                if saw_marker and (
+                    after_sl >= n
+                    or text[after_sl] in " \t"
+                    or (text[after_sl] == "[" and _redacted_marker_len(text, after_sl) > 0)
+                ):
+                    skipped_single_slash = True
+                    pos = after_sl
+                    continue
+                if allow_double_slash and pos == start and after_sl < n:
+                    probe = after_sl
+                    while probe < n and text[probe] in " \t":
+                        probe += 1
+                    if probe < n and text[probe] == "[" and _redacted_marker_len(text, probe) > 0:
+                        pos = probe
+                        continue
         if pos < n and text[pos] == "[":
             mlen = _redacted_marker_len(text, pos)
             if mlen > 0:
                 saw_marker = True
                 pos += mlen
+                last_marker_end = pos
+                skipped_single_slash = False
                 continue
             # Non-marker `[` run: break so we don't rescan inside phase 1.
             break
         if pos == before:
             break
+
+    if (
+        skipped_single_slash
+        and last_marker_end != -1
+        and not json_escaped
+        and quote_delim is None
+        and (pos >= n or text[pos] in _UNQUOTED_STOP_CHARS)
+    ):
+        return last_marker_end, saw_marker, False
 
     # If quotes are handled explicitly (JSON / JSON-escaped):
     if json_escaped:
@@ -1082,13 +1140,19 @@ def _consume_token_value(
         if pos < n:
             qpos = pos
             qskip = 0
-            while qskip < 2 and qpos < n and text[qpos] in "\"'":
+            while qskip < 3 and qpos < n and text[qpos] in "\"'([":
                 qpos += 1
                 qskip += 1
             if (
                 _VALUE_ASSIGN_RE.match(text, pos)
                 or _NEXT_HEADER_COLON_RE.match(text, pos)
-                or (stop_at_url_or_flag and _CLI_URL_OR_FLAG_RE.match(text, qpos))
+                or (
+                    stop_at_url_or_flag
+                    and (
+                        _CLI_URL_OR_FLAG_RE.match(text, qpos)
+                        or text[pos : pos + 2] == "()"
+                    )
+                )
             ):
                 while pos > start and text[pos - 1] in " \t":
                     pos -= 1
@@ -1172,6 +1236,7 @@ def _looks_like_prose_token(token: str) -> bool:
 
 
 _DISCORD_HINT = _join("dis", "cord")
+_WEBHOOK_HINT = _join("web", "hooks")
 _SLACK_HINT = _join("hooks.sla", "ck")
 _HEADER_HINTS = (
     _join("author", "ization"),
@@ -1527,7 +1592,32 @@ def _redact_structured_secrets(text: str, low: str | None = None) -> str:
             if not _is_secret_key(key):
                 continue
             val_start = m.end()
-            if val_start >= len(text) or text[val_start] in "&;,\r\n\"')>":
+            if val_start >= len(text) or text[val_start] in "&;,\r\n)>":
+                continue
+            if text[val_start] in "\"'":
+                q = text[val_start]
+                if (
+                    (m.start() >= 1 and text[m.start() - 1] == q)
+                    or val_start + 1 >= len(text)
+                    or text[val_start + 1] in "\r\n"
+                    or (
+                        text[val_start + 1] in ",}])"
+                        and (val_start + 2 >= len(text) or text[val_start + 2] in " \t\r\n\"'")
+                    )
+                ):
+                    continue
+                inner_start = val_start + 1
+                end_pos, saw_marker, saw_value = _consume_token_value(
+                    text,
+                    inner_start,
+                    allow_double_slash=True,
+                    stop_at_prose=True,
+                    quote_delim=q,
+                )
+                if saw_marker or saw_value:
+                    out.append(text[cursor:inner_start])
+                    out.append(_MARKER)
+                    cursor = end_pos
                 continue
             if text[val_start] == "[" and _redacted_marker_len(text, val_start) == 0:
                 has_payload, skip_end = _has_payload_after_brackets(text, val_start)
@@ -1620,6 +1710,8 @@ def sanitize_diagnostic(text: str) -> str:
     low = text.lower()
     if _DISCORD_HINT in low:
         text = _DISCORD_WEBHOOK_RE.sub(r"\1" + _MARKER, text)
+    if _WEBHOOK_HINT in low:
+        text = _DISCORD_REL_WEBHOOK_RE.sub(r"\1" + _MARKER, text)
     if _SLACK_HINT in low:
         text = _SLACK_WEBHOOK_RE.sub(r"\1" + _MARKER, text)
     if len(text) >= 20:
