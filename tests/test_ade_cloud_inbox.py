@@ -709,6 +709,129 @@ def test_sanitizer_pem_ppk_and_der() -> None:
     out_ppk = _assert_sanitized_idempotent(ppk, ppk_priv)
     assert "after ppk" in out_ppk
 
+    # JSON-escaped single-line PuTTY PPK v2/v3 (literal \n, \r\n, \r, full & partial excerpts)
+    ppk_mac = _join("0123456789abcdef", "0123456789abcdef")
+    ppk_hash = _join("0123456789abcdef", "0123456789abcdef", "01234567")
+    for label, raw_esc in (
+        (
+            "v3_n",
+            _join(
+                "PuTTY-", "User-Key-", "File-3: ssh-ed25519\\n",
+                "Encryption: argon2id\\n",
+                "Comment: test key\\n",
+                "Key-Derivation: Argon2id\\n",
+                "Argon2-Memory: 8192\\n",
+                "Argon2-Passes: 21\\n",
+                "Argon2-Parallelism: 1\\n",
+                "Argon2-Salt: 0011223344556677\\n",
+                "Public-Lines: 1\\n",
+                "AAAAC3NzaC1lZDI1NTE5AAAA\\n",
+                "Private-Lines: 1\\n",
+                ppk_priv, "\\n",
+                "Private-MAC: ", ppk_mac, "\\n",
+                "after ppk",
+            ),
+        ),
+        (
+            "v3_rn",
+            _join(
+                "PuTTY-", "User-Key-", "File-3: ssh-ed25519\\r\\n",
+                "Encryption: none\\r\\n",
+                "Private-Lines: 1\\r\\n",
+                ppk_priv, "\\r\\n",
+                "Private-MAC: ", ppk_mac, "\\r\\n",
+                "after ppk",
+            ),
+        ),
+        (
+            "v3_r",
+            _join(
+                "PuTTY-", "User-Key-", "File-3: ssh-ed25519\\r",
+                "Encryption: none\\r",
+                "Private-Lines: 1\\r",
+                ppk_priv, "\\r",
+                "Private-MAC: ", ppk_mac, "\\r",
+                "after ppk",
+            ),
+        ),
+        (
+            "v2_n",
+            _join(
+                "PuTTY-", "User-Key-", "File-2: ssh-rsa\\n",
+                "Encryption: none\\n",
+                "Private-Lines: 1\\n",
+                ppk_priv, "\\n",
+                "Private-MAC: ", ppk_mac, "\\n",
+                "after ppk",
+            ),
+        ),
+        (
+            "v2_hash_rn",
+            _join(
+                "PuTTY-", "User-Key-", "File-2: ssh-rsa\\r\\n",
+                "Encryption: none\\r\\n",
+                "Private-Lines: 1\\r\\n",
+                ppk_priv, "\\r\\n",
+                "Private-Hash: ", ppk_hash, "\\r\\n",
+                "after ppk",
+            ),
+        ),
+        (
+            "v3_partial_n",
+            _join(
+                "PuTTY-", "User-Key-", "File-3: ssh-ed25519\\n",
+                "Private-Lines: 1\\n",
+                ppk_priv, "\\n",
+                "after ppk",
+            ),
+        ),
+        (
+            "v3_partial_rn",
+            _join(
+                "PuTTY-", "User-Key-", "File-3: ssh-ed25519\\r\\n",
+                "Private-Lines: 1\\r\\n",
+                ppk_priv, "\\r\\n",
+                "after ppk",
+            ),
+        ),
+        (
+            "v3_partial_eof",
+            _join(
+                "PuTTY-", "User-Key-", "File-3: ssh-ed25519\\n",
+                "Private-Lines: 1\\n",
+                ppk_priv,
+            ),
+        ),
+        (
+            "v3_json_dq",
+            _join(
+                '{"k":"',
+                "PuTTY-", "User-Key-", "File-3: ssh-ed25519\\n",
+                "Private-Lines: 1\\n",
+                ppk_priv, "\\n",
+                "Private-MAC: ", ppk_mac,
+                '"}',
+            ),
+        ),
+        (
+            "v3_json_esc_dq",
+            _join(
+                '{\\"k\\":\\"',
+                "PuTTY-", "User-Key-", "File-3: ssh-ed25519\\n",
+                "Private-Lines: 1\\n",
+                ppk_priv, "\\n",
+                "Private-MAC: ", ppk_mac,
+                '\\"}',
+            ),
+        ),
+    ):
+        out_esc = _assert_sanitized_idempotent(raw_esc, ppk_priv)
+        assert "Private-Lines" not in out_esc, f"{label}: {out_esc!r}"
+        assert "Private-MAC" not in out_esc, f"{label}: {out_esc!r}"
+        assert "Private-Hash" not in out_esc, f"{label}: {out_esc!r}"
+        if "after ppk" in raw_esc:
+            assert "after ppk" in out_esc, f"{label}: {out_esc!r}"
+
     der_pkcs8 = _join("MI", "IEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC")
     _assert_sanitized_idempotent(f"blob={der_pkcs8} ok", der_pkcs8)
     _assert_sanitized_idempotent(f"blob {der_pkcs8} ok", der_pkcs8)
@@ -870,6 +993,13 @@ def test_sanitizer_preserves_benign_strings() -> None:
         _join("api", "key", " not configured"),
         _join("X-API-", "Key", " header"),
         "https://@example.com/ok",
+        "https:///@alice/post",
+        "https:///path/@alice/post",
+        "https://example.com/%40alice/post",
+        "https%253A%252F%252Fexample.com%252F%2540alice%252Fpost",
+        "mailto%3Aalice%40example.com",
+        "the bearer of good news arrived",
+        "rate limit token bucket exhausted",
     ]
     for text in benign:
         assert san(text) == text, f"benign altered: {text!r} -> {san(text)!r}"
@@ -1004,6 +1134,53 @@ def test_sanitizer_wave2_smuggling_nocolon_uri_and_idempotency() -> None:
         o1 = san(tricky)
         assert san(o1) == o1, f"not idempotent: {tricky!r} -> {o1!r} -> {san(o1)!r}"
 
+    # Wave 3: slash_only_pw_bare & single/double/mixed percent-encoded userinfo credentials
+    wave3_cases = [
+        _join("https:///", sec, "@example.com/a"),
+        _join("https://///", sec, "@example.com/a"),
+        _join("https:///@", sec, "@example.com/a"),
+        _join("https%3A%2F%2F%2F", sec, "%40example.com%2Fa"),
+        _join("https%253A%252F%252F%252F", sec, "%2540example.com%252Fa"),
+        _join("https:\\/\\/\\/", sec, "@example.com/a"),
+        _join("url=///", sec, "@example.com/a"),
+        _join("https://alice%253a", sec, "%2540example.com/a"),
+        _join("https://alice%253A", sec, "%2540example.com/a"),
+        _join("https%3a%2f%2falice%253a", sec, "%2540example.com%2fa"),
+        _join("https%3A%2F%2Falice%253A", sec, "%2540example.com%2Fa"),
+        _join("https%253a%252f%252falice%253a", sec, "%2540example.com%252fa"),
+        _join("https%253A%252F%252Falice%253A", sec, "%2540example.com%252Fa"),
+        _join("alice%253a", sec, "%2540example.com"),
+        _join("alice%253A", sec, "%2540example.com"),
+        _join("alice%3a", sec, "%40example.com"),
+        _join("alice%3A", sec, "%40example.com"),
+        _join("%252f%252falice%253a", sec, "%2540example.com%252fa"),
+        _join("%252F%252Falice%253A", sec, "%2540example.com%252Fa"),
+        _join("%2f%2falice%3a", sec, "%40example.com%2fa"),
+        _join("%2F%2Falice%3A", sec, "%40example.com%2Fa"),
+        _join("u%3Dhttps%253A%252F%252Falice%253A", sec, "%2540example.com%252Fa"),
+        _join("u%253Dhttps%253A%252F%252Falice%253A", sec, "%2540example.com%252Fa"),
+        _join("https://example.com%253Fnext%253Dhttps%253A%252F%252Falice%253A", sec, "%2540other.example"),
+        _join("https://alice:", sec, "%2540example.com/a"),
+        _join("https://alice%253A%252F", sec, "%2540example.com"),
+        _join("https:\\/\\/alice%253A", sec, "%2540example.com"),
+        _join("https://alice%2540%252F", sec, "%2540example.com"),
+        _join("alice%2540%252F", sec, "%2540example.com"),
+        _join("https://alice%2540/", sec, "%2540example.com"),
+        _join("https://example.com/?x=1&u=alice%253A", sec, "%2540example.com"),
+        _join("https://example.com/a%3Fb=1%26u%3Dalice%253A", sec, "%2540example.com"),
+    ]
+    for sample in wave3_cases:
+        _assert_sanitized_idempotent(sample, sec)
+
+    # Explicit header/param/CLI bearer contexts still redact prose words
+    for raw in (
+        f"Authorization: {bearer} of",
+        f"authorization={bearer} of",
+        f"tool --{bearer.lower()} of",
+    ):
+        out = san(raw)
+        assert "[REDACTED]" in out and " of" not in out and san(out) == out
+
 
 def test_sanitizer_linear_time_probes_under_60ms() -> None:
     san = inbox.sanitize_diagnostic
@@ -1037,6 +1214,11 @@ def test_sanitizer_linear_time_probes_under_60ms() -> None:
         "bare_creds_slash_10k": "a:b/c " * 10_000 + "@x",
         "sop_chain_25k": "https://a:b/" + "c/" * 25_000 + "@x",
         "nocolon_sp_50k": _join("X-API-", "Key") + " " * 50_000,
+        "putty_esc_50k": _join("PuTTY-", "User-Key-", "File-3: ssh-ed25519") + "\\n" * 25_000,
+        "enc2_bare_at_50k": "https%253A%252F%252F" + "a" * 50_000 + "%2540host",
+        "enc2_bare_creds_10k": "a%253Ab/c " * 10_000 + "%2540x",
+        "enc2_https_rep_2k": "https://a%253Ab%2540" * 2_000,
+        "enc2_slash_50k": "https:///" + "/" * 50_000 + "a@host",
     }
     san("warmup")
     for name, payload in probes.items():

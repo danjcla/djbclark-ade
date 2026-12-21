@@ -129,7 +129,10 @@ _PEM_END_RE = re.compile(r"-{4,6}END[ \t][A-Za-z0-9 _-]{0,64}-{4,6}", re.IGNOREC
 _PEM_HEADER_LINE_RE = re.compile(r"\A[A-Za-z0-9-]{1,40}:[ \t][^\n]{0,256}\Z")
 _PEM_BODY_LINE_RE = re.compile(r"\A[A-Za-z0-9+/=_-]{8,}\Z")
 
-_PUTTY_PPK_START_RE = re.compile(r"PuTTY-User-Key-File-\d+:[ \t]*[^\n\"']{1,64}", re.IGNORECASE)
+_PUTTY_PPK_START_RE = re.compile(
+    r'PuTTY-User-Key-File-\d+:[ \t]*(?:(?!\\r\\n|\\n|\\r|\\")[^\n"\']){1,64}',
+    re.IGNORECASE,
+)
 _PUTTY_HDR_LINE_RE = re.compile(
     r"\A(?:Encryption|Comment|Public-Lines|Private-Lines|Private-MAC|Private-Hash|"
     r"Key-Derivation|Argon2-Memory|Argon2-Passes|Argon2-Parallelism|Argon2-Salt):[ \t]*[^\n]{0,256}\Z",
@@ -308,9 +311,14 @@ _AUTH_KV_PAIR_RE = re.compile(
 
 _URI_OPENER_RE = re.compile(
     r"(://|:\\/\\/|%3[Aa]%2[Ff]%2[Ff]|%253[Aa]%252[Ff]%252[Ff])"
-    r"|(?<=[=\s\"'(\[,])(//|\\\/\\\/|%2[Ff]%2[Ff]|%252[Ff]%252[Ff])"
+    r"|(?:\A|(?<=[=\s\"'(\[,])|(?<=%3[DdFfBb])|(?<=%2[36Ff])|(?<=%253[DdFfBb])|(?<=%252[36Ff]))"
+    r"(//|\\\/\\\/|%2[Ff]%2[Ff]|%252[Ff]%252[Ff])"
 )
-_URI_SCHEME_TAIL_RE = re.compile(r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,15})\Z")
+_URI_SCHEME_TAIL_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9+.-])|(?<=%3[DdFfBb])|(?<=%2[36Ff])|(?<=%253[DdFfBb])|(?<=%252[36Ff]))"
+    r"([A-Za-z][A-Za-z0-9+.-]{0,15})\Z",
+    re.IGNORECASE,
+)
 _BARE_CREDS_RE = re.compile(
     r"(?<![A-Za-z0-9._%+/:-])"
     r"(?:"
@@ -319,6 +327,17 @@ _BARE_CREDS_RE = re.compile(
     r"():(/[^\s@\"'`,;(){}<>]{1,256})@"
     r")"
     r"(\[REDACTED\]|[A-Za-z0-9.-]+(?::\d{1,5})?|/)"
+)
+_BARE_CREDS_ENC_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9._%+/:-])|(?<=%3[DdFfBb])|(?<=%2[36Ff])|(?<=%253[DdFfBb])|(?<=%252[36Ff]))"
+    r"(?:"
+    r"((?:(?!%3[Aa]|%253[Aa])[A-Za-z0-9._~%+-]){1,64})(:|%3[Aa]|%253[Aa])"
+    r"((?:(?!%40|%2540)[^\s@\"'`,;(){}<>]){0,256})(@|%40|%2540)"
+    r"|"
+    r"()(:|%3[Aa]|%253[Aa])((?:/|%2[Ff]|%252[Ff])(?:(?!%40|%2540)[^\s@\"'`,;(){}<>]){1,256})(@|%40|%2540)"
+    r")"
+    r"(\[REDACTED\]|[A-Za-z0-9.-]+(?::\d{1,5})?|/|%2[Ff]|%252[Ff])",
+    re.IGNORECASE,
 )
 _BARE_CREDS_EXCLUDED_SCHEMES = frozenset(
     {"mailto", "urn", "sip", "sips", "xmpp", "acct", "tel", "data", "javascript", "news", "mid", "cid", "tag"}
@@ -908,14 +927,14 @@ def _redact_pem_ppk_der(text: str) -> str:
             while cur < n:
                 if text.startswith("\\r\\n", cur):
                     sep_end = cur + 4
-                elif text.startswith("\\n", cur):
+                elif text.startswith("\\n", cur) or text.startswith("\\r", cur):
                     sep_end = cur + 2
                 elif text[cur] == "\n":
                     sep_end = cur + 1
                 else:
                     break
                 line_end = sep_end
-                while line_end < n and text[line_end] not in "\n\"'" and not text.startswith(("\\n", "\\r\\n"), line_end):
+                while line_end < n and text[line_end] not in "\n\"'" and not text.startswith(("\\n", "\\r\\n", "\\r", '\\"'), line_end):
                     line_end += 1
                 seg = text[sep_end:line_end].strip()
                 if _PUTTY_END_LINE_RE.match(seg):
@@ -1160,6 +1179,8 @@ def _redact_auth_schemes(text: str) -> str:
                 end = tm.end()
                 if _is_dbl_slash_smug_prefix(tok):
                     end = _consume_smuggled_tail(text, end, n, _AUTH_TOKEN_RE, force_first=True)
+                elif tok.lower() in _SAFE_PROSE_WORDS:
+                    continue
                 out.append(text[pos:val_start])
                 out.append(_REDACTED)
                 pos = end
@@ -1255,15 +1276,6 @@ def _find_last_at(low: str, start: int, end: int, at_tokens: tuple[str, ...]) ->
     return best_idx, best_len
 
 
-def _next_at_pos(low: str, start: int) -> int:
-    best = -1
-    for tok in ("@", "%40", "%2540"):
-        idx = low.find(tok, start)
-        if idx >= 0 and (best < 0 or idx < best):
-            best = idx
-    return best
-
-
 def _skip_slash_colon_bs(low: str, pos: int, limit: int, slash_toks: tuple[str, ...], colon_toks: tuple[str, ...]) -> int:
     j = pos
     while j < limit:
@@ -1317,7 +1329,21 @@ def _find_at_after_slash_pw(
 
 def _redact_bare_at_slash(text: str) -> str:
     low = text.lower()
-    delims = ("@/", "@\\/", "%40%2f", "%40/", "@%2f")
+    if "%25" in low:
+        delims: tuple[str, ...] = (
+            "@/",
+            "@\\/",
+            "%40%2f",
+            "%40/",
+            "@%2f",
+            "%2540%252f",
+            "%2540/",
+            "@%252f",
+            "%2540%2f",
+            "%40%252f",
+        )
+    else:
+        delims = ("@/", "@\\/", "%40%2f", "%40/", "@%2f")
     if not any(d in low for d in delims):
         return text
     at_tokens = ("%2540", "%40", "@")
@@ -1372,10 +1398,16 @@ def _redact_bare_at_slash(text: str) -> str:
 
 
 def _redact_uri_userinfo(text: str) -> str:
-    if "@" not in text and "%40" not in text and "%2540" not in text:
+    has_raw_at = "@" in text
+    has_raw_40 = "%40" in text
+    has_raw_2540 = "%2540" in text
+    if not has_raw_at and not has_raw_40 and not has_raw_2540:
         return text
     low = text.lower()
-    next_at = _next_at_pos(low, 0)
+    p_at = low.find("@") if has_raw_at else -1
+    p_40 = low.find("%40") if has_raw_40 else -1
+    p_2540 = low.find("%2540") if has_raw_2540 else -1
+    next_at = min((c for c in (p_at, p_40, p_2540) if c >= 0), default=-1)
     if next_at < 0:
         return text
     out: list[str] = []
@@ -1384,6 +1416,17 @@ def _redact_uri_userinfo(text: str) -> str:
     n = len(text)
     openers = list(_URI_OPENER_RE.finditer(text))
     num_openers = len(openers)
+    has_pct = "%" in text
+    has_enc1_at = p_40 >= 0
+    has_enc2_at = p_2540 >= 0
+    has_enc1_slash = has_pct and "%2f" in low
+    has_enc2_slash = has_pct and "%252f" in low
+    has_enc1_colon = has_pct and "%3a" in low
+    has_enc2_colon = has_pct and "%253a" in low
+    has_enc1_q = has_pct and "%3f" in low
+    has_enc1_h = has_pct and "%23" in low
+    has_enc2_q = has_pct and "%253f" in low
+    has_enc2_h = has_pct and "%2523" in low
 
     for oi, m in enumerate(openers):
         if m.start() < scan_pos:
@@ -1392,7 +1435,19 @@ def _redact_uri_userinfo(text: str) -> str:
         if auth_start >= n:
             break
         if next_at < auth_start:
-            next_at = _next_at_pos(low, auth_start)
+            if p_at >= 0 and p_at < auth_start:
+                p_at = low.find("@", auth_start)
+            if p_40 >= 0 and p_40 < auth_start:
+                p_40 = low.find("%40", auth_start)
+            if p_2540 >= 0 and p_2540 < auth_start:
+                p_2540 = low.find("%2540", auth_start)
+            next_at = -1
+            if p_at >= 0:
+                next_at = p_at
+            if p_40 >= 0 and (next_at < 0 or p_40 < next_at):
+                next_at = p_40
+            if p_2540 >= 0 and (next_at < 0 or p_2540 < next_at):
+                next_at = p_2540
             if next_at < 0:
                 break
         limit = openers[oi + 1].start() if oi + 1 < num_openers else n
@@ -1437,30 +1492,48 @@ def _redact_uri_userinfo(text: str) -> str:
             delim = (m.group(2) or "").lower()
             scheme = ""
 
-        if "%252f" in delim:
-            slash_needles = ("%252f", "%253f", "%2523", "%2f", "%3f", "%23", "/", "?", "#")
-            qhash_needles = ("%253f", "%2523", "%3f", "%23", "?", "#")
-            at_tokens = ("%2540", "%40", "@")
-            colon_toks = ("%253a", "%3a", ":")
-            slash_toks = ("%252f", "%2f", "/")
-        elif "%2f" in delim:
-            slash_needles = ("%2f", "%3f", "%23", "/", "?", "#")
-            qhash_needles = ("%3f", "%23", "?", "#")
-            at_tokens = ("%40", "@")
-            colon_toks = ("%3a", ":")
-            slash_toks = ("%2f", "/")
-        elif "\\/" in delim:
-            slash_needles = ("\\/", "/", "?", "#")
-            qhash_needles = ("?", "#")
-            at_tokens = ("%40", "@")
-            colon_toks = (":",)
-            slash_toks = ("\\/", "/")
-        else:
-            slash_needles = ("/", "?", "#")
-            qhash_needles = ("?", "#")
-            at_tokens = ("%40", "@")
-            colon_toks = (":",)
-            slash_toks = ("/",)
+        sn: list[str] = []
+        qn: list[str] = []
+        st: list[str] = []
+        if has_enc2_slash or "%252f" in delim:
+            sn.append("%252f")
+            st.append("%252f")
+        if has_enc2_q:
+            sn.append("%253f")
+            qn.append("%253f")
+        if has_enc2_h:
+            sn.append("%2523")
+            qn.append("%2523")
+        if has_enc1_slash or "%2f" in delim:
+            sn.append("%2f")
+            st.append("%2f")
+        if has_enc1_q:
+            sn.append("%3f")
+            qn.append("%3f")
+        if has_enc1_h:
+            sn.append("%23")
+            qn.append("%23")
+        if "\\/" in delim:
+            sn.append("\\/")
+            st.append("\\/")
+        sn.extend(("/", "?", "#"))
+        qn.extend(("?", "#"))
+        st.append("/")
+        slash_needles = tuple(sn)
+        qhash_needles = tuple(qn)
+        slash_toks = tuple(st)
+        at_tokens = (
+            ("%2540", "%40", "@")
+            if has_enc2_at
+            else (("%40", "@") if has_enc1_at else ("@",))
+        )
+        ct_list: list[str] = []
+        if has_enc2_colon or "%252f" in delim:
+            ct_list.append("%253a")
+        if has_enc1_colon or "%2f" in delim:
+            ct_list.append("%3a")
+        ct_list.append(":")
+        colon_toks = tuple(ct_list)
 
         # Case 1: Authority begins with `[REDACTED]` (or `[[REDACTED]]`) — handle smuggling while keeping idempotent.
         rb_auth = _match_redacted_bracket(text, auth_start, tok_end)
@@ -1549,12 +1622,18 @@ def _redact_uri_userinfo(text: str) -> str:
                             low, first_sep, tok_end, slash_toks, colon_toks, slash_needles, at_tokens
                         )
                 else:
-                    # Handle `https://<S>/:@example.com` / `https://<S>///:@example.com` (colon immediately after slashes).
+                    # Handle `https://<S>/:@example.com`, `https://<S>///:@example.com`,
+                    # and `https:///<S>@example.com/a` (empty RFC 3986 authority).
                     after_sl = _skip_slash_colon_bs(low, first_sep, tok_end, slash_toks, ())
                     if after_sl > first_sep and any(low.startswith(ct, after_sl) for ct in colon_toks):
                         last_at, last_at_len = _find_at_after_slash_pw(
                             low, after_sl, tok_end, slash_toks, colon_toks, slash_needles, at_tokens
                         )
+                    elif first_sep == auth_start and after_sl > first_sep and after_sl < tok_end:
+                        seg_end = _find_first_sub_ci(low, after_sl, tok_end, slash_needles)
+                        at_idx, at_len = _find_last_at(low, after_sl, seg_end, at_tokens)
+                        if at_idx > after_sl:
+                            last_at, last_at_len = at_idx, at_len
 
         if last_at < 0:
             scan_pos = first_sep
@@ -1613,6 +1692,42 @@ def _redact_uri_userinfo(text: str) -> str:
             return f"{_REDACTED}@{host}"
 
         text = _BARE_CREDS_RE.sub(_repl_bare, text)
+
+    # Bare percent-encoded (1x/2x/mixed) `user%3Apass%40host` / `user%253Apass%2540host`
+    if (
+        (has_enc1_at or has_enc2_at or has_enc1_colon or has_enc2_colon)
+        and (has_enc1_at or has_enc2_at or "@" in text)
+        and (has_enc1_colon or has_enc2_colon or ":" in text)
+    ):
+        out_enc: list[str] = []
+        out_enc_pos = 0
+        scan_enc_pos = 0
+        while True:
+            bm = _BARE_CREDS_ENC_RE.search(text, scan_enc_pos)
+            if bm is None:
+                break
+            if bm.group(1) is not None:
+                user, pw, sep_at, colon_end = bm.group(1), bm.group(3), bm.group(4), bm.end(2)
+            else:
+                user, pw, sep_at, colon_end = "", bm.group(7) or "", bm.group(8), bm.end(6)
+            host = bm.group(9)
+            user_low = user.lower()
+            if user_low in _BARE_CREDS_EXCLUDED_SCHEMES:
+                scan_enc_pos = colon_end
+                continue
+            pw_low = pw.lower()
+            if pw_low.startswith(("//", "\\/\\/", "%2f%2f", "%252f%252f")) and (
+                user_low in _KNOWN_URI_SCHEMES or _REDACTED in pw or not all(ch in "/:" for ch in pw)
+            ):
+                scan_enc_pos = colon_end
+                continue
+            out_enc.append(text[out_enc_pos:bm.start()])
+            out_enc.append(f"{_REDACTED}{sep_at}{host}")
+            out_enc_pos = bm.end()
+            scan_enc_pos = bm.end()
+        if out_enc:
+            out_enc.append(text[out_enc_pos:])
+            text = "".join(out_enc)
 
     # Bare (scheme-less) `user@/<S>@host` / `[REDACTED]@/<S>@host`
     if "@" in text or "%40" in text or "%2540" in text:
