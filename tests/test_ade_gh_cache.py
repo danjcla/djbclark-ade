@@ -860,7 +860,7 @@ def test_http_parsing_subprocess_and_validation_guards(tmp_path, monkeypatch):
     with pytest.raises(gh_cache.GhCacheError):
         gh_cache.resolve_cache_dir(env={gh_cache.ENV_CACHE_DIR: "bad\x00dir"})
 
-    # cached_rest_get inserts `--` before endpoint and sanitizes error detail.
+    # cached_rest_get places the validated endpoint right after `api` (no `--`), rejects leading `-`, and sanitizes error detail.
     seen: list[list[str]] = []
 
     def err_runner(argv: list[str]) -> tuple[int, str, str]:
@@ -869,8 +869,12 @@ def test_http_parsing_subprocess_and_validation_guards(tmp_path, monkeypatch):
 
     with pytest.raises(gh_cache.RestGetError) as rest_exc:
         gh_cache.cached_rest_get("repos/o/r", err_runner, cache_dir=tmp_path / "c1", now=1_700_000_000.0)
-    assert "--" in seen[0] and seen[0][-2:] == ["--", "repos/o/r"]
+    assert seen[0][:3] == ["api", "repos/o/r", "-i"]
+    assert "--" not in seen[0]
     assert secret_val not in rest_exc.value.detail
+    for opt_path in ("--", "-i", "-X", " --method=POST", " --hostname=evil.example"):
+        with pytest.raises(gh_cache.GhCacheError):
+            gh_cache.cached_rest_get(opt_path, err_runner, cache_dir=tmp_path / "c1", now=1_700_000_000.0)
 
     # Malformed runner tuple rejected cleanly.
     with pytest.raises(gh_cache.RestGetError):

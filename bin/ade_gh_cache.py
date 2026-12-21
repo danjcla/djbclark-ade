@@ -2169,14 +2169,15 @@ def cached_rest_get(
         if not dec.ok and (not cached_etag or dec.remaining == 0):
             raise RestReserveLowError(dec)
 
-    argv: list[str] = ["api", "-i"]
+    # Keep `clean_path` immediately after `api` (no `--`) so existing `gh api <endpoint>`
+    # callers and fake `gh` stubs match; `_validate_rest_path` rejects leading `-`.
+    argv: list[str] = ["api", clean_path, "-i"]
     if eff_host != "github.com":
         argv.extend(["--hostname", eff_host])
     for hdr in extra_headers:
         argv.extend(["-H", hdr])
     if cached_etag:
         argv.extend(["-H", f"If-None-Match: {cached_etag}"])
-    argv.extend(["--", clean_path])
 
     call = runner or _default_gh_runner(gh_bin=gh_bin, timeout=timeout, env=env)
     rc, stdout, stderr = _validate_runner_result(call(argv))
