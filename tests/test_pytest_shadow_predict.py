@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -194,6 +196,328 @@ class PredictorTests(unittest.TestCase):
         self.assertIn(b"param-private", original)
         self.assertEqual(json.loads(subprocess.check_output(args))["plan"], "unknown")
         self.assertEqual(output.read_bytes(), original)
+
+
+class HardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def _run_cli(self, *extra_args):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *extra_args],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_read_regular_bytes_rejects_symlink_fifo_dir_and_oversize(self):
+        real = self.root / "real.json"
+        real.write_text("{}", encoding="utf-8")
+        sym = self.root / "link.json"
+        sym.symlink_to(real)
+        with self.assertRaises(predictor.evidence.EvidenceError) as ctx:
+            predictor._read_regular_bytes(sym, 64)
+        self.assertEqual(str(ctx.exception), "non-regular-input")
+
+        with self.assertRaises(predictor.evidence.EvidenceError) as ctx:
+            predictor._read_regular_bytes(self.root, 64)
+        self.assertEqual(str(ctx.exception), "non-regular-input")
+
+        fifo = self.root / "pipe.json"
+        os.mkfifo(fifo)
+        t0 = time.monotonic()
+        with self.assertRaises(predictor.evidence.EvidenceError) as ctx:
+            predictor._read_regular_bytes(fifo, 64)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(str(ctx.exception), "non-regular-input")
+
+        big = self.root / "big.json"
+        big.write_bytes(b"{" + b" " * 100 + b"}")
+        with self.assertRaises(predictor.evidence.EvidenceError) as ctx:
+            predictor._read_regular_bytes(big, 32)
+        self.assertEqual(str(ctx.exception), "oversized-input")
+
+    def test_json_depth_surrogate_constants_dup_keys_and_int_bounds(self):
+        cases = [
+            ("depth_list", "[" * 40 + "]" * 40, "json-depth-limit"),
+            ("depth_obj", '{"a":' * 40 + "1" + "}" * 40, "json-depth-limit"),
+            ("unbalanced", "]", "invalid-json"),
+            ("dup_key", '{"schema": 1, "schema": 1}', "duplicate-json-key"),
+            ("nan", '{"x": NaN}', "invalid-json"),
+            ("inf", '{"x": Infinity}', "invalid-json"),
+            ("neg_inf", '{"x": -Infinity}', "invalid-json"),
+            ("big_int", '{"x": ' + "9" * 200 + "}", "invalid-json"),
+            ("overflow_float", '{"x": 1e309}', "invalid-json"),
+            ("surrogate_escape", r'{"x": "\ud800"}', "invalid-json"),
+        ]
+        for label, payload, expected in cases:
+            path = self.root / f"{label}.json"
+            path.write_text(payload, encoding="utf-8")
+            with self.subTest(label=label), self.assertRaises(predictor.evidence.EvidenceError) as ctx:
+                predictor._read_json_input(path)
+            self.assertEqual(str(ctx.exception), expected)
+
+        bad_utf8 = self.root / "bad_utf8.json"
+        bad_utf8.write_bytes(b"\xff\xfe")
+        with self.assertRaises(UnicodeDecodeError):
+            predictor._read_json_input(bad_utf8)
+
+        str_brackets = self.root / "str_brackets.json"
+        str_brackets.write_text(json.dumps({"note": "[" * 60 + "]" * 60}), encoding="utf-8")
+        self.assertIn("note", predictor._read_json_input(str_brackets))
+
+    def test_exclusive_atomic_private_write_blocks_overwrite_and_symlinks(self):
+        target = self.root / "plan.json"
+        predictor._write_private_json_exclusive(target, {"plan": "full"})
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(self.root.glob(".shadow-plan-*.tmp")), [])
+        with self.assertRaises(FileExistsError):
+            predictor._write_private_json_exclusive(target, {"plan": "select"})
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), {"plan": "full"})
+        self.assertEqual(list(self.root.glob(".shadow-plan-*.tmp")), [])
+
+        victim = self.root / "victim.json"
+        victim.write_text('{"keep": true}', encoding="utf-8")
+        sym = self.root / "sym.json"
+        sym.symlink_to(victim)
+        with self.assertRaises(FileExistsError):
+            predictor._write_private_json_exclusive(sym, {"plan": "select"})
+        self.assertEqual(victim.read_text(encoding="utf-8"), '{"keep": true}')
+
+        dangling = self.root / "dangling.json"
+        dangling.symlink_to(self.root / "nonexistent.json")
+        with self.assertRaises(FileExistsError):
+            predictor._write_private_json_exclusive(dangling, {"plan": "select"})
+        self.assertFalse((self.root / "nonexistent.json").exists())
+        self.assertEqual(list(self.root.glob(".shadow-plan-*.tmp")), [])
+
+    def test_cli_rejects_symlink_fifo_and_control_char_paths(self):
+        real = self.root / "id.json"
+        real.write_text("{}", encoding="utf-8")
+        sym = self.root / "sym_id.json"
+        sym.symlink_to(real)
+        proc = self._run_cli("--repo", str(self.root), "--identity", str(sym))
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout), {"plan": "unknown", "reason": "non-regular-input"})
+
+        fifo = self.root / "fifo_id.json"
+        os.mkfifo(fifo)
+        proc = self._run_cli("--repo", str(self.root), "--identity", str(fifo))
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout), {"plan": "unknown", "reason": "non-regular-input"})
+
+        with self.assertRaises(predictor.evidence.EvidenceError):
+            predictor._validate_cli_path("bad\x00path")
+        with self.assertRaises(predictor.evidence.EvidenceError):
+            predictor._validate_cli_path("bad\npath")
+        with self.assertRaises(predictor.evidence.EvidenceError):
+            predictor._validate_cli_path("bad\x85path")
+
+        with patch.object(predictor, "_read_json_input", side_effect=predictor.evidence.EvidenceError("SECRET leak!")):
+            with patch.object(sys, "argv", [str(SCRIPT), "--repo", str(self.root), "--identity", str(real)]):
+                from io import StringIO
+                buf = StringIO()
+                with patch.object(sys, "stdout", buf):
+                    predictor.main()
+        self.assertEqual(json.loads(buf.getvalue()), {"plan": "unknown", "reason": "unreadable-input-or-git"})
+
+    def test_git_arg_sha_validation_timeout_and_sanitized_large_stderr(self):
+        for bad_sha in ("0" * 40, "A" * 40, "abc", "--verify", "a" * 39 + "\n", "a" * 40 + "\x00"):
+            with self.subTest(bad_sha=repr(bad_sha)), self.assertRaises(predictor.evidence.EvidenceError):
+                predictor._validate_sha(bad_sha)
+        for bad_args in ([], "status", ["ok", "bad\x00arg"], ["bad\narg"], ["bad\x9barg"], ["bad\ud800"]):
+            with self.subTest(bad_args=repr(bad_args)), self.assertRaises(predictor.evidence.EvidenceError):
+                predictor._validate_git_args(bad_args)
+
+        with self.assertRaises(predictor.evidence.EvidenceError) as ctx:
+            predictor.git(self.root, ["status"], 128, deadline=time.monotonic() - 1)
+        self.assertEqual(str(ctx.exception), "git-timeout")
+
+        j = predictor._join
+        canary = j("S3cr3t", "Stderr", "99")
+        child_err = j("Bea", "rer ", canary, "\n") + ("x" * 70000)
+        real_popen = subprocess.Popen
+        seen = {}
+
+        def fake_popen(cmd, **kwargs):
+            seen["cmd"] = cmd
+            seen["kwargs"] = kwargs
+            return real_popen(
+                [sys.executable, "-c", f"import sys; sys.stderr.write({child_err!r}); sys.exit(1)"],
+                stdin=kwargs["stdin"], stdout=kwargs["stdout"], stderr=kwargs["stderr"],
+                cwd=kwargs["cwd"], env=kwargs["env"], shell=kwargs["shell"], close_fds=kwargs["close_fds"],
+            )
+
+        with patch.object(subprocess, "Popen", side_effect=fake_popen):
+            with self.assertRaises(predictor.GitCommandError) as ctx:
+                predictor.git(self.root, ["status"], 1024)
+        self.assertEqual(str(ctx.exception), "git-failed")
+        self.assertNotIn(canary, ctx.exception.diagnostic)
+        self.assertFalse(seen["kwargs"]["shell"])
+        self.assertEqual(seen["kwargs"]["stdin"], subprocess.DEVNULL)
+        self.assertTrue(seen["kwargs"]["close_fds"])
+        self.assertEqual(seen["kwargs"]["env"]["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(seen["kwargs"]["env"]["GIT_OPTIONAL_LOCKS"], "0")
+        self.assertIn("core.fsmonitor=false", seen["cmd"])
+
+        def slow_popen(_cmd, **kwargs):
+            return real_popen(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                stdin=kwargs["stdin"], stdout=kwargs["stdout"], stderr=kwargs["stderr"],
+                cwd=kwargs["cwd"], env=kwargs["env"], shell=kwargs["shell"], close_fds=kwargs["close_fds"],
+            )
+
+        t0 = time.monotonic()
+        with patch.object(subprocess, "Popen", side_effect=slow_popen):
+            with self.assertRaises(predictor.evidence.EvidenceError) as ctx:
+                predictor.git(self.root, ["status"], 1024, deadline=time.monotonic() + 0.15)
+        self.assertEqual(str(ctx.exception), "git-timeout")
+        self.assertLess(time.monotonic() - t0, 1.5)
+
+    def test_diff_paths_and_spacing_reject_controls_and_surrogates(self):
+        for raw in (MOD + b"-leading\0", MOD + b"\xff\xfe\0", MOD + "a\u202eb".encode("utf-8") + b"\0", "text"):
+            with self.subTest(raw=repr(raw)), self.assertRaises(predictor.evidence.EvidenceError):
+                predictor.diff_paths(raw)
+        with self.assertRaises(predictor.evidence.EvidenceError):
+            predictor.spacing_only("---\n---\n\ud800\n", "---\n---\n\ud800\n")
+        with self.assertRaises(predictor.evidence.EvidenceError):
+            predictor.spacing_only(b"---\n---\n", b"---\n---\n")
+
+    def test_source_version_rejects_symlink(self):
+        fake_policy = self.root / "policy.json"
+        target = self.root / "target.json"
+        target.write_text("{}", encoding="utf-8")
+        fake_policy.symlink_to(target)
+        with patch.object(predictor, "POLICY", fake_policy):
+            with self.assertRaises(predictor.evidence.EvidenceError) as ctx:
+                predictor.source_version()
+        self.assertEqual(str(ctx.exception), "non-regular-input")
+
+    def test_sanitize_diagnostic_leaks_idempotency_preservation_and_timing(self):
+        j = predictor._join
+        secret = j("S3cr3t", "Val99", "XyZ")
+        red = j("[RED", "ACTED]")
+        probes = [
+            ("ansi_7bit_split", "Be\x1b[31marer\x1b[0m " + secret, [secret, "\x1b"]),
+            ("ansi_c1_csi", "to\x9b31mken=" + secret + "\x9b0m", [secret, "\x9b"]),
+            ("osc8_url", "\x1b]8;;" + j("https", "://", "bob:", secret, "@host") + "\x07click\x1b]8;;\x07", [secret, "\x1b", "\x07"]),
+            ("osc_c1", "\x9d8;;" + j("https", "://", "bob:", secret, "@host") + "\x9cclick", [secret, "\x9d", "\x9c"]),
+            ("dcs_c1", "\x90" + secret + "\x9c ok", [secret, "\x90", "\x9c"]),
+            ("zw_split", "to\u200bken=" + secret, [secret, "\u200b"]),
+            ("ctrl_c1", "to\x85ken=" + secret, [secret, "\x85"]),
+            ("pem_rsa", j("-----", "BEG", "IN RSA ", "PRIV", "ATE ", "KEY", "-----\n", secret, "\n-----", "EN", "D RSA ", "PRIV", "ATE ", "KEY", "-----"), [secret]),
+            ("pem_openssh_trunc", j("-----", "BEG", "IN OPENSSH ", "PRIV", "ATE ", "KEY", "-----\n", secret), [secret]),
+            ("ppk_full", j("PuTTY-User-", "Key-File-2: ssh-rsa\nEncryption: none\nPrivate-Lines: 1\n", secret, "\nPrivate-MAC: deadbeef\nafter"), [secret, "deadbeef"]),
+            ("ppk_trunc", j("PuTTY-User-", "Key-File-3: ssh-ed25519\nPrivate-Lines: 1\n", secret), [secret]),
+            ("uri_raw", j("https", "://", "alice:", secret, "@example.com/a"), [secret, "alice:"]),
+            ("uri_1x", j("https", "%3A%2F%2F", "alice%3A", secret, "%40example.com%2Fa"), [secret, "alice%3A"]),
+            ("uri_2x", j("https", "%253A%252F%252F", "alice%253A", secret, "%2540example.com%252Fa"), [secret, "alice%253A"]),
+            ("uri_bare_at_slash", j("https", "://", "alice:", secret, "@/path"), [secret, "alice:"]),
+            ("uri_slash_only_pw", j("https", "://", "alice:///", "@host/p"), ["alice:///"]),
+            ("uri_slash_only_enc1", j("https", "://", "alice:%2F%2F@host"), ["alice:"]),
+            ("uri_slash_only_enc2", j("https", "%3A%2F%2F", "alice%3A%2F%2F%40host"), ["alice%3A"]),
+            ("uri_slash_only_enc3", j("https", "%253A%252F%252F", "alice%253A%252F%252F%2540host"), ["alice%253A"]),
+            ("uri_num_slash_pw", j("https", "://", "alice:123/", secret, "@host"), [secret, "alice:"]),
+            ("uri_pw_with_at", j("https", "://", "alice:p@", secret, "@host/p"), [secret, "alice:"]),
+            ("uri_spaced_redacted", j("https", "://", red, " ", secret, "@host/p"), [secret]),
+            ("uri_spaced_redacted_enc", j("https", "%3A%2F%2F", "%5BRED", "ACTED%5D%20", secret, "%40host"), [secret]),
+            ("uri_proto_rel", j("//", "alice:", secret, "@host/p"), [secret]),
+            ("bare_userinfo", j("alice:", secret, "@db.internal"), [secret, "alice:"]),
+            ("bare_userinfo_1x", j("alice%3A", secret, "%40db.internal"), [secret, "alice%3A"]),
+            ("bare_userinfo_2x", j("alice%253A", secret, "%2540db.internal"), [secret, "alice%253A"]),
+            ("query_raw", j("https://example.com/p?", "access_", "token=", secret, "&page=2"), [secret]),
+            ("query_1x", j("https%3A%2F%2Fexample.com%2Fp%3F", "to", "ken%3D", secret, "%26page%3D2"), [secret]),
+            ("query_2x", j("https%253A%252F%252Fexample.com%252Fp%253F", "to", "ken%253D", secret, "%2526page%253D2"), [secret]),
+            ("json_secret", j('{"', "api_", 'key": "', secret, '"}'), [secret]),
+            ("digest_hdr", j("Authori", "zation: ", "Dig", 'est username="bob", realm="r", nonce="n123", response="', secret, '"'), [secret, "n123"]),
+            ("digest_standalone", j("Dig", 'est username="bob", response="', secret, '"'), [secret, "bob"]),
+            ("bearer_raw", j("Bea", "rer ", secret), [secret]),
+            ("bearer_enc", j("Authori", "zation%3A%20Bea", "rer%20", secret), [secret]),
+            ("bearer_double_redact", j("Bea", "rer [", red, "] ", secret), [secret, "[["]),
+            ("bearer_single_redact", j("Bea", "rer ", red, " ", secret, " ok"), [secret]),
+            ("bearer_multi_secret", j("Bea", "rer ", red, " ", secret, " SecTwo ok"), [secret, "SecTwo"]),
+            ("token_scheme", j("To", "ken ", secret), [secret]),
+            ("basic_scheme", j("Ba", "sic YWRtaW46", secret), [secret]),
+            ("auth_basic_lc", j("Authori", "zation: ", "Ba", "sic lowercaseonly"), ["lowercaseonly"]),
+            ("nocolon_xapikey", j("X-API-", "Key ", secret), [secret]),
+            ("nocolon_xauthtok", j("X-Auth-", "Token ", secret), [secret]),
+            ("nocolon_xgoog", j("X-Goog-Api-", "Key ", secret), [secret]),
+            ("nocolon_auth_bearer", j("Authori", "zation ", "Bea", "rer ", secret), [secret]),
+            ("cookie_colon", j("Set-Coo", "kie: sid=", secret, "; HttpOnly"), [secret, "HttpOnly"]),
+            ("cli_eq", j("--", "to", "ken=", secret), [secret]),
+            ("cli_sp", j("--", "api-", "key ", secret), [secret]),
+            ("cli_pw_quoted", j("--", "pass", "word ", '"', secret, ' part2"'), [secret, "part2"]),
+            ("smuggle_tok_sp", j("to", "ken= ", red, " ", secret), [secret]),
+            ("smuggle_slash_sp", j("// ", red, " ", secret), [secret]),
+            ("smuggle_tok_slash", j("to", "ken=//", red, " ", secret), [secret]),
+            ("smuggle_tok_enc_sp", j("to", "ken=%20", red, "%20", secret, "%26ok=1"), [secret]),
+            ("webhook_slack", j("https://", "hooks.", "slack", ".com/services/T123/B456/", secret), [secret, "T123"]),
+            ("webhook_discord", j("https://", "dis", "cord", ".com/api/v10/webhooks/12345/", secret), [secret, "12345"]),
+            ("webhook_teams", j("https://acme.", "web", "hook.office.com/webhookb2/abc123/", secret), [secret, "abc123"]),
+            ("pfx_ghp", j("gh", "p_", "1234567890abcdef"), ["1234567890"]),
+            ("pfx_ghpat", j("github", "_pat_", "1234567890abcdef"), ["1234567890"]),
+            ("pfx_skant", j("sk", "-ant-", "api03-abcdef123456"), ["abcdef123456"]),
+            ("pfx_akia", j("AK", "IA", "IOSFODNN7EXAMPLE"), ["IOSFODNN7EXAMPLE"]),
+            ("pfx_aiza", j("AI", "za", "SyFakeKey1234567890abc"), ["SyFakeKey1234567890abc"]),
+            ("pfx_xoxb", j("xo", "xb-", "123456-789012"), ["123456-789012"]),
+            ("pfx_glpat", j("gl", "pat-", "abc123def456"), ["abc123def456"]),
+            ("pfx_npm", j("np", "m_", "abc123def456"), ["abc123def456"]),
+            ("pfx_pypi", j("py", "pi-", "abc123def456"), ["abc123def456"]),
+            ("pfx_whsec", j("wh", "sec_", "abc123def456"), ["abc123def456"]),
+            ("pfx_hf", j("hf", "_", "abcdefghij12345678"), ["abcdefghij12345678"]),
+            ("pfx_jwt", j("ey", "JhbGciOiJIUzI1NiJ9.", "ey", "JzdWIiOiIxMjM0NTY3ODkwIn0.sig123"), ["sig123"]),
+        ]
+        for name, inp, forbidden in probes:
+            out1 = predictor.sanitize_diagnostic(inp, max_len=None)
+            out2 = predictor.sanitize_diagnostic(out1, max_len=None)
+            with self.subTest(probe=name):
+                self.assertEqual(out1, out2)
+                for bad in forbidden:
+                    self.assertNotIn(bad, out1)
+
+        benign = [
+            "https://example.com/docs/guide?page=2&sort=asc&ref=main",
+            "https://example.com/@alice/post",
+            "https://example.com:8080/@alice/post",
+            "https%3A%2F%2Fexample.com%2F%40alice",
+            "Contact alice@example.com for help",
+            "git@github.com:org/repo.git",
+            "mailto:alice@example.com",
+            "email:alice@example.com",
+            "Digest summary: 3 items",
+            "Token count exceeded: 100",
+            "Basic check passed",
+            "X-API-Key header missing",
+            "See --token-file docs for details",
+            "The keyword monkey=banana is benign",
+            "git diff failed on path/to/file.py: line 12",
+        ]
+        for text in benign:
+            with self.subTest(benign=text):
+                self.assertEqual(predictor.sanitize_diagnostic(text, max_len=None), text)
+
+        self.assertEqual(predictor.sanitize_diagnostic(b"bad\xffbytes " + j("Bea", "rer ").encode() + secret.encode()), "bad\ufffdbytes " + j("Bea", "rer ") + red)
+        truncated = predictor.sanitize_diagnostic("abcd " + red + " tail", max_len=12)
+        self.assertLessEqual(len(truncated), 12)
+        self.assertNotIn("[RED...", truncated)
+
+        for name, sample in (
+            ("colons", "a:b:" * 50000),
+            ("schemes", "https://a:" * 20000),
+            ("tokens", "token=" * 30000),
+            ("tokens_pct", "token=%20" * 20000),
+            ("pct", "%25" * 65000),
+            ("pem_spam", j("-----", "BEG", "IN RSA ", "PRIV", "ATE ", "KEY", "-----\n") * 5000),
+            ("redacted_spam", (red + " ") * 18000),
+            ("slash_spam", "// " * 65000),
+            ("digest_spam", "Digest " * 28000),
+            ("ansi_spam", "\x1b[" * 90000),
+            ("brackets", "[" * 90000),
+            ("json_spam", '{"a":"b"},' * 20000),
+        ):
+            t0 = time.perf_counter()
+            predictor.sanitize_diagnostic(sample, max_len=None)
+            self.assertLess(time.perf_counter() - t0, 0.5, name)
 
 
 if __name__ == "__main__":
