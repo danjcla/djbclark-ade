@@ -333,7 +333,7 @@ class TestSafeIO:
         assert lib.refuse_live_home(real_store / "settings.json", home=home2) is not None
         assert lib.refuse_live_home(home2 / ".claude" / "settings.json", home=home2) is not None
 
-        # Invalid/unset HOME fails closed with a refusal message.
+        # Invalid/unset/oversized HOME fails closed with a refusal message.
         for bad_home in (
             None,
             "",
@@ -347,6 +347,8 @@ class TestSafeIO:
             f"{home}\x1b[31m",
             f"{home}\x85bad",
             f"{home}\u202ebad",
+            "/" + ("a" * 5000),
+            "/" + ("\u00e9" * 2049),
         ):
             env_patch = dict(os.environ)
             if bad_home is None:
@@ -357,6 +359,12 @@ class TestSafeIO:
                 reason = lib.refuse_live_home(tmp_path / "fixture.json")
                 assert reason is not None
                 assert "refusing to write" in reason
+
+        # Exact _MAX_HOME_LEN boundary accepted; +1 rejected.
+        max_ok_home = "/" + ("a" * (lib._MAX_HOME_LEN - 1))
+        assert lib._validate_home_str(max_ok_home) == Path(max_ok_home)
+        with pytest.raises(ValueError):
+            lib._validate_home_str("/" + ("a" * lib._MAX_HOME_LEN))
 
         # Unsafe paths fail closed; non-Path raises TypeError.
         assert lib.refuse_live_home(tmp_path / ".." / "out.json", home=home) is not None
@@ -577,11 +585,38 @@ class TestDiagnosticSanitizer:
         assert got == "errok"
         assert lib.sanitize_diagnostic(got) == got
 
+        # 8-bit C1 control string payloads (OSC, DCS, SOS, PM, APC) must be stripped cleanly.
+        c1_cases = [
+            ("a\x9d0;title\x07b", "ab"),
+            ("a\x9d0;title\x9cb", "ab"),
+            ("a\x9d0;title\x1b\\b", "ab"),
+            ("\x9d0;title\x07ok", "ok"),
+            ("a\x90payload\x9cb", "ab"),
+            ("a\x90payload\x1b\\b", "ab"),
+            ("\x90payload\x9cok", "ok"),
+            ("a\x98payload\x9cb", "ab"),
+            ("a\x9epayload\x9cb", "ab"),
+            ("a\x9fpayload\x9cb", "ab"),
+            ("a\x9d0;title", "a"),
+            ("a\x9fpayload", "a"),
+            ("a\x9d0;title\x1b[31mb", "ab"),
+        ]
+        for c1_raw, expected in c1_cases:
+            c1_got = lib.sanitize_diagnostic(c1_raw)
+            assert c1_got == expected, f"c1_raw={c1_raw!r} got={c1_got!r}"
+            assert lib.sanitize_diagnostic(c1_got) == expected
+
     def test_pem_zero_width_label_truncated_and_putty_ppk_and_der(self) -> None:
         b64_line = _join("MIIEvQIBADANBgkqhkiG", "9w0BAQEFAASCBKcwggSj", "AgEAAoIBAQC7")
+        short_sec = _join("s3cr3t", "Z9xQ7", "mK2p")
         pem_zero_label = _join(
             "-----BEGIN ", "PRIVATE", " KEY-----\n",
             b64_line, "\n",
+            "-----END ", "PRIVATE", " KEY-----",
+        )
+        pem_short_body = _join(
+            "-----BEGIN ", "PRIVATE", " KEY-----\n",
+            short_sec, "\n",
             "-----END ", "PRIVATE", " KEY-----",
         )
         pem_named = _join(
@@ -604,7 +639,56 @@ class TestDiagnosticSanitizer:
             b64_line, "\n",
             "Private-Lines: 1\n",
             b64_line, "\n",
-            "Private-MAC: 0123456789abcdef0123456789abcdef",
+            "Private-MAC: ", "0123456789abcdef", "0123456789abcdef",
+        )
+        putty_ppk_short = _join(
+            "PuTTY-", "User-", "Key-", "File-2: ssh-rsa\n",
+            "Encryption: none\n",
+            "Comment: demo\n",
+            "Public-Lines: 1\n",
+            "AAAA\n",
+            "Private-Lines: 1\n",
+            short_sec, "\n",
+            "Private-MAC: ", "deadbeef", "01234567",
+        )
+        putty_ppk_v3 = _join(
+            "PuTTY-", "User-", "Key-", "File-3: ssh-ed25519\n",
+            "Encryption: aes256-cbc\n",
+            "Comment: demo\n",
+            "Public-Lines: 1\n",
+            "AAAA\n",
+            "Key-Derivation: Argon2id\n",
+            "Argon2-Memory: 8192\n",
+            "Argon2-Passes: 13\n",
+            "Argon2-Parallelism: 1\n",
+            "Argon2-Salt: 00112233\n",
+            "Private-Lines: 1\n",
+            short_sec, "\n",
+            "Private-MAC: ", "deadbeef", "01234567",
+        )
+        putty_ppk_json = _join(
+            '{"k": "',
+            "PuTTY-", "User-", "Key-", "File-2: ssh-rsa\\n",
+            "Encryption: none\\n",
+            "Public-Lines: 1\\n",
+            "AAAA\\n",
+            "Private-Lines: 1\\n",
+            short_sec, "\\n",
+            "Private-MAC: ", "deadbeef",
+            '"}',
+        )
+        putty_ppk_trunc = _join(
+            "PuTTY-", "User-", "Key-", "File-2: ssh-rsa\n",
+            "Private-Lines: 1\n",
+            short_sec, "\n",
+            "after_line",
+        )
+        putty_ppk_partial = _join(
+            "err\n",
+            "Private-", "Lines: 1\n",
+            short_sec, "\n",
+            "Private-MAC: ", "deadbeef", "\n",
+            "after_line",
         )
         der_pkcs8 = _join("MIIEvQIBADANBgkqhkiG", "9w0BAQEFAASCBKcwggSjAgEAAoIBAQ==")
         der_ed25519 = _join("MC4CAQAwBQYDK2VwBCIE", "ICAgICAgICAgICAgICAgICAgICAgICAgICAg")
@@ -612,8 +696,12 @@ class TestDiagnosticSanitizer:
 
         for probe in (
             pem_zero_label,
+            pem_short_body,
             pem_named,
             putty_ppk,
+            putty_ppk_short,
+            putty_ppk_v3,
+            putty_ppk_json,
             der_pkcs8,
             der_ed25519,
             der_pem_b64,
@@ -622,20 +710,28 @@ class TestDiagnosticSanitizer:
         ):
             out = lib.sanitize_diagnostic(probe)
             assert b64_line not in out
+            assert short_sec not in out
             assert der_pkcs8 not in out
             assert der_ed25519 not in out
             assert "[REDACTED]" in out
             assert lib.sanitize_diagnostic(out) == out
 
-        out_trunc = lib.sanitize_diagnostic(pem_trunc)
-        assert b64_line not in out_trunc
-        assert "after_line" in out_trunc
-        assert lib.sanitize_diagnostic(out_trunc) == out_trunc
+        assert lib.sanitize_diagnostic(putty_ppk_json) == '{"k": "[REDACTED]"}'
+
+        for trunc_probe in (pem_trunc, putty_ppk_trunc, putty_ppk_partial):
+            out_trunc = lib.sanitize_diagnostic(trunc_probe)
+            assert b64_line not in out_trunc
+            assert short_sec not in out_trunc
+            assert "after_line" in out_trunc
+            assert lib.sanitize_diagnostic(out_trunc) == out_trunc
 
     def test_http_headers_auth_schemes_yaml_and_json_secrets(self) -> None:
         sec = _join("s3cr3t", "Val998877")
         bearer_kw = _join("Bear", "er ")
         basic_kw = _join("Bas", "ic ")
+        api_key_sp = _join("Api-", "Key ")
+        x_api_key_sp = _join("X-API-", "Key ")
+        apikey_sp = _join("Api", "Key ")
         cases = [
             (_join("Authorization: ", bearer_kw, sec), "Authorization: [REDACTED]"),
             (_join("Authorization: ", bearer_kw, sec, "\r\n\tcont_", sec, "\r\nX-Safe: ok"),
@@ -646,6 +742,12 @@ class TestDiagnosticSanitizer:
             (_join("Private-Token: ", sec), "Private-Token: [REDACTED]"),
             (_join("API-Key: ", sec), "API-Key: [REDACTED]"),
             (_join("API  Key: ", sec), "API  Key: [REDACTED]"),
+            (_join(api_key_sp, sec), _join(api_key_sp, "[REDACTED]")),
+            (_join(apikey_sp, sec), _join(apikey_sp, "[REDACTED]")),
+            (_join(x_api_key_sp, sec), _join(x_api_key_sp, "[REDACTED]")),
+            (_join(api_key_sp, '"', sec, '"'), _join(api_key_sp, '"[REDACTED]"')),
+            (_join(api_key_sp, "[REDACTED] ", sec), _join(api_key_sp, "[REDACTED]")),
+            (_join(x_api_key_sp, "[[REDACTED]] ", sec), _join(x_api_key_sp, "[REDACTED]")),
             (_join("curl -H \"Authorization: ", bearer_kw, sec, "\" https://example.com"),
              'curl -H "Authorization: [REDACTED]" https://example.com'),
             (_join('{"raw": "Authorization: ', bearer_kw, sec, '\\r\\nX-Goog-Api-Key: ', sec, '\\r\\nX-Safe: 1"}'),
@@ -674,29 +776,78 @@ class TestDiagnosticSanitizer:
     def test_uri_userinfo_params_smuggling_cli_flags_and_token_prefixes(self) -> None:
         sec = _join("t0k", "Secret42")
         bearer_kw = _join("Bear", "er ")
+        basic_kw = _join("Bas", "ic ")
         probes = [
             # URI userinfo variants (raw, user-only, slash-only-pw, at-slash-bare, 1x/2x pct, backslash, eq_dbl_slash, bare).
             (_join("https://alice:", sec, "@example.com/path"), "https://[REDACTED]@example.com/path"),
             (_join("https://", sec, "@example.com/path"), "https://[REDACTED]@example.com/path"),
             (_join("https://alice:/", sec, "@example.com/path"), "https://[REDACTED]@example.com/path"),
             (_join("https://alice", ":/", "@example.com/path"), "https://[REDACTED]@example.com/path"),
+            (_join("https:///", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+            (_join("https://://", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+            (_join("https://", sec, "/@example.com/a"), "https://[REDACTED]@example.com/a"),
+            (_join("https://alice/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+            (_join("https://alice%3A/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
             (_join("https://", sec, "@/path"), "https://[REDACTED]@/path"),
+            (_join("https://alice@/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+            (_join("https://alice%40/", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+            (_join("alice@/", sec, "@example.com"), "[REDACTED]@example.com"),
+            (_join("alice:/", sec, "@example.com"), "[REDACTED]@example.com"),
+            (_join(":/", sec, "@example.com"), "[REDACTED]@example.com"),
+            (_join("://", sec, "@example.com"), "[REDACTED]@example.com"),
+            (_join(":", sec, "@example.com"), "[REDACTED]@example.com"),
+            (_join("/", sec, "@example.com"), "[REDACTED]@example.com"),
+            (_join(sec, ":/@example.com"), "[REDACTED]@example.com"),
+            (_join(sec, "/@example.com"), "[REDACTED]@example.com"),
+            (_join("alice:pw/", sec, "@example.com"), "[REDACTED]@example.com"),
             (_join("https%3A%2F%2Falice%3A", sec, "%40example.com%2Fp"),
              "https%3A%2F%2F[REDACTED]%40example.com%2Fp"),
+            (_join("https%3A%2F%2Falice%3A%2F", sec, "%40example.com/a"),
+             "https%3A%2F%2F[REDACTED]%40example.com/a"),
+            (_join("https%3A%2F%2F%2F", sec, "%40example.com/a"),
+             "https%3A%2F%2F[REDACTED]%40example.com/a"),
+            (_join("https%3A%2F%2Falice%40%2F", sec, "%40example.com/a"),
+             "https%3A%2F%2F[REDACTED]%40example.com/a"),
             (_join("https%253A%252F%252Falice%253A", sec, "%2540example.com"),
              "https%253A%252F%252F[REDACTED]%2540example.com"),
             (_join("https:\\/\\/alice:", sec, "@example.com\\/p"),
              "https:\\/\\/[REDACTED]@example.com\\/p"),
             (_join("foo=//alice:", sec, "@example.com/p"), "foo=//[REDACTED]@example.com/p"),
             (_join("alice:", sec, "@db.example.com"), "[REDACTED]@db.example.com"),
-            # Smuggling probes.
+            # Smuggling probes (spaced, double-bracket, double-slash, encoded).
             (_join("https://[REDACTED]/", sec, "@example.com/p"), "https://[REDACTED]@example.com/p"),
             (_join("https://[REDACTED]%40", sec, "@example.com/p"), "https://[REDACTED]@example.com/p"),
+            (_join("https://[REDACTED] ", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+            (_join("https:// [REDACTED] ", sec, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+            (_join("https%3A%2F%2F%5BREDACTED%5D%2f", sec, "%40example.com/a"),
+             "https%3A%2F%2F[REDACTED]%40example.com/a"),
+            (_join("https%3A%2F%2F%5BREDACTED%5D%20", sec, "%40example.com/a"),
+             "https%3A%2F%2F[REDACTED]%40example.com/a"),
             (_join("https://", sec, "@[REDACTED]/p"), "https://[REDACTED]@[REDACTED]/p"),
             (_join("Authorization: ", bearer_kw, "[REDACTED] ", sec), "Authorization: [REDACTED]"),
             (_join(bearer_kw, "[REDACTED]", sec, " tail"), _join(bearer_kw, "[REDACTED] tail")),
+            (_join(bearer_kw, "[REDACTED] ", sec), _join(bearer_kw, "[REDACTED]")),
+            (_join(bearer_kw, "[REDACTED] ", sec, " failed"), _join(bearer_kw, "[REDACTED] failed")),
+            (_join(bearer_kw, "[[REDACTED]] ", sec), _join(bearer_kw, "[REDACTED]")),
+            (_join(basic_kw, "[REDACTED] ", sec), _join(basic_kw, "[REDACTED]")),
+            (_join("Digest ", "[REDACTED] ", sec), "Digest [REDACTED]"),
+            (_join("// ", "[REDACTED] ", sec), "//[REDACTED]"),
+            (_join("//", "[REDACTED] ", sec), "//[REDACTED]"),
+            (_join("https:// ", "[REDACTED] ", sec), "https://[REDACTED]"),
+            (_join("https://", "[REDACTED] ", sec), "https://[REDACTED]"),
+            (_join("tok", "en=// ", "[REDACTED] ", sec), "token=[REDACTED]"),
+            (_join("tok", "en=//", "[REDACTED] ", sec), "token=[REDACTED]"),
+            (_join("foo=// ", "[REDACTED] ", sec), "foo=//[REDACTED]"),
+            (_join("foo=//", "[REDACTED] ", sec), "foo=//[REDACTED]"),
+            (_join("tok", "en=[REDACTED] ", sec), "token=[REDACTED]"),
+            (_join("tok", "en=[[REDACTED]] ", sec), "token=[REDACTED]"),
+            (_join("https://example.com/a?tok", "en=[REDACTED] ", sec, "&page=2"),
+             "https://example.com/a?token=[REDACTED]&page=2"),
+            (_join("https%3A%2F%2Fexample.com%2Fa%3Ftok", "en%3D%5BREDACTED%5D%20", sec, "%26page%3D2"),
+             "https%3A%2F%2Fexample.com%2Fa%3Ftoken%3D[REDACTED]%26page%3D2"),
             ("token=[[REDACTED]]", "token=[REDACTED]"),
-            (_join("token=[[REDACTED]]", sec), "token=[REDACTED]"),
+            (_join("tok", "en=[[REDACTED]]", sec), "token=[REDACTED]"),
+            (_join("author", "ization=", bearer_kw, sec), "authorization=[REDACTED]"),
             # Query / matrix / fragment / bare params.
             (_join("https://example.com/a;jsessionid=", sec, "?key=", sec, "&otp=", sec, "&totp=", sec,
                    "&auth_code=", sec, "&hmac=", sec, "&x_goog_sig=", sec, "&code=", sec,
@@ -704,7 +855,19 @@ class TestDiagnosticSanitizer:
              "https://example.com/a;jsessionid=[REDACTED]?key=[REDACTED]&otp=[REDACTED]&totp=[REDACTED]"
              "&auth_code=[REDACTED]&hmac=[REDACTED]&x_goog_sig=[REDACTED]&code=[REDACTED]"
              "&authorization=[REDACTED]&next=[REDACTED]#access_token=[REDACTED]"),
-            # CLI flags.
+            # CLI flags + benign trailing URL preservation & idempotency.
+            (_join("cu", "rl ", "-u", " alice:", sec, " https://example.com"),
+             _join("cu", "rl ", "-u [REDACTED] https://example.com")),
+            (_join("cu", "rl ", "-u", "alice:", sec, " https://example.com"),
+             _join("cu", "rl ", "-u[REDACTED] https://example.com")),
+            (_join("cu", "rl ", "-U", " alice:", sec, " https://example.com"),
+             _join("cu", "rl ", "-U [REDACTED] https://example.com")),
+            (_join("cu", "rl ", "--oauth2-", "bearer=", sec, " https://example.com"),
+             _join("cu", "rl ", "--oauth2-bearer=[REDACTED] https://example.com")),
+            (_join("cu", "rl ", "--oauth2-", "bearer ", sec, " https://example.com"),
+             _join("cu", "rl ", "--oauth2-bearer [REDACTED] https://example.com")),
+            (_join("cu", "rl ", "--tok", "en [REDACTED] ", sec, " https://example.com"),
+             _join("cu", "rl ", "--token [REDACTED] https://example.com")),
             (_join("cu", "rl ", "-u", " alice:", sec, " -U p:", sec, " --tok", "en ", sec,
                    " --bear", "er=", sec, " --oauth2-", "bearer ", sec, " --api-", "key ", sec,
                    " --pass", "word ", sec, " --us", "er bob:", sec, " --proxy-", "user q:", sec),
@@ -744,12 +907,15 @@ class TestDiagnosticSanitizer:
             "https://example.com/@alice/post",
             "https://example.com:8443/@alice/post",
             "https://[REDACTED]@example.com/@alice/post",
+            "https://example.com/users/alice@example.com",
+            "https://intranet/@alice/post",
             "mailto:alice@example.com",
             "exit code=0 status=ok",
             "python -u script.py",
             "adb --user 0",
             _join("error using ", "Bear", "er [REDACTED] for call"),
             _join("got ", "Bas", "ic [REDACTED] failure"),
+            _join("tok", "en=[REDACTED] https://example.com"),
             "[REDACTED]",
         ]
         for s in benign:
@@ -759,26 +925,36 @@ class TestDiagnosticSanitizer:
 
     def test_adversarial_linear_timing_under_60ms_and_idempotent(self) -> None:
         basic_kw = _join("Bas", "ic ")
+        bearer_red = _join("Bear", "er [REDACTED] ")
+        tok_red = _join("tok", "en=[REDACTED] ")
         up_pair = _join("u", ":", "p", "@")
         probes: dict[str, str] = {
-            "50k_cli_u": _join("-u " * 16_700),
-            "100k_cli_u": _join("-u " * 33_400),
+            "50k_cli_u": _join("-u ", "-u ") * 8_350,
+            "100k_cli_u": _join("-u ", "-u ") * 16_700,
             "50k_basic": _join(basic_kw, "A" * 50_000),
             "100k_basic": _join(basic_kw, "A" * 100_000),
             "Basic*8k": basic_kw * 8_000,
             "50k_json_esc": _join('{"token": "', '\\"' * 25_000, '"}'),
-            "50k_query": _join("https://example.com/?", "ab=1&" * 10_000, "token=sec"),
+            "50k_query": _join("https://example.com/?", "ab=1&" * 10_000, "tok", "en=sec"),
+            "50k_colon": _join("a", ":") * 25_000,
             "enc_https_bare_at_50k": _join("https%3A%2F%2F" * 3_570, "@host"),
             "enc_https_bare_at_100k": _join("https%3A%2F%2F" * 7_140, "@host"),
             "enc_https_bare_at_red_50k": _join("https%3A%2F%2F[REDACTED]" * 2_080, "@host"),
             "enc2_https_bare_at_50k": _join("https%253A%252F%252F" * 2_770, "@host"),
+            "enc2_lower_50k": _join("https%253a%252f%252f", "a%2540" * 8_333, "example.com"),
             "https_ats_up_4k": _join("https://", up_pair * 4_000, "host"),
             "https_ats_up_8k": _join("https://", up_pair * 8_000, "host"),
             "http_ats_up_4k": _join("http://", up_pair * 4_000, "host"),
             "http_ats_up_8k": _join("http://", up_pair * 8_000, "host"),
+            "https_ats_sp_4k": _join("https://", "a@b ") * 4_000,
             "dbl_bracket_red": "[[REDACTED]]",
-            "eq_dbl_open_50k": _join("token=", "[[" * 25_000),
+            "eq_dbl_open_50k": _join("tok", "en=", "[[" * 25_000),
             "nested_uri_bomb": _join("https://" * 6_250, up_pair, "host"),
+            "c1_osc_50k": _join("\x9d" * 50_000, "\x1bX"),
+            "at_slash_50k": _join("@/" * 25_000, "example.com"),
+            "dbl_slash_50k": _join("// " * 16_000, "[REDACTED]"),
+            "tok_red_rep_50k": tok_red * 3_000,
+            "bearer_red_rep_50k": bearer_red * 3_000,
         }
         # Warm-up regex/code caches before measuring.
         lib.sanitize_diagnostic("warmup")
@@ -799,6 +975,7 @@ class TestDiagnosticSanitizer:
         assert lib.sanitize_diagnostic(probes["https_ats_up_8k"]) == "https://[REDACTED]@host"
         assert lib.sanitize_diagnostic(probes["http_ats_up_8k"]) == "http://[REDACTED]@host"
         assert lib.sanitize_diagnostic(probes["nested_uri_bomb"]).endswith("[REDACTED]@host")
+        assert lib.sanitize_diagnostic(probes["c1_osc_50k"]) == ""
 
 
 # ---- 4. End-to-end caller verification (Claude JSON & Codex TOML CLIs) --------------------
