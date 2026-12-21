@@ -1114,12 +1114,95 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         _join("to", "ken=///[REDACTED] [REDACTED] ", secret),
         _join("to", "ken=//[REDACTED]  //[REDACTED] ", secret),
         _join("to", "ken=[[REDACTED]][[REDACTED]] ", secret),
+        # Wave 3: age keys, relative Discord & slack-gov webhooks, OVH, headerless MAC-only PPK, Digest brackets
+        _join("AGE-", "SECRET-", "KEY-1", "Q" * 25),
+        _join("AGE-", "SECRET-", "KEY-1", "Q" * 43),
+        _join("AGE-", "SECRET-", "KEY-1", "Q" * 58),
+        _join("age-", "secret-", "key-1", "q" * 43),
+        _join("AAAA", secret, "\rPri", "vate-MAC: deadbeef"),
+        _join("AAAA", secret, "\nPri", "vate-MAC: deadbeef"),
+        _join("AAAA", secret, "\\rPri", "vate-MAC: deadbeef"),
+        _join("err: AAAA", secret, "\rPri", "vate-MAC: deadbeef"),
+        _join("AAAA", secret, "\nQw==\nPri", "vate-MAC: deadbeef"),
+        _join("[[Di", 'gest username="a", response="', secret, '"]]'),
+        _join("Di", 'gest [REDACTED], response="', secret, '"'),
+        _join("/api/web", "hooks/123456/", secret),
+        _join("/api/web", "hooks/1/", secret),
+        _join("/api/v9/web", "hooks/123456/", secret, "?wait=true"),
+        _join("/api/web", "hooks/123456/", secret, "/"),
+        _join("/api/web", "hooks/[REDACTED]/", secret),
+        _join("https://", "hooks.slack-gov.com/ser", "vices/T1/B2/", secret),
+        _join("https://", "hooks.slack-gov.com/ser", "vices/[REDACTED]/", secret),
+        _join("https://", "hooks.slack-gov.com/work", "flows/T1/B2/", secret),
+        _join("X-Ovh-", "Application: ", secret),
+        _join("X-Ovh-", "Consumer: ", secret),
+        _join("X-Ovh-", "Signature: $1$", secret),
+        _join("X-Ovh-", "Consumer ", secret),
+        _join("OVH_APPLI", "CATION_KEY=", secret),
+        _join("OVH_CONSU", "MER_KEY=", secret),
+        _join("export OVH_CONSU", 'MER_KEY="', secret, '"'),
+        _join("cmd --ovh-", "consumer ", secret),
+        # Wave 3: extra smuggled/bare/spaced userinfo, slashes, CLI flags, prose bearer
+        _join("https://", "[REDACTED]@ /", secret, "@example.com/a"),
+        _join("https://", "[REDACTED]@/ ", secret, "@example.com/a"),
+        _join("https://", "[REDACTED]@/", secret),
+        _join("https://", "[REDACTED]/ ", secret, "@example.com/a"),
+        _join("// [REDACTED]/", secret),
+        _join("https://", "[REDACTED]%2f", secret, "%40example.com/p"),
+        _join("https://", "[REDACTED]%2f ", secret, "%40example.com/p"),
+        _join("https://", "example.com/?to", "ken=%5BREDACTED%5D ", secret),
+        _join("https://", "alice:[REDACTED] ", secret, "@example.com/a"),
+        _join("https://", "alice:%5BREDACTED%5D%20", secret, "@example.com/a"),
+        _join("https://", "alice: [REDACTED] ", secret, "@example.com/a"),
+        _join("Be", "arer [REDACTED] (", secret, ")"),
+        _join("to", "ken [REDACTED] // ", secret),
+        _join("//=[REDACTED] ", secret),
+        _join("=//[REDACTED] [REDACTED] ", secret),
+        _join("user:/", secret, "@example.com"),
+        _join(":/", secret, "@example.com"),
+        _join("user::/", secret, "@example.com"),
+        _join("user:/ ", secret, "@example.com"),
+        _join("https://", "user:/", secret),
+        _join("https://", ":/", secret),
+        _join("https://", "/", secret),
+        _join("https://", "@/", secret),
+        _join("https%3A%2F%2F", "%40%2F", secret),
+        _join("@/", secret),
+        _join("user@/", secret),
+        _join("[REDACTED]@/", secret),
+        _join("[REDACTED]@:", secret),
+        _join("[REDACTED] @", secret),
+        _join("[REDACTED]@ ", secret),
+        _join("https://", "[REDACTED]@/", secret),
+        _join("https://", "[REDACTED]@:", secret),
+        _join("https://", "[REDACTED] @", secret),
+        _join("https://", "[REDACTED]@ ", secret),
+        _join("[REDACTED]@", secret, "@example.com/a"),
+        _join("https://", "[REDACTED]@", secret, "@example.com/a"),
+        _join("https:// ", secret, "@example.com/a"),
+        _join("https://\t", secret, "@example.com/a"),
+        _join("https://%20", secret, "@example.com/a"),
+        _join("https://", "alice: ", secret, "@example.com/a"),
+        _join("https://", "alice:%20", secret, "@example.com/a"),
+        _join("https://", "alice@ ", secret, "@example.com/a"),
+        _join("https://", "[REDACTED] @", secret, "@example.com/a"),
+        _join("https:// ", secret, " @example.com/a"),
+        _join("cu", "rl --oauth2-be", "arer //[REDACTED] ", secret),
+        _join("cu", "rl --oauth2-be", "arer=//[REDACTED] [REDACTED] ", secret),
+        _join("cu", "rl ", "-", "u alice :", secret),
+        _join("cu", "rl ", "-", "u alice: ", secret),
+        _join("cu", "rl ", "-", "u alice : ", secret),
+        _join("cu", "rl ", "-", "u : ", secret),
+        _join("cu", "rl ", "-", "u [REDACTED] :", secret),
+        _join("[cu", "rl ", "-", "u alice:", secret, "]"),
+        _join("the be", "arer ", secret, " arrived"),
     ]
     der_fragments = (
         "EvgIBADANBgkqhkiG9w0",
         "AwBQYDK2VwBCIEI",
         "fMA0GCSqGSIb3DQEBAQU",
     )
+    age_fragments = ("Q" * 16, "q" * 16)
     for sample in leak_samples:
         once = gh_cache.sanitize_diagnostic(sample)
         twice = gh_cache.sanitize_diagnostic(once)
@@ -1127,9 +1210,12 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         assert aws_key not in once, once
         for frag in der_fragments:
             assert frag not in once, once
+        for frag in age_fragments:
+            assert frag not in once, once
+        assert "[RE[REDACTED]" not in once, once
         assert once == twice, (once, twice)
 
-    # ISO-2022 charset designation sequences (e.g. \x1b)0, \x1b#8, \x1b$)0) stripped cleanly.
+    # ISO-2022 charset designation sequences and lone surrogates stripped cleanly.
     for ansi_in, ansi_exp in (
         ("\x1b(Bhello", "hello"),
         ("\x1b)0hello", "hello"),
@@ -1137,13 +1223,25 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         ("\x1b$)0hello", "hello"),
         ("\x1b%Ghello", "hello"),
         ("a\u202eb", "ab"),
+        ("a\ud800b\udfffc", "abc"),
+        ("\x1b[31m\ud800ok", "ok"),
     ):
         assert gh_cache.sanitize_diagnostic(ansi_in) == ansi_exp
+
+    # Exact Wave 3 formatting & bracket-preservation invariants.
+    assert gh_cache.sanitize_diagnostic(_join("https://", "[REDACTED]%2f", secret, "%40example.com/p")) == "https://[REDACTED]%40example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("[cu", "rl ", "-", "u alice:", secret, "]")) == _join("[cu", "rl ", "-", "u [REDACTED]]")
+    assert gh_cache.sanitize_diagnostic(_join("[/api/web", "hooks/123456/", secret, "]")) == "[/api/webhooks/[REDACTED]]"
+    assert gh_cache.sanitize_diagnostic(_join("[REDACTED]@", secret, "@example.com/a")) == "[REDACTED]@example.com/a"
+    assert gh_cache.sanitize_diagnostic(_join("the be", "arer ", secret, " arrived")) == "the bearer [REDACTED] arrived"
+    assert "wait=true" in gh_cache.sanitize_diagnostic(_join("/api/v9/web", "hooks/123456/", secret, "?wait=true"))
 
     # Curl URL preservation.
     for curl_sample in (
         _join("cu", "rl ", "-", "u ", "alice", ":", secret, " https://example.com/ok"),
         _join("cu", "rl ", "-", "U ", "alice", ":", secret, " https://example.com/ok"),
+        _join("cu", "rl ", "-", "u ", "alice :", secret, " https://example.com/ok"),
+        _join("cu", "rl ", "-", "U ", "alice: ", secret, " https://example.com/ok"),
         _join("cu", "rl ", "--oauth2-be", "arer ", secret, " https://example.com/ok"),
         _join("cu", "rl ", '-H "Author', "ization: Be", "arer ", secret, '" https://example.com/ok'),
         _join("cu", "rl ", '-H "X-Api-K', "ey: ", secret, '" https://example.com/ok'),
@@ -1159,6 +1257,9 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         "https://example.com/@alice/post",
         "https://example.com:8443/@alice/post",
         "https://example.com/?url=https%3A%2F%2Fexample.com%2F%40alice%2Fpost",
+        "https://[REDACTED]/path",
+        "https://[REDACTED]@example.com/path",
+        "file:///etc/passwd",
         "git@github.com:org/repo.git",
         "mailto:alice@example.com",
         "git push -u origin main",
@@ -1166,7 +1267,10 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         "Content-Type: application/json\nAccept: application/vnd.github+json",
         "failed to fetch repo: HTTP 404 Not Found",
         "Bearer authentication failed",
+        "Bearer [REDACTED] arrived",
+        "Bearer [REDACTED] (expired)",
         "the bearer of good news arrived",
+        "the token [REDACTED] is 42 items",
         "rate limit token bucket exhausted",
         "rate limit token quota exhausted",
         "rate limit token [REDACTED] exhausted",
@@ -1178,16 +1282,24 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
     # O(N) linear scaling sanity check.
     for probe in (
         lambda n: "https://" + "@" * (n - 8),
+        lambda n: "https://" + "@ " * (n // 2),
+        lambda n: "https://" + "a@" * (n // 10),
+        lambda n: "https://" + "%252f%2540" * (n // 10) + "example.com",
+        lambda n: "https%253A%252F%252F" + "%252f%2540" * (n // 20) + "x",
         lambda n: "https%3A%2F%2F" + "%40" * ((n - 14) // 3),
         lambda n: "https://" + "[" * (n - 8),
         lambda n: "https://" + "[REDACTED]/" * (n // 11),
+        lambda n: "https://a.example/?" + "a=1&" * (n // 4),
         lambda n: "a:b@" * (n // 4),
         lambda n: "a@/" * (n // 3),
         lambda n: "token=" + "[" * n,
         lambda n: "token:" + "[[" * (n // 2),
+        lambda n: "token=" + "[[" * (n // 2),
+        lambda n: "token=[" * (n // 7),
         lambda n: r'{\"a\": \"b\", ' * (n // 13),
         lambda n: "Digest " + "a=b," * (n // 4),
         lambda n: "url=https://a/?x=1%20" * (n // 21),
+        lambda n: "curl " + "-u " * (n // 3),
         lambda n: _join("PuTTY-User-Key-", "File-2: ssh-rsa\nPublic-Lines: 999999\n") + "a\n" * (n // 2),
     ):
         s50 = probe(50_000)
