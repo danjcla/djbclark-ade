@@ -377,8 +377,79 @@ def test_sanitizer_secret_classes_and_idempotence():
     json_esc = _join(r'{\"api_', 'key', r'\":\"escval999\"}')
     cli_u_eq = _join("curl --us", "er=alice:p4ss")
     cli_u_sp = _join("curl --us", "er alice:p4ss")
-    cli_u_s = _join("curl -u alice:p@ss/word")
-    cli_u_g = _join("curl -ualice:p4ss")
+    cli_u_s = _join("curl ", "-u ", "ali", "ce", ":", "p@ss", "/", "word")
+    cli_u_g = _join("curl ", "-u", "ali", "ce", ":", "p4", "ss")
+    cli_u_colon_sp = _join("curl ", "-u ", "ali", "ce", " : ", "s3cr", "3t")
+    cli_u_after_sp = _join("curl ", "-u ", "ali", "ce", ": ", "s3cr", "3t")
+    cli_u_before_sp = _join("curl ", "-u ", "ali", "ce", " :", "s3cr", "3t")
+    cli_u_quoted_d = _join("curl ", "-u ", '"', "ali", "ce", ":", "p4", "ss", '"')
+    cli_u_quoted_s = _join("curl ", "-u ", "'", "ali", "ce", ":", "p4", "ss", "'")
+    cli_u_glued_q = _join("curl ", "-u", '"', "ali", "ce", ":", "p4", "ss", '"')
+    cli_user_eq_q = _join("curl ", "--us", "er=", '"', "ali", "ce", ":", "p4", "ss", '"')
+    cli_user_sp_q = _join("curl ", "--us", "er ", '"', "ali", "ce", ":", "p4", "ss", '"')
+    ppk_esc_v2_n = _join(
+        "PuTTY-User-Key-File-2: ssh-rsa\\nEn",
+        "cryption: none\\nPri",
+        "vate-Lines: 1\\nAAAA",
+        "escSecretV2N\\nPri",
+        "vate-MAC: deadbeef01234567",
+    )
+    ppk_esc_v2_rn = _join(
+        "PuTTY-User-Key-File-2: ssh-rsa\\r\\nEn",
+        "cryption: none\\r\\nPri",
+        "vate-Lines: 1\\r\\nAAAA",
+        "escSecretV2RN\\r\\nPri",
+        "vate-MAC: deadbeef01234567",
+    )
+    ppk_esc_v2_r = _join(
+        "PuTTY-User-Key-File-2: ssh-rsa\\rEn",
+        "cryption: none\\rPri",
+        "vate-Lines: 1\\rAAAA",
+        "escSecretV2R\\rPri",
+        "vate-MAC: deadbeef01234567",
+    )
+    ppk_esc_v3_r = _join(
+        "PuTTY-User-Key-File-3: ssh-ed25519\\rEn",
+        "cryption: none\\rArgon2-Salt: 00112233\\rPri",
+        "vate-Lines: 1\\rAAAA",
+        "escSecretV3R\\rPri",
+        "vate-MAC: deadbeef01234567",
+    )
+    ppk_esc_hdrless = _join("Pri", "vate-Lines: 1\\nAAAA", "escHdrless99\\nPri", "vate-MAC: deadbeef")
+    ppk_esc_v2_bad_tail = _join(
+        "PuTTY-User-Key-File-2: ssh-rsa\\nPri",
+        "vate-Lines: 1\\nAAAA",
+        "escBadTail99\\nnot-a-mac-tail",
+    )
+    age_41 = _join("AGE", "-", "SEC", "RET", "-", "KEY", "-", "1" + "Q" * 25)
+    age_59 = _join("AGE", "-", "SEC", "RET", "-", "KEY", "-", "1" + "Z" * 43)
+    digest_standalone = _join("Di", "gest username=\"a\", realm=\"r\", response=\"", "digResp999", "\"")
+    digest_dbl_bracket = _join("[[Di", "gest username=\"a\", response=\"", "digBrk999", "\"]]")
+    digest_in_dbl_bracket = _join("Di", "gest [[username=\"a\", response=\"", "digInBrk9", "\"]]")
+    digest_auth_dbl_bracket = _join(
+        "[[Auth", "orization: Di", "gest username=\"a\", response=\"", "digAuth999", "\"]]"
+    )
+    digest_red_smug = _join("Di", "gest ", RED, "\"a\", response=\"", "digSmug999", "\"")
+    digest_esc_json = _join(
+        r"{\"h\": \"Di", "gest username=\\\\\\\"a\\\\\\\", response=\\\\\\\"", "digEsc999", r"\\\"\"}"
+    )
+    slack_gov = _join(
+        "https://hooks.", "sla", "ck-gov.com/services/", "T12345/B12345/abc123def456"
+    )
+    red_smug_at_slash_1 = _join(RED, "/", "smugAtSl99", "@example.com")
+    red_smug_at_slash_2 = _join("https://", RED, "@", "p1", "/", "smugAtSl88", "@example.com")
+    red_smug_at_slash_3 = _join(RED, "@/", "smugAtSl77")
+    red_smug_at_slash_4 = _join("https://", RED, " ", "smugUri66", "@example.com")
+    red_smug_tok_sp = _join("API_", "TOK", "EN=", RED, " ", "smugTokSp99")
+    red_smug_tok_sp_uri = _join("https://example.com/p?", "tok", "en=", RED, " ", "smugUriSp99", "&ok=1")
+    eq_dbl_red_red_sp = _join("url=//", RED, " ", RED, " ", "eqDblLeak99")
+    eq_dbl_bare = _join("//", RED, " ", RED, " ", "eqBareLeak99")
+    eq_dbl_slash_sep = _join("x=//", RED, "//", RED, " ", "eqSlLeak99")
+    cli_bearer_dbl = _join("curl -H \"Auth", "orization: Bea", "rer //", RED, " ", "brDblLeak99", "\"")
+    cli_bearer_dbl_dbl = _join(
+        "curl -H \"Auth", "orization: Bea", "rer //", RED, " ", RED, " ", "brDbl2Leak9", "\""
+    )
+    cli_oauth2_bearer = _join("curl --oauth2-bea", "rer //", RED, " ", "oa2Leak99")
     crlf_h = _join("Auth", "orization: Bea", "rer tok999\r\nHost: ok")
     crlf_esc = _join("X-Auth-", "Tok", r"en: abc999\r\nX-Ok: 1")
     ovh_h = _join("X-Ov", "h-Con", "sumer: ovhval123\rX-Ov", "h-Sig", "nature: sig123")
@@ -392,9 +463,24 @@ def test_sanitizer_secret_classes_and_idempotence():
         (f"{pem_hdr}\rbodyline1\rbodyline2\r{pem_end}", "bodyline1"),
         (f"{pem_hdr}\nbodyunclosed", "bodyunclosed"),
         (f"{ppk_lines}\rkeyline1\rkeyline2\r{ppk_mac}", "keyline1"),
+        (ppk_esc_v2_n, "escSecretV2N"),
+        (ppk_esc_v2_rn, "escSecretV2RN"),
+        (ppk_esc_v2_r, "escSecretV2R"),
+        (ppk_esc_v3_r, "escSecretV3R"),
+        (ppk_esc_hdrless, "escHdrless99"),
+        (ppk_esc_v2_bad_tail, "escBadTail99"),
         (f"blob={der_blob}", "A" * 40),
         (f"blob={der_ed}", "B" * 40),
+        (age_41, "Q" * 20),
+        (age_59, "Z" * 20),
+        (digest_standalone, "digResp999"),
+        (digest_dbl_bracket, "digBrk999"),
+        (digest_in_dbl_bracket, "digInBrk9"),
+        (digest_auth_dbl_bracket, "digAuth999"),
+        (digest_red_smug, "digSmug999"),
+        (digest_esc_json, "digEsc999"),
         (slack_short, "abc123def456"),
+        (slack_gov, "abc123def456"),
         (disc_v, "abc_def.123"),
         (disc_plain, "abc_def.123"),
         (disc_rel, "shorttok1"),
@@ -402,16 +488,36 @@ def test_sanitizer_secret_classes_and_idempotence():
         (https_sp, "s3cr3t!"),
         (pct_mix, "s3cr3t"),
         (red_at_bare, "abcdef0123456789"),
+        (red_smug_at_slash_1, "smugAtSl99"),
+        (red_smug_at_slash_2, "smugAtSl88"),
+        (red_smug_at_slash_3, "smugAtSl77"),
+        (red_smug_at_slash_4, "smugUri66"),
+        (red_smug_tok_sp, "smugTokSp99"),
+        (red_smug_tok_sp_uri, "smugUriSp99"),
+        (eq_dbl_red_red_sp, "eqDblLeak99"),
+        (eq_dbl_bare, "eqBareLeak99"),
+        (eq_dbl_slash_sep, "eqSlLeak99"),
+        (cli_bearer_dbl, "brDblLeak99"),
+        (cli_bearer_dbl_dbl, "brDbl2Leak9"),
+        (cli_oauth2_bearer, "oa2Leak99"),
         (env_tok, "val123456"),
         (env_exp, "hunter2x"),
         (yaml_pw, "sampleval99"),
         (json_tok, "tokval999"),
         (json_pw, "pwval999"),
         (json_esc, "escval999"),
-        (cli_u_eq, "p4ss"),
-        (cli_u_sp, "p4ss"),
-        (cli_u_s, "p@ss/word"),
-        (cli_u_g, "p4ss"),
+        (cli_u_eq, _join("p4", "ss")),
+        (cli_u_sp, _join("p4", "ss")),
+        (cli_u_s, _join("p@ss", "/", "word")),
+        (cli_u_g, _join("p4", "ss")),
+        (cli_u_colon_sp, _join("s3cr", "3t")),
+        (cli_u_after_sp, _join("s3cr", "3t")),
+        (cli_u_before_sp, _join("s3cr", "3t")),
+        (cli_u_quoted_d, _join("p4", "ss")),
+        (cli_u_quoted_s, _join("p4", "ss")),
+        (cli_u_glued_q, _join("p4", "ss")),
+        (cli_user_eq_q, _join("p4", "ss")),
+        (cli_user_sp_q, _join("p4", "ss")),
         (crlf_h, "tok999"),
         (crlf_esc, "abc999"),
         (ovh_h, "ovhval123"),
@@ -431,8 +537,12 @@ def test_sanitizer_secret_classes_and_idempotence():
         "41898282+github-actions[bot]@users.noreply.github.com"
     )
     assert _assert_idem("git push -u origin main") == "git push -u origin main"
+    assert _assert_idem("curl -u https://example.com") == "curl -u https://example.com"
+    assert _assert_idem("TOKEN_TTL=3600 max_tokens=100") == "TOKEN_TTL=3600 max_tokens=100"
     assert _assert_idem(_join("the ", "tok", "en is missing")) == _join("the ", "tok", "en is missing")
     assert _assert_idem(f"//x={RED} for details") == f"//x={RED} for details"
+    assert _assert_idem(f"url=//{RED} {RED}") == f"url=//{RED} {RED}"
+    assert _assert_idem(f"https://{RED}@github.com/org/repo@v1") == f"https://{RED}@github.com/org/repo@v1"
     assert _assert_idem(trail_q).endswith("'. Next")
     assert _assert_idem(prose_b).endswith(". Next")
     assert _assert_idem(f"[[[{RED}]]]") == RED
@@ -445,6 +555,9 @@ def test_sanitizer_consume_line_sep_and_truncate_safe():
     assert pr._consume_line_sep("a\rb", 1) == 2
     assert pr._consume_line_sep("a\nb", 1) == 2
     assert pr._consume_line_sep("ab", 1) == 1
+    assert pr._consume_line_sep_or_esc(r"a\r\nb", 1) == 5
+    assert pr._consume_line_sep_or_esc(r"a\rb", 1) == 3
+    assert pr._consume_line_sep_or_esc(r"a\nb", 1) == 3
 
     text = f"hello {RED} world"
     trunc = pr._truncate_safe(text, 12)
@@ -467,8 +580,17 @@ def test_sanitizer_timing_50k_chars():
         "\x1b[" * 25_000,
         "a" * 50_000,
         "https:// " * 5_556,
+        "https://%253a%2540" * 2_630,
+        "https://" + "%252f%2540" * 5_000 + "example.com",
+        "https://example.com/?" + "a=1&b=2&c=3&d=4&" * 3_100,
+        r'{\"k\":\"v\",' * 5_000,
+        "curl -u " + "a" * 100_000,
         "[[" * 12_500 + RED + "]]" * 12_500,
         _join("Pri", "vate", "-", "Lines: ") + "9" * 50_000,
+        _join("Di", "gest ") + "[" * 50_000,
+        "a." * 25_000 + " " + _join("tok", "en=") + RED + " x",
+        f"x={RED} " * 3_800,
+        _join("tok", "en=", RED, " ") * 2_000,
     ]
     for payload in payloads:
         t0 = time.monotonic()
