@@ -1199,3 +1199,177 @@ class TestSanitizerAndRegexPerformance:
         assert time.perf_counter() - t0 < 0.1
         assert mf.matches("*.*.*.*", ["1." * 130 + "x"]) == []
 
+
+class TestWave2Hardening:
+    def test_idempotency_and_git_ssh_and_benign_preservation(self):
+        preserved = [
+            "git@github.com:org/repo.git",
+            "[git@github.com:org/repo.git]",
+            "contact user@example.com for help",
+            "mailto:user@example.com",
+            "https://api.example.com/v1/items?page=2&limit=50",
+            "https://example.com:8080/@alice",
+            "https://example.com:8080/posts/@alice",
+            "https://example.com/@alice/bio",
+            "http status error_code=404 exit_code=1",
+            "--provider codex/gpt-6.2-astra --thinking high --effort high",
+            "--token --verbose",
+            "fooAuthorization: keep_val_1",
+        ]
+        for msg in preserved:
+            o1 = mf._sanitize_diag(msg)
+            assert o1 == msg, f"over-redacted {msg!r} -> {o1!r}"
+            assert mf._sanitize_diag(o1) == o1
+
+        already_redacted = [
+            "https://[REDACTED]@api.example.com/v1",
+            "next=//[REDACTED]@example.com/v1",
+            "token=[REDACTED]",
+            "token=[REDACTED]&ok=1",
+            "token=[[REDACTED]]",
+            "[[Authorization: [REDACTED]]]",
+            "[[token=[REDACTED]]]",
+            "[REDACTED]@example.com/api",
+            "https%3A%2F%2F[REDACTED]%40example.com%2Fapi",
+            "https%253A%252F%252F[REDACTED]%2540example.com%252Fapi",
+            'token="[REDACTED]"&ok=1',
+            'Authorization: "[REDACTED]", "ok": 1',
+            r'{\"Authorization\":\"[REDACTED]\",\"ok\":1}',
+            "--token [REDACTED]",
+            "token=[REDACTED_PEM]",
+            "token=[REDACTED], ok=1",
+            _join("Authorization: Bea", "rer [REDACTED], ok=1"),
+        ]
+        for raw in already_redacted:
+            o1 = mf._sanitize_diag(raw)
+            o2 = mf._sanitize_diag(o1)
+            assert o1 == o2, f"not idempotent: {raw!r} -> {o1!r} -> {o2!r}"
+            assert "[REDACTED][REDACTED]" not in o1
+            assert "token=[REDACTED]]" not in o1 or raw.startswith("[[")
+
+    def test_wave2_sanitizer_leaks_closed_and_idempotent(self):
+        cases = [
+            (_join("https://", "alice:", "/", "@example.com/api"), "alice:/"),
+            (_join("https://", ":", "/", "@example.com/api"), ":/@"),
+            (_join("https://", "alice:", "pa/ss", "@example.com/api"), "pa/ss"),
+            (_join("https://", "alice:", "123/456", "@example.com/api"), "123/456"),
+            (_join("https%3A%2F%2F", "alice%3A", "sec_pct1", "%40example.com%2Fapi"), "sec_pct1"),
+            (_join("https%253A%252F%252F", "alice%253A", "sec_pct2", "%2540example.com%252Fapi"), "sec_pct2"),
+            ("?code=oauth_sec_99&state=ok", "oauth_sec_99"),
+            (_join("?next=https%3A%2F%2F", "alice%3A", "sec_np1", "%40example.com%2Fcb"), "sec_np1"),
+            (_join("?next=https%253A%252F%252F", "alice%253A", "sec_np2", "%2540example.com%252Fcb"), "sec_np2"),
+            ("?next=https%3A%2F%2Fexample.com%2Fcb%3Fcode%3Dsec_np1c%26a%3D1", "sec_np1c"),
+            ("?next=https%253A%252F%252Fexample.com%252Fcb%253Fcode%253Dsec_np2c%2526a%253D1", "sec_np2c"),
+            (_join("foo%3A", "token%3D", "sec_bq1"), "sec_bq1"),
+            (_join("foo+", "token%3D", "sec_bq2"), "sec_bq2"),
+            (_join("foo%2C", "token%3D", "sec_bq3"), "sec_bq3"),
+            (_join("foo%3F", "pass%3D", "sec_bq4"), "sec_bq4"),
+            (_join("foo%3D1%26", "code%3D", "sec_bq5"), "sec_bq5"),
+            (_join("x", "ai-", "1234567890", "abcdef"), "1234567890abcdef"),
+            (_join("gl", "pat-", "1234567890", "abcdef"), "1234567890abcdef"),
+            (_join("h", "f_", "1234567890", "abcdef"), "1234567890abcdef"),
+            (_join("np", "m_", "1234567890", "abcdef"), "1234567890abcdef"),
+            (_join("MTAw", "MTIzNDU2Nzg5MDEyMzQ1Njc4", ".", "AbCdEf", ".", "1234567890abcdefghij1234567"), "1234567890abcdefghij1234567"),
+            (_join("https://discord.com/", "api/webhooks/", "123456789012345678/", "AbCdEfGhIjKlMnOpQr"), "AbCdEfGhIjKlMnOpQr"),
+            (_join("sk_", "live_", "1234567890", "abcdef"), "1234567890abcdef"),
+            ("token=[[sec_db1]]", "sec_db1"),
+            ("token=[[sec_db2]]tail_db2", "tail_db2"),
+            ("token=[[REDACTED]]tail_s1", "tail_s1"),
+            ("token=[[REDACTED]][REDACTED]tail_s2", "tail_s2"),
+            ("token=[REDACTED]tail_s3", "tail_s3"),
+            ("token=[REDACTED]]tail_s4", "tail_s4"),
+            (_join("Bea", "rer [REDACTED]tail_ba1"), "tail_ba1"),
+            (_join("Bea", "rer [REDACTED]]tail_ba2"), "tail_ba2"),
+            ('Authorization: "[REDACTED]"tail_aq1', "tail_aq1"),
+            ('Authorization: "[REDACTED]""tail_aq2"', "tail_aq2"),
+            (_join('Authorization: \\"[REDACTED]\\"', "tail_aq3"), "tail_aq3"),
+            ("token=//[REDACTED]tail_ds1", "tail_ds1"),
+            ("next=//[REDACTED]tail_ds2@example.com/p", "tail_ds2"),
+            ("//[REDACTED] tail_dsp1@example.com/p", "tail_dsp1"),
+            ("//[REDACTED] tail_dsp2@example.com", "tail_dsp2"),
+            ("https://[REDACTED] tail_dsp3@example.com", "tail_dsp3"),
+            (_join("https://[REDACTED]/", "alice:", "pw_smug@example.com/p"), "pw_smug"),
+            (_join("--tok", "en ", "cli_sec_123"), "cli_sec_123"),
+            (_join("--api-", "key ", "cli_sec_456"), "cli_sec_456"),
+            (_join("--tok", "en [REDACTED]", "cli_smug_1"), "cli_smug_1"),
+            (_join("Authorization: Bea", "rer\n  fold_sec_789"), "fold_sec_789"),
+            (_join("Authorization: Bea", "rer\r\n\tfold_sec_crlf"), "fold_sec_crlf"),
+            (_join("Bea", "rer\n  fold_sec_000"), "fold_sec_000"),
+            (_join("Authorization:\n  Bea", "rer fold_hdr_sec"), "fold_hdr_sec"),
+        ]
+        for raw, secret in cases:
+            o1 = mf._sanitize_diag(raw)
+            o2 = mf._sanitize_diag(o1)
+            assert secret not in o1, f"leaked {secret!r} in {o1!r} from {raw!r}"
+            assert "REDACTED" in o1, f"missing REDACTED marker for {raw!r} -> {o1!r}"
+            assert o1 == o2, f"not idempotent for {raw!r}: {o1!r} -> {o2!r}"
+
+    def test_parent_dir_fsync_errno_allowlist(self, tmp_path, monkeypatch):
+        import errno
+        import os
+        real_fsync = os.fsync
+        path = tmp_path / "state.json"
+        for err in (errno.EIO, errno.ENOSPC, errno.EACCES):
+            calls: list[int] = []
+
+            def fail_dir(fd, _err=err, _calls=calls):
+                _calls.append(fd)
+                if len(_calls) == 2:
+                    raise OSError(_err, os.strerror(_err))
+                return real_fsync(fd)
+
+            monkeypatch.setattr(mf.os, "fsync", fail_dir)
+            with pytest.raises(OSError) as exc:
+                mf._write_atomic_bytes(path, b"{}")
+            assert exc.value.errno == err
+
+        for err in (
+            errno.EINVAL,
+            errno.EROFS,
+            getattr(errno, "ENOTSUP", errno.EINVAL),
+            getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+            errno.EBADF,
+        ):
+            calls = []
+
+            def ignore_dir(fd, _err=err, _calls=calls):
+                _calls.append(fd)
+                if len(_calls) == 2:
+                    raise OSError(_err, os.strerror(_err))
+                return real_fsync(fd)
+
+            monkeypatch.setattr(mf.os, "fsync", ignore_dir)
+            mf._write_atomic_bytes(path, b"{}")
+
+    def test_parse_state_text_rejects_lone_surrogates_and_keeps_valid_pair(self, tmp_path):
+        for bad_json in (
+            r'{"codex:f-*":{"id":"f-1","x":"\uD800"}}',
+            r'{"codex:f-*":{"id":"\uDFFF"}}',
+            r'{"\uD800":{"id":"f-1"}}',
+            '{"codex:f-*":{"id":"f-1","x":"\ud800"}}',
+            r'{"codex:f-*":{"id":"f-1","arr":["\uDC00"]}}',
+        ):
+            with pytest.raises(ValueError, match="surrogate"):
+                mf._parse_state_text(bad_json)
+        p = tmp_path / "surrogate.json"
+        p.write_text(r'{"codex:f-*":{"id":"f-1","x":"\uD800"}}', encoding="utf-8")
+        assert mf.load_state(p) == {}
+        assert mf._parse_state_text(r'{"codex:f-*":{"id":"f-1","ok":"\uD83D\uDE00"}}') == {
+            "codex:f-*": {"id": "f-1", "ok": "\U0001f600"},
+        }
+
+    @pytest.mark.parametrize("name,factory", [
+        ("50k_eq", lambda: "a=" * 25000),
+        ("https_a_at_50k", lambda: "https://a@" * 5000),
+        ("enc_https_bare_at_50k", lambda: "https%3A%2F%2F%40" * 2941),
+        ("50k_rbrackets", lambda: "token=" + "]" * 50000),
+        ("50k_red_rbrackets", lambda: "Authorization: [REDACTED]" + "]" * 50000),
+        ("50k_cli_flags", lambda: _join("--tok", "en ") * 6250),
+    ])
+    def test_wave2_sanitizer_50k_under_100ms(self, name, factory):
+        import time
+        payload = factory()
+        t0 = time.perf_counter()
+        _ = mf._sanitize_diag(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"{name} took {elapsed:.3f}s (>= 0.1s)"
