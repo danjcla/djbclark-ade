@@ -28,6 +28,7 @@ from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -36,6 +37,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any, Callable, Mapping
+from urllib.parse import unquote
 
 ENV_CACHE_DIR = "ADE_GH_CACHE_DIR"
 ENV_ALLOW_LOW_QUOTA = "ADE_GH_ALLOW_LOW_QUOTA"
@@ -49,11 +51,29 @@ MAX_CACHE_FILE_BYTES = 4 * 1024 * 1024
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_HOSTS_YML_BYTES = 64 * 1024
 MAX_ETAG_LEN = 256
+MAX_JSON_DEPTH = 64
+MAX_JSON_NODES = 100_000
+MAX_TIMEOUT_S = 300.0
+MAX_PATH_LEN = 4096
+MAX_HEADER_COUNT = 32
+MAX_HEADER_LEN = 4096
+MAX_HTTP_CHAINS = 16
+MAX_HTTP_HEADERS = 256
+MAX_DIAG_PRE_SANITIZE_CHARS = 65_536
+MAX_DIAG_CHARS = 300
+MAX_INT_STR_LEN = 20
+LOCK_TIMEOUT_S = 5.0
+LOCK_POLL_INTERVAL_S = 0.02
+MAX_PPK_SKIP_LINES = 2048
+MAX_NESTED_URL_DEPTH = 2
 
 _HTTP_STATUS_RE = re.compile(r"^HTTP/\d(?:\.\d)?\s+(\d{3})(?:\s[^\r\n]*)?\r?$", re.IGNORECASE)
 _ETAG_SAFE_RE = re.compile(r"^[\x21-\x7e]{1,256}$")
 _LOGIN_SAFE_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$")
-_HOST_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]{1,253}$")
+_HOST_SAFE_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][!#$%&'*+\-.^_`|~0-9A-Za-z]*$")
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GLOBAL_VALUE_FLAGS = frozenset({"-R", "--repo", "--hostname"})
 _API_VALUE_FLAGS = frozenset({
@@ -65,6 +85,214 @@ _API_VALUE_FLAGS = frozenset({
     "--cache",
     "-X", "--method",
 })
+
+# Diagnostic sanitizer compiled patterns (strictly linear-time, disjoint character classes).
+_ANSI_STR_RE = re.compile(
+    r"(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x1b\\|\x9c|$)"
+)
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]?")
+_ANSI_ESC_RE = re.compile(r"\x1b[ -/]*[@-~]")
+_CTRL_FORMAT_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]+"
+)
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_C1_STR_START_CHARS = ("\x1b", "\x90", "\x98", "\x9d", "\x9e", "\x9f")
+
+_PEM_BEGIN_RE = re.compile(r"-{4,5}\s*BEGIN\s+[A-Z0-9][A-Z0-9 _-]{0,63}\s*-{4,5}")
+_PEM_END_RE = re.compile(r"-{4,5}\s*END\s+[A-Z0-9][A-Z0-9 _-]{0,63}\s*-{4,5}")
+_PEM_HEADER_LINE_RE = re.compile(r"^(?:Proc-Type|DEK-Info|Comment|Version|Subject):\s*.*$", re.IGNORECASE)
+_PEM_BODY_LINE_RE = re.compile(r"^[A-Za-z0-9+/=_-]{1,}$")
+
+_PPK_START_RE = re.compile(r"PuTTY-User-Key-File-\d+:", re.IGNORECASE)
+_PPK_LINES_RE = re.compile(r"(?:Public|Private)-Lines:[ \t]*(\d{1,12})", re.IGNORECASE)
+_PPK_END_RE = re.compile(r"^(?:Private-MAC|Private-Hash):", re.IGNORECASE)
+_PPK_STANDALONE_KV_RE = re.compile(r"((?:Private-MAC|Private-Hash|Argon2-Salt):[ \t]*)([^\s\"'<>]+)", re.IGNORECASE)
+_PPK_HEADER_LINE_RE = re.compile(
+    r"^(?:Encryption|Comment|Key-Derivation|Argon2-(?:Memory|Passes|Parallelism|Salt)):",
+    re.IGNORECASE,
+)
+
+_DISCORD_WEBHOOK_RE = re.compile(
+    r"(?i)(https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api(?:/v\d{1,3})?/webhooks/)"
+    r"(?!\[REDACTED\](?=$|[\s\"'<>?#&]))[^\s\"'<>?#&/]+(?:/[^\s\"'<>?#&/]+)?"
+)
+_SLACK_WEBHOOK_RE = re.compile(
+    r"(?i)(https?://hooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/)"
+    r"(?!\[REDACTED\](?=$|[\s\"'<>?#&]))[^\s\"'<>?#&]+"
+)
+
+_SECRET_HEADER_NAMES = (
+    r"proxy-authorization|authorization|set-cookie|cookie|"
+    r"x-goog-api-key|x-api-key|x-api-token|x-auth-token|x-access-token|"
+    r"x-github-token|x-gitlab-token|private-token|api-key|apikey|"
+    r"x-csrf-token|x-xsrf-token|x-session-token|x-secret-key|x-secret|"
+    r"ocp-apim-subscription-key|dd-api-key|xi-api-key|anthropic-api-key|"
+    r"openai-api-key|x-amz-security-token"
+)
+_NOCOLON_API_HEADER_NAMES = (
+    r"x-goog-api-key|x-api-key|x-api-token|x-auth-token|private-token|api-key|apikey"
+)
+
+_HDR_DQ_NAME_RE = re.compile(
+    rf'(?i)("(?:{_SECRET_HEADER_NAMES})"\s*:\s*")((?:\\[^\n]|[^"\\\n])*)"'
+)
+_HDR_SQ_NAME_RE = re.compile(
+    rf"(?i)('(?:{_SECRET_HEADER_NAMES})'\s*:\s*')((?:\\[^\n]|[^'\\\n])*)'"
+)
+_HDR_IN_DQ_RE = re.compile(
+    rf'(?i)("(?:{_SECRET_HEADER_NAMES})[ \t]*:[ \t]*)((?:\\[^\n]|[^"\\\n])*)"'
+)
+_HDR_IN_SQ_RE = re.compile(
+    rf"(?i)('(?:{_SECRET_HEADER_NAMES})[ \t]*:[ \t]*)((?:\\[^\n]|[^'\\\n])*)'"
+)
+_HDR_UNQUOTED_RE = re.compile(
+    rf"(?im)(?<![A-Za-z0-9_-])((?:{_SECRET_HEADER_NAMES})[ \t]*:[ \t]*)([^\n]*)"
+)
+_NOCOLON_DQ_RE = re.compile(
+    rf'(?i)("(?:{_NOCOLON_API_HEADER_NAMES})[ \t]+)((?:\\[^\n]|[^"\\\n])*)"'
+)
+_NOCOLON_SQ_RE = re.compile(
+    rf"(?i)('(?:{_NOCOLON_API_HEADER_NAMES})[ \t]+)((?:\\[^\n]|[^'\\\n])*)'"
+)
+_NOCOLON_UNQUOTED_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_-])((?:{_NOCOLON_API_HEADER_NAMES})[ \t]+)"
+    r"(?:(?:\[+REDACTED\]+[ \t]+)+([^\s\"';,}]+)|(?!\[+REDACTED\]+(?=$|[\s\"';,}]))([^\s\"';,}]+))"
+)
+
+_CLI_SECRET_LONG_FLAGS = (
+    r"--(?:api-key|apikey|api-secret|api-token|access-token|refresh-token|id-token|"
+    r"auth-token|github-token|gh-token|gitlab-token|oauth2-bearer|bearer|token|"
+    r"password|passwd|passphrase|client-secret|secret|private-key|proxy-user|"
+    r"authorization|auth|user)"
+)
+_CLI_LONG_FLAG_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_-])({_CLI_SECRET_LONG_FLAGS})(=(?:[ \t]*//?[ \t]*)?|[ \t]+)"
+    r"(?:(?:\[+REDACTED\]+[ \t]+)+)?"
+    r"(?!https?://)"
+    r'("(?:\\[^\n]|[^"\\\n])*"|\'(?:\\[^\n]|[^\'\\\n])*\'|[^\s"\'<>]+)'
+)
+_CLI_U_ATTACHED_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(-[uU])(?!https?://)([^\s\"'<>]*:[^\s\"'<>]*)"
+)
+_CLI_U_COLON_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(-[uU])([ \t]+)(?:(?:\[+REDACTED\]+[ \t]+)+)?"
+    r"(?!https?://)"
+    r'("(?:\\[^\n]|[^"\\\n])*:[^"\\\n]*"|\'(?:\\[^\n]|[^\'\\\n])*:[^\'\\\n]*\'|[^\s"\'<>]*:[^\s"\'<>]*)'
+)
+_CURL_CMD_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])curl(?=[ \t])")
+_CURL_U_VAL_RE = re.compile(
+    r'(?:(?:\[+REDACTED\]+[ \t]+)+)?(?!-|https?://)("(?:\\[^\n]|[^"\\\n])*"|\'(?:\\[^\n]|[^\'\\\n])*\'|[^\s"\'<>]+)'
+)
+
+_DIGEST_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(Digest)([ \t]+)(?:\[+REDACTED\]+[ \t]+)*"
+    r"(?:[A-Za-z0-9_-]+=(?:\"(?:\\[^\n]|[^\"\\\n])*\"|[^\s,\"';\n]+)(?:[ \t]*,[ \t]*|(?=$|[\s\"';\n])))+"
+)
+_AWS4_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(AWS4-HMAC-SHA256)([ \t]+)(?:\[+REDACTED\]+[ \t]+)*"
+    r"(?:(?:Credential|SignedHeaders|Signature)=[^\s,\"';\n]+(?:[ \t]*,[ \t]*|(?=$|[\s\"';\n])))+"
+)
+_AUTH_SCHEME_SMUGGLED_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(bearer|basic|token)([ \t]+)(?:\[+REDACTED\]+[ \t]*)+([^\s\"'<>;,\]}\[()]+)"
+)
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(bearer|basic|token)([ \t]+)(?!\[REDACTED\](?=$|[\s\"'<>;,\]}]))([^\s\"'<>;,\]}]+)"
+)
+_AUTH_PROSE_STOPWORDS = frozenset({
+    "is", "was", "are", "not", "no", "expired", "invalid", "missing", "required",
+    "failed", "denied", "revoked", "rejected", "auth", "authentication",
+    "authorization", "header", "scheme", "credential", "credentials", "error",
+    "found", "provided", "empty", "format", "type", "with", "for", "from", "and",
+    "or", "the", "a", "an", "to", "in", "on", "of", "by", "at", "must", "should",
+})
+
+_URI_SCHEME_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]{0,31}(://|%3a%2f%2f|%253a%252f%252f)")
+_PLAIN_URI_USERINFO_RE = re.compile(
+    r"(?i)([a-z][a-z0-9+.-]{0,31}://)((?:[ \t]*\[+REDACTED\]+[ \t]+)*[^\s\"'<>?#&;/]*(?::/+)?)(?=@)"
+)
+_PLAIN_BARE_USERINFO_RE = re.compile(
+    r"(?<![^\s\"'<>()\[\]{};,?#&=])([^\s\"'<>()\[\]{};,?#&=/]*(?::/+)?)@"
+)
+_AT_MARKER_RE = re.compile(r"@|%40|%2540", re.IGNORECASE)
+_SPACE_REDACTED_PREFIX_RE = re.compile(
+    r"(?i)(?:(?:[ \t]|%20|%2520)*(?:\[+|(?:%5b|%255b)+)REDACTED(?:\]+|(?:%5d|%255d)+)(?:[ \t]|%20|%2520)+)+"
+)
+_ENC_URL_INTERESTING_RE = re.compile(r"(?i)%(?:2[56fF]|3[abdfABDF]|40|5[bdBD]|6[1-9a-fA-F]|7[0-9a-fA-F])")
+_BARE_STOP_BEFORE_AT = frozenset(
+    " \t\r\n\"'<>()[]{};,?#&="
+)
+
+_NESTED_URL_KEYS = (
+    r"redirect_uri|redirect_url|callback_url|return_url|return_to|"
+    r"redirect|destination|continue|callback|location|target|return|"
+    r"href|next|goto|dest|uri|url|link|ref|src"
+)
+_NESTED_URL_PARAM_RE = re.compile(
+    rf"(?i)(^|[^A-Za-z0-9_-]|%3[Ff]|%26|%3[Bb]|%253[Ff]|%2526|%253[Bb])"
+    rf"({_NESTED_URL_KEYS})(=)([^\s\"'<>&#;]+)"
+)
+
+_SECRET_PARAM_NAMES = (
+    r"secret_access_key|client_secret|client-secret|webhook_secret|webhook-secret|"
+    r"signing_secret|signing-secret|app_secret|app-secret|secret_key|secret-key|"
+    r"access_token|access-token|refresh_token|refresh-token|session_token|session-token|"
+    r"auth_token|auth-token|id_token|id-token|x-amz-security-token|x-amz-signature|"
+    r"x-amz-credential|x-goog-signature|x-goog-credential|x-goog-api-key|x_goog_api_key|"
+    r"goog_api_key|x-api-key|x_api_key|api_key|api-key|apikey|access_key|access-key|"
+    r"auth_key|auth-key|private_key|private-key|ssh_key|signing_key|master_key|"
+    r"encryption_key|subscription_key|license_key|app_key|client_key|session_id|"
+    r"sessionid|authorization|credential|credentials|passphrase|password|passwd|"
+    r"bearer|secret|token|auth|pwd|signature|sig"
+)
+_SECRET_PARAM_RAW_RE = re.compile(
+    rf"(?i)(^|[^A-Za-z0-9_-]|%3[Ff]|%26|%3[Bb]|%253[Ff]|%2526|%253[Bb])"
+    rf"({_SECRET_PARAM_NAMES})(=)[ \t]*(?://?[ \t]*)?"
+    r"(?:(?:\[+REDACTED\]+[ \t]*)+)?"
+    r"([^\s\"'<>&#;]*)"
+)
+_SECRET_PARAM_ENC1_RE = re.compile(
+    rf"(?i)(^|[^A-Za-z0-9_-]|%3[Ff]|%26|%3[Bb]|%253[Ff]|%2526|%253[Bb])"
+    rf"({_SECRET_PARAM_NAMES})(%3[Dd])"
+    r"(?:(?:%2[Ff]|%20|%5[Bb]+REDACTED%5[Dd]+|\[+REDACTED\]+)+)?"
+    r"((?:(?!%26|%3[Bb]|%23|%20|%22|%27|%2526|%253[Bb]|%2523)[^\s\"'<>&#;])*)"
+)
+_SECRET_PARAM_ENC2_RE = re.compile(
+    rf"(?i)(^|[^A-Za-z0-9_-]|%3[Ff]|%26|%3[Bb]|%253[Ff]|%2526|%253[Bb])"
+    rf"({_SECRET_PARAM_NAMES})(%253[Dd])"
+    r"(?:(?:%252[Ff]|%2520|%255[Bb]+REDACTED%255[Dd]+|\[+REDACTED\]+)+)?"
+    r"((?:(?!%2526|%253[Bb]|%2523|%2520|%2522|%2527|%26|%3[Bb]|%23)[^\s\"'<>&#;])*)"
+)
+_JSON_SECRET_DQ_RE = re.compile(
+    rf'(?i)("(?:{_SECRET_PARAM_NAMES})"[ \t]*:[ \t]*")((?:\\[^\n]|[^"\\\n])*)"'
+)
+_JSON_SECRET_SQ_RE = re.compile(
+    rf"(?i)('(?:{_SECRET_PARAM_NAMES})'[ \t]*:[ \t]*')((?:\\[^\n]|[^'\\\n])*)'"
+)
+
+_SMUGGLED_SLASH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(//)([ \t]*)(?:\[+REDACTED\]+[ \t]*)+([^\s\"'<>;,\]}/?#%@]+)"
+)
+
+_TOKEN_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"gh[pousr]_[A-Za-z0-9_]{8,}|"
+    r"github_pat_[A-Za-z0-9_]{8,}|"
+    r"sk-(?:proj-|ant-|svcacct-|admin-)?[A-Za-z0-9_-]{8,}|"
+    r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{8,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{8,}|"
+    r"xapp-[A-Za-z0-9-]{8,}|"
+    r"AIza[A-Za-z0-9_-]{12,}|"
+    r"(?:AKIA|ASIA|AROA|AIDA|AGPA|ANPA|ANVA|AIPA)[0-9A-Z]{16}|"
+    r"glpat-[A-Za-z0-9_-]{8,}|"
+    r"npm_[A-Za-z0-9]{8,}|"
+    r"pypi-[A-Za-z0-9_-]{12,}|"
+    r"hf_[A-Za-z0-9]{8,}|"
+    r"sbp_[A-Za-z0-9]{12,}|"
+    r"dop_v1_[a-f0-9]{16,}|"
+    r"ya29\.[A-Za-z0-9_-]{12,}|"
+    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}"
+    r")"
+)
 
 GhRawRunner = Callable[[list[str]], tuple[int, str, str]]
 
@@ -87,8 +315,8 @@ class RestGetError(GhCacheError):
     def __init__(self, returncode: int, status: int | None, detail: str) -> None:
         self.returncode = returncode
         self.status = status
-        self.detail = detail
-        super().__init__(detail)
+        self.detail = sanitize_diagnostic(detail)
+        super().__init__(self.detail)
 
 
 @dataclass(frozen=True)
@@ -109,76 +337,779 @@ class RestGetResult:
     etag: str = ""
 
 
+def _has_ctrl_or_nul(value: str) -> bool:
+    return any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in value)
+
+
+def _is_finite_real(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+
+def _check_owner(st: os.stat_result) -> bool:
+    return not hasattr(os, "getuid") or st.st_uid == os.getuid()
+
+
+def _validate_timeout(timeout: float) -> float:
+    if not _is_finite_real(timeout) or timeout <= 0 or timeout > MAX_TIMEOUT_S:
+        raise GhCacheError(f"invalid timeout: {timeout!r} (must be finite in (0, {MAX_TIMEOUT_S:g}])")
+    return float(timeout)
+
+
+def _validate_gh_bin(gh_bin: str) -> str:
+    if (
+        not isinstance(gh_bin, str)
+        or not gh_bin
+        or len(gh_bin) > MAX_PATH_LEN
+        or _has_ctrl_or_nul(gh_bin)
+        or gh_bin != gh_bin.strip()
+        or gh_bin.startswith("-")
+    ):
+        raise GhCacheError("invalid gh binary path")
+    return gh_bin
+
+
+def _validate_env(env: Mapping[str, str] | None) -> dict[str, str] | None:
+    if env is None:
+        return None
+    if not isinstance(env, Mapping):
+        raise GhCacheError("env must be a mapping")
+    out: dict[str, str] = {}
+    for k, v in env.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise GhCacheError("env keys and values must be strings")
+        if not k or "=" in k or _has_ctrl_or_nul(k) or "\x00" in v:
+            raise GhCacheError("invalid env entry")
+        out[k] = v
+    return out
+
+
+def _validate_path_str(raw: str, label: str) -> Path:
+    if not isinstance(raw, str) or not raw or len(raw) > MAX_PATH_LEN or _has_ctrl_or_nul(raw):
+        raise GhCacheError(f"invalid {label}")
+    return Path(raw).expanduser()
+
+
+def _strip_ansi_and_controls(text: str) -> str:
+    s = text.replace("\r\n", "\n").replace("\r", "\n")
+    if any(ch in s for ch in _C1_STR_START_CHARS):
+        s = _ANSI_STR_RE.sub("", s)
+    if "\x1b" in s or "\x9b" in s:
+        s = _ANSI_CSI_RE.sub("", s)
+        s = _ANSI_ESC_RE.sub("", s)
+    return _CTRL_FORMAT_RE.sub("", s)
+
+
+def _redact_pem_and_ppk(text: str) -> str:
+    if "BEGIN" not in text:
+        low_text = text.lower()
+        if "putty-user-key-file-" not in low_text and "lines:" not in low_text and "private-" not in low_text and "argon2-salt:" not in low_text:
+            return text
+    lines = text.split("\n")
+    out: list[str] = []
+    in_pem = False
+    ppk_state: str | None = None
+    ppk_skip = 0
+
+    for line in lines:
+        if in_pem:
+            end_m = _PEM_END_RE.search(line)
+            if end_m:
+                in_pem = False
+                tail = line[end_m.end():].strip()
+                if tail:
+                    out.append(tail)
+                continue
+            if _PEM_HEADER_LINE_RE.match(line) or not line.strip() or _PEM_BODY_LINE_RE.match(line.strip()):
+                continue
+            in_pem = False
+
+        if ppk_state in ("public_body", "private_body"):
+            if line and (line[0] in "Pp-" or "BEGIN" in line):
+                if _PPK_END_RE.match(line):
+                    ppk_state = None
+                    ppk_skip = 0
+                    continue
+                if _PPK_LINES_RE.match(line) or _PPK_START_RE.search(line) or _PEM_BEGIN_RE.search(line):
+                    ppk_state = None
+                    ppk_skip = 0
+                else:
+                    ppk_skip -= 1
+                    if ppk_skip <= 0:
+                        ppk_state = "header"
+                    continue
+            else:
+                ppk_skip -= 1
+                if ppk_skip <= 0:
+                    ppk_state = "header"
+                continue
+
+        if ppk_state == "header":
+            if _PPK_END_RE.match(line):
+                ppk_state = None
+                continue
+            lm = _PPK_LINES_RE.match(line)
+            if lm:
+                ppk_skip = min(int(lm.group(1)), MAX_PPK_SKIP_LINES)
+                ppk_state = "private_body" if line.lower().startswith("private-") else "public_body"
+                if ppk_skip <= 0:
+                    ppk_state = "header"
+                continue
+            if _PPK_HEADER_LINE_RE.match(line):
+                continue
+            ppk_state = None
+
+        beg_m = _PEM_BEGIN_RE.search(line)
+        if beg_m:
+            prefix = line[:beg_m.start()]
+            end_m = _PEM_END_RE.search(line, beg_m.end())
+            if end_m:
+                out.append(f"{prefix}[REDACTED]{line[end_m.end():]}")
+            else:
+                out.append(f"{prefix}[REDACTED]")
+                in_pem = True
+            continue
+
+        ppk_m = _PPK_START_RE.search(line)
+        if ppk_m:
+            out.append(f"{line[:ppk_m.start()]}[REDACTED]")
+            ppk_state = "header"
+            ppk_skip = 0
+            continue
+
+        lm = _PPK_LINES_RE.search(line)
+        if lm:
+            out.append(f"{line[:lm.start()]}[REDACTED]")
+            ppk_skip = min(int(lm.group(1)), MAX_PPK_SKIP_LINES)
+            if ppk_skip > 0:
+                ppk_state = "private_body" if lm.group(0).lower().startswith("private-") else "public_body"
+            continue
+
+        if _PPK_STANDALONE_KV_RE.search(line):
+            line = _PPK_STANDALONE_KV_RE.sub(r"\1[REDACTED]", line)
+        out.append(line)
+
+    return "\n".join(out)
+
+
+def _match_encoded_slash(text: str, pos: int, enc_level: int) -> int:
+    low = text[pos:pos + 5].lower()
+    if enc_level == 0:
+        if pos < len(text) and text[pos] == "/":
+            return 1
+        if low.startswith("%2f"):
+            return 3
+        if low == "%252f":
+            return 5
+        return 0
+    if enc_level == 1:
+        if low.startswith("%2f"):
+            return 3
+        if pos < len(text) and text[pos] == "/":
+            return 1
+        return 0
+    if low == "%252f":
+        return 5
+    return 0
+
+
+def _match_encoded_colon(text: str, pos: int, enc_level: int) -> int:
+    low = text[pos:pos + 5].lower()
+    if pos < len(text) and text[pos] == ":" and enc_level == 0:
+        return 1
+    if enc_level <= 1 and low.startswith("%3a"):
+        return 3
+    if low == "%253a":
+        return 5
+    return 0
+
+
+def _match_encoded_at(text: str, pos: int, enc_level: int) -> int:
+    if pos < len(text) and text[pos] == "@" and enc_level == 0:
+        return 1
+    low = text[pos:pos + 5].lower()
+    if enc_level <= 1 and low.startswith("%40"):
+        return 3
+    if low == "%2540":
+        return 5
+    return 0
+
+
+def _match_auth_stop(text: str, pos: int, enc_level: int) -> bool:
+    ch = text[pos]
+    if ch in " \t\r\n\"'<>?#&;":
+        return True
+    if ch == "/":
+        return True
+    if ch == "%":
+        low = text[pos:pos + 5].lower()
+        if enc_level == 0 and low.startswith(("%2f", "%3f", "%23", "%26", "%3b", "%20")):
+            return True
+        if enc_level == 1 and low.startswith(("%2f", "%3f", "%23", "%26", "%3b", "%20", "%22", "%27")):
+            return True
+        if enc_level == 2 and low in ("%252f", "%253f", "%2523", "%2526", "%253b", "%2520", "%2522", "%2527"):
+            return True
+        if enc_level == 0 and low in ("%252f", "%253f", "%2523", "%2526"):
+            return True
+    return False
+
+
+def _redact_uri_userinfo(text: str) -> str:
+    has_pct = "%" in text
+    if not has_pct:
+        if "://" not in text or "@" not in text:
+            return text
+        return _PLAIN_URI_USERINFO_RE.sub(r"\1[REDACTED]", text)
+    if "://" not in text:
+        low_text = text.lower()
+        if "%3a%2f%2f" not in low_text and "%253a%252f%252f" not in low_text:
+            return text
+    elif "@" not in text:
+        low_text = text.lower()
+        if "%40" not in low_text and "%2540" not in low_text:
+            return text
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    for m in _URI_SCHEME_RE.finditer(text):
+        start = m.end()
+        if start < pos:
+            continue
+        sep = m.group(1).lower()
+        enc_level = 0 if sep == "://" else (1 if sep == "%3a%2f%2f" else 2)
+        scan = start
+        sp_m = _SPACE_REDACTED_PREFIX_RE.match(text, scan)
+        if sp_m:
+            scan = sp_m.end()
+        last_at = -1
+        while scan < n:
+            at_len = _match_encoded_at(text, scan, enc_level)
+            if at_len:
+                last_at = scan
+                scan += at_len
+                continue
+            col_len = _match_encoded_colon(text, scan, enc_level)
+            if col_len:
+                # Allow slash-only password syntax (`:/+@` and encoded variants) without matching `host:port/@alice`.
+                j = scan + col_len
+                slash_count = 0
+                while j < n:
+                    sl_len = _match_encoded_slash(text, j, enc_level)
+                    if not sl_len:
+                        break
+                    slash_count += 1
+                    j += sl_len
+                if slash_count > 0 and j < n:
+                    at2_len = _match_encoded_at(text, j, enc_level)
+                    if at2_len:
+                        last_at = j
+                        scan = j + at2_len
+                        continue
+                scan += col_len
+                continue
+            if _match_auth_stop(text, scan, enc_level):
+                break
+            scan += 1
+        if last_at >= start:
+            out.append(text[pos:start])
+            out.append("[REDACTED]")
+            pos = last_at
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _plain_bare_repl(m: re.Match[str]) -> str:
+    cand = m.group(1)
+    if not cand or cand == "[REDACTED]" or ":" not in cand:
+        return m.group(0)
+    low_cand = cand.lower()
+    if low_cand.startswith("mailto:") and cand.count(":") == 1:
+        return m.group(0)
+    if "://" in low_cand:
+        return m.group(0)
+    return "[REDACTED]@"
+
+
+def _redact_bare_userinfo(text: str) -> str:
+    has_pct = "%" in text
+    if not has_pct:
+        if "@" not in text or ":" not in text:
+            return text
+        return _PLAIN_BARE_USERINFO_RE.sub(_plain_bare_repl, text)
+    low_text = text.lower()
+    has_enc_at = "%40" in low_text or "%2540" in low_text
+    if "@" not in text and not has_enc_at:
+        return text
+    if not has_enc_at and "%2f" not in low_text and "%3a" not in low_text and "%253a" not in low_text and "%252f" not in low_text:
+        if ":" not in text:
+            return text
+        return _PLAIN_BARE_USERINFO_RE.sub(_plain_bare_repl, text)
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    for m in _AT_MARKER_RE.finditer(text):
+        at_pos = m.start()
+        if at_pos < pos:
+            continue
+        at_tok = m.group(0).lower()
+        enc_level = 0 if at_tok == "@" else (1 if at_tok == "%40" else 2)
+        # Walk backwards to start of candidate authority token (strictly bounded by `pos`).
+        left = at_pos
+        while left > pos:
+            ch = text[left - 1]
+            if ch in _BARE_STOP_BEFORE_AT:
+                break
+            if ch == "/":
+                # Permit slash-only pw immediately before `@`.
+                k = left - 1
+                while k > pos and text[k - 1] == "/":
+                    k -= 1
+                if k > pos and text[k - 1] == ":":
+                    left = k - 1
+                    continue
+                break
+            if left - 3 >= pos and text[left - 3:left].lower() in ("%2f", "%3f", "%23", "%26", "%3b", "%20"):
+                if text[left - 3:left].lower() == "%2f":
+                    k = left - 3
+                    while k - 3 >= pos and text[k - 3:k].lower() == "%2f":
+                        k -= 3
+                    if k - 3 >= pos and text[k - 3:k].lower() == "%3a":
+                        left = k - 3
+                        continue
+                break
+            if left - 5 >= pos and text[left - 5:left].lower() in ("%252f", "%253f", "%2523", "%2526", "%253b", "%2520"):
+                if text[left - 5:left].lower() == "%252f":
+                    k = left - 5
+                    while k - 5 >= pos and text[k - 5:k].lower() == "%252f":
+                        k -= 5
+                    if k - 5 >= pos and text[k - 5:k].lower() == "%253a":
+                        left = k - 5
+                        continue
+                break
+            left -= 1
+        # Extend forward across additional `@` signs inside the same authority token (e.g. `u:p@ss@host`).
+        last_at = at_pos
+        scan = m.end()
+        while scan < n:
+            if _match_auth_stop(text, scan, enc_level):
+                break
+            a_len = _match_encoded_at(text, scan, enc_level)
+            if a_len:
+                last_at = scan
+                scan += a_len
+                continue
+            scan += 1
+        cand = text[left:last_at]
+        if not cand or cand == "[REDACTED]":
+            continue
+        low_cand = cand.lower()
+        has_colon = (":" in cand) or ("%3a" in low_cand) or ("%253a" in low_cand)
+        if not has_colon:
+            continue
+        if low_cand.startswith("mailto:") and cand.count(":") == 1 and "%3a" not in low_cand and "%253a" not in low_cand:
+            continue
+        # Never touch `scheme://` (already processed) or bare `http:` / `https:`.
+        if "://" in low_cand:
+            continue
+        out.append(text[pos:left])
+        out.append("[REDACTED]")
+        pos = last_at
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _redact_curl_u_flags(text: str) -> str:
+    if "-u" not in text and "-U" not in text:
+        return text
+    if "curl" not in text.lower():
+        return text
+    lines = text.split("\n")
+    changed = False
+    for li, line in enumerate(lines):
+        if ("-u" not in line and "-U" not in line) or "curl" not in line.lower():
+            continue
+        m = _CURL_CMD_RE.search(line)
+        if not m:
+            continue
+        out: list[str] = []
+        pos = 0
+        i = m.end()
+        n = len(line)
+        line_changed = False
+        while i < n:
+            # Skip whitespace.
+            while i < n and line[i] in " \t":
+                i += 1
+            if i >= n:
+                break
+            if line[i] in ";|&":
+                m_next = _CURL_CMD_RE.search(line, i + 1)
+                if not m_next:
+                    break
+                i = m_next.end()
+                continue
+            if line[i] == '"' or line[i] == "'":
+                q = line[i]
+                i += 1
+                while i < n:
+                    if line[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if line[i] == q:
+                        i += 1
+                        break
+                    i += 1
+                continue
+            j = i
+            while j < n and line[j] not in " \t;|&\n":
+                j += 1
+            tok = line[i:j]
+            if tok == "--":
+                m_next = _CURL_CMD_RE.search(line, j)
+                if not m_next:
+                    break
+                i = m_next.end()
+                continue
+            if tok in ("-u", "-U"):
+                k = j
+                while k < n and line[k] in " \t":
+                    k += 1
+                vm = _CURL_U_VAL_RE.match(line, k)
+                if vm:
+                    raw_val = vm.group(1)
+                    if raw_val.startswith('"') and raw_val.endswith('"'):
+                        repl = '"[REDACTED]"'
+                    elif raw_val.startswith("'") and raw_val.endswith("'"):
+                        repl = "'[REDACTED]'"
+                    else:
+                        repl = "[REDACTED]"
+                    if line[k:vm.end()] != repl:
+                        out.append(line[pos:k])
+                        out.append(repl)
+                        pos = vm.end()
+                        line_changed = True
+                    i = vm.end()
+                    continue
+            i = j
+        if line_changed:
+            out.append(line[pos:])
+            lines[li] = "".join(out)
+            changed = True
+    return "\n".join(lines) if changed else text
+
+
+def _auth_scheme_repl(m: re.Match[str]) -> str:
+    scheme, sep, val = m.group(1), m.group(2), m.group(3)
+    if val.lower() in _AUTH_PROSE_STOPWORDS:
+        return m.group(0)
+    return f"{scheme}{sep}[REDACTED]"
+
+
+def _sanitize_single_line_passes(text: str, *, depth: int) -> str:
+    s = text
+    has_colon = ":" in s
+    if has_colon and "://" in s:
+        s = _DISCORD_WEBHOOK_RE.sub(r"\1[REDACTED]", s)
+        s = _SLACK_WEBHOOK_RE.sub(r"\1[REDACTED]", s)
+
+    low_s = s.lower()
+    # Headers (colon forms, then no-colon API-key forms).
+    if has_colon:
+        s = _HDR_DQ_NAME_RE.sub(r'\1[REDACTED]"', s)
+        s = _HDR_SQ_NAME_RE.sub(r"\1[REDACTED]'", s)
+        s = _HDR_IN_DQ_RE.sub(r'\1[REDACTED]"', s)
+        s = _HDR_IN_SQ_RE.sub(r"\1[REDACTED]'", s)
+        s = _HDR_UNQUOTED_RE.sub(r"\1[REDACTED]", s)
+    if "key" in low_s or "token" in low_s:
+        s = _NOCOLON_DQ_RE.sub(r'\1[REDACTED]"', s)
+        s = _NOCOLON_SQ_RE.sub(r"\1[REDACTED]'", s)
+        s = _NOCOLON_UNQUOTED_RE.sub(r"\1[REDACTED]", s)
+
+    # CLI secret flags (preserving trailing URLs after curl -u / -U / --oauth2-bearer).
+    if "--" in s:
+        def _cli_long_repl(m: re.Match[str]) -> str:
+            flag, sep, val = m.group(1), m.group(2), m.group(3)
+            if sep.startswith("="):
+                sep = "="
+            if val.startswith('"') and val.endswith('"'):
+                return f'{flag}{sep}"[REDACTED]"'
+            if val.startswith("'") and val.endswith("'"):
+                return f"{flag}{sep}'[REDACTED]'"
+            return f"{flag}{sep}[REDACTED]"
+
+        s = _CLI_LONG_FLAG_RE.sub(_cli_long_repl, s)
+    if "-u" in s or "-U" in s:
+        if has_colon:
+            s = _CLI_U_ATTACHED_RE.sub(r"\1[REDACTED]", s)
+            s = _CLI_U_COLON_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", s)
+        s = _redact_curl_u_flags(s)
+
+    # RFC 7616 Digest, AWS4, and Bearer/Basic/Token (smuggled tails first).
+    low_s = s.lower()
+    if "digest" in low_s and "=" in s:
+        s = _DIGEST_RE.sub(r"\1\2[REDACTED]", s)
+    if "aws4-hmac-sha256" in low_s and "=" in s:
+        s = _AWS4_RE.sub(r"\1\2[REDACTED]", s)
+    if "bearer" in low_s or "basic" in low_s or "token" in low_s:
+        if "REDACTED" in s:
+            s = _AUTH_SCHEME_SMUGGLED_RE.sub(r"\1\2[REDACTED]", s)
+        s = _AUTH_SCHEME_RE.sub(_auth_scheme_repl, s)
+
+    # URI userinfo (raw, 1x, 2x pct-encoded, bare @/, slash-only pw, spaced [REDACTED] <S>@host) & bare userinfo.
+    s = _redact_uri_userinfo(s)
+    s = _redact_bare_userinfo(s)
+
+    # Nested url=/redirect=/href= query values (bounded depth for 1x/2x pct-encoded inner queries).
+    if depth < MAX_NESTED_URL_DEPTH and "%" in s and "=" in s:
+        def _nested_repl(m: re.Match[str]) -> str:
+            pre, name, eq, val = m.group(1), m.group(2), m.group(3), m.group(4)
+            if not _ENC_URL_INTERESTING_RE.search(val):
+                return m.group(0)
+            decoded = unquote(val)
+            if decoded == val:
+                return m.group(0)
+            if ":" not in decoded and "?" not in decoded and "=" not in decoded and "@" not in decoded and "%" not in decoded:
+                return m.group(0)
+            cleaned = _sanitize_single_line_passes(decoded, depth=depth + 1)
+            if cleaned == decoded:
+                return m.group(0)
+            return f"{pre}{name}{eq}{cleaned}"
+
+        s = _NESTED_URL_PARAM_RE.sub(_nested_repl, s)
+
+    # Query/param secrets (raw, 1x, 2x) and JSON key/value secrets (never bare `key=val`).
+    if ":" in s:
+        s = _JSON_SECRET_DQ_RE.sub(r'\1[REDACTED]"', s)
+        s = _JSON_SECRET_SQ_RE.sub(r"\1[REDACTED]'", s)
+    if "=" in s:
+        s = _SECRET_PARAM_RAW_RE.sub(r"\1\2\3[REDACTED]", s)
+    if "%" in s:
+        low_pct = s.lower()
+        if "%3d" in low_pct:
+            s = _SECRET_PARAM_ENC1_RE.sub(r"\1\2\3[REDACTED]", s)
+        if "%253d" in low_pct:
+            s = _SECRET_PARAM_ENC2_RE.sub(r"\1\2\3[REDACTED]", s)
+
+    # Standalone smuggled `// [REDACTED] <S>` tails.
+    if "//" in s and "REDACTED" in s:
+        s = _SMUGGLED_SLASH_RE.sub(r"\1[REDACTED]", s)
+
+    # Known token prefixes (last-line defense).
+    if any(tok in s for tok in ("_", "-", "AIza", "AKIA", "ASIA", "AROA", "AIDA", "AGPA", "ANPA", "ANVA", "AIPA", "ya29.", "eyJ")):
+        s = _TOKEN_PREFIX_RE.sub("[REDACTED]", s)
+    return s
+
+
+def sanitize_diagnostic(text: str) -> str:
+    """Sanitize diagnostic/stderr/error text in O(N) time without leaking secrets or ANSI escapes."""
+    raw = text if isinstance(text, str) else str(text)
+    if not raw:
+        return ""
+    s = _strip_ansi_and_controls(raw)
+    s = _redact_pem_and_ppk(s)
+    return _sanitize_single_line_passes(s, depth=0)
+
+
+def _format_diag_detail(raw: str, fallback: str) -> str:
+    bounded = raw[:MAX_DIAG_PRE_SANITIZE_CHARS] if len(raw) > MAX_DIAG_PRE_SANITIZE_CHARS else raw
+    cleaned = sanitize_diagnostic(bounded).replace("\n", " ").replace("\t", " ").strip()
+    if not cleaned:
+        return sanitize_diagnostic(fallback)[:MAX_DIAG_CHARS]
+    return cleaned[:MAX_DIAG_CHARS]
+
+
 def resolve_cache_dir(
     cache_dir: Path | str | None = None,
     *,
     env: Mapping[str, str] | None = None,
 ) -> Path:
     if cache_dir is not None:
-        return Path(cache_dir).expanduser()
+        return _validate_path_str(str(cache_dir), "cache directory")
     src = os.environ if env is None else env
-    raw = (src.get(ENV_CACHE_DIR) or "").strip()
-    if raw:
-        return Path(raw).expanduser()
-    home = Path(src.get("HOME") or str(Path.home())).expanduser()
+    raw = src.get(ENV_CACHE_DIR) or ""
+    if raw and _has_ctrl_or_nul(raw):
+        raise GhCacheError(f"invalid {ENV_CACHE_DIR}")
+    raw_stripped = raw.strip()
+    if raw_stripped:
+        return _validate_path_str(raw_stripped, ENV_CACHE_DIR)
+    home_raw = src.get("HOME") or str(Path.home())
+    if _has_ctrl_or_nul(home_raw):
+        raise GhCacheError("invalid HOME directory")
+    home = Path(home_raw).expanduser()
     return home / ".local" / "state" / "djbclark-ade" / "gh-cache"
 
 
 def _resolve_host(host: str | None, env: Mapping[str, str]) -> str:
-    raw = (host if host is not None else (env.get("GH_HOST") or "github.com")).strip().lower()
+    raw_val = host if host is not None else (env.get("GH_HOST") or "github.com")
+    if not isinstance(raw_val, str) or _has_ctrl_or_nul(raw_val):
+        raise GhCacheError("invalid GitHub host")
+    raw = raw_val.strip().lower()
     if not raw:
         return "github.com"
-    if not _HOST_SAFE_RE.fullmatch(raw):
-        raise GhCacheError(f"invalid GitHub host: {raw!r}")
+    if len(raw) > 253 or not _HOST_SAFE_RE.fullmatch(raw):
+        raise GhCacheError(f"invalid GitHub host: {sanitize_diagnostic(raw)[:64]!r}")
     return raw
 
 
-def _ensure_safe_dir(path: Path, *, root: Path | None = None) -> bool:
-    """Create `path` (0700) and verify neither `root` nor any component from `root` to `path` is a symlink."""
+def _open_safe_dir_fd(path: Path, *, root: Path | None = None, create: bool = False) -> int | None:
+    """Open `path` as a non-symlink directory fd owned by the current user; optionally create (0700)."""
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if _has_ctrl_or_nul(str(path)) or (root is not None and _has_ctrl_or_nul(str(root))):
+        return None
+    use_dir_fd = os.open in os.supports_dir_fd
     try:
         if root is not None:
-            if root.is_symlink():
-                return False
-            # Verify every intermediate directory between root and path is not a symlink.
             try:
                 rel = path.relative_to(root)
             except ValueError:
                 rel = None
             if rel is not None:
-                cur = root
-                for part in rel.parts:
-                    cur = cur / part
-                    if cur.is_symlink():
-                        return False
+                if root.is_symlink():
+                    return None
+                if create and not root.exists():
+                    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    cur_fd = os.open(str(root), dir_flags)
+                except OSError:
+                    return None
+                try:
+                    st_root = os.fstat(cur_fd)
+                    if not stat.S_ISDIR(st_root.st_mode) or not _check_owner(st_root):
+                        os.close(cur_fd)
+                        return None
+                    if (st_root.st_mode & 0o777) != 0o700:
+                        try:
+                            os.fchmod(cur_fd, 0o700)
+                        except OSError:
+                            pass
+                    for idx, part in enumerate(rel.parts):
+                        if part in ("", ".", ".."):
+                            os.close(cur_fd)
+                            return None
+                        if use_dir_fd:
+                            if create:
+                                try:
+                                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                                except FileExistsError:
+                                    pass
+                            next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                        else:
+                            sub_path = root.joinpath(*rel.parts[: idx + 1])
+                            if sub_path.is_symlink():
+                                os.close(cur_fd)
+                                return None
+                            if create:
+                                sub_path.mkdir(exist_ok=True, mode=0o700)
+                            next_fd = os.open(str(sub_path), dir_flags)
+                        os.close(cur_fd)
+                        cur_fd = next_fd
+                        st_sub = os.fstat(cur_fd)
+                        if not stat.S_ISDIR(st_sub.st_mode) or not _check_owner(st_sub):
+                            os.close(cur_fd)
+                            return None
+                        if (st_sub.st_mode & 0o777) != 0o700:
+                            try:
+                                os.fchmod(cur_fd, 0o700)
+                            except OSError:
+                                pass
+                    return cur_fd
+                except OSError:
+                    try:
+                        os.close(cur_fd)
+                    except OSError:
+                        pass
+                    return None
+
         if path.is_symlink():
-            return False
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if root is not None:
-            st_root = os.lstat(root)
-            if not stat.S_ISDIR(st_root.st_mode) or stat.S_ISLNK(st_root.st_mode):
-                return False
-        st = os.lstat(path)
-        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
-            return False
+            return None
+        if create and not path.exists():
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(str(path), dir_flags)
         try:
-            os.chmod(path, 0o700)
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode) or not _check_owner(st):
+                os.close(fd)
+                return None
+            if (st.st_mode & 0o777) != 0o700:
+                try:
+                    os.fchmod(fd, 0o700)
+                except OSError:
+                    pass
+            return fd
         except OSError:
-            pass
-        return True
-    except OSError:
-        return False
-
-
-def _read_bytes_safe(path: Path, max_bytes: int) -> bytes | None:
-    """Read a regular non-symlink file with bounded size; return None on any error."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        fd = os.open(str(path), flags)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None
     except OSError:
         return None
+
+
+def _ensure_safe_dir(path: Path, *, root: Path | None = None) -> bool:
+    """Create `path` (0700) and verify neither `root` nor any component from `root` to `path` is a symlink."""
+    fd = _open_safe_dir_fd(path, root=root, create=True)
+    if fd is None:
+        return False
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return True
+
+
+def _read_bytes_safe(
+    path: Path,
+    max_bytes: int,
+    *,
+    root: Path | None = None,
+    require_single_link: bool = True,
+    check_owner: bool = False,
+) -> bytes | None:
+    """Read a regular non-symlink file with bounded size; return None on any error."""
+    if max_bytes < 0 or _has_ctrl_or_nul(str(path)):
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fd: int | None = None
+    try:
+        if root is not None and os.open in os.supports_dir_fd:
+            dir_fd = _open_safe_dir_fd(path.parent, root=root, create=False)
+            if dir_fd is None:
+                return None
+            fd = os.open(path.name, flags, dir_fd=dir_fd)
+        else:
+            if root is not None and (root.is_symlink() or path.parent.is_symlink()):
+                return None
+            fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        if require_single_link and st.st_nlink != 1:
+            return None
+        if check_owner and not _check_owner(st):
             return None
         chunks: list[bytes] = []
         total = 0
@@ -200,73 +1131,217 @@ def _read_bytes_safe(path: Path, max_bytes: int) -> bytes | None:
             pass
 
 
+def _check_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> bool:
+    """Monotonic O(N) JSON nesting-depth pre-check before calling `json.loads`."""
+    depth = 0
+    in_str = False
+    escape = False
+    for ch in text:
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{" or ch == "[":
+            depth += 1
+            if depth > max_depth:
+                return False
+        elif ch == "}" or ch == "]":
+            depth -= 1
+            if depth < 0:
+                return False
+    return not in_str and depth == 0
+
+
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"non-finite JSON constant rejected: {val}")
+
+
+def _validate_json_obj(obj: Any, max_nodes: int = MAX_JSON_NODES) -> bool:
+    """Iterative check rejecting lone surrogates, non-finite floats, and huge node counts."""
+    stack: list[Any] = [obj]
+    seen = 0
+    while stack:
+        cur = stack.pop()
+        seen += 1
+        if seen > max_nodes:
+            return False
+        if isinstance(cur, str):
+            if _LONE_SURROGATE_RE.search(cur):
+                return False
+        elif isinstance(cur, float):
+            if not math.isfinite(cur):
+                return False
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if not isinstance(k, str) or _LONE_SURROGATE_RE.search(k):
+                    return False
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return True
+
+
 def _read_json_safe(path: Path, max_bytes: int = MAX_CACHE_FILE_BYTES, *, root: Path | None = None) -> dict[str, Any] | None:
-    """Read a regular non-symlink JSON object with bounded size; return None on any error."""
-    if root is not None:
-        if root.is_symlink() or path.parent.is_symlink():
-            return None
-    raw = _read_bytes_safe(path, max_bytes)
+    """Read a regular non-symlink single-link JSON object with bounded size and depth; return None on error."""
+    raw = _read_bytes_safe(path, max_bytes, root=root, require_single_link=True, check_owner=True)
     if raw is None:
         return None
     try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
         return None
-    return obj if isinstance(obj, dict) else None
+    if not _check_json_depth(text, MAX_JSON_DEPTH):
+        return None
+    try:
+        obj = json.loads(text, parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(obj, dict) or not _validate_json_obj(obj):
+        return None
+    return obj
+
+
+def _is_safe_existing_target(name: str, *, dir_fd: int | None, full_path: Path) -> bool:
+    """Return True if target does not exist, or is an owned single-link regular non-symlink file."""
+    try:
+        st = os.lstat(name, dir_fd=dir_fd) if (dir_fd is not None and os.lstat in os.supports_dir_fd) else os.lstat(full_path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode) and st.st_nlink == 1 and _check_owner(st)
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any], *, root: Path | None = None) -> bool:
-    """Atomically write a 0600 JSON object beside `path`; fail-open returning False on I/O errors."""
-    if not _ensure_safe_dir(path.parent, root=root):
+    """Atomically write a 0600 JSON object beside `path` with fsync; fail-open returning False on errors."""
+    try:
+        data = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, RecursionError, OverflowError, UnicodeEncodeError):
         return False
-    if path.is_symlink():
-        return False
-    data = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     if len(data) > MAX_CACHE_FILE_BYTES:
         return False
+    dir_fd = _open_safe_dir_fd(path.parent, root=root, create=True)
+    if dir_fd is None:
+        return False
     tmp_name: str | None = None
+    fd_owned: int | None = None
     try:
+        if not _is_safe_existing_target(path.name, dir_fd=dir_fd, full_path=path):
+            return False
         fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(path.parent))
+        fd_owned = fd
+        st_tmp = os.fstat(fd)
+        if not stat.S_ISREG(st_tmp.st_mode) or st_tmp.st_nlink != 1 or not _check_owner(st_tmp):
+            return False
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as f:
-            os.chmod(f.fileno(), 0o600)
+            fd_owned = None
             f.write(data)
             f.flush()
-        os.replace(tmp_name, path)
+            os.fsync(f.fileno())
+        if not _is_safe_existing_target(path.name, dir_fd=dir_fd, full_path=path):
+            return False
+        if os.replace in os.supports_dir_fd:
+            os.replace(os.path.basename(tmp_name), path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        else:
+            os.replace(tmp_name, path)
         tmp_name = None
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+    finally:
+        if fd_owned is not None:
+            try:
+                os.close(fd_owned)
+            except OSError:
+                pass
+        if tmp_name is not None:
+            try:
+                if os.unlink in os.supports_dir_fd:
+                    os.unlink(os.path.basename(tmp_name), dir_fd=dir_fd)
+                else:
+                    os.unlink(tmp_name)
+            except OSError:
+                pass
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _unlink_safe(path: Path, *, root: Path | None = None) -> bool:
+    """Unlink an owned single-link regular non-symlink file via dir_fd; return True if removed."""
+    dir_fd = _open_safe_dir_fd(path.parent, root=root, create=False)
+    if dir_fd is None:
+        return False
+    try:
+        try:
+            st = os.lstat(path.name, dir_fd=dir_fd) if os.lstat in os.supports_dir_fd else os.lstat(path)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_nlink != 1 or not _check_owner(st):
+            return False
+        if os.unlink in os.supports_dir_fd:
+            os.unlink(path.name, dir_fd=dir_fd)
+        else:
+            os.unlink(path)
         return True
     except OSError:
         return False
     finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
 
 
 def _auth_fingerprint(env: Mapping[str, str]) -> str:
     """Hash current `gh` auth context (`hosts.yml` + token env vars + config dir) without storing secrets."""
-    cfg_dir_raw = (env.get("GH_CONFIG_DIR") or "").strip()
-    if cfg_dir_raw:
-        cfg_dir = Path(cfg_dir_raw).expanduser()
-    else:
-        xdg = (env.get("XDG_CONFIG_HOME") or "").strip()
-        if xdg:
-            cfg_dir = Path(xdg).expanduser() / "gh"
+    cfg_dir_raw = env.get("GH_CONFIG_DIR") or ""
+    xdg_raw = env.get("XDG_CONFIG_HOME") or ""
+    home_raw = env.get("HOME") or ""
+    cfg_invalid = False
+    if cfg_dir_raw.strip():
+        if _has_ctrl_or_nul(cfg_dir_raw):
+            cfg_dir = Path("invalid")
+            cfg_invalid = True
         else:
-            home = Path(env.get("HOME") or str(Path.home())).expanduser()
+            cfg_dir = Path(cfg_dir_raw.strip()).expanduser()
+    elif xdg_raw.strip():
+        if _has_ctrl_or_nul(xdg_raw):
+            cfg_dir = Path("invalid")
+            cfg_invalid = True
+        else:
+            cfg_dir = Path(xdg_raw.strip()).expanduser() / "gh"
+    else:
+        if _has_ctrl_or_nul(home_raw):
+            cfg_dir = Path("invalid")
+            cfg_invalid = True
+        else:
+            home = Path(home_raw or str(Path.home())).expanduser()
             cfg_dir = home / ".config" / "gh"
 
-    hosts_path = cfg_dir / "hosts.yml"
-    hosts_sig = "missing"
-    try:
-        st = os.lstat(hosts_path)
-        if stat.S_ISREG(st.st_mode):
-            raw = _read_bytes_safe(hosts_path, MAX_HOSTS_YML_BYTES)
-            content_hash = hashlib.sha256(raw).hexdigest()[:16] if raw is not None else "oversized"
-            hosts_sig = f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{content_hash}"
-    except OSError:
-        pass
+    hosts_sig = "invalid" if cfg_invalid else "missing"
+    if not cfg_invalid:
+        hosts_path = cfg_dir / "hosts.yml"
+        try:
+            st = os.lstat(hosts_path)
+            if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                raw = _read_bytes_safe(hosts_path, MAX_HOSTS_YML_BYTES, require_single_link=False, check_owner=False)
+                content_hash = hashlib.sha256(raw).hexdigest()[:16] if raw is not None else "oversized"
+                hosts_sig = f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}:{content_hash}"
+        except OSError:
+            pass
 
     token_material = "\0".join(
         (
@@ -276,8 +1351,8 @@ def _auth_fingerprint(env: Mapping[str, str]) -> str:
             env.get("GITHUB_ENTERPRISE_TOKEN") or "",
         )
     )
-    tok_hash = hashlib.sha256(token_material.encode("utf-8")).hexdigest()[:16]
-    return hashlib.sha256(f"{cfg_dir}\0{hosts_sig}\0{tok_hash}".encode("utf-8")).hexdigest()[:16]
+    tok_hash = hashlib.sha256(token_material.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return hashlib.sha256(f"{cfg_dir}\0{hosts_sig}\0{tok_hash}".encode("utf-8", errors="replace")).hexdigest()[:16]
 
 
 def parse_http_response(raw: str) -> tuple[int | None, dict[str, str], str]:
@@ -287,45 +1362,56 @@ def parse_http_response(raw: str) -> tuple[int | None, dict[str, str], str]:
     responses so a `200 OK` body starting with `HTTP/...` can never spoof status or headers.
     When `raw` does not begin with an HTTP status line, returns `(None, {}, raw)`.
     """
-    text = raw or ""
+    text = raw if isinstance(raw, str) else ""
+    n = len(text)
+    pos = 0
     status_code: int | None = None
     headers: dict[str, str] = {}
-    rest = text
-    while True:
-        stripped = rest.lstrip("\r\n")
-        first_nl = stripped.find("\n")
-        first_line = stripped if first_nl < 0 else stripped[:first_nl]
+    for _ in range(MAX_HTTP_CHAINS):
+        while pos < n and text[pos] in "\r\n":
+            pos += 1
+        first_nl = text.find("\n", pos)
+        first_line = text[pos:] if first_nl < 0 else text[pos:first_nl]
         m = _HTTP_STATUS_RE.match(first_line)
         if not m:
             if status_code is None:
                 return None, {}, text
-            return status_code, headers, stripped
-        sep_idx = stripped.find("\r\n\r\n")
+            return status_code, headers, text[pos:]
+        sep_idx = text.find("\r\n\r\n", pos)
         sep_len = 4
-        nl_idx = stripped.find("\n\n")
+        nl_idx = text.find("\n\n", pos)
         if nl_idx >= 0 and (sep_idx < 0 or nl_idx < sep_idx):
             sep_idx = nl_idx
             sep_len = 2
         status_code = int(m.group(1))
-        header_block = stripped if sep_idx < 0 else stripped[:sep_idx]
+        header_block = text[pos:] if sep_idx < 0 else text[pos:sep_idx]
         cur_headers: dict[str, str] = {}
-        for line in header_block.splitlines()[1:]:
+        hdr_count = 0
+        for line in header_block.split("\n")[1:]:
+            if hdr_count >= MAX_HTTP_HEADERS:
+                break
+            if line.endswith("\r"):
+                line = line[:-1]
             if ":" in line:
                 k, v = line.split(":", 1)
                 cur_headers[k.strip().lower()] = v.strip()
+                hdr_count += 1
         headers = cur_headers
         if sep_idx < 0:
             return status_code, headers, ""
-        rest = stripped[sep_idx + sep_len :]
+        pos = sep_idx + sep_len
         # Only unwrap subsequent header blocks for 1xx or redirect 3xx (never 200 or 304).
         can_chain = (100 <= status_code < 200) or (300 <= status_code < 400 and status_code != 304)
         if not can_chain:
-            return status_code, headers, rest
-        next_stripped = rest.lstrip("\r\n")
-        next_nl = next_stripped.find("\n")
-        next_line = next_stripped if next_nl < 0 else next_stripped[:next_nl]
+            return status_code, headers, text[pos:]
+        next_pos = pos
+        while next_pos < n and text[next_pos] in "\r\n":
+            next_pos += 1
+        next_nl = text.find("\n", next_pos)
+        next_line = text[next_pos:] if next_nl < 0 else text[next_pos:next_nl]
         if not _HTTP_STATUS_RE.match(next_line):
-            return status_code, headers, rest
+            return status_code, headers, text[pos:]
+    return status_code, headers, text[pos:]
 
 
 def _rate_limit_path(
@@ -347,9 +1433,25 @@ def _parse_nonneg_int(val: Any) -> int | None:
         return None
     if isinstance(val, int) and val >= 0:
         return val
-    if isinstance(val, str) and val.strip().isdigit():
-        return int(val.strip())
+    if isinstance(val, str):
+        s = val.strip()
+        if s and len(s) <= MAX_INT_STR_LEN and s.isascii() and s.isdigit():
+            return int(s)
     return None
+
+
+def _acquire_flock_bounded(lock_fd: int, timeout_s: float = LOCK_TIMEOUT_S) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(LOCK_POLL_INTERVAL_S)
+        except OSError:
+            return False
 
 
 def record_rate_limit(
@@ -361,7 +1463,16 @@ def record_rate_limit(
     now: float | None = None,
 ) -> bool:
     """Passively record REST `core` rate-limit headers from an HTTP response. Returns True if written."""
-    low = {str(k).lower(): str(v).strip() for k, v in headers.items()}
+    if not isinstance(headers, Mapping):
+        return False
+    low: dict[str, str] = {}
+    wanted = ("x-ratelimit-resource", "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset")
+    for k, v in headers.items():
+        if not isinstance(k, str):
+            continue
+        kl = k.lower()
+        if kl in wanted and isinstance(v, (str, int)) and not isinstance(v, bool):
+            low[kl] = str(v).strip()
     resource = (low.get("x-ratelimit-resource") or "core").lower()
     if resource != "core":
         return False
@@ -371,22 +1482,40 @@ def record_rate_limit(
     if limit is None or limit <= 0 or remaining is None or reset is None:
         return False
     ts = float(time.time() if now is None else now)
+    if not _is_finite_real(ts):
+        return False
     root, path = _rate_limit_path(cache_dir, host=host, env=env)
-    if not _ensure_safe_dir(root, root=root):
+    dir_fd = _open_safe_dir_fd(root, root=root, create=True)
+    if dir_fd is None:
         return False
     lock_path = path.with_suffix(".lock")
-    if lock_path.is_symlink():
-        return False
+    lock_flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    lock_fd: int | None = None
+    locked = False
     try:
-        lock_fd = os.open(
-            str(lock_path),
-            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-        )
-    except OSError:
-        return False
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if os.open in os.supports_dir_fd:
+            lock_fd = os.open(lock_path.name, lock_flags, 0o600, dir_fd=dir_fd)
+        else:
+            if lock_path.is_symlink():
+                return False
+            lock_fd = os.open(str(lock_path), lock_flags, 0o600)
+        st_lock = os.fstat(lock_fd)
+        if not stat.S_ISREG(st_lock.st_mode) or st_lock.st_nlink != 1 or not _check_owner(st_lock):
+            return False
+        if (st_lock.st_mode & 0o777) != 0o600:
+            try:
+                os.fchmod(lock_fd, 0o600)
+            except OSError:
+                pass
+        if not _acquire_flock_bounded(lock_fd):
+            return False
+        locked = True
         existing = _read_json_safe(path, root=root)
         if existing is not None:
             ex_reset = _parse_nonneg_int(existing.get("reset"))
@@ -412,12 +1541,18 @@ def record_rate_limit(
     except OSError:
         return False
     finally:
+        if lock_fd is not None:
+            if locked:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(lock_fd)
+            os.close(dir_fd)
         except OSError:
             pass
 
@@ -436,7 +1571,7 @@ def read_rate_limit(
     remaining = _parse_nonneg_int(obj.get("remaining"))
     reset = _parse_nonneg_int(obj.get("reset"))
     updated = obj.get("updated_at")
-    if limit is None or limit <= 0 or remaining is None or reset is None or not isinstance(updated, (int, float)):
+    if limit is None or limit <= 0 or remaining is None or reset is None or not _is_finite_real(updated):
         return None
     return {
         "limit": limit,
@@ -460,7 +1595,13 @@ def check_rest_reserve(
     now: float | None = None,
 ) -> ReserveDecision:
     """Check whether passive local REST-core telemetry stays above `min_ratio` (default 20%)."""
+    if not _is_finite_real(min_ratio) or min_ratio < 0.0 or min_ratio > 1.0:
+        raise GhCacheError("invalid min_ratio")
+    if min_abs is not None and (isinstance(min_abs, bool) or not isinstance(min_abs, int) or min_abs < 0):
+        raise GhCacheError("invalid min_abs")
     ts = float(time.time() if now is None else now)
+    if not _is_finite_real(ts):
+        raise GhCacheError("invalid now timestamp")
     ledger = read_rate_limit(cache_dir=cache_dir, host=host, env=env)
     if ledger is None:
         return ReserveDecision(ok=True)
@@ -498,29 +1639,47 @@ def check_rest_reserve(
 def _validate_rest_path(path: str) -> str:
     if not isinstance(path, str):
         raise GhCacheError("REST path must be a string")
+    if _has_ctrl_or_nul(path) or len(path) > MAX_PATH_LEN:
+        raise GhCacheError(f"invalid GitHub REST path: {_format_diag_detail(path, 'invalid path')!r}")
     cleaned = path.strip()
     if (
         not cleaned
         or cleaned.startswith(("-", "/"))
         or "://" in cleaned
-        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+        or "#" in cleaned
+        or "\\" in cleaned
+        or any(ch.isspace() for ch in cleaned)
     ):
-        raise GhCacheError(f"invalid GitHub REST path: {path!r}")
+        raise GhCacheError(f"invalid GitHub REST path: {_format_diag_detail(path, 'invalid path')!r}")
+    decoded_full = unquote(unquote(cleaned))
+    if _has_ctrl_or_nul(decoded_full):
+        raise GhCacheError(f"invalid GitHub REST path: {_format_diag_detail(path, 'invalid path')!r}")
     base_part = cleaned.split("?", 1)[0]
-    if ".." in base_part.split("/"):
-        raise GhCacheError(f"path traversal refused in GitHub REST path: {path!r}")
+    decoded_base = unquote(unquote(base_part))
+    if (
+        "\\" in decoded_base
+        or ".." in base_part.split("/")
+        or ".." in decoded_base.split("/")
+        or "." in decoded_base.split("/")
+    ):
+        raise GhCacheError(f"path traversal refused in GitHub REST path: {_format_diag_detail(path, 'traversal')!r}")
     return cleaned
 
 
 def _normalize_extra_headers(extra_headers: tuple[str, ...]) -> tuple[str, ...]:
+    if not isinstance(extra_headers, (tuple, list)) or len(extra_headers) > MAX_HEADER_COUNT:
+        raise GhCacheError("extra_headers must be a bounded tuple or list")
     norm: list[str] = []
     for hdr in extra_headers:
-        if not isinstance(hdr, str) or any(c in hdr for c in ("\r", "\n", "\x00")) or ":" not in hdr:
-            raise GhCacheError(f"invalid HTTP header: {hdr!r}")
+        if not isinstance(hdr, str) or len(hdr) > MAX_HEADER_LEN or _has_ctrl_or_nul(hdr) or ":" not in hdr:
+            raise GhCacheError(f"invalid HTTP header: {_format_diag_detail(str(hdr), 'invalid header')!r}")
         name, val = hdr.split(":", 1)
-        if name.strip().lower() == "if-none-match":
+        clean_name = name.strip()
+        if not clean_name or not _HEADER_NAME_RE.fullmatch(clean_name):
+            raise GhCacheError(f"invalid HTTP header name: {_format_diag_detail(clean_name, 'invalid header')!r}")
+        if clean_name.lower() == "if-none-match":
             raise GhCacheError("caller must not supply If-None-Match in extra_headers")
-        norm.append(f"{name.strip().lower()}:{val.strip()}")
+        norm.append(f"{clean_name.lower()}:{val.strip()}")
     norm.sort()
     return tuple(norm)
 
@@ -545,20 +1704,52 @@ def _default_gh_runner(
     timeout: float = 30.0,
     env: Mapping[str, str] | None = None,
 ) -> GhRawRunner:
+    clean_bin = _validate_gh_bin(gh_bin)
+    clean_timeout = _validate_timeout(timeout)
+    clean_env = _validate_env(env)
+
     def _run(argv: list[str]) -> tuple[int, str, str]:
-        p = subprocess.run(
-            [gh_bin, *argv],
-            check=False,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-            stdin=subprocess.DEVNULL,
-            env=dict(env) if env is not None else None,
-        )
+        if not isinstance(argv, (list, tuple)):
+            raise GhCacheError("gh argv must be a sequence")
+        cmd: list[str] = [clean_bin]
+        for arg in argv:
+            if not isinstance(arg, str) or _has_ctrl_or_nul(arg):
+                raise GhCacheError("invalid gh command argument")
+            cmd.append(arg)
+        try:
+            p = subprocess.run(
+                cmd,
+                shell=False,
+                check=False,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=clean_timeout,
+                stdin=subprocess.DEVNULL,
+                env=clean_env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RestGetError(-1, None, f"gh command timed out after {clean_timeout:g}s") from exc
+        except OSError as exc:
+            err_msg = _format_diag_detail(exc.strerror or "", type(exc).__name__)
+            raise RestGetError(-1, None, f"gh execution failed ({type(exc).__name__}): {err_msg}") from exc
+        except subprocess.SubprocessError as exc:
+            raise RestGetError(-1, None, f"gh subprocess error ({type(exc).__name__})") from exc
         return p.returncode, p.stdout or "", p.stderr or ""
 
     return _run
+
+
+def _validate_runner_result(res: Any) -> tuple[int, str, str]:
+    if (
+        not isinstance(res, tuple)
+        or len(res) != 3
+        or type(res[0]) is not int
+        or not isinstance(res[1], str)
+        or not isinstance(res[2], str)
+    ):
+        raise RestGetError(-1, None, "malformed gh runner output")
+    return res[0], res[1], res[2]
 
 
 def cached_rest_get(
@@ -587,8 +1778,18 @@ def cached_rest_get(
     clean_path = _validate_rest_path(path)
     eff_host = _resolve_host(host, proc_env)
     norm_hdrs = _normalize_extra_headers(extra_headers)
-    auth_fp = _auth_fingerprint(proc_env)
+    if runner is None:
+        _validate_gh_bin(gh_bin)
+        _validate_timeout(timeout)
+        _validate_env(env)
+    if not _is_finite_real(cache_404_ttl_s) or cache_404_ttl_s < 0:
+        raise GhCacheError("invalid cache_404_ttl_s")
+    if reserve_min_ratio is not None and (not _is_finite_real(reserve_min_ratio) or reserve_min_ratio < 0.0 or reserve_min_ratio > 1.0):
+        raise GhCacheError("invalid reserve_min_ratio")
     ts = float(time.time() if now is None else now)
+    if not _is_finite_real(ts):
+        raise GhCacheError("invalid now timestamp")
+    auth_fp = _auth_fingerprint(proc_env)
     root, entry_path = _etag_entry_path(
         eff_host,
         clean_path,
@@ -603,7 +1804,7 @@ def cached_rest_get(
         cache_404_ttl_s > 0
         and cached is not None
         and cached.get("status") == 404
-        and isinstance(cached.get("validated_at"), (int, float))
+        and _is_finite_real(cached.get("validated_at"))
         and 0 <= (ts - float(cached["validated_at"])) < cache_404_ttl_s
     ):
         return RestGetResult(status=404, body="", from_cache=True, not_modified=False, etag="")
@@ -630,22 +1831,24 @@ def cached_rest_get(
         if not dec.ok and (not cached_etag or dec.remaining == 0):
             raise RestReserveLowError(dec)
 
-    argv: list[str] = ["api", clean_path, "-i"]
+    argv: list[str] = ["api", "-i"]
     if eff_host != "github.com":
         argv.extend(["--hostname", eff_host])
     for hdr in extra_headers:
         argv.extend(["-H", hdr])
     if cached_etag:
         argv.extend(["-H", f"If-None-Match: {cached_etag}"])
+    argv.extend(["--", clean_path])
 
     call = runner or _default_gh_runner(gh_bin=gh_bin, timeout=timeout, env=env)
-    rc, stdout, stderr = call(argv)
+    rc, stdout, stderr = _validate_runner_result(call(argv))
     status, headers, body = parse_http_response(stdout)
     if headers:
         record_rate_limit(headers, cache_dir=cache_dir, host=eff_host, env=proc_env, now=ts)
 
+    stderr_first = stderr[:256].strip()
     is_304 = status == 304 or (
-        status is None and rc != 0 and bool(re.fullmatch(r"gh:\s+HTTP 304(?:\b.*)?", stderr.strip()))
+        status is None and rc != 0 and bool(re.fullmatch(r"gh:\s+HTTP 304(?:\b[^\r\n]*)?", stderr_first))
     )
     if is_304 and cached is not None and cached.get("status") == 200 and isinstance(cached.get("body"), str):
         new_etag = headers.get("etag") or cached_etag
@@ -671,7 +1874,12 @@ def cached_rest_get(
     # Require rc == 0 on HTTP 200 so mid-stream network drops never return or cache truncated JSON.
     if rc == 0 and (status == 200 or status is None):
         resp_etag = (headers.get("etag") or "").strip()
-        if status == 200 and _ETAG_SAFE_RE.fullmatch(resp_etag) and len(body.encode("utf-8")) <= MAX_BODY_BYTES:
+        if (
+            status == 200
+            and _ETAG_SAFE_RE.fullmatch(resp_etag)
+            and not _LONE_SURROGATE_RE.search(body)
+            and len(body.encode("utf-8")) <= MAX_BODY_BYTES
+        ):
             _write_json_atomic(
                 entry_path,
                 {
@@ -691,17 +1899,14 @@ def cached_rest_get(
         )
 
     # Only fall back to string matching when HTTP status was unparsed (never override a real 403/500/502).
-    if status == 404 or (status is None and rc != 0 and "HTTP 404" in f"{stderr}\n{stdout}"):
+    if status == 404 or (status is None and rc != 0 and ("HTTP 404" in stderr or "HTTP 404" in stdout)):
         if cache_404_ttl_s > 0 and status == 404:
             _write_json_atomic(entry_path, {"status": 404, "validated_at": ts}, root=root)
-        elif status == 404 and entry_path.exists() and not entry_path.is_symlink():
-            try:
-                entry_path.unlink()
-            except OSError:
-                pass
+        elif status == 404:
+            _unlink_safe(entry_path, root=root)
         return RestGetResult(status=404, body=body, from_cache=False, not_modified=False, etag="")
 
-    detail = (stderr or stdout).strip().replace("\n", " ")[:300] or f"gh api {clean_path} failed (rc={rc})"
+    detail = _format_diag_detail(stderr or stdout, f"gh api {clean_path} failed (rc={rc})")
     raise RestGetError(rc, status, detail)
 
 
@@ -712,7 +1917,7 @@ def _gh_identity_key(gh_bin: str, env: Mapping[str, str]) -> str:
             resolved = os.path.realpath(gh_bin)
         else:
             for d in (env.get("PATH") or "").split(os.pathsep):
-                cand = os.path.join(d, gh_bin) if d else ""
+                cand = os.path.join(d, gh_bin) if d and not _has_ctrl_or_nul(d) else ""
                 if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
                     resolved = os.path.realpath(cand)
                     break
@@ -720,9 +1925,12 @@ def _gh_identity_key(gh_bin: str, env: Mapping[str, str]) -> str:
         bin_sig = f"{resolved}:{st.st_mtime_ns}:{st.st_size}"
     except OSError:
         bin_sig = resolved
-    host = (env.get("GH_HOST") or "github.com").strip().lower()
+    try:
+        host = _resolve_host(None, env)
+    except GhCacheError:
+        host = "invalid"
     auth_fp = _auth_fingerprint(env)
-    return hashlib.sha256(f"{bin_sig}\0{host}\0{auth_fp}".encode("utf-8")).hexdigest()[:24]
+    return hashlib.sha256(f"{bin_sig}\0{host}\0{auth_fp}".encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
 def cached_gh_login(
@@ -736,7 +1944,14 @@ def cached_gh_login(
 ) -> str:
     """Return the authenticated GitHub login, caching for `ttl_s` (24h) per `gh` + auth identity."""
     proc_env = os.environ if env is None else env
+    _validate_gh_bin(gh_bin)
+    if runner is None:
+        _validate_env(env)
+    if not _is_finite_real(ttl_s) or ttl_s < 0:
+        raise GhCacheError("invalid ttl_s")
     ts = float(time.time() if now is None else now)
+    if not _is_finite_real(ts):
+        raise GhCacheError("invalid now timestamp")
     root = resolve_cache_dir(cache_dir, env=proc_env)
     key = _gh_identity_key(gh_bin, proc_env)
     path = root / f"login-{key}.json"
@@ -745,15 +1960,16 @@ def cached_gh_login(
         cached is not None
         and isinstance(cached.get("login"), str)
         and _LOGIN_SAFE_RE.fullmatch(cached["login"])
-        and isinstance(cached.get("updated_at"), (int, float))
+        and _is_finite_real(cached.get("updated_at"))
         and 0 <= (ts - float(cached["updated_at"])) < ttl_s
     ):
         return cached["login"]
 
     call = runner or _default_gh_runner(gh_bin=gh_bin, timeout=30.0, env=env)
-    rc, stdout, stderr = call(["api", "user", "-q", ".login"])
+    rc, stdout, stderr = _validate_runner_result(call(["api", "user", "-q", ".login"]))
     if rc != 0:
-        raise RuntimeError(f"gh api user failed: {(stderr or stdout).strip()}")
+        detail = _format_diag_detail(stderr or stdout, f"rc={rc}")
+        raise RuntimeError(f"gh api user failed: {detail}")
     login = (stdout or "").strip()
     if not login:
         raise RuntimeError("gh api user returned empty login")

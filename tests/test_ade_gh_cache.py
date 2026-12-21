@@ -646,3 +646,409 @@ def test_real_gh_shim_enforces_rest_quota_under_isolated_python(tmp_path):
     p_etag = subprocess.run([str(shim), "api", "repos/o/r", "-H", 'If-None-Match: "v1"'], capture_output=True, text=True, env=env, timeout=30, check=False)
     assert p_etag.returncode == 0
     assert "REAL_GH_RAN" in p_etag.stdout
+
+
+# --- Hardening tests (file I/O, JSON, flock, subprocess, validation, O(N) sanitizer) -----------------------------------
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+def test_file_io_symlinks_hardlinks_fifo_bounded_read_and_atomic_write(tmp_path, monkeypatch):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(mode=0o700)
+    target = tmp_path / "outside.json"
+    target.write_text('{"ok":true}', encoding="utf-8")
+
+    # Symlink file rejected for read and atomic write.
+    sym = cache_dir / "sym.json"
+    sym.symlink_to(target)
+    assert gh_cache._read_json_safe(sym, root=cache_dir) is None
+    assert gh_cache._write_json_atomic(sym, {"a": 1}, root=cache_dir) is False
+    assert gh_cache._unlink_safe(sym, root=cache_dir) is False
+
+    # Symlink intermediate directory rejected.
+    real_sub = tmp_path / "real_sub"
+    real_sub.mkdir()
+    sym_dir = cache_dir / "etag"
+    sym_dir.symlink_to(real_sub)
+    assert gh_cache._write_json_atomic(sym_dir / "entry.json", {"a": 1}, root=cache_dir) is False
+    assert gh_cache._read_json_safe(sym_dir / "entry.json", root=cache_dir) is None
+    sym_dir.unlink()
+
+    # Hardlink rejected on read, atomic write, unlink, and lockfile.
+    hl_src = tmp_path / "hl_src.json"
+    hl_src.write_text('{"x":1}', encoding="utf-8")
+    hl_dst = cache_dir / "hl.json"
+    os.link(hl_src, hl_dst)
+    assert gh_cache._read_json_safe(hl_dst, root=cache_dir) is None
+    assert gh_cache._write_json_atomic(hl_dst, {"x": 2}, root=cache_dir) is False
+    assert gh_cache._unlink_safe(hl_dst, root=cache_dir) is False
+    assert json.loads(hl_src.read_text(encoding="utf-8")) == {"x": 1}
+
+    # Lockfile hardlink refused by record_rate_limit.
+    env = {"HOME": str(tmp_path), "GH_HOST": "github.com"}
+    _, rl_path = gh_cache._rate_limit_path(cache_dir, env=env)
+    lock_path = rl_path.with_suffix(".lock")
+    hl_lock_src = tmp_path / "lock_src"
+    hl_lock_src.write_text("", encoding="utf-8")
+    os.link(hl_lock_src, lock_path)
+    assert gh_cache.record_rate_limit(
+        {"x-ratelimit-resource": "core", "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": "2000000000"},
+        cache_dir=cache_dir,
+        env=env,
+        now=1_700_000_000.0,
+    ) is False
+    lock_path.unlink()
+
+    # FIFO (named pipe) rejected non-blockingly without hanging.
+    fifo = cache_dir / "pipe.json"
+    os.mkfifo(fifo)
+    assert gh_cache._read_bytes_safe(fifo, 1024, root=cache_dir) is None
+
+    # Bounded read refuses MAX_BYTES + 1.
+    big = cache_dir / "big.json"
+    big.write_bytes(b"a" * 101)
+    assert gh_cache._read_bytes_safe(big, 100, root=cache_dir) is None
+    assert gh_cache._read_bytes_safe(big, 101, root=cache_dir) == b"a" * 101
+
+    # Atomic write creates 0600 file, calls fsync, and cleans up temp file on replace failure.
+    fsync_calls: list[int] = []
+    real_fsync = os.fsync
+
+    def tracking_fsync(fd: int) -> None:
+        fsync_calls.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", tracking_fsync)
+    good = cache_dir / "good.json"
+    assert gh_cache._write_json_atomic(good, {"k": "v"}, root=cache_dir) is True
+    assert stat.S_IMODE(good.stat().st_mode) == 0o600
+    assert stat.S_IMODE(cache_dir.stat().st_mode) == 0o700
+    assert len(fsync_calls) >= 1
+
+    def fail_replace(*_args, **_kwargs):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    assert gh_cache._write_json_atomic(cache_dir / "fail.json", {"k": "v"}, root=cache_dir) is False
+    assert not list(cache_dir.glob(".tmp-*.json"))
+
+
+def test_json_depth_surrogate_nonfinite_and_flock_guards(tmp_path, monkeypatch):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(mode=0o700)
+
+    # Excessive nesting depth rejected before json.loads.
+    deep = cache_dir / "deep.json"
+    n = gh_cache.MAX_JSON_DEPTH + 10
+    deep.write_text(("[" * n) + "1" + ("]" * n), encoding="utf-8")
+    assert gh_cache._check_json_depth(deep.read_text(encoding="utf-8")) is False
+    assert gh_cache._read_json_safe(deep, root=cache_dir) is None
+
+    # Non-finite JSON constants, lone surrogates, invalid UTF-8, and non-dict rejected.
+    for name, raw in (
+        ("nan.json", b'{"updated_at":NaN}'),
+        ("inf.json", b'{"updated_at":Infinity}'),
+        ("surrogate.json", b'{"k":"\\ud800"}'),
+        ("badutf8.json", b"\xff\xfe"),
+        ("list.json", b"[1,2,3]"),
+    ):
+        p = cache_dir / name
+        p.write_bytes(raw)
+        assert gh_cache._read_json_safe(p, root=cache_dir) is None, name
+
+    # Boolean updated_at rejected by read_rate_limit; non-ASCII digits rejected by _parse_nonneg_int.
+    env = {"HOME": str(tmp_path), "GH_HOST": "github.com"}
+    _, rl_path = gh_cache._rate_limit_path(cache_dir, env=env)
+    rl_path.write_text(json.dumps({"limit": 5000, "remaining": 4000, "reset": 2000000000, "updated_at": True}), encoding="utf-8")
+    assert gh_cache.read_rate_limit(cache_dir=cache_dir, env=env) is None
+    assert gh_cache._parse_nonneg_int("\u00b2") is None
+    assert gh_cache._parse_nonneg_int("\u0661\u0662") is None
+    assert gh_cache._parse_nonneg_int("9" * (gh_cache.MAX_INT_STR_LEN + 1)) is None
+
+    # NaN payload rejected by _write_json_atomic.
+    assert gh_cache._write_json_atomic(cache_dir / "nan_out.json", {"x": float("nan")}, root=cache_dir) is False
+
+    # flock OSError and contention timeout return False without crashing.
+    def fail_flock(_fd, _op):
+        raise OSError("flock unsupported")
+
+    monkeypatch.setattr(gh_cache.fcntl, "flock", fail_flock)
+    assert gh_cache.record_rate_limit(
+        {"x-ratelimit-resource": "core", "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": "2000000000"},
+        cache_dir=cache_dir,
+        env=env,
+        now=1_700_000_000.0,
+    ) is False
+
+    monkeypatch.setattr(gh_cache, "LOCK_TIMEOUT_S", 0.01)
+
+    def busy_flock(_fd, _op):
+        raise BlockingIOError("locked")
+
+    monkeypatch.setattr(gh_cache.fcntl, "flock", busy_flock)
+    assert gh_cache.record_rate_limit(
+        {"x-ratelimit-resource": "core", "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": "2000000000"},
+        cache_dir=cache_dir,
+        env=env,
+        now=1_700_000_000.0,
+    ) is False
+
+
+def test_http_parsing_subprocess_and_validation_guards(tmp_path, monkeypatch):
+    # Non-CRLF line separator (\x85) must not smuggle a header line.
+    raw = "HTTP/2.0 200 OK\r\nX-Ratelimit-Remaining: 4500\x85X-Ratelimit-Remaining: 1\r\n\r\n{}"
+    status, headers, _body = gh_cache.parse_http_response(raw)
+    assert status == 200
+    assert headers["x-ratelimit-remaining"].startswith("4500")
+
+    # Chained redirects bounded by MAX_HTTP_CHAINS.
+    chain = "HTTP/1.1 100 Continue\r\n\r\n" * (gh_cache.MAX_HTTP_CHAINS + 5) + "HTTP/2.0 200 OK\r\n\r\n{}"
+    st_chain, _hdrs, _b = gh_cache.parse_http_response(chain)
+    assert st_chain == 100
+
+    # Validation guards for host, paths, headers, env, gh_bin, timeout, and numeric knobs.
+    for bad_host in ("github.com\n", "..", "-bad.example", "bad..example", "bad\x00host", "bad.example."):
+        with pytest.raises(gh_cache.GhCacheError):
+            gh_cache._resolve_host(bad_host, {})
+
+    for bad_path in (
+        "repos/o/r/%2e%2e/secret",
+        "repos/o/r/%252e%252e/secret",
+        "repos/o/r/..%2fsecret",
+        "repos/o/r/./x",
+        "repos/o/r\\x",
+        "repos/o/r#frag",
+        "repos/o/r%00x",
+        "repos/o/r%0dx",
+        "repos/o/r\x85x",
+        "repos/o/r\n",
+    ):
+        with pytest.raises(gh_cache.GhCacheError):
+            gh_cache._validate_rest_path(bad_path)
+    assert gh_cache._validate_rest_path("repos/o/r/contents/.github/file.toml?ref=feat%2Fbranch")
+
+    secret_val = _join("Z9x", "Q7m", "K4p", "R2v")
+    with pytest.raises(gh_cache.GhCacheError) as hdr_exc:
+        gh_cache._normalize_extra_headers((_join("Author", "ization: Be", "arer ", secret_val, "\x85bad"),))
+    assert secret_val not in str(hdr_exc.value)
+    with pytest.raises(gh_cache.GhCacheError):
+        gh_cache._normalize_extra_headers(("Bad Header: val",))
+    with pytest.raises(gh_cache.GhCacheError):
+        gh_cache._normalize_extra_headers(tuple(f"X-H-{i}: v" for i in range(gh_cache.MAX_HEADER_COUNT + 1)))
+
+    for bad_timeout in (0, -1, float("nan"), float("inf"), True, gh_cache.MAX_TIMEOUT_S + 1):
+        with pytest.raises(gh_cache.GhCacheError):
+            gh_cache._validate_timeout(bad_timeout)
+    for bad_bin in ("", "-gh", "gh\x00", " gh"):
+        with pytest.raises(gh_cache.GhCacheError):
+            gh_cache._validate_gh_bin(bad_bin)
+    with pytest.raises(gh_cache.GhCacheError):
+        gh_cache._validate_env({"BAD=KEY": "1"})
+    with pytest.raises(gh_cache.GhCacheError):
+        gh_cache._validate_env({"OK": "a\x00b"})
+    with pytest.raises(gh_cache.GhCacheError):
+        gh_cache.resolve_cache_dir(env={gh_cache.ENV_CACHE_DIR: "bad\x00dir"})
+
+    # cached_rest_get inserts `--` before endpoint and sanitizes error detail.
+    seen: list[list[str]] = []
+
+    def err_runner(argv: list[str]) -> tuple[int, str, str]:
+        seen.append(argv)
+        return 1, "", _join("Author", "ization: Be", "arer ", secret_val)
+
+    with pytest.raises(gh_cache.RestGetError) as rest_exc:
+        gh_cache.cached_rest_get("repos/o/r", err_runner, cache_dir=tmp_path / "c1", now=1_700_000_000.0)
+    assert "--" in seen[0] and seen[0][-2:] == ["--", "repos/o/r"]
+    assert secret_val not in rest_exc.value.detail
+
+    # Malformed runner tuple rejected cleanly.
+    with pytest.raises(gh_cache.RestGetError):
+        gh_cache.cached_rest_get("repos/o/r", lambda _a: "oops", cache_dir=tmp_path / "c1", now=1_700_000_000.0)
+
+    # cached_gh_login sanitizes failure stderr and handles invalid GH_CONFIG_DIR/GH_HOST cleanly.
+    with pytest.raises(RuntimeError) as login_exc:
+        gh_cache.cached_gh_login(
+            "gh",
+            lambda _a: (1, "", _join("gh", "p_", secret_val, "1234")),
+            cache_dir=tmp_path / "c2",
+            env={"HOME": str(tmp_path), "GH_HOST": "bad\x00host", "GH_CONFIG_DIR": "bad\x00dir"},
+            now=1_700_000_000.0,
+        )
+    assert secret_val not in str(login_exc.value)
+
+    # _default_gh_runner sets shell=False, errors="replace", stdin=DEVNULL, and wraps TimeoutExpired/OSError/SubprocessError.
+    captured_kwargs: dict[str, object] = {}
+
+    def fake_run_timeout(_cmd, **kwargs):
+        captured_kwargs.update(kwargs)
+        raise subprocess.TimeoutExpired(cmd=["gh", "-H", _join("Author", "ization: ", secret_val)], timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", fake_run_timeout)
+    run_fn = gh_cache._default_gh_runner("gh", timeout=5.0, env={"PATH": "/usr/bin"})
+    with pytest.raises(gh_cache.RestGetError) as to_exc:
+        run_fn(["api", "--", "repos/o/r"])
+    assert captured_kwargs["shell"] is False
+    assert captured_kwargs["errors"] == "replace"
+    assert captured_kwargs["stdin"] is subprocess.DEVNULL
+    assert captured_kwargs["timeout"] == 5.0
+    assert secret_val not in str(to_exc.value)
+
+    def fake_run_os(_cmd, **_kwargs):
+        raise OSError(2, "No such file")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_os)
+    with pytest.raises(gh_cache.RestGetError):
+        run_fn(["api", "--", "repos/o/r"])
+
+    def fake_run_sub(_cmd, **_kwargs):
+        raise subprocess.SubprocessError("boom")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_sub)
+    with pytest.raises(gh_cache.RestGetError):
+        run_fn(["api", "--", "repos/o/r"])
+
+
+def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
+    import time
+
+    secret = _join("Z9x", "Q7m", "K4p", "R2v")
+    aws_key = _join("AK", "IA", "0123456789ABCDEF")
+    leak_samples = [
+        _join("gh\x1b[31mp_", secret, "1234"),
+        _join("Be\x9d0;title\x9carer ", secret),
+        _join("\x90dcs\x9c", "gh", "p_", secret, "1234"),
+        _join("\x98sos\x9c", "sk", "-", secret, "5678"),
+        _join("\x9epm\x9c", "xox", "b-", secret, "9999"),
+        _join("\x9fapc\x9c", "glp", "at-", secret, "abcd"),
+        _join("\x9b38;5;196m", "to", "ken=", secret),
+        "\n".join([
+            "pre",
+            _join("-----BE", "GIN OPENSSH PRI", "VATE KEY-----"),
+            _join("AAA", secret, "BBB"),
+            _join("-----E", "ND OPENSSH PRI", "VATE KEY-----"),
+            "post",
+        ]),
+        "\n".join([
+            "err:",
+            _join("-----BE", "GIN RSA PRI", "VATE KEY-----"),
+            "Proc-Type: 4,ENCRYPTED",
+            _join("MIIE", secret, "AAAA"),
+        ]),
+        "\n".join([
+            _join("PuTTY-User-Key-", "File-2: ssh-rsa"),
+            "Encryption: none",
+            "Public-Lines: 2",
+            _join("PUB1_", secret),
+            _join("PUB2_", secret),
+            "Private-Lines: 2",
+            _join("PRIV1_", secret),
+            _join("PRIV2_", secret),
+            _join("Private-MAC: ", secret),
+            "after-ppk",
+        ]),
+        "\n".join([
+            _join("PuTTY-User-Key-", "File-3: ssh-ed25519"),
+            "Key-Derivation: Argon2id",
+            _join("Argon2-Salt: ", secret),
+            "Private-Lines: 1",
+            _join("P1_", secret),
+            _join("Private-MAC: ", secret),
+        ]),
+        "\n".join(["Private-Lines: 2", _join("PART1_", secret), _join("PART2_", secret), "after-part"]),
+        _join("https://", "alice:", secret, "@example.com/path"),
+        _join("https%3A%2F%2F", "alice%3A", secret, "%40example.com%2Fpath"),
+        _join("https%253A%252F%252F", "alice%253A", secret, "%2540example.com%252Fpath"),
+        _join("https://", secret, "@/path"),
+        _join("https://", secret, ":/@example.com/path"),
+        _join("https%3A%2F%2F", secret, "%3A%2F%40example.com%2Fpath"),
+        _join("https%253A%252F%252F", secret, "%253A%252F%2540example.com%252Fpath"),
+        _join("https:// [REDACTED] ", secret, "@example.com/path"),
+        _join("https%3A%2F%2F%5BREDACTED%5D%20", secret, "%40example.com%2Fpath"),
+        _join("https%253A%252F%252F%255BREDACTED%255D%2520", secret, "%2540example.com%252Fpath"),
+        _join("alice:", secret, "@example.com"),
+        _join("alice%3A", secret, "%40example.com"),
+        _join("https://example.com/?url=https%3A%2F%2Fevil.example%2Fcb%3Faccess_token%3D", secret, "%26page%3D2"),
+        _join("https://example.com/?redirect=https%253A%252F%252Fevil.example%252Fcb%253Ftoken%253D", secret, "%2526ok%253D1"),
+        _join("https://example.com/?href=https%3A%2F%2Fbob%3A", secret, "%40evil.example%2Fcb"),
+        _join("Author", "ization: Di", 'gest username="mufasa", realm="r", nonce="n", response="', secret, '"'),
+        _join("Di", 'gest username="mufasa", opaque="', secret, '", response="deadbeef"'),
+        _join("Author", "ization: Be", "arer ", secret),
+        _join("Author", "ization: Ba", "sic ", secret),
+        _join("Author", "ization: To", "ken ", secret),
+        _join("Api-K", "ey ", secret),
+        _join("ApiK", "ey ", secret),
+        _join("X-Api-K", "ey ", secret),
+        _join("X-Goog-Api-K", "ey ", secret),
+        _join("X-Api-K", "ey [REDACTED] ", secret),
+        _join("cmd --api-", "key ", secret),
+        _join("cmd --pass", "word=", secret),
+        _join("to", "ken= [REDACTED] ", secret),
+        _join("// [REDACTED] ", secret),
+        _join("to", "ken=//[REDACTED] ", secret),
+        _join("Be", "arer [[REDACTED]] ", secret),
+        _join("Be", "arer [REDACTED] ", secret),
+        _join("https://discord.com/api/webhooks/123456/", secret, "_tok"),
+        _join("https://hooks.slack.com/services/T1/B2/", secret),
+        _join("github_", "pat_", secret, "1234"),
+        _join("sk-ant-", secret, "1234"),
+        _join("AI", "za", secret, "123456"),
+        aws_key,
+        _join("eyJ", "aaaaaaaaaa.", secret, "bbb.cccccc"),
+    ]
+    for sample in leak_samples:
+        once = gh_cache.sanitize_diagnostic(sample)
+        twice = gh_cache.sanitize_diagnostic(once)
+        assert secret not in once, once
+        assert aws_key not in once, once
+        assert once == twice, (once, twice)
+
+    # Curl URL preservation.
+    for curl_sample in (
+        _join("cu", "rl ", "-", "u ", "alice", ":", secret, " https://example.com/ok"),
+        _join("cu", "rl ", "-", "U ", "alice", ":", secret, " https://example.com/ok"),
+        _join("cu", "rl ", "--oauth2-be", "arer ", secret, " https://example.com/ok"),
+        _join("cu", "rl ", '-H "X-Api-K', "ey ", secret, '" https://example.com/ok'),
+    ):
+        cleaned = gh_cache.sanitize_diagnostic(curl_sample)
+        assert secret not in cleaned
+        assert "https://example.com/ok" in cleaned
+
+    # Benign inputs preserved unchanged.
+    for benign in (
+        "https://example.com/@alice/post",
+        "https://example.com:8443/@alice/post",
+        "https://example.com/?url=https%3A%2F%2Fexample.com%2F%40alice%2Fpost",
+        "git@github.com:org/repo.git",
+        "mailto:alice@example.com",
+        "git push -u origin main",
+        "key=val&page=2&sort=updated",
+        "Content-Type: application/json\nAccept: application/vnd.github+json",
+        "failed to fetch repo: HTTP 404 Not Found",
+        "Bearer authentication failed",
+        "Token expired",
+        "Digest mismatch",
+    ):
+        assert gh_cache.sanitize_diagnostic(benign) == benign
+
+    # O(N) linear scaling sanity check.
+    for probe in (
+        lambda n: "https://" + "@" * (n - 8),
+        lambda n: "https%3A%2F%2F" + "%40" * ((n - 14) // 3),
+        lambda n: "a:b@" * (n // 4),
+        lambda n: "Digest " + "a=b," * (n // 4),
+        lambda n: "url=https://a/?x=1%20" * (n // 21),
+        lambda n: _join("PuTTY-User-Key-", "File-2: ssh-rsa\nPublic-Lines: 999999\n") + "a\n" * (n // 2),
+    ):
+        s50 = probe(50_000)
+        s100 = probe(100_000)
+        t0 = time.perf_counter()
+        gh_cache.sanitize_diagnostic(s50)
+        t50 = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        gh_cache.sanitize_diagnostic(s100)
+        t100 = time.perf_counter() - t0
+        assert t50 < 0.5, f"50k probe too slow: {t50:.3f}s"
+        assert t100 / max(t50, 1e-4) < 4.0, f"superlinear scaling: 50k={t50:.3f}s 100k={t100:.3f}s"
