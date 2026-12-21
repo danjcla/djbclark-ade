@@ -146,7 +146,10 @@ def test_validate_text_rejects_forbidden_values(bad):
         mcp._validate_text(bad, "field")
 
 
-@pytest.mark.parametrize("bad_home", ["", "rel", "./rel", "~/rel", "a\x00b", "a\u202eb", _StrSubclass("/tmp")])
+@pytest.mark.parametrize(
+    "bad_home",
+    ["", "rel", "./rel", "~/rel", "/tmp/../etc", "/..", "/a/b/..", "a\x00b", "a\u202eb", _StrSubclass("/tmp")],
+)
 def test_validate_home_rejects_invalid_and_relative(bad_home):
     with pytest.raises(mcp.BridgeError):
         mcp._validate_home(bad_home)
@@ -154,6 +157,8 @@ def test_validate_home_rejects_invalid_and_relative(bad_home):
 
 def test_validate_home_accepts_absolute(tmp_path: Path):
     assert mcp._validate_home(str(tmp_path)) == str(tmp_path)
+    dotted = str(tmp_path / "dir..name")
+    assert mcp._validate_home(dotted) == dotted
 
 
 @pytest.mark.parametrize("bad_timeout", [True, False, 0, -1.0, float("nan"), float("inf"), float("-inf"), "10"])
@@ -230,9 +235,10 @@ def test_broker_env_allowlist_and_home_validation(tmp_path: Path):
     })
     assert clean == {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "LANG": "C.UTF-8"}
 
-    for bad_home in ("", "relative/dir", "a\x00b"):
-        with pytest.raises(mcp.BridgeError):
+    for bad_home in ("", "relative/dir", "/tmp/../etc", "/..", "/a/b/..", "a\x00b"):
+        with pytest.raises(mcp.BridgeError) as exc_info:
             mcp._broker_env({"HOME": bad_home, "PATH": "/usr/bin"})
+        assert str(exc_info.value) == "RFAB_API_KEY could not be resolved"
 
 
 def test_kill_process_group_guards_pid_le_1(monkeypatch: pytest.MonkeyPatch):
@@ -478,14 +484,86 @@ def test_main_rejects_dup_key_and_nonfinite_frames(monkeypatch: pytest.MonkeyPat
         ("red_smug_dbl_brack_url", _join("http", "s://[[redacted]]sval123", "@h/p"), ["sval123"], "https://[redacted]@h/p"),
         ("red_smug_at_slash", _join("http", "s://[redacted]/", "@host/p"), ["/@"], "https://[redacted]@host/p"),
         ("red_smug_at_slash_pw", _join("http", "s://[redacted]:", "p1/@host/p"), ["p1"], "https://[redacted]@host/p"),
+        ("red_smug_at_slash_up", _join("http", "s://[REDACTED]/", "@host/p"), ["/@"], "https://[REDACTED]@host/p"),
+        ("red_smug_at_slash_pw_up", _join("http", "s://[REDACTED]:", "p1/@host/p"), ["p1"], "https://[REDACTED]@host/p"),
+        ("dbl_slash_red_sp_scheme", _join("http", "s://[REDACTED] ", "u1:p1", "@host/p"), ["u1", "p1"], "https://[REDACTED]@host/p"),
+        ("dbl_slash_red_sp_secret", _join("http", "s://[REDACTED] ", "sval123", "@host/p"), ["sval123"], "https://[REDACTED]@host/p"),
+        ("dbl_slash_red_sp_rel", _join("//[REDACTED] ", "u1:p1", "@host/p"), ["u1", "p1"], "//[REDACTED]@host/p"),
+        ("dbl_slash_red_sp_next", _join("next=//[REDACTED] ", "sval123", "@host/p"), ["sval123"], "next=//[REDACTED]@host/p"),
+        ("dbl_slash_red_sp_nested", _join("http", "s://a//[REDACTED] ", "sval123", "@host/p"), ["sval123"], "https://a//[REDACTED]@host/p"),
+        ("dbl_slash_red_sp_dbl", _join("http", "s://[REDACTED] //", "u1:p1", "@host/p"), ["u1", "p1"], "https://[REDACTED]@host/p"),
+        ("dbl_slash_red_sp_lead", _join("// [REDACTED] ", "sval123", "@host/p"), ["sval123"], "//[REDACTED]@host/p"),
+        ("dbl_slash_red_sp_kv", _join("tok", "en=//[REDACTED] ", "sval123"), ["sval123"], "token=[redacted]"),
         ("dbl_brack_tok", _join("tok", "en=[[", "sval123]]"), ["sval123"], "token=[redacted]"),
+        ("bare_u_p_host", _join("u1", ":", "p1", "@api.example.com/v1"), ["u1", "p1"], "[redacted]@api.example.com/v1"),
+        ("bare_u_p_host_nodot", _join("u1", ":", "p1", "@internalhost"), ["u1", "p1"], "[redacted]@internalhost"),
+        ("bare_u_p_host_ipv6", _join("u1", ":", "p1", "@[::1]:5432/db"), ["u1", "p1"], "[redacted]@[::1]:5432/db"),
+        ("enc_uri_pct1", _join("http", "s%3A%2F%2F", "u1%3Ap1%40", "api.example.com%2Fv1"), ["u1", "p1"], "https%3A%2F%2F[redacted]%40api.example.com%2Fv1"),
+        ("enc_uri_pct1_lower", _join("http", "s%3a%2f%2f", "u1%3ap1%40", "api.example.com%2fv1"), ["u1", "p1"], "https%3a%2f%2f[redacted]%40api.example.com%2fv1"),
+        ("enc_uri_pct1_mixed", _join("http", "s://", "u1%3Ap1%40", "api.example.com/v1"), ["u1", "p1"], "https://[redacted]%40api.example.com/v1"),
+        ("enc_uri_pct2", _join("http", "s%253A%252F%252F", "u1%253Ap1%2540", "api.example.com%252Fv1"), ["u1", "p1"], "https%253A%252F%252F[redacted]%2540api.example.com%252Fv1"),
+        ("enc_uri_pct1_q_code", _join("http", "s%3A%2F%2F", "api.example.com%2Fcb%3F", "co", "de%3D", "cval123%26ok%3D1"), ["cval123"], "https%3A%2F%2Fapi.example.com%2Fcb%3Fcode%3D[redacted]%26ok%3D1"),
+        ("q_code", _join("http", "s://api.example.com/cb?", "co", "de=", "cval123&state=ok"), ["cval123"], "https://api.example.com/cb?code=[redacted]&state=ok"),
+        ("q_code_amp", _join("http", "s://api.example.com/cb?a=1&", "co", "de=", "cval123"), ["cval123"], "https://api.example.com/cb?a=1&code=[redacted]"),
+        ("yaml_secret", _join("sec", "ret: ", "sval123\nok: true"), ["sval123"], "secret: [redacted]\nok: true"),
+        ("yaml_secret_q", _join("sec", 'ret: "', 'sval123"\nok: true'), ["sval123"], 'secret: "[redacted]"\nok: true'),
+        ("yaml_secret_blk", _join("sec", "ret: |\n  ", "sval123\n  line2\nok: true"), ["sval123", "line2"], "secret: [redacted]\nok: true"),
+        ("yaml_pw", _join("pass", "word: ", "pval123\nok: true"), ["pval123"], "password: [redacted]\nok: true"),
+        ("pfx_ghp", _join("gh", "p_", "AbCdEf1234567890abcd"), ["AbCdEf1234567890abcd"], "[redacted]"),
+        ("pfx_ghpat", _join("github_", "pat_", "AbCdEf123456_7890abcdef"), ["AbCdEf123456_7890abcdef"], "[redacted]"),
+        ("pfx_sk_proj", _join("sk-", "proj-", "AbCdEf1234567890abcdef"), ["AbCdEf1234567890abcdef"], "[redacted]"),
+        ("pfx_sk_ant", _join("sk-", "ant-", "api03-AbCdEf1234567890"), ["AbCdEf1234567890"], "[redacted]"),
+        ("pfx_xai", _join("xa", "i-", "AbCdEf1234567890abcd"), ["AbCdEf1234567890abcd"], "[redacted]"),
+        ("pfx_glpat", _join("gl", "pat-", "AbCdEf1234567890abcd"), ["AbCdEf1234567890abcd"], "[redacted]"),
+        ("pfx_ya29", _join("ya", "29.", "a0AbCdEf1234567890-xyz.1"), ["a0AbCdEf1234567890"], "[redacted]"),
+        ("pfx_hf", _join("hf", "_", "AbCdEf1234567890abcd"), ["AbCdEf1234567890abcd"], "[redacted]"),
+        ("pfx_npm", _join("np", "m_", "AbCdEf1234567890abcd"), ["AbCdEf1234567890abcd"], "[redacted]"),
+        ("pfx_discord", _join("MTA", "xMjM0NTY3ODkwMTIzNDU2N", "A.GaBcDe.1234567890abcdef1234567890abc"), ["1234567890abcdef1234567890abc"], "[redacted]"),
+        ("pfx_xoxb", _join("xo", "xb-", "1234567890-abcdef1234"), ["1234567890-abcdef1234"], "[redacted]"),
+        ("pfx_akia", _join("AK", "IA", "IOSFODNN7EXAMPLE"), ["IOSFODNN7EXAMPLE"], "[redacted]"),
+        ("pfx_asia", _join("AS", "IA", "IOSFODNN7EXAMPLE"), ["IOSFODNN7EXAMPLE"], "[redacted]"),
+        ("st_sk_live", _join("sk_", "live_", "AbCdEf1234567890abcd"), ["AbCdEf1234567890abcd"], "[redacted]"),
+        ("jwt_tok", _join("ey", "JhbGciOiJIUzI1NiJ9.", "ey", "JzdWIiOiIxMjM0NTYifQ.", "SflKxwRJSMeKKF2QT4"), ["SflKxwRJSMeKKF2QT4"], "[redacted]"),
+        ("pfx_ghp_trail", _join("see ", "gh", "p_", "AbCdEf1234567890abcd", "."), ["AbCdEf1234567890abcd"], "see [redacted]."),
+        ("cli_token_flag", _join("curl --tok", "en ", "sval123"), ["sval123"], "curl --token [redacted]"),
+        ("cli_token_eq", _join("curl --tok", "en=", "sval123"), ["sval123"], "curl --token=[redacted]"),
+        ("cli_api_key_flag", _join("curl --api-", "key ", "sval123"), ["sval123"], "curl --api-key [redacted]"),
+        ("cli_api_key_eq", _join("curl --api-", "key=", "sval123"), ["sval123"], "curl --api-key=[redacted]"),
+        ("cli_password_flag", _join("cmd --pass", "word ", "sval123"), ["sval123"], "cmd --password [redacted]"),
+        ("cli_u_pw", _join("curl -u ", "u1:p1", " https://api.example.com"), ["u1", "p1"], "curl -u [redacted] https://api.example.com"),
+        ("cli_u_pw_attached", _join("curl -u", "u1:p1", " https://api.example.com"), ["u1", "p1"], "curl -u[redacted] https://api.example.com"),
+        ("cli_u_pw_quoted", _join('curl -u "', "u1:p1", '" https://api.example.com'), ["u1", "p1"], 'curl -u "[redacted]" https://api.example.com'),
+        ("cli_user_pw", _join("curl --user ", "u1:p1", " https://api.example.com"), ["u1", "p1"], "curl --user [redacted] https://api.example.com"),
+        ("cli_user_eq_pw", _join("curl --user=", "u1:p1", " https://api.example.com"), ["u1", "p1"], "curl --user=[redacted] https://api.example.com"),
+        ("cli_proxy_user_pw", _join("curl --proxy-user ", "u1:p1", " https://api.example.com"), ["u1", "p1"], "curl --proxy-user [redacted] https://api.example.com"),
+        ("pre_uri_upper", "https://[REDACTED]@api.example.com/v1", [], "https://[REDACTED]@api.example.com/v1"),
+        ("pre_uri_enc_upper", "https%3A%2F%2F[REDACTED]%40api.example.com%2Fv1", [], "https%3A%2F%2F[REDACTED]%40api.example.com%2Fv1"),
+        ("pre_uri_enc_br_upper", "https%3A%2F%2F%5BREDACTED%5D%40api.example.com%2Fv1", [], "https%3A%2F%2F[redacted]%40api.example.com%2Fv1"),
+        ("pre_auth_upper", "Authorization: [REDACTED]", [], "Authorization: [REDACTED]"),
+        ("pre_bearer_upper", "Bearer [REDACTED]", [], "Bearer [REDACTED]"),
+        ("pre_cookie_upper", "Cookie: [REDACTED] session=[REDACTED]", [], "Cookie: [REDACTED]"),
+        ("pre_kv_upper", "token=[REDACTED]", [], "token=[REDACTED]"),
+        ("pre_yaml_upper", "secret: [REDACTED]\npassword: [REDACTED]", [], "secret: [REDACTED]\npassword: [REDACTED]"),
+        ("pre_cli_upper", "curl --token [REDACTED] --api-key=[REDACTED] -u [REDACTED]", [], "curl --token [REDACTED] --api-key=[REDACTED] -u [REDACTED]"),
         ("slk_hook_st", _join("http", "s://", "hooks.", "slack.com/", "services/", "T0000/", "B0000/", "X0000"), ["T0000", "B0000", "X0000"], "https://hooks.slack.com/services/[redacted]"),
         ("multiline_hdr", _join("Authori", "zation: Be", "arer s1\n  s2\nX-API-", "Key: k1\n\tk2\nOk: yes"), ["s1", "s2", "k1", "k2"], "Authorization: [redacted]\nX-API-Key: [redacted]\nOk: yes"),
         ("crlf_hdr", _join("Authori", "zation: Be", "arer s1\r\n  s2\r\nX-Auth-", "Token: t1\r\nOk: yes"), ["s1", "s2", "t1"], "Authorization: [redacted]\nX-Auth-Token: [redacted]\nOk: yes"),
+        ("preserves_git_ssh", "git@github.com:org/repo.git", [], "git@github.com:org/repo.git"),
+        ("preserves_https_clean", "https://api.example.com/v1/items?page=2&limit=50", [], "https://api.example.com/v1/items?page=2&limit=50"),
         ("preserves_profile", "https://example.com/@alice", [], "https://example.com/@alice"),
         ("preserves_port", "https://localhost:3000/@vite/client", [], "https://localhost:3000/@vite/client"),
+        ("preserves_enc_profile", "https%3A%2F%2Fexample.com%2F%40alice", [], "https%3A%2F%2Fexample.com%2F%40alice"),
+        ("preserves_enc_port", "https%3A%2F%2Flocalhost%3A3000%2F%40vite%2Fclient", [], "https%3A%2F%2Flocalhost%3A3000%2F%40vite%2Fclient"),
         ("preserves_fixed_err", "RFAB_API_KEY could not be resolved", [], "RFAB_API_KEY could not be resolved"),
         ("preserves_prose_key", "object key=notsecret", [], "object key=notsecret"),
+        ("preserves_exit_code", "exit code=0", [], "exit code=0"),
+        ("preserves_git_push_u", "git push -u origin main", [], "git push -u origin main"),
+        ("preserves_curl_user_only", "curl --user alice https://api.example.com", [], "curl --user alice https://api.example.com"),
+        ("preserves_curl_url_flag", "curl -url=https://api.example.com/v1", [], "curl -url=https://api.example.com/v1"),
+        ("preserves_mailto", "mailto:alice@example.com", [], "mailto:alice@example.com"),
+        ("preserves_digest", "registry:5000/app:1.0@sha256:abcdef123456", [], "registry:5000/app:1.0@sha256:abcdef123456"),
+        ("preserves_hf_sym", "hf_model_config_path_value", [], "hf_model_config_path_value"),
+        ("preserves_npm_sym", "npm_package_version_number", [], "npm_package_version_number"),
     ],
 )
 def test_sanitize_diagnostic_cases_and_idempotency(name: str, raw: str, forbidden: list[str], expected: str):
@@ -502,15 +580,26 @@ def test_sanitize_diagnostic_cases_and_idempotency(name: str, raw: str, forbidde
         ("https_bare_at_50k", _join("http", "s://") + "@" * 50_000),
         ("https_bare_at_100k", _join("http", "s://") + "@" * 100_000),
         ("https_ats_up_8k", _join("http", "s://") + (_join("u", ":", "p", "@") * 2000) + "host/path"),
+        ("enc_https_bare_at_50k", _join("http", "s%3A%2F%2F") + "%40" * 16_666),
+        ("enc_https_bare_at_100k", _join("http", "s%3A%2F%2F") + "%40" * 33_333),
+        ("enc2_https_bare_at_50k", _join("http", "s%253A%252F%252F") + "%2540" * 10_000),
+        ("enc2_https_bare_at_100k", _join("http", "s%253A%252F%252F") + "%2540" * 20_000),
         ("auth_red_2700", _join("Authori", "zation: ") + ("[redacted] " * 2700)),
         ("token_eq_5000", _join("tok", "en=") * 5000),
         ("50k_pem_hdr", (_join("-----BE", "GIN ", "CERT", "-----") + "\n") * 2200),
         ("50k_query", _join("http", "s://example.com/?") + ("a=1&" * 12_500)),
         ("100k_query", _join("http", "s://example.com/?") + ("a=1&" * 25_000)),
+        ("50k_eq", "a=1&" * 12_500),
+        ("100k_eq", "a=1&" * 25_000),
+        ("50k_colon", "a:1 " * 12_500),
         ("50k_auth_nl", _join("Authori", "zation:\n") * 3300),
         ("50k_cookie", _join("Coo", "kie: ") + ("a=1; " * 10_000)),
         ("100k_cookie", _join("Coo", "kie: ") + ("a=1; " * 20_000)),
         ("50k_brack", _join("tok", "en=") + "[" * 25_000 + "]" * 25_000),
+        ("50k_eyj", _join("ey", "J") * 16_666),
+        ("50k_https_red_sp", _join("http", "s://") + "[REDACTED] " * 4500),
+        ("50k_cli_u", "-u " * 16_666),
+        ("50k_bare_at", _join("u", ":", "p", "@") * 12_500),
     ],
 )
 def test_sanitize_diagnostic_linear_time(name: str, payload: str):
