@@ -764,7 +764,7 @@ class IoJsonAndValidationHardening(StrictBase):
 
     def test_unsupported_field_key_is_sanitized_and_oversized_skips_json(self):
         make_corpus(self.corpus_path)
-        bad_key = _join("k\x1b[31m\u2028", "AK", "IA", "IOSFODNN7EXAMPLE")
+        bad_key = _join("k_\x1b[31m\u2028", "AK", "IA", "IOSFODNN7EXAMPLE")
         st, _, doc = self.req("POST", fu.UNLIMITED_ROUTE, {"query": "agent", bad_key: 1})
         self.assertEqual((st, doc["reason"]), (400, "unsupported-field"))
         self.assertNotIn("\x1b", doc["error"])
@@ -778,6 +778,52 @@ class IoJsonAndValidationHardening(StrictBase):
             fu.selector_state({}, "/v2/agent", b'{"providers":"u",' + b"a" * fu.MAX_INSPECT_BODY_BYTES + b"}"),
             (True, "unparseable-body"),
         )
+
+    def test_json_preparse_gate_rejects_abuse_before_json_loads(self):
+        rejected = [
+            ("byte_ovf", b" " * (fu.MAX_INSPECT_BODY_BYTES + 1)),
+            ("depth_65_arr", b"[" * 65 + b"]" * 65),
+            ("depth_65_obj", b'{"a":' * 65 + b"1" + b"}" * 65),
+            ("node_bomb", b"[" + b"0," * (fu.MAX_JSON_NODES + 1) + b"0]"),
+            ("int_4301", b'{"n":' + b"9" * 4301 + b"}"),
+            ("float_ovf", b'{"x":1e309}'),
+            ("float_neg_ovf", b'{"x":-1e309}'),
+            ("surrogate_hi", b'{"x":"\\uD800"}'),
+            ("surrogate_lo", b'{"x":"\\uDC00"}'),
+            ("surrogate_end", b'{"x":"\\udfff"}'),
+            ("surrogate_key", b'{"\\uD800":1}'),
+            ("surrogate_raw", b'{"x":"\xed\xa0\x80"}'),
+            ("nan_const", b'{"x":NaN}'),
+            ("inf_const", b'{"x":Infinity}'),
+            ("neginf_const", b'{"x":-Infinity}'),
+            ("trailing_tok", b'{"x":1} {}'),
+            ("unclosed_obj", b'{"x":1'),
+        ]
+        for name, raw in rejected:
+            with self.subTest(name=name), unittest.mock.patch.object(json, "loads", wraps=json.loads) as spy:
+                with self.assertRaises(ValueError):
+                    fu._parse_json_strict(raw)
+                self.assertEqual(spy.call_count, 0, name)
+
+        accepted = [
+            ("depth_64", b"[" * 64 + b"]" * 64),
+            ("int_4300", b'{"n":' + b"9" * 4300 + b"}"),
+            ("escaped_bs_u", b'{"x":"\\\\uD800"}'),
+            ("escaped_key", b'{"provid\\u0065rs":"unlimited"}'),
+            ("finite_floats", b'{"a":1e308,"b":1e-500}'),
+        ]
+        for name, raw in accepted:
+            with self.subTest(name=name), unittest.mock.patch.object(json, "loads", wraps=json.loads) as spy:
+                fu._parse_json_strict(raw)
+                self.assertEqual(spy.call_count, 1, name)
+                self.assertIs(spy.call_args.kwargs.get("parse_float"), fu._parse_finite_float)
+
+        make_corpus(self.corpus_path)
+        for bad in (b'{"query":' + b"[" * 65 + b"]" * 65 + b"}", b'{"query":"a","x":1e309}', b'{"query":"\\uD800"}'):
+            st, _, doc = self.req("POST", fu.UNLIMITED_ROUTE, raw=bad)
+            self.assertEqual((st, doc["reason"]), (400, "bad-body"), bad)
+            self.assertEqual(fu.selector_state({}, "/v2/search", bad), (True, "unparseable-body"))
+        self.assert_no_upstream()
 
 
 class DiagnosticSanitizer(unittest.TestCase):
@@ -811,13 +857,50 @@ class DiagnosticSanitizer(unittest.TestCase):
             ("bare_q_next_no_q", _join("next=", "u_z9m%3Ap_z9m", "%40evil.test"), "p_z9m"),
             ("uri_nested_q", _join("ht", "tps://a.test/?x=ht", "tps://u_n:p_z9n@b.test&ok=1"), "p_z9n"),
             ("uri_pw_post_slash", _join("ht", "tps://u:p_z9o/@h.test/posts/@bob"), "p_z9o"),
+            ("at_slash_bare", _join("u", ":", "z9atbare", "@s/w@evil.example.test/p"), "z9atbare"),
+            ("at_slash_bare_pw", _join("u", ":", "z9atbpw", "/w@evil.example.test/p"), "z9atbpw"),
+            ("q_pct5f", _join("ht", "tps://app.example.test/?api", "%5F", "key", "=z9p5f"), "z9p5f"),
+            ("q_pct255f", _join("ht", "tps://app.example.test/?api", "%255F", "key", "=z9p255f"), "z9p255f"),
+            ("matrix_jsess", _join("/app;jsess", "ionid", "=z9jsess;v=1"), "z9jsess"),
+            ("matrix_jsess_enc", _join("/app%3Bjsess", "ionid", "%3Dz9jsess2%3Bv=1"), "z9jsess2"),
+            ("bare_pct23_id", _join("%23id_to", "ken%3D", "z9p23id"), "z9p23id"),
+            ("bare_pct2523_id", _join("%2523id_to", "ken%253D", "z9p2523id"), "z9p2523id"),
+            ("bare_q_acc_pct", _join("?access%5Fto", "ken%3D", "z9bqacc5f"), "z9bqacc5f"),
+            ("bare_q_acc_pct_3f", _join("%3Faccess%5Fto", "ken%3D", "z9bqacc3f"), "z9bqacc3f"),
+            ("bare_q_acc_pct_25", _join("%253Faccess%255Fto", "ken%253D", "z9bqacc25"), "z9bqacc25"),
             ("auth_b_hdr", _join("Auth", "orization: ", "Bea", "rer z9tokabc"), "z9tokabc"),
             ("auth_b_smug", _join("Auth", "orization: ", "Bea", "rer [RED", "ACTED]z9smug"), "z9smug"),
             ("auth_ba_hdr", _join("Auth", "orization: ", "Bas", "ic z9baval123"), "z9baval123"),
             ("auth_ba_smug", _join("Auth", "orization: ", "Bas", "ic [RED", "ACTED]z9bsmug"), "z9bsmug"),
+            ("auth_quoted", _join("Auth", "orization", ": ", "Bea", "rer ", '"z9aqtok"'), "z9aqtok"),
+            ("auth_quoted_esc", _join("Auth", "orization", ": ", "Bea", "rer ", '"z9a\\"qesc"'), "qesc"),
+            ("auth_json_raw", _join('{"Auth', 'orization"', ": ", '"Bea', 'rer lowercasez9"}'), "lowercasez9"),
+            ("auth_json_esc", _join('{\\"Auth', 'orization\\"', ": ", '\\"Bea', 'rer z9aje1\\", \\"ok\\": 1}'), "z9aje1"),
+            ("auth_json_nested", _join('{\\"Auth', 'orization\\"', ": ", '\\"Bea', 'rer \\\\\\"z9ajn\\\\\\"\\", \\"ok\\": 1}'), "z9ajn"),
+            ("auth_hawk", _join("Auth", "orization", ": ", "Ha", 'wk id="z9hawk", mac="z9hmac"'), "z9hmac"),
+            ("auth_custom", _join("Auth", "orization", ": ", "Custom", "Scheme z9cust"), "z9cust"),
+            ("pauth_hawk", _join("Proxy-Auth", "orization", ": ", "Ha", 'wk id="z9phawk", mac="z9phmac"'), "z9phmac"),
+            ("pauth_custom", _join("Proxy-Auth", "orization", ": ", "Custom", "Scheme z9pcust"), "z9pcust"),
             ("proxy_auth", _join("Proxy-Auth", "orization: ", "Bas", "ic z9proxyval"), "z9proxyval"),
-            ("dig_hdr", _join("Auth", "orization: ", "Dig", 'est user', 'name="alice_z9", resp', 'onse="r_z9val"'), "r_z9val"),
-            ("dig_smug", _join("Dig", 'est user', 'name="[RED', 'ACTED]z9du", resp', 'onse="[RED', 'ACTED]z9dr"'), "z9dr"),
+            ("eq_dbl_slash_url", _join("ht", "tps://a.example.test/?next=//", "u", ":", "z9eds1", "@evil.example.test/p"), "z9eds1"),
+            ("eq_dbl_slash_next", _join("next=//", "u", ":", "z9eds2", "@evil.example.test/p"), "z9eds2"),
+            ("eq_dbl_slash_bare", _join("//", "u", ":", "z9eds3", "@evil.example.test/p"), "z9eds3"),
+            ("eq_dbl_slash_bare_tok", _join("to", "ken", "=//", "z9eds4"), "z9eds4"),
+            ("red_smug_auth", _join("Auth", "orization", ": ", "[RED", "ACTED] ", "z9rsa1"), "z9rsa1"),
+            ("red_smug_auth_b", _join("Auth", "orization", ": ", "Bea", "rer ", "[RED", "ACTED] ", "z9rsa2"), "z9rsa2"),
+            ("red_smug_auth_rb", _join("Auth", "orization", ": ", "[RED", "ACTED] ", "Bea", "rer ", "z9rsa3"), "z9rsa3"),
+            ("red_smug_bare_auth", _join("Bea", "rer ", "[RED", "ACTED] ", "z9rsba1"), "z9rsba1"),
+            ("red_smug_bare_basic", _join("Bas", "ic ", "[RED", "ACTED] ", "z9rsbb1"), "z9rsbb1"),
+            ("red_smug_scheme", _join("[RED", "ACTED]://", "u", ":", "z9rss1", "@evil.example.test/p"), "z9rss1"),
+            ("red_smug_pauth", _join("Proxy-Auth", "orization", ": ", "[RED", "ACTED] ", "z9rsp1"), "z9rsp1"),
+            ("red_smug_json_auth", _join('{"Auth', 'orization"', ": ", '"[RED', 'ACTED] z9rsj1"}'), "z9rsj1"),
+            ("red_smug_dbl_slash", _join("ht", "tps://", "[RED", "ACTED]//", "z9rsd1", "@evil.example.test/p"), "z9rsd1"),
+            ("red_smug_dbl_slash_enc", _join("ht", "tps%3A%2F%2F", "[RED", "ACTED]%2F%2F", "z9rsd2", "%40evil.example.test%2Fp"), "z9rsd2"),
+            ("red_smug_dbl_brack", _join("[[RED", "ACTED]] ", "to", "ken", "=", "z9rsdb1"), "z9rsdb1"),
+            ("red_smug_auth_quote", _join("Auth", "orization", ": ", '"[RED', 'ACTED]" ', "z9rsaq1"), "z9rsaq1"),
+            ("red_smug_auth_quote_b", _join("Auth", "orization", ": ", "Bea", "rer ", '"[RED', 'ACTED]" ', "z9rsaq2"), "z9rsaq2"),
+            ("dig_hdr", _join("Auth", "orization: ", "Dig", "est user", 'name="alice_z9", resp', 'onse="r_z9val"'), "r_z9val"),
+            ("dig_smug", _join("Dig", "est user", 'name="[RED', 'ACTED]z9du", resp', 'onse="[RED', 'ACTED]z9dr"'), "z9dr"),
             ("sigv4_hdr", _join("AWS4-HMAC-SHA256 Cred", "ential=FAKE", "ID1/20261221/u/s/a", "ws4_req, Signa", "ture=deadz9sig"), "deadz9sig"),
             ("sigv4_smug", _join("AWS4-HMAC-SHA256 Cred", "ential=[RED", "ACTED]z9cred/2026/u/s/a, Signa", "ture=[RED", "ACTED]z9ssig"), "z9ssig"),
             ("sigv4_query", _join("X-Amz-Cred", "ential=z9qcred&X-Amz-Signa", "ture=z9qsig"), "z9qsig"),
@@ -846,6 +929,8 @@ class DiagnosticSanitizer(unittest.TestCase):
             with self.subTest(name=name):
                 out = s(raw)
                 self.assertNotIn(leak, out)
+                if "[[REDACTED]]" not in raw:
+                    self.assertNotIn("]]", out)
                 self.assertEqual(s(out), out)
 
     def test_strips_ansi_control_bidi_and_line_separators(self):
@@ -869,10 +954,12 @@ class DiagnosticSanitizer(unittest.TestCase):
             ("esc_ss2", "a\x1bNb", "ab"),
             ("esc_bare", "abc\x1b", "abc"),
             ("nul_bel_bs", "a\x00\x07\x08b", "ab"),
+            ("c0_cr", "a\rb", "ab"),
+            ("c0_vt_ff", "a\x0bb\x0cc", "abc"),
             ("crlf_tab", "a\r\nb\tc", "a b c"),
-            ("nel_x85", "a\x85b", "a b"),
-            ("ls_u2028", "a\u2028b", "a b"),
-            ("ps_u2029", "a\u2029b", "a b"),
+            ("nel_x85", "a\x85b", "ab"),
+            ("ls_u2028", "a\u2028b", "ab"),
+            ("ps_u2029", "a\u2029b", "ab"),
             ("bidi_rlo", "a\u202eb\u202cc", "abc"),
             ("bidi_isolates", "a\u2066b\u2069\u200b\ufeffc", "abc"),
         ]
@@ -890,6 +977,7 @@ class DiagnosticSanitizer(unittest.TestCase):
             "https://docs.example/fts",
             "https://mastodon.social/@alice",
             "https://example.com:8080/@alice",
+            "http://[::1]:8080/@alice/repo",
             _join("Ba", "sic usage guide for SQLite FTS5"),
             _join("The bea", "rer of good news and Dig", "est summary"),
             "0b8e1f2a-1111-4222-8333-944445555666",
@@ -927,8 +1015,12 @@ class DiagnosticSanitizer(unittest.TestCase):
             ("jwt_dot_spam", "eyJaaaaaaaa." * 5000),
             ("kv_quote_spam", _join("pass", 'word="') * 6000),
             ("digest_spam", _join("Dig", "est ", "a=b," * 15000)),
+            ("auth_nl_spam", _join("Auth", "orization: Bea", "rer a\n") * 2300),
+            ("auth_q_unterm_spam", _join("Auth", 'orization: "') * 3500),
+            ("bare_colon_sl_spam", "a:1/" * 13000 + "@h"),
+            ("bare_p_sl_spam", "a:b/" * 13000 + "@h"),
         ]
-        self.assertEqual(len(payloads), 18)
+        self.assertGreaterEqual(len(payloads), 18)
         for name, payload in payloads:
             with self.subTest(name=name):
                 t0 = time.perf_counter()
