@@ -497,6 +497,21 @@ _GH_PAT_RE = re.compile(
         r"[A-Za-z0-9_]{16,})",
     )
 )
+_GITLAB_PAT_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_-])",
+        "gl",
+        "pat-",
+        r"(?=[A-Za-z0-9_.-]{16})[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*",
+    )
+)
+_HF_TOK_RE = re.compile(
+    _join(
+        r"(?<![A-Za-z0-9_])",
+        "hf",
+        r"_[A-Za-z0-9]{16,}",
+    )
+)
 _AWS_PREFIXES = (
     _join("AK", "IA"),
     _join("AS", "IA"),
@@ -579,6 +594,8 @@ _PROSE_VAL_END_RE = re.compile(r"[\s,;}\])<>\"']")
 _PROSE_LINE_DQ_RE = re.compile(r'["\r\n]')
 _PROSE_LINE_SQ_RE = re.compile(r"['\r\n]")
 _PROSE_TOK_HINTS = (_K_TOK, _K_SEC, "key", _K_PW, _K_PWD_LONG, _K_PPHR)
+_KV_TAIL_TOKEN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^=\s]")
+_SMUG_STOP_WORDS = _PROSE_STOPWORDS | frozenset({"ok", "done", "next", "end"})
 _CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])")
 _KEY_PART_RE = re.compile(r"[_.-]+")
 _PEM_BEGIN_MARK = _join("-----", "BEG", "IN ")
@@ -2182,8 +2199,15 @@ def _consume_kv_value(text: str, pos: int, key_quote: str, sep: str) -> tuple[in
             return pos + 1, hit, q_char, ""
         return pos + 1, cur, q_char, ""
 
-    if text[pos] == "[" and text.startswith(_REDACTED, pos):
-        return pos, pos + len(_REDACTED), "", ""
+    if text[pos] == "[":
+        if text.startswith(_REDACTED, pos):
+            return pos, pos + len(_REDACTED), "", ""
+        after_lb = _skip_leading_brackets(text, pos, n)
+        if text.startswith("REDACTED]", after_lb):
+            r_end = after_lb + len("REDACTED]")
+            while r_end < n and text[r_end] == "]":
+                r_end += 1
+            return pos, r_end, "", ""
     is_yaml = ":" in sep and "=" not in sep
     end_m = (_KV_YAML_END_RE if is_yaml else _KV_EQ_END_RE).search(text, pos)
     cur = end_m.start() if end_m is not None else n
@@ -2259,6 +2283,70 @@ def _redact_kv_secrets(text: str) -> str:
     return "".join(out)
 
 
+def _consume_smuggled_redacted_tail(text: str, r_end: int, *, strict_sep: bool) -> int:
+    """Extend past unredacted token(s) smuggled after '[REDACTED]' and horizontal space."""
+    n = len(text)
+    red_tail = "REDACTED]"
+    red_tail_len = len(red_tail)
+    startswith = text.startswith
+    cur = r_end
+    tail_end = r_end
+    saw_secret = False
+    while cur < n and text[cur] in (" ", "\t"):
+        ws_end = cur
+        while ws_end < n and text[ws_end] in (" ", "\t"):
+            ws_end += 1
+        if ws_end >= n:
+            break
+        ch = text[ws_end]
+        if ch in ("\r", "\n", ",", ";", "}", "]", ")", "<", ">", '"', "'", "-", "("):
+            break
+        search_from = ws_end
+        if ch == "[":
+            after_lb = _skip_leading_brackets(text, ws_end, n)
+            if startswith(red_tail, after_lb):
+                b_end = after_lb + red_tail_len
+                while b_end < n and text[b_end] == "]":
+                    b_end += 1
+                if b_end == n or _PROSE_VAL_END_RE.match(text, b_end) is not None:
+                    cur = b_end
+                    if saw_secret:
+                        tail_end = b_end
+                    continue
+                if text[b_end] in (".", "?"):
+                    q_end = b_end + 1
+                    while q_end < n and text[q_end] in (".", "?"):
+                        q_end += 1
+                    if q_end == n or text[q_end].isspace():
+                        cur = b_end
+                        if saw_secret:
+                            tail_end = b_end
+                        continue
+                search_from = b_end
+        end_m = _PROSE_VAL_END_RE.search(text, search_from)
+        tok_end = end_m.start() if end_m is not None else n
+        cand_end = tok_end
+        if cand_end > ws_end and text[cand_end - 1] in (".", "?"):
+            cand_end = _strip_trail_q_dot_space(text, ws_end, cand_end)
+        if cand_end <= ws_end:
+            break
+        cand = text[ws_end:cand_end]
+        if cand.lower() in _SMUG_STOP_WORDS:
+            break
+        if (
+            cand.endswith(":")
+            or _KV_TAIL_TOKEN_RE.match(cand) is not None
+            or _CLI_SCHEME_HEAD_RE.match(cand) is not None
+        ):
+            break
+        if not strict_sep and len(cand) < 8 and not any(c.isdigit() or c in "_-+=/:." for c in cand):
+            break
+        saw_secret = True
+        tail_end = cand_end
+        cur = cand_end
+    return tail_end if saw_secret else r_end
+
+
 def _redact_prose_pattern(
     text: str,
     head_re: re.Pattern[str],
@@ -2288,6 +2376,16 @@ def _redact_prose_pattern(
             if startswith(_REDACTED, val_start):
                 r_end = val_start + red_len
                 if r_end == n or text[r_end] in (" ", "\t", "\r", "\n", ",", ";", "}", "]", ")", "<", ">", '"', "'"):
+                    if r_end < n and text[r_end] in (" ", "\t"):
+                        sep_s = match.group(2).strip().lower()
+                        strict_sep = bool(sep_s) and sep_s.endswith((":", "=", "is", "was", "equals"))
+                        tail_end = _consume_smuggled_redacted_tail(text, r_end, strict_sep=strict_sep)
+                        if tail_end > r_end:
+                            out.append(text[emitted:val_start])
+                            out.append(_REDACTED)
+                            emitted = tail_end
+                            pos = tail_end
+                            continue
                     pos = r_end
                     continue
                 if text[r_end] in (".", "?"):
@@ -2312,6 +2410,16 @@ def _redact_prose_pattern(
                 while r_end < n and text[r_end] == "]":
                     r_end += 1
                 if r_end == n or _PROSE_VAL_END_RE.match(text, r_end) is not None:
+                    if r_end < n and text[r_end] in (" ", "\t"):
+                        sep_s = match.group(2).strip().lower()
+                        strict_sep = bool(sep_s) and sep_s.endswith((":", "=", "is", "was", "equals"))
+                        tail_end = _consume_smuggled_redacted_tail(text, r_end, strict_sep=strict_sep)
+                        if tail_end > r_end:
+                            out.append(text[emitted:val_start])
+                            out.append(_REDACTED)
+                            emitted = tail_end
+                            pos = tail_end
+                            continue
                     pos = r_end
                     continue
                 if text[r_end] in (".", "?"):
@@ -2443,6 +2551,10 @@ def sanitize_diagnostic(
         cleaned = _DISCORD_WH_REL_RE.sub(_REDACTED, cleaned)
     if "gh" in cleaned or _join("git", "hub_pat_") in cleaned:
         cleaned = _GH_PAT_RE.sub(_REDACTED, cleaned)
+    if _join("gl", "pat-") in cleaned:
+        cleaned = _GITLAB_PAT_RE.sub(_REDACTED, cleaned)
+    if _join("hf", "_") in cleaned:
+        cleaned = _HF_TOK_RE.sub(_REDACTED, cleaned)
     if any(p in cleaned for p in _AWS_PREFIXES):
         cleaned = _AWS_AKIA_RE.sub(_REDACTED, cleaned)
     if _join("xo", "x") in cleaned:

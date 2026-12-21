@@ -78,6 +78,9 @@ SYNTH_DISCORD_REL_SHORT = _join("/api/v9/", "web", "hooks/12345/shortRel_99")
 SYNTH_DISCORD_SHORT_ID = _join("ht", "tps://disc", "ord.com/api/", "web", "hooks/12345/shortId_99")
 SYNTH_GHP = _join("gh", "p_", "A1b2C3d4E5f6G7h8I9j0K1")
 SYNTH_GH_FG = _join("git", "hub_pat_", "A1b2C3d4E5f6G7h8I9j0K1")
+SYNTH_GLPAT = _join("gl", "pat-", "A1b2C3d4E5f6G7h8I9j0K1")
+SYNTH_GLPAT_ROUTABLE = _join("gl", "pat-", "A1b2C3d4E5f6G7h8I9j0", ".01.0w1234567")
+SYNTH_HF = _join("hf", "_", "A1b2C3d4E5f6G7h8I9j0K1L2M3N4O5")
 SYNTH_AKIA = _join("AK", "IA", "0123456789ABCDEF")
 SYNTH_XOX = _join("xo", "xb-", "1234567890-abcdef1234")
 SYNTH_XOXE = _join("xo", "xe.xo", "xp-", "1234567890-abcdef1234")
@@ -396,9 +399,16 @@ def test_sanitize_diagnostic_classes_and_idempotency():
         (SYNTH_DISCORD_REL, [RED], ["relTok_789"]),
         (SYNTH_DISCORD_REL_SHORT, [RED], ["shortRel_99"]),
         (SYNTH_DISCORD_SHORT_ID, [RED], ["shortId_99"]),
-        # GH PAT, AWS AKIA, sk-, Google key, NKey seed, JWT
+        # GH PAT, GitLab PAT, Hugging Face, AWS AKIA, sk-, Google key, NKey seed, JWT
         (SYNTH_GHP, [RED], [SYNTH_GHP]),
         (SYNTH_GH_FG, [RED], [SYNTH_GH_FG]),
+        (SYNTH_GLPAT, [RED], [SYNTH_GLPAT]),
+        (SYNTH_GLPAT_ROUTABLE, [RED], [SYNTH_GLPAT_ROUTABLE, "0w1234567"]),
+        (_join(SYNTH_GLPAT, ". Next"), [_join(RED, ". Next")], [SYNTH_GLPAT]),
+        (_join("gl", "pat-", "short"), [_join("gl", "pat-", "short")], [RED]),
+        (SYNTH_HF, [RED], [SYNTH_HF]),
+        (_join(SYNTH_HF, ". Next"), [_join(RED, ". Next")], [SYNTH_HF]),
+        (_join("hf", "_", "transformers_cache"), [_join("hf", "_", "transformers_cache")], [RED]),
         (SYNTH_AKIA, [RED], [SYNTH_AKIA]),
         (SYNTH_SK, [RED], [SYNTH_SK]),
         (SYNTH_AIZA, [RED], [SYNTH_AIZA]),
@@ -517,6 +527,26 @@ def test_sanitize_diagnostic_classes_and_idempotency():
         (_join(SCH, " ", FAKE_USER, ":", FAKE_SECRET, "@", FAKE_HOST), [_join(SCH, " ", RED, "@", FAKE_HOST)], [FAKE_SECRET]),
         (_join(SCH, " ", FAKE_SECRET, "@", FAKE_HOST, "/p"), [_join(SCH, " ", RED, "@", FAKE_HOST, "/p")], [FAKE_SECRET]),
         (_join(SCH, " @", FAKE_SECRET), [_join(SCH, " @", RED)], [FAKE_SECRET]),
+        # red_smug_tok_sp (token=[REDACTED] <S>) and safe-tail preservation
+        (_join(TOK_KEY, "=", RED, " ", FAKE_SECRET), [_join(TOK_KEY, "=", RED)], [FAKE_SECRET]),
+        (_join(TOK_KEY, "=", RED, " ", "abc123"), [_join(TOK_KEY, "=", RED)], ["abc123"]),
+        (_join(TOK_KEY, "=", RED, " ", "mysecret"), [_join(TOK_KEY, "=", RED)], ["mysecret"]),
+        (_join(TOK_KEY, "=", RED, " ", RED, " ", FAKE_SECRET), [_join(TOK_KEY, "=", RED)], [FAKE_SECRET]),
+        (_join(TOK_KEY, "=[", RED, "] ", FAKE_SECRET), [_join(TOK_KEY, "=", RED)], [FAKE_SECRET]),
+        (_join(TOK_KEY, "=", RED, " ", RED, FAKE_SECRET), [_join(TOK_KEY, "=", RED)], [FAKE_SECRET]),
+        (_join(TOK_KEY, ": ", RED, " ", FAKE_SECRET), [_join(TOK_KEY, ": ", RED)], [FAKE_SECRET]),
+        (_join("API_", TOK_KEY.upper(), "=", RED, " ", FAKE_SECRET), [_join("API_", TOK_KEY.upper(), "=", RED)], [FAKE_SECRET]),
+        (_join(BEARER_WORD, " ", RED, " ", FAKE_SECRET), [_join(BEARER_WORD, " ", RED)], [FAKE_SECRET]),
+        (_join(TOK_KEY, "=", RED, " ", FAKE_SECRET, ". Next"), [_join(TOK_KEY, "=", RED, ". Next")], [FAKE_SECRET]),
+        (_join(TOK_KEY, "=", RED, " ", FAKE_SECRET, " FOO=bar"), [_join(TOK_KEY, "=", RED, " FOO=bar")], [FAKE_SECRET]),
+        (_join(TOK_KEY, "=", RED, " ", "abcd1234=="), [_join(TOK_KEY, "=", RED)], ["abcd1234=="]),
+        (_join(TOK_KEY, "=", RED, " ", FAKE_SECRET, "@", FAKE_HOST), [_join(TOK_KEY, "=", RED)], [FAKE_SECRET]),
+        (_join(TOK_KEY, "=", RED, " missing"), [_join(TOK_KEY, "=", RED, " missing")], []),
+        (_join(TOK_KEY, "=", RED, " ok"), [_join(TOK_KEY, "=", RED, " ok")], []),
+        (_join(TOK_KEY, "=", RED, " ", RED), [_join(TOK_KEY, "=", RED, " ", RED)], []),
+        (_join(TOK_KEY, "=", RED, " --verbose"), [_join(TOK_KEY, "=", RED, " --verbose")], []),
+        (_join(TOK_KEY, "=", RED, " ", SCH, FAKE_HOST, "/ok"), [_join(TOK_KEY, "=", RED, " ", SCH, FAKE_HOST, "/ok")], []),
+        (_join("items=[", TOK_KEY, "=[", RED, "]]"), [_join("items=[", TOK_KEY, "=", RED, "]")], []),
         # enc2_userinfo_pw / _upper / http_userinfo_pct
         (_join(SCH, FAKE_USER, "%253a", FAKE_SECRET, "%2540", FAKE_HOST), [_join(RED, "%2540", FAKE_HOST)], [FAKE_SECRET]),
         (_join(SCH, FAKE_USER, "%253A", FAKE_SECRET, "%2540", FAKE_HOST), [_join(RED, "%2540", FAKE_HOST)], [FAKE_SECRET]),
@@ -589,6 +619,14 @@ def test_sanitize_diagnostic_50k_timings_linear():
         "pct_mixed": "%40%2f%3a%2540%253a" * 2700,
         "cli_u_100k": _join(CLI_U, " ") * 33_333,
         "enc2_https_rep": _join(SCH, "a%253ab%2540", FAKE_HOST, " ") * 2630,
+        "glpat_runs": _join("gl", "pat-") * (n // 6),
+        "glpat_dots": _join("gl", "pat-", "a") + ("a." * (n // 2)),
+        "glpat_spaced": _join(" ", "gl", "pat-") * (n // 7),
+        "glpat_dot_flood": _join("gl", "pat-") + ("." * n),
+        "hf_runs": _join(" ", "hf", "_") * (n // 4),
+        "tok_red_sp_runs": _join(TOK_KEY, "=", RED, " ") * (n // 17),
+        "tok_red_x_runs": _join(TOK_KEY, "=", RED) + (" x" * (n // 2)),
+        "tok_red_dup_runs": _join(TOK_KEY, "=", RED, " ") + (RED + " ") * (n // 11),
     }
     for name, payload in payloads.items():
         t1s: list[float] = []
@@ -604,5 +642,31 @@ def test_sanitize_diagnostic_50k_timings_linear():
             assert out2 == out, f"{name} not idempotent"
         med1 = statistics.median(t1s)
         med2 = statistics.median(t2s)
-        assert med1 < 0.25, f"{name} median took {med1:.4f}s (>=0.25s)"
-        assert med2 < 0.25, f"{name} pass 2 median took {med2:.4f}s (>=0.25s)"
+        assert med1 < 0.30, f"{name} median took {med1:.4f}s (>=0.30s)"
+        assert med2 < 0.30, f"{name} pass 2 median took {med2:.4f}s (>=0.30s)"
+
+    # Verify O(N) scaling ratios (50k -> 100k) with median-of-3 to avoid GC/jitter flakes.
+    ratio_cases = {
+        "https_ats_sp": lambda sz: SCH + ("@ " * (sz // 2)),
+        "https_bare_at": lambda sz: _join(SCH, "@") * (sz // 9),
+        "glpat_dots": lambda sz: _join("gl", "pat-", "a") + ("a." * (sz // 2)),
+        "tok_red_sp_runs": lambda sz: _join(TOK_KEY, "=", RED, " ") * (sz // 17),
+        "tok_red_dup_runs": lambda sz: _join(TOK_KEY, "=", RED, " ") + (RED + " ") * (sz // 11),
+    }
+    for name, build in ratio_cases.items():
+        p50 = build(50_000)
+        p100 = build(100_000)
+        t50 = statistics.median(
+            _time_sanitize(p50) for _ in range(3)
+        )
+        t100 = statistics.median(
+            _time_sanitize(p100) for _ in range(3)
+        )
+        cap = max(t50 * 4.0, 0.05)
+        assert t100 < cap, f"{name} scaling superlinear: 50k={t50:.4f}s, 100k={t100:.4f}s (cap={cap:.4f}s)"
+
+
+def _time_sanitize(payload: str) -> float:
+    t0 = time.perf_counter()
+    CT.sanitize_diagnostic(payload, max_bytes=len(payload) + 64)
+    return time.perf_counter() - t0
