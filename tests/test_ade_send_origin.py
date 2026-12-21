@@ -402,6 +402,60 @@ def test_strict_json_rejects_dup_keys_nonfinite_deep_and_bad_schema(tmp_path):
         assert so._read_cache(cache) == {}
 
 
+def test_json_preparse_rejects_invalid_vectors_before_json_loads():
+    from unittest.mock import patch
+
+    orig_loads = json.loads
+    preparse_reject = [
+        ("depth_65", "[" * 65 + "]" * 65),
+        ("depth_129", "[" * 129 + "]" * 129),
+        ("float_ovf", '{"a":1e309}'),
+        ("float_ovf_neg", '{"a":-1e309}'),
+        ("float_nan", '{"a":NaN}'),
+        ("float_inf", '{"a":Infinity}'),
+        ("float_ninf", '{"a":-Infinity}'),
+        ("int_4301", '{"a":1' + ("0" * 4300) + "}"),
+        ("surr_esc_high", '{"s":"\\uD800"}'),
+        ("surr_esc_low", '{"s":"\\uDC00"}'),
+        ("surr_esc_pair", '{"s":"\\uD83D\\uDE00"}'),
+        ("surr_raw", '{"s":"\ud800"}'),
+        ("trailing_garbage", '{"a":1} trailing'),
+        ("trailing_obj", '{"a":1}{}'),
+        ("trailing_comma", '{"a":1,}'),
+        ("leading_zero", '{"a":01}'),
+        ("empty", ""),
+        ("unterm_obj", '{"a":1'),
+    ]
+    for name, payload in preparse_reject:
+        calls = [0]
+
+        def _spy(*args, _calls=calls, **kwargs):
+            _calls[0] += 1
+            return orig_loads(*args, **kwargs)
+
+        with patch.object(so.json, "loads", side_effect=_spy), pytest.raises(ValueError):
+            so._loads_strict_json(payload, max_bytes=1024 * 1024)
+        assert calls[0] == 0, f"{name}: reached json.loads {calls[0]} time(s)"
+
+    dup_calls = [0]
+
+    def _dup_spy(*args, **kwargs):
+        dup_calls[0] += 1
+        return orig_loads(*args, **kwargs)
+
+    with patch.object(so.json, "loads", side_effect=_dup_spy), pytest.raises(ValueError):
+        so._loads_strict_json('{"a":1,"a":2}', max_bytes=1024 * 1024)
+    assert dup_calls[0] == 1
+
+    valid = so._loads_strict_json(
+        '{"features":{"systemMessageOrigin":true},"n":1e308,"s":"ok\\\\uD800"}',
+        max_bytes=1024 * 1024,
+    )
+    assert valid["features"]["systemMessageOrigin"] is True
+    assert valid["n"] == 1e308
+    assert valid["s"] == "ok\\uD800"
+
+
 def test_probe_rejects_dup_keys_nonfinite_oversize_timeout_and_bad_argv(tmp_path, monkeypatch):
     def _mk(name: str, body: str) -> str:
         p = tmp_path / name
@@ -636,6 +690,95 @@ def test_sanitize_adversarial_inputs_under_100ms():
         ("kv_repeat", _join("to", "ken=a&") * 8000),
     ]
     assert len(cases) == 18
+    for name, payload in cases:
+        assert 50000 <= len(payload) <= 66000, f"{name}: len={len(payload)}"
+        t0 = time.perf_counter()
+        out = so.sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"{name}: took {elapsed:.3f}s"
+        assert so.sanitize_diagnostic(out) == out, f"{name}: not idempotent"
+
+
+def test_sanitize_wave2_core_and_smuggling_probes():
+    probes = [
+        ("at_slash_bare_raw", _join("u_rev", ":", "w2AsbRaw", "@/repo"), "w2AsbRaw"),
+        ("at_slash_bare_pct1", _join("u_rev", "%3A", "w2AsbP1", "%40%2Frepo"), "w2AsbP1"),
+        ("at_slash_bare_pct2", _join("u_rev", "%253A", "w2AsbP2", "%2540%252Frepo"), "w2AsbP2"),
+        ("at_slash_bare_eq", _join("url=u_rev", ":", "w2AsbEq", "@/repo"), "w2AsbEq"),
+        ("q_pct5f_api", _join("https://app.test/?api", "%5F", "key=", "w2Pct5fA"), "w2Pct5fA"),
+        ("q_pct5f_acc", _join("https://app.test/?access", "%5f", "token=", "w2Pct5fB"), "w2Pct5fB"),
+        ("q_pct255f_api", _join("https://app.test/?api", "%255F", "key=", "w2Pct255fA"), "w2Pct255fA"),
+        ("q_pct255f_acc", _join("https://app.test/?access", "%255f", "token%253D", "w2Pct255fB"), "w2Pct255fB"),
+        ("q_pct2d_hdr", _join("https://app.test/?x", "%2D", "api", "%2D", "key=", "w2Pct2dA"), "w2Pct2dA"),
+        ("q_pct252d_hdr", _join("https://app.test/?x", "%252D", "api", "%252D", "key%253D", "w2Pct252dA"), "w2Pct252dA"),
+        ("matrix_jsess_raw", _join("https://app.test/api;j", "sessionid=", "w2JsessRaw", "?x=1"), "w2JsessRaw"),
+        ("matrix_jsess_upper", _join("https://app.test/api;J", "SESSIONID=", "w2JsessUp", ";v=1"), "w2JsessUp"),
+        ("matrix_jsess_pct1", _join("https://app.test/api%3Bj", "sessionid%3D", "w2JsessP1", "%3Fx=1"), "w2JsessP1"),
+        ("matrix_jsess_pct2", _join("https://app.test/api%253Bj", "sessionid%253D", "w2JsessP2", "%253Fx=1"), "w2JsessP2"),
+        ("bare_pct23_id", _join("app%23id", "_token=", "w2Pct23Id"), "w2Pct23Id"),
+        ("bare_pct23_id_eq", _join("app%23id", "_token%3D", "w2Pct23IdEq"), "w2Pct23IdEq"),
+        ("bare_pct2523_id", _join("app%2523id", "_token=", "w2Pct2523Id"), "w2Pct2523Id"),
+        ("bare_pct2523_id_eq", _join("app%2523id", "_token%253D", "w2Pct2523IdEq"), "w2Pct2523IdEq"),
+        ("bare_q_acc_pct_q", _join("?access", "_token%3D", "w2BqAcc1"), "w2BqAcc1"),
+        ("bare_q_acc_pct_3f", _join("app%3Faccess", "_token%3D", "w2BqAcc2"), "w2BqAcc2"),
+        ("bare_q_acc_pct_253f", _join("app%253Faccess", "_token%253D", "w2BqAcc3"), "w2BqAcc3"),
+        ("bare_q_acc_pct_26", _join("app?x=1%26access", "_token%3D", "w2BqAcc4"), "w2BqAcc4"),
+        ("bare_q_acc_pct_3f_5f", _join("app%3Faccess", "%5F", "token%3D", "w2BqAcc5"), "w2BqAcc5"),
+        ("eq_dbl_slash_next", _join("https://app.test/?next=//", "u", ":", "w2EqNext", "@evil.test"), "w2EqNext"),
+        ("red_smug_auth_quote", _join('Authorization: "[REDACTED]" ', "w2AqSmug1"), "w2AqSmug1"),
+        ("red_smug_auth_quote_br", _join('Authorization: "Bearer [REDACTED]" ', "w2AqSmug2"), "w2AqSmug2"),
+        ("red_smug_auth_quote_in", _join('Authorization: Bearer "[REDACTED]" ', "w2AqSmug3"), "w2AqSmug3"),
+        ("red_smug_auth_quote_ns", _join('Authorization: "[REDACTED]"', "w2AqSmug4"), "w2AqSmug4"),
+        ("red_smug_auth_quote_esc", _join('\\"Authorization\\": \\"[REDACTED]\\" ', "w2AqSmug5"), "w2AqSmug5"),
+        ("red_smug_next_at_slash", _join("https://app.test/?next=https://[REDACTED]/", "u", ":", "w2Na1", "@evil.test"), "w2Na1"),
+        ("red_smug_next_at_dbl", _join("https://app.test/?next=https://[REDACTED]//", "u", ":", "w2Na2", "@evil.test"), "w2Na2"),
+        ("red_smug_next_at_sa", _join("https://app.test/?next=https://[REDACTED]/@", "u", ":", "w2Na3", "@evil.test"), "w2Na3"),
+        ("red_smug_next_at_port", _join("https://app.test/?next=https://[REDACTED]:443/@", "u", ":", "w2Na4", "@evil.test"), "w2Na4"),
+        ("red_smug_next_at_bs", _join("https://app.test/?next=https://[REDACTED]\\@", "u", ":", "w2Na5", "@evil.test"), "w2Na5"),
+        ("red_smug_next_at_bare", _join("https://app.test/?next=[REDACTED]@", "u", ":", "w2Na6", "@evil.test"), "w2Na6"),
+        ("red_smug_next_at_col", _join("https://app.test/?next=[REDACTED]:", "w2Na7", "@evil.test"), "w2Na7"),
+        ("red_smug_next_at_bsl", _join("https://app.test/?next=[REDACTED]/", "u", ":", "w2Na8", "@evil.test"), "w2Na8"),
+        ("red_smug_next_at_pct", _join("https://app.test/?next=https%3A%2F%2F[REDACTED]%2F", "u%3A", "w2Na9", "%40evil.test"), "w2Na9"),
+        ("red_smug_next_at_amp", _join("https://app.test/?next=https://[REDACTED]%26", "u", ":", "w2Na10", "@evil.test"), "w2Na10"),
+        ("red_smug_next_at_np", _join("https://app.test/?next=https://[REDACTED]@", "u", ":", "w2Na11", "/x"), "w2Na11"),
+        ("red_smug_next_at_rr", _join("https://app.test/?next=https://[REDACTED]@[REDACTED]/", "u", ":", "w2Na12", "@evil.test"), "w2Na12"),
+        ("red_smug_next_at_ra", _join("https://app.test/?next=https://[REDACTED]@/", "u", ":", "w2Na13", "@evil.test"), "w2Na13"),
+        ("red_smug_next_at_hp", _join("https://app.test/?next=https://a.test:443/@", "u", ":", "w2Na14", "@evil.test"), "w2Na14"),
+        ("red_smug_next_at_hps", _join("https://app.test/?next=https://a.test:443/", "u", ":", "w2Na15", "@evil.test"), "w2Na15"),
+        ("red_smug_next_at_enc", _join("https://app.test/?next=https://a%2Fb:", "w2Na16", "@evil.test"), "w2Na16"),
+        ("red_smug_next_at_br", _join("Bearer [REDACTED] ", "next@evil.test"), "next@evil.test"),
+    ]
+    for name, raw, forbidden in probes:
+        out = so.sanitize_diagnostic(raw)
+        assert forbidden not in out, f"{name}: leaked {forbidden!r} in {out!r}"
+        assert "[REDACTED]" in out, f"{name}: missing marker in {out!r}"
+        assert "]]" not in out, f"{name}: bracket doubling in {out!r}"
+        assert so.sanitize_diagnostic(out) == out, f"{name}: not idempotent: {out!r}"
+
+    # Verify trailing headers and query suffixes survive scrubbing.
+    assert so.sanitize_diagnostic(_join('Authorization: "[REDACTED]" ', "w2HdrTok", " X-Trace: ok")) == "Authorization: [REDACTED] X-Trace: ok"
+    assert so.sanitize_diagnostic(_join("https://app.test/api;j", "sessionid=", "w2JTok", "?x=1")) == "https://app.test/api;jsessionid=[REDACTED]?x=1"
+    for clean in (
+        '{"Authorization": "Bearer [REDACTED]", "other": "ok"}',
+        "https://app.test/?next=https://[REDACTED]@host.test:8080/x",
+        "https://[REDACTED]@example.test/users/alice@example.com",
+        "mailto:alice@example.com",
+    ):
+        assert so.sanitize_diagnostic(clean) == clean
+
+
+def test_sanitize_wave2_adversarial_under_100ms():
+    import time
+
+    cases = [
+        ("at_slash_flood", _join("u", ":", "p@/") * 10000),
+        ("red_at_flood", "[REDACTED]@a@" * 4000),
+        ("pct5f_repeat", _join("api", "%5F", "key=a&") * 4500),
+        ("pct23_repeat", _join("x%23id", "_token=a&") * 3500),
+        ("jsess_repeat", _join("x;j", "sessionid=a;") * 3500),
+        ("bearer_red_at_flood", "Bearer [REDACTED] " + "a@b.c " * 8500),
+        ("auth_q_smug_flood", 'Authorization: "[REDACTED]" ' + "a " * 25000),
+    ]
     for name, payload in cases:
         assert 50000 <= len(payload) <= 66000, f"{name}: len={len(payload)}"
         t0 = time.perf_counter()
