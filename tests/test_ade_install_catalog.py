@@ -484,6 +484,102 @@ def test_diagnostic_sanitizer_double_bracket_smuggling_exact_and_idempotent() ->
         assert secret not in out
 
 
+def test_diagnostic_sanitizer_wave5_chained_cli_discord_digest_nocolon() -> None:
+    s = cat._sanitize_diagnostic
+    secret = _join("s3cr3t", "Z9xQ7mK2p")
+    wh_tok = _join("X" * 12, "Y" * 12)
+    cases = [
+        # Chained eq_dbl_slash_red_red_sp / eq_dbl_slash_red_sp_red (pass-1 collapse, idem=0)
+        (_join("tok", "en=// [REDACTED] [REDACTED] ", secret), "token=[REDACTED]"),
+        (_join("tok", "en=//[REDACTED] [REDACTED] ", secret), "token=[REDACTED]"),
+        (_join("tok", "en=// [REDACTED] [REDACTED] [REDACTED] ", secret), "token=[REDACTED]"),
+        (_join("tok", "en=// [REDACTED] ", secret, " [REDACTED]"), "token=[REDACTED]"),
+        (_join("tok", "en=//[REDACTED] ", secret, " [REDACTED]"), "token=[REDACTED]"),
+        (_join("tok", "en=// [REDACTED] [REDACTED] ", secret, " [REDACTED]"), "token=[REDACTED]"),
+        (_join("tok", "en=// ", secret), "token=[REDACTED]"),
+        (_join("tok", "en=/// [REDACTED] [REDACTED] ", secret), "token=[REDACTED]"),
+        (_join("tok", "en=\\/\\/ [REDACTED] [REDACTED] ", secret), "token=[REDACTED]"),
+        (_join("tok", "en=%2F%2F%20[REDACTED]%20[REDACTED]%20", secret), "token=[REDACTED]"),
+        (_join("tok", "en%3D%2F%2F%20[REDACTED]%20[REDACTED]%20", secret), "token%3D[REDACTED]"),
+        (_join("//tok", "en=[REDACTED] ", secret), "//token=[REDACTED]"),
+        (_join("https://[REDACTED] [REDACTED] ", secret), "https://[REDACTED]"),
+        (_join("https://[REDACTED] [REDACTED] ", secret, "@example.com/a"), "https://[REDACTED]@example.com/a"),
+        (_join("// [REDACTED] [REDACTED] ", secret), "//[REDACTED]"),
+        # Preserve URLs, flags, key=val, headers, query params, and prose after // and chained markers
+        (_join("tok", "en=// [REDACTED] [REDACTED] ", secret, " ok=1"), "token=[REDACTED] ok=1"),
+        (_join("tok", "en=// [REDACTED] [REDACTED] ", secret, "&ok=1"), "token=[REDACTED]&ok=1"),
+        (_join("tok", "en=// [REDACTED] [REDACTED] ", secret, " for call"), "token=[REDACTED] for call"),
+        (_join("tok", "en=// [REDACTED] [REDACTED] ", secret, " https://example.com/a"), "token=[REDACTED] https://example.com/a"),
+        (_join("tok", "en=// [REDACTED] [REDACTED] ", secret, " --verbose"), "token=[REDACTED] --verbose"),
+        (_join("tok", "en=// [REDACTED] [REDACTED] ", secret, " Host: example.com"), "token=[REDACTED] Host: example.com"),
+        (_join("tok", "en=// ok=1"), "token=[REDACTED] ok=1"),
+        (_join("tok", "en=// for call"), "token=[REDACTED] for call"),
+        (_join("tok", "en=// https://example.com/a"), "token=[REDACTED] https://example.com/a"),
+        (_join("tok", "en=// --verbose"), "token=[REDACTED] --verbose"),
+        (_join("tok", "en=// Host: example.com"), "token=[REDACTED] Host: example.com"),
+        (_join("tok", "en=// [REDACTED] for call"), "token=[REDACTED] for call"),
+        (_join("tok", "en=// [REDACTED] https://example.com/a"), "token=[REDACTED] https://example.com/a"),
+        (_join("tok", "en=// [REDACTED] --verbose"), "token=[REDACTED] --verbose"),
+        (_join("tok", "en=// [REDACTED] ok=1"), "token=[REDACTED] ok=1"),
+        (_join("tok", "en=// [REDACTED] Host: example.com"), "token=[REDACTED] Host: example.com"),
+        # cli_bearer_dbl_* variants (preserving curl -u / -U / --oauth2-bearer URLs)
+        (_join("curl --bear", "er [[REDACTED]] ", secret), "curl --bearer [REDACTED]"),
+        (_join("curl --bear", "er=[[REDACTED]] ", secret), "curl --bearer=[REDACTED]"),
+        (_join("curl --bear", "er //[REDACTED] ", secret), "curl --bearer [REDACTED]"),
+        (_join("curl --bear", "er // [REDACTED] ", secret), "curl --bearer [REDACTED]"),
+        (_join("curl --bear", "er // [REDACTED] [REDACTED] ", secret), "curl --bearer [REDACTED]"),
+        (_join("curl --bear", "er=// [REDACTED] [REDACTED] ", secret), "curl --bearer=[REDACTED]"),
+        (_join("curl --bear", "er [[REDACTED]] ", secret, " https://example.com/a"), "curl --bearer [REDACTED] https://example.com/a"),
+        (_join("curl --bear", "er [[REDACTED]] ", secret, " --silent https://example.com/a"), "curl --bearer [REDACTED] --silent https://example.com/a"),
+        (_join("curl --bear", "er [[REDACTED]] ", secret, " && echo ok"), "curl --bearer [REDACTED] && echo ok"),
+        (_join("curl --oauth2-bear", "er [[REDACTED]] ", secret, " https://example.com/a"), "curl --oauth2-bearer [REDACTED] https://example.com/a"),
+        (_join("curl --oauth2-bear", "er // [REDACTED] [REDACTED] ", secret, " https://example.com/a"), "curl --oauth2-bearer [REDACTED] https://example.com/a"),
+        (_join("curl --oauth2-bear", "er [REDACTED] https://example.com/a"), "curl --oauth2-bearer [REDACTED] https://example.com/a"),
+        (_join("curl --oauth2-bear", "er [REDACTED] failed"), "curl --oauth2-bearer [REDACTED] failed"),
+        (_join("curl -u [REDACTED] ", secret, " https://example.com/a"), "curl -u [REDACTED] https://example.com/a"),
+        (_join("curl -u // [REDACTED] [REDACTED] ", secret, " https://example.com/a"), "curl -u [REDACTED] https://example.com/a"),
+        ("curl -u alice https://example.com/a", "curl -u alice https://example.com/a"),
+        ("curl -U alice https://example.com/a", "curl -U alice https://example.com/a"),
+        ("curl -u [REDACTED] https://example.com/a", "curl -u [REDACTED] https://example.com/a"),
+        ("curl -U [REDACTED] https://example.com/a", "curl -U [REDACTED] https://example.com/a"),
+        # Versioned and unversioned Discord webhooks
+        (_join("https://discord.com/", "api/webhooks/", "123456/", wh_tok), "[REDACTED]"),
+        (_join("https://discordapp.com/", "api/v10/webhooks/", "123456/", wh_tok), "[REDACTED]"),
+        (_join("https://canary.discord.com/", "api/v10/webhooks/", "123456/", wh_tok), "[REDACTED]"),
+        (_join("https://ptb.discord.com/", "api/v9/webhooks/", "123456/", wh_tok), "[REDACTED]"),
+        # dbl_bracket_digest
+        (_join("Dig", "est [[REDACTED]] ", secret), "Digest [REDACTED]"),
+        (_join("Dig", "est [[[REDACTED]]] ", secret), "Digest [REDACTED]"),
+        (_join("Dig", "est [REDACTED] ", secret), "Digest [REDACTED]"),
+        (_join("Dig", "est [REDACTED] [REDACTED] ", secret), "Digest [REDACTED]"),
+        (_join("Dig", "est [[REDACTED]] for call"), "Digest [REDACTED] for call"),
+        ("Digest summary here", "Digest summary here"),
+        # hdr_*_nocolon
+        (_join("Api", "-Key ", secret), "Api-Key [REDACTED]"),
+        (_join("Api", "Key ", secret), "ApiKey [REDACTED]"),
+        (_join("X-Api", "-Key ", secret), "X-Api-Key [REDACTED]"),
+        (_join("Api", "-Key [[REDACTED]] ", secret), "Api-Key [REDACTED]"),
+        (_join("Api", "Key [[REDACTED]] ", secret), "ApiKey [REDACTED]"),
+        (_join("X-Api", "-Key [[REDACTED]] ", secret), "X-Api-Key [REDACTED]"),
+        (_join('curl -H "X-API', "-Key ", secret, '" https://example.com/a'), 'curl -H "X-API-Key [REDACTED]" https://example.com/a'),
+        (_join("Api", "-Key ", secret, " failed"), "Api-Key [REDACTED] failed"),
+        (_join("Api", "-Key ", "A" * 16), "Api-Key [REDACTED]"),
+        (_join("Api", "-Key [REDACTED] for call"), "Api-Key [REDACTED] for call"),
+        ("API key management docs", "API key management docs"),
+        ("api-key is required", "api-key is required"),
+        ("x-api-key header missing", "x-api-key header missing"),
+        ("ApiKey rotation guide", "ApiKey rotation guide"),
+        ("https://example.com/code=123", "https://example.com/code=123"),
+        ("https://example.com/key=public", "https://example.com/key=public"),
+    ]
+    for raw, expected in cases:
+        out = s(raw)
+        assert out == expected, f"unexpected output: {raw!r} -> {out!r} (expected {expected!r})"
+        assert s(out) == out, f"non-idempotent: {raw!r} -> {out!r} -> {s(out)!r}"
+        assert secret not in out
+        assert wh_tok not in out
+
+
 def test_diagnostic_sanitizer_preserves_benign_strings() -> None:
     benign = [
         "ssh://git@github.com/org/repo.git",
@@ -525,6 +621,14 @@ def test_diagnostic_sanitizer_linear_timing_probes() -> None:
         _join("Bear", "er ") + "[" * 25_000 + "REDACTED" + "]" * 25_000 + " " + _join("s3cr3t", "Z9xQ7mK2p"),
         _join("Bear", "er ") + "[[REDACTED]] " * 3_800 + _join("s3cr3t", "Z9xQ7mK2p"),
         _join("Bear", "er ") + "[REDACTED] " + "a1 " * 16_000,
+        _join("tok", "en=") + "[" * 50_000,
+        _join("tok", "en=// ") + "[REDACTED] " * 4_500 + _join("s3cr3t", "Z9xQ7mK2p"),
+        _join("https://[REDACTED] ") + "[REDACTED] " * 4_500 + _join("s3cr3t", "Z9xQ7mK2p"),
+        _join("curl --bear", "er ") + "[" * 50_000,
+        _join("curl --bear", "er [REDACTED] ") + "a1 " * 16_000,
+        _join("api", "-key ") * 6_250,
+        _join("//tok", "en=") * 6_250,
+        _join("/web", "hooks/") * 5_000,
         "-----BEGIN " * 5_000,
         "-----BEGIN KEY-----" * 5_000,
         "https://" + "u:p@" * 4_000 + "host/path",
