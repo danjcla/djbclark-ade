@@ -233,6 +233,72 @@ def _build_sanitizer_cases() -> list[tuple[str, str, str]]:
         ("pfx_gho", _join("gh", "o_", tok, "12345"), tok),
         ("pfx_xapp", _join("xa", "pp-", tok, "12345"), tok),
         ("red_smug_colon_bare", _join("[REDACTED]:", tok, "@", host), tok),
+        # Wave 2 core regressions (user-only URI, X-Goog keys, YAML block scalars, --bearer)
+        ("uri_user_only_at_https", _join("https://", tok, "@", host, "/p"), tok),
+        ("uri_user_only_at_https_bare", _join("https://", tok, "@", host), tok),
+        ("uri_user_only_at_http", _join("http://", tok, "@", host, "/p"), tok),
+        ("uri_user_only_at_proto", _join("//", tok, "@", host, "/p"), tok),
+        ("uri_user_only_at_pct1", _join("https%3A%2F%2F", tok, "%40", host), tok),
+        ("uri_user_only_at_pct2", _join("https%253A%252F%252F", tok, "%2540", host), tok),
+        ("uri_user_only_at_ssh_tok", _join("ssh://", tok, "@", host, "/org/repo.git"), tok),
+        ("uri_user_only_at_https_git", _join("https://", "gi", "t@", host, "/org/repo.git"), "git@"),
+        ("hdr_x_goog_key", _join("X-Goog-", "Api-Key: ", tok), tok),
+        ("hdr_x_goog_key_short", _join("X-Goog-", "Key: ", tok), tok),
+        ("hdr_x_goog_key_json", _join('{"X-Goog-', 'Api-Key": "', tok, '"}'), tok),
+        ("hdr_x_goog_key_json_esc", _join('{\\"X-Goog-', 'Api-Key\\": \\"', tok, '\\"}'), tok),
+        ("hdr_x_goog_auth_tok", _join("X-Goog-", "Auth-Token: ", tok), tok),
+        ("yaml_block_secret", _join("sec", "ret: |\n  ", tok, "\nnext: ok"), tok),
+        ("yaml_block_secret_dash", _join("sec", "ret: |-\n  ", tok, "\n  ", tok2, "\nnext: ok"), tok),
+        ("yaml_block_secret_fold", _join("to", "ken: >-\n  ", tok, "\nnext: ok"), tok),
+        ("yaml_block_secret_indent_num", _join("api_", "key: |2-\n  ", tok, "\nnext: ok"), tok),
+        ("yaml_block_secret_nested", _join("auth:\n  sec", "ret: |\n    ", tok, "\n  next: ok"), tok),
+        ("yaml_block_secret_blank_mid", _join("sec", "ret: |\n  ", tok, "\n\n  ", tok2, "\nnext: ok"), tok),
+        ("yaml_block_secret_crlf", _join("sec", "ret: |\r\n  ", tok, "\r\nnext: ok"), tok),
+        ("yaml_block_secret_list", _join("- sec", "ret: |\n    ", tok, "\n  next: ok"), tok),
+        ("yaml_block_secret_space_key", _join("API ", "Key: |\n  ", tok, "\nnext: ok"), tok),
+        ("cli_bearer_flag", _join("cmd ", "--bea", "rer ", tok), tok),
+        ("cli_bearer_eq", _join("cmd ", "--bea", "rer=", tok), tok),
+        ("cli_bearer_quoted", _join("cmd ", "--bea", 'rer "', tok, '"'), tok),
+        ("cli_oauth_token_flag", _join("cmd ", "--oauth-", "token ", tok), tok),
+        # Wave 2 extra regressions (red_smug, --proxy-user, otp, hmac, space-separated headers)
+        ("red_smug_at_slash_sl", _join("https://[REDACTED]/", pw, "@/p"), pw),
+        ("red_smug_at_slash_colon_sp", _join("https://[REDACTED]: ", pw, "@/p"), pw),
+        ("red_smug_at_slash_pct20", _join("https://[REDACTED]%20", pw, "@/p"), pw),
+        ("red_smug_at_slash_pct2f", _join("https://[REDACTED]%2F", pw, "@/p"), pw),
+        ("red_smug_at_slash_semi", _join("https://[REDACTED];", pw, "@/p"), pw),
+        ("red_smug_at_slash_comma", _join("https://[REDACTED],", pw, "@/p"), pw),
+        ("red_smug_at_slash_u_sp", _join("https://u:[REDACTED] ", pw, "@/p"), pw),
+        ("red_smug_at_slash_bare_sp", _join("[REDACTED] ", pw, "@/p"), pw),
+        ("red_smug_at_slash_bare_sl", _join("[REDACTED]/", pw, "@/p"), pw),
+        ("red_smug_at_slash_bare_colon_sp", _join("[REDACTED]: ", pw, "@/p"), pw),
+        ("red_smug_pct_at_raw_sl", _join("https://[REDACTED]/", pw, "%40", host), pw),
+        ("red_smug_pct_at_raw_pct20_sl", _join("https://[REDACTED]%20", pw, "%40/p"), pw),
+        ("red_smug_pct_at_enc1_sp", _join("https%3A%2F%2F[REDACTED]%20", pw, "%40", host), pw),
+        ("red_smug_pct_at_enc1_col_sp", _join("https%3A%2F%2F[REDACTED]%3A ", pw, "%40", host), pw),
+        ("red_smug_pct_at_enc1_sl", _join("https%3A%2F%2F[REDACTED]%2F", pw, "%40%2Fp"), pw),
+        ("red_smug_pct_at_enc2_sl", _join("https%253A%252F%252F[REDACTED]%252F", pw, "%2540", host), pw),
+        ("red_smug_pct_at_bare_sp", _join("[REDACTED] ", pw, "%40", host), pw),
+        ("red_smug_pct_at_bare_sl", _join("[REDACTED]/", pw, "%40", host), pw),
+        ("red_smug_pct_at_bare_pct20", _join("[REDACTED]%20", pw, "%40", host), pw),
+        ("cli_proxy_user_pw", _join("cu", "rl ", "--proxy-", "user ", user, ":", pw, " https://", host), pw),
+        ("cli_proxy_user_eq", _join("cu", "rl ", "--proxy-", "user=", user, ":", pw, " https://", host), pw),
+        ("cli_proxy_user_U", _join("cu", "rl ", "-U ", user, ":", pw, " https://", host), pw),
+        ("cli_proxy_user_q", _join("cu", "rl ", "--proxy-", 'user "', user, ":", pw, '" https://', host), pw),
+        ("uri_q_otp", _join("https://", host, "/v?o", "tp=", tok, "&ok=1"), tok),
+        ("uri_q_totp", _join("https://", host, "/v?to", "tp=", tok, "&ok=1"), tok),
+        ("uri_q_hmac", _join("https://", host, "/v?hm", "ac=", tok, "&ok=1"), tok),
+        ("uri_q_hmac_sig", _join("https://", host, "/v?hm", "ac_sig=", tok, "&ok=1"), tok),
+        ("hdr_api_key_sp", _join("API ", "Key: ", tok), tok),
+        ("hdr_api_key_sp_eq", _join("API ", "Key=", tok), tok),
+        ("hdr_api_key_sp_json", _join('{"API ', 'Key": "', tok, '"}'), tok),
+        ("hdr_api_key_sp_json_esc", _join('{\\"API ', 'Key\\": \\"', tok, '\\"}'), tok),
+        ("hdr_x_api_key_sp", _join("X API ", "Key: ", tok), tok),
+        ("hdr_x_dash_api_key_sp", _join("X-API ", "Key: ", tok), tok),
+        ("hdr_secret_key_sp", _join("Secret ", "Key: ", tok), tok),
+        ("eq_uri_q_otp", _join("o", "tp=", tok), tok),
+        ("eq_uri_q_otp_next", _join("next=https://", host, "/v?o", "tp=", tok, "&ok=1"), tok),
+        ("eq_uri_q_otp_pct1", _join("next=https%3A%2F%2F", host, "%2Fv%3Fo", "tp%3D", tok, "%26ok%3D1"), tok),
+        ("eq_uri_q_otp_pct2", _join("next%3Dhttps%253A%252F%252F", host, "%252Fv%253Fo", "tp%253D", tok), tok),
     ]
 
 
@@ -243,8 +309,15 @@ def test_sanitizer_all_core_and_extra_classes_and_idempotency():
         once = nudge.sanitize_diagnostic(raw)
         assert secret not in once, f"{case_id}: leaked secret in {once!r}"
         assert "[REDACTED]" in once or case_id.startswith("ansi_"), f"{case_id}: missing [REDACTED] in {once!r}"
+        assert "[[" not in once, f"{case_id}: double bracket in {once!r}"
         if case_id in ("obs_fold_3", "obs_fold_cookie_3", "multiline_auth_no_sp", "crlf_hdr", "red_smug_hdr"):
             assert "X-Ok: 1" in once, f"{case_id}: dropped trailing header in {once!r}"
+        if case_id.startswith("yaml_block_secret"):
+            assert "next: ok" in once, f"{case_id}: dropped trailing YAML key in {once!r}"
+        if case_id == "uri_user_only_at_pct1":
+            assert once.startswith("https%3A%2F%2F[REDACTED]%40"), once
+        if case_id == "uri_user_only_at_pct2":
+            assert once.startswith("https%253A%252F%252F[REDACTED]%2540"), once
         twice = nudge.sanitize_diagnostic(once)
         assert twice == once, f"{case_id}: not idempotent: {once!r} != {twice!r}"
 
@@ -258,6 +331,14 @@ def test_sanitizer_preserves_clean_values():
         ("email", "max@example.com"),
         ("mailto", "mailto:user@example.com"),
         ("ssh_url", "ssh://git@github.com/org/repo.git"),
+        ("git_ssh_url", "git+ssh://git@github.com/org/repo.git"),
+        ("at_handle", "https://example.com/@alice/post"),
+        ("red_at_handle", "https://[REDACTED]/@alice/post"),
+        ("exit_code", "exit code=0 status=ok"),
+        ("adb_user", "adb --user 0 shell id"),
+        ("proxy_user_only", _join("cu", "rl --proxy-", "user alice https://example.com")),
+        ("auth_red_email", "Authorization: [REDACTED] max@example.com"),
+        ("url_red_email", "https://example.com/[REDACTED] max@example.com"),
         ("basic_prose", "Basic usage: run --help"),
         ("status_line", "claude: ok (85% left) [max@example.com; binding Claude Code weekly; lines 5/15 (floor_percent)]"),
     ]
@@ -300,6 +381,32 @@ def test_sanitizer_linear_performance_on_large_probes():
         nudge.sanitize_diagnostic(payload)
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.06, f"{label} took {elapsed:.4f}s (>= 0.06s)"
+
+
+def test_sanitizer_linear_scaling_uri_redos_probes():
+    pairs = [
+        ("https_bare_at", "https://@" * (50_000 // 9), "https://@" * (100_000 // 9)),
+        ("https_a_at", "https://a@" * 5_000, "https://a@" * 10_000),
+        ("https_ats", "https://" + "@" * 50_000, "https://" + "@" * 100_000),
+        ("https_ats_up_4k_8k", "https://u:p@" * 4_000, "https://u:p@" * 8_000),
+        ("http_ats_up_4k_8k", "http://u:p@" * 4_000, "http://u:p@" * 8_000),
+        ("enc_https_bare_at", "https%3A%2F%2F%40" * (50_000 // 17), "https%3A%2F%2F%40" * (100_000 // 17)),
+        ("enc2_https_bare_at", "https%253A%252F%252F%2540" * (50_000 // 25), "https%253A%252F%252F%2540" * (100_000 // 25)),
+        ("api_spaces_50k", "api" + " " * 50_000 + ":", "api" + " " * 100_000 + ":"),
+        ("yaml_pipe_50k", _join("sec", "ret: |\n") * 5_000, _join("sec", "ret: |\n") * 10_000),
+    ]
+    for label, p1, p2 in pairs:
+        t0 = time.perf_counter()
+        nudge.sanitize_diagnostic(p1)
+        t1 = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        nudge.sanitize_diagnostic(p2)
+        t2 = time.perf_counter() - t0
+        assert t1 < 0.25, f"{label} t1={t1:.4f}s (>= 0.25s)"
+        assert t2 < 0.50, f"{label} t2={t2:.4f}s (>= 0.50s)"
+        if t1 >= 0.005:
+            ratio = t2 / t1
+            assert ratio < 3.0, f"{label} superlinear: t1={t1:.4f}s t2={t2:.4f}s ratio={ratio:.2f}x"
 
 
 def test_sanitizer_ansi_controls_stripped_and_limit_preserves_marker():
@@ -522,3 +629,16 @@ def test_print_reminder_and_reset_sanitize_untrusted_fields(monkeypatch, capsys)
     reset_out = capsys.readouterr().out
     assert tok not in reset_out
     assert "[REDACTED]" in reset_out
+
+
+def test_save_profile_fails_closed_on_corrupt_oversize_or_non_object(tmp_path):
+    for label, payload in (
+        ("corrupt", b"{bad-json"),
+        ("non_object", b'["not", "a", "dict"]'),
+        ("oversize", b" " * (nudge.MAX_PROFILES_BYTES + 10)),
+    ):
+        target = tmp_path / f"{label}.json"
+        target.write_bytes(payload)
+        with pytest.raises(ValueError):
+            nudge.save_profile("openai", "ok", "2099-01-01T00:00:00Z", target)
+        assert target.read_bytes() == payload
