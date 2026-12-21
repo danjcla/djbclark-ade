@@ -1820,3 +1820,131 @@ def test_18_50k_timing_benchmarks():
         fn()
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.1, f"{name} took {elapsed:.4f}s (limit 0.1s)"
+
+
+def test_sanitizer_json_auth_proto_relative_and_redacted_smuggling():
+    import time
+
+    tok = _join("tok", "_", "W2", "k9", "m3")
+    pw = _join("p", "W2", "_", "z7")
+    b_tok = _join("Bea", "rer ")
+    bas_tok = _join("Bas", "ic ")
+
+    # JSON-quoted and escaped-quote Authorization / Proxy-Authorization headers
+    json_auth_cases = [
+        json.dumps({"Authorization": b_tok + '"' + tok + '"', "ok": 1}),
+        json.dumps({"Proxy-Authorization": bas_tok + '"' + tok + '"', "ok": 1}),
+        _join("{'Authorization': '", b_tok, "\\'", tok, "\\'', 'ok': 1}"),
+        _join('{"Authorization" : "', b_tok, '\\"', tok, '\\"", "ok": 1}'),
+        _join('{\\"Authorization\\": \\"', b_tok, tok, '\\", \\"ok\\": 1}'),
+        _join('{\\"Authorization\\": \\"', b_tok, '\\\\\\"', tok, '\\\\\\"\\", \\"ok\\": 1}'),
+        _join("Authorization: ", b_tok, '\\"', tok, '\\"'),
+        _join("Authorization: ", b_tok, '\\"a ', tok, '\\"'),
+    ]
+    for raw in json_auth_cases:
+        once = cw._sanitize_text(raw)
+        twice = cw._sanitize_text(once)
+        assert tok not in once, f"leaked {tok!r} in {once!r} from {raw!r}"
+        assert "[REDACTED]" in once, f"missing marker in {once!r}"
+        assert "]]" not in once, f"doubled bracket in {once!r}"
+        assert twice == once, f"not idempotent: {once!r} -> {twice!r}"
+    assert cw._sanitize_text(json.dumps({"Authorization": b_tok + '"' + tok + '"', "ok": 1})) == (
+        '{"Authorization": [REDACTED], "ok": 1}'
+    )
+    assert cw._sanitize_text('{"Authorization": "Bearer \\\\", "ok": 1}') == (
+        '{"Authorization": [REDACTED], "ok": 1}'
+    )
+    assert cw._sanitize_text('{"Unauthorized": "ok", "x": 1}') == '{"Unauthorized": "ok", "x": 1}'
+
+    # Protocol-relative =// credential URLs in query parameters
+    proto_cases = [
+        (_join("https://example.test/p?x=//u:", tok, "@evil.example.test/p"), tok),
+        (_join("https://example.test/p?next=//u:", tok, "@evil.example.test/p&page=2"), tok),
+        (_join("https://example.test/p?x=//u:", tok, ",1@evil.example.test/p&page=2"), tok),
+        (_join("https://example.test/p?x=//u:", tok, ",a=b@evil.example.test/p"), tok),
+        (_join("https://example.test/p?x=//u:", tok, ";1@evil.example.test/p;jsessionid=", pw), pw),
+        (_join("?x=//u:", tok, "@evil.example.test/p"), tok),
+        (_join("?next=//u:", tok, "@evil.example.test/p"), tok),
+        (_join("https://example.test/p?x=//u%3A", tok, "%40evil.example.test/p"), tok),
+        (_join("https://example.test/p?x=%2F%2Fu%3A", tok, "%40evil.example.test%2Fp"), tok),
+        (_join("https://example.test/p?x=//evil.example.test/p,token=", tok), tok),
+    ]
+    for raw, secret in proto_cases:
+        once = cw._sanitize_text(raw)
+        twice = cw._sanitize_text(once)
+        assert secret not in once, f"leaked {secret!r} in {once!r} from {raw!r}"
+        assert "[REDACTED]" in once, f"missing marker in {once!r}"
+        assert "]]" not in once, f"doubled bracket in {once!r}"
+        assert twice == once, f"not idempotent: {once!r} -> {twice!r}"
+    assert cw._sanitize_text(_join("https://example.test/p?x=//u:", tok, "@evil.example.test/p")) == (
+        "https://example.test/p?x=//[REDACTED]@evil.example.test/p"
+    )
+    assert cw._sanitize_text(_join("https://example.test/p?next=//u:", tok, "@evil.example.test/p&page=2")) == (
+        "https://example.test/p?next=[REDACTED]&page=2"
+    )
+    assert cw._sanitize_text(_join("https://example.test/p?x=//u:", tok, ";1@evil.example.test/p;jsessionid=", pw)) == (
+        "https://example.test/p?x=//[REDACTED]@evil.example.test/p;jsessionid=[REDACTED]"
+    )
+    assert cw._sanitize_text(_join("https://example.test/p?x=//evil.example.test/p,token=", tok)) == (
+        "https://example.test/p?x=//evil.example.test/p,token=[REDACTED]"
+    )
+    assert cw._sanitize_text("https://example.test/p?x=//evil.example.test/p") == (
+        "https://example.test/p?x=//evil.example.test/p"
+    )
+
+    # [REDACTED] auth header smuggling and spurious ']]'
+    smug_cases = [
+        (_join("Authorization: ", b_tok, "[REDACTED] ", tok), "Authorization: [REDACTED]"),
+        (_join("Authorization: [REDACTED] ", tok), "Authorization: [REDACTED]"),
+        (_join("Authorization: [REDACTED] ", b_tok, tok), "Authorization: [REDACTED]"),
+        (_join('Authorization: [REDACTED] Digest username="u", response="', tok, '"'), "Authorization: [REDACTED]"),
+        (_join("Authorization: [REDACTED] a=1, b=", tok), "Authorization: [REDACTED]"),
+        (_join("Authorization: ", b_tok, "[REDACTED] a=1, b=", tok), "Authorization: [REDACTED]"),
+        (_join("Authorization: [REDACTED] ", tok, " X-Keep: ok"), "Authorization: [REDACTED] X-Keep: ok"),
+        (_join("Authorization: [REDACTED] X-Keep: ok"), "Authorization: [REDACTED] X-Keep: ok"),
+        (
+            _join("Authorization: [REDACTED] Proxy-Authorization: ", b_tok, tok),
+            "Authorization: [REDACTED] Proxy-Authorization: [REDACTED]",
+        ),
+        (_join("Authorization: ", b_tok, "[REDACTED] [REDACTED] ", tok), "Authorization: [REDACTED]"),
+        (_join("Authorization: [REDACTED]", tok), "Authorization: [REDACTED]"),
+        ("Authorization: [REDACTED], ok=1", "Authorization: [REDACTED], ok=1"),
+        ("Authorization: [REDACTED]\nok=1", "Authorization: [REDACTED]\nok=1"),
+        ("Authorization: [REDACTED]   \nok=1", "Authorization: [REDACTED]   \nok=1"),
+        ('{"Authorization": [REDACTED], "ok": 1}', '{"Authorization": [REDACTED], "ok": 1}'),
+    ]
+    for raw, want in smug_cases:
+        once = cw._sanitize_text(raw)
+        assert once == want, f"{raw!r} -> {once!r}, want {want!r}"
+        assert tok not in once
+        assert "]]" not in once
+        assert cw._sanitize_text(once) == once
+
+    # Verify O(N) performance on 50k inputs for the new branches
+    for payload in (
+        '{"Authorization": "' + "a" * 50_000 + '"}',
+        "authorization" + " " * 50_000,
+        "Authorization: " + "[REDACTED] " * 4_500,
+        "?x=//" + "a," * 16_000,
+    ):
+        t0 = time.perf_counter()
+        cw._sanitize_text(payload)
+        assert time.perf_counter() - t0 < 0.1
+
+
+@needs_yaml
+def test_strict_yaml_rejects_escaped_surrogates_and_allows_astral_and_literal():
+    for payload in (
+        'a: "\\uD800"\n',
+        '"\\uD800": 1\n',
+        'a: "\\uDC00"\n',
+        'a: "\\uDFFF"\n',
+        '- "\\uD800"\n',
+        'a: "\\uD83D\\uDE00"\n',
+    ):
+        with pytest.raises(cw._StrictYamlError):
+            cw._loads_yaml_strict(payload)
+
+    assert cw._loads_yaml_strict('a: "\\U0001F600"\n') == {"a": "\U0001f600"}
+    assert cw._loads_yaml_strict("a: '\\uD800'\n") == {"a": "\\uD800"}
+    assert cw._loads_yaml_strict("a: '\\\\uD800'\n") == {"a": "\\\\uD800"}

@@ -151,6 +151,7 @@ _ENCODED_MARKER_TOKENS = ("%2523", "%23", "%253f", "%3f")
 _STRICT_FLOAT_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,3})?\Z")
 _HOSTNAME_LABEL_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _ASCII_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 SAFE_HOST = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\Z")
@@ -499,16 +500,54 @@ def _consume_quoted_token(text: str, start: int) -> int:
     return n
 
 
+def _consume_escaped_quoted_token(text: str, start: int) -> int:
+    """Advance past a backslash-quoted token (\\\"...\\\" or \\'...\\') respecting escapes."""
+    n = len(text)
+    quote = text[start + 1]
+    j = start + 2
+    while j < n:
+        if text[j] == "\\":
+            bs_end = j
+            while bs_end < n and text[bs_end] == "\\":
+                bs_end += 1
+            if bs_end < n and text[bs_end] == quote:
+                bs_count = bs_end - j
+                if bs_count % 4 == 1:
+                    return bs_end + 1
+                j = bs_end + 1
+                continue
+            j = bs_end
+            continue
+        j += 1
+    return n
+
+
+def _is_header_token(text: str, start: int, end: int) -> bool:
+    """True when text[start:end] is an unquoted HTTP-style header label ending with ':'."""
+    if end - start < 2 or text[start] in ('"', "'") or text[end - 1] != ":":
+        return False
+    return all(ch in _AUTH_KEY_CHARS for ch in text[start:end - 1])
+
+
 def _consume_auth_atom(text: str, start: int, *, stop_on_space: bool = True) -> int:
-    """Advance past one auth header value atom (quoted with escapes or unquoted)."""
+    """Advance past one auth header value atom (quoted with escapes, marker, or unquoted)."""
     n = len(text)
     if start >= n:
         return n
     if text[start] in ('"', "'"):
         return _consume_quoted_token(text, start)
+    if start + 1 < n and text[start] == "\\" and text[start + 1] in ('"', "'"):
+        return _consume_escaped_quoted_token(text, start)
     j = start
+    if text.startswith(_REDACTED, start):
+        j = start + len(_REDACTED)
+    elif text.startswith(_REDACTED_PEM, start):
+        j = start + len(_REDACTED_PEM)
     while j < n:
         ch = text[j]
+        if ch == "\\" and j + 1 < n and text[j + 1] in ('"', "'", "\\"):
+            j += 2
+            continue
         if ch in ("\n", "\r", ",", ";", "}", "]", ")"):
             break
         if stop_on_space and ch in (" ", "\t"):
@@ -531,55 +570,73 @@ def _consume_auth_header_value(text: str, start: int) -> int:
     """Consume single, 3-char, Bearer/Basic/custom, quoted/escaped, or multi-part auth values."""
     n = len(text)
     j = start
-    if j >= n:
-        return n
-    tok1_end = _consume_auth_atom(text, j)
-    tok1 = text[j:tok1_end]
-    tok1_low = tok1.lower()
-    j = tok1_end
-    k = j
-    while k < n and text[k] in (" ", "\t"):
-        k += 1
-    if tok1_low in _AUTH_MULTIPART_SCHEMES or _looks_like_kv_param(text, k):
-        # Consume space-separated first k=v and subsequent comma-separated k=v params.
-        j = k
-        while j < n:
-            if not _looks_like_kv_param(text, j):
-                if j == k:
-                    j = _consume_auth_atom(text, j)
-                else:
-                    break
-            else:
-                eq = text.find("=", j)
-                j = eq + 1
-                if j < n and text[j] in ('"', "'"):
-                    j = _consume_quoted_token(text, j)
-                else:
-                    j = _consume_auth_atom(text, j, stop_on_space=True)
-            m = j
-            while m < n and text[m] in (" ", "\t"):
-                m += 1
-            if m < n and text[m] == ",":
-                m2 = m + 1
-                while m2 < n and text[m2] in (" ", "\t"):
-                    m2 += 1
-                if _looks_like_kv_param(text, m2):
-                    j = m2
+    while j < n:
+        tok1_start = j
+        tok1_end = _consume_auth_atom(text, j)
+        tok1 = text[j:tok1_end]
+        tok1_low = tok1.lower()
+        j = tok1_end
+        k = j
+        while k < n and text[k] in (" ", "\t"):
+            k += 1
+        if tok1 in (_REDACTED, _REDACTED_PEM):
+            if k < n and text[k] not in ("\n", "\r", ",", ";", "}", "]", ")"):
+                next_end = _consume_auth_atom(text, k)
+                if not _is_header_token(text, k, next_end):
+                    j = k
                     continue
-            break
+            return j
+        tok1_is_kv = _looks_like_kv_param(text, tok1_start)
+        if tok1_low in _AUTH_MULTIPART_SCHEMES or tok1_is_kv or _looks_like_kv_param(text, k):
+            # Consume space-separated first k=v and subsequent comma-separated k=v params.
+            j = tok1_start if tok1_is_kv else k
+            while j < n:
+                if not _looks_like_kv_param(text, j):
+                    if j == k:
+                        j = _consume_auth_atom(text, j)
+                    else:
+                        break
+                else:
+                    eq = text.find("=", j)
+                    j = eq + 1
+                    if j < n and text[j] in ('"', "'"):
+                        j = _consume_quoted_token(text, j)
+                    else:
+                        j = _consume_auth_atom(text, j, stop_on_space=True)
+                m = j
+                while m < n and text[m] in (" ", "\t"):
+                    m += 1
+                if m < n and text[m] == ",":
+                    m2 = m + 1
+                    while m2 < n and text[m2] in (" ", "\t"):
+                        m2 += 1
+                    if _looks_like_kv_param(text, m2):
+                        j = m2
+                        continue
+                break
+            return j
+        if k > j and k < n and text[k] not in ("\n", "\r", ",", ";", "}", "]", ")"):
+            # Check whether the next word is actually another 'Header:' rather than a credential token.
+            next_end = _consume_auth_atom(text, k)
+            if not _is_header_token(text, k, next_end):
+                next_tok = text[k:next_end]
+                j = next_end
+                if next_tok in (_REDACTED, _REDACTED_PEM):
+                    k2 = j
+                    while k2 < n and text[k2] in (" ", "\t"):
+                        k2 += 1
+                    if k2 < n and text[k2] not in ("\n", "\r", ",", ";", "}", "]", ")"):
+                        after_end = _consume_auth_atom(text, k2)
+                        if not _is_header_token(text, k2, after_end):
+                            j = k2
+                            continue
         return j
-    if k > j and k < n and text[k] not in ("\n", "\r", ",", ";", "}", "]", ")"):
-        # Check whether the next word is actually another 'Header:' rather than a credential token.
-        next_end = _consume_auth_atom(text, k)
-        next_tok = text[k:next_end]
-        if not next_tok.endswith(":") or text[k] in ('"', "'"):
-            j = next_end
     return j
 
 
 def _scrub_auth_headers(text: str) -> str:
     """Single-pass O(N) scrubber for Authorization: and Proxy-Authorization: headers."""
-    needle = "authorization:"
+    needle = "authorization"
     low = text.lower()
     pos = 0
     idx = low.find(needle, pos)
@@ -594,19 +651,40 @@ def _scrub_auth_headers(text: str) -> str:
             pos_next = idx + len(needle)
             idx = low.find(needle, pos_next)
             continue
-        out.append(text[pos:idx + len(needle)])
-        val_start = idx + len(needle)
+        c = idx + len(needle)
+        if c < n and text[c] in ('"', "'"):
+            c += 1
+        elif c + 1 < n and text[c] == "\\" and text[c + 1] in ('"', "'"):
+            c += 2
+        while c < n and text[c] in (" ", "\t"):
+            c += 1
+        if c >= n or text[c] != ":":
+            pos_next = c if c > idx + len(needle) else idx + len(needle)
+            idx = low.find(needle, pos_next)
+            continue
+        val_start = c + 1
+        out.append(text[pos:val_start])
         v = val_start
         while v < n and text[v] in (" ", "\t"):
             v += 1
         out.append(text[val_start:v])
         if text.startswith(_REDACTED, v):
             after = v + len(_REDACTED)
-            if after >= n or text[after] in ("\n", "\r", ",", ";", "}", "]", ")", " ", "\t"):
+            ws_end = after
+            while ws_end < n and text[ws_end] in (" ", "\t"):
+                ws_end += 1
+            if ws_end >= n or text[ws_end] in ("\n", "\r", ",", ";", "}", "]", ")"):
                 out.append(_REDACTED)
                 pos = after
                 idx = low.find(needle, pos)
                 continue
+            if ws_end > after:
+                next_end = _consume_auth_atom(text, ws_end)
+                if _is_header_token(text, ws_end, next_end):
+                    out.append(_REDACTED)
+                    pos = after
+                    idx = low.find(needle, pos)
+                    continue
         val_end = _consume_auth_header_value(text, v)
         out.append(_REDACTED)
         pos = val_end
@@ -744,11 +822,31 @@ def _scrub_qf_suffix(suffix: str, *, allow_unquote: bool) -> str:
             j += 1
         pair = suffix[i:j]
         eq = pair.find("=")
+        if eq > 0 and pair[eq + 1:].startswith("//"):
+            # Keep ',' / ';' inside a scheme-relative authority (e.g. '//u:p,1@host/p'
+            # or '//u:p,a=b@host/p') instead of splitting the credential across segments.
+            saw_slash = "/" in pair[eq + 3:]
+            while j < n and suffix[j] in (",", ";"):
+                k = j + 1
+                while k < n and suffix[k] not in ("?", "#", "&", ";", ","):
+                    k += 1
+                seg = suffix[j + 1:k]
+                if "=" in seg:
+                    at_pos = seg.find("@")
+                    slash_pos = seg.find("/")
+                    if saw_slash or at_pos == -1 or (slash_pos != -1 and slash_pos < at_pos):
+                        break
+                if not saw_slash and "/" in seg:
+                    saw_slash = True
+                j = k
+            pair = suffix[i:j]
         if eq > 0:
             key = pair[:eq]
             val = pair[eq + 1:]
             if _is_sensitive_param_name(key):
                 out.append(key + "=" + _REDACTED)
+            elif val.startswith("//"):
+                out.append(key + "=" + _scrub_single_url("http:" + val, allow_unquote=allow_unquote)[5:])
             else:
                 out.append(key + "=" + _scrub_encoded_markers(val, allow_unquote=allow_unquote))
         else:
@@ -1518,6 +1616,9 @@ def _build_strict_yaml_loader(yaml_mod: Any) -> type[Any]:
                     self._ade_depth -= 1
             if node.tag not in _ALLOWED_YAML_TAGS:
                 raise _StrictYamlError("disallowed YAML tag")
+            if type(node) is yaml_mod.ScalarNode and type(node.value) is str:
+                if _SURROGATE_RE.search(node.value) is not None:
+                    raise _StrictYamlError("YAML scalar contains surrogate code point")
             return node
 
         def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
