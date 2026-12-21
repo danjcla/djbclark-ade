@@ -710,6 +710,13 @@ NON_CLAUDE_CONTEXT_WINDOWS: dict[str, int] = {
 
 # Exact model IDs from Pi's OpenCode Go catalog (https://pi.dev/models/opencode-go).
 # Context windows can differ across providers and versions of the same family.
+# Cursor models reached through Pi (`cursor/composer-2.5` on Paseo). Composer uses a ~200k window
+# on this fleet; lifecycle needs a ceiling so `/loose` can hand off before Grok/Cursor compaction.
+_CURSOR_CONTEXT_WINDOWS = {
+    "composer-2.5": 200_000,
+    "composer-2": 200_000,
+    "auto": 200_000,
+}
 _PI_GO_CONTEXT_WINDOWS = {
     "claude-haiku-5-5": 1_000_000,
     "deepseek-v4-pro": 1_000_000,
@@ -771,6 +778,8 @@ def _pi_model_ceiling(model: str, snapshot: Mapping[str, Any] | None) -> int | N
     provider, _, model_id = model.partition("/")
     if not model_id:
         return None
+    if provider == "cursor":
+        return _CURSOR_CONTEXT_WINDOWS.get(model_id.lower(), 200_000)
     for key in ("runtimeInfo", "config"):
         block = snapshot.get(key) if snapshot else None
         if isinstance(block, dict) and block.get("model") == model:
@@ -1008,13 +1017,47 @@ def _pi_native_transcript(snapshot: Mapping[str, Any]) -> tuple[Path, str] | Non
     return relative, session
 
 
+def _pi_tail_latest_prompt_tokens(relative: Path) -> int | None:
+    """Last assistant usage block in the transcript tail (robust for Cursor toolUse turns)."""
+    home = Path.home()
+    with _open_regular_beneath(home, relative) as stream:
+        end = stream.seek(0, os.SEEK_END)
+        lower = max(0, end - _PI_TRANSCRIPT_LIMIT)
+        stream.seek(lower)
+        data = stream.read()
+    best: int | None = None
+    for line in reversed(data.split(b"\n")):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("type") != "message":
+            continue
+        message = row.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        if message.get("stopReason") in ("aborted", "error"):
+            continue
+        total = _pi_prompt_tokens(message.get("usage"))
+        if total is not None and (best is None or total > best):
+            best = total
+    return best
+
+
 def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
     native = _pi_native_transcript(snapshot)
     if native is None:
         return None
     relative, session = native
+    tree_tokens: int | None = None
     with _open_regular_beneath(Path.home(), relative) as stream:
-        return _read_pi_context(stream, session)
+        with contextlib.suppress(OSError, ValueError, RecursionError):
+            tree_tokens = _read_pi_context(stream, session)
+    tail_tokens = _pi_tail_latest_prompt_tokens(relative)
+    candidates = [value for value in (tree_tokens, tail_tokens) if isinstance(value, int) and value > 0]
+    return max(candidates) if candidates else None
 
 
 _PI_START_TOLERANCE_SECONDS = 120
@@ -1152,6 +1195,10 @@ def _pi_sample_from_transcript(location: tuple[Path, str]) -> dict[str, Any]:
         if _pi_header(stream).get("id") != session:
             raise ValueError("Pi session header does not match the session ID")
         tokens, model, status = _pi_latest_usage(stream)
+    if tokens is None:
+        tokens = _pi_tail_latest_prompt_tokens(relative)
+        if tokens is not None:
+            status = "ok"
     return dict(session=session, transcript=str(home / relative), status=status, tokens=tokens, model=model)
 
 
