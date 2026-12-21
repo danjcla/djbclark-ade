@@ -578,11 +578,27 @@ def _skip_hws(text: str, pos: int) -> int:
     return pos
 
 
+def _is_uri_like_token(tok: str) -> bool:
+    """Return True if tok starts with a URI scheme (e.g. https://, mailto:)."""
+    head = tok[:40].lower()
+    if head.startswith("mailto:"):
+        return True
+    for sep_str in ("://", ":\\/\\/", "%3a%2f%2f", "%253a%252f%252f"):
+        sep = head.find(sep_str)
+        if 0 < sep <= 24:
+            scheme = head[:sep]
+            if "a" <= scheme[0] <= "z" and all(ch in _SCHEME_CHARS for ch in scheme):
+                return True
+    return False
+
+
 def _is_noncanonical_smuggled_tail(tok: str, next_char: str = "") -> bool:
     """Return True if tok after a non-canonical redacted marker should be consumed."""
     if not tok or tok == _REDACTED:
         return False
     if tok[0] == "-" or tok[-1] == ":":
+        return False
+    if _is_uri_like_token(tok):
         return False
     if tok.endswith("="):
         if next_char in ("[", '"', "'", "{", "("):
@@ -1931,7 +1947,7 @@ def _consume_param_value(text: str, lower: str, val_pos: int, *, is_matrix: bool
         if mlen:
             j = _scan_param_token(text, lower, k + mlen, is_matrix_stop=is_matrix_stop)
             sp_end = _skip_hws(text, j)
-            if sp_end > j and sp_end < n:
+            if sp_end > j and sp_end < n and not _is_uri_like_token(text[sp_end:sp_end + 40]):
                 tok_end = _scan_param_token(text, lower, sp_end, is_matrix_stop=is_matrix_stop)
                 nxt_ch = text[tok_end] if tok_end < n else ""
                 if _is_noncanonical_smuggled_tail(text[sp_end:tok_end], nxt_ch):
@@ -1943,7 +1959,7 @@ def _consume_param_value(text: str, lower: str, val_pos: int, *, is_matrix: bool
         j = _scan_param_token(text, lower, end_m, is_matrix_stop=is_matrix_stop)
         attached = j > end_m
         sp_end = _skip_hws(text, j)
-        if sp_end > j and sp_end < n:
+        if sp_end > j and sp_end < n and not _is_uri_like_token(text[sp_end:sp_end + 40]):
             tok_end = _scan_param_token(text, lower, sp_end, is_matrix_stop=is_matrix_stop)
             nxt = text[sp_end:tok_end]
             nxt_ch = text[tok_end] if tok_end < n else ""
@@ -2356,7 +2372,7 @@ def _redact_tokens_and_webhooks(text: str) -> str:
                 attached = j > end_m
                 if j < n:
                     sp_end = _skip_hws(text, j)
-                    if sp_end > j and sp_end < n:
+                    if sp_end > j and sp_end < n and not _is_uri_like_token(text[sp_end:sp_end + 40]):
                         tok_end = _scan_to_stop(text, sp_end, frozenset(), _DBL_SLASH_RED_STOP_RE)
                         nxt = text[sp_end:tok_end]
                         nxt_ch = text[tok_end] if tok_end < n else ""

@@ -554,6 +554,19 @@ def test_sanitizer_redaction_and_idempotency():
         (_join("url=al", "ice@/", sec, "@example.com"), "url=[REDACTED]@example.com"),
         (_join("cu", "rl -u ", "// [REDACTED] ", sec), "curl -u [REDACTED]"),
         (_join("cu", "rl --us", "er //[REDACTED] ", sec), "curl --user [REDACTED]"),
+        # Trailing-URL preservation & idempotency after curl flags / [REDACTED]
+        (_join("cu", "rl ", "-u ", "al", "ice:", sec, " https://", "example.com"), "curl -u [REDACTED] https://example.com"),
+        (_join("cu", "rl ", "-u", "al", "ice:", sec, " https://", "example.com"), "curl -u[REDACTED] https://example.com"),
+        (_join("cu", "rl ", "-U ", "al", "ice:", sec, " https://", "example.com"), "curl -U [REDACTED] https://example.com"),
+        (_join("cu", "rl ", "-U", "px:", sec, " https://", "example.com"), "curl -U[REDACTED] https://example.com"),
+        (_join("cu", "rl ", "--oauth2", "-bearer=", sec, " https://", "example.com"), "curl --oauth2-bearer=[REDACTED] https://example.com"),
+        (_join("cu", "rl ", "--oauth2", "-bearer ", sec, " https://", "example.com"), "curl --oauth2-bearer [REDACTED] https://example.com"),
+        (_join("cu", "rl ", "--us", "er ", "al", "ice:", sec, " https://", "example.com/v1"), "curl --user [REDACTED] https://example.com/v1"),
+        (_join("cu", "rl ", "-u ", "al", "ice:", sec, " https://", "bob:", sec, "@example.com/v1"), "curl -u [REDACTED] https://[REDACTED]@example.com/v1"),
+        (_join("cu", "rl ", "-u [REDACTED] ", sec, " https://", "example.com"), "curl -u [REDACTED] https://example.com"),
+        (_join("cu", "rl ", "-u // [REDACTED] ", sec, " https://", "example.com"), "curl -u [REDACTED] https://example.com"),
+        (_join("// ", "[[REDACTED]] ", "https://", "example.com"), "//[REDACTED] https://example.com"),
+        (_join("tok", "en=", "[REDACTED] ", "://", sec), "token=[REDACTED]"),
     ]
     for raw, expected in cases:
         once = history._sanitize_diagnostic(raw)
@@ -581,6 +594,9 @@ def test_sanitizer_preserves_benign_strings():
         "error using Bearer [REDACTED] for call",
         "got Basic [REDACTED] failure",
         "token=[REDACTED] ok=1",
+        _join("tok", "en=[REDACTED] ", "https://", "example.com"),
+        _join("Bea", "rer [REDACTED] ", "https://", "example.com"),
+        _join("cu", "rl -u [REDACTED] ", "mailto:alice2@sub.", "example.com"),
         "// [REDACTED] failed",
         "https://[REDACTED]@example.com/a",
         "https://[REDACTED]/path",
