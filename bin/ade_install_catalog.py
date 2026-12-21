@@ -37,7 +37,7 @@ _ANSI_RE = re.compile(
     r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
     r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)?"
     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
-    r"|\x1b[ -/]+[@-~]"
+    r"|\x1b[ -/]+[0-~]"
     r"|\x1b[@-Z\\-_]"
 )
 _PRE_FOLD_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029]")
@@ -173,6 +173,12 @@ _TOKEN_PREFIX_SPECS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
     (("SG.",), re.compile(r"(?<![A-Za-z0-9_-])SG\.[A-Za-z0-9_-]{16,128}\.[A-Za-z0-9_-]{16,128}")),
 )
 _SCHEME_KEYWORDS = ("bearer", "basic", "digest", "hawk", "aws4-hmac-sha256")
+_BEARER_PROSE_WORDS = frozenset({
+    "of", "is", "was", "were", "are", "be", "been", "to", "in", "on", "at", "by",
+    "for", "from", "with", "as", "and", "or", "not", "has", "have", "had", "may",
+    "can", "will", "shall", "must", "should", "would", "could", "this", "that",
+    "who", "whom", "whose",
+})
 
 _AUTH_STOP_CHARS = frozenset("/\\?# \t\n\"'<>()[],;{}")
 _BARE_SEP_CHARS = _AUTH_STOP_CHARS | {"="}
@@ -375,7 +381,8 @@ def _scan_smuggled_tail_end(
                 if mlen:
                     j += mlen
                     continue
-                j += 1
+                while j < n and folded[j] == "[":
+                    j += 1
                 continue
             if ch in stop_chars:
                 break
@@ -543,6 +550,38 @@ def _is_already_redacted_before_sibling(text: str, val_start: int, val_end: int)
     return None
 
 
+def _header_redacted_keep_end(text: str, folded: str, val_start: int, val_end: int) -> int | None:
+    if not text.startswith("[REDACTED]", val_start):
+        return None
+    after = val_start + 10
+    if after >= val_end or text[after] not in " \t" or "\n" in text[val_start:val_end]:
+        return None
+    tail_end = _scan_smuggled_tail_end(
+        text,
+        folded,
+        after,
+        allow_plain_at_delim=False,
+        stop_chars=" \t\n\",;)]}>&#",
+    )
+    k = tail_end
+    while k < val_end and text[k] in " \t":
+        k += 1
+    if k >= val_end or _SIBLING_KEY_RE.match(text, k):
+        return tail_end
+    while k < val_end:
+        w_start = k
+        while k < val_end and text[k] not in " \t":
+            k += 1
+        word = text[w_start:k]
+        if not _SMUG_PLAIN_WORD_RE.match(word) or word.lower() in _SCHEME_KEYWORDS:
+            return None
+        while k < val_end and text[k] in " \t":
+            k += 1
+        if k < val_end and _SIBLING_KEY_RE.match(text, k):
+            return tail_end
+    return tail_end
+
+
 def _consume_header_unquoted_end(text: str, start: int, *, is_cookie: bool, in_json: bool) -> int:
     n = len(text)
     i = start
@@ -570,6 +609,7 @@ def _consume_header_unquoted_end(text: str, start: int, *, is_cookie: bool, in_j
 def _redact_headers_and_kv(text: str, folded: str) -> str:
     if ":" not in text:
         return text
+    has_redacted = "redacted" in folded
     out: list[str] = []
     pos = 0
     n = len(text)
@@ -677,10 +717,14 @@ def _redact_headers_and_kv(text: str, folded: str) -> str:
             while val_end < n:
                 ch = text[val_end]
                 if ch == "[":
-                    mlen = _redacted_marker_len(folded, val_end)
-                    if mlen:
-                        val_end += mlen
-                        continue
+                    if has_redacted:
+                        mlen = _redacted_marker_len(folded, val_end)
+                        if mlen:
+                            val_end += mlen
+                            continue
+                    while val_end < n and folded[val_end] == "[":
+                        val_end += 1
+                    continue
                 if ch in ("\n", ",", "}", "]"):
                     break
                 if ch == "\\" and val_end + 1 < n and text[val_end + 1] in ("r", "n"):
@@ -693,6 +737,8 @@ def _redact_headers_and_kv(text: str, folded: str) -> str:
             pos = val_start
             continue
         keep_end = _is_already_redacted_before_sibling(text, val_start, val_end)
+        if keep_end is None and is_header and not key_quote and name.lower() not in _HEADER_SEP_PREFIX_SET:
+            keep_end = _header_redacted_keep_end(text, folded, val_start, val_end)
         if keep_end is not None:
             out.append("[REDACTED]")
             pos = keep_end
@@ -774,11 +820,22 @@ def _redact_standalone_schemes(text: str, folded: str) -> str:
                     if mlen:
                         end += mlen
                         continue
+                    while end < n and folded[end] == "[":
+                        end += 1
+                    continue
                 if ch in " \t\n\"',;)]}>&#":
                     break
                 end += 1
             if end == val_start:
                 pos = val_start
+                continue
+            if (
+                m.group("scheme").islower()
+                and m.group("sep").strip(" \t") == ""
+                and text[val_start:end] in _BEARER_PROSE_WORDS
+            ):
+                out.append(text[val_start:end])
+                pos = end
                 continue
             # Only swallow secret-shaped smuggled tokens after `Bearer [REDACTED] `, preserving prose like `for call`.
             tail_end = end
@@ -810,6 +867,9 @@ def _redact_standalone_schemes(text: str, folded: str) -> str:
                     if mlen:
                         end += mlen
                         continue
+                    while end < n and folded[end] == "[":
+                        end += 1
+                    continue
                 if ch in " \t\n\"',;)]}>&#":
                     break
                 end += 1
@@ -861,6 +921,9 @@ def _redact_standalone_schemes(text: str, folded: str) -> str:
                         if mlen:
                             end += mlen
                             continue
+                        while end < n and folded[end] == "[":
+                            end += 1
+                        continue
                     if ch in " \t\n\"',;)]}>&#":
                         break
                     end += 1
@@ -929,6 +992,9 @@ def _redact_nocolon_headers(text: str, folded: str) -> str:
                     if mlen:
                         end += mlen
                         continue
+                    while end < n and folded[end] == "[":
+                        end += 1
+                    continue
                 if ch in " \t\n\"',;)]}>&#":
                     break
                 end += 1
@@ -1081,12 +1147,14 @@ def _redact_uri_userinfo(text: str, folded: str) -> str:
                         lead_red_end = j + mlen
         i = lead_red_end if lead_red_end != -1 else start
         last_at = -1
+        last_red_end = lead_red_end
         while i < n:
             ch = folded[i]
             if ch == "[":
                 mlen = _redacted_marker_len(folded, i)
                 if mlen:
                     i += mlen
+                    last_red_end = i
                     continue
             sl_len = 0
             if ch in _AUTH_STOP_CHARS:
@@ -1139,6 +1207,7 @@ def _redact_uri_userinfo(text: str, folded: str) -> str:
                 or is_colon_slash
                 or is_at_slash
                 or (lead_red_end != -1 and last_at == -1)
+                or last_red_end == i
             ):
                 j = i + sl_len
                 peek_at = -1
@@ -1293,7 +1362,8 @@ def _redact_bare_userinfo(text: str, folded: str) -> str:
                     continue
                 lead_red_len = mlen
             else:
-                i += 1
+                while i < n and folded[i] == "[":
+                    i += 1
                 continue
         elif ch in _BARE_SEP_CHARS:
             i += 1
@@ -1304,6 +1374,7 @@ def _redact_bare_userinfo(text: str, folded: str) -> str:
         r_start = i
         if lead_red_len:
             i += lead_red_len
+        last_red_end = i if lead_red_len else -1
         first_colon = -1
         first_colon_end = -1
         last_at = -1
@@ -1315,6 +1386,7 @@ def _redact_bare_userinfo(text: str, folded: str) -> str:
                 mlen = _redacted_marker_len(folded, i)
                 if mlen:
                     i += mlen
+                    last_red_end = i
                     continue
             sl_len = 0
             if c in _BARE_SEP_CHARS:
@@ -1377,7 +1449,7 @@ def _redact_bare_userinfo(text: str, folded: str) -> str:
                 or (i >= r_start + 3 and folded[i - 3 : i] == "%40")
                 or (i >= r_start + 5 and folded[i - 5 : i] == "%2540")
             )
-            is_red_slash = bool(lead_red_len) and last_at == -1
+            is_red_slash = (bool(lead_red_len) and last_at == -1) or last_red_end == i
             if is_colon_slash or is_at_slash or is_red_slash:
                 j = i + sl_len
                 peek_at = -1
@@ -1414,7 +1486,7 @@ def _redact_bare_userinfo(text: str, folded: str) -> str:
                 ):
                     last_at = peek_at
                     last_at_end = peek_at_end
-                    if is_at_slash or is_colon_slash:
+                    if is_at_slash or is_colon_slash or is_red_slash:
                         saw_slash_jump = True
                     i = j
                     continue

@@ -580,6 +580,56 @@ def test_diagnostic_sanitizer_wave5_chained_cli_discord_digest_nocolon() -> None
         assert wh_tok not in out
 
 
+def test_diagnostic_sanitizer_wave6_crlf_colon_slash_ansi_prose() -> None:
+    s = cat._sanitize_diagnostic
+    secret = _join("s3cr3t", "Z9xQ7mK2p")
+    cases = [
+        # crlf_hdr idempotency without weakening header smuggling or obs-fold/cookie redaction
+        (_join("ok\r\nAuthorization: ", "Bear", "er ", secret, "\r\nend"), "ok Authorization: [REDACTED] end", (secret,)),
+        (_join("ok\r\nAuthorization: ", "Bear", "er ", secret, "\r\nend\r\nmore"), "ok Authorization: [REDACTED] end more", (secret,)),
+        (_join("ok\r\nAuthorization: ", "Bear", "er ", secret, "\r\nHost: ok"), "ok Authorization: [REDACTED] Host: ok", (secret,)),
+        (_join("ok\r\nX-Api-Key: ", secret, "\r\nend"), "ok X-Api-Key: [REDACTED] end", (secret,)),
+        (_join("Authorization: [REDACTED] ", secret), "Authorization: [REDACTED]", (secret,)),
+        (_join("Authorization: [REDACTED] ", secret, " end"), "Authorization: [REDACTED] end", (secret,)),
+        (_join("Authorization: [REDACTED] foo=", secret), "Authorization: [REDACTED]", (secret,)),
+        (_join("Authorization: [REDACTED] ", "Bear", "er ", secret), "Authorization: [REDACTED]", (secret,)),
+        (_join("Authorization: [REDACTED]\n  ", secret), "Authorization: [REDACTED]", (secret,)),
+        (_join("Authorization: [REDACTED] ok\n  ", secret), "Authorization: [REDACTED]", (secret,)),
+        (_join("Cookie: [REDACTED] sid=", secret), "Cookie: [REDACTED]", (secret,)),
+        (_join("Cookie: [REDACTED] theme=", "dark"), "Cookie: [REDACTED]", ("theme=dark",)),
+        # red_smug_colon_slash and inline redacted-slash variants (URI, encoded, bare)
+        (_join("https://user:[REDACTED]/", secret, "@example.com/a"), "https://[REDACTED]@example.com/a", (secret,)),
+        (_join("https%3A%2F%2Fuser%3A[REDACTED]%2F", secret, "%40example.com%2Fa"), "https%3A%2F%2F[REDACTED]%40example.com%2Fa", (secret,)),
+        (_join("user:[REDACTED]/", secret, "@example.com/a"), "[REDACTED]@example.com/a", (secret,)),
+        (_join("https://user@[REDACTED]/", secret, "@example.com/a"), "https://[REDACTED]@example.com/a", (secret,)),
+        (_join("user@[REDACTED]/", secret, "@example.com/a"), "[REDACTED]@example.com/a", (secret,)),
+        (_join("mailto:[REDACTED]/", secret, "@example.com"), "mailto:[REDACTED]@example.com", (secret,)),
+        ("https://[REDACTED]@example.com/@alice/post", "https://[REDACTED]@example.com/@alice/post", ()),
+        # esc_charset_alt (ECMA-48 nF final byte range 0x30..0x7e)
+        ("ok\x1b)0hi", "okhi", ("\x1b", ")0")),
+        ("ok\x1b(0hi", "okhi", ("\x1b", "(0")),
+        ("ok\x1b#8hi", "okhi", ("\x1b", "#8")),
+        # prose_bearer preservation without weakening header, capitalized, URL-encoded, or token denials
+        ("the bearer of good news arrived", "the bearer of good news arrived", ()),
+        ("the bearer is ready", "the bearer is ready", ()),
+        (_join("Bear", "er ", "of"), "Bearer [REDACTED]", ("of",)),
+        (_join("Authorization: ", "bear", "er ", "of"), "Authorization: [REDACTED]", ("of",)),
+        (_join("bear", "er ", "ab"), "bearer [REDACTED]", ("ab",)),
+        (_join("bear", "er%20", "of"), "bearer%20[REDACTED]", ("%20of",)),
+        (_join("bear", "er+", "of"), "bearer+[REDACTED]", ("+of",)),
+        (_join("bear", "er ", secret), "bearer [REDACTED]", (secret,)),
+        (_join("Bear", "er ", secret), "Bearer [REDACTED]", (secret,)),
+        # colon_dbl_open correctness and idempotency
+        (_join("tok", "en:") + "[[" * 20, "token:[REDACTED]", ("[[",)),
+    ]
+    for raw, expected, forbidden in cases:
+        out = s(raw)
+        assert out == expected, f"unexpected output: {raw!r} -> {out!r} (expected {expected!r})"
+        assert s(out) == out, f"non-idempotent: {raw!r} -> {out!r} -> {s(out)!r}"
+        for needle in forbidden:
+            assert needle not in out, f"leaked {needle!r} in {out!r} (from {raw!r})"
+
+
 def test_diagnostic_sanitizer_preserves_benign_strings() -> None:
     benign = [
         "ssh://git@github.com/org/repo.git",
@@ -622,9 +672,18 @@ def test_diagnostic_sanitizer_linear_timing_probes() -> None:
         _join("Bear", "er ") + "[[REDACTED]] " * 3_800 + _join("s3cr3t", "Z9xQ7mK2p"),
         _join("Bear", "er ") + "[REDACTED] " + "a1 " * 16_000,
         _join("tok", "en=") + "[" * 50_000,
+        _join("tok", "en:") + "[[" * 50_000,
+        _join("tok", "en:") + "[[" * 100_000,
+        _join("tok", "en:") + "[[" * 25_000 + " [REDACTED]",
         _join("tok", "en=// ") + "[REDACTED] " * 4_500 + _join("s3cr3t", "Z9xQ7mK2p"),
         _join("https://[REDACTED] ") + "[REDACTED] " * 4_500 + _join("s3cr3t", "Z9xQ7mK2p"),
         _join("curl --bear", "er ") + "[" * 50_000,
+        _join("Bear", "er ") + "[[" * 25_000,
+        _join("Bas", "ic ") + "[[" * 25_000,
+        _join("Dig", "est [REDACTED]") + "[[" * 25_000,
+        _join("Api", "-Key [REDACTED]") + "[[" * 25_000,
+        _join("Bear", "er [REDACTED] ") + "[[" * 25_000,
+        "[" * 50_000 + "u:p@host",
         _join("curl --bear", "er [REDACTED] ") + "a1 " * 16_000,
         _join("api", "-key ") * 6_250,
         _join("//tok", "en=") * 6_250,
