@@ -118,11 +118,11 @@ _JSON_STR_SPECIAL_RE = re.compile(r'["\\\x00-\x1f\ud800-\udfff]')
 _JSON_WS_SKIP_RE = re.compile(r"[ \t\r\n]+")
 _JSON_DIGITS_RE = re.compile(r"[0-9]+")
 _AUTH_HDR_RE = re.compile(
-    r'(?<![A-Za-z0-9_-])(?:"|\')?(?:'
+    r'(?<![A-Za-z0-9_-])(?:\\{0,3}["\'])?(?:'
     + _HDR_PROXY_AUTH
     + "|"
     + _HDR_AUTH
-    + r')(?:"|\')?[ \t]*:[ \t]*',
+    + r')(?:\\{0,3}["\'])?[ \t]*:[ \t]*',
     re.IGNORECASE,
 )
 _RUN_SPLIT_RE = re.compile(r"([ \t\n\r\"'<>()]+)")
@@ -512,10 +512,79 @@ def _scrub_pem_blocks(text: str) -> str:
     return "".join(out)
 
 
-def _consume_quoted(text: str, start: int, line_end: int) -> int:
-    quote = text[start]
+def _match_quote_delim(text: str, pos: int, line_end: int) -> tuple[int, int] | None:
+    """Match 0..3 leading backslashes followed by a quote; return (esc_bs, delim_len) or None."""
+    if pos >= line_end:
+        return None
+    ch = text[pos]
+    if ch in ('"', "'"):
+        return 0, 1
+    if ch != "\\":
+        return None
+    bs = 1
+    limit = min(line_end, pos + 4)
+    while pos + bs < limit and text[pos + bs] == "\\":
+        bs += 1
+    if bs <= 3 and pos + bs < line_end and text[pos + bs] in ('"', "'"):
+        return bs, bs + 1
+    return None
+
+
+def _is_followed_by_colon(text: str, pos: int, line_end: int) -> bool:
+    wm = _AUTH_WS_RE.match(text, pos, line_end)
+    after = wm.end() if wm is not None else pos
+    return after < line_end and text[after] == ":"
+
+
+def _update_open_brackets(text: str, start: int, end: int, open_brack: int) -> int:
+    if text.find("[", start, end) == -1 and text.find("]", start, end) == -1:
+        return open_brack
+    for i in range(start, end):
+        ch = text[i]
+        if ch == "[":
+            open_brack += 1
+        elif ch == "]" and open_brack > 0:
+            open_brack -= 1
+    return open_brack
+
+
+def _consume_extra_rbrackets(text: str, j: int, line_end: int, prefix_open_brack: int) -> tuple[int, bool]:
+    """Consume unmatched closing ']' characters; return (new_j, should_stop)."""
+    if j >= line_end or text[j] != "]":
+        return j, False
+    if prefix_open_brack <= 0:
+        while j < line_end and text[j] == "]":
+            j += 1
+        return j, False
+    r = j
+    while r < line_end and text[r] == "]":
+        r += 1
+    extra = (r - j) - prefix_open_brack
+    if extra > 0:
+        return j + extra, True
+    return j, True
+
+
+def _consume_quoted(text: str, start: int, line_end: int, *, esc_bs: int = 0) -> int:
+    quote = text[start + esc_bs]
     skip_re = _DQUOTE_SKIP_RE if quote == '"' else _SQUOTE_SKIP_RE
-    j = start + 1
+    j = start + esc_bs + 1
+    if esc_bs == 0:
+        while j < line_end:
+            m = skip_re.match(text, j, line_end)
+            if m is not None:
+                j = m.end()
+                if j >= line_end:
+                    return line_end
+            ch = text[j]
+            if ch == "\\" and j + 1 < line_end:
+                j += 2
+                continue
+            if ch == quote:
+                return j + 1
+            j += 1
+        return line_end
+    step = 2 * (esc_bs + 1) if esc_bs in (1, 3) else 2
     while j < line_end:
         m = skip_re.match(text, j, line_end)
         if m is not None:
@@ -523,20 +592,29 @@ def _consume_quoted(text: str, start: int, line_end: int) -> int:
             if j >= line_end:
                 return line_end
         ch = text[j]
-        if ch == "\\" and j + 1 < line_end:
-            j += 2
+        if ch == "\\":
+            bs_start = j
+            while j < line_end and text[j] == "\\":
+                j += 1
+            bs_len = j - bs_start
+            if j < line_end and text[j] == quote and bs_len >= esc_bs and (bs_len - esc_bs) % step == 0:
+                return j + 1
             continue
-        if ch == quote:
-            return j + 1
         j += 1
     return line_end
 
 
-def _skip_auth_seg(text: str, j: int, line_end: int, *, allow_semi: bool = False) -> int:
+def _skip_auth_seg(
+    text: str,
+    j: int,
+    line_end: int,
+    *,
+    allow_semi: bool = False,
+    bracket_depth: int = 0,
+) -> tuple[int, int]:
     seg_re = _AUTH_SEG_SEMI_RE if allow_semi else _AUTH_SEG_RE
     seg_start = j
     red_len = len(_REDACTED)
-    bracket_depth = 0
     while j < line_end:
         if text[j] == "[" and text.startswith(_REDACTED, j, line_end):
             j += red_len
@@ -547,7 +625,7 @@ def _skip_auth_seg(text: str, j: int, line_end: int, *, allow_semi: bool = False
             bracket_depth += text.count("[", j, m_end)
             j = m_end
             if j >= line_end:
-                return line_end
+                return line_end, bracket_depth
         if text[j] == "]":
             if bracket_depth > 0:
                 bracket_depth -= 1
@@ -560,7 +638,30 @@ def _skip_auth_seg(text: str, j: int, line_end: int, *, allow_semi: bool = False
             j += 2
             continue
         break
-    return j
+    return j, bracket_depth
+
+
+def _consume_tail_with_rbrackets(
+    text: str,
+    j: int,
+    line_end: int,
+    *,
+    prefix_open_brack: int,
+    seg_brack: int,
+) -> tuple[int, int, bool]:
+    """Consume contiguous auth segment chars and unmatched closing brackets in O(N)."""
+    while True:
+        if j + 1 < line_end and text[j] == "\\" and text[j + 1] in ("n", "r"):
+            return j, seg_brack, False
+        j, seg_brack = _skip_auth_seg(text, j, line_end, bracket_depth=seg_brack)
+        if seg_brack == 0 and j < line_end and text[j] == "]":
+            new_j, stop = _consume_extra_rbrackets(text, j, line_end, prefix_open_brack)
+            if stop:
+                return new_j, seg_brack, True
+            if new_j > j:
+                j = new_j
+                continue
+        return j, seg_brack, False
 
 
 def _consume_multi_part_tail(text: str, j: int, line_end: int, *, prefix_quoted: bool) -> int:
@@ -589,46 +690,86 @@ def _consume_multi_part_tail(text: str, j: int, line_end: int, *, prefix_quoted:
                 in_signed_headers = im.group(0).lower() == "signedheaders"
                 continue
             return ws
-        if ch in ('"', "'"):
+        qd = _match_quote_delim(text, j, line_end)
+        if qd is not None:
+            esc_bs, _ = qd
             if prefix_quoted and ws == j:
                 return ws
-            j = _consume_quoted(text, j, line_end)
+            j = _consume_quoted(text, j, line_end, esc_bs=esc_bs)
             continue
         im = _AUTH_IDENT_RE.match(text, j, line_end)
         if im is not None and im.end() < line_end and text[im.end()] == "=":
             in_signed_headers = im.group(0).lower() == "signedheaders"
             j = im.end() + 1
-            if j < line_end and text[j] in ('"', "'"):
-                j = _consume_quoted(text, j, line_end)
+            qd_val = _match_quote_delim(text, j, line_end)
+            if qd_val is not None:
+                j = _consume_quoted(text, j, line_end, esc_bs=qd_val[0])
             else:
-                j = _skip_auth_seg(text, j, line_end, allow_semi=in_signed_headers)
+                j, _ = _skip_auth_seg(text, j, line_end, allow_semi=in_signed_headers)
             continue
-        j = _skip_auth_seg(text, j, line_end)
+        j, _ = _skip_auth_seg(text, j, line_end)
     return j
 
 
-def _consume_after_redacted(text: str, j: int, line_end: int, *, prefix_quoted: bool) -> int:
+def _consume_after_redacted(
+    text: str,
+    j: int,
+    line_end: int,
+    *,
+    prefix_quoted: bool,
+    prefix_open_brack: int = 0,
+    seg_brack: int = 0,
+) -> int:
     """Consume trailing tokens smuggled after a [REDACTED] token on an auth header line."""
-    j = _skip_auth_seg(text, j, line_end)
+    j, seg_brack, stop = _consume_tail_with_rbrackets(
+        text, j, line_end, prefix_open_brack=prefix_open_brack, seg_brack=seg_brack
+    )
     last_end = j
+    if stop:
+        return last_end
     while j < line_end:
         wm = _AUTH_WS_RE.match(text, j, line_end)
         if wm is not None:
             j = wm.end()
-        if j >= line_end or text[j] in (",", ";", "}", "]", ")"):
+        if j >= line_end or text[j] in ("}", "]", ")"):
             return last_end
-        if text[j] in ("A", "a", "P", "p", '"', "'") and _AUTH_HDR_RE.match(text, j, line_end) is not None:
+        if j + 1 < line_end and text[j] == "\\" and text[j + 1] in ("n", "r"):
             return last_end
-        if text[j] in ('"', "'"):
-            if prefix_quoted:
+        ch = text[j]
+        if ch in (",", ";"):
+            k = j + 1
+            km = _AUTH_WS_RE.match(text, k, line_end)
+            if km is not None:
+                k = km.end()
+            im = _AUTH_IDENT_RE.match(text, k, line_end)
+            if im is not None:
+                ident_low = im.group(0).lower()
+                if ident_low in _MULTI_PART_AUTH_SCHEMES:
+                    return _consume_multi_part_tail(text, im.end(), line_end, prefix_quoted=prefix_quoted)
+                if ident_low in _TOKEN_AUTH_SCHEMES:
+                    tm = _AUTH_WS_RE.match(text, im.end(), line_end)
+                    if tm is not None and tm.end() < line_end and text[tm.end()] not in (",", ";", "}", "]", ")"):
+                        j = k
+                        continue
+            return last_end
+        if ch in ("A", "a", "P", "p", '"', "'", "\\") and _AUTH_HDR_RE.match(text, j, line_end) is not None:
+            return last_end
+        qd = _match_quote_delim(text, j, line_end)
+        if qd is not None:
+            q_end = _consume_quoted(text, j, line_end, esc_bs=qd[0])
+            if prefix_quoted and _is_followed_by_colon(text, q_end, line_end):
                 return last_end
-            j = _consume_quoted(text, j, line_end)
+            j, seg_brack, stop = _consume_tail_with_rbrackets(
+                text, q_end, line_end, prefix_open_brack=prefix_open_brack, seg_brack=seg_brack
+            )
             last_end = j
+            if stop:
+                return last_end
             continue
         im = _AUTH_IDENT_RE.match(text, j, line_end)
         if im is not None and im.end() < line_end and text[im.end()] == "=":
             return _consume_multi_part_tail(text, j, line_end, prefix_quoted=prefix_quoted)
-        p = _skip_auth_seg(text, j, line_end)
+        p, next_brack = _skip_auth_seg(text, j, line_end, bracket_depth=seg_brack)
         tok = text[j:p]
         if not tok:
             return last_end
@@ -636,42 +777,149 @@ def _consume_after_redacted(text: str, j: int, line_end: int, *, prefix_quoted: 
             return _consume_multi_part_tail(text, p, line_end, prefix_quoted=prefix_quoted)
         if tok.endswith(":"):
             return last_end
-        j = p
+        j, seg_brack, stop = _consume_tail_with_rbrackets(
+            text, p, line_end, prefix_open_brack=prefix_open_brack, seg_brack=next_brack
+        )
         last_end = j
+        if stop:
+            return last_end
     return last_end
 
 
-def _consume_quoted_auth_value(text: str, start: int, line_end: int, *, prefix_quoted: bool) -> int:
-    q = text[start]
-    q_end = _consume_quoted(text, start, line_end)
-    red_len = len(_REDACTED)
-    if (
-        q_end < line_end
-        and q_end - start == red_len + 2
-        and text[q_end - 1] == q
-        and text.startswith(_REDACTED, start + 1, q_end - 1)
-    ):
-        return _consume_after_redacted(text, q_end, line_end, prefix_quoted=prefix_quoted)
+def _consume_quoted_auth_value(
+    text: str,
+    start: int,
+    line_end: int,
+    *,
+    prefix_quoted: bool,
+    esc_bs: int = 0,
+    prefix_open_brack: int = 0,
+) -> int:
+    q_end = _consume_quoted(text, start, line_end, esc_bs=esc_bs)
+    if q_end < line_end:
+        return _consume_after_redacted(
+            text,
+            q_end,
+            line_end,
+            prefix_quoted=prefix_quoted,
+            prefix_open_brack=prefix_open_brack,
+        )
     return q_end
 
 
-def _consume_auth_value(text: str, start: int, line_end: int, *, prefix_quoted: bool) -> int:
+def _tail_starts_redacted(text: str, pos: int, line_end: int) -> tuple[int, int] | None:
+    """If whitespace + optional '['s + [REDACTED] follows pos, return (end, extra_open_brack)."""
+    wm = _AUTH_WS_RE.match(text, pos, line_end)
+    k = wm.end() if wm is not None else pos
+    if k >= line_end or text[k] != "[":
+        return None
+    lbr = k
+    while lbr < line_end and text[lbr] == "[":
+        lbr += 1
+    red_len = len(_REDACTED)
+    if text.startswith(_REDACTED, lbr - 1, line_end):
+        return lbr - 1 + red_len, lbr - 1 - k
+    return None
+
+
+def _consume_bracketed_auth_value(
+    text: str,
+    j: int,
+    line_end: int,
+    *,
+    seg_brack: int,
+    prefix_quoted: bool,
+    prefix_open_brack: int,
+) -> int:
+    red_len = len(_REDACTED)
+    while j < line_end and seg_brack > 0:
+        if text[j] == "[" and text.startswith(_REDACTED, j, line_end):
+            j += red_len
+            continue
+        qd = _match_quote_delim(text, j, line_end)
+        if qd is not None:
+            j = _consume_quoted(text, j, line_end, esc_bs=qd[0])
+            continue
+        ch = text[j]
+        if ch == "[":
+            seg_brack += 1
+            j += 1
+            continue
+        if ch == "]":
+            seg_brack -= 1
+            j += 1
+            continue
+        if ch == "\\" and j + 1 < line_end:
+            j += 2
+            continue
+        j += 1
+    if j < line_end:
+        return _consume_after_redacted(
+            text,
+            j,
+            line_end,
+            prefix_quoted=prefix_quoted,
+            prefix_open_brack=prefix_open_brack,
+            seg_brack=seg_brack,
+        )
+    return j
+
+
+def _consume_auth_value(
+    text: str,
+    start: int,
+    line_end: int,
+    *,
+    prefix_quoted: bool,
+    prefix_open_brack: int = 0,
+) -> int:
     """Manually advance past an Authorization / Proxy-Authorization header value in O(N)."""
     if text.startswith(_REDACTED, start, line_end):
-        return _consume_after_redacted(text, start + len(_REDACTED), line_end, prefix_quoted=prefix_quoted)
+        return _consume_after_redacted(
+            text,
+            start + len(_REDACTED),
+            line_end,
+            prefix_quoted=prefix_quoted,
+            prefix_open_brack=prefix_open_brack,
+        )
     j = start
     if j >= line_end:
         return j
-    if text[j] in ('"', "'"):
-        return _consume_quoted_auth_value(text, j, line_end, prefix_quoted=prefix_quoted)
+    qd = _match_quote_delim(text, j, line_end)
+    if qd is not None:
+        return _consume_quoted_auth_value(
+            text,
+            j,
+            line_end,
+            prefix_quoted=prefix_quoted,
+            esc_bs=qd[0],
+            prefix_open_brack=prefix_open_brack,
+        )
 
     tok_start = j
-    j = _skip_auth_seg(text, j, line_end)
+    j, seg_brack = _skip_auth_seg(text, j, line_end)
     first = text[tok_start:j]
     first_low = first.lower()
     if not first:
         return j
-
+    if _REDACTED in first:
+        return _consume_after_redacted(
+            text,
+            j,
+            line_end,
+            prefix_quoted=prefix_quoted,
+            prefix_open_brack=prefix_open_brack,
+            seg_brack=seg_brack,
+        )
+    if seg_brack > 0:
+        return _consume_bracketed_auth_value(
+            text,
+            j,
+            line_end,
+            seg_brack=seg_brack,
+            prefix_quoted=prefix_quoted,
+            prefix_open_brack=prefix_open_brack,
+        )
     if first_low in _MULTI_PART_AUTH_SCHEMES:
         return _consume_multi_part_tail(text, j, line_end, prefix_quoted=prefix_quoted)
 
@@ -681,20 +929,75 @@ def _consume_auth_value(text: str, start: int, line_end: int, *, prefix_quoted: 
         j = wm.end()
     if j == ws or j >= line_end or text[j] in (",", ";", "}", "]", ")"):
         return ws
-    if text[j] in ('"', "'"):
+    qd2 = _match_quote_delim(text, j, line_end)
+    if qd2 is not None:
         if prefix_quoted:
-            return ws
-        return _consume_quoted_auth_value(text, j, line_end, prefix_quoted=prefix_quoted)
+            q_end2 = _consume_quoted(text, j, line_end, esc_bs=qd2[0])
+            if _is_followed_by_colon(text, q_end2, line_end):
+                return ws
+            return (
+                _consume_after_redacted(
+                    text,
+                    q_end2,
+                    line_end,
+                    prefix_quoted=True,
+                    prefix_open_brack=prefix_open_brack,
+                )
+                if q_end2 < line_end
+                else q_end2
+            )
+        return _consume_quoted_auth_value(
+            text,
+            j,
+            line_end,
+            prefix_quoted=prefix_quoted,
+            esc_bs=qd2[0],
+            prefix_open_brack=prefix_open_brack,
+        )
     if first_low in _TOKEN_AUTH_SCHEMES:
-        p = _skip_auth_seg(text, j, line_end)
+        p, seg_brack2 = _skip_auth_seg(text, j, line_end)
         if _REDACTED in text[j:p]:
-            return _consume_after_redacted(text, p, line_end, prefix_quoted=prefix_quoted)
+            return _consume_after_redacted(
+                text,
+                p,
+                line_end,
+                prefix_quoted=prefix_quoted,
+                prefix_open_brack=prefix_open_brack,
+                seg_brack=seg_brack2,
+            )
+        tail_red = _tail_starts_redacted(text, p, line_end)
+        if tail_red is not None:
+            return _consume_after_redacted(
+                text,
+                tail_red[0],
+                line_end,
+                prefix_quoted=prefix_quoted,
+                prefix_open_brack=prefix_open_brack,
+                seg_brack=tail_red[1],
+            )
         return p
-    p = _skip_auth_seg(text, j, line_end)
+    p, seg_brack2 = _skip_auth_seg(text, j, line_end)
     second = text[j:p]
     if second and ":" not in second:
         if _REDACTED in second:
-            return _consume_after_redacted(text, p, line_end, prefix_quoted=prefix_quoted)
+            return _consume_after_redacted(
+                text,
+                p,
+                line_end,
+                prefix_quoted=prefix_quoted,
+                prefix_open_brack=prefix_open_brack,
+                seg_brack=seg_brack2,
+            )
+        tail_red = _tail_starts_redacted(text, p, line_end)
+        if tail_red is not None:
+            return _consume_after_redacted(
+                text,
+                tail_red[0],
+                line_end,
+                prefix_quoted=prefix_quoted,
+                prefix_open_brack=prefix_open_brack,
+                seg_brack=tail_red[1],
+            )
         return p
     return ws
 
@@ -708,33 +1011,67 @@ def _scrub_auth_headers(text: str) -> str:
     pos = 0
     changed = False
     cached_line_end = -1
+    bracket_scan = 0
+    open_brack = 0
     red_len = len(_REDACTED)
     for match in _AUTH_HDR_RE.finditer(text):
-        if match.start() < pos:
+        m_start = match.start()
+        if m_start < pos:
             continue
+        if m_start > bracket_scan:
+            last_nl = text.rfind("\n", bracket_scan, m_start)
+            if last_nl != -1:
+                bracket_scan = last_nl + 1
+                open_brack = 0
+            open_brack = _update_open_brackets(text, bracket_scan, m_start, open_brack)
+            bracket_scan = m_start
         prefix = match.group(0)
         val_start = match.end()
         if val_start > cached_line_end:
             nl = text.find("\n", val_start)
             cached_line_end = n if nl == -1 else nl
         prefix_quoted = '"' in prefix or "'" in prefix
-        if val_start < cached_line_end and prefix_quoted and text[val_start] in ('"', "'"):
-            q = text[val_start]
-            val_end = _consume_quoted(text, val_start, cached_line_end)
-            repl = q + _REDACTED + q
-            if text[val_start:val_end] == repl:
+        qd = _match_quote_delim(text, val_start, cached_line_end) if (val_start < cached_line_end and prefix_quoted) else None
+        if qd is not None:
+            esc_bs, delim_len = qd
+            q_delim = text[val_start : val_start + delim_len]
+            q_end = _consume_quoted(text, val_start, cached_line_end, esc_bs=esc_bs)
+            repl = q_delim + _REDACTED + q_delim
+            is_exact_red = text[val_start:q_end] == repl
+            val_end = (
+                _consume_after_redacted(
+                    text,
+                    q_end,
+                    cached_line_end,
+                    prefix_quoted=True,
+                    prefix_open_brack=open_brack,
+                )
+                if q_end < cached_line_end
+                else q_end
+            )
+            if is_exact_red and val_end == q_end:
+                bracket_scan = val_end
                 continue
             out.append(text[pos:val_start])
             out.append(repl)
             pos = val_end
+            bracket_scan = val_end
             changed = True
             continue
-        val_end = _consume_auth_value(text, val_start, cached_line_end, prefix_quoted=prefix_quoted)
+        val_end = _consume_auth_value(
+            text,
+            val_start,
+            cached_line_end,
+            prefix_quoted=prefix_quoted,
+            prefix_open_brack=open_brack,
+        )
         if val_end - val_start == red_len and text.startswith(_REDACTED, val_start, cached_line_end):
+            bracket_scan = val_end
             continue
         out.append(text[pos:val_start])
         out.append(_REDACTED)
         pos = val_end
+        bracket_scan = val_end
         changed = True
     if not changed:
         return text

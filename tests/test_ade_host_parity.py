@@ -1428,3 +1428,145 @@ def test_sanitizer_eq_dbl_slash_and_redacted_auth_smuggling():
         parity._sanitize_diagnostic(payload)
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.1, f"benchmark {name} took {elapsed:.4f}s"
+
+
+def test_sanitizer_json_escaped_bare_and_dbl_brack_auth_smuggling():
+    hdr_auth = _join("Author", "ization")
+    hdr_proxy = _join("Proxy-", "Author", "ization")
+    tok_bearer = _join("Bear", "er")
+    tok_basic = _join("Bas", "ic")
+    tok_digest = _join("Dig", "est")
+    tok_aws4 = _join("AWS4", "-HMAC", "-SHA256")
+    ak_id = _join("AK", "IA", "EXAMPLEKEY02")
+    aws_req = _join("aws4", "_request")
+    red = parity._REDACTED
+    t1 = _join("ESC", "VAL01")
+    t2 = _join("ESC", "VAL02")
+    eq1 = '\\"'
+    eq3 = '\\\\\\"'
+    resp_k = _join("resp", "onse")
+    cred_k = _join("Cred", "ential")
+    sig_k = _join("Sign", "ature")
+
+    leak_cases = [
+        # JSON-escaped auth headers (1-3 backslashes, with/without space, single-quoted, nested Digest/AWS4).
+        (_join("{", eq1, hdr_auth, eq1, ": ", eq1, tok_bearer, " ", t1, eq1, "}"), (tok_bearer, t1)),
+        (_join("{", eq1, hdr_auth, eq1, ":", eq1, tok_bearer, " ", t1, eq1, "}"), (tok_bearer, t1)),
+        (_join("{", eq1, hdr_auth, eq1, ": ", eq1, t1, eq1, "}"), (t1,)),
+        (_join("{", eq1, hdr_proxy, eq1, ": ", eq1, tok_basic, " ", t1, eq1, "}"), (tok_basic, t1)),
+        (_join("{", "\\'", hdr_auth, "\\': \\'", tok_bearer, " ", t1, "\\'}"), (tok_bearer, t1)),
+        (_join("{", eq3, hdr_auth, eq3, ": ", eq3, tok_bearer, " ", t1, eq3, "}"), (tok_bearer, t1)),
+        (_join("{", '\\\\"', hdr_auth, '\\\\": \\\\"', tok_bearer, " ", t1, '\\\\"}'), (tok_bearer, t1)),
+        (
+            _join("{", eq1, hdr_auth, eq1, ": ", eq1, tok_digest, " username=", eq3, "u", eq3, ", ", resp_k, "=", eq3, t1, eq3, eq1, "}"),
+            (t1,),
+        ),
+        (
+            _join("{", eq1, hdr_auth, eq1, ": ", eq1, tok_aws4, " ", cred_k, "=", ak_id, "/20261220/us-east-1/s3/", aws_req, ", ", sig_k, "=", t1, eq1, "}"),
+            (ak_id, t1),
+        ),
+        (_join("{", eq1, hdr_auth, eq1, ": ", eq1, tok_bearer, " ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", eq1, tok_bearer, " ", t1, eq1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", eq1, tok_digest, " username=", eq3, "u", eq3, ", ", resp_k, "=", eq3, t1, eq3, eq1), (t1,)),
+        (_join(hdr_auth, ": ", tok_digest, " username=", eq1, "u", eq1, ", ", resp_k, "=", eq1, t1, eq1), (t1,)),
+        (_join(eq1, hdr_auth, eq1, ": ", eq1, tok_bearer, " ", t1, eq1, "\\n", eq1, hdr_proxy, eq1, ": ", eq1, tok_basic, " ", t2, eq1), (t1, t2)),
+        # JSON and JSON-escaped [REDACTED] auth smuggling + array values.
+        (_join('{"', hdr_auth, '": "', red, '" ', t1, "}"), (t1,)),
+        (_join('{"', hdr_auth, '": "', red, '"', t1, "}"), (t1,)),
+        (_join('{"', hdr_auth, '": "', red, '" ', tok_bearer, " ", t1, "}"), (tok_bearer, t1)),
+        (_join('{"', hdr_auth, '": "', red, '" "', t1, '"}'), (t1,)),
+        (_join('{"', hdr_auth, '": "', red, '" "', tok_bearer, " ", t1, '"}'), (tok_bearer, t1)),
+        (_join('{"', hdr_auth, '": "', red, '" ', tok_digest, " ", resp_k, '="', t1, '"}'), (t1,)),
+        (_join('{"', hdr_auth, '": ', red, ' "', t1, '"}'), (t1,)),
+        (_join('{"', hdr_auth, '": "', tok_bearer, " ", red, '" ', t1, "}"), (tok_bearer, t1)),
+        (_join('{"', hdr_auth, '": "', tok_bearer, '" ', red, " ", t1, "}"), (tok_bearer, t1)),
+        (_join('{"', hdr_auth, '": "', tok_bearer, " ", t1, '" "', t2, '"}'), (t1, t2)),
+        (_join('{"', hdr_auth, '": ', tok_bearer, ' "', t1, '"}'), (t1,)),
+        (_join('{"', hdr_auth, '":"', red, '" ', t1, "}"), (t1,)),
+        (_join("{", eq1, hdr_auth, eq1, ": ", eq1, red, eq1, " ", t1, "}"), (t1,)),
+        (_join("{", eq1, hdr_auth, eq1, ": ", eq1, red, eq1, " ", eq1, t1, eq1, "}"), (t1,)),
+        (_join("{", eq1, hdr_auth, eq1, ": ", eq1, red, eq1, " ", eq1, hdr_proxy, eq1, ": ", eq1, tok_bearer, " ", t1, eq1, "}"), (t1,)),
+        (_join('{"', hdr_auth, '": ["', tok_bearer, " ", t1, '"]}'), (tok_bearer, t1)),
+        (_join("{", eq1, hdr_auth, eq1, ": [", eq1, tok_bearer, " ", t1, eq1, "]}"), (tok_bearer, t1)),
+        (_join('{"', hdr_auth, '": ["', red, '", "', tok_bearer, " ", t1, '"]}'), (tok_bearer, t1)),
+        # Bare [REDACTED] auth smuggling variants.
+        (_join(hdr_auth, ": ", red, ", ", tok_bearer, " ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", red, "; ", tok_bearer, " ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", red, ", ", tok_digest, ' username="u", ', resp_k, '="', t1, '"'), (t1,)),
+        (_join(hdr_auth, ": ", red, " [", tok_bearer, " ", t1, "]"), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", red, " [", tok_bearer, ' "', t1, '"]'), (t1,)),
+        (_join(hdr_auth, ": ", red, " ", t1, "]"), (t1,)),
+        (_join(hdr_auth, ": x", red, " ", tok_bearer, " ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ': "', red, ' " ', t1), (t1,)),
+        (_join(hdr_auth, ': " ', red, '" ', t1), (t1,)),
+        (_join(hdr_auth, ': "', tok_bearer, " ", red, '" ', t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", tok_bearer, " ", t1, " ", red, " ", t2), (t1, t2)),
+        (_join(hdr_auth, ": CustomScheme ", t1, " ", red, " ", t2), (t1, t2)),
+        (_join(hdr_auth, ": ", tok_bearer, " ", t1, " [", red, "] ", t2), (t1, t2)),
+        (_join(hdr_auth, ": ", eq1, red, eq1, " ", t1), (t1,)),
+        # [[REDACTED]] and extra-closing-bracket auth smuggling without ]] doubling.
+        (_join(hdr_auth, ": [", red, "] ", t1), (t1,)),
+        (_join(hdr_auth, ": [", red, "]"), ()),
+        (_join(hdr_auth, ": ", tok_bearer, " [", red, "] ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": [", red, "] ", tok_bearer, " ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": [", red, "]", t1), (t1,)),
+        (_join(hdr_auth, ": [", red, ']"', t1, '"'), (t1,)),
+        (_join(hdr_auth, ": [[", red, "]] ", tok_bearer, " ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", red, "] ", t1), (t1,)),
+        (_join(hdr_auth, ": ", red, "]"), ()),
+        (_join(hdr_auth, ": ", tok_bearer, " ", red, "] ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", tok_bearer, " [", red, "]] ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": x", red, "] ", t1), (t1,)),
+        (_join(hdr_auth, ": ", red, "]]", red, " ", t1), (t1,)),
+        (_join(hdr_auth, ": ", red, "][", red, "] ", t1), (t1,)),
+        (_join(hdr_auth, ": ", red, "][", t1, "]"), (t1,)),
+        (_join(hdr_auth, ': "', red, ']" ', t1), (t1,)),
+        (_join(hdr_proxy, ": [", red, "] ", tok_bearer, " ", t1), (tok_bearer, t1)),
+        (_join('{"', hdr_auth, '": "[[', red, ']]" ', t1, "}"), (t1,)),
+        (_join('{"', hdr_auth, '": [', red, "] ", t1, "}"), (t1,)),
+    ]
+    for raw, needles in leak_cases:
+        once = parity._sanitize_diagnostic(raw)
+        twice = parity._sanitize_diagnostic(once)
+        assert twice == once, f"not idempotent: {raw!r} -> {once!r} -> {twice!r}"
+        assert "]]" not in once, f"spurious ]] in {raw!r} -> {once!r}"
+        for needle in needles:
+            assert needle not in once, f"leaked {needle!r} in {raw!r} -> {once!r}"
+
+    # Exact preservation and output shape checks.
+    assert parity._sanitize_diagnostic(_join("{", eq1, hdr_auth, eq1, ": ", eq1, tok_bearer, " ", t1, eq1, "}")) == _join(
+        "{", eq1, hdr_auth, eq1, ": ", eq1, red, eq1, "}"
+    )
+    assert parity._sanitize_diagnostic(_join("{", eq1, hdr_auth, eq1, ":", eq1, tok_bearer, " ", t1, eq1, "}")) == _join(
+        "{", eq1, hdr_auth, eq1, ":", eq1, red, eq1, "}"
+    )
+    assert parity._sanitize_diagnostic(_join("{", eq1, hdr_auth, eq1, ": ", eq1, red, eq1, ", ", eq1, "ok", eq1, ": true}")) == _join(
+        "{", eq1, hdr_auth, eq1, ": ", eq1, red, eq1, ", ", eq1, "ok", eq1, ": true}"
+    )
+    assert parity._sanitize_diagnostic(_join('{"', hdr_auth, '": "', red, '" "status": 401}')) == _join(
+        '{"', hdr_auth, '": "', red, '" "status": 401}'
+    )
+    assert parity._sanitize_diagnostic(_join("[", hdr_auth, ": ", red, "]")) == _join("[", hdr_auth, ": ", red, "]")
+    assert parity._sanitize_diagnostic(_join("[", hdr_auth, ": ", tok_bearer, " ", red, "]")) == _join("[", hdr_auth, ": ", red, "]")
+    assert parity._sanitize_diagnostic(_join("[", hdr_auth, ": ", red, "]]")) == _join("[", hdr_auth, ": ", red, "]")
+    assert parity._sanitize_diagnostic(_join("[", hdr_auth, ": [[", red, "]]]")) == _join("[", hdr_auth, ": ", red, "]")
+    assert parity._sanitize_diagnostic(_join("[log] ", hdr_auth, ": ", red, "]]")) == _join("[log] ", hdr_auth, ": ", red)
+    assert parity._sanitize_diagnostic(_join(eq1, hdr_auth, eq1, ": ", eq1, tok_bearer, " ", t1, eq1, "\\n", eq1, "other", eq1, ": ", eq1, "ok", eq1)) == _join(
+        eq1, hdr_auth, eq1, ": ", eq1, red, eq1, "\\n", eq1, "other", eq1, ": ", eq1, "ok", eq1
+    )
+
+    # 50k O(N) adversarial timing checks for all newly covered forms.
+    for name, payload in (
+        ("bs_50k_auth", ("\\" * 50000) + _join(hdr_auth, ": ", tok_bearer, " tok")),
+        ("auth_json_esc_50k", _join("{", eq1, hdr_auth, eq1, ": ", eq1, tok_bearer, " tok123456", eq1, "}") * 1250),
+        ("auth_json_esc_smug_50k", (_join("{", eq1, hdr_auth, eq1, ": ", eq1, red, eq1, " tok123456}\n")) * 1200),
+        ("auth_json_smug_50k", (_join('{"', hdr_auth, '": "', red, '" tok123456}\n')) * 1250),
+        ("auth_dbl_brack_50k", (_join(hdr_auth, ": [", red, "] ", tok_bearer, " tok123456\n")) * 1200),
+        ("auth_rbrack_50k", (_join(hdr_auth, ": ", red, "]] tok123456\n")) * 1800),
+        ("auth_lbrack_50k", _join(hdr_auth, ": ", tok_bearer, " x ", "[" * 45000)),
+        ("auth_arr_50k", (_join('{"', hdr_auth, '": ["tok123456"]}\n')) * 1500),
+    ):
+        t0 = time.perf_counter()
+        parity._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.1, f"benchmark {name} took {elapsed:.4f}s"
