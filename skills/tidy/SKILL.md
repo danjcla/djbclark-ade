@@ -122,7 +122,7 @@ feature request is drafted in [docs/upstream-issues.md](../../docs/upstream-issu
 
 ## Opportunistic empty-workspace sweep (`ade-tidy sweep-empty`, 2026-12-21)
 
-`bin/ade-tidy sweep-empty [--dry-run | --apply] [--json] [--local-only]` opportunistically archives any active
+`bin/ade-tidy sweep-empty [--dry-run | --apply] [--json] [--local-only] [--workspace WKS]` opportunistically archives any active
 non-background Paseo workspace with no open tabs (0 unarchived agents, 0 terminals, 0 pending permission or question
 cards) across every reachable registered Paseo host (unreachable hosts are reported, never fatal). Every precondition is
 re-checked live immediately before archiving, and one JSON audit line is written per archive attempt to
@@ -135,6 +135,10 @@ re-checked live immediately before archiving, and one JSON audit line is written
 - LEAD workspaces, pinned workspaces, standing watcher workspaces, home workspaces, and workspaces in the middle of a
   self-handoff are never archived.
 - `bin/ade-pin-sweep` runs `bin/ade-tidy sweep-empty --apply` automatically on its existing 15-minute schedule (no new daemon).
+- **Immediate post-archive trigger:** whenever `bin/ade-request-archive sweep --apply` or `bin/ade-tidy --apply`
+  (`archive-agent` / `idle-hibernate`) archives an agent, it immediately runs the shared guard helper
+  (`bin/ade_empty_workspace.py`) on that agent's workspace and archives it right away if it is now empty and safe,
+  writing one audit line to the same log.
 
 ## Helper prune (2026-11-14)
 

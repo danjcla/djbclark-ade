@@ -79,8 +79,26 @@ elif a[:2] == ["agent", "update"]:
                 ag["name"] = new_name
         save()
     print(json.dumps({"id": a[2]}))
-elif a[:2] in (["workspace", "archive"], ["agent", "archive"]):
-    sys.exit(d.get("archive_rc", 0))
+elif a[:2] == ["workspace", "archive"]:
+    rc = d.get("archive_rc", 0)
+    if rc == 0 and d.get("archive_mutates"):
+        for w in d["workspaces"]:
+            if w["workspaceId"] == a[2]:
+                w["archivedAt"] = "2026-12-21T00:00:00Z"
+        save()
+    sys.exit(rc)
+elif a[:2] == ["agent", "archive"]:
+    rc = d.get("archive_rc", 0)
+    if rc == 0 and d.get("archive_mutates"):
+        aid = a[2]
+        d["agents"] = [ag for ag in d["agents"] if ag["id"] != aid]
+        save()
+        home = Path(os.environ["PASEO_HOME"])
+        for rec_p in (home / "agents").glob(f"*/{aid}.json"):
+            rec = json.loads(rec_p.read_text())
+            rec["archivedAt"] = "2026-12-21T00:00:00Z"
+            rec_p.write_text(json.dumps(rec))
+    sys.exit(rc)
 else:
     sys.exit(9)
 '''
@@ -2216,3 +2234,91 @@ def test_waiting_line_loses_to_blocked_question_and_older_rounds(env, monkeypatc
     assert "wait_kind" not in rows["00000001"]
     assert "wait_kind" not in rows["00000002"]
     assert "wait_kind" not in rows["00000003"]
+
+
+def test_tidy_apply_event_trigger_archives_emptied_local_and_merged_worktree_once(env, tmp_path):
+    """Part C addendum: archiving the last agent via ade-tidy --apply immediately checks & archives its workspace."""
+    env.data["archive_mutates"] = True
+    env.agent(LEAD, W_MAIN, "LEAD myrepo", "running")
+
+    # 1. Local workspace emptied when worker 1 is archived (also in archive_windows -> must NOT double-archive)
+    registry(env, LEAD, [W_WORK])
+    env.worker(1, status="idle", wks=W_WORK, text="done")
+    env.report("s1", ack=True)
+
+    # 2. Clean merged managed worktree emptied when worker 2 is archived
+    wt_clean = tmp_path / "myrepo-merged-wt"
+    subprocess.run(["git", "-C", str(env.repo), "worktree", "add", "-q", "-b", "br-merged", str(wt_clean)], check=True, capture_output=True)
+    env.window("wks_wtclean", "WORKERS myrepo", cwd=str(wt_clean), isolation="worktree")
+    env.worker(2, status="idle", wks="wks_wtclean", cwd=wt_clean, text="done")
+    env.report("s2", ack=True)
+
+    # 3. Dirty managed worktree emptied when worker 3 is archived -> must NOT be archived
+    wt_dirty = tmp_path / "myrepo-dirty-wt"
+    subprocess.run(["git", "-C", str(env.repo), "worktree", "add", "-q", "-b", "br-dirty", str(wt_dirty)], check=True, capture_output=True)
+    (wt_dirty / "wip.txt").write_text("uncommitted\n")
+    env.window("wks_wtdirty", "WORKERS myrepo", cwd=str(wt_dirty), isolation="worktree")
+    env.worker(3, status="idle", wks="wks_wtdirty", cwd=wt_dirty, text="done")
+    env.report("s3", ack=True)
+
+    # 4. Occupied workspace: worker 4 archived while worker 5 stays running -> must NOT be archived
+    env.window("wks_shared", "WORKERS myrepo")
+    env.worker(4, status="idle", wks="wks_shared", text="done")
+    env.report("s4", ack=True)
+    env.worker(5, status="running", wks="wks_shared", text="still working")
+
+    r = env.run(apply=True)
+    assert r.returncode == 0, r.stderr
+
+    ws_archives = [c[2] for c in env.calls() if c[:2] == ["workspace", "archive"]]
+    assert ws_archives.count(W_WORK) == 1
+    assert ws_archives.count("wks_wtclean") == 1
+    assert "wks_wtdirty" not in ws_archives
+    assert "wks_shared" not in ws_archives
+    assert W_MAIN not in ws_archives
+
+    audit_path = Path(os.environ["ADE_EMPTY_ARCHIVE_LOG"])
+    lines = [json.loads(ln) for ln in audit_path.read_text().splitlines() if ln.strip()]
+    by_wks = {ln["workspaceId"]: ln for ln in lines}
+    assert by_wks[W_WORK]["trigger"] == "ade-tidy:archive-agent" and by_wks[W_WORK]["ok"] is True
+    assert by_wks["wks_wtclean"]["trigger"] == "ade-tidy:archive-agent" and by_wks["wks_wtclean"]["workspaceKind"] == "worktree"
+
+
+def test_tidy_idle_hibernate_event_trigger_archives_emptied_workspace(env):
+    """Part C addendum: idle-hibernate archiving the last worker immediately archives its empty workspace."""
+    env.data["archive_mutates"] = True
+    env.agent(LEAD, W_MAIN, "LEAD myrepo", "running")
+    env.window("wks_idlews", "WORKERS myrepo")
+    old_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 5 * 3600))
+    aid = "00000007-0000-0000-0000-000000000000"
+    env.agent(aid, "wks_idlews", "worker idle", status="idle", labels={"ade.lead": LEAD})
+    rec_p = env.home / "agents/proj" / f"{aid}.json"
+    rec = json.loads(rec_p.read_text())
+    rec["lastActivityAt"] = old_ts
+    rec["lastUserMessageAt"] = old_ts
+    rec_p.write_text(json.dumps(rec))
+    env.data["logs"][aid] = "[Assistant]\nall done\n"
+
+    r = env.run("--idle-hours", "1", apply=True)
+    assert r.returncode == 0, r.stderr
+    ws_archives = [c[2] for c in env.calls() if c[:2] == ["workspace", "archive"]]
+    assert ws_archives == ["wks_idlews"]
+    audit_path = Path(os.environ["ADE_EMPTY_ARCHIVE_LOG"])
+    lines = [json.loads(ln) for ln in audit_path.read_text().splitlines() if ln.strip()]
+    assert len(lines) == 1
+    assert lines[0]["workspaceId"] == "wks_idlews"
+    assert lines[0]["trigger"] == "ade-tidy:idle-hibernate"
+
+
+def test_sweep_empty_workspace_filter_scopes_to_requested_id(env):
+    env.agent(LEAD, W_MAIN, "LEAD myrepo", "running")
+    env.window("wks_only1", "WORKERS myrepo")
+    env.window("wks_only2", "WORKERS myrepo")
+    env.data_path.write_text(json.dumps(env.data))
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "sweep-empty", "--workspace", "wks_only1", "--dry-run", "--json"],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert [w["workspaceId"] for w in out["would_archive"]] == ["wks_only1"]

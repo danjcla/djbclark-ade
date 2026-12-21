@@ -273,7 +273,7 @@ unpins any tracked window once `LEAD` leaves its name (skipping `WATCH all`
 and home watcher workspaces). `--all-hosts` covers every reachable registered
 Paseo host and reports unreachable hosts without failing.
 
-`bin/ade-tidy sweep-empty [--dry-run | --apply] [--json] [--local-only]`
+`bin/ade-tidy sweep-empty [--dry-run | --apply] [--json] [--local-only] [--workspace WKS]`
 opportunistically archives empty workspaces (no unarchived agents, no open
 terminals, no pending permission or question cards) across every reachable
 Paseo host (reporting unreachable hosts without failing) and writes one JSON
@@ -286,7 +286,11 @@ changes and no non-regenerable ignored files, and no active claim holds the
 path (remote managed worktrees are left alone fail-closed). LEAD workspaces,
 pinned workspaces, standing watchers, and workspaces in the middle of a
 self-handoff are never archived. `bin/ade-pin-sweep` runs both `sync-lead` and
-`ade-tidy sweep-empty --apply` on its existing 15-minute schedule.
+`ade-tidy sweep-empty --apply` on its existing 15-minute schedule. In addition,
+when the last agent in a workspace is archived via `bin/ade-request-archive sweep --apply`
+or `bin/ade-tidy --apply` (`archive-agent` / `idle-hibernate`), the archive path
+immediately runs the same live-rechecked guard helper (`bin/ade_empty_workspace.py`)
+and archives the now-empty workspace on the spot with the same audit log.
 
 Fork Build 9 protects user titles. ADE's window naming hook also treats a
 `title_locked` reply as settled. Self-handoff uses `--force-user-title` for the final `RETIRED `
