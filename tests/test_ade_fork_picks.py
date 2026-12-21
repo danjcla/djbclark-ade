@@ -2269,3 +2269,80 @@ def test_sanitizer_46_secret_22_ansi_7_preservation_and_50k_timings(capsys):
     assert run_main(missing_reg, "list") == 2
     err = capsys.readouterr().err
     assert pw1 not in err and "[REDACTED]" in err
+
+
+def test_sanitizer_quoted_auth_json_and_protocol_relative_urls():
+    import time
+
+    tok = _join("EX", "ID2")
+    hdr_name = _join("Author", "ization")
+    proxy_hdr = _join("Proxy-", "Author", "ization")
+    scheme_b = _join("Bea", "rer")
+    tok_key = _join("tok", "en")
+    host_a = "https://a.example.test/r"
+    evil_host = "evil.example.test"
+
+    secret_cases = [
+        (_join('{"', hdr_name, '": "', scheme_b, ' \\"', tok, '\\"", "ok": 1}'), tok),
+        (_join("{'", hdr_name, "': '", scheme_b, " \\'", tok, "\\'', 'ok': 1}"), tok),
+        (_join('{"', hdr_name, '" : "', scheme_b, " ", tok, '", "ok": 1}'), tok),
+        (_join('{\\"', hdr_name, '\\": \\"', scheme_b, " ", tok, '\\", \\"ok\\": 1}'), tok),
+        (_join('{"', proxy_hdr, '": "', scheme_b, ' \\"', tok, '\\"", "ok": 1}'), tok),
+        (_join(host_a, "?x=//u:", tok, "@", evil_host, "/p"), tok),
+        (_join(host_a, "?x=//u:", tok, "@", evil_host, "/p&ok=1"), tok),
+        (_join(host_a, "?next=//u:", tok, "@", evil_host, "/p"), tok),
+        (_join(host_a, "?x=//u:", tok, "/@", evil_host, "/p"), tok),
+        (_join(host_a, "?next=//u:", tok, "/@", evil_host, "/p"), tok),
+        (_join(host_a, "#x=//u:", tok, "@", evil_host, "/p"), tok),
+        (_join(host_a, "?x=%2F%2Fu%3A", tok, "%40", evil_host, "%2Fp"), tok),
+        (_join(host_a, "?x=%2F%2Fu%3A", tok, "%2F%40", evil_host, "%2Fp"), tok),
+        (
+            _join(
+                host_a,
+                "?outer=https%3A%2F%2Fa.example.test%2Fr%3Fx%3D%2F%2Fu%3A",
+                tok,
+                "%40",
+                evil_host,
+                "%2Fp",
+            ),
+            tok,
+        ),
+        (_join(host_a, "?x=//", evil_host, "/@alice%2F%3F", tok_key, "%3D", tok), tok),
+        (_join(host_a, "?x=//u:", tok, "@", evil_host, "/p%zz"), tok),
+        (_join("x=//u:", tok, "/@", evil_host, "/p"), tok),
+    ]
+    for raw, needle in secret_cases:
+        once = fp._sanitize_diagnostic(raw)
+        twice = fp._sanitize_diagnostic(once)
+        assert needle not in once, f"leaked {needle!r} in {once!r} (from {raw!r})"
+        assert "[REDACTED]" in once, f"missing redaction marker in {once!r}"
+        assert once == twice, f"not idempotent: {once!r} vs {twice!r}"
+        assert "]]" not in once or "]]" in raw, f"bracket doubling in {once!r}"
+
+    amp_out = fp._sanitize_diagnostic(_join(host_a, "?x=//u:", tok, "@", evil_host, "/p&ok=1"))
+    assert amp_out == _join(host_a, "?x=[REDACTED]&ok=1")
+
+    safe_cases = [
+        _join('"', hdr_name, '" is missing'),
+        _join(hdr_name.lower(), "s: 5"),
+        "Unauthorized: bad",
+        _join("foo_", hdr_name.lower(), '": ok'),
+        _join(host_a, "?x=//", evil_host, "/p"),
+        _join(host_a, "?next=//", evil_host, "/p"),
+        _join(host_a, "?x=//example.test:8080/@alice/repo"),
+        _join(host_a, "?email=alice@example.test"),
+    ]
+    for safe in safe_cases:
+        assert fp._sanitize_diagnostic(safe) == safe
+
+    perf_cases = [
+        ("auth_json_esc_50k", _join('{"', hdr_name, '": "', scheme_b, ' ', '\\"a' * 16000, '", "ok": 1}')),
+        ("eq_dbl_slash_50k", _join(host_a, "?x=//u:", "a" * 50000, "@", evil_host, "/p")),
+        ("eq_dbl_slash_rep_50k", _join(host_a, ("?x=//u:a@" + evil_host + "/p&") * 1500)),
+    ]
+    for label, payload in perf_cases:
+        t0 = time.perf_counter()
+        out = fp._sanitize_diagnostic(payload)
+        elapsed = time.perf_counter() - t0
+        assert "[REDACTED]" in out
+        assert elapsed < 0.05, f"{label} took {elapsed:.4f}s"

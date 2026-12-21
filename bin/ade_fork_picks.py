@@ -456,6 +456,12 @@ def _scrub_auth_headers(text: str) -> str:
         colon = idx + len(needle)
         while colon < n and text[colon] in (" ", "\t"):
             colon += 1
+        if colon + 1 < n and text[colon] == "\\" and text[colon + 1] in ('"', "'"):
+            colon += 2
+        elif colon < n and text[colon] in ('"', "'"):
+            colon += 1
+        while colon < n and text[colon] in (" ", "\t"):
+            colon += 1
         if colon >= n or text[colon] != ":":
             out.append(text[pos:idx + len(needle)])
             pos = idx + len(needle)
@@ -582,7 +588,8 @@ def _has_secret_in_plain_decoded(decoded: str, *, allow_redirect_url: bool = Fal
                     return True
     else:
         if "@" in decoded:
-            _, ap_changed = _scrub_authority_part(decoded)
+            ap_check = decoded[2:] if decoded.startswith("//") else decoded
+            _, ap_changed = _scrub_authority_part(ap_check)
             if ap_changed:
                 return True
         if ";" in decoded and "=" in decoded:
@@ -622,16 +629,20 @@ def _scrub_qf_pairs(segment: str, *, check_pct_nested: bool = True) -> tuple[str
         if kind == 1:
             parts[idx] = key + "=[REDACTED]"
             changed = True
-        elif check_pct_nested:
-            is_redir = kind == 2
+        else:
             nested_secret = False
-            if "%" in val:
-                decoded_val = _pct_unquote_bounded(val, 4)
-                nested_secret = decoded_val != val and _has_secret_in_plain_decoded(
-                    decoded_val, allow_redirect_url=is_redir
-                )
-            elif is_redir:
-                nested_secret = _has_secret_in_plain_decoded(val, allow_redirect_url=True)
+            if val.startswith("//") and "@" in val:
+                _, nested_secret = _scrub_authority_part(val[2:])
+            if not nested_secret and check_pct_nested:
+                is_redir = kind == 2
+                if "%" in val:
+                    decoded_val = _pct_unquote_bounded(val, 4)
+                    if decoded_val != val:
+                        nested_secret = _has_secret_in_plain_decoded(
+                            decoded_val, allow_redirect_url=is_redir
+                        )
+                if not nested_secret and is_redir:
+                    nested_secret = _has_secret_in_plain_decoded(val, allow_redirect_url=True)
             if nested_secret:
                 parts[idx] = key + "=[REDACTED]"
                 changed = True
