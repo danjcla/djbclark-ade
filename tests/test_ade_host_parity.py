@@ -1361,6 +1361,19 @@ def test_sanitizer_eq_dbl_slash_and_redacted_auth_smuggling():
         (_join(hdr_auth, ": ", red, " ", t1, ", other"), (t1,)),
         (_join(hdr_auth, ": ", red, " [", t1, "]"), (t1,)),
         (_join(hdr_auth, ": ", tok_bearer, " ", red, " [", t1, "]"), (t1,)),
+        (_join(hdr_auth, ': "', red, '" ', t1), (t1,)),
+        (_join(hdr_auth, ": '", red, "' ", t1), (t1,)),
+        (_join(hdr_auth, ': "', red, '"', t1), (t1,)),
+        (_join(hdr_auth, ': "', red, '" ', tok_bearer, " ", t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ': "', red, '" ', tok_digest, ' username="u", ', "resp", "onse", '="', t1, '"'), (t1,)),
+        (_join(hdr_auth, ': "', red, '" "', t1, '"'), (t1,)),
+        (_join(hdr_auth, ": '", red, "' '", t1, "'"), (t1,)),
+        (_join(hdr_auth, ": ", tok_bearer, ' "', red, '" ', t1), (tok_bearer, t1)),
+        (_join(hdr_auth, ": ", tok_bearer, " '", red, "' ", t1), (tok_bearer, t1)),
+        (_join(hdr_proxy, ': "', red, '" ', t1), (t1,)),
+        (_join(hdr_proxy, ": '", red, "' ", t1), (t1,)),
+        (_join(hdr_proxy, ": ", tok_bearer, ' "', red, '" ', t1), (tok_bearer, t1)),
+        (_join(hdr_proxy, ": ", tok_basic, " '", red, "' ", t1), (tok_basic, t1)),
     ]
     for raw, needles in leak_cases:
         once = parity._sanitize_diagnostic(raw)
@@ -1373,11 +1386,23 @@ def test_sanitizer_eq_dbl_slash_and_redacted_auth_smuggling():
     # Verify exact outputs for key preservation and boundary cases.
     assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", tok_bearer, " ", red, " ", t1)) == _join(hdr_auth, ": ", red)
     assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", red, " ", t1)) == _join(hdr_auth, ": ", red)
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ': "', red, '" ', t1)) == _join(hdr_auth, ": ", red)
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ": '", red, "' ", t1)) == _join(hdr_auth, ": ", red)
+    assert parity._sanitize_diagnostic(_join(hdr_proxy, ': "', red, '" ', t1)) == _join(hdr_proxy, ": ", red)
+    assert parity._sanitize_diagnostic(_join(hdr_proxy, ": '", red, "' ", t1)) == _join(hdr_proxy, ": ", red)
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ': "', red, '"')) == _join(hdr_auth, ": ", red)
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ": '", red, "'")) == _join(hdr_auth, ": ", red)
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ': "', red, '" status: 401')) == _join(hdr_auth, ": ", red, " status: 401")
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ': "', red, '", retry=true')) == _join(hdr_auth, ": ", red, ", retry=true")
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ': "', red, '" ', t1, ", other")) == _join(hdr_auth, ": ", red, ", other")
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ": '", red, "' ", t1, ", other")) == _join(hdr_auth, ": ", red, ", other")
+    assert parity._sanitize_diagnostic(_join(hdr_auth, ': "', red, '" \\')) == _join(hdr_auth, ": ", red, " \\")
     assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", red)) == _join(hdr_auth, ": ", red)
     assert parity._sanitize_diagnostic(_join("[", hdr_auth, ": ", tok_bearer, " ", red, "]")) == _join("[", hdr_auth, ": ", red, "]")
     assert parity._sanitize_diagnostic(_join("[", hdr_auth, ": ", red, "]")) == _join("[", hdr_auth, ": ", red, "]")
     assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", red, " status: 401")) == _join(hdr_auth, ": ", red, " status: 401")
     assert parity._sanitize_diagnostic(_join('{"', hdr_auth, '": ', red, ', "ok": true}')) == _join('{"', hdr_auth, '": ', red, ', "ok": true}')
+    assert parity._sanitize_diagnostic(_join('{"', hdr_auth, '": "', red, '", "ok": true}')) == _join('{"', hdr_auth, '": "', red, '", "ok": true}')
     assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", red, ", retry=true")) == _join(hdr_auth, ": ", red, ", retry=true")
     assert parity._sanitize_diagnostic(_join(hdr_auth, ": ", red, " \\")) == _join(hdr_auth, ": ", red, " \\")
     assert parity._sanitize_diagnostic(_join("[", k_tok, "=//", t1, "]")) == _join("[", k_tok, "=", red, "]")
@@ -1397,6 +1422,7 @@ def test_sanitizer_eq_dbl_slash_and_redacted_auth_smuggling():
         ("tok_eq_dbl_slash_50k", _join(k_tok, "=//a&") * 5000),
         ("query_eq_dbl_slash_50k", _join("?x=//a@b/") * 5555),
         ("auth_red_smug_50k", _join(hdr_auth, ": ", red, " tok123456\n") * 1800),
+        ("auth_quoted_red_smug_50k", _join(hdr_auth, ': "', red, '" tok123456\n') * 1500),
     ):
         t0 = time.perf_counter()
         parity._sanitize_diagnostic(payload)

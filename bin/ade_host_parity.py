@@ -641,6 +641,20 @@ def _consume_after_redacted(text: str, j: int, line_end: int, *, prefix_quoted: 
     return last_end
 
 
+def _consume_quoted_auth_value(text: str, start: int, line_end: int, *, prefix_quoted: bool) -> int:
+    q = text[start]
+    q_end = _consume_quoted(text, start, line_end)
+    red_len = len(_REDACTED)
+    if (
+        q_end < line_end
+        and q_end - start == red_len + 2
+        and text[q_end - 1] == q
+        and text.startswith(_REDACTED, start + 1, q_end - 1)
+    ):
+        return _consume_after_redacted(text, q_end, line_end, prefix_quoted=prefix_quoted)
+    return q_end
+
+
 def _consume_auth_value(text: str, start: int, line_end: int, *, prefix_quoted: bool) -> int:
     """Manually advance past an Authorization / Proxy-Authorization header value in O(N)."""
     if text.startswith(_REDACTED, start, line_end):
@@ -649,7 +663,7 @@ def _consume_auth_value(text: str, start: int, line_end: int, *, prefix_quoted: 
     if j >= line_end:
         return j
     if text[j] in ('"', "'"):
-        return _consume_quoted(text, j, line_end)
+        return _consume_quoted_auth_value(text, j, line_end, prefix_quoted=prefix_quoted)
 
     tok_start = j
     j = _skip_auth_seg(text, j, line_end)
@@ -670,7 +684,7 @@ def _consume_auth_value(text: str, start: int, line_end: int, *, prefix_quoted: 
     if text[j] in ('"', "'"):
         if prefix_quoted:
             return ws
-        return _consume_quoted(text, j, line_end)
+        return _consume_quoted_auth_value(text, j, line_end, prefix_quoted=prefix_quoted)
     if first_low in _TOKEN_AUTH_SCHEMES:
         p = _skip_auth_seg(text, j, line_end)
         if _REDACTED in text[j:p]:
