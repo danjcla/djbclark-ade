@@ -2667,6 +2667,7 @@ SPEND_CAP = ('HTTP 400 {"error":{"type":"invalid_request_error","message":'
 def quota_sweep(monkeypatch, tmp_path):
     r = tell.router
     monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(tmp_path / "blocks.json"))
+    monkeypatch.setenv("LW_STATE_DIR", str(tmp_path / "load-watch"))
     monkeypatch.setattr(tell, "local_host_name", lambda: "test-host")
     monkeypatch.setattr(r, "operator_disabled", r.pi_blocked_services)
     monkeypatch.setattr(r, "discover", lambda quota: [r.BY_NAME[name] for name in
@@ -2784,6 +2785,46 @@ def test_standing_watcher_closed_tab_reconciles_without_loose_send(quota_sweep):
     assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
     assert any(event[0] == "set" and event[1] == watcher_id for event in events)
     assert not any(event[0] == "send" for event in events)
+
+
+def test_standing_watcher_registered_id_reconciles_without_labels(quota_sweep, tmp_path):
+    session, client, _, events = quota_sweep
+    watcher_id = ident(45)
+    watch_ws = "wks_watch_registered"
+    client.agents[watcher_id] = row(
+        watcher_id, "idle", provider="pi", model=OPENAI,
+        labels={"ade.interactive": "1"}, workspaceId=watch_ws,
+    )
+    state = tmp_path / "load-watch"
+    state.mkdir()
+    (state / "watcher.json").write_text(json.dumps({
+        "channel": "paseo", "target": watcher_id,
+    }), encoding="utf-8")
+    client.list_workspaces = lambda *, include_background: (
+        [{"workspaceId": watch_ws, "serverId": "local-daemon", "name": "Renamed watch window"}]
+        if include_background else []
+    )
+    session.refresh()
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    assert any(event[0] == "set" and event[1] == watcher_id for event in events)
+    assert not any(event[0] == "send" for event in events)
+
+
+def test_window_named_watch_all_is_not_standing_watcher_proof(quota_sweep):
+    session, client, _, events = quota_sweep
+    other_id = ident(46)
+    watch_ws = "wks_named_watch"
+    client.agents[other_id] = row(
+        other_id, "idle", provider="pi", model=OPENAI,
+        labels={"ade.interactive": "1"}, workspaceId=watch_ws,
+    )
+    client.list_workspaces = lambda *, include_background: (
+        [{"workspaceId": watch_ws, "serverId": "local-daemon", "name": tell.ws_names.WATCH_NAME}]
+        if include_background else []
+    )
+    session.refresh()
+    assert client.agents[other_id]["model"] == OPENAI
+    assert not any(event[0] == "set" and event[1] == other_id for event in events)
 
 
 def test_native_and_closed_depleted_and_stale_fail_closed(quota_sweep):

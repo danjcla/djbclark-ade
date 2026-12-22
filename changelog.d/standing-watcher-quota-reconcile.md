@@ -6,3 +6,4 @@
 ### Fixed
 
 - Closed standing watchers can switch Pi models under `--require-quiescent`, and the pre-switch eligibility recheck still runs for a closed watcher. (#1914)
+- Standing-watcher quota reconcile identifies watchers from the registered watcher id and structured labels, not from a window display name. (#1914)

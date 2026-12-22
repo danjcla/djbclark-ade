@@ -1156,18 +1156,43 @@ def workspace_meta(row, registered, related=()):
     return {"repo": repo, "box": box, "lead": agent_id(meta.get("lead")), "watch": watch}
 
 
-def standing_watcher_row(row, windows):
-    """True when the session is the fleet's standing watcher (WATCH all or equivalent labels)."""
+def registered_standing_watcher_id(env=None):
+    """Return the load-watch registered watcher UUID, or None when proof is absent or unreadable."""
+    source = env if isinstance(env, dict) else os.environ
+    state_dir = Path(source.get("LW_STATE_DIR") or (Path.home() / ".local/state/load-watch"))
+    path = state_dir / "watcher.json"
+    try:
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("channel") != "paseo":
+        return None
+    target = data.get("target")
+    if not isinstance(target, str) or not target.strip():
+        return None
+    try:
+        return str(uuid.UUID(target.strip()))
+    except ValueError:
+        return None
+
+
+def standing_watcher_row(row, watcher_id=None):
+    """True when structured proof identifies the session as a standing watcher.
+
+    Window display names are human UI labels and are never used (workspace-layout
+    ruling 2026-11-25). Proof is the registered watcher id, `ade.box=WATCH`, or a
+    watcher `ade.role`. Missing proof fails closed.
+    """
     if not isinstance(row, dict):
         return False
+    ident = agent_id(row.get("id"))
+    if watcher_id and ident and ident == watcher_id:
+        return True
     labels = _row_labels(row)
     if str(labels.get("ade.box") or "").strip().upper() == "WATCH":
         return True
-    if ws_names.is_watcher_role(labels.get("ade.role")):
-        return True
-    workspace_id = clean(row.get("workspaceId"))
-    window = windows.get(workspace_id) if workspace_id else None
-    return bool(window and clean(window.get("name")) == ws_names.WATCH_NAME)
+    return ws_names.is_watcher_role(labels.get("ade.role"))
 
 
 def reporting_closure(agents, roots, assignments):
@@ -2427,8 +2452,9 @@ class Monitor:
         """Switch depleted standing watchers before loose delivery, without waiting for a /loose send."""
         if not self.quota_enabled():
             return
+        watcher_id = registered_standing_watcher_id()
         for ident in sorted(self.snapshot.agents):
-            if ident == self.caller or not standing_watcher_row(self.snapshot.agents[ident], self.snapshot.windows):
+            if ident == self.caller or not standing_watcher_row(self.snapshot.agents[ident], watcher_id):
                 continue
             status = self.snapshot.status(ident)
             if status not in {"idle", "closed", "error"}:
