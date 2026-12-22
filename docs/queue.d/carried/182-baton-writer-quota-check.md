@@ -1,0 +1,5 @@
+---
+id: 182
+status: open
+---
+**Quota-check and healthy fallback for Baton handoff-writer launches** (2026-12-22; operator `/steps` pick 1): Baton on the Macs launches `[Handoff writer]` children from the fixed profile `baton-handoff-writer` (`handoffProfileId` in `~/.paseo/plugin-settings/baton/baton.json`). That profile was moved from exhausted `claude/claude-haiku-5-5` to `grok/grok-4.7` after two Mac writers died on the weekly Claude limit, but each future launch still uses the saved profile with no quota read and no fallback. Add an ADE plugin (or Baton-owned launch guard) that checks the chosen pool before each writer launch, falls back to a healthy pool when the profile is depleted, and keeps preserve-before-archive: capture the unfinished prompt and any written handoff, then archive a quota-failed writer. Do not resurrect a dead writer by sending to it. Host scope stays Macs only (`config/paseo-plugins.toml` `host_scope = ["mac", "bigmac"]`). Live Mac settings verified 2026-12-22: profile `baton-handoff-writer` is `grok/grok-4.7` at low effort. Numbered 182 because uncommitted carried 181 already exists on `formal-verify-1909`.
