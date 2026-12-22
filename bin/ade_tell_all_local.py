@@ -1156,6 +1156,20 @@ def workspace_meta(row, registered, related=()):
     return {"repo": repo, "box": box, "lead": agent_id(meta.get("lead")), "watch": watch}
 
 
+def standing_watcher_row(row, windows):
+    """True when the session is the fleet's standing watcher (WATCH all or equivalent labels)."""
+    if not isinstance(row, dict):
+        return False
+    labels = _row_labels(row)
+    if str(labels.get("ade.box") or "").strip().upper() == "WATCH":
+        return True
+    if ws_names.is_watcher_role(labels.get("ade.role")):
+        return True
+    workspace_id = clean(row.get("workspaceId"))
+    window = windows.get(workspace_id) if workspace_id else None
+    return bool(window and clean(window.get("name")) == ws_names.WATCH_NAME)
+
+
 def reporting_closure(agents, roots, assignments):
     """Follow every explicit reporting edge, including a completed lead's predecessors."""
     members, aliases = set(roots), {}
@@ -2253,7 +2267,8 @@ class Monitor:
         own_sweep = not self.remote and local_host_name().casefold() in DANN_HOSTS
         return not own_sweep and (bool(labels_dann_role(labels)) or repo == "techno-euphora")
 
-    def quota_prepare(self, target, info, *, dry_run=False, failed=None, excluded=frozenset()):
+    def quota_prepare(self, target, info, *, dry_run=False, failed=None, excluded=frozenset(),
+                      require_quiescent=None, skip_pre_switch_eligibility=False, allow_error_state=False):
         labels = _row_labels(info)
         cwd = info.get("cwd")
         repo = self.sweep_repo(cwd, labels)
@@ -2310,8 +2325,12 @@ class Monitor:
         if dry_run:
             check["planned_model"] = replacement
             return False, None
-        fresh, _, _ = self._final_eligibility_check(
-            target, self.args.non_worker, allow_error=failed is not None)
+        if not skip_pre_switch_eligibility:
+            fresh, _, _ = self._final_eligibility_check(
+                target, self.args.non_worker,
+                allow_error=failed is not None or allow_error_state)
+        else:
+            fresh = info
         current_latches = self.host_latches()
         if (fresh is None or fresh.get("provider") != provider or sweep_model(fresh) != model
                 or fresh.get("cwd") != cwd or _row_labels(fresh) != labels or current_latches is None):
@@ -2330,9 +2349,10 @@ class Monitor:
         event = {"id": target, "host": getattr(self, "host", local_host_name()), "from": model,
                  "to": replacement, "reason": reason, "readback_ok": False}
         self.quota_switches.append(event)
+        quiescent = require_quiescent if require_quiescent is not None else bool(failed)
+        set_flags = ("--require-quiescent",) if quiescent else ("--require-idle",)
         try:
-            result = self.model_command("set", target, replacement,
-                                        "--require-quiescent" if failed else "--require-idle")
+            result = self.model_command("set", target, replacement, *set_flags)
             readback = self.model_command("get", target, "--json")
             view = json.loads(readback.stdout) if readback.returncode == 0 else {}
             event["readback_ok"] = (isinstance(view, dict) and view.get("id") == target
@@ -2404,6 +2424,44 @@ class Monitor:
                 "agent": self.snapshot.describe(target),
                 "pool": quota_pool(row.get("provider", ""), model)[2], "reason": reason,
             }
+
+    def reconcile_standing_watcher_quota(self):
+        """Switch depleted standing watchers before loose delivery, without waiting for a /loose send."""
+        if not self.quota_enabled():
+            return
+        for ident in sorted(self.snapshot.agents):
+            if ident == self.caller or not standing_watcher_row(self.snapshot.agents[ident], self.snapshot.windows):
+                continue
+            row = self.snapshot.agents[ident]
+            status = self.snapshot.status(ident)
+            if status not in {"idle", "closed", "error"}:
+                continue
+            allow_error = status == "error"
+            allow_closed = status == "closed"
+            info, _, _ = self._final_eligibility_check(
+                ident, self.args.non_worker, allow_error=allow_error, allow_closed=allow_closed)
+            if info is None:
+                continue
+            provider = info.get("provider", "")
+            model = sweep_model(info)
+            quota = self.host_quota()
+            latches = self.host_latches() if provider == "pi" else set()
+            if latches is None:
+                continue
+            repo = self.sweep_repo(info.get("cwd"), _row_labels(info))
+            reason = quota_reason(
+                provider, model, quota, latches, repo=repo, cap=None,
+                require_reading=self.remote and provider == "pi", elapsed=self.quota_elapsed(),
+            )
+            if reason in {"healthy", "quota-unknown"}:
+                continue
+            ready, replacement = self.quota_prepare(
+                ident, info, require_quiescent=allow_error or allow_closed,
+                skip_pre_switch_eligibility=allow_closed, allow_error_state=allow_error,
+            )
+            if ready and replacement:
+                outcome = self.quota_checks.get(ident, {}).get("outcome")
+                self.quota_checks[ident]["outcome"] = outcome or "standing-watcher reconciled"
 
     def _mode_name(self):
         return "quiet" if self.args.quiet else ("idle" if getattr(self.args, "idle_only", False) else "broadcast")
@@ -2527,6 +2585,7 @@ class Monitor:
                         self.snapshot.agents[ident].get("provider") == "pi" for ident in closed) else set())
                     for ident in sorted(closed):
                         self.inspect_closed_quota(ident, self.snapshot.agents[ident], quota, latches or set())
+                self.reconcile_standing_watcher_quota()
                 for ident in sorted(scope):
                     if ident == caller or ident not in self.snapshot.agents:
                         continue
@@ -2646,7 +2705,8 @@ class Monitor:
         else:
             self.groups.pop(target, None)
 
-    def _final_eligibility_check(self, target, non_worker, *, allow_running=False, allow_error=False):
+    def _final_eligibility_check(self, target, non_worker, *, allow_running=False, allow_error=False,
+                                 allow_closed=False):
         """Run fresh send-guard, inspect, worker, and permission checks before mutating/sending."""
         try:
             location = {"remote_server": self.server} if self.remote else {}
@@ -2668,6 +2728,8 @@ class Monitor:
             allowed_statuses = {"idle", "running"} if allow_running else {"idle"}
             if allow_error:
                 allowed_statuses.add("error")
+            if allow_closed:
+                allowed_statuses.add("closed")
             if (agent_id(info.get("id")) != target or not local_row(info, self.server)
                     or info.get("archivedAt") is not None or fresh_status not in allowed_statuses
                     or info.get("pendingPermissions") != []

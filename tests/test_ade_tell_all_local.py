@@ -2726,6 +2726,48 @@ def test_healthy_reading_cannot_override_anthropic_latch(quota_sweep):
     assert [event[0] for event in events] == ["set", "get", "send"]
 
 
+def test_standing_watcher_reconciles_before_loose_send(quota_sweep):
+    session, client, _, events = quota_sweep
+    watcher_id = ident(42)
+    watch_ws = "wks_watch_all"
+    client.agents[watcher_id] = row(
+        watcher_id, "idle", provider="pi", model=OPENAI,
+        labels={"ade.role": "load-watcher"}, workspaceId=watch_ws,
+    )
+
+    def list_workspaces(*, include_background):
+        assert include_background
+        return [
+            {"workspaceId": WORKSPACE, "serverId": "local-daemon", "name": "LEAD repo"},
+            {"workspaceId": watch_ws, "serverId": "local-daemon", "name": tell.ws_names.WATCH_NAME},
+        ]
+
+    client.list_workspaces = list_workspaces
+    session.refresh()
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    assert any(event[0] == "set" and event[1] == watcher_id for event in events)
+    assert not any(event[0] == "send" for event in events)
+    assert session.quota_checks[watcher_id]["outcome"] == "standing-watcher reconciled"
+
+
+def test_standing_watcher_error_state_reconciles_with_quiescent_switch(quota_sweep):
+    session, client, _, events = quota_sweep
+    watcher_id = ident(43)
+    watch_ws = "wks_watch_error"
+    client.agents[watcher_id] = row(
+        watcher_id, "error", provider="pi", model=OPENAI,
+        labels={"ade.box": "WATCH"}, workspaceId=watch_ws,
+    )
+    client.list_workspaces = lambda *, include_background: (
+        [{"workspaceId": watch_ws, "serverId": "local-daemon", "name": tell.ws_names.WATCH_NAME}]
+        if include_background else []
+    )
+    session.refresh()
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    set_events = [event for event in events if event[0] == "set" and event[1] == watcher_id]
+    assert set_events and "--require-quiescent" in set_events[0]
+
+
 def test_native_and_closed_depleted_and_stale_fail_closed(quota_sweep):
     session, client, quota, events = quota_sweep
     client.agents[LEAD].update(provider="codex", model="gpt-6-luna")
