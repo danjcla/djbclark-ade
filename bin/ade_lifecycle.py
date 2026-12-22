@@ -776,6 +776,9 @@ def _pi_model_ceiling(model: str, snapshot: Mapping[str, Any] | None) -> int | N
         if isinstance(block, dict) and block.get("model") == model:
             if (ceiling := _context_window(block)) is not None:
                 return ceiling
+    if provider == "cursor":
+        if (ceiling := _pi_cursor_cache_ceiling(model_id)) is not None:
+            return ceiling
     if (ceiling := _pi_configured_ceiling(provider, model_id)) is not None:
         return ceiling
     if provider in _PI_GO_PROVIDERS:
@@ -1115,7 +1118,48 @@ def _pi_route(provider: Any, model: Any) -> str:
     return ""
 
 
-def _pi_latest_usage(stream) -> tuple[int | None, str, str]:
+def _pi_cursor_cache_ceiling(model_id: str) -> int | None:
+    """Context window recorded by Pi's Cursor model cache for `model_id`."""
+    try:
+        cache = _read_context_json(Path.home(), _PI_AGENT_DIR / "cursor-models-cache.json")
+    except (OSError, ValueError, RecursionError):
+        return None
+    models = cache.get("models")
+    if isinstance(models, list):
+        for item in models:
+            if isinstance(item, dict) and item.get("id") == model_id:
+                return _context_window(item)
+    return None
+
+
+def _pi_branch_compactions(stream) -> tuple[int, int | None]:
+    """Count compactions on the active branch and return the newest tokensBefore."""
+    parent = None
+    first = True
+    count = 0
+    newest: int | None = None
+    seen_newest = False
+    for row in _pi_tail_records(stream):
+        if not first and (parent is None or row.get("id") != parent):
+            if parent is None:
+                break
+            continue
+        first = False
+        parent = row.get("parentId")
+        if row.get("type") == "compaction":
+            count += 1
+            if not seen_newest:
+                seen_newest = True
+                value = row.get("tokensBefore")
+                newest = value if type(value) is int and value >= 0 else None
+    return count, newest
+
+
+def _pi_latest_usage(
+    stream,
+    *,
+    compaction_info: dict[str, Any] | None = None,
+) -> tuple[int | None, str, str]:
     parent = None
     first = True
     model = ""
@@ -1128,6 +1172,11 @@ def _pi_latest_usage(stream) -> tuple[int | None, str, str]:
         parent = row.get("parentId")
         kind = row.get("type")
         if kind == "compaction":
+            before = row.get("tokensBefore")
+            if compaction_info is not None and type(before) is int and before >= 0:
+                compaction_info["tokens_before"] = before
+                compaction_info["pre_compaction"] = True
+                return before, model, "compacted"
             return None, model, "compacted"
         if kind in ("context_edit", "branch_summary"):
             break  # Older usage does not measure the edited or summarized prompt.
@@ -1148,11 +1197,22 @@ def _pi_latest_usage(stream) -> tuple[int | None, str, str]:
 def _pi_sample_from_transcript(location: tuple[Path, str]) -> dict[str, Any]:
     relative, session = location
     home = Path.home()
+    info: dict[str, Any] = {}
     with _open_regular_beneath(home, relative) as stream:
         if _pi_header(stream).get("id") != session:
             raise ValueError("Pi session header does not match the session ID")
-        tokens, model, status = _pi_latest_usage(stream)
-    return dict(session=session, transcript=str(home / relative), status=status, tokens=tokens, model=model)
+        tokens, model, status = _pi_latest_usage(stream, compaction_info=info)
+    with _open_regular_beneath(home, relative) as stream:
+        count, newest_before = _pi_branch_compactions(stream)
+    info["compaction_count"] = count
+    if info.get("tokens_before") is None and newest_before is not None:
+        info["tokens_before"] = newest_before
+    return dict(
+        session=session, transcript=str(home / relative), status=status, tokens=tokens, model=model,
+        pre_compaction=bool(info.get("pre_compaction")),
+        tokens_before=info.get("tokens_before"),
+        compaction_count=count,
+    )
 
 
 def pi_context_sample(agent: Mapping[str, Any], paseo_home: Path) -> dict[str, Any]:
@@ -1437,6 +1497,8 @@ def evaluate_lifecycle(
     cold_start_cost_tokens: int = DEFAULT_COLD_START_COST_TOKENS,
     checkpoint_overhead_tokens: int = DEFAULT_CHECKPOINT_OVERHEAD_TOKENS,
     auto_compact_wall_pct: float = DEFAULT_AUTO_COMPACT_WALL_PCT,
+    pi_compaction_count: int = 0,
+    pi_tokens_before: int | None = None,
     route_evaluator: Callable[..., dict[str, Any]] | None = None,
     route_planner: Callable[[str, list[str]], dict[str, Any] | None] | None = None,
     mode_verifier: Callable[[str, str], dict[str, Any] | None] | None = None,
@@ -1691,6 +1753,20 @@ def evaluate_lifecycle(
             f"at {pct_str} context; evaluate step-down to cheaper qualified lead"
         )
 
+    repeated_pi_compaction = (
+        str(current_provider or "").partition("/")[0].lower() == "pi"
+        and isinstance(pi_compaction_count, int)
+        and pi_compaction_count > 1
+    )
+    if repeated_pi_compaction and not active_transactions:
+        want_transfer = True
+        transfer_trigger = (
+            f"Pi session compacted {pi_compaction_count} times"
+            + (f"; latest compaction had {pi_tokens_before} tokens before it" if pi_tokens_before is not None else "")
+            + "; repeated compaction requires a handoff to a successor"
+        )
+        compaction_risk = "high"
+
     if not want_transfer:
         extra = ""
         if work_profile == "done" and claims_unreadable:
@@ -1724,6 +1800,16 @@ def evaluate_lifecycle(
     base["recommended_route"] = selected
 
     if not selected:
+        if repeated_pi_compaction and pct is None:
+            return {
+                **base,
+                "decision": "keep_working_context_unknown",
+                "reason_code": "context-unknown-repeated-pi-compaction",
+                "reason": (
+                    f"{transfer_trigger}; no eligible successor route ({route_eval.get('reason')}); "
+                    "context remains unmeasured"
+                ),
+            }
         if pct is not None and pct >= wall_pct:
             return {
                 **base,
@@ -1745,7 +1831,7 @@ def evaluate_lifecycle(
         }
 
     # For moderate-risk cost step-down only transfer if the chosen route is actually cheaper.
-    if compaction_risk == "moderate" and not route_eval.get("stepped_down_cost"):
+    if compaction_risk == "moderate" and not route_eval.get("stepped_down_cost") and not repeated_pi_compaction:
         pct_str = "unknown" if pct is None else f"{pct:.1f}%"
         return {
             **base,

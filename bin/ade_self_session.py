@@ -6118,6 +6118,20 @@ class Service:
             if context_ceiling is None:
                 context_ceiling = probed_ceiling
 
+        pi_compaction_count = 0
+        pi_tokens_before = None
+        if is_pi and actor_id:
+            with contextlib.suppress(Exception):
+                pi_sample = ade_lifecycle.pi_context_sample(
+                    {'id': actor_id, 'provider': f"pi/{current_model or ''}", 'cwd': cwd_eff},
+                    self.home,
+                )
+                pi_compaction_count = int(pi_sample.get('compaction_count') or 0)
+                before = pi_sample.get('tokens_before')
+                pi_tokens_before = before if isinstance(before, int) else None
+                if context_ceiling is None and isinstance(pi_sample.get('ceiling'), int):
+                    context_ceiling = pi_sample['ceiling']
+
         # Active claims count (fail-closed toward blocking `finish_archive` if claims state is unreadable).
         claims_unreadable = False
         if active_claims_count is None:
@@ -6147,6 +6161,8 @@ class Service:
                 context_pct=context_pct,
                 context_tokens=context_tokens,
                 context_ceiling=context_ceiling,
+                pi_compaction_count=pi_compaction_count,
+                pi_tokens_before=pi_tokens_before,
                 headroom_tokens=headroom_tokens,
                 growth_tokens=growth_tokens,
                 fresh_successor=fresh_successor,
