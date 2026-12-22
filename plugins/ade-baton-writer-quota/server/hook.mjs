@@ -84,7 +84,7 @@ export function registerAdeBatonWriterQuotaHooks(server, options = {}) {
     const merged = {
       ...(isPlainObject(agent) ? agent : {}),
       ...(isPlainObject(snap) ? snap : {}),
-      labels: { ...(agent?.labels || {}), ...(snap?.labels || {}) },
+      labels: { ...agent?.labels, ...snap?.labels },
     };
     if (!isBatonWriterAgent(merged) && !isBatonWriterAgent(agent)) return;
     const items = await timelineTail(ctx?.paseo, agent.id);
