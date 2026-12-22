@@ -73,6 +73,18 @@ fork = false
 enabled = true
 
 [[plugin]]
+id = "ade-baton-writer-quota"
+kind = "ade"
+source = "local"
+url = ""
+ref = ""
+path = "~/src/djbclark-ade/plugins/ade-baton-writer-quota"
+fork = false
+enabled = true
+# Same hosts as Baton: writer launches happen only where Baton runs.
+host_scope = ["mac", "bigmac"]
+
+[[plugin]]
 id = "baton"
 kind = "owned"
 source = "git"

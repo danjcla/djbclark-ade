@@ -1,0 +1,9 @@
+{
+  "id": "ade-baton-writer-quota",
+  "name": "ADE Baton writer quota",
+  "description": "Checks pool headroom before a Baton [Handoff writer] launch, falls back to a healthy writer pool when the profile is depleted, and preserves a quota-failed writer before archive.",
+  "version": "0.1.0",
+  "requirements": {
+    "paseo": ">=0.14.0"
+  }
+}
