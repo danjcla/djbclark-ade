@@ -74,6 +74,35 @@ def test_one_pi_compaction_does_not_force_handoff():
     assert decision["decision"] == "keep_working_context_unknown"
 
 
+def test_repeated_pi_compaction_overrides_complex_working_knowledge():
+    decision = ade_lifecycle.evaluate_lifecycle(
+        work_profile="complex_code",
+        current_provider="pi",
+        current_model="cursor/auto",
+        context_tokens=150_000,
+        context_ceiling=200_000,
+        pi_compaction_count=4,
+        pi_tokens_before=210_000,
+        route_evaluator=_route,
+    )
+    assert decision["decision"] == "handoff", decision
+    assert "compacted 4 times" in decision["reason"]
+
+
+def test_repeated_pi_compaction_overrides_fresh_successor_guard():
+    decision = ade_lifecycle.evaluate_lifecycle(
+        work_profile="coordination",
+        current_provider="pi",
+        current_model="cursor/auto",
+        context_tokens=20_000,
+        context_ceiling=200_000,
+        pi_compaction_count=3,
+        fresh_successor=True,
+        route_evaluator=_route,
+    )
+    assert decision["decision"] == "handoff", decision
+
+
 def test_cursor_model_cache_supplies_window(tmp_path, monkeypatch):
     cache = tmp_path / ".pi" / "agent"
     cache.mkdir(parents=True)

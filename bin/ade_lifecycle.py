@@ -1640,8 +1640,17 @@ def evaluate_lifecycle(
             "reason": "all work complete, zero open items/claims, no standing role; request clean idle archive via bin/ade-request-archive",
         }
 
+    repeated_pi_compaction = (
+        str(current_provider or "").partition("/")[0].lower() == "pi"
+        and isinstance(pi_compaction_count, int)
+        and pi_compaction_count > 1
+        and is_top_level
+        and not active_transactions
+    )
+
     # 3. Fresh successor guard: never immediately bounce a newly-accepted successor with low context.
-    if fresh_successor and (pct is None or pct < DEFAULT_FRESH_SUCCESSOR_MAX_PCT):
+    # Repeated Pi compaction means the successor is no longer fresh enough to skip a transfer.
+    if fresh_successor and not repeated_pi_compaction and (pct is None or pct < DEFAULT_FRESH_SUCCESSOR_MAX_PCT):
         if pct is None:
             # Unmeasured is not healthy: report it as such, never as verified-healthy context.
             return {
@@ -1730,7 +1739,7 @@ def evaluate_lifecycle(
                 f"context at compaction wall ({pct:.1f}% >= {wall_pct:.0f}%) with quiesced state; "
                 "clean transfer beats unplanned auto-compaction"
             )
-        else:
+        elif not repeated_pi_compaction:
             return {
                 **base,
                 "decision": "keep_working",
@@ -1753,12 +1762,7 @@ def evaluate_lifecycle(
             f"at {pct_str} context; evaluate step-down to cheaper qualified lead"
         )
 
-    repeated_pi_compaction = (
-        str(current_provider or "").partition("/")[0].lower() == "pi"
-        and isinstance(pi_compaction_count, int)
-        and pi_compaction_count > 1
-    )
-    if repeated_pi_compaction and not active_transactions:
+    if repeated_pi_compaction:
         want_transfer = True
         transfer_trigger = (
             f"Pi session compacted {pi_compaction_count} times"

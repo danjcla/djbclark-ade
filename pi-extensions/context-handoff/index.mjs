@@ -151,10 +151,22 @@ export function createContextHandoff(pi, options = {}) {
     const stats = compactionStats(branch(ctx));
     const tokensBefore = finite(event?.preparation?.tokensBefore) ? event.preparation.tokensBefore : stats.tokensBefore;
     if (compactionNeedsHandoff({ reason: event?.reason, count: stats.count + 1, tokensBefore, window })) {
-      const current = { ...state(ctx), handoffDue: true, tokensBefore, compactions: stats.count + 1 };
-      save(ctx, overduePing(ctx, current, { count: stats.count + 1, tokensBefore }));
+      // Record the attempt without marking the handoff due. The compaction can still
+      // be cancelled or fail, and only session_compact confirms that it happened.
+      save(ctx, {
+        ...state(ctx),
+        pendingCompaction: true,
+        pendingTokensBefore: tokensBefore,
+        pendingCompactions: stats.count + 1,
+      });
     }
     // Never cancel Pi's compaction.
+  });
+
+  pi.on("session_compact_failed", async (_event, ctx) => {
+    const current = state(ctx);
+    if (!current.pendingCompaction) return;
+    save(ctx, { ...current, pendingCompaction: false, pendingTokensBefore: null, pendingCompactions: 0 });
   });
 
   pi.on("session_compact", async (event, ctx) => {
@@ -163,8 +175,17 @@ export function createContextHandoff(pi, options = {}) {
     const entryTokens = event?.compactionEntry?.tokensBefore;
     const tokensBefore = finite(entryTokens) ? entryTokens : stats.tokensBefore;
     const count = Math.max(stats.count, 1);
-    if (compactionNeedsHandoff({ reason: event?.reason, count, tokensBefore, window }) || state(ctx).handoffDue) {
-      const current = { ...state(ctx), handoffDue: true, tokensBefore, compactions: count };
+    const before = state(ctx);
+    if (compactionNeedsHandoff({ reason: event?.reason, count, tokensBefore, window }) || before.handoffDue || before.pendingCompaction) {
+      const current = {
+        ...before,
+        handoffDue: true,
+        tokensBefore: tokensBefore ?? before.pendingTokensBefore ?? null,
+        compactions: Math.max(count, before.pendingCompactions || 0),
+        pendingCompaction: false,
+        pendingTokensBefore: null,
+        pendingCompactions: 0,
+      };
       save(ctx, overduePing(ctx, current, { count, tokensBefore }));
       pending = instruction({ kind: "due", tokens: null, window, count, tokensBefore, labels: labelsFn() });
     }

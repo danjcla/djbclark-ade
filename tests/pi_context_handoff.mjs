@@ -91,6 +91,34 @@ test("a second compaction marks the handoff due even without overflow", async ()
   assert.equal(h.pings.length, 1);
 });
 
+test("a cancelled or failed compaction does not leave an overdue handoff", async () => {
+  const h = harness({ tokens: 10_000 });
+  await h.handlers.get("session_before_compact")(
+    { reason: "overflow", preparation: { tokensBefore: 912_097 } }, h.ctx,
+  );
+  assert.equal(h.pings.length, 0);
+  assert.ok(h.appended.every(entry => entry.data.handoffDue !== true));
+  await h.handlers.get("session_compact_failed")({ reason: "overflow", aborted: true }, h.ctx);
+  const next = await h.handlers.get("before_agent_start")({}, h.ctx);
+  assert.equal(next, undefined);
+  assert.equal(h.pings.length, 0);
+  assert.equal(h.appended.at(-1).data.pendingCompaction, false);
+});
+
+test("a successful compaction after the attempt still marks the handoff due", async () => {
+  const h = harness({ tokens: 10_000 });
+  await h.handlers.get("session_before_compact")(
+    { reason: "overflow", preparation: { tokensBefore: 912_097 } }, h.ctx,
+  );
+  h.state.entries.push({ type: "compaction", id: "c1", tokensBefore: 912_097 });
+  await h.handlers.get("session_compact")(
+    { reason: "overflow", compactionEntry: { tokensBefore: 912_097 } }, h.ctx,
+  );
+  assert.equal(h.pings.length, 1);
+  const next = await h.handlers.get("before_agent_start")({}, h.ctx);
+  assert.match(next.message.content, /overdue after Pi compaction/);
+});
+
 test("a dispatched worker is told to notify its lead", () => {
   const text = instruction({
     kind: "hard", tokens: 190_000, window: 200_000, count: 0, tokensBefore: null,
