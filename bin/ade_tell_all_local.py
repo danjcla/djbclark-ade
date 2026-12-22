@@ -2432,7 +2432,6 @@ class Monitor:
         for ident in sorted(self.snapshot.agents):
             if ident == self.caller or not standing_watcher_row(self.snapshot.agents[ident], self.snapshot.windows):
                 continue
-            row = self.snapshot.agents[ident]
             status = self.snapshot.status(ident)
             if status not in {"idle", "closed", "error"}:
                 continue
