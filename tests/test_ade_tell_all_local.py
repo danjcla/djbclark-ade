@@ -2768,6 +2768,24 @@ def test_standing_watcher_error_state_reconciles_with_quiescent_switch(quota_swe
     assert set_events and "--require-quiescent" in set_events[0]
 
 
+def test_standing_watcher_closed_tab_reconciles_without_loose_send(quota_sweep):
+    session, client, _, events = quota_sweep
+    watcher_id = ident(44)
+    watch_ws = "wks_watch_closed"
+    client.agents[watcher_id] = row(
+        watcher_id, "closed", provider="pi", model=OPENAI,
+        labels={"ade.role": "load-watcher"}, workspaceId=watch_ws,
+    )
+    client.list_workspaces = lambda *, include_background: (
+        [{"workspaceId": watch_ws, "serverId": "local-daemon", "name": tell.ws_names.WATCH_NAME}]
+        if include_background else []
+    )
+    session.refresh()
+    assert client.agents[watcher_id]["model"] in {ANTHROPIC, CURSOR}
+    assert any(event[0] == "set" and event[1] == watcher_id for event in events)
+    assert not any(event[0] == "send" for event in events)
+
+
 def test_native_and_closed_depleted_and_stale_fail_closed(quota_sweep):
     session, client, quota, events = quota_sweep
     client.agents[LEAD].update(provider="codex", model="gpt-6-luna")
