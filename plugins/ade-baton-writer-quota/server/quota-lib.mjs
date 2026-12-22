@@ -54,7 +54,7 @@ export function profileMatches(config, profile) {
   if (!wantProvider) return false;
   const got = providerModelOf(config);
   const want = wantModel ? `${wantProvider}/${wantModel}` : wantProvider;
-  if (got !== want && got !== wantProvider) return false;
+  if (got !== want) return false;
   const wantThinking = typeof profile.thinkingOptionId === "string" ? profile.thinkingOptionId.trim() : "";
   if (!wantThinking) return true;
   return thinkingOf(config) === wantThinking;
@@ -91,14 +91,20 @@ export function applyDecision(request, decision) {
     throw new Error("ade-baton-writer-quota: fallback decision missing provider/model");
   }
   const config = { ...request.config, provider: providerModel };
+  if (typeof decision.model === "string" && decision.model) {
+    config.model = decision.model;
+  } else {
+    delete config.model;
+  }
   if (typeof decision.thinking === "string" && decision.thinking) {
     config.thinkingOptionId = decision.thinking;
   } else {
     delete config.thinkingOptionId;
   }
-  if (typeof decision.model === "string" && decision.model && !providerModel.endsWith(`/${decision.model}`)) {
-    config.model = decision.model;
-  }
+  // Drop the depleted provider's unattended settings; ade-yolo must run after
+  // this rewrite so the healthy pool gets its own mode / auto-accept.
+  delete config.modeId;
+  delete config.providerOptions;
   return { ...request, config };
 }
 
@@ -158,7 +164,7 @@ export function resolvePluginRoot({ pluginRoot, home = userInfo().homedir } = {}
   return join(home, "src", "djbclark-ade", "plugins", "ade-baton-writer-quota");
 }
 
-export function runDecide({ python = "python3", script, providerModel, thinking, timeoutMs = 15_000, exec = execFile } = {}) {
+export function runDecide({ python = "python3", script, providerModel, thinking, timeoutMs = 8_000, exec = execFile } = {}) {
   return new Promise((resolve, reject) => {
     const args = ["-I", script, "decide", "--provider-model", providerModel, "--json"];
     if (thinking) args.push("--thinking", thinking);

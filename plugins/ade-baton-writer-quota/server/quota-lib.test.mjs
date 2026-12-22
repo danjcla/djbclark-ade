@@ -37,11 +37,22 @@ test("isBatonWriterCreate accepts title, label, or profile match", () => {
   assert.equal(isBatonWriterCreate({ config: { title: "[Handoff writer]", provider: "claude/haiku" } }, PROFILE), true);
   assert.equal(isBatonWriterCreate({ labels: { "baton-writer": "1" }, config: { provider: "claude/haiku" } }, PROFILE), true);
   assert.equal(isBatonWriterCreate({ config: { provider: "grok/grok-4.7", thinkingOptionId: "low" } }, PROFILE), true);
+  assert.equal(isBatonWriterCreate({ config: { provider: "grok", model: "grok-4.7", thinkingOptionId: "low" } }, PROFILE), true);
+  assert.equal(isBatonWriterCreate({ config: { provider: "grok", thinkingOptionId: "low" } }, PROFILE), false);
   assert.equal(isBatonWriterCreate({ config: { provider: "cursor/composer-2.5" } }, PROFILE), false);
 });
 
 test("applyDecision rewrites fallback and throws on refuse", () => {
-  const request = { config: { provider: "grok/grok-4.7", thinkingOptionId: "low", cwd: "/tmp" } };
+  const request = {
+    config: {
+      provider: "grok",
+      model: "grok-4.7",
+      thinkingOptionId: "low",
+      cwd: "/tmp",
+      modeId: "bypassPermissions",
+      providerOptions: { auto_accept: true },
+    },
+  };
   const kept = applyDecision(request, { action: "keep" });
   assert.equal(kept, undefined);
   const next = applyDecision(request, {
@@ -51,7 +62,10 @@ test("applyDecision rewrites fallback and throws on refuse", () => {
     thinking: "low",
   });
   assert.equal(next.config.provider, "claude-mit/claude-haiku-5-5");
+  assert.equal(next.config.model, "claude-haiku-5-5");
   assert.equal(next.config.cwd, "/tmp");
+  assert.equal(next.config.modeId, undefined);
+  assert.equal(next.config.providerOptions, undefined);
   assert.throws(() => applyDecision(request, { action: "refuse", reason: "no healthy writer pool" }), /refuse writer launch/);
 });
 

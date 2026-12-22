@@ -63,16 +63,6 @@ fork = false
 enabled = true
 
 [[plugin]]
-id = "ade-yolo"
-kind = "ade"
-source = "local"
-url = ""
-ref = ""
-path = "~/src/djbclark-ade/plugins/ade-yolo"
-fork = false
-enabled = true
-
-[[plugin]]
 id = "ade-baton-writer-quota"
 kind = "ade"
 source = "local"
@@ -82,7 +72,19 @@ path = "~/src/djbclark-ade/plugins/ade-baton-writer-quota"
 fork = false
 enabled = true
 # Same hosts as Baton: writer launches happen only where Baton runs.
+# Load before ade-yolo so a quota fallback's provider rewrite is what yolo
+# then stamps with unattended mode / auto-accept.
 host_scope = ["mac", "bigmac"]
+
+[[plugin]]
+id = "ade-yolo"
+kind = "ade"
+source = "local"
+url = ""
+ref = ""
+path = "~/src/djbclark-ade/plugins/ade-yolo"
+fork = false
+enabled = true
 
 [[plugin]]
 id = "baton"
