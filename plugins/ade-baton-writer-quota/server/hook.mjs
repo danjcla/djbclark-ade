@@ -2,13 +2,12 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   applyDecision,
+  classifyBatonWriterCreate,
   isBatonWriterAgent,
-  isBatonWriterCreate,
   isPlainObject,
   looksLikeQuotaFailure,
   preserveDir,
   providerModelOf,
-  readBatonProfile,
   resolveHelperScript,
   resolvePluginRoot,
   runDecide,
@@ -44,15 +43,15 @@ function writePreserve(agentId, payload, env) {
 
 /**
  * @param {any} server
- * @param {{ processEnv?: Record<string, string | undefined>, home?: string, decide?: Function, readProfile?: Function }} [options]
+ * @param {{ processEnv?: Record<string, string | undefined>, home?: string, decide?: Function, classify?: Function }} [options]
  */
 export function registerAdeBatonWriterQuotaHooks(server, options = {}) {
   const env = options.processEnv ?? process.env;
   const log = options.log;
   const offCreate = server.addHook("agent.create.before", async ({ request }, ctx = {}) => {
     const logger = log ?? logWith(ctx.logger);
-    const profile = (options.readProfile ?? readBatonProfile)({ home: options.home });
-    if (!isBatonWriterCreate(request, profile)) return;
+    const classify = options.classify ?? classifyBatonWriterCreate;
+    if (!(await classify(request, { home: options.home }))) return;
     const providerModel = providerModelOf(request.config);
     if (!providerModel) {
       throw new Error("ade-baton-writer-quota: writer create has no provider");

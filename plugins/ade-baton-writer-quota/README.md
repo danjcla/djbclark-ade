@@ -21,16 +21,16 @@ uses the saved profile with no quota read. A depleted pool kills the writer.
    fallback. The helper timeout is 8 s.
 2. **Identify the writer.** Fork 13 `agent.create.before` carries `config`,
    `env`, `metadata` and `workspaceId`, not labels or the create `title`.
-   The hook matches `config.title` `[Handoff writer]` when present, label
-   `baton-writer=1` when present, otherwise the live
-   `~/.paseo/config.json` profile named by
-   `plugin-settings/baton/baton.json` `handoffProfileId`
-   (`baton-handoff-writer`). The profile match requires that provider and
-   model. Another create of that same provider/model/thinking is
-   quota-checked too.
+   The hook matches those marks when present (`[Handoff writer]`,
+   `baton-writer=1`, `BATON_WRITER=1`). Otherwise it reads
+   `~/.paseo/plugin-data/baton/baton-state.json` and treats a create in a
+   workspace whose Baton entry is `writing` as the writer. A Continue
+   create after the handoff is `done` is left alone. An empty
+   `handoffProfileId` uses the idle agent's model and is still identified
+   by the writing status. Unreadable Baton state refuses the create.
 3. **Preserve.** On `agent.turn.after` quota failure and on
-   `agent.archive.after`, copy the writer title, labels, last error, and any
-   readable timeline tail plus a Baton handoff file into
+   `agent.archive.after`, copy the writer title, labels, last error, and
+   any readable timeline tail into
    `~/.local/state/djbclark-ade/baton-writer-preserve/<agent-id>/`.
    The plugin never sends to a dead writer (a send un-archives).
 4. **Host scope.** Manifest `host_scope = ["mac", "bigmac"]`, same as Baton.

@@ -7,13 +7,15 @@ either keeps the profile, rewrites to a healthy writer pool, or refuses so
 Baton can write its mechanical fallback.
 
 Fork 13 `agent.create.before` carries config, env, metadata and workspaceId,
-not labels or title. Callers therefore identify a writer by the live
-`baton-handoff-writer` profile (provider/model/thinking) when labels are absent.
+not labels or title. Callers identify a writer from those marks when present
+and otherwise from Baton's persisted writing entry for the create workspace.
+An empty `handoffProfileId` means Baton uses the idle agent's own model.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -26,7 +28,6 @@ if str(BIN) not in sys.path:
 FLOOR = 15.0
 WRITER_TITLE = "[Handoff writer]"
 WRITER_LABEL = "baton-writer"
-PROFILE_ID = "baton-handoff-writer"
 
 # Cheap writer models only. Family globs are left out so a fallback is a
 # concrete Paseo provider/model the create hook can write.
@@ -72,7 +73,7 @@ def remaining_of(quota: dict[str, Any], pool: str) -> float | None:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
     value = float(raw)
-    if value != value:  # NaN
+    if not math.isfinite(value):
         return None
     return value
 
@@ -174,14 +175,16 @@ def read_baton_profile(home: Path | None = None) -> dict[str, Any] | None:
     root = home or Path.home()
     settings_path = root / ".paseo" / "plugin-settings" / "baton" / "baton.json"
     config_path = root / ".paseo" / "config.json"
-    profile_id = PROFILE_ID
+    profile_id = ""
     try:
         settings = json.loads(settings_path.read_text(encoding="utf-8"))
         values = settings.get("values") if isinstance(settings, dict) else None
         if isinstance(values, dict) and isinstance(values.get("handoffProfileId"), str):
-            profile_id = values["handoffProfileId"] or PROFILE_ID
+            profile_id = values["handoffProfileId"].strip()
     except (OSError, json.JSONDecodeError):
         pass
+    if not profile_id:
+        return None
     try:
         config = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):

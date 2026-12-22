@@ -63,6 +63,29 @@ def test_refuse_when_no_writer_pool_has_room(tmp_path: Path):
     assert got["_rc"] == 3
 
 
+def test_refuse_when_remaining_is_not_finite(tmp_path: Path):
+    quota = {"grok": {"remaining": float("inf")}, "claude-mit": {"remaining": 94.0}}
+    got = _run_decide(quota, "grok/grok-4.7", "low", tmp_path)
+    assert got["action"] == "refuse"
+    assert got["reason"] == "pool grok unmeasured"
+    assert got["_rc"] == 3
+
+
+def test_empty_handoff_profile_id_does_not_substitute_default(tmp_path: Path):
+    home = tmp_path / "home"
+    settings = home / ".paseo" / "plugin-settings" / "baton"
+    settings.mkdir(parents=True)
+    (settings / "baton.json").write_text(json.dumps({"values": {"handoffProfileId": ""}}), encoding="utf-8")
+    (home / ".paseo" / "config.json").write_text(
+        json.dumps({"daemon": {"agentProfiles": [{"id": "baton-handoff-writer", "provider": "grok", "model": "grok-4.7"}]}}),
+        encoding="utf-8",
+    )
+    sys.path.insert(0, str(ROOT / "bin"))
+    import ade_baton_writer_quota as quota  # noqa: E402
+
+    assert quota.read_baton_profile(home) is None
+
+
 def test_refuse_when_quota_file_missing(tmp_path: Path):
     env = os.environ.copy()
     env["ADE_BATON_WRITER_QUOTA_JSON"] = str(tmp_path / "missing.json")
