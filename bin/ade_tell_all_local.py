@@ -2268,7 +2268,7 @@ class Monitor:
         return not own_sweep and (bool(labels_dann_role(labels)) or repo == "techno-euphora")
 
     def quota_prepare(self, target, info, *, dry_run=False, failed=None, excluded=frozenset(),
-                      require_quiescent=None, skip_pre_switch_eligibility=False, allow_error_state=False):
+                      require_quiescent=None, allow_error_state=False, allow_closed_state=False):
         labels = _row_labels(info)
         cwd = info.get("cwd")
         repo = self.sweep_repo(cwd, labels)
@@ -2325,12 +2325,10 @@ class Monitor:
         if dry_run:
             check["planned_model"] = replacement
             return False, None
-        if not skip_pre_switch_eligibility:
-            fresh, _, _ = self._final_eligibility_check(
-                target, self.args.non_worker,
-                allow_error=failed is not None or allow_error_state)
-        else:
-            fresh = info
+        fresh, _, _ = self._final_eligibility_check(
+            target, self.args.non_worker,
+            allow_error=failed is not None or allow_error_state,
+            allow_closed=allow_closed_state)
         current_latches = self.host_latches()
         if (fresh is None or fresh.get("provider") != provider or sweep_model(fresh) != model
                 or fresh.get("cwd") != cwd or _row_labels(fresh) != labels or current_latches is None):
@@ -2456,7 +2454,7 @@ class Monitor:
                 continue
             ready, replacement = self.quota_prepare(
                 ident, info, require_quiescent=allow_error or allow_closed,
-                skip_pre_switch_eligibility=allow_closed, allow_error_state=allow_error,
+                allow_error_state=allow_error, allow_closed_state=allow_closed,
             )
             if ready and replacement:
                 outcome = self.quota_checks.get(ident, {}).get("outcome")
