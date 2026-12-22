@@ -710,6 +710,13 @@ NON_CLAUDE_CONTEXT_WINDOWS: dict[str, int] = {
 
 # Exact model IDs from Pi's OpenCode Go catalog (https://pi.dev/models/opencode-go).
 # Context windows can differ across providers and versions of the same family.
+# Cursor models reached through Pi (`cursor/composer-2.5` on Paseo). Composer uses a ~200k window
+# on this fleet; lifecycle needs a ceiling so `/loose` can hand off before Grok/Cursor compaction.
+_CURSOR_CONTEXT_WINDOWS = {
+    "composer-2.5": 200_000,
+    "composer-2": 200_000,
+    "auto": 200_000,
+}
 _PI_GO_CONTEXT_WINDOWS = {
     "claude-haiku-5-5": 1_000_000,
     "deepseek-v4-pro": 1_000_000,
@@ -767,6 +774,19 @@ def _pi_configured_ceiling(provider: str, model: str) -> int | None:
     return None
 
 
+def _pi_model_route(snapshot: Mapping[str, Any]) -> str:
+    for key in ("runtimeInfo", "config"):
+        block = snapshot.get(key)
+        if isinstance(block, dict) and isinstance(block.get("model"), str) and block["model"]:
+            return block["model"]
+    return ""
+
+
+def _pi_tail_fallback_enabled(model_route: str) -> bool:
+    """Tail-scan fallback is for Pi-hosted Cursor only; other routes fail closed on ambiguous trees."""
+    return model_route.partition("/")[0] == "cursor"
+
+
 def _pi_model_ceiling(model: str, snapshot: Mapping[str, Any] | None) -> int | None:
     provider, _, model_id = model.partition("/")
     if not model_id:
@@ -781,6 +801,9 @@ def _pi_model_ceiling(model: str, snapshot: Mapping[str, Any] | None) -> int | N
             return ceiling
     if (ceiling := _pi_configured_ceiling(provider, model_id)) is not None:
         return ceiling
+    if provider == "cursor":
+        # PR #1855: Cursor models without a recorded window use the 200k Composer window.
+        return _CURSOR_CONTEXT_WINDOWS.get(model_id.lower(), 200_000)
     if provider in _PI_GO_PROVIDERS:
         return _PI_GO_CONTEXT_WINDOWS.get(model_id)
     if provider in {"clinepass", "clinepass-t-e", "clinepass-dclark-us"}:
@@ -1011,13 +1034,50 @@ def _pi_native_transcript(snapshot: Mapping[str, Any]) -> tuple[Path, str] | Non
     return relative, session
 
 
+def _pi_tail_latest_prompt_tokens(relative: Path) -> int | None:
+    """Last assistant usage block in the transcript tail (robust for Cursor toolUse turns)."""
+    home = Path.home()
+    with _open_regular_beneath(home, relative) as stream:
+        end = stream.seek(0, os.SEEK_END)
+        lower = max(0, end - _PI_TRANSCRIPT_LIMIT)
+        stream.seek(lower)
+        data = stream.read()
+    best: int | None = None
+    for line in reversed(data.split(b"\n")):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("type") != "message":
+            continue
+        message = row.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        if message.get("stopReason") in ("aborted", "error"):
+            continue
+        total = _pi_prompt_tokens(message.get("usage"))
+        if total is not None and (best is None or total > best):
+            best = total
+    return best
+
+
 def _pi_transcript_tokens(snapshot: Mapping[str, Any]) -> int | None:
     native = _pi_native_transcript(snapshot)
     if native is None:
         return None
     relative, session = native
+    tree_tokens: int | None = None
     with _open_regular_beneath(Path.home(), relative) as stream:
-        return _read_pi_context(stream, session)
+        with contextlib.suppress(OSError, ValueError, RecursionError):
+            tree_tokens = _read_pi_context(stream, session)
+    if tree_tokens is not None:
+        return tree_tokens
+    model_route = _pi_model_route(snapshot)
+    if _pi_tail_fallback_enabled(model_route):
+        return _pi_tail_latest_prompt_tokens(relative)
+    return None
 
 
 _PI_START_TOLERANCE_SECONDS = 120
@@ -1207,6 +1267,12 @@ def _pi_sample_from_transcript(location: tuple[Path, str]) -> dict[str, Any]:
     info["compaction_count"] = count
     if info.get("tokens_before") is None and newest_before is not None:
         info["tokens_before"] = newest_before
+    # Keep a compaction's status and pre-compaction size. The tail fallback
+    # from PR #1855 applies when the newest record has no usage.
+    if tokens is None and status != "compacted" and _pi_tail_fallback_enabled(model):
+        tokens = _pi_tail_latest_prompt_tokens(relative)
+        if tokens is not None:
+            status = "ok"
     return dict(
         session=session, transcript=str(home / relative), status=status, tokens=tokens, model=model,
         pre_compaction=bool(info.get("pre_compaction")),

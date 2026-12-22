@@ -111,3 +111,19 @@ def test_cursor_model_cache_supplies_window(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     assert ade_lifecycle._pi_model_ceiling("cursor/auto", None) == 200_000
+
+
+def test_cursor_model_without_cache_uses_200k_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    assert ade_lifecycle._pi_model_ceiling("cursor/composer-2.5", None) == 200_000
+    assert ade_lifecycle._pi_model_ceiling("cursor/unknown-model", None) == 200_000
+
+
+def test_cursor_model_cache_wins_over_fallback(tmp_path, monkeypatch):
+    cache = tmp_path / ".pi" / "agent"
+    cache.mkdir(parents=True)
+    (cache / "cursor-models-cache.json").write_text(
+        '{"models": [{"id": "composer-2.5", "contextWindow": 300000}]}'
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    assert ade_lifecycle._pi_model_ceiling("cursor/composer-2.5", None) == 300_000
