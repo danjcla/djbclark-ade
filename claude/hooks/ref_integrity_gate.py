@@ -93,7 +93,7 @@ DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 REF_LINE = re.compile(r"^Ref:")
 # The form is closed on purpose: nothing outside it is ever echoed into the block reason (a
 # Ref line can carry text from untrusted content or secrets, and the reason reads like a harness order).
-REF_FORM = re.compile(r"^Ref: ([A-Z0-9_]{1,32})-([0-9a-z]{1,13})$")
+REF_FORM = re.compile(r"^Ref: ([A-Z0-9_]{1,32})-([0-9a-z]{1,13})(?: \d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2})?$")
 SAFE_BOT = re.compile(r"[A-Z0-9_]{1,32}")
 SAFE_AGENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 HERALD_LABEL_KEY = "herald.role"

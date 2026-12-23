@@ -142,6 +142,9 @@ def split_ref_id(text: str):
     text = text.strip()
     if text[:4].lower() == "ref:":
         text = text[4:].strip()
+    stamp = re.fullmatch(r"(.*?) \d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2}", text)
+    if stamp:
+        text = stamp.group(1)
     bot, sep, ident = text.rpartition("-")
     if not sep:
         bot, ident = "", text
@@ -247,14 +250,14 @@ def main() -> None:
             n += 1
         ident = base36(n)
         atomic_write(count_path, str(n) + "\n")
-        ts = datetime.now(ET).isoformat(timespec="seconds")
+        ts = datetime.now(ET).strftime("%Y-%m-%d_%H:%M:%S")
         hint = agent_hint()
         line = f"{ident}\t{bot}\t{ts}\t{hint}\t{turn_id}\n" if turn_id else f"{ident}\t{bot}\t{ts}\t{hint}\n"
         with open(log_path, "a") as log:
             log.write(line)
             log.flush()
             os.fsync(log.fileno())
-    print(f"Ref: {bot}-{ident}")
+    print(f"Ref: {bot}-{ident} {ts}")
 
 
 if __name__ == "__main__":
