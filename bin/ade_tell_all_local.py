@@ -1736,6 +1736,15 @@ def transfer_plan(args, client):
         "coordination_roles": role_actions(config, imported_ids),
         "excluded_coordination_roles": excluded_roles,
         "eligible_for_native_set": all(w["classification"] == READY for w in output) and not excluded_roles and parity_blocker is None,
+        "native_transfer_limits": {
+            "native_providers": sorted(NATIVE),
+            # Measured 2026-12-24 (runner parity #1839 follow-up): grok and cursor seats
+            # classify cross_host_handoff_required by design until their session snapshot
+            # coverage lands; route them through the manual JSONL path deliberately.
+            "note": "providers outside native_providers have no native session-snapshot "
+                    "coverage and are classified cross_host_handoff_required; transfer them "
+                    "via the acknowledged cross-host handoff path, not by editing NATIVE",
+        },
         "recommended_mode": "Copy",
         "handoff_guidance": FALLBACK,
         "watch_guidance": WATCH_SEPARATE,

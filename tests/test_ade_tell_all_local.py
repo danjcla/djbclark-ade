@@ -874,6 +874,23 @@ def test_writer_cwd_detection_partial_and_outside(monkeypatch, tmp_path):
     assert "lsof" in result["error"]
 
 
+def test_transfer_plan_manifest_documents_native_provider_limits(monkeypatch, tmp_path):
+    """Runner parity #1839 follow-up: the manifest names which providers have native
+    snapshot coverage, so controllers route grok/cursor seats around it knowingly."""
+    source_paths = [tmp_path / "source-lead"]
+    source_paths[0].mkdir()
+    src = [window(1, source_paths[0], "LEAD repo")]
+    lead = transfer_agent(2, src[0], labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    nats_config(tmp_path, monkeypatch, [LEAD])
+    records(tmp_path, "source", lead)
+    manifest = tell.transfer_plan(plan_args(tmp_path, "--lead", LEAD),
+                                  TransferDaemon("source", src, [lead]))
+    limits = manifest["native_transfer_limits"]
+    assert limits["native_providers"] == ["claude", "codex"]
+    assert "cross_host_handoff_required" in limits["note"]
+
+
 def test_transfer_rebind_dry_run_and_apply(monkeypatch, tmp_path):
     source_paths = [tmp_path / name for name in ("source-lead", "source-worker", "source-other")]
     for path in source_paths:
@@ -3204,3 +3221,20 @@ def test_parallel_local_latch_blocks_an_unswitched_pi_send(quota_sweep, monkeypa
     assert session.quota_checks[LEAD]["reason"] == "healthy"
     assert events == []
     assert session.skipped[LEAD]["reason"] == "model or latch eligibility changed before send"
+
+
+def test_transfer_plan_manifest_documents_native_provider_limits(monkeypatch, tmp_path):
+    """Runner parity #1839 follow-up: the manifest names which providers have native
+    snapshot coverage, so controllers route grok/cursor seats around it knowingly."""
+    source_paths = [tmp_path / "source-lead"]
+    source_paths[0].mkdir()
+    src = [window(1, source_paths[0], "LEAD repo")]
+    lead = transfer_agent(2, src[0], labels={"ade.box": "LEAD", "ade.repo": "repo"})
+    monkeypatch.setattr(tell.Transcripts, "size", lambda *args: 0)
+    nats_config(tmp_path, monkeypatch, [LEAD])
+    records(tmp_path, "source", lead)
+    manifest = tell.transfer_plan(plan_args(tmp_path, "--lead", LEAD),
+                                  TransferDaemon("source", src, [lead]))
+    limits = manifest["native_transfer_limits"]
+    assert limits["native_providers"] == ["claude", "codex"]
+    assert "cross_host_handoff_required" in limits["note"]
