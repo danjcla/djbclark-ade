@@ -42,11 +42,12 @@ test("vendorFor honors the aiuse provider_to_vendor table", () => {
   assert.equal(vendorFor("grok", undefined), "grok");
 });
 
+const ENVELOPE = { fresh: true, stale_pools: [], unavailable: [] };
+
 const GROK_OK = {
-  fresh: true,
-  stale_pools: [],
+  ...ENVELOPE,
   available: [
-    { pool_id: "grok:default", usable_now: true, headroom_above_floor_percent: 80 },
+    { pool_id: "grok:default", fresh: true, usable_now: true, headroom_above_floor_percent: 80 },
   ],
   semantics: { provider_to_vendor: { claude: "anthropic" } },
 };
@@ -60,7 +61,8 @@ test("quotaVerdict allows when the vendor has a usable pool above floor", () => 
 
 test("quotaVerdict maps claude onto its anthropic vendor rows", () => {
   const payload = {
-    available: [{ pool_id: "anthropic:subscription", usable_now: true, headroom_above_floor_percent: 5 }],
+    ...ENVELOPE,
+    available: [{ pool_id: "anthropic:subscription", fresh: true, usable_now: true, headroom_above_floor_percent: 5 }],
     semantics: { provider_to_vendor: { claude: "anthropic" } },
   };
   const v = quotaVerdict({ payload, provider: "claude" });
@@ -69,12 +71,12 @@ test("quotaVerdict maps claude onto its anthropic vendor rows", () => {
 });
 
 test("quotaVerdict blocks exhausted pools and unknown vendors, and refuses a mixed vendor row set", () => {
-  const exhausted = quotaVerdict({ payload: { available: [], semantics: {} }, provider: "grok" });
+  const exhausted = quotaVerdict({ payload: { ...ENVELOPE, available: [], semantics: {} }, provider: "grok" });
   assert.equal(exhausted.allow, false);
   assert.match(exhausted.reason, /no grok pool/);
 
   const unusable = quotaVerdict({
-    payload: { available: [{ pool_id: "grok:default", usable_now: false, headroom_above_floor_percent: 50 }], semantics: {} },
+    payload: { ...ENVELOPE, available: [{ pool_id: "grok:default", fresh: true, usable_now: false, headroom_above_floor_percent: 50 }], semantics: {} },
     provider: "grok",
   });
   assert.equal(unusable.allow, false);
@@ -84,9 +86,10 @@ test("quotaVerdict blocks exhausted pools and unknown vendors, and refuses a mix
   // subscription pool (its active route) is exhausted — every vendor row counts.
   const mixed = quotaVerdict({
     payload: {
+      ...ENVELOPE,
       available: [
-        { pool_id: "anthropic:claude_api", usable_now: true, headroom_above_floor_percent: 90 },
-        { pool_id: "anthropic:subscription", usable_now: false, headroom_above_floor_percent: 0 },
+        { pool_id: "anthropic:claude_api", fresh: true, usable_now: true, headroom_above_floor_percent: 90 },
+        { pool_id: "anthropic:subscription", fresh: true, usable_now: false, headroom_above_floor_percent: 0 },
       ],
       semantics: { provider_to_vendor: { claude: "anthropic" } },
     },
@@ -97,10 +100,6 @@ test("quotaVerdict blocks exhausted pools and unknown vendors, and refuses a mix
 });
 
 test("quotaVerdict refuses a stale reading and a target pool in stale_pools", () => {
-  const staleReading = quotaVerdict({ payload: { ...GROK_OK, fresh: false }, provider: "grok" });
-  assert.equal(staleReading.allow, false);
-  assert.match(staleReading.reason, /not fresh/);
-
   const staleTarget = quotaVerdict({
     payload: { ...GROK_OK, stale_pools: [{ provider: "grok", stale_reason: "reading is 2 hours old" }] },
     provider: "grok",
@@ -114,6 +113,38 @@ test("quotaVerdict refuses a stale reading and a target pool in stale_pools", ()
     provider: "grok",
   });
   assert.equal(other.allow, true);
+});
+
+test("quotaVerdict refuses an incomplete envelope, a stale row, and an exhausted pool listed in unavailable[]", () => {
+  for (const key of ["fresh", "stale_pools", "unavailable"]) {
+    const { [key]: _dropped, ...partial } = GROK_OK;
+    assert.equal(quotaVerdict({ payload: partial, provider: "grok" }).allow, false, key);
+  }
+  const staleRow = quotaVerdict({
+    payload: { ...GROK_OK, available: [{ ...GROK_OK.available[0], fresh: false }] },
+    provider: "grok",
+  });
+  assert.match(staleRow.reason, /not fresh/);
+
+  // Live `--available` shape: the exhausted subscription is only in unavailable[].
+  const hidden = quotaVerdict({
+    payload: {
+      ...ENVELOPE,
+      available: [{ pool_id: "anthropic:claude_api", fresh: true, usable_now: true, headroom_above_floor_percent: 90 }],
+      unavailable: [{ provider: "claude", pool_id: "anthropic:subscription", reason: "exhausted" }],
+      semantics: { provider_to_vendor: { claude: "anthropic" } },
+    },
+    provider: "claude",
+  });
+  assert.equal(hidden.allow, false);
+  assert.match(hidden.reason, /anthropic:subscription \(exhausted\)/);
+
+  // Another provider's stale pool turns the top-level flag false without blocking.
+  const otherStale = quotaVerdict({
+    payload: { ...GROK_OK, fresh: false, stale_pools: [{ provider: "googledeveloper" }] },
+    provider: "grok",
+  });
+  assert.equal(otherStale.allow, true);
 });
 
 test("hook passes non-writer creations through without calling aiuse", async () => {
@@ -152,7 +183,7 @@ test("hook fails closed when aiuse is missing, unreadable, or the pool is exhaus
   for (const [name, runAiuse, provider] of [
     ["missing", async () => { throw new Error("ENOENT"); }, "grok"],
     ["bad-json", async () => ({}), "grok"],
-    ["exhausted", async () => ({ available: [], semantics: {} }), "grok"],
+    ["exhausted", async () => ({ ...ENVELOPE, available: [], semantics: {} }), "grok"],
   ]) {
     const s = fakeServer();
     registerAdeBatonQuotaGate(s, { runAiuse, env: {} });
