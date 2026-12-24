@@ -58,9 +58,9 @@ repo = "frdminc/paseo"
 commit = "1c03220bb03e683ea2658908d075860d9fbeca04"
 intent = "About screen shows 'djbclark fork N'"
 target = "desktop-build-2"
-status = "landed:2"
+status = "dropped"
 order = 20
-notes = "public on frdminc/paseo (an ancestor of trial/pi-8326-6643-on-fork2); local branch local/main-desktop-v0171-fork2-20261122 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); verified live on bigmac: About shows 'djbclark fork 2'"
+notes = "public on frdminc/paseo (an ancestor of trial/pi-8326-6643-on-fork2); local branch local/main-desktop-v0171-fork2-20261122 | landed in desktop-build-2 (v0.17.3, local/main-desktop-v0173-fork2-20261122 @ 2c5cb9d7fbe13bc9c36515d706e45cae48495d57, WarpBuild run 45089265694, 2026-11-23); verified live on bigmac: About shows 'djbclark fork 2' | 2026-12-22: superseded by paseo-fork-version-branding (order 142, carried) and fork main's fork-build util"
 
 [[pick]]
 id = "paseo-shift-drag-copy-base"
@@ -111,10 +111,12 @@ repo = "frdminc/paseo"
 pr = 4
 intent = "Android fork release"
 target = "android-build-2"
-status = "landed:2"
+expected_head = "80f3fd3c788832a97979453130f4601c2a8893ba"
+status = "carried"
+landed_in = [2]
 upstream = "https://github.com/frdminc/paseo/pull/4"
 order = 5
-notes = "merged to fork main as 52e55ac8a (branch feat/android-fork-release) | published as GitHub Release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.3-r2 (run https://github.com/frdminc/paseo/actions/runs/45388918274, tag fork-android-v0.17.3-r2 @ b6d0fc31c21f21c259831f038633133e115126d5 on frdminc/paseo:main; asset paseo-fork-v0.17.3-r2-arm64-v8a.apk sha256 7ec3c049b1510dbfcac7c5514b44209341f3d6db5dd9d637726a26fadf21fd7d matching SHA256SUMS; signer SHA-256 44:82:0A:CB:5E:A2:6E:5D:63:6F:C8:C2:B7:82:AA:49:F6:10:1D:C0:B2:80:06:61:09:AE:C2:29:1A:D9:70:ED; reported 2026-11-24 by Paseo fork build 2 lead 445d802d-20cc-4cf1-b750-ee2e3d640cf8)"
+notes = "merged to fork main as 52e55ac8a (branch feat/android-fork-release) | published as GitHub Release https://github.com/frdminc/paseo/releases/tag/fork-android-v0.17.3-r2 (run https://github.com/frdminc/paseo/actions/runs/45388918274, tag fork-android-v0.17.3-r2 @ b6d0fc31c21f21c259831f038633133e115126d5 on frdminc/paseo:main; asset paseo-fork-v0.17.3-r2-arm64-v8a.apk sha256 7ec3c049b1510dbfcac7c5514b44209341f3d6db5dd9d637726a26fadf21fd7d matching SHA256SUMS; signer SHA-256 44:82:0A:CB:5E:A2:6E:5D:63:6F:C8:C2:B7:82:AA:49:F6:10:1D:C0:B2:80:06:61:09:AE:C2:29:1A:D9:70:ED; reported 2026-11-24 by Paseo fork build 2 lead 445d802d-20cc-4cf1-b750-ee2e3d640cf8) | 2026-12-22: still wanted (android-fork-release.yml on fork main); was landed:2 without audited_base, which made apply refuse"
 
 [[pick]]
 id = "paseo-pi-permission-selected-action"
@@ -1156,3 +1158,17 @@ upstream = "https://github.com/getpaseo/paseo/issues/14115"
 trial_required = false
 order = 154
 notes = "2026-12-19 Fork 15, reported by Paseo LEAD 01e043c2 (msg 3a2d9dac). Fork PR https://github.com/frdminc/paseo/pull/47 @ 6c449231ae53d948a28996e70ae887a26fc39308 (exact head passed fork CI), merged to frdminc/paseo:main as 077fb24676a967d1d7dfe4f7e5c9541648824460. ADE consumer: Carried 174 hidden queued message (frdminc/djbclark-ade#1684, #1685). Fork 15 rollout and the per-host system-origin hold (#1686) still in effect."
+
+[[pick]]
+id = "paseo-acp-close-settles-active-turn"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 51
+expected_head = "f7e33ef86478f141136a00879fa4237b84333b1a"
+intent = "emit turn_failed when an ACP session closes mid-turn so AgentManager leaves its phantom running state and provider-failure queue recovery can drain"
+targets = ["desktop-build-16", "android-build-16"]
+status = "carried"
+upstream = "https://github.com/getpaseo/paseo/pull/14538"
+trial_required = false
+order = 155
+notes = "2026-12-22, observed on Fork 13 after a router/WAN restart: 21 queued messages stranded for hours. Regression test fails unpatched with zero terminal events and passes with one turn_failed; full acp-agent.test.ts 178/178, server typecheck, and lint pass. Related issue https://github.com/getpaseo/paseo/issues/14533. Head 0a58a61a0 was BLOCKed by adversary review (a subscriber could start a turn during close); f7e33ef86 marks the session closed first and tests that case."
