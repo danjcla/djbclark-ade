@@ -45,22 +45,33 @@ export function vendorFor(provider, semantics) {
 }
 
 /**
- * The verdict: any pool row of the target vendor that is usable now and above
- * its floor allows the launch. Exhausted pools never appear in `available`,
- * so an empty vendor match blocks.
+ * The verdict, fail closed: the reading must be fresh, must not carry the target
+ * provider in `stale_pools`, and EVERY pool row of the target vendor must be
+ * usable now and above its floor. "Any row" is not good enough: the launch goes
+ * to the provider's active route, which the manifest cannot name, so a single
+ * exhausted or stale vendor row refuses the launch (runner-parity review bot,
+ * 2026-12-24: vendor-match and stale-row findings).
  */
 export function quotaVerdict({ payload, provider }) {
   const semantics = payload?.semantics ?? {};
   const vendor = vendorFor(provider, semantics);
+  if (payload?.fresh === false) {
+    return { allow: false, vendor, pool_id: null, headroom: null,
+             reason: "the aiuse reading is not fresh (cached or stale)" };
+  }
+  const stale = (Array.isArray(payload?.stale_pools) ? payload.stale_pools : [])
+    .filter((row) => String(row?.provider ?? "").toLowerCase() === provider);
+  if (stale.length > 0) {
+    return { allow: false, vendor, pool_id: null, headroom: null,
+             reason: `the aiuse reading for ${provider} is stale: ${stale.map((row) => row.stale_reason || "unknown").join("; ")}` };
+  }
   const rows = Array.isArray(payload?.available) ? payload.available : [];
   const matched = rows.filter(
     (row) => String(row?.pool_id ?? "").toLowerCase().startsWith(`${vendor}:`),
   );
-  const eligible = matched.filter(
-    (row) => row?.usable_now === true && Number(row?.headroom_above_floor_percent) > 0,
-  );
-  if (eligible.length > 0) {
-    const best = eligible.reduce((a, b) =>
+  const usable = (row) => row?.usable_now === true && Number(row?.headroom_above_floor_percent) > 0;
+  if (matched.length > 0 && matched.every(usable)) {
+    const best = matched.reduce((a, b) =>
       Number(b.headroom_above_floor_percent) > Number(a.headroom_above_floor_percent) ? b : a,
     );
     return {
@@ -68,7 +79,7 @@ export function quotaVerdict({ payload, provider }) {
       vendor,
       pool_id: best.pool_id,
       headroom: Number(best.headroom_above_floor_percent),
-      reason: `pool ${best.pool_id} has ${best.headroom_above_floor_percent}% headroom above floor`,
+      reason: `all ${matched.length} ${vendor} pool(s) have headroom above floor`,
     };
   }
   return {
@@ -77,7 +88,7 @@ export function quotaVerdict({ payload, provider }) {
     pool_id: null,
     headroom: null,
     reason: matched.length
-      ? `every ${vendor} pool is exhausted or at its floor`
+      ? `not every ${vendor} pool is usable above its floor`
       : `no ${vendor} pool in the aiuse reading`,
   };
 }

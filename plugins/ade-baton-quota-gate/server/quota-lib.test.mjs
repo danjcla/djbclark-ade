@@ -43,6 +43,8 @@ test("vendorFor honors the aiuse provider_to_vendor table", () => {
 });
 
 const GROK_OK = {
+  fresh: true,
+  stale_pools: [],
   available: [
     { pool_id: "grok:default", usable_now: true, headroom_above_floor_percent: 80 },
   ],
@@ -66,7 +68,7 @@ test("quotaVerdict maps claude onto its anthropic vendor rows", () => {
   assert.equal(v.vendor, "anthropic");
 });
 
-test("quotaVerdict blocks exhausted pools and unknown vendors, and picks the best row", () => {
+test("quotaVerdict blocks exhausted pools and unknown vendors, and refuses a mixed vendor row set", () => {
   const exhausted = quotaVerdict({ payload: { available: [], semantics: {} }, provider: "grok" });
   assert.equal(exhausted.allow, false);
   assert.match(exhausted.reason, /no grok pool/);
@@ -76,19 +78,42 @@ test("quotaVerdict blocks exhausted pools and unknown vendors, and picks the bes
     provider: "grok",
   });
   assert.equal(unusable.allow, false);
-  assert.match(unusable.reason, /exhausted or at its floor/);
+  assert.match(unusable.reason, /not every grok pool is usable/);
 
-  const best = quotaVerdict({
+  // Vendor-match finding: a Claude writer must not pass on the API pool while the
+  // subscription pool (its active route) is exhausted — every vendor row counts.
+  const mixed = quotaVerdict({
     payload: {
       available: [
-        { pool_id: "grok:default", usable_now: true, headroom_above_floor_percent: 3 },
-        { pool_id: "grok:alt", usable_now: true, headroom_above_floor_percent: 77 },
+        { pool_id: "anthropic:claude_api", usable_now: true, headroom_above_floor_percent: 90 },
+        { pool_id: "anthropic:subscription", usable_now: false, headroom_above_floor_percent: 0 },
       ],
-      semantics: {},
+      semantics: { provider_to_vendor: { claude: "anthropic" } },
     },
+    provider: "claude",
+  });
+  assert.equal(mixed.allow, false);
+  assert.match(mixed.reason, /not every anthropic pool is usable/);
+});
+
+test("quotaVerdict refuses a stale reading and a target pool in stale_pools", () => {
+  const staleReading = quotaVerdict({ payload: { ...GROK_OK, fresh: false }, provider: "grok" });
+  assert.equal(staleReading.allow, false);
+  assert.match(staleReading.reason, /not fresh/);
+
+  const staleTarget = quotaVerdict({
+    payload: { ...GROK_OK, stale_pools: [{ provider: "grok", stale_reason: "reading is 2 hours old" }] },
     provider: "grok",
   });
-  assert.equal(best.pool_id, "grok:alt");
+  assert.equal(staleTarget.allow, false);
+  assert.match(staleTarget.reason, /is stale: reading is 2 hours old/);
+
+  // A stale pool of another provider does not block this one.
+  const other = quotaVerdict({
+    payload: { ...GROK_OK, stale_pools: [{ provider: "codex", stale_reason: "x" }] },
+    provider: "grok",
+  });
+  assert.equal(other.allow, true);
 });
 
 test("hook passes non-writer creations through without calling aiuse", async () => {
