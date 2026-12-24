@@ -14,8 +14,6 @@ import subprocess
 import sys
 from unittest.mock import Mock, patch
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "bin"))
 sys.path.insert(0, str(ROOT / "tests"))
