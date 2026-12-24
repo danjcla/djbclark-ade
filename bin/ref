@@ -16,7 +16,7 @@ copy without consuming real ids.
 
 issued.log is append-only. New lines are tab-separated:
 
-    <id>\t<BOT>\t<ISO-8601 timestamp with offset>\t<agent hint or empty>[\t<turn id>]
+    <id>\t<BOT>\t<issue time, YYYY-MM-DD_HH:MM:SS, US/New York; older rows ISO-8601 with offset>\t<agent hint or empty>[\t<turn id>]
 
 The optional 5th column (<turn id>, via --turn or REF_TURN_ID) binds a Ref to a
 specific turn (matching Better Paseo's turn-refs contract). Older 2-, 3-, and

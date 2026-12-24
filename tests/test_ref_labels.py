@@ -53,6 +53,21 @@ def test_ref_lookup_prints_bot_time_and_agent(tmp_path):
     assert run(["ref", "lookup", "2"], e).stdout.splitlines()[1] == "bot: ADE"
 
 
+def test_ref_lookup_accepts_a_stamped_query_and_pins_the_stamp_format(tmp_path):
+    import re
+
+    d = tmp_path / "refs"
+    e = env_with(d)
+    r1 = run(["ref", "ADE"], e)
+    stamped = r1.stdout.strip()
+    assert re.fullmatch(r"Ref: ADE-[0-9a-z]+ \d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2}", stamped), stamped
+    r = run(["ref", "lookup", stamped], e)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[0] == "Ref: ADE-1"
+    lines = (d / "issued.log").read_text().splitlines()
+    assert re.fullmatch(r"1\tADE\t\d{4}-\d{2}-\d{2}_\d{2}:\d{2}:\d{2}\ttest-agent", lines[0]), lines[0]
+
+
 def test_ref_lookup_exit_1_when_never_issued_or_wrong_bot(tmp_path):
     d = tmp_path / "refs"
     e = env_with(d)

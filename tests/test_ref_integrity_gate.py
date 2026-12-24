@@ -939,6 +939,39 @@ def test_standalone_reserves_one_ref_until_a_stop_consumes_it(tmp_path):
     assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")).startswith("Ref: CLAUDE-2 ")
 
 
+def test_reuse_across_stamp_spellings_blocks(tmp_path):
+    """BLOCK fix: one issued id is one Ref whether the post spells it stamped or bare."""
+    e = Env(tmp_path)
+    stamped = e.issue()  # Ref: CLAUDE-1 <stamp>
+    ident = stamped.split()[1].rsplit("-", 1)[1]
+    bare = f"Ref: CLAUDE-{ident}"
+    first = e.transcript(f"Earlier post\n{stamped}")
+    out = e.run(f"{LONG}\n{bare}", first, session="s-bare-after-stamped")
+    assert blocked(out) and e.decisions()[-1]["ref_kind"] == "reused"
+
+    second = e.transcript(f"Earlier post\n{bare}", name="t2.jsonl")
+    out2 = e.run(f"{LONG}\n{stamped}", second, session="s-stamped-after-bare")
+    assert blocked(out2) and e.decisions()[-1]["ref_kind"] == "reused"
+
+    forged = f"Ref: CLAUDE-{ident} 2020-01-01_00:00:00"
+    third = e.transcript(f"Earlier post\n{stamped}", name="t3.jsonl")
+    out3 = e.run(f"{LONG}\n{forged}", third, session="s-forged-stamp")
+    assert blocked(out3) and e.decisions()[-1]["ref_kind"] == "reused"
+
+
+def test_reserved_ref_consumed_by_bare_form(tmp_path):
+    e = Env(tmp_path)
+    e.env.pop("PASEO_AGENT_ID")
+    reserved = preminted_ref(e.run(hook_event_name="UserPromptSubmit"))
+    ident = reserved.split()[1].rsplit("-", 1)[1]
+    bare = f"Ref: CLAUDE-{ident}"
+    reply = f"{LONG}\n{bare}"
+    assert e.run(reply, e.transcript(reply)) is None
+    assert e.decisions()[-1]["outcome"] == "allowed-valid"
+    assert not (e.state / "s1.reserved-ref").exists()  # bare spelling consumed the stamped slot
+    assert preminted_ref(e.run(hook_event_name="UserPromptSubmit")).startswith("Ref: CLAUDE-2 ")
+
+
 def test_reuse_found_in_transcript_retires_an_already_used_reservation(tmp_path):
     e = Env(tmp_path)
     first = preminted_ref(e.run(hook_event_name="UserPromptSubmit"))
