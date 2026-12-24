@@ -115,6 +115,7 @@ xAI subscription work uses Paseo's native `grok` ACP provider.
 
 C10. `github` and `realtime-web` are kinds with no pool since copilot (2026-11-06) and the grok CLI (2026-11-07)
 retired: `plan` leaves them queued.
+C11. **Explicit model consults (operator, 2026-12-24): run them through Pi, not hand-rolled provider-API calls.** When the operator asks for an opinion from a named model ("opus consult", second opinion, advisor): dispatch a one-shot Pi session (`paseo run` / Agent-tool with the model's usual pool per the tiers above, e.g. the `claude` pool for Opus) carrying the consult brief, or answer from an in-harness sub-agent. Never curl/urllib a vendor API directly for a consult: Pi owns param-shape drift (its providers already handle per-model thinking/effort shapes that raw API bodies get wrong), the quota draw is visible to `aiuse`/the session guard, and the transcript is durable. Direct API calls stay reserved for tooling that exists to use them (readers with closed-schema validation, metered scripts).
 
 ## D. Routing, the frontier allowance and quota
 
