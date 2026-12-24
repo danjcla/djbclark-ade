@@ -103,7 +103,7 @@ test("hook passes non-writer creations through without calling aiuse", async () 
   });
   const plain = { request: { config: { provider: "pi/pi-model", title: "Lead djbclark-ade" }, metadata: {} } };
   const out = await s.hooks["agent.create.before"](plain);
-  assert.equal(out, plain);
+  assert.equal(out, plain.request); // the hook returns the request object, not the wrapper
   assert.equal(calls, 0);
 });
 
@@ -119,7 +119,7 @@ test("hook allows a writer when the pool is healthy, and returns the payload unc
   });
   const payload = { request: writer() };
   const out = await s.hooks["agent.create.before"](payload);
-  assert.equal(out, payload);
+  assert.equal(out, payload.request);
   assert.equal(calls, 1);
 });
 
@@ -157,6 +157,6 @@ test("hook refuses a writer with no provider, and ADE_BATON_QUOTA_GATE=off disab
   const off = fakeServer();
   registerAdeBatonQuotaGate(off, { runAiuse: async () => { throw new Error("should not run"); }, env: { ADE_BATON_QUOTA_GATE: "off" } });
   const payload = { request: writer() };
-  assert.equal(await off.hooks["agent.create.before"](payload), payload);
+  assert.equal(await off.hooks["agent.create.before"](payload), payload.request);
   assert.equal(calls, 0);
 });
