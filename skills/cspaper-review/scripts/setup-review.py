@@ -96,6 +96,15 @@ _STRIP_CTRL_RE = re.compile(
 )
 _WS_COLLAPSE_RE = re.compile(r"[\r\n\t]+")
 _LINE_SEP_RE = re.compile(r"\r\n|\r|\n|\\r\\n|\\r|\\n")
+_ENC_DELIM_LB = (
+    r"(?<=[0-9a-fA-F])(?:"
+    r"(?<=%0d%0a)|(?<=%0a)|(?<=%0d)|(?<=%250d%250a)|(?<=%250a)|(?<=%250d)"
+    r"|(?<=%20)|(?<=%2520)|(?<=%22)|(?<=%2522)|(?<=%27)|(?<=%2527)"
+    r"|(?<=%26)|(?<=%2526)|(?<=%3f)|(?<=%253f)|(?<=%3b)|(?<=%253b)"
+    r"|(?<=%2c)|(?<=%252c)|(?<=%3d)|(?<=%253d)|(?<=%3a)|(?<=%253a)"
+    r"|(?<=%2f)|(?<=%252f)|(?<=%28)|(?<=%2528)|(?<=%5b)|(?<=%255b)|(?<=%7b)|(?<=%257b)"
+    r")"
+)
 
 _PEM_BEGIN_RE = re.compile(
     _join(
@@ -125,6 +134,28 @@ _PPK_KEY_LINE_RE = re.compile(
 _PPK_PRIV_LINES_RE = re.compile(_join(r"(?i)^[ \t]*private-", r"lines[ \t]*:[ \t]*(\d+)[ \t]*$"))
 _PPK_PUB_LINES_RE = re.compile(_join(r"(?i)^[ \t]*public-", r"lines[ \t]*:[ \t]*(\d+)[ \t]*$"))
 _PPK_PRIV_MAC_RE = re.compile(_join(r"(?i)^[ \t]*private-", r"(?:mac|hash)[ \t]*:[ \t]*(.*)$"))
+_PPK_HEX_LINE_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+_PPK_PRIV_MAC_INLINE_RE = re.compile(
+    _join(
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))(private[-_](?:m",
+        r"ac|ha",
+        r"sh))",
+        r"((?:[\"']|\\\"|\\\\\"|%22|%2522|%27|%2527)?[ \t]*(?::|=|%3a|%253a|%3d|%253d)"
+        r"(?:[ \t]|%20|%2520)*(?:[\"']|\\\"|\\\\\"|%22|%2522|%27|%2527)?)",
+        r"([A-Za-z0-9+/=_-]+)",
+    )
+)
+_PPK_PRIV_MAC_SP_HEX_RE = re.compile(
+    _join(
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))(private[-_](?:m",
+        r"ac|ha",
+        r"sh))((?:[ \t]|%20|%2520)+)([0-9a-f]{16,})(?![0-9a-f])",
+    )
+)
 _PPK_ENC_RE = re.compile(_join(r"(?i)^[ \t]*encryp", r"tion[ \t]*:[ \t]*(?:none|aes256-cbc)[ \t]*$"))
 _PPK_KDF_RE = re.compile(_join(r"(?i)^[ \t]*key-", r"derivation[ \t]*:[ \t]*argon2"))
 _PPK_B64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]{16,}$")
@@ -136,13 +167,23 @@ _PPK_FAST_MARKERS = (
     _join("private-", "lines"),
     _join("private-", "mac"),
     _join("private-", "hash"),
+    _join("private_", "mac"),
+    _join("private_", "hash"),
     _join("public-", "lines"),
     _join("key-", "derivation"),
+)
+_PPK_MAC_INLINE_MARKERS = (
+    _join("private-", "mac"),
+    _join("private-", "hash"),
+    _join("private_", "mac"),
+    _join("private_", "hash"),
 )
 
 _SENSITIVE_HDR_COLON_RE = re.compile(
     _join(
-        r"(?i)(?:(?<=^)|(?<=[\r\n])|(?<=%0d%0a)|(?<=%0a)|(?<=%0d)|(?<=\\r\\n)|(?<=\\n)|(?<=\\r)|(?<![A-Za-z0-9_-]))",
+        r"(?i)(?:(?<=^)|(?<=[\r\n])|",
+        _ENC_DELIM_LB,
+        r"|(?<=\\r\\n)|(?<=\\n)|(?<=\\r)|(?<![A-Za-z0-9_%-]))",
         r"(",
         r"authori",
         r"zation|",
@@ -174,24 +215,28 @@ _SENSITIVE_HDR_COLON_RE = re.compile(
         r"ture|to",
         r"ken)",
         r")",
-        r"([ \t]*:(?:[ \t]|%20)*)",
-        r"((?:[A-Za-z0-9_-]+(?:[ \t]|%20)+)?(?:\[\[REDACTED\]\]|\[REDACTED\])(?:(?:@|%40|%2540|/|%2f|%252f)[^\s\"'&,;\]]*)*"
-        r"|(?:\[\[REDACTED\]\]|\[REDACTED\]|\[(?!REDACTED\])|[^\r\n\"'&,;\[\]]+)*?(?=\r|\n|%0[da]|\\[rn]|\]|$))",
+        r"([ \t]*(?::|%3a|%253a)(?:[ \t]|%20|%2520)*)",
+        r"((?:[A-Za-z0-9_-]+(?:[ \t]|%20|%2520)+)?(?:\[\[REDACTED\]\]|\[REDACTED\])(?:(?:@|%40|%2540|/|%2f|%252f)[^\s\"'&,;\]]*)*"
+        r"|(?:\[\[REDACTED\]\]|\[REDACTED\]|\[(?!REDACTED\])|%(?!0[da]|250[da]|26|2526|22|2522|27|2527|3b|253b|2c|252c)|\\(?![rn])|[^\r\n\"'&,;\[\]%\\]+)+)",
     )
 )
 
 _COOKIE_HDR_RE = re.compile(
     _join(
-        r"(?i)(?:(?<=^)|(?<=[\r\n])|(?<=%0d%0a)|(?<=%0a)|(?<=%0d)|(?<=\\r\\n)|(?<=\\n)|(?<=\\r)|(?<![A-Za-z0-9_-]))",
+        r"(?i)(?:(?<=^)|(?<=[\r\n])|",
+        _ENC_DELIM_LB,
+        r"|(?<=\\r\\n)|(?<=\\n)|(?<=\\r)|(?<![A-Za-z0-9_%-]))",
         r"((?:set-)?coo",
-        r"kie)([ \t]*:(?:[ \t]|%20)*)",
-        r"((?:\[\[REDACTED\]\]|\[REDACTED\]|\"[^\"\r\n]*\"|'[^'\r\n]*'|%(?!0[da])|\\(?![rn])|\[(?!REDACTED\])|[^\r\n\"'\\%\[\]]+)+)",
+        r"kie)([ \t]*(?::|%3a|%253a)(?:[ \t]|%20|%2520)*)",
+        r"((?:\[\[REDACTED\]\]|\[REDACTED\]|\"[^\"\r\n]*\"|'[^'\r\n]*'|%(?!0[da]|250[da]|26|2526)|\\(?![rn])|\[(?!REDACTED\])|[^\r\n\"'\\%\[\]]+)+)",
     )
 )
 
 _HDR_NO_COLON_RE = re.compile(
     _join(
-        r"(?i)(?<![A-Za-z0-9_-])(",
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))(",
         r"x-auth-",
         r"token|",
         r"x-api-",
@@ -217,21 +262,23 @@ _HDR_NO_COLON_RE = re.compile(
         r"ey)?|signa",
         r"ture|to",
         r"ken)",
-        r")((?:[ \t]|%20)+)",
-        r"((?:\[REDACTED\]|\[(?!REDACTED\])|[^\s\r\n\"'&,;\[\]]+)+)",
+        r")((?:[ \t]|%20|%2520)+)",
+        r"((?:\[REDACTED\]|\[(?!REDACTED\])|%(?!0[da]|250[da]|20|2520|26|2526|22|2522|27|2527|3b|253b|2c|252c)|[^\s\r\n\"'&,;\[\]%]+)+)",
     )
 )
 
 _AUTH_SCHEME_NO_COLON_RE = re.compile(
     _join(
-        r"(?i)(?<![A-Za-z0-9_-])((?:proxy-)?authori",
-        r"zation(?:[ \t]|%20)+",
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))((?:proxy-)?authori",
+        r"zation(?:[ \t]|%20|%2520)+",
         r"(?:bea",
         r"rer|ba",
         r"sic|di",
         r"gest|to",
-        r"ken|aws4-hmac-sha256|bot|ssws|apikey)(?:[ \t]|%20)+)",
-        r"((?:\[\[REDACTED\]\]|\[REDACTED\]|\[(?!REDACTED\])|[^\r\n\"'&,;\[\]]+)+?)(?=\r|\n|%0[da]|\\[rn]|\]|$)",
+        r"ken|aws4-hmac-sha256|bot|ssws|apikey)(?:[ \t]|%20|%2520)+)",
+        r"((?:\[\[REDACTED\]\]|\[REDACTED\]|\[(?!REDACTED\])|%(?!0[da]|250[da]|26|2526|22|2522|27|2527|3b|253b|2c|252c)|\\(?![rn])|[^\r\n\"'&,;\[\]%\\]+)+)",
     )
 )
 
@@ -248,25 +295,35 @@ _DIGEST_PARAM = _join(
     r"p|algo",
     r"rithm)",
 )
-_DIGEST_KV = r'[A-Za-z_-]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|[^,\s\r\n\]"]+)'
+_DIGEST_KV = (
+    r'[A-Za-z_-]+(?:[ \t]|%20|%2520)*(?:=|%3d|%253d)(?:[ \t]|%20|%2520)*'
+    r'(?:"[^"\r\n]*"'
+    r"|%22(?:%(?!22)|[^%\r\n])*%22"
+    r"|%2522(?:%(?!2522)|[^%\r\n])*%2522"
+    r"|(?:%(?!20|2520|2c|252c|22|2522|0[da]|250[da]|26|2526)|[^,\s\r\n\]\"%])+)"
+)
 _DIGEST_STANDALONE_RE = re.compile(
     _join(
-        r"(?i)(?<![A-Za-z0-9_-])(di",
-        r"gest[ \t]+)(?=",
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))(di",
+        r"gest(?:[ \t]|%20|%2520)+)(?=",
         _DIGEST_PARAM,
-        r"[ \t]*=)",
+        r"(?:[ \t]|%20|%2520)*(?:=|%3d|%253d))",
         _DIGEST_KV,
-        r"(?:(?:[ \t]*,[ \t]*|[ \t]+)",
+        r"(?:(?:(?:[ \t]|%20|%2520)*(?:,|%2c|%252c)(?:[ \t]|%20|%2520)*|(?:[ \t]|%20|%2520)+)",
         _DIGEST_KV,
         r")*",
     )
 )
 _DIGEST_DBL_BRACKET_RE = re.compile(
     _join(
-        r"(?i)(?<![A-Za-z0-9_-])(di",
-        r"gest[ \t]+)(?:\[\[REDACTED\]\]|\[REDACTED\])(?:[ \t]+(",
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))(di",
+        r"gest(?:[ \t]|%20|%2520)+)(?:\[\[REDACTED\]\]|\[REDACTED\])(?:(?:[ \t]|%20|%2520)+(",
         _DIGEST_KV,
-        r"(?:(?:[ \t]*,[ \t]*|[ \t]+)",
+        r"(?:(?:(?:[ \t]|%20|%2520)*(?:,|%2c|%252c)(?:[ \t]|%20|%2520)*|(?:[ \t]|%20|%2520)+)",
         _DIGEST_KV,
         r")*|[^\s\r\n\"'&,;\]]+))?",
     )
@@ -291,7 +348,7 @@ _HDR_STOP_WORDS = frozenset(
 
 _QUERY_SECRET_RE = re.compile(
     _join(
-        r"(?i)((?:[?&;#]|%26|%3f)(?:",
+        r"(?i)((?:[?&;#]|%26|%2526|%3f|%253f|%3b|%253b)(?:",
         r"access_to",
         r"ken|refresh_to",
         r"ken|id_to",
@@ -333,9 +390,9 @@ _QUERY_SECRET_RE = re.compile(
         r"ey)?|signa",
         r"ture|to",
         r"ken)",
-        r")(?:=|%3d))",
-        r"((?:\[REDACTED\]|\[(?!REDACTED\])|[^&#\s\"'<>\[\]]+)+?)",
-        r"(?=\.(?:\s|$)|[&#\s\"'<>\]]|%26|$)",
+        r")(?:=|%3d|%253d))",
+        r"((?:\[REDACTED\]|\[(?!REDACTED\])|%(?!0[da]|250[da]|20|2520|26|2526|22|2522|27|2527|3b|253b|2c|252c)|[^&#\s\"'<>\[\]%]+)+?)",
+        r"(?=\.(?:\s|$|%20|%2520)|[&#\s\"'<>\]]|%26|%2526|%20|%2520|%0[da]|%250[da]|%22|%2522|%27|%2527|%3b|%253b|%2c|%252c|$)",
     )
 )
 
@@ -552,6 +609,8 @@ _SENSITIVE_SUFFIX_PAIRS = frozenset(
         (_join("appli", "cation"), "key"),
         (_join("sec", "ret"), "key"),
         ("private", "key"),
+        ("private", _join("m", "ac")),
+        ("private", _join("ha", "sh")),
         ("signing", "key"),
         ("master", "key"),
         ("encryption", "key"),
@@ -680,9 +739,28 @@ _YAML_SENSITIVE_COLON_RE = re.compile(
         r"mer|signa",
         r"ture|to",
         r"ken|appli",
-        r"cation)",
+        r"cation)|private[_-]?(?:m",
+        r"ac|ha",
+        r"sh)",
         r")\1([ \t]*:[ \t]*)",
         r"((?:\[REDACTED\]|\[(?!REDACTED\])|[^\"',;\}\]\[\r\n])(?:\[REDACTED\]|\[(?!REDACTED\])|[^,;\}\]\[\r\n]+)*?(?=[ \t]+#|$|[,;}\]\r\n]))",
+    )
+)
+_PCT_KV_VAL = (
+    r"(?:\[REDACTED\]|\[(?!REDACTED\])|"
+    r"%(?!0[da]|250[da]|20|2520|26|2526|22|2522|27|2527|3b|253b|2c|252c|29|2529|5d|255d|7d|257d)|"
+    r"[^\s\"'&,;)\]}\[\]%])+"
+)
+_PCT_KV_RE = re.compile(
+    _join(
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_.%-]))",
+        r"([A-Za-z0-9_.-]{1,80})",
+        r"((?:%22|%2522|%27|%2527|[\"'])?(?:%3d|%253d|%3a|%253a)(?:%20|%2520|[ \t])*(?:%22|%2522|%27|%2527|[\"'])?)",
+        r"(",
+        _PCT_KV_VAL,
+        r")",
     )
 )
 
@@ -828,10 +906,47 @@ _SMUG_SP_STOP_WORDS = (
 _SMUG_STOP_CHARS = frozenset(" \t\r\n\"'&,;)]}<>")
 _SMUG_INLINE_KV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^=]")
 _RED_ANCHOR_EQ_RE = re.compile(
-    r"(?i)(?:(?<![A-Za-z0-9_.-])|(?<=%3f)|(?<=%26))([A-Za-z0-9_.-]{1,80})(?:[ \t]*=[ \t]*|%3d)$"
+    _join(
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_.%-]))([A-Za-z0-9_.-]{1,80})(?:[ \t]*=[ \t]*|(?:%3d|%253d)(?:[ \t]|%20|%2520)*)$",
+    )
 )
-_RED_ANCHOR_COLON_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,80})[ \t]*:[ \t]*$")
+_RED_ANCHOR_COLON_RE = re.compile(
+    _join(
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_.%-]))([A-Za-z0-9_.-]{1,80})(?:[ \t]*:[ \t]*|(?:%3a|%253a)(?:[ \t]|%20|%2520)*)$",
+    )
+)
 _RED_ANCHOR_WORD_RE = re.compile(
+    _join(
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))(?:",
+        r"bea",
+        r"rer(?:[ \t]|%20|%2520)+|",
+        r"--(?:oauth2-bea",
+        r"rer|bea",
+        r"rer|api-k",
+        r"ey|apik",
+        r"ey|auth-to",
+        r"ken|access-to",
+        r"ken|refresh-to",
+        r"ken|id-to",
+        r"ken|client-sec",
+        r"ret|secret-k",
+        r"ey|pass",
+        r"word|pass",
+        r"wd|sec",
+        r"ret|to",
+        r"ken)(?:[ \t]*(?:=|%3d|%253d)(?:[ \t]|%20|%2520)*|(?:[ \t]|%20|%2520)+)",
+        r")$",
+    )
+)
+_RED_ANCHOR_EQ_RAW_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,80})[ \t]*=[ \t]*$")
+_RED_ANCHOR_COLON_RAW_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,80})[ \t]*:[ \t]*$")
+_RED_ANCHOR_WORD_RAW_RE = re.compile(
     _join(
         r"(?i)(?<![A-Za-z0-9_-])(?:",
         r"bea",
@@ -856,28 +971,38 @@ _RED_ANCHOR_WORD_RE = re.compile(
 )
 _PROSE_BEARER_RE = re.compile(
     _join(
-        r"(?i)(?<![A-Za-z0-9_-])(bea",
-        r"rer(?:[ \t]+to",
-        r"ken)?(?:[ \t]*[:=])?[ \t]+)([\"']?)((?:\[REDACTED\]|\[(?!REDACTED\])|[^\s\"',;)\]\[]+)+)\2",
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))(bea",
+        r"rer(?:(?:[ \t]|%20|%2520)+to",
+        r"ken)?(?:[ \t]*(?::|=|%3a|%253a|%3d|%253d))?(?:[ \t]|%20|%2520)+)",
+        r"(\"|'|%22|%2522|%27|%2527|)((?:\[REDACTED\]|\[(?!REDACTED\])|"
+        r"%(?!0[da]|250[da]|20|2520|26|2526|22|2522|27|2527|3b|253b|2c|252c|29|2529|5d|255d)|"
+        r"[^\s\"',;)\[\]%]+)+)\2",
     )
 )
 _PROSE_TOK_RE = re.compile(
     _join(
-        r"(?i)(?<![A-Za-z0-9_-])((?:",
-        r"access[ \t]+to",
-        r"ken|refresh[ \t]+to",
-        r"ken|auth[ \t]+to",
-        r"ken|api[ \t]*k",
-        r"ey|api[ \t]*to",
-        r"ken|client[ \t]*sec",
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))((?:",
+        r"access(?:[ \t]|%20|%2520)+to",
+        r"ken|refresh(?:[ \t]|%20|%2520)+to",
+        r"ken|auth(?:[ \t]|%20|%2520)+to",
+        r"ken|api(?:[ \t]|%20|%2520)*k",
+        r"ey|api(?:[ \t]|%20|%2520)*to",
+        r"ken|client(?:[ \t]|%20|%2520)*sec",
         r"ret|sec",
-        r"ret[ \t]*k",
+        r"ret(?:[ \t]|%20|%2520)*k",
         r"ey|to",
         r"ken|sec",
         r"ret|pass",
         r"word|pass",
         r"phrase",
-        r")(?:([ \t]+(?:is|was|equals))[ \t]+|[ \t]+))([\"']?)((?:\[REDACTED\]|\[(?!REDACTED\])|[^\s\"',;)\]\[]+)+)\3",
+        r")(?:((?:[ \t]|%20|%2520)+(?:is|was|equals))(?:[ \t]|%20|%2520)+|(?:[ \t]|%20|%2520)+))",
+        r"(\"|'|%22|%2522|%27|%2527|)((?:\[REDACTED\]|\[(?!REDACTED\])|"
+        r"%(?!0[da]|250[da]|20|2520|26|2526|22|2522|27|2527|3b|253b|2c|252c|29|2529|5d|255d)|"
+        r"[^\s\"',;)\[\]%]+)+)\3",
     )
 )
 
@@ -942,6 +1067,7 @@ _KV_FAST_MARKERS = (
     _join("be", "ar"),
     _join("au", "th"),
     "ovh",
+    _join("priv", "ate"),
 )
 _PROSE_FAST_MARKERS = (
     _join("be", "ar"),
@@ -1155,6 +1281,7 @@ def _redact_ppk_blocks(text: str) -> str:
         return text
     has_hdr = _PPK_FAST_MARKERS[0] in low
     has_priv = _join("private-", "lines") in low or _join("private-", "mac") in low or _join("private-", "hash") in low
+    has_mac_inline = any(m in low for m in _PPK_MAC_INLINE_MARKERS)
     has_kdf = _join("key-", "derivation") in low
     has_pub = _join("public-", "lines") in low
     # Single reverse pass with cheap guards so 50k headerless probes stay well under 50ms.
@@ -1220,6 +1347,14 @@ def _redact_ppk_blocks(text: str) -> str:
             if bt_start < idx:
                 trim_count = idx - bt_start
                 del out[-trim_count:]
+            if not mm.group(1).strip() and idx + 1 < n:
+                nxt_body, nxt_tail = _strip_ppk_json_tail(lines[idx + 1][0])
+                if _PPK_HEX_LINE_RE.match(nxt_body.strip()):
+                    out.append(_REDACT + nxt_tail + lines[idx + 1][1])
+                    emitted_lines = idx + 2
+                    idx += 2
+                    changed = True
+                    continue
             out.append(_REDACT + tail + sep)
             emitted_lines = idx + 1
             idx += 1
@@ -1242,14 +1377,48 @@ def _redact_ppk_blocks(text: str) -> str:
             idx = end_idx
             changed = True
             continue
+        if has_mac_inline:
+            new_body = _PPK_PRIV_MAC_INLINE_RE.sub(_sub_ppk_mac_inline, body)
+            new_body = _PPK_PRIV_MAC_SP_HEX_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACT}", new_body)
+            if new_body != body:
+                out.append(new_body + tail + sep)
+                idx += 1
+                changed = True
+                continue
         out.append(raw_body + sep)
         idx += 1
     return "".join(out) if changed else text
 
 
+def _sub_ppk_mac_inline(match: re.Match[str]) -> str:
+    key, sep, val = match.groups()
+    if not val or _is_already_redacted(val) or val.lower() in _HDR_STOP_WORDS:
+        return match.group(0)
+    return f"{key}{sep}{_REDACT}"
+
+
+def _sub_pct_kv(match: re.Match[str]) -> str:
+    key, sep, val = match.groups()
+    if not _is_sensitive_key(key) or not val or _is_already_redacted(val):
+        return match.group(0)
+    low_val = val.lower()
+    if low_val in ("true", "false", "null", "none", "~"):
+        return match.group(0)
+    low_sep = sep.lower()
+    if ("%3a" in low_sep or "%253a" in low_sep) and low_val in _HDR_STOP_WORDS:
+        return match.group(0)
+    trail = ""
+    if len(val) > 1 and val.endswith("."):
+        end_pos = match.end()
+        rest = match.string[end_pos:]
+        if not rest or rest[0] in " \t\r\n" or rest.lower().startswith(("%20", "%2520")):
+            trail = "."
+    return f"{key}{sep}{_REDACT}{trail}"
+
+
 def _starts_redacted(val: str) -> bool:
     s = val.lstrip(" \t")
-    return s == _REDACT or s.startswith((_REDACT + " ", _REDACT + "\t", _REDACT + "%20"))
+    return s == _REDACT or s.startswith((_REDACT + " ", _REDACT + "\t", _REDACT + "%20", _REDACT + "%2520"))
 
 
 def _sub_hdr_colon(match: re.Match[str]) -> str:
@@ -1258,10 +1427,10 @@ def _sub_hdr_colon(match: re.Match[str]) -> str:
         return match.group(0)
     low_name = name.lower()
     if low_name.endswith(_join("authori", "zation")):
-        parts = re.match(r"^([A-Za-z0-9_-]+(?:[ \t]|%20)+)(.+)$", val)
+        parts = re.match(r"^([A-Za-z0-9_-]+(?:[ \t]|%20|%2520)+)(.+)$", val)
         if parts is not None:
             scheme_part, rest = parts.group(1), parts.group(2)
-            scheme_word = re.sub(r"(?:[ \t]|%20)+$", "", scheme_part).lower()
+            scheme_word = re.sub(r"(?:[ \t]|%20|%2520)+$", "", scheme_part).lower()
             if scheme_word in (
                 _join("bea", "rer"),
                 _join("ba", "sic"),
@@ -1283,12 +1452,16 @@ def _sub_hdr_colon(match: re.Match[str]) -> str:
             return match.group(0)
         return f"{name}{sep}{_REDACT}"
     if val.startswith(_REDACT):
-        nxt_hdr = re.match(r"^(\[REDACTED\])((?:[ \t]|%20)+[A-Za-z][A-Za-z0-9_-]*[ \t]*:.*)$", val)
+        nxt_hdr = re.match(
+            r"^(\[REDACTED\])((?:[ \t]|%20|%2520)+[A-Za-z][A-Za-z0-9_-]*[ \t]*(?::|%3a|%253a).*)$",
+            val,
+            re.IGNORECASE,
+        )
         if nxt_hdr is not None:
             return f"{name}{sep}{nxt_hdr.group(1)}{nxt_hdr.group(2)}"
     stripped_val = val.strip()
-    if " " in stripped_val or "\t" in stripped_val or "%20" in stripped_val:
-        first_word = re.split(r"[ \t]|%20", stripped_val, maxsplit=1)[0].lower()
+    if " " in stripped_val or "\t" in stripped_val or "%20" in stripped_val.lower() or "%2520" in stripped_val.lower():
+        first_word = re.split(r"(?i)[ \t]|%20|%2520", stripped_val, maxsplit=1)[0].lower()
     else:
         first_word = stripped_val.lower()
     if first_word in _HDR_STOP_WORDS:
@@ -1984,7 +2157,22 @@ def _redact_bare_userinfo(text: str) -> str:
         start = scan_right
         while start > floor and text[start - 1] not in stop and text[start - 1] != "/":
             start -= 1
-        if start == last_at and _try_redacted_before(low, start, floor) != -1:
+        if start == last_at and (red_start := _try_redacted_before(low, start, floor)) != -1:
+            if has_any_colon and has_dbl_slash:
+                sl_left, saw_sl = _scan_slash_and_sp_left(low, red_start, floor, has_pct_slash)
+                if saw_sl and red_start - sl_left >= 2 and text[sl_left : sl_left + 2] == "//":
+                    seg_start = sl_left
+                    while seg_start > floor and text[seg_start - 1] not in stop and text[seg_start - 1] != "/":
+                        seg_start -= 1
+                    seg_low = low[seg_start:sl_left]
+                    if (
+                        seg_start < sl_left
+                        and _has_colon_marker(seg_low)
+                        and not seg_low.endswith(":")
+                        and not seg_low.startswith(("mailto:", "email:"))
+                        and seg_low != _REDACT_LOW
+                    ):
+                        replacements.append((seg_start, last_at))
             floor = after_at
             pos = floor
             continue
@@ -2037,6 +2225,71 @@ def _redact_bare_userinfo(text: str) -> str:
                             or text[sl_left - 1] == "="
                         ):
                             should_redact = True
+                        elif has_any_colon:
+                            # Walk up to 8 slash segments left for bare `u:<S>/x@host` (slash_only_pw_bare_colon2).
+                            cur = sl_left
+                            for _ in range(8):
+                                if cur <= floor:
+                                    break
+                                seg_end = cur
+                                seg_start = cur
+                                while seg_start > floor and text[seg_start - 1] not in stop and text[seg_start - 1] != "/":
+                                    if has_pct_slash and low[seg_start - 1] == "f" and (
+                                        (seg_start - 3 >= floor and low.startswith("%2f", seg_start - 3))
+                                        or (seg_start - 5 >= floor and low.startswith("%252f", seg_start - 5))
+                                    ):
+                                        break
+                                    seg_start -= 1
+                                if seg_start == seg_end:
+                                    break
+                                seg_low = low[seg_start:seg_end]
+                                if _has_colon_marker(seg_low):
+                                    is_scheme_prefix = _is_scheme_prefix_at(low, seg_start, 0, has_pct_slash)
+                                    is_host_port = False
+                                    if is_scheme_prefix and ":" in seg_low:
+                                        host_p, port_p = seg_low.rsplit(":", 1)
+                                        if port_p.isdigit() and ("." in host_p or host_p == "localhost"):
+                                            is_host_port = True
+                                    if not is_host_port and not seg_low.startswith(("mailto:", "email:")):
+                                        if seg_low != _REDACT_LOW:
+                                            start = seg_start
+                                            should_redact = True
+                                    break
+                                # Check spaced colon form `u: <S>/x@host`.
+                                gap_left = seg_start
+                                while (
+                                    gap_left > floor
+                                    and low[gap_left - 1] in " \t"
+                                    and (seg_start - gap_left) < _MAX_SP_AT_GAP
+                                ):
+                                    gap_left -= 1
+                                if gap_left < seg_start and gap_left > floor and low[gap_left - 1] == ":":
+                                    col_left = gap_left
+                                    while col_left > floor and low[col_left - 1] == ":":
+                                        col_left -= 1
+                                    while (
+                                        col_left > floor
+                                        and low[col_left - 1] in " \t"
+                                        and (gap_left - col_left) < _MAX_SP_AT_GAP
+                                    ):
+                                        col_left -= 1
+                                    u_start = col_left
+                                    while u_start > floor and text[u_start - 1] not in stop and text[u_start - 1] != "/":
+                                        u_start -= 1
+                                    if (
+                                        u_start < col_left
+                                        and low[u_start:col_left] not in _SMUG_SP_STOP_WORDS
+                                        and low[u_start:col_left] != _REDACT_LOW
+                                        and not low.startswith(("mailto:", "email:"), u_start)
+                                        and not (col_left == gap_left - 1 and text.startswith("://", col_left))
+                                    ):
+                                        start = u_start
+                                        should_redact = True
+                                    break
+                                next_sl, saw_next_sl = _scan_slash_and_sp_left(low, seg_start, floor, has_pct_slash)
+                                if not saw_next_sl or _is_scheme_prefix_at(low, seg_start, 0, has_pct_slash):
+                                    break
+                                cur = next_sl
                 if should_redact:
                     replacements.append((start, last_at))
         floor = after_at
@@ -2181,6 +2434,9 @@ def _sub_yaml_colon(match: re.Match[str]) -> str:
         return match.group(0)
     if stripped.lower() in ("true", "false", "null", "none", "~"):
         return match.group(0)
+    if key.lower().replace("_", "-") in (_join("private-", "mac"), _join("private-", "hash")):
+        if stripped.split(None, 1)[0].lower() in _HDR_STOP_WORDS:
+            return match.group(0)
     if stripped.startswith(_REDACT):
         nxt_hdr = re.match(r"^(\[REDACTED\])((?:[ \t]|%20)+[A-Za-z][A-Za-z0-9_-]*[ \t]*:.*)$", stripped)
         if nxt_hdr is not None:
@@ -2269,11 +2525,15 @@ def _is_benign_smug_tok(tok: str) -> bool:
         return True
     if tok == _REDACT:
         return False
-    if tok.startswith("-") or tok.endswith(":"):
+    low_tok = tok.lower()
+    if tok.startswith("-") or tok.endswith(":") or low_tok.endswith(("%3a", "%253a")):
         return True
     if _SMUG_INLINE_KV_RE.match(tok) is not None:
         return True
-    low_tok = tok.lower()
+    if ("%3d" in low_tok or "%253d" in low_tok) and re.match(
+        r"(?i)^[A-Za-z_][A-Za-z0-9_.-]*(?:%3d|%253d)(?!$)", tok
+    ):
+        return True
     if low_tok.startswith(("http://", "https://")):
         return True
     stripped = low_tok.rstrip(".!?")
@@ -2281,20 +2541,44 @@ def _is_benign_smug_tok(tok: str) -> bool:
 
 
 def _redact_red_smug_sp(text: str) -> str:
-    """O(N) collapse of smuggled space/%20-separated tokens after anchored [REDACTED]."""
+    """O(N) collapse of smuggled space/%20/%2520-separated tokens after anchored [REDACTED]."""
     n = len(text)
     pos = text.find(_REDACT)
     if pos == -1:
         return text
     low = text.lower()
-    has_eq = "=" in text or "%3d" in low
-    has_co = ":" in text
+    has_eq = "=" in text or "%3d" in low or "%253d" in low
+    has_co = ":" in text or "%3a" in low or "%253a" in low
     has_dbl = "//" in text
     has_word = "--" in text or _join("bea", "rer") in low
     if not has_eq and not has_co and not has_dbl and not has_word:
         return text
     out: list[str] = []
     emit = 0
+    stop_pcts = (
+        "%20",
+        "%2520",
+        "%26",
+        "%2526",
+        "%3f",
+        "%253f",
+        "%0d",
+        "%0a",
+        "%250d",
+        "%250a",
+        "%3b",
+        "%253b",
+        "%2c",
+        "%252c",
+        "%22",
+        "%2522",
+        "%27",
+        "%2527",
+        "%29",
+        "%2529",
+        "%5d",
+        "%255d",
+    )
     while pos != -1 and pos < n:
         after = pos + _REDACT_LEN
         if after >= n or text[after] not in " \t%":
@@ -2306,6 +2590,8 @@ def _redact_red_smug_sp(text: str) -> str:
                 scan += 1
             elif text[scan] == "%" and low.startswith("%20", scan):
                 scan += 3
+            elif text[scan] == "%" and low.startswith("%2520", scan):
+                scan += 5
             else:
                 break
         if scan == after or scan >= n:
@@ -2322,23 +2608,29 @@ def _redact_red_smug_sp(text: str) -> str:
                 j -= 1
             if j >= 3 and text[j - 3 : j] == "//=":
                 anchored = True
-        if not anchored and tail_ch in "= \t:dD":
+        if not anchored and tail_ch in "= \t:dDaA0":
             win = text[max(0, pos - 96) : pos]
+            win_pct = "%" in win
+            eq_re = _RED_ANCHOR_EQ_RE if win_pct else _RED_ANCHOR_EQ_RAW_RE
+            co_re = _RED_ANCHOR_COLON_RE if win_pct else _RED_ANCHOR_COLON_RAW_RE
+            wd_re = _RED_ANCHOR_WORD_RE if win_pct else _RED_ANCHOR_WORD_RAW_RE
             if (
                 has_eq
-                and tail_ch in "= \tdD"
-                and (m_eq := _RED_ANCHOR_EQ_RE.search(win)) is not None
+                and tail_ch in "= \tdD0"
+                and ("=" in win or win_pct)
+                and (m_eq := eq_re.search(win)) is not None
                 and _is_sensitive_key(m_eq.group(1))
             ):
                 anchored = True
             elif (
                 has_co
-                and tail_ch in ": \t"
-                and (m_co := _RED_ANCHOR_COLON_RE.search(win)) is not None
+                and tail_ch in ": \taA0"
+                and (":" in win or win_pct)
+                and (m_co := co_re.search(win)) is not None
                 and _is_sensitive_key(m_co.group(1))
             ):
                 anchored = True
-            elif has_word and tail_ch in "= \t" and _RED_ANCHOR_WORD_RE.search(win) is not None:
+            elif has_word and tail_ch in "= \tdD0" and wd_re.search(win) is not None:
                 anchored = True
         if not anchored:
             pos = text.find(_REDACT, after)
@@ -2353,10 +2645,7 @@ def _redact_red_smug_sp(text: str) -> str:
                 tok_end = cur
                 while tok_end < n and text[tok_end] not in _SMUG_STOP_CHARS:
                     ch = text[tok_end]
-                    if ch == "%" and low.startswith(
-                        ("%20", "%26", "%3f", "%0d", "%0a", "%3b", "%2c", "%22", "%27", "%29", "%5d"),
-                        tok_end,
-                    ):
+                    if ch == "%" and low.startswith(stop_pcts, tok_end):
                         break
                     if ch == "\\" and tok_end + 1 < n and text[tok_end + 1] in "rn":
                         break
@@ -2373,6 +2662,8 @@ def _redact_red_smug_sp(text: str) -> str:
                     nxt += 1
                 elif text[nxt] == "%" and low.startswith("%20", nxt):
                     nxt += 3
+                elif text[nxt] == "%" and low.startswith("%2520", nxt):
+                    nxt += 5
                 else:
                     break
             if nxt == tok_end:
@@ -2483,24 +2774,24 @@ def sanitize_diagnostic(text: object, max_len: int | None = MAX_DIAGNOSTIC_LEN) 
         s = _redact_pem_blocks(s)
     s = _redact_ppk_blocks(s)
     low = s.lower()
+    if _join("di", "gest") in low:
+        s = _DIGEST_STANDALONE_RE.sub(_REDACT, s)
+        s = _DIGEST_DBL_BRACKET_RE.sub(_sub_digest_dbl_bracket, s)
+        low = s.lower()
     if any(m in low for m in _HDR_FAST_MARKERS):
-        if ":" in s:
+        if ":" in s or "%3a" in low or "%253a" in low:
             if _join("coo", "kie") in low:
                 s = _COOKIE_HDR_RE.sub(_sub_hdr_colon, s)
             s = _SENSITIVE_HDR_COLON_RE.sub(_sub_hdr_colon, s)
         s = _AUTH_SCHEME_NO_COLON_RE.sub(_sub_auth_no_colon, s)
         s = _HDR_NO_COLON_RE.sub(_sub_hdr_no_colon, s)
         low = s.lower()
-    if _join("di", "gest") in low:
-        s = _DIGEST_STANDALONE_RE.sub(_REDACT, s)
-        s = _DIGEST_DBL_BRACKET_RE.sub(_sub_digest_dbl_bracket, s)
-        low = s.lower()
     if "@" in s or "%40" in s or "%2540" in s:
         s = _redact_dbl_slash_userinfo(s)
         s = _redact_bare_userinfo(s)
         low = s.lower()
-    if "=" in s or "%3d" in low:
-        if any(m in low for m in ("?", "&", ";", "#", "%26", "%3f")):
+    if "=" in s or "%3d" in low or "%253d" in low:
+        if any(m in low for m in ("?", "&", ";", "#", "%26", "%2526", "%3f", "%253f", "%3b", "%253b")):
             s = _QUERY_SECRET_RE.sub(lambda m: m.group(1) + _REDACT, s)
             low = s.lower()
     if "MII" in s or "MIG" in s or "MIH" in s or "MC4CAQAw" in s:
@@ -2536,7 +2827,8 @@ def sanitize_diagnostic(text: object, max_len: int | None = MAX_DIAGNOSTIC_LEN) 
             low = s.lower()
     has_colon = ":" in s
     has_eq = "=" in s
-    if has_colon or has_eq:
+    has_pct_kv = "%3d" in low or "%253d" in low or "%3a" in low or "%253a" in low
+    if has_colon or has_eq or has_pct_kv:
         if any(m in low for m in _KV_FAST_MARKERS):
             prev = s
             if has_colon and '\\"' in s:
@@ -2549,14 +2841,16 @@ def sanitize_diagnostic(text: object, max_len: int | None = MAX_DIAGNOSTIC_LEN) 
                 s = _ENV_EQ_KV_RE.sub(_sub_env_eq_kv, s)
             if has_colon:
                 s = _YAML_SENSITIVE_COLON_RE.sub(_sub_yaml_colon, s)
+            if has_pct_kv:
+                s = _PCT_KV_RE.sub(_sub_pct_kv, s)
             if s is not prev:
                 low = s.lower()
-    if " " in s or "\t" in s:
+    if " " in s or "\t" in s or "%20" in low or "%2520" in low:
         if _join("bea", "rer") in low:
             s = _PROSE_BEARER_RE.sub(_sub_prose_bearer, s)
         if any(m in low for m in _PROSE_FAST_MARKERS[1:]):
             s = _PROSE_TOK_RE.sub(_sub_prose_tok, s)
-    if _REDACT in s and (" " in s or "\t" in s or "%20" in low):
+    if _REDACT in s and (" " in s or "\t" in s or "%20" in low or "%2520" in low):
         s = _redact_red_smug_sp(s)
     if "\r" in s or "\n" in s or "\t" in s:
         s = _WS_COLLAPSE_RE.sub(" ", s)
