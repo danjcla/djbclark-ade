@@ -96,6 +96,12 @@ CLI_TOOL = _join("cu", "rl ")
 CLI_U = _join("-", "u")
 DIGEST_WORD = _join("Di", "gest")
 BEARER_WORD = _join("Bea", "rer")
+CLI_BEARER_FLAG = _join("--oauth2-", "bearer")
+COOKIE_WORD = _join("Coo", "kie")
+SET_COOKIE_WORD = _join("Set-", COOKIE_WORD)
+SYNTH_ED25519 = _join("MC4", "CAQAw", "BQYDK2VwBCIEI", "AbCdEf01" * 5, "ABC")
+SYNTH_ED25519_SHORT = _join("MC4", "CAQAw", "AbCdEf01" * 4)
+SYNTH_ED25519_PAD = _join("MC4", "CAQAw", "BQYDK2VwBCIEI", "AbCdEf01" * 3, "==")
 
 
 def _write_evidence(path: Path, rows: list[dict]) -> None:
@@ -598,6 +604,60 @@ def test_sanitize_diagnostic_classes_and_idempotency():
         # deferred bracket collapse
         (_join("[[[", RED, "]]]"), [RED], [_join("[[", RED, "]]")]),
         (_join("items=[[", "RED", "ACTED], ok]"), [_join("items=[[", "RED", "ACTED], ok]")], []),
+        # eq_dbl_slash_red_red_sp (without @) and safe-tail preservation
+        (_join("x=//", RED, " ", RED, " ", FAKE_SECRET), [_join("x=//", RED)], [FAKE_SECRET]),
+        (_join("x=//", RED, " ", RED, " ", FAKE_SECRET, "/p"), [_join("x=//", RED)], [FAKE_SECRET]),
+        (_join("x=//", RED, " ", RED, " ", FAKE_SECRET, ". Next"), [_join("x=//", RED, ". Next")], [FAKE_SECRET]),
+        (_join("x=//=", RED, " ", RED, " ", FAKE_SECRET), [_join("x=//=", RED)], [FAKE_SECRET]),
+        (_join(SCH, RED, " ", RED, " ", FAKE_SECRET), [_join(SCH, RED)], [FAKE_SECRET]),
+        (_join("x=//[[[", RED, "]]] [[[", RED, "]]] ", FAKE_SECRET), [_join("x=//", RED)], [FAKE_SECRET]),
+        (_join(TOK_KEY, "=//", RED, " ", RED, " ", FAKE_SECRET), [_join(TOK_KEY, "=", RED)], [FAKE_SECRET]),
+        (_join("x=//", RED, RED, FAKE_SECRET), [_join("x=//", RED)], [FAKE_SECRET]),
+        (_join("x=//", RED, " ", RED, " ok"), [_join("x=//", RED, " ", RED, " ok")], []),
+        (_join(SCH, RED, " foo"), [_join(SCH, RED, " foo")], []),
+        # cli_bearer_dbl_slash_red_red
+        (_join(CLI_TOOL, CLI_BEARER_FLAG, " //", RED, " ", RED, " ", FAKE_SECRET, " ", SCH, FAKE_HOST), [_join(CLI_BEARER_FLAG, " ", RED, " ", SCH, FAKE_HOST)], [FAKE_SECRET]),
+        (_join(CLI_TOOL, CLI_BEARER_FLAG, "=//", RED, " ", RED, " ", FAKE_SECRET, " ", SCH, FAKE_HOST), [_join(CLI_BEARER_FLAG, "=", RED, " ", SCH, FAKE_HOST)], [FAKE_SECRET]),
+        (_join(CLI_TOOL, CLI_BEARER_FLAG, " //", RED, RED, " ", FAKE_SECRET), [_join(CLI_BEARER_FLAG, " ", RED)], [FAKE_SECRET]),
+        (_join(CLI_TOOL, CLI_BEARER_FLAG, " // ", RED, " ", RED, " ", FAKE_SECRET), [_join(CLI_BEARER_FLAG, " ", RED)], [FAKE_SECRET]),
+        (_join(BEARER_WORD, " //", RED, " ", RED, " ", FAKE_SECRET), [_join(BEARER_WORD, " ", RED)], [FAKE_SECRET]),
+        (_join(BEARER_WORD, " //", RED, " ", RED, " ", FAKE_SECRET, " ok"), [_join(BEARER_WORD, " ", RED, " ok")], [FAKE_SECRET]),
+        # der_b64_ed25519 (RFC 8410 PKCS#8 base64, short, padded, and bare-prefix preservation)
+        (SYNTH_ED25519, [RED], [SYNTH_ED25519]),
+        (_join("blob=", SYNTH_ED25519, " end"), [_join("blob=", RED, " end")], [SYNTH_ED25519]),
+        (SYNTH_ED25519_SHORT, [RED], [SYNTH_ED25519_SHORT]),
+        (SYNTH_ED25519_PAD, [RED], [SYNTH_ED25519_PAD]),
+        (_join("MC4", "CAQAw"), [_join("MC4", "CAQAw")], [RED]),
+        # enc1/enc2 percent-encoded KV, Bearer, and Cookie forms
+        (_join(TOK_KEY, "%3D", FAKE_SECRET, "%26x%3D1"), [_join(TOK_KEY, "%3D", RED, "%26x%3D1")], [FAKE_SECRET]),
+        (_join("x%3f", TOK_KEY, "%3D", FAKE_SECRET, "%26a%3D1"), [_join("x%3f", TOK_KEY, "%3D", RED, "%26a%3D1")], [FAKE_SECRET]),
+        (_join("%3Fkey%3D", FAKE_SECRET, "%26a%3D1"), [_join("%3Fkey%3D", RED, "%26a%3D1")], [FAKE_SECRET]),
+        (_join(TOK_KEY, "%3A%20", FAKE_SECRET), [_join(TOK_KEY, "%3A%20", RED)], [FAKE_SECRET]),
+        (_join(TOK_KEY, "%3D", BEARER_WORD, "%20", FAKE_SECRET), [_join(TOK_KEY, "%3D", BEARER_WORD, "%20", RED)], [FAKE_SECRET]),
+        (_join(TOK_KEY, "%3D", RED, "%20", FAKE_SECRET), [_join(TOK_KEY, "%3D", RED)], [FAKE_SECRET]),
+        (_join(TOK_KEY, "%253D", FAKE_SECRET, "%2526x%253D1"), [_join(TOK_KEY, "%253D", RED, "%2526x%253D1")], [FAKE_SECRET]),
+        (_join("%253f", TOK_KEY, "%253D", FAKE_SECRET, "%2526a%253D1"), [_join("%253f", TOK_KEY, "%253D", RED, "%2526a%253D1")], [FAKE_SECRET]),
+        (_join(TOK_KEY, "%253D", RED, "%2520", FAKE_SECRET), [_join(TOK_KEY, "%253D", RED)], [FAKE_SECRET]),
+        (_join(HDR_AUTH, "%3A%20", BEARER_WORD, "%20", FAKE_SECRET, "%0d%0aHost%3A%20", FAKE_HOST), [_join(HDR_AUTH, "%3A%20", RED, "%0d%0aHost%3A%20", FAKE_HOST)], [FAKE_SECRET]),
+        (_join(BEARER_WORD, "%20", FAKE_SECRET), [_join(BEARER_WORD, "%20", RED)], [FAKE_SECRET]),
+        (_join(BEARER_WORD, "+", FAKE_SECRET, "%26x%3D1"), [_join(BEARER_WORD, "+", RED, "%26x%3D1")], [FAKE_SECRET]),
+        (_join(BEARER_WORD, "%20", RED, "%20", FAKE_SECRET), [_join(BEARER_WORD, "%20", RED)], [FAKE_SECRET]),
+        (_join(HDR_AUTH, "%253A%2520", BEARER_WORD, "%2520", FAKE_SECRET, "%250d%250a"), [_join(HDR_AUTH, "%253A%2520", RED, "%250d%250a")], [FAKE_SECRET]),
+        (_join(BEARER_WORD, "%2520", FAKE_SECRET), [_join(BEARER_WORD, "%2520", RED)], [FAKE_SECRET]),
+        (_join(BEARER_WORD, "%2520", RED, "%2520", FAKE_SECRET), [_join(BEARER_WORD, "%2520", RED)], [FAKE_SECRET]),
+        (_join(COOKIE_WORD, "%3A%20sid%3D", FAKE_SECRET, "%3B%20HttpOnly"), [_join(COOKIE_WORD, "%3A%20", RED)], [FAKE_SECRET]),
+        (_join(SET_COOKIE_WORD, "%3A%20session%3D", FAKE_SECRET, "%3B%20HttpOnly"), [_join(SET_COOKIE_WORD, "%3A%20", RED)], [FAKE_SECRET]),
+        (_join("cu", "rl%20-H%20%22", COOKIE_WORD, "%3A%20sid%3D", FAKE_SECRET, "%22%20", "ht", "tps%3A%2F%2F", FAKE_HOST), [_join(COOKIE_WORD, "%3A%20", RED, "%22")], [FAKE_SECRET]),
+        (_join(COOKIE_WORD, "%253A%2520sid%253D", FAKE_SECRET), [_join(COOKIE_WORD, "%253A%2520", RED)], [FAKE_SECRET]),
+        (_join(TOK_KEY, "%3Dfalse%26page%3D1"), [_join(TOK_KEY, "%3Dfalse%26page%3D1")], [RED]),
+        (_join(BEARER_WORD, "%20of%20good%20news"), [_join(BEARER_WORD, "%20of%20good%20news")], [RED]),
+        (_join(TOK_KEY, "%3D", RED, "%20ok"), [_join(TOK_KEY, "%3D", RED, "%20ok")], []),
+        # slash_only_pw_bare_colon1 / multi-component parent path idempotency
+        (_join("///a/b:", FAKE_SECRET, "@", FAKE_HOST), [_join("///", RED, "@", FAKE_HOST)], [FAKE_SECRET]),
+        (_join("///", FAKE_SECRET, "/:", FAKE_SECRET, "@", FAKE_HOST), [_join("///", RED, "@", FAKE_HOST)], [FAKE_SECRET]),
+        (_join(SCH, "/", FAKE_SECRET, "/:1@", FAKE_HOST), [_join(SCH, "/", RED, "@", FAKE_HOST)], [FAKE_SECRET]),
+        (_join("x:/ :", FAKE_SECRET, "@", FAKE_HOST), [_join("x:/ ", RED, "@", FAKE_HOST)], [FAKE_SECRET]),
+        (_join(SCH, FAKE_HOST, "/users/alice:pw@", FAKE_HOST), [_join(SCH, FAKE_HOST, "/", RED, "@", FAKE_HOST)], ["alice:pw"]),
     ]
     for raw, must_have, must_not in cases:
         once = CT.sanitize_diagnostic(raw, max_bytes=4096)
@@ -656,6 +716,14 @@ def test_sanitize_diagnostic_50k_timings_linear():
         "tok_red_sp_runs": _join(TOK_KEY, "=", RED, " ") * (n // 17),
         "tok_red_x_runs": _join(TOK_KEY, "=", RED) + (" x" * (n // 2)),
         "tok_red_dup_runs": _join(TOK_KEY, "=", RED, " ") + (RED + " ") * (n // 11),
+        "eq_dbl_slash_red_runs": _join("x=//", RED, " ") * (n // 15),
+        "bearer_dbl_slash_runs": _join(BEARER_WORD, " //", RED, " ") * (n // 20),
+        "ed25519_runs": _join(" MC4", "CAQAw") * (n // 9),
+        "pct_tok_red_runs": _join(TOK_KEY, "%3D", RED, "%20") * (n // 21),
+        "pct_tok_sp_flood": _join("tok", "%20" * 500) * (n // 1503) + "%3d",
+        "pct_hdr_sp_flood": _join(COOKIE_WORD.lower(), "%20" * 500) * (n // 1506) + "%3a",
+        "pct_bearer_sp_flood": _join(BEARER_WORD.lower(), "%20" * 500) * (n // 1506) + "%20",
+        "parent_walk_runs": _join(SCH, "/", "a/" * (n // 2), ":1@", FAKE_HOST),
     }
     for name, payload in payloads.items():
         t1s: list[float] = []
@@ -681,6 +749,9 @@ def test_sanitize_diagnostic_50k_timings_linear():
         "glpat_dots": lambda sz: _join("gl", "pat-", "a") + ("a." * (sz // 2)),
         "tok_red_sp_runs": lambda sz: _join(TOK_KEY, "=", RED, " ") * (sz // 17),
         "tok_red_dup_runs": lambda sz: _join(TOK_KEY, "=", RED, " ") + (RED + " ") * (sz // 11),
+        "pct_tok_red_runs": lambda sz: _join(TOK_KEY, "%3D", RED, "%20") * (sz // 21),
+        "eq_dbl_slash_red_runs": lambda sz: _join("x=//", RED, " ") * (sz // 15),
+        "parent_walk_runs": lambda sz: _join(SCH, "/", "a/" * (sz // 2), ":1@", FAKE_HOST),
     }
     for name, build in ratio_cases.items():
         p50 = build(50_000)

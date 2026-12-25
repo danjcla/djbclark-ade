@@ -604,6 +604,62 @@ _PEM_KEY_SUFFIX = _join("PRIV", "ATE ", "KEY-----")
 _PEM_KEY_BLOCK_SUFFIX = _join("PRIV", "ATE ", "KEY ", "BLOCK-----")
 _PEM_KEY_SUFFIXES = (_PEM_KEY_SUFFIX, _PEM_KEY_BLOCK_SUFFIX)
 
+_CLI_BEARER_FLAG = _join("--oauth2-", _K_BEAR)
+_DER_B64_ED25519_RE = re.compile(
+    _join(r"(?<![A-Za-z0-9+/])", "MC4", "CAQAw", r"[A-Za-z0-9+/_-]{24,}={0,2}")
+)
+_EQ_DBL_SLASH_RED_RE = re.compile(
+    r"(?:=[ \t]*//+[ \t]*(?:=[ \t]*)?|://[ \t]*(?:=[ \t]*)?)\[+REDACTED\]+(?:[ \t]*\[+REDACTED\]+)*"
+)
+_EQ_DBL_SLASH_GLUED_END_RE = re.compile(r"[\s,;}\])<>\"'/@:?%]")
+_PCT_GLUED_SKIP_RE = re.compile(r"%(?:25)?(?:40|2f|20|0[da]|26|3b)", re.IGNORECASE)
+_PCT_KV_TAIL_TOKEN_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_.-]*(?:=|%3d|%253d|:|%3a|%253a)", re.IGNORECASE
+)
+
+_PCT_WS_TOKEN = r"(?:%2520|%20|[+ \t])"
+_PCT_Q_TOKEN = r"(?:%2522|%2527|%22|%27|[\"'])"
+_PCT_COLON_EQ = r"(?:%253a|%3a|%253d|%3d|[:=])"
+_PCT_BOUNDARY_3 = frozenset({
+    "%20", "%09", "%0a", "%0d", "%22", "%27", "%26", "%28", "%2c",
+    "%2f", "%3a", "%3b", "%3c", "%3d", "%3f", "%5b", "%7b", "%2b", "%5c",
+})
+_PCT_BOUNDARY_5 = frozenset("%25" + b[1:] for b in _PCT_BOUNDARY_3)
+_PCT_HDR_RE = re.compile(
+    rf"(?P<name>{_HDR_NAME_ALT})(?P<q_end>{_PCT_Q_TOKEN}?)"
+    rf"(?P<sep>{_PCT_WS_TOKEN}{{0,4}}{_PCT_COLON_EQ}{_PCT_WS_TOKEN}{{0,4}}|{_PCT_WS_TOKEN}{{1,4}})",
+    re.IGNORECASE,
+)
+_PCT_HDR_END_RE = re.compile(r"\r|\n|\\r|\\n|%0[da]|%250[da]|&|%26|%2526", re.IGNORECASE)
+_PCT_KV_RE = re.compile(
+    r"(?P<key>[A-Za-z_][A-Za-z0-9_.-]{2,63})"
+    rf"(?P<q_end>{_PCT_Q_TOKEN}?)"
+    rf"(?P<sep>{_PCT_WS_TOKEN}{{0,4}}(?:%253d|%3d|%253a|%3a){_PCT_WS_TOKEN}{{0,4}})",
+    re.IGNORECASE,
+)
+_PCT_KV_END_RE = re.compile(
+    r"[\s;,}\]>\"'&)#?]|\\[rn]|%0[da]|%250[da]|%20|%2520|%09|%2509|"
+    r"%26|%2526|%3b|%253b|%2c|%252c|%22|%2522|%27|%2527|"
+    r"%3e|%253e|%3c|%253c|%7d|%257d|%5d|%255d|%29|%2529|%23|%2523|%3f|%253f",
+    re.IGNORECASE,
+)
+_PCT_BEARER_HEAD_RE = re.compile(
+    _join(
+        r"(?P<label>",
+        _K_BEAR,
+        r")(?P<sep>",
+        _PCT_WS_TOKEN,
+        r"{0,4}(?:%253a|%3a|%253d|%3d|[:=])",
+        _PCT_WS_TOKEN,
+        r"{0,4}|",
+        _PCT_WS_TOKEN,
+        r"{1,4})",
+    ),
+    re.IGNORECASE,
+)
+_PCT_SPACE_START_RE = re.compile(r"(?:%2520|%20|[+ \t])", re.IGNORECASE)
+_PCT_QUOTE_START_RE = re.compile(_PCT_Q_TOKEN, re.IGNORECASE)
+
 
 class InputValidationError(ValueError):
     """Raised when CLI paths, env values, transcript text, or JSONL input fail validation."""
@@ -1193,6 +1249,26 @@ def _ui_rhs_span(text: str, pos: int, n: int) -> tuple[int, str]:
     return end, text[pos:end]
 
 
+def _walk_non_host_parents(
+    text: str,
+    seg_start: int,
+    prev_sl: int,
+    parent_start: int,
+    is_host: Any,
+    rfind_str: Any,
+) -> int:
+    """Extend parent_start left across contiguous non-host path components."""
+    while prev_sl != -1:
+        pprev_sl = rfind_str("/", seg_start, prev_sl)
+        pcomp_start = pprev_sl + 1 if pprev_sl != -1 else seg_start
+        pcomp = text[pcomp_start:prev_sl]
+        if not pcomp or is_host(pcomp):
+            break
+        parent_start = pcomp_start
+        prev_sl = pprev_sl
+    return parent_start
+
+
 def _redact_userinfo(text: str) -> str:
     """Redact URL/bare userinfo before '@', '%40', '%2540' in strict O(N) with monotonic floor."""
     find_str = text.find
@@ -1489,7 +1565,10 @@ def _redact_userinfo(text: str) -> str:
                     c_idx = tok.find(":")
                     after_c = tok[c_idx + 1 :]
                     before_c = tok[:c_idx].lower()
-                    if red_chain_start != -1 or (seg_raw and seg_raw[0] == "[" and _is_balanced_redacted(seg_raw)):
+                    if after_c != "/" and (
+                        red_chain_start != -1
+                        or (seg_raw and seg_raw[0] == "[" and _is_balanced_redacted(seg_raw))
+                    ):
                         colon_prev_start = tok_start
                         break
                     if (
@@ -1610,7 +1689,9 @@ def _redact_userinfo(text: str) -> str:
                         and not _is_host(before_sl)
                         and (_is_host(rhs_chk) or at_slash or after_scheme or after_dbl_slash)
                     ):
-                        seg_start = comp_start
+                        seg_start = _walk_non_host_parents(
+                            text, seg_start, prev_sl, comp_start, _is_host, rfind_str
+                        )
                         smug_redacted = True
                     else:
                         seg_start = scan_end
@@ -1636,20 +1717,32 @@ def _redact_userinfo(text: str) -> str:
                         and parent_comp
                         and not _is_host(parent_comp)
                     ):
-                        seg_start = parent_start
+                        seg_start = _walk_non_host_parents(
+                            text, seg_start, prev_sl, parent_start, _is_host, rfind_str
+                        )
                         smug_redacted = True
                     else:
                         had_dbl = last_sl > seg_start and text[last_sl - 1] == "/"
-                        seg_start = last_sl + 1
-                        after_scheme = False
-                        after_dbl_slash = had_dbl
-                        after_dbl_slash_eq = False
-                        preceded_by_at = False
+                        next_seg_start = last_sl + 1
                         if has_pct_colon:
-                            colon_pos, colon_end = _find_ui_colon(text, seg_start, scan_end, True)
+                            tail_cpos, tail_cend = _find_ui_colon(text, next_seg_start, scan_end, True)
                         elif has_colon:
-                            colon_pos = find_str(":", seg_start, scan_end)
-                            colon_end = colon_pos + 1 if colon_pos != -1 else -1
+                            tail_cpos = find_str(":", next_seg_start, scan_end)
+                            tail_cend = tail_cpos + 1 if tail_cpos != -1 else -1
+                        else:
+                            tail_cpos, tail_cend = -1, -1
+                        if tail_cpos != -1 and parent_comp and not _is_host(parent_comp):
+                            seg_start = _walk_non_host_parents(
+                                text, seg_start, prev_sl, parent_start, _is_host, rfind_str
+                            )
+                            smug_redacted = True
+                        else:
+                            seg_start = next_seg_start
+                            after_scheme = False
+                            after_dbl_slash = had_dbl
+                            after_dbl_slash_eq = False
+                            preceded_by_at = False
+                            colon_pos, colon_end = tail_cpos, tail_cend
 
         seg = text[seg_start:scan_end]
         if not seg:
@@ -1983,6 +2076,29 @@ def _consume_cli_arg(text: str, pos: int, *, has_red: bool = True) -> tuple[int,
     return pos, cur, "", False
 
 
+def _is_redacted_bearer_prefix(raw_val: str) -> bool:
+    """Return True if raw_val is optional '/+' followed by '[REDACTED]' token(s)."""
+    trimmed = raw_val.lstrip("/")
+    if not trimmed:
+        return raw_val.startswith("//")
+    if trimmed[0] != "[" or _REDACTED not in trimmed:
+        return False
+    cur = 0
+    tlen = len(trimmed)
+    red_tail = "REDACTED]"
+    red_tail_len = len(red_tail)
+    while cur < tlen:
+        if trimmed[cur] != "[":
+            return False
+        after_lb = _skip_leading_brackets(trimmed, cur, tlen)
+        if not trimmed.startswith(red_tail, after_lb):
+            return False
+        cur = after_lb + red_tail_len
+        while cur < tlen and trimmed[cur] == "]":
+            cur += 1
+    return True
+
+
 def _redact_cli_flags(text: str) -> str:
     """Redact CLI credential flags (-u, --user, -U, --proxy-user, --oauth2-bearer)."""
     if "-" not in text:
@@ -2075,6 +2191,17 @@ def _redact_cli_flags(text: str) -> str:
                         s2_raw = text[s2_in:s2_end]
                         if s2_raw and not (not s2_q and s2_raw.startswith("-")):
                             extended_end = s2_out
+
+        if (
+            flag == _CLI_BEARER_FLAG
+            and has_red_any
+            and not quote
+            and _is_redacted_bearer_prefix(raw_val)
+        ):
+            tail_end = _consume_smuggled_redacted_tail(text, outer_end, strict_sep=True)
+            if tail_end > outer_end:
+                extended_end = tail_end
+                extended_secret = True
 
         if has_red_any and raw_val[0] == "[" and _is_balanced_redacted(raw_val) and not extended_secret:
             skip_until = outer_end
@@ -2210,6 +2337,17 @@ def _consume_kv_value(text: str, pos: int, key_quote: str, sep: str) -> tuple[in
             while r_end < n and text[r_end] == "]":
                 r_end += 1
             return pos, r_end, "", ""
+    if text[pos] == "/" and text.startswith("//", pos):
+        sl_end = pos + 2
+        while sl_end < n and text[sl_end] == "/":
+            sl_end += 1
+        if sl_end < n and text[sl_end] == "[":
+            after_lb = _skip_leading_brackets(text, sl_end, n)
+            if text.startswith("REDACTED]", after_lb):
+                r_end = after_lb + len("REDACTED]")
+                while r_end < n and text[r_end] == "]":
+                    r_end += 1
+                return pos, r_end, "", ""
     is_yaml = ":" in sep and "=" not in sep
     end_m = (_KV_YAML_END_RE if is_yaml else _KV_EQ_END_RE).search(text, pos)
     cur = end_m.start() if end_m is not None else n
@@ -2363,6 +2501,7 @@ def _redact_prose_pattern(
     red_len = len(_REDACTED)
     red_tail = "REDACTED]"
     red_tail_len = len(red_tail)
+    has_red = _REDACTED in text
     startswith = text.startswith
     head_search = head_re.search
     while pos < n:
@@ -2456,6 +2595,30 @@ def _redact_prose_pattern(
                 pos = val_start
                 continue
         else:
+            if has_red and ch == "/" and startswith("//", val_start):
+                sl_end = val_start + 2
+                while sl_end < n and text[sl_end] == "/":
+                    sl_end += 1
+                if sl_end < n and text[sl_end] == "[":
+                    after_lb = _skip_leading_brackets(text, sl_end, n)
+                    if startswith(red_tail, after_lb):
+                        r_end = after_lb + red_tail_len
+                        while r_end < n and text[r_end] == "]":
+                            r_end += 1
+                        while r_end < n and startswith(_REDACTED, r_end):
+                            r_end += red_len
+                        sep_s = match.group(2).strip().lower()
+                        strict_sep = (not require_token_shape) or (
+                            bool(sep_s) and sep_s.endswith((":", "=", "is", "was", "equals"))
+                        )
+                        tail_end = r_end
+                        if r_end < n and text[r_end] in (" ", "\t"):
+                            tail_end = _consume_smuggled_redacted_tail(text, r_end, strict_sep=strict_sep)
+                        out.append(text[emitted:val_start])
+                        out.append(_REDACTED)
+                        emitted = tail_end
+                        pos = tail_end
+                        continue
             end_m = _PROSE_VAL_END_RE.search(text, val_start)
             val_end = end_m.start() if end_m is not None else n
             inner_start = val_start
@@ -2524,6 +2687,431 @@ def _collapse_redacted_brackets(text: str) -> str:
     return "".join(out)
 
 
+def _redact_eq_dbl_slash_redacted(text: str) -> str:
+    """Collapse '=//[REDACTED] [REDACTED] <S>' and '://[REDACTED] [REDACTED] <S>' tails in O(N)."""
+    if _REDACTED not in text or "//" not in text:
+        return text
+    out: list[str] = []
+    emitted = 0
+    pos = 0
+    n = len(text)
+    search = _EQ_DBL_SLASH_RED_RE.search
+    while pos < n:
+        match = search(text, pos)
+        if match is None:
+            break
+        raw = match.group(0)
+        first_lb = raw.find("[")
+        val_start = match.start() + first_lb
+        r_end = match.end()
+        has_eq = "=" in raw[:first_lb]
+        red_count = raw.count(_REDACTED)
+        cur = r_end
+        saw_glued = False
+        if cur < n and text[cur] != "-":
+            while cur < n:
+                if _EQ_DBL_SLASH_GLUED_END_RE.match(text, cur) is not None:
+                    if text[cur] == "%" and _PCT_GLUED_SKIP_RE.match(text, cur) is None:
+                        cur += 1
+                        saw_glued = True
+                        continue
+                    break
+                g_m = _EQ_DBL_SLASH_GLUED_END_RE.search(text, cur)
+                g_end = g_m.start() if g_m is not None else n
+                if g_end > cur:
+                    cur = g_end
+                    saw_glued = True
+                if cur < n and text[cur] == "%" and _PCT_GLUED_SKIP_RE.match(text, cur) is None:
+                    cur += 1
+                    continue
+                break
+            if saw_glued and cur > r_end and text[cur - 1] in (".", "?"):
+                cur = _strip_trail_q_dot_space(text, r_end, cur)
+                saw_glued = cur > r_end
+        tail_end = cur
+        if cur < n and text[cur] in (" ", "\t"):
+            ws_chk = cur
+            while ws_chk < n and text[ws_chk] in (" ", "\t"):
+                ws_chk += 1
+            if ws_chk < n and text[ws_chk] != "@":
+                tail_end = _consume_smuggled_redacted_tail(
+                    text, cur, strict_sep=(has_eq or red_count >= 2)
+                )
+        if saw_glued or tail_end > r_end:
+            out.append(text[emitted:val_start])
+            out.append(_REDACTED)
+            emitted = tail_end
+            pos = tail_end
+            continue
+        pos = r_end
+    if emitted == 0:
+        return text
+    out.append(text[emitted:])
+    return "".join(out)
+
+
+def _pct_boundary_ok(text: str, pos: int) -> bool:
+    """Allow percent-encoded keys/headers at SOL, non-word chars, or after encoded delimiters."""
+    if pos == 0:
+        return True
+    prev = text[pos - 1]
+    if not (prev.isalnum() or prev in ("_", "-")):
+        return True
+    if pos >= 3 and text[pos - 3] == "%" and text[pos - 3 : pos].lower() in _PCT_BOUNDARY_3:
+        return True
+    if pos >= 5 and text[pos - 5] == "%" and text[pos - 5 : pos].lower() in _PCT_BOUNDARY_5:
+        return True
+    return False
+
+
+def _strip_trail_pct_punct(text: str, start: int, end: int) -> int:
+    """Trim trailing '.' or '?.' before EOL, whitespace, '%20', or '%2520'."""
+    if end <= start or text[end - 1] not in (".", "?"):
+        return end
+    if end < len(text) and not text[end].isspace():
+        nxt_low = text[end : end + 5].lower()
+        if not nxt_low.startswith(("%20", "%2520")):
+            return end
+    trimmed = end
+    while trimmed > start and text[trimmed - 1] in (".", "?"):
+        if text[trimmed - 1] == "?" and trimmed - 1 > start and text[trimmed - 2] != ".":
+            trimmed -= 1
+            break
+        trimmed -= 1
+    return trimmed
+
+
+def _find_pct_quoted_end(text: str, pos: int, quote: str) -> tuple[int, int]:
+    """Find matching percent-encoded or raw closing quote starting at pos; return (val_end, after_q)."""
+    n = len(text)
+    q_low = quote.lower()
+    q_len = len(quote)
+    line_end_m = _PCT_HDR_END_RE.search(text, pos)
+    limit = n
+    if line_end_m is not None:
+        tok = line_end_m.group(0)
+        if tok not in ("&", "%26", "%2526") and tok.lower() not in ("%26", "%2526"):
+            limit = line_end_m.start()
+    cur = pos
+    while cur < limit:
+        hit = text.find(quote[0], cur, limit)
+        if hit == -1:
+            if quote[0] == "%" and q_low != quote:
+                return _find_pct_quoted_end_ci(text, pos, q_low, limit)
+            return limit, limit
+        if text[hit : hit + q_len].lower() == q_low:
+            return hit, hit + q_len
+        cur = hit + 1
+    return limit, limit
+
+
+def _find_pct_quoted_end_ci(text: str, pos: int, q_low: str, limit: int) -> tuple[int, int]:
+    q_len = len(q_low)
+    cur = pos
+    while cur < limit:
+        hit = text.find("%", cur, limit)
+        if hit == -1:
+            return limit, limit
+        if text[hit : hit + q_len].lower() == q_low:
+            return hit, hit + q_len
+        cur = hit + 1
+    return limit, limit
+
+
+def _scan_pct_kv_end(text: str, pos: int) -> int:
+    """Return end index of a percent-encoded token starting at pos, keeping [REDACTED] intact."""
+    n = len(text)
+    if pos < n and text[pos] == "[":
+        after_lb = _skip_leading_brackets(text, pos, n)
+        if text.startswith("REDACTED]", after_lb):
+            r_end = after_lb + len("REDACTED]")
+            while r_end < n and text[r_end] == "]":
+                r_end += 1
+            return r_end
+    end_m = _PCT_KV_END_RE.search(text, pos)
+    return end_m.start() if end_m is not None else n
+
+
+def _strip_pct_leading_hex(text: str, key_start: int, key: str) -> tuple[int, str]:
+    """If regex greedily swallowed the final hex char of an encoded delimiter (e.g. %3ftoken), strip it."""
+    if len(key) >= 4:
+        if key_start >= 2 and text[key_start - 2] == "%" and text[key_start - 2 : key_start + 1].lower() in _PCT_BOUNDARY_3:
+            return key_start + 1, key[1:]
+        if key_start >= 4 and text[key_start - 4 : key_start - 1].lower() == "%25" and text[key_start - 4 : key_start + 1].lower() in _PCT_BOUNDARY_5:
+            return key_start + 1, key[1:]
+    return key_start, key
+
+
+def _consume_smuggled_pct_tail(text: str, r_end: int) -> int:
+    """Extend past unredacted token(s) smuggled after '[REDACTED]' and encoded/raw whitespace."""
+    n = len(text)
+    cur = r_end
+    tail_end = r_end
+    saw_secret = False
+    while cur < n:
+        sp_m = _PCT_SPACE_START_RE.match(text, cur)
+        if sp_m is None:
+            break
+        ws_end = sp_m.end()
+        while ws_end < n:
+            sp_m2 = _PCT_SPACE_START_RE.match(text, ws_end)
+            if sp_m2 is None:
+                break
+            ws_end = sp_m2.end()
+        if ws_end >= n:
+            break
+        tok_end = _scan_pct_kv_end(text, ws_end)
+        cand_end = _strip_trail_pct_punct(text, ws_end, tok_end)
+        if cand_end <= ws_end:
+            break
+        cand = text[ws_end:cand_end]
+        if cand[0] == "[" and _is_balanced_redacted(cand):
+            cur = cand_end
+            if saw_secret:
+                tail_end = cand_end
+            continue
+        if cand.lower() in _SMUG_STOP_WORDS or cand.endswith(":") or cand.startswith("-"):
+            break
+        if _PCT_KV_TAIL_TOKEN_RE.match(cand) is not None or _CLI_SCHEME_HEAD_RE.match(cand) is not None:
+            break
+        saw_secret = True
+        tail_end = cand_end
+        cur = cand_end
+    return tail_end if saw_secret else r_end
+
+
+def _redact_pct_headers(text: str) -> str:
+    """Redact 1x/2x percent-encoded HTTP/Cookie/OVH headers in O(N)."""
+    out: list[str] = []
+    emitted = 0
+    skip_until = 0
+    n = len(text)
+    for match in _PCT_HDR_RE.finditer(text):
+        name_start = match.start("name")
+        if name_start < skip_until:
+            continue
+        name = match.group("name")
+        q_end = match.group("q_end")
+        sep = match.group("sep")
+        if "%" not in sep and "%" not in q_end and "+" not in sep:
+            continue
+        if q_end:
+            q_len = len(q_end)
+            if name_start < q_len or text[name_start - q_len : name_start].lower() != q_end.lower():
+                continue
+            full_start = name_start - q_len
+        else:
+            full_start = name_start
+        if not _pct_boundary_ok(text, full_start):
+            continue
+        sep_low = sep.lower()
+        has_colon_or_eq = ":" in sep or "=" in sep or "%3a" in sep_low or "%3d" in sep_low or "%253a" in sep_low or "%253d" in sep_low
+        if not has_colon_or_eq and name.lower() not in _NOCOLON_HEADERS:
+            continue
+        val_start = match.end()
+        if val_start >= n:
+            break
+        q_before = ""
+        if not q_end:
+            if name_start >= 5 and text[name_start - 5 : name_start].lower() in ("%2522", "%2527"):
+                q_before = text[name_start - 5 : name_start]
+            elif name_start >= 3 and text[name_start - 3 : name_start].lower() in ("%22", "%27"):
+                q_before = text[name_start - 3 : name_start]
+            elif name_start >= 1 and text[name_start - 1] in ('"', "'"):
+                q_before = text[name_start - 1]
+        open_q = ""
+        close_q = ""
+        qm = _PCT_QUOTE_START_RE.match(text, val_start)
+        if qm is not None:
+            open_q = qm.group(0)
+            inner_start = qm.end()
+            inner_end, after_q = _find_pct_quoted_end(text, inner_start, open_q)
+            close_q = text[inner_end:after_q]
+        elif not has_colon_or_eq:
+            inner_start = val_start
+            inner_end = _strip_trail_pct_punct(text, inner_start, _scan_pct_kv_end(text, val_start))
+            after_q = inner_end
+        elif q_before:
+            inner_start = val_start
+            inner_end, _ = _find_pct_quoted_end(text, inner_start, q_before)
+            end_m = _PCT_HDR_END_RE.search(text, inner_start, inner_end)
+            if end_m is not None:
+                inner_end = end_m.start()
+            inner_end = _strip_trail_pct_punct(text, inner_start, inner_end)
+            after_q = inner_end
+        else:
+            end_m = _PCT_HDR_END_RE.search(text, val_start)
+            inner_start = val_start
+            inner_end = end_m.start() if end_m is not None else n
+            inner_end = _strip_trail_pct_punct(text, inner_start, inner_end)
+            after_q = inner_end
+        val = text[inner_start:inner_end]
+        if not val or (val[0] == "[" and _is_balanced_redacted(val)):
+            skip_until = after_q if after_q > val_start else val_start
+            continue
+        out.append(text[emitted:val_start])
+        out.append(f"{open_q}{_REDACTED}{close_q}")
+        emitted = after_q
+        skip_until = after_q
+    if emitted == 0:
+        return text
+    out.append(text[emitted:])
+    return "".join(out)
+
+
+def _redact_pct_kv(text: str) -> str:
+    """Redact 1x/2x percent-encoded KV secret pairs in O(N)."""
+    out: list[str] = []
+    emitted = 0
+    skip_until = 0
+    n = len(text)
+    key_cache: dict[str, bool] = {}
+    for match in _PCT_KV_RE.finditer(text):
+        key_start = match.start("key")
+        if key_start < skip_until:
+            continue
+        key = match.group("key")
+        q_end = match.group("q_end")
+        if q_end:
+            q_len = len(q_end)
+            if key_start < q_len or text[key_start - q_len : key_start].lower() != q_end.lower():
+                continue
+            full_start = key_start - q_len
+        else:
+            key_start, key = _strip_pct_leading_hex(text, key_start, key)
+            full_start = key_start
+        if not _pct_boundary_ok(text, full_start):
+            continue
+        is_sens = key_cache.get(key)
+        if is_sens is None:
+            is_sens = _is_sensitive_key(key)
+            key_cache[key] = is_sens
+        if not is_sens:
+            prev_is_query = (
+                (full_start > 0 and text[full_start - 1] in ("?", "&"))
+                or (full_start >= 3 and text[full_start - 3 : full_start].lower() in ("%3f", "%26"))
+                or (full_start >= 5 and text[full_start - 5 : full_start].lower() in ("%253f", "%2526"))
+            )
+            if not (prev_is_query and key.lower() in _QUERY_SECRET_KEYS):
+                continue
+        val_start = match.end()
+        if val_start >= n:
+            break
+        open_q = ""
+        close_q = ""
+        qm = _PCT_QUOTE_START_RE.match(text, val_start)
+        if qm is not None:
+            open_q = qm.group(0)
+            inner_start = qm.end()
+            inner_end, after_q = _find_pct_quoted_end(text, inner_start, open_q)
+            close_q = text[inner_end:after_q]
+        else:
+            inner_start = val_start
+            inner_end = _strip_trail_pct_punct(text, inner_start, _scan_pct_kv_end(text, val_start))
+            after_q = inner_end
+        raw_val = text[inner_start:inner_end]
+        if not raw_val:
+            skip_until = after_q if after_q > val_start else val_start
+            continue
+        if not open_q and raw_val.lower() == _K_BEAR and _PCT_SPACE_START_RE.match(text, after_q):
+            skip_until = inner_start
+            continue
+        if raw_val.lower() in _NON_SECRET_LITERALS:
+            skip_until = after_q
+            continue
+        if raw_val[0] == "[" and _is_balanced_redacted(raw_val):
+            if not open_q:
+                tail_end = _consume_smuggled_pct_tail(text, after_q)
+                if tail_end > after_q:
+                    out.append(text[emitted:val_start])
+                    out.append(_REDACTED)
+                    emitted = tail_end
+                    skip_until = tail_end
+                    continue
+            skip_until = after_q
+            continue
+        out.append(text[emitted:val_start])
+        out.append(f"{open_q}{_REDACTED}{close_q}")
+        emitted = after_q
+        skip_until = after_q
+    if emitted == 0:
+        return text
+    out.append(text[emitted:])
+    return "".join(out)
+
+
+def _redact_pct_bearer(text: str) -> str:
+    """Redact 1x/2x percent-encoded standalone Bearer values in O(N)."""
+    out: list[str] = []
+    emitted = 0
+    skip_until = 0
+    n = len(text)
+    for match in _PCT_BEARER_HEAD_RE.finditer(text):
+        start = match.start()
+        if start < skip_until or not _pct_boundary_ok(text, start):
+            continue
+        sep = match.group("sep")
+        if "%" not in sep and "+" not in sep:
+            continue
+        val_start = match.end()
+        if val_start >= n:
+            break
+        open_q = ""
+        close_q = ""
+        qm = _PCT_QUOTE_START_RE.match(text, val_start)
+        if qm is not None:
+            open_q = qm.group(0)
+            inner_start = qm.end()
+            inner_end, after_q = _find_pct_quoted_end(text, inner_start, open_q)
+            close_q = text[inner_end:after_q]
+        else:
+            inner_start = val_start
+            inner_end = _strip_trail_pct_punct(text, inner_start, _scan_pct_kv_end(text, val_start))
+            after_q = inner_end
+        raw_val = text[inner_start:inner_end]
+        if not raw_val or raw_val.lower() in _PROSE_STOPWORDS:
+            skip_until = after_q if after_q > val_start else val_start
+            continue
+        if raw_val[0] == "[" and _is_balanced_redacted(raw_val):
+            if not open_q:
+                tail_end = _consume_smuggled_pct_tail(text, after_q)
+                if tail_end > after_q:
+                    out.append(text[emitted:val_start])
+                    out.append(_REDACTED)
+                    emitted = tail_end
+                    skip_until = tail_end
+                    continue
+            skip_until = after_q
+            continue
+        out.append(text[emitted:val_start])
+        out.append(f"{open_q}{_REDACTED}{close_q}")
+        emitted = after_q
+        skip_until = after_q
+    if emitted == 0:
+        return text
+    out.append(text[emitted:])
+    return "".join(out)
+
+
+def _redact_pct_encoded(text: str) -> str:
+    """Redact 1x and 2x percent-encoded header, Cookie, KV, and Bearer secrets in O(N)."""
+    if "%" not in text:
+        return text
+    low = text.lower()
+    has_sep = "%3d" in low or "%3a" in low or "%253d" in low or "%253a" in low
+    has_sp = "%20" in low or "%2520" in low or "bearer+" in low
+    if not has_sep and not has_sp:
+        return text
+    cleaned = text
+    if any(h in low for h in _HDR_FAST_HINTS):
+        cleaned = _redact_pct_headers(cleaned)
+    if has_sep and (any(h in low for h in _KV_FAST_HINTS) or "sas" in low or "code" in low or "key" in low):
+        cleaned = _redact_pct_kv(cleaned)
+    if _K_BEAR in low:
+        cleaned = _redact_pct_bearer(cleaned)
+    return cleaned
+
+
 def sanitize_diagnostic(
     text: str,
     *,
@@ -2541,7 +3129,9 @@ def sanitize_diagnostic(
     cleaned = _redact_headers(cleaned)
     cleaned = _redact_cli_flags(cleaned)
     cleaned = _redact_query_params(cleaned)
+    cleaned = _redact_eq_dbl_slash_redacted(cleaned)
     cleaned = _redact_kv_secrets(cleaned)
+    cleaned = _redact_pct_encoded(cleaned)
     low = cleaned.lower()
     if _join("sla", "ck") in low:
         cleaned = _SLACK_WH_RE.sub(_REDACTED, cleaned)
@@ -2573,6 +3163,8 @@ def sanitize_diagnostic(
         cleaned = _JWT_RE.sub(_REDACTED, cleaned)
     if _join("M", "II") in cleaned:
         cleaned = _DER_B64_PKCS8_80_RE.sub(_REDACTED, cleaned)
+    if _join("MC4", "CAQAw") in cleaned:
+        cleaned = _DER_B64_ED25519_RE.sub(_REDACTED, cleaned)
     if "[[" in cleaned and "]]" in cleaned:
         cleaned = _DOUBLE_BRACKET_DIGEST_RE.sub(_REDACTED, cleaned)
     if _K_BEAR in low:
