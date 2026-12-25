@@ -549,6 +549,7 @@ _SENSITIVE_SUFFIX_PAIRS = frozenset(
         ("access", "key"),
         ("auth", "key"),
         (_join("consu", "mer"), "key"),
+        (_join("appli", "cation"), "key"),
         (_join("sec", "ret"), "key"),
         ("private", "key"),
         ("signing", "key"),
@@ -1354,10 +1355,15 @@ def _scan_authority_end(low: str, start: int) -> int:
         j = i
         while j < n and low[j] in " \t" and (j - i) < _MAX_SP_AT_GAP:
             j += 1
-        if j >= n or low[j] in auth_stop or low[j] in " \t" or spaces_used >= 2:
+        if (
+            j >= n
+            or (low[j] in auth_stop and not (low[j] == "[" and low.startswith(_REDACT_LOW, j)))
+            or low[j] in " \t"
+            or spaces_used >= 2
+        ):
             break
         preceding = low[start:i]
-        if preceding.endswith(_REDACT_LOW) and low.startswith(_REDACT_LOW, j):
+        if (preceding.endswith(_REDACT_LOW) or preceding == "=") and low.startswith(_REDACT_LOW, j):
             i = j
             continue
         k = j
@@ -1381,7 +1387,7 @@ def _scan_authority_end(low: str, start: int) -> int:
         if not has_at and spaces_used == 0 and preceding.endswith(_REDACT_LOW) and k_at < n:
             if low.startswith(_REDACT_LOW, k_at):
                 spaces_used += 1
-                i = j
+                i = k_at
                 continue
             break
         if not has_at:
@@ -2310,7 +2316,13 @@ def _redact_red_smug_sp(text: str) -> str:
         if has_dbl and tail_ch == "/" and pos >= 2 and text[pos - 2] == "/":
             if (pos >= 3 and text[pos - 3] == "=") or text.startswith(_REDACT, scan):
                 anchored = True
-        elif tail_ch in "= \t:dD":
+        elif has_dbl and tail_ch in "= \t":
+            j = pos
+            while j > 0 and text[j - 1] in " \t" and (pos - j) < _MAX_SP_AT_GAP:
+                j -= 1
+            if j >= 3 and text[j - 3 : j] == "//=":
+                anchored = True
+        if not anchored and tail_ch in "= \t:dD":
             win = text[max(0, pos - 96) : pos]
             if (
                 has_eq
