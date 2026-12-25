@@ -336,7 +336,7 @@ def test_shipped_registry_is_valid():
     assert by_id["paseo-sync-sidebar-order"]["pr"] == 9830 and by_id["paseo-sync-sidebar-order"]["trial_required"] is False
     assert by_id["paseo-sync-sidebar-order"]["targets"] == ["desktop-build-2", "android-build-2"]
     assert by_id["paseo-sync-sidebar-order"]["status"] == "carried"
-    assert by_id["paseo-sync-sidebar-order"]["expected_head"] == "69ec526b8063f476421f458878577a5bbb10901b"
+    assert by_id["paseo-sync-sidebar-order"]["expected_head"] == "07b1ddb39ea085434a70848fb609104aae12dd70"
     assert "android-build-2" in by_id["paseo-sync-sidebar-order"]["notes"]
     assert "local_path" not in by_id["paseo-about-fork-marker"]
     assert by_id["paseo-about-fork-marker"]["repo"] == "frdminc/paseo"
