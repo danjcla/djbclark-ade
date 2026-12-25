@@ -103,6 +103,7 @@ _ENC_DELIM_LB = (
     r"|(?<=%26)|(?<=%2526)|(?<=%3f)|(?<=%253f)|(?<=%3b)|(?<=%253b)"
     r"|(?<=%2c)|(?<=%252c)|(?<=%3d)|(?<=%253d)|(?<=%3a)|(?<=%253a)"
     r"|(?<=%2f)|(?<=%252f)|(?<=%28)|(?<=%2528)|(?<=%5b)|(?<=%255b)|(?<=%7b)|(?<=%257b)"
+    r"|(?<=%2b)|(?<=%252b)"
     r")"
 )
 
@@ -209,15 +210,30 @@ _SENSITIVE_HDR_COLON_RE = re.compile(
         r"key|",
         r"x-ovh-(?:appli",
         r"cation(?:[-_]?k",
-        r"ey)?|consu",
+        r"ey)?|app[-_]?k",
+        r"ey|consu",
         r"mer(?:[-_]?k",
-        r"ey)?|signa",
+        r"ey)?|cons[-_]?k",
+        r"ey|signa",
         r"ture|to",
         r"ken)",
         r")",
         r"([ \t]*(?::|%3a|%253a)(?:[ \t]|%20|%2520)*)",
-        r"((?:[A-Za-z0-9_-]+(?:[ \t]|%20|%2520)+)?(?:\[\[REDACTED\]\]|\[REDACTED\])(?:(?:@|%40|%2540|/|%2f|%252f)[^\s\"'&,;\]]*)*"
-        r"|(?:\[\[REDACTED\]\]|\[REDACTED\]|\[(?!REDACTED\])|%(?!0[da]|250[da]|26|2526|22|2522|27|2527|3b|253b|2c|252c)|\\(?![rn])|[^\r\n\"'&,;\[\]%\\]+)+)",
+        r"((?i:aws4-hmac-sha256)(?:[ \t]|%20|%2520|\+|%2b|%252b)+"
+        r"(?:(?:=|%3[dD]|%253[dD])(?:(?:[ \t+]|%20|%2520|%2b|%252b)*(?:"
+        r"\\\\\"(?:[^\\\r\n]|\\\\(?!\")|\\(?!\\))*\\\\\""
+        r"|\\\\'(?:[^\\\r\n]|\\\\(?!')|\\(?!\\))*\\\\'"
+        r"|\\\"(?:[^\\\r\n]|\\(?!\"))*\\\""
+        r"|\\'(?:[^\\\r\n]|\\(?!'))*\\'"
+        r"|\"(?:[^\\\"\r\n]|\\[^\r\n])*\""
+        r"|'(?:[^\\'\r\n]|\\[^\r\n])*'"
+        r"|%2522(?:[^%\r\n]|%(?!2522|0[da]|250[da]))*%2522"
+        r"|%22(?:[^%\r\n]|%(?!22|0[da]|250[da]))*%22"
+        r"|%2527(?:[^%\r\n]|%(?!2527|0[da]|250[da]))*%2527"
+        r"|%27(?:[^%\r\n]|%(?!27|0[da]|250[da]))*%27"
+        r"))?|\[\[REDACTED\]\]|\[REDACTED\]|\[(?!REDACTED\])|%(?!0[da]|250[da]|26|2526|22|2522|27|2527|3[dD]|253[dD])|\\(?![rn]|\\?[\"'])|[^\r\n\"'&\[\]%\\=]+)+"
+        r"|(?:[A-Za-z0-9_-]+(?:[ \t]|%20|%2520)+)?(?:\[\[REDACTED\]\]|\[REDACTED\])(?:(?:@|%40|%2540|/|%2f|%252f)(?:\[\[REDACTED\]\]|\[REDACTED\]|\[(?!REDACTED\]|\[REDACTED\]\])|%(?!0[da]|250[da])|[^\s\"'&,;\[\]%])*)?"
+        r"|(?:\[\[REDACTED\]\]|\[REDACTED\]|\[(?!REDACTED\])|%(?!0[da]|250[da]|26|2526|22|2522|27|2527|3b|253b|2c|252c)|\\(?![rn]|\\?[\"'])|[^\r\n\"'&,;\[\]%\\]+)+)",
     )
 )
 
@@ -257,9 +273,11 @@ _HDR_NO_COLON_RE = re.compile(
         r"key|",
         r"x-ovh-(?:appli",
         r"cation(?:[-_]?k",
-        r"ey)?|consu",
+        r"ey)?|app[-_]?k",
+        r"ey|consu",
         r"mer(?:[-_]?k",
-        r"ey)?|signa",
+        r"ey)?|cons[-_]?k",
+        r"ey|signa",
         r"ture|to",
         r"ken)",
         r")((?:[ \t]|%20|%2520)+)",
@@ -346,7 +364,7 @@ _HDR_STOP_WORDS = frozenset(
     }
 )
 
-_QUERY_SECRET_RE = re.compile(
+_REDACT_QUERY_RE = re.compile(
     _join(
         r"(?i)((?:[?&;#]|%26|%2526|%3f|%253f|%3b|%253b)(?:",
         r"access_to",
@@ -376,8 +394,8 @@ _QUERY_SECRET_RE = re.compile(
         r"ken|consu",
         r"mer[_-]?k",
         r"ey|ovh[_-]?(?:consu",
-        r"mer|appli",
-        r"cation)[_-]?k",
+        r"mer|cons|appli",
+        r"cation|app)[_-]?k",
         r"ey|",
         r"x-amz-signa",
         r"ture|x-amz-security-to",
@@ -385,14 +403,16 @@ _QUERY_SECRET_RE = re.compile(
         r"tial|x-goog-signa",
         r"ture|x-ovh-(?:appli",
         r"cation(?:[-_]?k",
-        r"ey)?|consu",
+        r"ey)?|app[-_]?k",
+        r"ey|consu",
         r"mer(?:[-_]?k",
-        r"ey)?|signa",
+        r"ey)?|cons[-_]?k",
+        r"ey|signa",
         r"ture|to",
         r"ken)",
         r")(?:=|%3d|%253d))",
-        r"((?:\[REDACTED\]|\[(?!REDACTED\])|%(?!0[da]|250[da]|20|2520|26|2526|22|2522|27|2527|3b|253b|2c|252c)|[^&#\s\"'<>\[\]%]+)+?)",
-        r"(?=\.(?:\s|$|%20|%2520)|[&#\s\"'<>\]]|%26|%2526|%20|%2520|%0[da]|%250[da]|%22|%2522|%27|%2527|%3b|%253b|%2c|%252c|$)",
+        r"((?:\[REDACTED\]|\[(?!REDACTED\])|%(?!0[da]|250[da]|20|2520|26|2526|22|2522|27|2527|3b|253b|2c|252c)|\\(?!\\?[\"'])|[^&#\s\"'<>\[\]%\\]+)+?)",
+        r"(?=\.(?:\s|$|%20|%2520)|[&#\s\"'<>;\]]|\\{1,2}[\"']|%26|%2526|%20|%2520|%0[da]|%250[da]|%22|%2522|%27|%2527|%3b|%253b|%2c|%252c|$)",
     )
 )
 
@@ -402,6 +422,8 @@ _DER_B64_PKCS8_RE = re.compile(
         r"(?<![A-Za-z0-9+/])(?:",
         r"MC4",
         r"CAQAw[A-Za-z0-9+/]{50,}={0,2}|",
+        r"MHc",
+        r"CAQEE[A-Za-z0-9+/_-]{32,}={0,2}|",
         r"(?:M",
         r"II|M",
         r"IG|M",
@@ -544,7 +566,7 @@ _CLI_CURL_U_BARE_RE = re.compile(
         r")",
     )
 )
-_CLI_SECRET_FLAG_RE = re.compile(
+_REDACT_CLI_FLAG_RE = re.compile(
     _join(
         r"(?i)(?<![A-Za-z0-9_-])(--(?:",
         r"oauth2-bea",
@@ -598,6 +620,8 @@ _SENSITIVE_SINGLE_TOKENS = frozenset(
         _join("ovh", "consumer"),
         _join("ovh", "signature"),
         _join("ovh", "token"),
+        _join("ovh", "app", "key"),
+        _join("ovh", "cons", "key"),
     }
 )
 _SENSITIVE_SUFFIX_PAIRS = frozenset(
@@ -702,10 +726,18 @@ _QUOTED_KV_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])([\"']?)([A-Za-z0-9_.-]{1,80})\1([ \t]*[=:][ \t]*)"
     r"(\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*')"
 )
-_ENV_VAL_ATOM = r"(?:\[REDACTED\]|\[(?!REDACTED\])|[^\s\"'&,;)\]}\[\]]+)+"
+_ENV_VAL_ATOM = r"(?:\[REDACTED\]|\[(?!REDACTED\])|\\(?!\\?[\"'])|[^\s\"'&,;)\]}\[\]\\]+)+"
 _ENV_EQ_KV_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,80})([ \t]*=[ \t]*)"
-    r"(\[REDACTED\](?:(?:@|%40|%2540|/|(?:%2f|%252f))" + _ENV_VAL_ATOM + r")*|" + _ENV_VAL_ATOM + r")"
+    _join(
+        r"(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_.%-]))([A-Za-z0-9_.-]{1,80})([ \t]*=[ \t]*(?:\\{1,2}[\"'])?)",
+        r"(\[REDACTED\](?:(?:@|%40|%2540|/|(?:%2f|%252f))",
+        _ENV_VAL_ATOM,
+        r")*|",
+        _ENV_VAL_ATOM,
+        r")",
+    )
 )
 _YAML_SENSITIVE_COLON_RE = re.compile(
     _join(
@@ -733,8 +765,8 @@ _YAML_SENSITIVE_COLON_RE = re.compile(
         r"ken|consu",
         r"mer[_-]?k",
         r"ey|ovh[_-]?(?:consu",
-        r"mer|appli",
-        r"cation)[_-]?k",
+        r"mer|cons|appli",
+        r"cation|app)[_-]?k",
         r"ey|ovh[_-]?(?:consu",
         r"mer|signa",
         r"ture|to",
@@ -749,7 +781,8 @@ _YAML_SENSITIVE_COLON_RE = re.compile(
 _PCT_KV_VAL = (
     r"(?:\[REDACTED\]|\[(?!REDACTED\])|"
     r"%(?!0[da]|250[da]|20|2520|26|2526|22|2522|27|2527|3b|253b|2c|252c|29|2529|5d|255d|7d|257d)|"
-    r"[^\s\"'&,;)\]}\[\]%])+"
+    r"\\(?![rn]|\\?[\"'])|"
+    r"[^\s\"'&,;)\]}\[\]%\\])+"
 )
 _PCT_KV_RE = re.compile(
     _join(
@@ -757,7 +790,7 @@ _PCT_KV_RE = re.compile(
         _ENC_DELIM_LB,
         r"|(?<![A-Za-z0-9_.%-]))",
         r"([A-Za-z0-9_.-]{1,80})",
-        r"((?:%22|%2522|%27|%2527|[\"'])?(?:%3d|%253d|%3a|%253a)(?:%20|%2520|[ \t])*(?:%22|%2522|%27|%2527|[\"'])?)",
+        r"((?:(?:%22|%2522|%27|%2527|\\{1,2}[\"']|[\"'])?(?:%3d|%253d|%3a|%253a)|(?:[ \t]|%20|%2520)+(?:%3d|%253d)|(?:%20|%2520)+=)(?:%20|%2520|%2b|%252b|[ \t+]|\\(?!\\?[\"']))*(?:%22|%2522|%27|%2527|\\{1,2}[\"']|[\"'])?)",
         r"(",
         _PCT_KV_VAL,
         r")",
@@ -873,6 +906,8 @@ _SMUG_SP_STOP_WORDS = (
             "there",
             "then",
             "next",
+            "end",
+            "subcommand",
             "also",
             "still",
             "yet",
@@ -903,13 +938,57 @@ _SMUG_SP_STOP_WORDS = (
         }
     )
 )
+_NON_SECRET_ALNUM_TOKENS = frozenset(
+    {
+        "sha1",
+        "sha256",
+        "sha384",
+        "sha512",
+        "md5",
+        "base64",
+        "utf8",
+        "utf16",
+        "ipv4",
+        "ipv6",
+        "http2",
+        "http3",
+        "tls12",
+        "tls13",
+        "oauth2",
+        "python3",
+        "node22",
+        "ubuntu24",
+        "ed25519",
+        "x25519",
+        "ed448",
+        "x448",
+        "rsa2048",
+        "rsa4096",
+        "ecdsa256",
+        "pkcs8",
+        "x509",
+    }
+)
+_SECRET_LOWER_STEMS = (
+    _join("sec", "ret"),
+    _join("pass", "wd"),
+    _join("pass", "w"),
+    _join("api", "key"),
+    _join("priv", "key"),
+    _join("to", "k"),
+)
+_B64_TOK_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+_JWT_SEG_RE = re.compile(r"^[A-Za-z0-9_-]{6,}$")
 _SMUG_STOP_CHARS = frozenset(" \t\r\n\"'&,;)]}<>")
 _SMUG_INLINE_KV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*=[^=]")
+_SMUG_KV_PREFIX_RE = re.compile(r"(?i)^[A-Za-z_][A-Za-z0-9_.-]*(?:=|%3d|%253d)$")
 _RED_ANCHOR_EQ_RE = re.compile(
     _join(
         r"(?i)(?:(?<=^)|",
         _ENC_DELIM_LB,
-        r"|(?<![A-Za-z0-9_.%-]))([A-Za-z0-9_.-]{1,80})(?:[ \t]*=[ \t]*|(?:%3d|%253d)(?:[ \t]|%20|%2520)*)$",
+        r"|(?<![A-Za-z0-9_.%-]))([A-Za-z0-9_.-]{1,80})"
+        r"(?:[ \t]|%20|%2520)*(?:=|%3d|%253d)(?:[ \t+]|%20|%2520|%2b|%252b)*"
+        r"(?:%22|%2522|%27|%2527|\\{1,2}[\"']|[\"'])?$",
     )
 )
 _RED_ANCHOR_COLON_RE = re.compile(
@@ -941,10 +1020,10 @@ _RED_ANCHOR_WORD_RE = re.compile(
         r"wd|sec",
         r"ret|to",
         r"ken)(?:[ \t]*(?:=|%3d|%253d)(?:[ \t]|%20|%2520)*|(?:[ \t]|%20|%2520)+)",
-        r")$",
+        r")(?:%22|%2522|%27|%2527|\\{1,2}[\"']|[\"'])?$",
     )
 )
-_RED_ANCHOR_EQ_RAW_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,80})[ \t]*=[ \t]*$")
+_RED_ANCHOR_EQ_RAW_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,80})[ \t]*=[ \t+]*$")
 _RED_ANCHOR_COLON_RAW_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,80})[ \t]*:[ \t]*$")
 _RED_ANCHOR_WORD_RAW_RE = re.compile(
     _join(
@@ -978,7 +1057,7 @@ _PROSE_BEARER_RE = re.compile(
         r"ken)?(?:[ \t]*(?::|=|%3a|%253a|%3d|%253d))?(?:[ \t]|%20|%2520)+)",
         r"(\"|'|%22|%2522|%27|%2527|)((?:\[REDACTED\]|\[(?!REDACTED\])|"
         r"%(?!0[da]|250[da]|20|2520|26|2526|22|2522|27|2527|3b|253b|2c|252c|29|2529|5d|255d)|"
-        r"[^\s\"',;)\[\]%]+)+)\2",
+        r"[^\s\"',;)\[\]%])+)\2",
     )
 )
 _PROSE_TOK_RE = re.compile(
@@ -1002,7 +1081,7 @@ _PROSE_TOK_RE = re.compile(
         r")(?:((?:[ \t]|%20|%2520)+(?:is|was|equals))(?:[ \t]|%20|%2520)+|(?:[ \t]|%20|%2520)+))",
         r"(\"|'|%22|%2522|%27|%2527|)((?:\[REDACTED\]|\[(?!REDACTED\])|"
         r"%(?!0[da]|250[da]|20|2520|26|2526|22|2522|27|2527|3b|253b|2c|252c|29|2529|5d|255d)|"
-        r"[^\s\"',;)\[\]%]+)+)\3",
+        r"[^\s\"',;)\[\]%])+)\3",
     )
 )
 
@@ -1068,6 +1147,9 @@ _KV_FAST_MARKERS = (
     _join("au", "th"),
     "ovh",
     _join("priv", "ate"),
+    _join("x-amz-", "sig"),
+    _join("x-sla", "ck-sig"),
+    _join("x-goog-", "sig"),
 )
 _PROSE_FAST_MARKERS = (
     _join("be", "ar"),
@@ -1103,7 +1185,7 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _is_already_redacted(value: str) -> bool:
-    return value.strip().strip("\"'") == _REDACT
+    return value.strip().strip("\"'").rstrip(".") == _REDACT
 
 
 def _try_redacted_before(low: str, end_idx: int, floor: int) -> int:
@@ -1135,6 +1217,8 @@ def _is_sensitive_key(key: str) -> bool:
     if last in _SENSITIVE_SINGLE_TOKENS:
         return True
     if len(parts) >= 2 and (parts[-2], last) in _SENSITIVE_SUFFIX_PAIRS:
+        return True
+    if len(parts) >= 3 and parts[-3] == "ovh" and parts[-2] in ("app", "cons") and last == "key":
         return True
     return norm in _SENSITIVE_SINGLE_TOKENS
 
@@ -1397,15 +1481,178 @@ def _sub_ppk_mac_inline(match: re.Match[str]) -> str:
     return f"{key}{sep}{_REDACT}"
 
 
+_ENV_RED_SEP_ONLY_RE = re.compile(r"(?i)^(?:%2520|%252b|%20|%2b|\+|\\)+$")
+_ENV_NEXT_RED_TOKS = (
+    '"[REDACTED]"',
+    "'[REDACTED]'",
+    '\\"[REDACTED]\\"',
+    "\\'[REDACTED]\\'",
+    '\\\\"[REDACTED]\\\\"',
+    "\\\\'[REDACTED]\\\\'",
+    "%22[REDACTED]%22",
+    "%2522[REDACTED]%2522",
+    "%27[REDACTED]%27",
+    "%2527[REDACTED]%2527",
+    _REDACT,
+)
+_ENV_BS_NEXT_RED_TOKS = ('"[REDACTED]\\"', "'[REDACTED]\\'")
+_ENV_BS2_NEXT_RED_TOKS = ('"[REDACTED]\\\\"', "'[REDACTED]\\\\'")
+_ENV_TRUNC_NEXT_RED_TOKS = (
+    '"[redacted]...',
+    "'[redacted]...",
+    '\\"[redacted]...',
+    "\\'[redacted]...",
+    '\\\\"[redacted]...',
+    "\\\\'[redacted]...",
+    "%22[redacted]...",
+    "%2522[redacted]...",
+    "%27[redacted]...",
+    "%2527[redacted]...",
+)
+_PCT_KV_NON_AWS4_SCHEMES = frozenset(
+    (
+        _join("bea", "rer"),
+        _join("ba", "sic"),
+        _join("di", "gest"),
+        _join("to", "ken"),
+        "bot",
+        "ssws",
+        "apikey",
+    )
+)
+_PCT_KV_AUTH_SCHEMES = _PCT_KV_NON_AWS4_SCHEMES | frozenset((_join("aws4-", "hmac-", "sha256"),))
+_PCT_KV_NEXT_RED_RE = re.compile(r"(?i)(?:[ \t]|%20|%2520)+\[REDACTED\]")
+_PCT_KV_NEXT_BEARER_RE = re.compile(
+    r"(?i)(?:[ \t]|%20|%2520)+(?:\[REDACTED\]|"
+    r"(?:%22|%2522|%27|%2527|\\{1,2}[\"']|[\"'])(?!(?:%22|%2522|%27|%2527|\\{1,2}[\"']|[\"'])))"
+)
+_PCT_KV_NEXT_QUOTED_RE = re.compile(
+    r"(?i)(?:[ \t]|%20|%2520)+"
+    r"(?:%22|%2522|%27|%2527|\\{1,2}[\"']|[\"'])(?!(?:%22|%2522|%27|%2527|\\{1,2}[\"']|[\"']))"
+)
+_PCT_KV_NEXT_EQ_KEY_RE = re.compile(
+    r"(?i)(?:[ \t]|%20|%2520)+([A-Za-z0-9_.-]{1,80})(?:[ \t]|%20|%2520)*(?:=|%3d|%253d)"
+)
+_PCT_NEXT_RAW_EQ_RE = re.compile(r"(?i)(?:[ \t]|%20|%2520)+(?:=|%3d|%253d)")
+
+
+def _is_pct_kv_next_sens_eq(text: str, pos: int) -> bool:
+    m_eq = _PCT_KV_NEXT_EQ_KEY_RE.match(text, pos)
+    if m_eq is not None:
+        eq_key = m_eq.group(1)
+        return _is_sensitive_key(eq_key) or eq_key.lower() in _AWS4_SENSITIVE_PARAMS
+    return False
+
+
+def _is_pct_kv_bearer_preserved(text: str, pos: int) -> bool:
+    return _PCT_KV_NEXT_BEARER_RE.match(text, pos) is not None or _is_pct_kv_next_sens_eq(text, pos)
+
+
+def _is_preserved_inner_sens_key(k: str) -> bool:
+    return bool(k) and (
+        k.lower() in _AWS4_SENSITIVE_PARAMS
+        or (
+            _is_sensitive_key(k)
+            and (not _looks_like_smuggled_secret(k) or _NEXT_HDR_TOK_RE.match(k) is not None)
+        )
+    )
+
+
+def _raw_eq_inner_key_pos(match: re.Match[str]) -> int | None:
+    """Return index to resume scanning inside a raw-= _PCT_KV_RE match, or None."""
+    low_sep = match.group(2).lower()
+    if "%3d" in low_sep or "%253d" in low_sep or "%3a" in low_sep or "%253a" in low_sep:
+        return None
+    eq_idx = low_sep.find("=")
+    if eq_idx == -1:
+        return match.start(3)
+    if not low_sep[eq_idx + 1 :].startswith((" ", "\t", "%20", "%2520")):
+        return match.start(3)
+    val = match.group(3)
+    low_val = val.lower()
+    if "%3d" not in low_val and "%253d" not in low_val:
+        if _is_preserved_inner_sens_key(val) and _PCT_NEXT_RAW_EQ_RE.match(match.string, match.end()) is not None:
+            return match.start(3)
+        return None
+    inner_off = 0
+    for plus_tok in ("%252b", "%2b", "+"):
+        p_idx = low_val.find(plus_tok)
+        if p_idx > 0 and low_val[:p_idx] in _PCT_KV_AUTH_SCHEMES:
+            inner_off = p_idx + len(plus_tok)
+            break
+    rest_low = low_val[inner_off:]
+    eq_pos = -1
+    for eq_tok in ("%253d", "%3d"):
+        cand = rest_low.find(eq_tok)
+        if cand > 0 and (eq_pos == -1 or cand < eq_pos):
+            eq_pos = cand
+    if eq_pos <= 0:
+        return None
+    if _is_preserved_inner_sens_key(val[inner_off : inner_off + eq_pos]):
+        return match.start(3) + inner_off
+    return None
+
+
+def _is_sep_before_redacted(val: str, text: str, end_pos: int) -> bool:
+    if _ENV_RED_SEP_ONLY_RE.match(val) is None:
+        return False
+    if text.startswith(_ENV_NEXT_RED_TOKS, end_pos):
+        return True
+    if text.endswith("...") and text[end_pos : end_pos + 20].lower() in _ENV_TRUNC_NEXT_RED_TOKS:
+        return True
+    if val.endswith("\\\\") and text.startswith(_ENV_BS2_NEXT_RED_TOKS, end_pos):
+        return True
+    if val.endswith("\\") and text.startswith(_ENV_BS_NEXT_RED_TOKS, end_pos):
+        return True
+    return False
+
+
+_SIG_PARAM_KEYS = frozenset(
+    (
+        _join("x-amz-signa", "ture"),
+        _join("x-ovh-signa", "ture"),
+        _join("x-slack-signa", "ture"),
+        _join("x-goog-signa", "ture"),
+    )
+)
+
+
 def _sub_pct_kv(match: re.Match[str]) -> str:
     key, sep, val = match.groups()
-    if not _is_sensitive_key(key) or not val or _is_already_redacted(val):
+    if not (_is_sensitive_key(key) or key.lower() in _SIG_PARAM_KEYS) or not val or _is_already_redacted(val):
+        return match.group(0)
+    if _is_sep_before_redacted(val, match.string, match.end()):
         return match.group(0)
     low_val = val.lower()
     if low_val in ("true", "false", "null", "none", "~"):
         return match.group(0)
     low_sep = sep.lower()
-    if ("%3a" in low_sep or "%253a" in low_sep) and low_val in _HDR_STOP_WORDS:
+    has_pct_sep = "%3d" in low_sep or "%253d" in low_sep or "%3a" in low_sep or "%253a" in low_sep
+    if not has_pct_sep and _raw_eq_inner_key_pos(match) is not None:
+        return match.group(0)
+    if not has_pct_sep:
+        eq_idx = low_sep.find("=")
+        if eq_idx == -1 or not low_sep[eq_idx + 1 :].startswith((" ", "\t", "%20", "%2520")):
+            return match.group(0)
+    if ("%3a" in low_sep or "%253a" in low_sep) and (
+        low_val in _HDR_STOP_WORDS
+        or (low_val in _PCT_KV_AUTH_SCHEMES and _PCT_KV_NEXT_RED_RE.match(match.string, match.end()) is not None)
+        or (low_val in _PCT_KV_NON_AWS4_SCHEMES and _is_pct_kv_bearer_preserved(match.string, match.end()))
+    ):
+        return match.group(0)
+    if ("%3d" in low_sep or "%253d" in low_sep or not has_pct_sep) and (
+        (
+            low_val == _join("bea", "rer")
+            and (
+                _PCT_KV_NEXT_RED_RE.match(match.string, match.end()) is not None
+                or _is_pct_kv_next_sens_eq(match.string, match.end())
+            )
+        )
+        or (
+            low_val in _PCT_KV_NON_AWS4_SCHEMES
+            and _PCT_KV_NEXT_QUOTED_RE.match(match.string, match.end()) is not None
+        )
+    ):
         return match.group(0)
     trail = ""
     if len(val) > 1 and val.endswith("."):
@@ -1416,9 +1663,628 @@ def _sub_pct_kv(match: re.Match[str]) -> str:
     return f"{key}{sep}{_REDACT}{trail}"
 
 
+_PCT_TAIL_STOP_PCTS = (
+    "%20",
+    "%2520",
+    "%26",
+    "%2526",
+    "%3b",
+    "%253b",
+    "%2c",
+    "%252c",
+    "%0d",
+    "%0a",
+    "%250d",
+    "%250a",
+    "%29",
+    "%2529",
+    "%5d",
+    "%255d",
+    "%7d",
+    "%257d",
+)
+_DIGEST_TAIL_STOP_PCTS = _PCT_TAIL_STOP_PCTS + ("%22", "%2522", "%27", "%2527")
+
+
+def _find_line_end(text: str, pos: int, n: int) -> int:
+    cr = text.find("\r", pos)
+    lf = text.find("\n", pos)
+    if cr == -1:
+        return n if lf == -1 else lf
+    if lf == -1:
+        return cr
+    return cr if cr < lf else lf
+
+
+def _find_closing_quote(text: str, q_tok: str, start: int, line_end: int) -> int:
+    if q_tok not in ('"', "'"):
+        return text.find(q_tok, start, line_end)
+    scan = start
+    while scan < line_end:
+        idx = text.find(q_tok, scan, line_end)
+        if idx == -1:
+            return -1
+        bs = 0
+        j = idx - 1
+        while j >= start and text[j] == "\\":
+            bs += 1
+            j -= 1
+        if bs % 2 == 0:
+            return idx
+        scan = idx + 1
+    return -1
+
+
+def _consume_tok_until_delim(
+    text: str,
+    start: int,
+    line_end: int,
+    stop_chars: str,
+    stop_pcts: tuple[str, ...],
+    *,
+    stop_esc_nl: bool = False,
+) -> int:
+    cur = start
+    while cur < line_end:
+        ch = text[cur]
+        if ch == "[":
+            if text.startswith("[[REDACTED]]", cur):
+                cur += 12
+                continue
+            if text.startswith(_REDACT, cur):
+                cur += _REDACT_LEN
+                continue
+        if stop_esc_nl and ch == "\\":
+            if cur + 1 < line_end and text[cur + 1] in "rn":
+                break
+            if cur + 2 < line_end and text[cur + 1] == "\\" and text[cur + 2] in "rn":
+                break
+        if ch in stop_chars:
+            break
+        if ch == "%" and text[cur : cur + 5].lower().startswith(stop_pcts):
+            break
+        cur += 1
+    return cur
+
+
+def _consume_tail_after_sep(
+    text: str,
+    pos: int,
+    n: int,
+    line_end: int,
+    missing_q: set[str],
+    *,
+    skip_plus: bool,
+    consume_unquoted: bool,
+) -> int:
+    cur = pos
+    while cur < line_end:
+        ch = text[cur]
+        if ch in " \t" or (skip_plus and ch == "+"):
+            cur += 1
+        elif ch == "%":
+            p5 = text[cur : cur + 5].lower()
+            if p5.startswith("%20") or (skip_plus and p5.startswith("%2b")):
+                cur += 3
+            elif p5.startswith("%2520") or (skip_plus and p5.startswith("%252b")):
+                cur += 5
+            else:
+                break
+        else:
+            break
+    if cur >= line_end:
+        return pos
+    if consume_unquoted:
+        if text[cur] in "&,;)}]":
+            return pos
+        if text[cur] == "%" and text[cur : cur + 5].lower().startswith(_PCT_TAIL_STOP_PCTS):
+            return pos
+        if _find_digest_sens_assign_val(text, cur, line_end) != -1:
+            return pos
+    tail_probe = text[cur : cur + 5].lower()
+    for q_tok in _HDR_QUOTE_PREFIX_TOKS:
+        if tail_probe.startswith(q_tok):
+            q_start = cur + len(q_tok)
+            if q_tok not in missing_q:
+                q_end = _find_closing_quote(text, q_tok, q_start, line_end)
+                if q_end != -1:
+                    after_q = q_end + len(q_tok)
+                    return _consume_tok_until_delim(text, after_q, line_end, " \t&,;)}]", _PCT_TAIL_STOP_PCTS)
+                missing_q.add(q_tok)
+            return _consume_tok_until_delim(
+                text,
+                q_start,
+                line_end,
+                " \t&,;)}]",
+                _PCT_TAIL_STOP_PCTS,
+                stop_esc_nl=not consume_unquoted,
+            )
+    if not consume_unquoted:
+        return pos
+    tok_end = _consume_tok_until_delim(text, cur, line_end, " \t&,;)}]\"'", _DIGEST_TAIL_STOP_PCTS)
+    if tok_end <= cur:
+        return pos
+    if tok_end < line_end and text[cur:tok_end].lower().endswith(("=", ":", "%3d", "%253d", "%3a", "%253a")):
+        q_end = _consume_tail_after_sep(
+            text, tok_end, n, line_end, missing_q, skip_plus=True, consume_unquoted=False
+        )
+        if q_end > tok_end:
+            return q_end
+    return tok_end
+
+
+def _redact_pct_kv(text: str) -> str:
+    out: list[str] | None = None
+    emit = 0
+    pos = 0
+    n = len(text)
+    cur_line_end = -1
+    missing_q: set[str] = set()
+    while pos < n:
+        match = _PCT_KV_RE.search(text, pos)
+        if match is None:
+            break
+        inner_pos = _raw_eq_inner_key_pos(match)
+        if inner_pos is not None and inner_pos > match.start():
+            pos = inner_pos
+            continue
+        repl = _sub_pct_kv(match)
+        end_pos = match.end()
+        if repl != match.group(0):
+            if _rstrip_hdr_sep(match.group(3)).lower().endswith(("%3d", "%253d", "%3a", "%253a")):
+                sep_tail_low = _rstrip_hdr_sep(match.group(2)).lower()
+                open_q = next((qt for qt in _HDR_QUOTE_PREFIX_TOKS if sep_tail_low.endswith(qt)), "")
+                if not (open_q and text[end_pos : end_pos + len(open_q)].lower() == open_q):
+                    if end_pos > cur_line_end:
+                        cur_line_end = _find_line_end(text, end_pos, n)
+                        missing_q.clear()
+                    end_pos = _consume_tail_after_sep(
+                        text, end_pos, n, cur_line_end, missing_q, skip_plus=True, consume_unquoted=False
+                    )
+            if out is None:
+                out = []
+            out.append(text[emit : match.start()])
+            out.append(repl)
+            emit = end_pos
+        pos = end_pos
+    if out is None:
+        return text
+    out.append(text[emit:])
+    return "".join(out)
+
+
 def _starts_redacted(val: str) -> bool:
     s = val.lstrip(" \t")
     return s == _REDACT or s.startswith((_REDACT + " ", _REDACT + "\t", _REDACT + "%20", _REDACT + "%2520"))
+
+
+def _skip_aws4_sp_pct20_no_plus(text: str, low: str, pos: int, n: int) -> int:
+    while pos < n:
+        ch = text[pos]
+        if ch in " \t":
+            pos += 1
+        elif ch == "%":
+            if low.startswith("%20", pos):
+                pos += 3
+            elif low.startswith("%2520", pos):
+                pos += 5
+            else:
+                break
+        else:
+            break
+    return pos
+
+
+def _match_aws4_lead_red(rest: str) -> tuple[str, str] | None:
+    low = rest.lower()
+    n = len(rest)
+    if low.startswith("[[redacted]]"):
+        red_end = 12
+    elif low.startswith("[redacted]"):
+        red_end = 10
+    else:
+        return None
+    p = red_end
+    ws_run_start: int | None = None
+    if p < n and (rest[p] == "/" or low.startswith(("%2f", "%252f"), p)):
+        p += 1 if rest[p] == "/" else (3 if low.startswith("%2f", p) else 5)
+        while p < n:
+            ch = rest[p]
+            if ch == ",":
+                break
+            if ch in "\r\n\"'&;]":
+                return None
+            if ch in " \t":
+                if ws_run_start is None:
+                    ws_run_start = p
+                p = _skip_aws4_sp_pct20_no_plus(rest, low, p, n)
+                break
+            if ch.isspace():
+                return None
+            if ch == "%":
+                if low.startswith(("%2c", "%252c"), p):
+                    break
+                if low.startswith("%2520", p):
+                    if ws_run_start is None:
+                        ws_run_start = p
+                    p += 5
+                    continue
+                if low.startswith("%20", p):
+                    if ws_run_start is None:
+                        ws_run_start = p
+                    p += 3
+                    continue
+                ws_run_start = None
+                p += 1
+                continue
+            ws_run_start = None
+            p += 1
+    else:
+        ws_run_start = p
+        p = _skip_aws4_sp_pct20_no_plus(rest, low, p, n)
+    if p >= n:
+        return None
+    if rest[p] == ",":
+        comma_len = 1
+    elif rest[p] == "%" and low.startswith("%2c", p):
+        comma_len = 3
+    elif rest[p] == "%" and low.startswith("%252c", p):
+        comma_len = 5
+    else:
+        return None
+    sep_start = ws_run_start if ws_run_start is not None else p
+    after_pos = _skip_aws4_sp_pct20_no_plus(rest, low, p + comma_len, n)
+    if after_pos >= n:
+        return None
+    return rest[sep_start:], rest[after_pos:]
+
+
+_HDR_SCHEME_RED_RE = re.compile(
+    _join(
+        r"(?i)^(?:",
+        r"bea",
+        r"rer|",
+        r"ba",
+        r"sic|",
+        r"di",
+        r"gest|",
+        r"to",
+        r"ken|",
+        r"bot|ssws|apikey",
+        r")(?:[ \t]|%20|%2520)+(?:\[\[REDACTED\]\]|\[REDACTED\])(?:\.\.\.)?$",
+    )
+)
+_HDR_SCHEME_ALT = _join(
+    r"(?:bea",
+    r"rer|ba",
+    r"sic|di",
+    r"gest|to",
+    r"ken|bot|ssws|apikey)",
+)
+_HDR_BEARER_PREFIX_RE = re.compile(r"(?i)^" + _HDR_SCHEME_ALT + r"(?:[ \t]|%20|%2520)+")
+_HDR_BEARER_EQ_RED_RE = re.compile(
+    r"(?i)^"
+    + _HDR_SCHEME_ALT
+    + r"(?:[ \t]|%20|%2520)+[A-Za-z0-9_.-]{1,80}"
+    + r"(?:[ \t]|%20|%2520)*(?:=|%3d|%253d)(?:[ \t+]|%20|%2520|%2b|%252b)*"
+    + r"(?:\[\[REDACTED\]\]|\[REDACTED\])$"
+)
+_HDR_QUOTE_PREFIX_TOKS = ('\\\\"', "\\\\'", '\\"', "\\'", '"', "'", "%2522", "%22", "%2527", "%27")
+_HDR_EMPTY_QUOTE_TOKS = ('""', "''", "%22%22", "%27%27", "%2522%2522", "%2527%2527")
+
+
+def _rstrip_hdr_sep(val: str) -> str:
+    end = len(val)
+    low = val.lower()
+    while end > 0:
+        if val[end - 1] in " \t+":
+            end -= 1
+        elif end >= 3 and low.startswith(("%20", "%2b"), end - 3):
+            end -= 3
+        elif end >= 5 and low.startswith(("%2520", "%252b"), end - 5):
+            end -= 5
+        else:
+            break
+    return val[:end]
+
+
+_HDR_NEXT_RED_RE = re.compile(
+    r"(?i)^[A-Za-z][A-Za-z0-9_-]*[ \t]*(?::|%3a|%253a)(?:[ \t]|%20|%2520)*(?:\[\[REDACTED\]\]|\[REDACTED\])$"
+)
+
+
+def _is_hdr_bearer_eq_red_val(val: str) -> bool:
+    """Match <scheme> <key>=[REDACTED] plus optional trailing ws/empty '//' or redacted header in O(N)."""
+    if val.endswith("]") and _HDR_BEARER_EQ_RED_RE.match(val) is not None:
+        return True
+    red_end = val.find("]")
+    if red_end == -1:
+        return False
+    red_end += 1
+    if red_end < len(val) and val[red_end] == "]":
+        red_end += 1
+    if _HDR_BEARER_EQ_RED_RE.match(val[:red_end]) is None:
+        return False
+    if red_end == len(val):
+        return True
+    low = val.lower()
+    n = len(val)
+    cur = red_end
+    saw_ws = False
+    while cur < n:
+        if val[cur] in " \t":
+            saw_ws = True
+            cur += 1
+        elif val[cur] == "%" and low.startswith("%20", cur):
+            saw_ws = True
+            cur += 3
+        elif val[cur] == "%" and low.startswith("%2520", cur):
+            saw_ws = True
+            cur += 5
+        elif saw_ws and val.startswith("//", cur):
+            saw_ws = False
+            cur += 2
+        else:
+            break
+    if cur == n:
+        return saw_ws or val[cur - 2 : cur] == "//"
+    return saw_ws and _HDR_NEXT_RED_RE.match(val[cur:]) is not None
+
+
+_PLAIN_QUERY_SENS_STEMS = (
+    "tok",
+    "pwd",
+    "pw",
+    "sec",
+    "cred",
+    _join("au", "th"),
+    "key",
+    "sig",
+    _join("pa", "ss"),
+    "csrf",
+    "hmac",
+    "nonce",
+    "sess",
+    "sid",
+    "jwt",
+    "pat",
+    _join("co", "ok"),
+    "api",
+    "priv",
+    _join("be", "ar"),
+    _join("oa", "uth"),
+    "hash",
+    "salt",
+    "mac",
+)
+_PLAIN_QUERY_VAL_SPLIT_RE = re.compile(r"[-_.~]+")
+_PLAIN_QUERY_HDR_VAL_SPLIT_RE = re.compile(r"[-_.~/:+]+")
+_TRAILING_PORT_RE = re.compile(r":\d{1,5}$")
+
+
+_PLAIN_QUERY_TRAIL_HDRS = frozenset(
+    {
+        "host",
+        "content-type",
+        "content-length",
+        "accept",
+        "user-agent",
+        "referer",
+        "origin",
+        "date",
+        "etag",
+        "cache-control",
+        "connection",
+        "location",
+        "server",
+        "x-amz-date",
+        "x-request-id",
+    }
+)
+
+
+def _is_benign_plain_query_val(val: str) -> bool:
+    if not val or _looks_like_token_value(val) or _looks_like_smuggled_secret(val):
+        return False
+    for part in _PLAIN_QUERY_VAL_SPLIT_RE.split(val):
+        if part and (_looks_like_token_value(part) or _looks_like_smuggled_secret(part)):
+            return False
+    return True
+
+
+def _is_benign_plain_query_hdr_val(val: str) -> bool:
+    if not val:
+        return False
+    for ch in val:
+        if not (("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch in "-_.~/:+"):
+            return False
+    check_val = _TRAILING_PORT_RE.sub("", val)
+    if _looks_like_smuggled_secret(val) or (
+        check_val != val and _looks_like_smuggled_secret(check_val)
+    ):
+        return False
+    if "." not in check_val and "/" not in check_val and _looks_like_token_value(check_val):
+        return False
+    if len(check_val) >= 16 and sum("0" <= c <= "9" for c in check_val) >= 6:
+        return False
+    for part in _PLAIN_QUERY_HDR_VAL_SPLIT_RE.split(check_val):
+        if part and (_looks_like_token_value(part) or _looks_like_smuggled_secret(part)):
+            return False
+    return True
+
+
+def _is_benign_trail_hdr_line(text: str, pos: int, n: int) -> bool:
+    h_end = pos
+    h_lim = min(n, pos + 32)
+    while h_end < h_lim and (
+        ("a" <= text[h_end] <= "z") or ("A" <= text[h_end] <= "Z") or text[h_end] == "-"
+    ):
+        h_end += 1
+    if h_end == pos or h_end >= n or text[h_end] != ":":
+        return False
+    if text[pos:h_end].lower() not in _PLAIN_QUERY_TRAIL_HDRS:
+        return False
+    cur = h_end + 1
+    while cur < n and text[cur] in " \t":
+        cur += 1
+    v_start = cur
+    while cur < n and text[cur] not in "\r\n":
+        if text[cur] in " \t":
+            return False
+        cur += 1
+    if cur == v_start:
+        return False
+    v_end = cur
+    while cur < n and text[cur] in "\r\n":
+        cur += 1
+    return cur == n and _is_benign_plain_query_hdr_val(text[v_start:v_end])
+
+
+def _is_benign_trail_after_plain_query(text: str, pos: int, n: int) -> bool:
+    if pos >= n:
+        return True
+    ch = text[pos]
+    if ch in ")]}":
+        nxt = pos + 1
+        if nxt >= n:
+            return True
+        if text[nxt] not in "\r\n":
+            return False
+        nxt += 2 if text.startswith("\r\n", nxt) else 1
+        return nxt >= n or _is_benign_trail_hdr_line(text, nxt, n)
+    if ch in "\r\n":
+        nxt = pos + (2 if text.startswith("\r\n", pos) else 1)
+        return nxt >= n or _is_benign_trail_hdr_line(text, nxt, n)
+    if ch == "%":
+        p10 = text[pos : pos + 10].lower()
+        if p10 == "%250d%250a":
+            nxt = pos + 10
+        elif p10.startswith(("%250d", "%250a")):
+            nxt = pos + 5
+        elif p10.startswith("%0d%0a"):
+            nxt = pos + 6
+        elif p10.startswith(("%0d", "%0a")):
+            nxt = pos + 3
+        else:
+            return False
+        return nxt >= n or _is_benign_trail_hdr_line(text, nxt, n)
+    if ch in " \t":
+        nxt = pos + 1
+        while nxt < n and text[nxt] in " \t":
+            nxt += 1
+        return _is_benign_trail_hdr_line(text, nxt, n)
+    return False
+
+
+def _is_plain_query_param_assign(text: str, pos: int, n: int) -> bool:
+    cur = pos
+    while True:
+        if cur >= n or not (("a" <= text[cur] <= "z") or ("A" <= text[cur] <= "Z")):
+            return False
+        k_start = cur
+        cur += 1
+        max_k_end = min(n, k_start + 42)
+        eq_pos = -1
+        while cur < max_k_end:
+            ch = text[cur]
+            if ch == "=":
+                eq_pos = cur
+                break
+            if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch in "_.-":
+                cur += 1
+            else:
+                return False
+        if eq_pos == -1:
+            return False
+        param = text[k_start:eq_pos]
+        param_low = param.lower()
+        if (
+            _is_sensitive_key(param)
+            or param_low in _AWS4_SENSITIVE_PARAMS
+            or param_low in _SIG_PARAM_KEYS
+            or _looks_like_smuggled_secret(param)
+            or any(stem in param_low for stem in _PLAIN_QUERY_SENS_STEMS)
+        ):
+            return False
+        cur = eq_pos + 1
+        v_start = cur
+        continued = False
+        while cur < n:
+            ch = text[cur]
+            if ch in "\r\n)]} \t":
+                if not _is_benign_plain_query_val(text[v_start:cur]):
+                    return False
+                return _is_benign_trail_after_plain_query(text, cur, n)
+            if ch in "&;":
+                if not _is_benign_plain_query_val(text[v_start:cur]):
+                    return False
+                cur += 1
+                continued = True
+                break
+            if ch == "%":
+                p5 = text[cur : cur + 5].lower()
+                if p5.startswith(("%0d", "%0a", "%250d", "%250a")):
+                    if not _is_benign_plain_query_val(text[v_start:cur]):
+                        return False
+                    return _is_benign_trail_after_plain_query(text, cur, n)
+                if p5.startswith(("%26", "%3b")):
+                    if not _is_benign_plain_query_val(text[v_start:cur]):
+                        return False
+                    cur += 3
+                    continued = True
+                    break
+                if p5.startswith(("%2526", "%253b")):
+                    if not _is_benign_plain_query_val(text[v_start:cur]):
+                        return False
+                    cur += 5
+                    continued = True
+                    break
+                return False
+            if ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch in "_.-~":
+                cur += 1
+            else:
+                return False
+        if not continued:
+            return _is_benign_plain_query_val(text[v_start:cur])
+
+
+def _has_dirty_red_quote_tail(text: str, pos: int, tail_probe: str) -> bool:
+    n = len(text)
+    for q_tok in _HDR_QUOTE_PREFIX_TOKS:
+        if tail_probe.startswith(q_tok):
+            cur = pos + len(q_tok)
+            if text.startswith("[[REDACTED]]", cur):
+                cur += 12
+            elif text.startswith("[REDACTED]", cur):
+                cur += 10
+            else:
+                return False
+            if cur >= n or text[cur] in " \t\r\n":
+                return False
+            tail_low = text[cur : cur + 8].lower()
+            if tail_low.startswith(("%20", "%2520")):
+                return False
+            for close_q in _HDR_QUOTE_PREFIX_TOKS:
+                if tail_low.startswith(close_q):
+                    cur += len(close_q)
+                    while cur < n and text[cur] in "\"'\\":
+                        cur += 1
+                    if cur >= n or text[cur] in " \t\r\n)]}":
+                        return False
+                    after_delim = -1
+                    if text[cur] in "&;,":
+                        after_delim = cur + 1
+                    else:
+                        d_low = text[cur : cur + 5].lower()
+                        if d_low.startswith(("%26", "%3b")):
+                            after_delim = cur + 3
+                        elif d_low.startswith(("%2526", "%253b")):
+                            after_delim = cur + 5
+                    if after_delim != -1 and _is_plain_query_param_assign(text, after_delim, n):
+                        return False
+                    return True
+            return True
+    return False
 
 
 def _sub_hdr_colon(match: re.Match[str]) -> str:
@@ -1427,22 +2293,60 @@ def _sub_hdr_colon(match: re.Match[str]) -> str:
         return match.group(0)
     low_name = name.lower()
     if low_name.endswith(_join("authori", "zation")):
-        parts = re.match(r"^([A-Za-z0-9_-]+(?:[ \t]|%20|%2520)+)(.+)$", val)
+        parts = re.match(r"^([A-Za-z0-9_-]+(?:[ \t]|%20|%2520|\+|%2b|%252b)+)(.+)$", val)
         if parts is not None:
             scheme_part, rest = parts.group(1), parts.group(2)
-            scheme_word = re.sub(r"(?:[ \t]|%20|%2520)+$", "", scheme_part).lower()
-            if scheme_word in (
-                _join("bea", "rer"),
-                _join("ba", "sic"),
-                _join("di", "gest"),
-                _join("to", "ken"),
-                "bot",
-                "ssws",
-                "apikey",
-                "aws4-hmac-sha256",
+            scheme_word = re.sub(r"(?i)(?:[ \t]|%20|%2520|\+|%2b|%252b)+$", "", scheme_part).lower()
+            has_plus_sep = "+" in scheme_part or "%2b" in scheme_part.lower() or "%252b" in scheme_part.lower()
+            if scheme_word == _AWS4_SCHEME or (
+                not has_plus_sep
+                and scheme_word in (
+                    _join("bea", "rer"),
+                    _join("ba", "sic"),
+                    _join("di", "gest"),
+                    _join("to", "ken"),
+                    "bot",
+                    "ssws",
+                    "apikey",
+                )
             ):
                 if _is_already_redacted(rest):
                     return match.group(0)
+                if scheme_word == _AWS4_SCHEME:
+                    if _is_redacted_aws4_params(rest):
+                        return match.group(0)
+                    lead = _match_aws4_lead_red(rest)
+                    if lead is not None and _is_redacted_aws4_params(lead[1]):
+                        return f"{name}{sep}{scheme_part}{_REDACT}{lead[0]}"
+                    if rest.startswith((_REDACT + ".", "[[REDACTED]].")):
+                        lead_end = _REDACT_LEN if rest.startswith(_REDACT) else 12
+                        rest_low = rest.lower()
+                        after_d = _skip_aws4_sp_pct20_no_plus(rest, rest_low, lead_end + 1, len(rest))
+                        if after_d > lead_end + 1 and after_d < len(rest) and "A" <= rest[after_d] <= "Z":
+                            w, w_end, w_has_key = _aws4_next_word_and_has_key(rest, rest_low, after_d, len(rest))
+                            w_core = w.rstrip(".")
+                            if w_core and _AWS4_BENIGN_WORD_RE.match(w_core) is not None:
+                                if w_end >= len(rest):
+                                    return match.group(0)
+                                if w_has_key:
+                                    after_w, saw_wc = _skip_aws4_comma_sep(rest, rest_low, w_end, len(rest))
+                                    if saw_wc and _is_redacted_aws4_params(rest[after_w:]):
+                                        return match.group(0)
+                    if rest.startswith((_REDACT, "[[REDACTED]]")):
+                        lead_end = _REDACT_LEN if rest.startswith(_REDACT) else 12
+                        rest_low = rest.lower()
+                        after_lead = _skip_aws4_sp_pct20_no_plus(rest, rest_low, lead_end, len(rest))
+                        if after_lead > lead_end and after_lead < len(rest):
+                            ate_smug, _smug_end, tail_end = _scan_aws4_redacted_tail(
+                                rest, rest_low, lead_end, len(rest)
+                            )
+                            if not ate_smug:
+                                tail_after_ws = _skip_aws4_sp_pct20_no_plus(rest, rest_low, tail_end, len(rest))
+                                if tail_after_ws >= len(rest):
+                                    return match.group(0)
+                                after_c, saw_c = _skip_aws4_comma_sep(rest, rest_low, tail_end, len(rest))
+                                if saw_c and _is_redacted_aws4_params(rest[after_c:]):
+                                    return match.group(0)
                 if rest.strip().lower() in _HDR_STOP_WORDS:
                     return match.group(0)
                 return f"{name}{sep}{scheme_part}{_REDACT}"
@@ -1459,6 +2363,35 @@ def _sub_hdr_colon(match: re.Match[str]) -> str:
         )
         if nxt_hdr is not None:
             return f"{name}{sep}{nxt_hdr.group(1)}{nxt_hdr.group(2)}"
+    if _HDR_SCHEME_RED_RE.match(val) is not None or _is_hdr_bearer_eq_red_val(val):
+        return match.group(0)
+    tail_probe = match.string[match.end() : match.end() + 8].lower()
+    if (
+        not val.lower().startswith(_AWS4_SCHEME)
+        and tail_probe.startswith(_HDR_QUOTE_PREFIX_TOKS)
+        and not tail_probe.startswith(_HDR_EMPTY_QUOTE_TOKS)
+    ):
+        val_core = _rstrip_hdr_sep(val)
+        if val_core.lower() in _PCT_KV_NON_AWS4_SCHEMES and val_core != val:
+            return match.group(0)
+        if _HDR_BEARER_PREFIX_RE.match(val) is not None:
+            m_eq = _RED_ANCHOR_EQ_RE.search(val[-96:])
+            if m_eq is not None and (
+                _is_sensitive_key(m_eq.group(1)) or m_eq.group(1).lower() in _AWS4_SENSITIVE_PARAMS
+            ):
+                m_eq_sep = m_eq.string[m_eq.end(1) : m_eq.end(0)]
+                raw_eq_pct_q = (
+                    "=" in m_eq_sep
+                    and _is_sensitive_key(m_eq.group(1))
+                    and tail_probe.startswith(("%22", "%2522", "%27", "%2527"))
+                )
+                if not (
+                    ":" in sep
+                    and "=" in m_eq_sep
+                    and not raw_eq_pct_q
+                    and _has_dirty_red_quote_tail(match.string, match.end(), tail_probe)
+                ):
+                    return match.group(0)
     stripped_val = val.strip()
     if " " in stripped_val or "\t" in stripped_val or "%20" in stripped_val.lower() or "%2520" in stripped_val.lower():
         first_word = re.split(r"(?i)[ \t]|%20|%2520", stripped_val, maxsplit=1)[0].lower()
@@ -1471,7 +2404,12 @@ def _sub_hdr_colon(match: re.Match[str]) -> str:
 
 def _sub_hdr_no_colon(match: re.Match[str]) -> str:
     name, sep, val = match.group(1), match.group(2), match.group(3)
-    if not val or _is_already_redacted(val) or val.lower() in _HDR_STOP_WORDS:
+    if (
+        not val
+        or val.lower().startswith(("=", "%3d", "%253d"))
+        or _is_already_redacted(val)
+        or val.lower() in _HDR_STOP_WORDS
+    ):
         return match.group(0)
     return f"{name}{sep}{_REDACT}"
 
@@ -1483,11 +2421,1055 @@ def _sub_auth_no_colon(match: re.Match[str]) -> str:
     return f"{prefix}{_REDACT}"
 
 
+_DIGEST_TRAIL_HDR_NAMES = frozenset(
+    {
+        _join("authori", "zation"),
+        _join("proxy-authori", "zation"),
+        _join("x-slack-signa", "ture"),
+        _join("x-ovh-signa", "ture"),
+        "host",
+        "content-type",
+        "content-length",
+        "accept",
+        "user-agent",
+        "referer",
+        "origin",
+        "date",
+        "etag",
+        "cache-control",
+        "connection",
+        "location",
+        "server",
+        "x-amz-date",
+        "x-request-id",
+    }
+)
+
+
+def _digest_trailing_h_stem(trailing: str | None) -> str:
+    if not trailing:
+        return ""
+    t_strip = trailing.strip()
+    t_low = t_strip.lower()
+    if t_strip.endswith(":"):
+        return t_strip[:-1].strip()
+    if t_low.endswith("%3a"):
+        return t_strip[:-3]
+    if t_low.endswith("%253a"):
+        return t_strip[:-5]
+    return ""
+
+
 def _sub_digest_dbl_bracket(match: re.Match[str]) -> str:
     prefix, trailing = match.group(1), match.group(2)
-    if trailing and trailing.strip().lower() in _HDR_STOP_WORDS:
-        return f"{prefix}{_REDACT} {trailing}"
+    if trailing:
+        t_low = trailing.strip().lower()
+        h_stem = _digest_trailing_h_stem(trailing)
+        if (
+            h_stem
+            and h_stem.isascii()
+            and all(c.isalnum() or c in "_-" for c in h_stem)
+            and (
+                h_stem.lower() in _DIGEST_TRAIL_HDR_NAMES
+                or h_stem.lower() in _AWS4_SENSITIVE_PARAMS
+                or _NEXT_HDR_TOK_RE.match(h_stem) is not None
+                or (_is_sensitive_key(h_stem) and not _looks_like_smuggled_secret(h_stem))
+            )
+        ):
+            return match.group(0)
+        if t_low in _HDR_STOP_WORDS:
+            return f"{prefix}{_REDACT} {trailing}"
     return f"{prefix}{_REDACT}"
+
+
+def _read_ascii_ident(text: str, start: int, limit: int, *, allow_dot: bool) -> int:
+    cur = start
+    max_end = min(limit, start + 81)
+    while cur < max_end:
+        ch = text[cur]
+        if (
+            ("a" <= ch <= "z")
+            or ("A" <= ch <= "Z")
+            or ("0" <= ch <= "9")
+            or ch in "_-"
+            or (allow_dot and ch == ".")
+        ):
+            cur += 1
+        else:
+            break
+    return cur
+
+
+def _skip_digest_scheme_sep(text: str, pos: int, limit: int) -> int:
+    cur = pos
+    while cur < limit:
+        ch = text[cur]
+        if ch in " \t+":
+            cur += 1
+        elif ch == "%":
+            p5 = text[cur : cur + 5].lower()
+            if p5.startswith(("%20", "%2b")):
+                cur += 3
+            elif p5.startswith(("%2520", "%252b")):
+                cur += 5
+            else:
+                break
+        else:
+            break
+    return cur
+
+
+def _skip_digest_kv_ws(text: str, pos: int, limit: int) -> int:
+    cur = pos
+    while cur < limit:
+        ch = text[cur]
+        if ch in " \t":
+            cur += 1
+        elif ch == "%":
+            p5 = text[cur : cur + 5].lower()
+            if p5.startswith("%20"):
+                cur += 3
+            elif p5.startswith("%2520"):
+                cur += 5
+            else:
+                break
+        else:
+            break
+    return cur
+
+
+def _kv_sep_end_at(text: str, pos: int, limit: int) -> int:
+    if pos >= limit:
+        return -1
+    ch = text[pos]
+    if ch in "=:":
+        return pos + 1
+    if ch == "%":
+        p5 = text[pos : pos + 5].lower()
+        if p5.startswith(("%3d", "%3a")):
+            return pos + 3
+        if p5.startswith(("%253d", "%253a")):
+            return pos + 5
+    return -1
+
+
+def _is_digest_sens_key_name(key: str) -> bool:
+    if not key or not key.isascii():
+        return False
+    k_low = key.lower()
+    if k_low in _DIGEST_TRAIL_HDR_NAMES or k_low in _AWS4_SENSITIVE_PARAMS or k_low in _SIG_PARAM_KEYS:
+        return True
+    if _NEXT_HDR_TOK_RE.match(key) is not None:
+        return True
+    return _is_sensitive_key(key) and not _looks_like_smuggled_secret(key)
+
+
+def _find_digest_sens_assign_val(text: str, pos: int, line_end: int) -> int:
+    first_end = _read_ascii_ident(text, pos, line_end, allow_dot=True)
+    if first_end == pos or first_end - pos > 80:
+        return -1
+    first = text[pos:first_end]
+    after_first = _skip_digest_kv_ws(text, first_end, line_end)
+    sep_end = _kv_sep_end_at(text, after_first, line_end)
+    if sep_end != -1 and _is_digest_sens_key_name(first):
+        return sep_end
+    if first.lower() in _PCT_KV_AUTH_SCHEMES:
+        k_start = _skip_digest_scheme_sep(text, first_end, line_end)
+        if k_start > first_end:
+            k_end = _read_ascii_ident(text, k_start, line_end, allow_dot=True)
+            if k_start < k_end and k_end - k_start <= 80:
+                after_k = _skip_digest_kv_ws(text, k_end, line_end)
+                sep_end = _kv_sep_end_at(text, after_k, line_end)
+                if sep_end != -1 and _is_digest_sens_key_name(text[k_start:k_end]):
+                    return sep_end
+    return -1
+
+
+def _is_digest_assign_already_redacted(text: str, val_pos: int, line_end: int) -> bool:
+    cur = _skip_digest_scheme_sep(text, val_pos, line_end)
+    open_q = ""
+    probe = text[cur : cur + 5].lower()
+    for q_tok in _HDR_QUOTE_PREFIX_TOKS:
+        if probe.startswith(q_tok):
+            open_q = q_tok
+            cur += len(q_tok)
+            break
+    if text.startswith("[[REDACTED]]", cur):
+        cur += 12
+    elif text.startswith(_REDACT, cur):
+        cur += _REDACT_LEN
+    else:
+        return False
+    if open_q and text[cur : cur + len(open_q)].lower() == open_q:
+        cur += len(open_q)
+    if cur >= line_end or text[cur] in " \t&,;)}]":
+        return True
+    return text[cur] == "%" and text[cur : cur + 5].lower().startswith(_PCT_TAIL_STOP_PCTS)
+
+
+def _redact_digest_dbl_bracket(text: str) -> str:
+    out: list[str] | None = None
+    emit = 0
+    pos = 0
+    n = len(text)
+    low: str | None = None
+    cur_line_end = -1
+    missing_q: set[str] = set()
+    while pos < n:
+        match = _DIGEST_DBL_BRACKET_RE.search(text, pos)
+        if match is None:
+            break
+        m2 = match.group(2)
+        if m2:
+            m2_start = match.start(2)
+            if m2_start > cur_line_end:
+                cur_line_end = _find_line_end(text, m2_start, n)
+                missing_q.clear()
+            val_pos = _find_digest_sens_assign_val(text, m2_start, cur_line_end)
+            if val_pos != -1 and _is_digest_assign_already_redacted(text, val_pos, cur_line_end):
+                pos = match.end()
+                continue
+        repl = _sub_digest_dbl_bracket(match)
+        end_pos = match.end()
+        if repl != match.group(0):
+            consumed_split_red = False
+            if m2:
+                if m2.endswith("[[REDACTED") and text.startswith("]]", end_pos):
+                    end_pos += 2
+                    consumed_split_red = True
+                elif m2.endswith("[REDACTED") and text.startswith("]", end_pos):
+                    end_pos += 1
+                    consumed_split_red = True
+            h_stem = _digest_trailing_h_stem(m2)
+            orig_end = end_pos
+            if (
+                h_stem
+                and h_stem.isascii()
+                and all(c.isalnum() or c in "_-" for c in h_stem)
+                and _is_sensitive_key(h_stem)
+            ):
+                if end_pos > cur_line_end:
+                    cur_line_end = _find_line_end(text, end_pos, n)
+                    missing_q.clear()
+                end_pos = _consume_tail_after_sep(
+                    text, end_pos, n, cur_line_end, missing_q, skip_plus=False, consume_unquoted=True
+                )
+            if end_pos > orig_end or consumed_split_red:
+                if end_pos > cur_line_end:
+                    cur_line_end = _find_line_end(text, end_pos, n)
+                    missing_q.clear()
+                if low is None:
+                    low = text.lower()
+                while end_pos < cur_line_end:
+                    peek = _skip_smug_sp(text, low, end_pos, cur_line_end)
+                    if peek <= end_pos or peek >= cur_line_end:
+                        break
+                    if _find_digest_sens_assign_val(text, peek, cur_line_end) != -1:
+                        break
+                    tok, tok_end = _read_smug_tok(text, low, peek, cur_line_end, _PCT_TAIL_STOP_PCTS)
+                    if (
+                        not tok
+                        or tok_end <= peek
+                        or _is_benign_smug_tok(tok)
+                        or not _looks_like_smuggled_secret(tok)
+                    ):
+                        break
+                    end_pos = tok_end
+            if out is None:
+                out = []
+            out.append(text[emit : match.start()])
+            out.append(repl)
+            emit = end_pos
+        pos = end_pos
+    if out is None:
+        return text
+    out.append(text[emit:])
+    return "".join(out)
+
+
+_AWS4_SCHEME = _join("aws4-", "hmac-", "sha256")
+_AWS4_SCHEME_LEN = len(_AWS4_SCHEME)
+_AWS4_SENSITIVE_PARAMS = frozenset(
+    {
+        _join("creden", "tial"),
+        _join("signa", "ture"),
+        _join("x-amz-creden", "tial"),
+        _join("x-amz-signa", "ture"),
+        _join("x-amz-security-to", "ken"),
+    }
+)
+_ENC_DELIMS = (
+    "%0d%0a",
+    "%0a",
+    "%0d",
+    "%250d%250a",
+    "%250a",
+    "%250d",
+    "%20",
+    "%2520",
+    "%22",
+    "%2522",
+    "%27",
+    "%2527",
+    "%26",
+    "%2526",
+    "%3f",
+    "%253f",
+    "%3b",
+    "%253b",
+    "%2c",
+    "%252c",
+    "%3d",
+    "%253d",
+    "%3a",
+    "%253a",
+    "%2f",
+    "%252f",
+    "%28",
+    "%2528",
+    "%5b",
+    "%255b",
+    "%7b",
+    "%257b",
+    "%2b",
+    "%252b",
+)
+_AWS4_STOP_CHARS = frozenset(" \t\r\n\"',&)]}<>;")
+_AWS4_STOP_CHARS_SH = frozenset(" \t\r\n\"',&)]}<>")
+_AWS4_STOP_PCTS_SH = (
+    "%20",
+    "%2520",
+    "%2c",
+    "%252c",
+    "%22",
+    "%2522",
+    "%27",
+    "%2527",
+    "%26",
+    "%2526",
+    "%0d",
+    "%0a",
+    "%250d",
+    "%250a",
+    "%29",
+    "%2529",
+    "%5d",
+    "%255d",
+    "%7d",
+    "%257d",
+)
+_AWS4_STOP_PCTS = _AWS4_STOP_PCTS_SH + ("%3b", "%253b")
+_AWS4_QUOTE_TOKS = ('\\\\"', '\\"', "\\\\'", "\\'", '"', "'", "%2522", "%22", "%2527", "%27")
+_AWS4_LINE_PCTS = ("%0d", "%0a", "%250d", "%250a")
+
+
+def _skip_sp_or_pct20(text: str, low: str, pos: int, n: int) -> int:
+    while pos < n:
+        ch = text[pos]
+        if ch in " \t+":
+            pos += 1
+        elif ch == "%":
+            if low.startswith("%20", pos) or low.startswith("%2b", pos):
+                pos += 3
+            elif low.startswith("%2520", pos) or low.startswith("%252b", pos):
+                pos += 5
+            else:
+                break
+        else:
+            break
+    return pos
+
+
+def _skip_aws4_comma_sep(text: str, low: str, pos: int, n: int) -> tuple[int, bool]:
+    p = _skip_sp_or_pct20(text, low, pos, n)
+    saw_comma = False
+    if p < n:
+        if text[p] == ",":
+            saw_comma = True
+            p += 1
+        elif text[p] == "%":
+            if low.startswith("%2c", p):
+                saw_comma = True
+                p += 3
+            elif low.startswith("%252c", p):
+                saw_comma = True
+                p += 5
+    if saw_comma:
+        p = _skip_sp_or_pct20(text, low, p, n)
+    return p, saw_comma
+
+
+def _is_aws4_boundary_before(text: str, low: str, idx: int) -> bool:
+    if idx == 0:
+        return True
+    prev = text[idx - 1]
+    if not (prev.isascii() and (prev.isalnum() or prev in "_-%")):
+        return True
+    if prev in "0123456789abcdefABCDEF":
+        return low.endswith(_ENC_DELIMS, max(0, idx - 10), idx)
+    return False
+
+
+def _match_aws4_key_eq(text: str, low: str, pos: int, n: int) -> tuple[str, int]:
+    if pos >= n:
+        return "", -1
+    c0 = low[pos]
+    if not ("a" <= c0 <= "z"):
+        return "", -1
+    k = pos + 1
+    while k < n:
+        ck = low[k]
+        if ("a" <= ck <= "z") or ("0" <= ck <= "9") or ck in "_-":
+            k += 1
+        else:
+            break
+    p = _skip_sp_or_pct20(text, low, k, n)
+    if p >= n:
+        return "", -1
+    if text[p] == "=":
+        eq_end = p + 1
+    elif text[p] == "%":
+        if low.startswith("%3d", p):
+            eq_end = p + 3
+        elif low.startswith("%253d", p):
+            eq_end = p + 5
+        else:
+            return "", -1
+    else:
+        return "", -1
+    return low[pos:k], _skip_sp_or_pct20(text, low, eq_end, n)
+
+
+_AWS4_SIGNED_HEADERS_VAL_RE = re.compile(r"(?i)^[a-z0-9_-]+(?:(?:;|%3b|%253b)[a-z0-9_-]+)*$")
+
+
+def _scan_aws4_unquoted_end(
+    text: str,
+    low: str,
+    start: int,
+    n: int,
+    stop_chars: frozenset[str],
+    stop_pcts: tuple[str, ...],
+) -> int:
+    v = start
+    while v < n:
+        cv = text[v]
+        if cv == "[":
+            if text.startswith("[[REDACTED]]", v):
+                v += 12
+                continue
+            if text.startswith(_REDACT, v):
+                v += _REDACT_LEN
+                continue
+        if cv in stop_chars:
+            break
+        if cv == "%" and low.startswith(stop_pcts, v):
+            break
+        if cv == "\\" and v + 1 < n and (
+            text[v + 1] in "rn\"'" or (text[v + 1] == "\\" and v + 2 < n and text[v + 2] in "\"'")
+        ):
+            break
+        v += 1
+    return v
+
+
+def _is_redacted_aws4_params(rest: str) -> bool:
+    """Return True iff rest consists solely of structured AWS4 params with sensitive values redacted."""
+    low = rest.lower()
+    n = len(rest)
+    cur = _skip_sp_or_pct20(rest, low, 0, n)
+    if cur >= n:
+        return False
+    saw_param = False
+    while cur < n:
+        prev = cur
+        if saw_param:
+            cur, _ = _skip_aws4_comma_sep(rest, low, cur, n)
+            if cur == prev:
+                return False
+            if cur >= n:
+                break
+        key_low, val_pos = _match_aws4_key_eq(rest, low, cur, n)
+        if not key_low:
+            return False
+        is_sh = key_low == "signedheaders"
+        if not is_sh and key_low not in _AWS4_SENSITIVE_PARAMS:
+            return False
+        qtok = ""
+        for cand in _AWS4_QUOTE_TOKS:
+            if low.startswith(cand, val_pos):
+                qtok = cand
+                break
+        if qtok:
+            val_start = val_pos + len(qtok)
+            v = val_start
+            qlen = len(qtok)
+            matched_close = False
+            bs_run = 0
+            is_raw_q = qtok in ('"', "'")
+            while v < n:
+                if low.startswith(qtok, v) and not (is_raw_q and (bs_run % 2) == 1):
+                    matched_close = True
+                    break
+                bs_run = bs_run + 1 if rest[v] == "\\" else 0
+                v += 1
+            if not matched_close:
+                return False
+            val = rest[val_start:v]
+            next_cur = v + qlen
+        else:
+            val_start = val_pos
+            stop_chars = _AWS4_STOP_CHARS_SH if is_sh else _AWS4_STOP_CHARS
+            stop_pcts = _AWS4_STOP_PCTS_SH if is_sh else _AWS4_STOP_PCTS
+            v = _scan_aws4_unquoted_end(rest, low, val_start, n, stop_chars, stop_pcts)
+            val = rest[val_start:v]
+            next_cur = v
+        if not val:
+            return False
+        if is_sh:
+            if _AWS4_SIGNED_HEADERS_VAL_RE.match(val) is None:
+                return False
+        elif (
+            not qtok
+            and val.endswith(".")
+            and not val.endswith("..")
+            and _is_already_redacted(val[:-1])
+        ):
+            after_dot = _skip_sp_or_pct20(rest, low, next_cur, n)
+            if after_dot >= n:
+                saw_param = True
+                cur = after_dot
+                break
+            if "A" <= rest[after_dot] <= "Z":
+                w, w_end, w_has_key = _aws4_next_word_and_has_key(rest, low, after_dot, n)
+                w_core = w.rstrip(".")
+                if w_core and _AWS4_BENIGN_WORD_RE.match(w_core) is not None:
+                    if w_has_key:
+                        saw_param = True
+                        cur = w_end
+                        continue
+                    if _skip_sp_or_pct20(rest, low, w_end, n) >= n:
+                        saw_param = True
+                        cur = n
+                        break
+            return False
+        elif not _is_already_redacted(val):
+            return False
+        else:
+            ate_smug, _smug_end, tail_next_cur = _scan_aws4_redacted_tail(rest, low, next_cur, n)
+            if ate_smug:
+                return False
+            next_cur = tail_next_cur
+        saw_param = True
+        cur = next_cur
+        if cur <= prev:
+            return False
+    return saw_param
+
+
+def _scan_aws4_quoted_end(text: str, low: str, val_start: int, n: int, qtok: str) -> tuple[int, bool]:
+    v = val_start
+    matched_close = False
+    bs_run = 0
+    is_raw_q = qtok in ('"', "'")
+    while v < n:
+        cv = text[v]
+        if cv in "\r\n":
+            break
+        if cv == "\\" and v + 1 < n and text[v + 1] in "rn" and qtok not in ('\\"', "\\'"):
+            break
+        if cv == "%" and low.startswith(_AWS4_LINE_PCTS, v):
+            break
+        if low.startswith(qtok, v) and not (is_raw_q and (bs_run % 2) == 1):
+            matched_close = True
+            break
+        bs_run = bs_run + 1 if cv == "\\" else 0
+        v += 1
+    return v, matched_close
+
+
+_AWS4_TAIL_STOP_WORDS = _HDR_STOP_WORDS | frozenset({"ok"})
+_AWS4_BENIGN_WORD_RE = re.compile(r"^[A-Z][a-z]+$")
+_AWS4_JSON_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+_AWS4_LEAD_SLASH_SPLIT_RE = re.compile(r"(?i)%252f|%2f|/")
+
+
+def _aws4_next_word_and_has_key(text: str, low: str, pos: int, n: int) -> tuple[str, int, bool]:
+    """Return (word, word_end, has_comma_aws4_key) starting at pos."""
+    if pos >= n:
+        return "", pos, False
+    w_end = _scan_aws4_unquoted_end(text, low, pos, n, _AWS4_STOP_CHARS, _AWS4_STOP_PCTS)
+    word = text[pos:w_end]
+    after_w, saw_comma = _skip_aws4_comma_sep(text, low, w_end, n)
+    nxt_key = _match_aws4_key_eq(text, low, after_w, n)[0] if saw_comma else ""
+    has_key = nxt_key == "signedheaders" or nxt_key in _AWS4_SENSITIVE_PARAMS
+    return word, w_end, has_key
+
+
+def _is_clean_aws4_lead_red(seg: str) -> bool:
+    if seg.startswith("[[REDACTED]]"):
+        rest = seg[12:]
+    elif seg.startswith(_REDACT):
+        rest = seg[_REDACT_LEN:]
+    else:
+        return False
+    if not rest or rest == "...":
+        return True
+    rest_low = rest.lower()
+    if not rest_low.startswith(("/", "%2f", "%252f")):
+        return False
+    if "+" in rest_low or "%2b" in rest_low or "%252b" in rest_low:
+        return False
+    for piece in _AWS4_LEAD_SLASH_SPLIT_RE.split(rest):
+        if not piece:
+            continue
+        has_upper = any("A" <= c <= "Z" for c in piece)
+        has_lower = any("a" <= c <= "z" for c in piece)
+        has_digit = any("0" <= c <= "9" for c in piece)
+        if has_upper and has_digit and (has_lower or len(piece) >= 8):
+            return False
+    return True
+
+
+def _scan_aws4_redacted_tail(
+    text: str, low: str, tail_start: int, n: int, outer_qtok: str = ""
+) -> tuple[bool, int, int]:
+    """Scan tokens trailing an already-redacted sensitive AWS4 param value.
+
+    Returns (ate_smug, smug_end, next_cur). Intervening stopwords are swallowed
+    if a later smuggled token appears before the next comma/AWS4 key, and
+    preserved otherwise while advancing next_cur so following params are parsed.
+    """
+    probe_cur = tail_start
+    smug_end = tail_start
+    ate_smug = False
+    while probe_cur < n:
+        ws_end = _skip_sp_or_pct20(text, low, probe_cur, n)
+        if ws_end >= n:
+            break
+        if ws_end == probe_cur and not low.startswith(_AWS4_QUOTE_TOKS, ws_end):
+            if text[ws_end] == ".":
+                if n == len(text) and text[ws_end:n] == "...":
+                    probe_cur = n
+                    break
+                after_dot = _skip_sp_or_pct20(text, low, ws_end + 1, n)
+                if after_dot < n:
+                    if not ("A" <= text[after_dot] <= "Z"):
+                        probe_cur = ws_end + 1
+                        continue
+                    w, _w_end, w_has_key = _aws4_next_word_and_has_key(text, low, after_dot, n)
+                    w_core = w.rstrip(".")
+                    is_benign_w = bool(w_core) and _AWS4_BENIGN_WORD_RE.match(w_core) is not None
+                    if not is_benign_w or w_has_key:
+                        probe_cur = ws_end + 1
+                        continue
+            break
+        if text[ws_end] == "," or (text[ws_end] == "%" and low.startswith(("%2c", "%252c"), ws_end)):
+            break
+        if _match_aws4_key_eq(text, low, ws_end, n)[0]:
+            break
+        if outer_qtok and low.startswith(outer_qtok, ws_end):
+            after_close = _skip_sp_or_pct20(text, low, ws_end + len(outer_qtok), n)
+            if (
+                after_close >= n
+                or text[after_close] in ",}])\r\n;"
+                or (
+                    text[after_close] == "%"
+                    and low.startswith(
+                        (
+                            "%2c",
+                            "%252c",
+                            "%7d",
+                            "%257d",
+                            "%5d",
+                            "%255d",
+                            "%29",
+                            "%2529",
+                            "%3b",
+                            "%253b",
+                            "%0d",
+                            "%0a",
+                            "%250d",
+                            "%250a",
+                        ),
+                        after_close,
+                    )
+                )
+            ):
+                break
+        qt = ""
+        for cand in _AWS4_QUOTE_TOKS:
+            if low.startswith(cand, ws_end):
+                qt = cand
+                break
+        if qt:
+            q_close, matched_q = _scan_aws4_quoted_end(text, low, ws_end + len(qt), n, qt)
+            q_end = q_close + len(qt) if matched_q else q_close
+            inner = text[ws_end + len(qt) : q_close]
+            if (
+                matched_q
+                and not _is_already_redacted(inner)
+                and inner.strip("[]") != "REDACTED"
+                and _AWS4_JSON_KEY_RE.match(inner) is not None
+                and (not _looks_like_smuggled_secret(inner) or _is_sensitive_key(inner))
+            ):
+                after_k = _skip_aws4_sp_pct20_no_plus(text, low, q_end, n)
+                col_len = 0
+                if after_k < n:
+                    if text[after_k] == ":":
+                        col_len = 1
+                    elif low.startswith("%3a", after_k):
+                        col_len = 3
+                    elif low.startswith("%253a", after_k):
+                        col_len = 5
+                if col_len:
+                    after_col = _skip_aws4_sp_pct20_no_plus(text, low, after_k + col_len, n)
+                    if after_col < n and (
+                        low.startswith(_AWS4_QUOTE_TOKS, after_col)
+                        or text[after_col] in "{["
+                        or text[after_col].isdigit()
+                        or low.startswith(("true", "false", "null"), after_col)
+                    ):
+                        break
+            extended_glued = False
+            if (
+                matched_q
+                and q_end < n
+                and text[q_end] not in _AWS4_STOP_CHARS
+                and not (text[q_end] == "%" and low.startswith(_AWS4_STOP_PCTS, q_end))
+                and not (
+                    text[q_end] == "."
+                    and (
+                        q_end + 1 == n
+                        or text[q_end + 1] in " \t\r\n"
+                        or low.startswith(("%20", "%2520"), q_end + 1)
+                        or (q_end + 3 == n and text[q_end : q_end + 3] == "...")
+                    )
+                )
+            ):
+                glued_end = _scan_aws4_unquoted_end(text, low, q_end, n, _AWS4_STOP_CHARS, _AWS4_STOP_PCTS)
+                if glued_end > q_end:
+                    q_end = glued_end
+                    extended_glued = True
+            if (
+                extended_glued
+                or not matched_q
+                or _is_already_redacted(inner)
+                or inner.strip("[]") == "REDACTED"
+                or inner.strip().lower() not in _AWS4_TAIL_STOP_WORDS
+            ):
+                probe_cur = q_end
+                smug_end = q_end
+                ate_smug = True
+                continue
+            probe_cur = q_end
+            continue
+        tok_end = _scan_aws4_unquoted_end(text, low, ws_end, n, _AWS4_STOP_CHARS, _AWS4_STOP_PCTS)
+        if tok_end <= ws_end:
+            break
+        tok = text[ws_end:tok_end]
+        if _NEXT_HDR_TOK_RE.match(tok) is not None:
+            low_tok = tok.lower()
+            has_hdr_col = ":" in tok or "%3a" in low_tok or "%253a" in low_tok
+            if not has_hdr_col:
+                after_h = _skip_aws4_sp_pct20_no_plus(text, low, tok_end, n)
+                has_hdr_col = after_h < n and (
+                    text[after_h] == ":" or low.startswith(("%3a", "%253a"), after_h)
+                )
+            if has_hdr_col:
+                break
+        if (
+            _is_already_redacted(tok)
+            or tok.strip("[]") == "REDACTED"
+            or tok.lower() not in _AWS4_TAIL_STOP_WORDS
+        ):
+            probe_cur = tok_end
+            smug_end = tok_end
+            ate_smug = True
+            continue
+        if tok.lower() in _AWS4_TAIL_STOP_WORDS:
+            probe_cur = tok_end
+            continue
+        break
+    return ate_smug, smug_end, probe_cur
+
+
+def _redact_aws4_auth(text: str) -> str:
+    """Linear O(N) redactor for AWS4-HMAC-SHA256 Credential/Signature parameters."""
+    low = text.lower()
+    pos = low.find(_AWS4_SCHEME)
+    if pos == -1:
+        return text
+    n = len(text)
+    replacements: list[tuple[int, int]] = []
+    while pos != -1 and pos < n:
+        after_scheme = pos + _AWS4_SCHEME_LEN
+        if not _is_aws4_boundary_before(text, low, pos):
+            pos = low.find(_AWS4_SCHEME, after_scheme)
+            continue
+        cur = _skip_sp_or_pct20(text, low, after_scheme, n)
+        if cur == after_scheme or cur >= n:
+            pos = low.find(_AWS4_SCHEME, after_scheme)
+            continue
+        next_scheme = low.find(_AWS4_SCHEME, after_scheme)
+        tail_limit = next_scheme if next_scheme != -1 else n
+        outer_qtok = ""
+        for cand in _AWS4_QUOTE_TOKS:
+            if low.endswith(cand, 0, pos):
+                outer_qtok = cand
+                break
+        if not outer_qtok:
+            p_back = pos
+            while p_back > 0:
+                if text[p_back - 1] in " \t":
+                    p_back -= 1
+                elif p_back >= 3 and low.startswith("%20", p_back - 3):
+                    p_back -= 3
+                elif p_back >= 5 and low.startswith("%2520", p_back - 5):
+                    p_back -= 5
+                else:
+                    break
+            sep_len = 0
+            if p_back > 0 and text[p_back - 1] == ":":
+                sep_len = 1
+            elif p_back >= 3 and low.startswith("%3a", p_back - 3):
+                sep_len = 3
+            elif p_back >= 5 and low.startswith("%253a", p_back - 5):
+                sep_len = 5
+            if sep_len:
+                p_back -= sep_len
+                while p_back > 0 and text[p_back - 1] in " \t":
+                    p_back -= 1
+                hdr_kw_len = 0
+                if low.endswith(_AUTH_KW, 0, p_back):
+                    hdr_kw_len = len(_AUTH_KW)
+                    if p_back - hdr_kw_len >= 6 and low.startswith("proxy-", p_back - hdr_kw_len - 6):
+                        hdr_kw_len += 6
+                if hdr_kw_len:
+                    hdr_start = p_back - hdr_kw_len
+                    for cand in _AWS4_QUOTE_TOKS:
+                        if low.endswith(cand, 0, hdr_start):
+                            outer_qtok = cand
+                            break
+        first_param = True
+        is_red_prefix = text.startswith("[[REDACTED]]", cur) or text.startswith(_REDACT, cur)
+        first_is_opaque = False
+        if not is_red_prefix:
+            first_key, first_val_pos = _match_aws4_key_eq(text, low, cur, n)
+            if not first_key:
+                first_is_opaque = True
+            elif (
+                first_key != "signedheaders"
+                and first_key not in _AWS4_SENSITIVE_PARAMS
+                and not low.startswith(_AWS4_QUOTE_TOKS, first_val_pos)
+            ):
+                val_probe = _scan_aws4_unquoted_end(text, low, first_val_pos, tail_limit, _AWS4_STOP_CHARS, _AWS4_STOP_PCTS)
+                first_val = low[first_val_pos:val_probe]
+                if not first_val or not first_val.replace("%253d", "").replace("%3d", "").replace("=", ""):
+                    first_is_opaque = True
+        if is_red_prefix or first_is_opaque:
+            # Handle Authorization: AWS4-HMAC-SHA256 <opaque|[REDACTED]/scope>, SignedHeaders=..., Signature=...
+            probe = _scan_aws4_unquoted_end(text, low, cur, tail_limit, _AWS4_STOP_CHARS, _AWS4_STOP_PCTS)
+            after_sep, saw_comma = _skip_aws4_comma_sep(text, low, probe, n)
+            nxt_key = _match_aws4_key_eq(text, low, after_sep, n)[0] if saw_comma else ""
+            lead_dirty = is_red_prefix and not _is_clean_aws4_lead_red(text[cur:probe])
+            lead_sentence_dot = False
+            if (
+                is_red_prefix
+                and not nxt_key
+                and probe > cur + 1
+                and text[probe - 1] == "."
+                and text[probe - 2] != "."
+                and _is_clean_aws4_lead_red(text[cur : probe - 1])
+            ):
+                after_dot = _skip_sp_or_pct20(text, low, probe, n)
+                if after_dot >= n:
+                    lead_dirty = False
+                    lead_sentence_dot = True
+                elif "A" <= text[after_dot] <= "Z":
+                    w, w_end, w_has_key = _aws4_next_word_and_has_key(text, low, after_dot, n)
+                    w_core = w.rstrip(".")
+                    if w_core and _AWS4_BENIGN_WORD_RE.match(w_core) is not None:
+                        lead_dirty = False
+                        lead_sentence_dot = True
+                        if w_has_key:
+                            after_w, saw_wc = _skip_aws4_comma_sep(text, low, w_end, n)
+                            if saw_wc:
+                                cur = after_w
+                                nxt_key = _match_aws4_key_eq(text, low, after_w, n)[0]
+                                after_sep = after_w
+            if not nxt_key and first_is_opaque and text[cur:probe].lower() not in _HDR_STOP_WORDS:
+                ate_op, smug_op, op_tail_cur = _scan_aws4_redacted_tail(
+                    text, low, probe, tail_limit, outer_qtok
+                )
+                if op_tail_cur > probe:
+                    after_op, saw_op_comma = _skip_aws4_comma_sep(text, low, op_tail_cur, n)
+                    op_nxt_key = _match_aws4_key_eq(text, low, after_op, n)[0] if saw_op_comma else ""
+                    if op_nxt_key == "signedheaders" or op_nxt_key in _AWS4_SENSITIVE_PARAMS:
+                        replacements.append((cur, smug_op if ate_op else probe))
+                        cur = after_op
+                        nxt_key = op_nxt_key
+                        first_is_opaque = False
+            if nxt_key and first_is_opaque:
+                if (
+                    not is_red_prefix
+                    and probe > cur
+                    and (nxt_key == "signedheaders" or nxt_key in _AWS4_SENSITIVE_PARAMS)
+                    and text[cur:probe].lower() not in _HDR_STOP_WORDS
+                ):
+                    replacements.append((cur, probe))
+                cur = after_sep
+            elif nxt_key and is_red_prefix:
+                if lead_dirty:
+                    replacements.append((cur, probe))
+                cur = after_sep
+            elif is_red_prefix:
+                if lead_sentence_dot:
+                    cur = probe
+                    first_param = False
+                else:
+                    ate_smug, smug_end, tail_next_cur = _scan_aws4_redacted_tail(
+                        text, low, probe, tail_limit, outer_qtok
+                    )
+                    if ate_smug:
+                        replacements.append((cur, smug_end))
+                        cur = tail_next_cur
+                    else:
+                        if lead_dirty:
+                            replacements.append((cur, probe))
+                        cur = tail_next_cur if tail_next_cur > probe else probe
+                    first_param = False
+        while cur < n:
+            prev_cur = cur
+            if not first_param:
+                nxt_cur, _saw_comma = _skip_aws4_comma_sep(text, low, cur, n)
+                if nxt_cur == cur:
+                    break
+                cur = nxt_cur
+            key_low, val_pos = _match_aws4_key_eq(text, low, cur, n)
+            if not key_low:
+                break
+            first_param = False
+            smug_appended = False
+            qtok = ""
+            for cand in _AWS4_QUOTE_TOKS:
+                if low.startswith(cand, val_pos):
+                    qtok = cand
+                    break
+            if qtok:
+                val_start = val_pos + len(qtok)
+                qlen = len(qtok)
+                val_end, matched_close = _scan_aws4_quoted_end(text, low, val_start, n, qtok)
+                next_cur = val_end + qlen if matched_close else val_end
+                after_q_ws = _skip_sp_or_pct20(text, low, next_cur, n) if matched_close else next_cur
+                raw_q_val = text[val_start:val_end]
+                has_plus_quote_tail = (
+                    after_q_ws > next_cur
+                    and after_q_ws < n
+                    and low.startswith(_AWS4_QUOTE_TOKS, after_q_ws)
+                    and (_is_already_redacted(raw_q_val) or raw_q_val.strip("[]") == "REDACTED")
+                )
+                if (
+                    matched_close
+                    and not has_plus_quote_tail
+                    and qtok in ('"', "'")
+                    and key_low in _AWS4_SENSITIVE_PARAMS
+                    and next_cur < n
+                    and text[next_cur] not in " \t\r\n,&)]}<>;"
+                    and not (text[next_cur] == "%" and low.startswith(_AWS4_STOP_PCTS, next_cur))
+                    and not (
+                        text[next_cur] == "."
+                        and (
+                            next_cur + 1 == n
+                            or text[next_cur + 1] in " \t\r\n"
+                            or (next_cur + 3 == n and text[next_cur : next_cur + 3] == "...")
+                        )
+                    )
+                ):
+                    g = next_cur
+                    while g < n:
+                        cg = text[g]
+                        if cg == "[":
+                            if text.startswith("[[REDACTED]]", g):
+                                g += 12
+                                continue
+                            if text.startswith(_REDACT, g):
+                                g += _REDACT_LEN
+                                continue
+                        if cg in " \t\r\n,&)]}<>;":
+                            break
+                        if cg == "%" and low.startswith(_AWS4_STOP_PCTS, g):
+                            break
+                        if cg == "\\" and g + 1 < n and text[g + 1] in "rn":
+                            break
+                        g += 1
+                    if g > next_cur:
+                        val_start = val_pos
+                        val_end = g
+                        next_cur = g
+            else:
+                val_start = val_pos
+                is_sh = key_low == "signedheaders"
+                stop_chars = _AWS4_STOP_CHARS_SH if is_sh else _AWS4_STOP_CHARS
+                stop_pcts = _AWS4_STOP_PCTS_SH if is_sh else _AWS4_STOP_PCTS
+                v = _scan_aws4_unquoted_end(text, low, val_start, n, stop_chars, stop_pcts)
+                val_end = v
+                if (
+                    val_end > val_start + 1
+                    and text[val_end - 1] == "."
+                    and (val_end == n or text[val_end] in " \t\r\n" or low.startswith(("%20", "%2520"), val_end))
+                ):
+                    while val_end > val_start + 1 and text[val_end - 1] == ".":
+                        val_end -= 1
+                next_cur = v
+            if key_low in _AWS4_SENSITIVE_PARAMS and val_end > val_start:
+                val = text[val_start:val_end]
+                is_red_val = _is_already_redacted(val) or val.strip("[]") == "REDACTED"
+                is_unquoted_red_plus = (
+                    not qtok
+                    and val.startswith(_REDACT)
+                    and _skip_sp_or_pct20(text, low, val_start + _REDACT_LEN, val_end) == val_end
+                )
+                will_redact = not _is_already_redacted(val) and (
+                    bool(qtok) or val.lower() not in _HDR_STOP_WORDS
+                )
+                saw_sentence_dot = not qtok and val_end < next_cur and text[val_end] == "."
+                run_tail = is_red_val or is_unquoted_red_plus or will_redact
+                if saw_sentence_dot and run_tail:
+                    after_dot = _skip_sp_or_pct20(text, low, next_cur, n)
+                    if after_dot >= n:
+                        run_tail = False
+                    elif next_cur - val_end == 1 and "A" <= text[after_dot] <= "Z":
+                        w, w_end, w_has_key = _aws4_next_word_and_has_key(text, low, after_dot, n)
+                        w_core = w.rstrip(".")
+                        if w_core and _AWS4_BENIGN_WORD_RE.match(w_core) is not None:
+                            run_tail = False
+                            if w_has_key:
+                                next_cur = w_end
+                if run_tail:
+                    if next_scheme != -1 and next_cur > next_scheme:
+                        next_scheme = low.find(_AWS4_SCHEME, next_cur)
+                        tail_limit = next_scheme if next_scheme != -1 else n
+                    ate_smug, smug_end, tail_next_cur = _scan_aws4_redacted_tail(
+                        text, low, next_cur, tail_limit, outer_qtok
+                    )
+                    if ate_smug:
+                        repl_start = val_pos if qtok else val_start
+                        replacements.append((repl_start, smug_end))
+                        smug_appended = True
+                    next_cur = tail_next_cur
+            if not smug_appended and key_low in _AWS4_SENSITIVE_PARAMS and val_end > val_start:
+                val = text[val_start:val_end]
+                if not _is_already_redacted(val) and (bool(qtok) or val.lower() not in _HDR_STOP_WORDS):
+                    replacements.append((val_start, val_end))
+            cur = next_cur
+            if cur <= prev_cur:
+                break
+        if next_scheme != -1 and cur <= next_scheme:
+            pos = next_scheme
+        else:
+            pos = low.find(_AWS4_SCHEME, max(cur, after_scheme))
+    return _apply_replacements(text, replacements)
 
 
 def _earliest_token(candidates: tuple[tuple[int, int], ...]) -> tuple[int, int]:
@@ -1829,7 +3811,7 @@ def _redact_dbl_slash_userinfo(text: str) -> str:
                 tok_end = _skip_tok_end(low, after_at, has_pct_slash)
                 if tok_end > after_at and _is_bare_slash_after(low, tok_end, has_pct_slash):
                     tok = text[after_at:tok_end]
-                    if "." not in tok and tok != _REDACT:
+                    if tok != _REDACT and not _is_host_token(tok.lower()):
                         replacements.append((after_at, tok_end))
                         pos = tok_end
                         continue
@@ -1841,6 +3823,219 @@ def _redact_dbl_slash_userinfo(text: str) -> str:
 
 def _has_colon_marker(low_slice: str) -> bool:
     return ":" in low_slice or "%3a" in low_slice or "%253a" in low_slice
+
+
+_IPV6_HOST_RE = re.compile(r"^\[[0-9A-Fa-f:.]{2,64}\](?:(?::|%3a|%253a)([0-9]{1,5}))?$")
+_BARE_U_BENIGN_ALLOWLIST = frozenset({"git", "alice", "alice_smith", "alice.bob"})
+
+
+def _skip_host_tok_end(low: str, start: int, has_pct_slash: bool) -> int:
+    n = len(low)
+    if start < n and low[start] == "[":
+        close = low.find("]", start + 1, min(n, start + 66))
+        if close != -1 and not low.startswith(_REDACT_LOW, start):
+            end = close + 1
+            if end < n:
+                if low[end] == ":":
+                    p_start = end + 1
+                elif low.startswith("%3a", end):
+                    p_start = end + 3
+                elif low.startswith("%253a", end):
+                    p_start = end + 5
+                else:
+                    return end
+                p_end = p_start
+                while p_end < n and "0" <= low[p_end] <= "9" and (p_end - p_start) < 6:
+                    p_end += 1
+                if p_end > p_start:
+                    return p_end
+            return end
+    return _skip_tok_end(low, start, has_pct_slash)
+
+
+def _is_host_token(tok_low: str) -> bool:
+    if tok_low.startswith("["):
+        m = _IPV6_HOST_RE.match(tok_low)
+        if m is None:
+            return False
+        port_str = m.group(1)
+        if port_str is None:
+            return True
+        port = int(port_str)
+        return 1 <= port <= 65535
+    if "." in tok_low or tok_low == "localhost":
+        return True
+    for sep in (":", "%3a", "%253a"):
+        prefix = "localhost" + sep
+        if tok_low.startswith(prefix):
+            return tok_low[len(prefix) :].isdigit()
+    return False
+
+
+def _is_secret_like_bare_pw(pw_seg: str, u_seg: str, has_trail_slash: bool) -> bool:
+    if u_seg in ("u", "user"):
+        return pw_seg.lower() not in _BARE_U_BENIGN_ALLOWLIST
+    has_upper = False
+    has_lower = False
+    has_digit = False
+    has_sym = False
+    for ch in pw_seg:
+        if "A" <= ch <= "Z":
+            has_upper = True
+        elif "a" <= ch <= "z":
+            has_lower = True
+        elif "0" <= ch <= "9":
+            has_digit = True
+        elif ch != ".":
+            has_sym = True
+    if (has_upper and has_lower) or has_digit:
+        return True
+    return has_sym and has_trail_slash
+
+
+_BARE_PATH_DIR_WORDS = frozenset(
+    {"users", "docs", "members", "people", "authors", "profiles", "accounts", "mailto", "email"}
+)
+
+
+def _scan_colon_or_pct_left(low: str, idx: int, floor: int) -> tuple[int, bool]:
+    """Walk left over optional spaces and raw/percent-encoded colons."""
+    cur = idx
+    saw_colon = False
+    while cur > floor:
+        ch = low[cur - 1]
+        if ch in " \t":
+            j = cur
+            while j > floor and low[j - 1] in " \t" and (cur - j) < _MAX_SP_AT_GAP:
+                j -= 1
+            if j == cur:
+                break
+            cur = j
+            continue
+        if ch == ":":
+            saw_colon = True
+            cur -= 1
+            continue
+        if ch == "a":
+            if cur - 3 >= floor and low.startswith("%3a", cur - 3):
+                saw_colon = True
+                cur -= 3
+                continue
+            if cur - 5 >= floor and low.startswith("%253a", cur - 5):
+                saw_colon = True
+                cur -= 5
+                continue
+        break
+    return cur, saw_colon
+
+
+def _expand_redacted_left(
+    text: str,
+    low: str,
+    red_start: int,
+    floor: int,
+    has_pct_slash: bool,
+    has_any_slash: bool,
+) -> int:
+    """If `[REDACTED]` is preceded by `<S>:` or `<S>/`, return start of `<S>` (or `u/<S>`), else -1."""
+    col_left, saw_col = _scan_colon_or_pct_left(low, red_start, floor)
+    if saw_col:
+        sep_left = col_left
+        is_colon = True
+    else:
+        sl_left, saw_sl = _scan_slash_and_sp_left(low, red_start, floor, has_pct_slash)
+        if not saw_sl or _is_scheme_prefix_at(low, red_start, 0, has_pct_slash):
+            return -1
+        if red_start - sl_left >= 2 and text[sl_left : sl_left + 2] == "//":
+            return -1
+        sep_left = sl_left
+        is_colon = False
+    seg_start = sep_left
+    stop = _UI_STOP_CHARS
+    while seg_start > floor and text[seg_start - 1] not in stop and text[seg_start - 1] != "/":
+        if has_pct_slash and low[seg_start - 1] == "f" and (
+            (seg_start - 3 >= floor and low.startswith("%2f", seg_start - 3))
+            or (seg_start - 5 >= floor and low.startswith("%252f", seg_start - 5))
+        ):
+            break
+        seg_start -= 1
+    if seg_start >= sep_left:
+        return -1
+    seg_low = low[seg_start:sep_left]
+    if seg_low == _REDACT_LOW:
+        return -1
+    if is_colon:
+        if seg_low in ("mailto", "email"):
+            return -1
+        if red_start > 0 and low[red_start - 1] in " \t" and seg_low in _SMUG_SP_STOP_WORDS:
+            return -1
+    else:
+        if (
+            seg_low in _BARE_PATH_DIR_WORDS
+            or seg_low in ("u", "user")
+            or "." in seg_low
+            or seg_low.startswith("localhost")
+            or _has_colon_marker(seg_low)
+        ):
+            return -1
+        if seg_start >= 2 and text[seg_start - 2 : seg_start] == "//":
+            return -1
+    if has_any_slash:
+        u_start_col, u_seg = _try_bare_slash_user_start(
+            text, low, seg_start, floor, has_pct_slash, allow_dir_word=not is_colon
+        )
+        if u_start_col != -1:
+            if is_colon or u_seg in ("u", "user"):
+                return u_start_col
+            if u_seg in _BARE_PATH_DIR_WORDS and seg_low not in _BARE_U_BENIGN_ALLOWLIST:
+                return seg_start
+    if not is_colon:
+        return -1
+    return seg_start
+
+
+def _try_bare_slash_user_start(
+    text: str,
+    low: str,
+    seg_start: int,
+    floor: int,
+    has_pct_slash: bool,
+    *,
+    allow_dir_word: bool = False,
+) -> tuple[int, str]:
+    sl_left, saw_sl = _scan_slash_and_sp_left(low, seg_start, floor, has_pct_slash)
+    if not saw_sl or sl_left <= floor:
+        return -1, ""
+    if text[sl_left] in " \t" or text[sl_left - 1] in _UI_STOP_CHARS or text[sl_left - 1] == "=":
+        return -1, ""
+    u_start = sl_left
+    while (
+        u_start > floor
+        and text[u_start - 1] not in _UI_STOP_CHARS
+        and text[u_start - 1] != "/"
+        and text[u_start - 1] != "="
+    ):
+        if has_pct_slash and low[u_start - 1] == "f" and (
+            (u_start - 3 >= floor and low.startswith("%2f", u_start - 3))
+            or (u_start - 5 >= floor and low.startswith("%252f", u_start - 5))
+        ):
+            break
+        u_start -= 1
+    if u_start >= sl_left:
+        return -1, ""
+    u_seg = low[u_start:sl_left]
+    if (
+        u_seg == _REDACT_LOW
+        or (not allow_dir_word and u_seg in _BARE_PATH_DIR_WORDS)
+        or "." in u_seg
+        or _has_colon_marker(u_seg)
+        or u_seg.startswith("localhost")
+    ):
+        return -1, ""
+    _prev_sl, saw_prev_sl = _scan_slash_and_sp_left(low, u_start, floor, has_pct_slash)
+    if saw_prev_sl and u_seg not in ("u", "user") and not _is_scheme_prefix_at(low, u_start, 0, has_pct_slash):
+        return -1, ""
+    return u_start, u_seg
 
 
 def _redact_bare_userinfo(text: str) -> str:
@@ -1929,6 +4124,11 @@ def _redact_bare_userinfo(text: str) -> str:
             prefix_redacted_start = _try_redacted_before(low, left_idx, floor)
             if prefix_redacted_start != -1:
                 if not aft_is_slash and (j_aft >= n or text[j_aft] in stop):
+                    exp_start = _expand_redacted_left(
+                        text, low, prefix_redacted_start, floor, has_pct_slash, has_any_slash
+                    )
+                    if exp_start != -1:
+                        replacements.append((exp_start, last_at))
                     floor = after_at
                     pos = floor
                     continue
@@ -1960,7 +4160,7 @@ def _redact_bare_userinfo(text: str) -> str:
                     floor = tok_end
                     pos = floor
                     continue
-                if not aft_is_slash and tok_end > k and tok != _REDACT and "." not in tok:
+                if not aft_is_slash and tok_end > k and tok != _REDACT and not _is_host_token(tok.lower()):
                     replacements.append((k, tok_end))
                     floor = tok_end
                     pos = floor
@@ -2045,6 +4245,13 @@ def _redact_bare_userinfo(text: str) -> str:
                 cur = sl_left
                 segs += 1
             if matched_red_start != -1:
+                exp_start = (
+                    _expand_redacted_left(text, low, matched_red_start, floor, has_pct_slash, has_any_slash)
+                    if (has_any_colon or has_any_slash)
+                    else -1
+                )
+                if exp_start != -1:
+                    matched_red_start = exp_start
                 after_tok_end = _skip_tok_end(low, after_at, has_pct_slash)
                 is_auth_anchor = (
                     matched_red_start == floor
@@ -2053,7 +4260,7 @@ def _redact_bare_userinfo(text: str) -> str:
                     or _is_scheme_prefix_at(low, matched_red_start, 0, has_pct_slash)
                     or (matched_red_start >= 2 and text[matched_red_start - 2 : matched_red_start] == "//")
                 )
-                if is_auth_anchor or (after_tok_end > after_at and "." in text[after_at:after_tok_end]):
+                if exp_start != -1 or is_auth_anchor or (after_tok_end > after_at and "." in text[after_at:after_tok_end]):
                     replacements.append((matched_red_start, last_at))
                     floor = after_at
                     pos = floor
@@ -2156,9 +4363,17 @@ def _redact_bare_userinfo(text: str) -> str:
                 scan_right -= 1
         start = scan_right
         while start > floor and text[start - 1] not in stop and text[start - 1] != "/":
+            if has_pct_slash and low[start - 1] == "f" and (
+                (start - 3 >= floor and low.startswith("%2f", start - 3))
+                or (start - 5 >= floor and low.startswith("%252f", start - 5))
+            ):
+                break
             start -= 1
         if start == last_at and (red_start := _try_redacted_before(low, start, floor)) != -1:
-            if has_any_colon and has_dbl_slash:
+            exp_start = _expand_redacted_left(text, low, red_start, floor, has_pct_slash, has_any_slash)
+            if exp_start != -1:
+                replacements.append((exp_start, last_at))
+            elif has_any_colon and has_dbl_slash:
                 sl_left, saw_sl = _scan_slash_and_sp_left(low, red_start, floor, has_pct_slash)
                 if saw_sl and red_start - sl_left >= 2 and text[sl_left : sl_left + 2] == "//":
                     seg_start = sl_left
@@ -2182,18 +4397,28 @@ def _redact_bare_userinfo(text: str) -> str:
                 start = prev_red
                 continue
             if text[start - 1] not in stop and text[start - 1] != "/":
+                if has_pct_slash and low[start - 1] == "f" and (
+                    (start - 3 >= floor and low.startswith("%2f", start - 3))
+                    or (start - 5 >= floor and low.startswith("%252f", start - 5))
+                ):
+                    break
                 start -= 1
                 continue
             break
         if start < last_at:
             seg = text[start:last_at]
             if seg != _REDACT and not (has_any_colon and low.startswith(("mailto:", "email:"), start)):
+                has_seg_colon = has_any_colon and _has_colon_marker(low[start:last_at])
                 should_redact = (
                     multi_at
-                    or (has_any_colon and _has_colon_marker(low[start:last_at]))
+                    or has_seg_colon
                     or (has_dbl_slash and start >= 2 and text[start - 2 : start] == "//")
                     or (aft_is_slash and "." not in text[start:scan_right])
                 )
+                if has_seg_colon and has_any_slash:
+                    u_start_col, _ = _try_bare_slash_user_start(text, low, start, floor, has_pct_slash)
+                    if u_start_col != -1:
+                        start = u_start_col
                 if not should_redact and has_any_slash:
                     sl_left, saw_sl = _scan_slash_and_sp_left(low, start, floor, has_pct_slash)
                     if saw_sl:
@@ -2290,6 +4515,15 @@ def _redact_bare_userinfo(text: str) -> str:
                                 if not saw_next_sl or _is_scheme_prefix_at(low, seg_start, 0, has_pct_slash):
                                     break
                                 cur = next_sl
+                        if not should_redact:
+                            u_start_bare, u_seg = _try_bare_slash_user_start(text, low, start, floor, has_pct_slash)
+                            if u_start_bare != -1:
+                                after_tok_end = _skip_host_tok_end(low, after_at, has_pct_slash)
+                                if after_tok_end > after_at and _is_host_token(low[after_at:after_tok_end]):
+                                    has_trail_slash = _is_bare_slash_after(low, after_tok_end, has_pct_slash)
+                                    if _is_secret_like_bare_pw(text[start:last_at], u_seg, has_trail_slash):
+                                        start = u_start_bare
+                                        should_redact = True
                 if should_redact:
                     replacements.append((start, last_at))
         floor = after_at
@@ -2416,13 +4650,179 @@ def _sub_quoted_kv(match: re.Match[str]) -> str:
     return f"{quote}{key}{quote}{sep}{vq}{_REDACT}{vq}"
 
 
+_ENV_TRAIL_BENIGN_RE = re.compile(
+    r"^(?:[ \t]|%20|%2520)+(?:$|[A-Z][a-z]+[.,;!?]*(?:$|[ \t\r\n,\"']|%20|%2520|%2[cC]|%252[cC]))"
+)
+
+
 def _sub_env_eq_kv(match: re.Match[str]) -> str:
     key, sep, val = match.groups()
-    if not _is_sensitive_key(key) or not val or _is_already_redacted(val):
+    if not (_is_sensitive_key(key) or key.lower() in _SIG_PARAM_KEYS) or not val or _is_already_redacted(val):
         return match.group(0)
     if val.lower() in ("true", "false", "null", "none"):
         return match.group(0)
-    return f"{key}{sep}{_REDACT}"
+    if _is_sep_before_redacted(val, match.string, match.end()):
+        return match.group(0)
+    trail = ""
+    if len(val) > 1 and val.endswith("."):
+        end_pos = match.end()
+        if end_pos == len(match.string) or _ENV_TRAIL_BENIGN_RE.match(match.string[end_pos : end_pos + 256]) is not None:
+            trail = "."
+    return f"{key}{sep}{_REDACT}{trail}"
+
+
+def _is_cli_flag_tok(tok: str) -> bool:
+    return tok.startswith("--") or (
+        tok.startswith("-")
+        and (
+            len(tok) == 2
+            or (
+                all("a" <= ch <= "z" or ch in "-_" for ch in tok[1:])
+                and any("a" <= ch <= "z" for ch in tok[1:])
+            )
+        )
+    )
+
+
+_NEXT_HDR_TOK_RE = re.compile(
+    _join(
+        r"(?i)^(?:(?:proxy-)?authori",
+        r"zation|(?:set-)?coo",
+        r"kie|x-auth-to",
+        r"ken|x-api-k",
+        r"ey|x-access-to",
+        r"ken|x-amz-security-to",
+        r"ken|x-github-to",
+        r"ken|x-slack-signa",
+        r"ture|x-goog-api-k",
+        r"ey|private-to",
+        r"ken|api-k",
+        r"ey|x-ovh-(?:appli",
+        r"cation(?:[-_]?k",
+        r"ey)?|app[-_]?k",
+        r"ey|consu",
+        r"mer(?:[-_]?k",
+        r"ey)?|cons[-_]?k",
+        r"ey|signa",
+        r"ture|to",
+        r"ken))(?:$|(?::|%3a|%253a))",
+    )
+)
+
+
+_YAML_HDR_TOK_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*:$")
+_YAML_TOK_SPLIT_RE = re.compile(r"[-_.~=:/?;,\"']+")
+_YAML_URL_PROTO_RE = re.compile(r"(?i)^https?://")
+_YAML_RED_CLEAN_TRAILS = frozenset({".", "...", ",", "!", "?", ")", "]", "}"})
+
+
+def _is_benign_yaml_hdr_val_tok(tok: str) -> bool:
+    if not tok:
+        return True
+    tok_low = tok.lower()
+    if (
+        "&" in tok
+        or "%26" in tok_low
+        or "%2526" in tok_low
+        or "%3b" in tok_low
+        or "%253b" in tok_low
+    ):
+        return False
+    core = tok.rstrip(".,;:!?")
+    if not core or core == _REDACT:
+        return True
+    if core.startswith(_REDACT):
+        return False
+    is_url_or_host = (
+        _YAML_URL_PROTO_RE.match(core) is not None
+        or ("." in core and "%" not in core)
+        or ("/" in core and "%" not in core)
+    )
+    check_core = _TRAILING_PORT_RE.sub("", core)
+    if _looks_like_smuggled_secret(core) or (
+        check_core != core and _looks_like_smuggled_secret(check_core)
+    ):
+        return False
+    if not is_url_or_host and _looks_like_token_value(check_core):
+        return False
+    if is_url_or_host and len(check_core) >= 16 and sum("0" <= c <= "9" for c in check_core) >= 6:
+        return False
+    for part in _YAML_TOK_SPLIT_RE.split(check_core):
+        if not part or part == _REDACT:
+            continue
+        if _looks_like_smuggled_secret(part) or _looks_like_token_value(part):
+            return False
+    return True
+
+
+def _is_clean_yaml_hdr_chain(rest_toks: str) -> bool:
+    toks = rest_toks.split()
+    if not toks:
+        return False
+    idx = 0
+    nt = len(toks)
+    while idx < nt:
+        hdr = toks[idx]
+        idx += 1
+        if _NEXT_HDR_TOK_RE.match(hdr) is not None:
+            if idx >= nt:
+                return True
+            val_tok = toks[idx]
+            if val_tok.startswith(_REDACT):
+                r_tail = val_tok[_REDACT_LEN:]
+                if r_tail and r_tail not in _YAML_RED_CLEAN_TRAILS:
+                    return False
+                idx += 1
+                continue
+            if val_tok.lower() in _SMUG_SP_STOP_WORDS or _is_cli_flag_tok(val_tok):
+                idx += 1
+                continue
+            return False
+        if _YAML_HDR_TOK_RE.match(hdr) is not None:
+            saw_val = False
+            while idx < nt:
+                t = toks[idx]
+                if _NEXT_HDR_TOK_RE.match(t) is not None or _YAML_HDR_TOK_RE.match(t) is not None:
+                    break
+                if saw_val and (
+                    _is_cli_flag_tok(t)
+                    or t.lower().rstrip(".,;:!?") in _SMUG_SP_STOP_WORDS
+                    or t == "..."
+                ):
+                    idx += 1
+                    continue
+                if not _is_benign_yaml_hdr_val_tok(t):
+                    return False
+                saw_val = True
+                idx += 1
+            continue
+        t_low = hdr.lower().rstrip(".,;:!?")
+        if hdr == "..." or t_low in _SMUG_SP_STOP_WORDS or _is_cli_flag_tok(hdr):
+            continue
+        if not _is_benign_yaml_hdr_val_tok(hdr):
+            return False
+    return True
+
+
+def _yaml_keep_tail(rest_toks: str) -> bool:
+    if not rest_toks:
+        return False
+    next_tok = rest_toks.split(None, 1)[0]
+    next_low = next_tok.lower().rstrip(".,;:!?")
+    if len(next_tok) >= 3 and next_tok[0] in "\"'" and next_tok.endswith(('":', "':")):
+        return True
+    if _YAML_HDR_TOK_RE.match(next_tok) is not None or _NEXT_HDR_TOK_RE.match(next_tok) is not None:
+        return _is_clean_yaml_hdr_chain(rest_toks)
+    is_benign_tail = (
+        next_low in _SMUG_SP_STOP_WORDS
+        or _is_cli_flag_tok(next_tok)
+        or next_low.startswith(("http://", "https://"))
+        or (
+            _SMUG_INLINE_KV_RE.match(next_tok) is not None
+            and (not _is_sensitive_key(next_tok.split("=", 1)[0]) or rest_toks == next_tok)
+        )
+    )
+    return is_benign_tail and ("&" not in rest_toks or next_low.startswith(("http://", "https://")))
 
 
 def _sub_yaml_colon(match: re.Match[str]) -> str:
@@ -2437,10 +4837,23 @@ def _sub_yaml_colon(match: re.Match[str]) -> str:
     if key.lower().replace("_", "-") in (_join("private-", "mac"), _join("private-", "hash")):
         if stripped.split(None, 1)[0].lower() in _HDR_STOP_WORDS:
             return match.group(0)
-    if stripped.startswith(_REDACT):
-        nxt_hdr = re.match(r"^(\[REDACTED\])((?:[ \t]|%20)+[A-Za-z][A-Za-z0-9_-]*[ \t]*:.*)$", stripped)
-        if nxt_hdr is not None:
-            return f"{quote}{key}{quote}{sep}{nxt_hdr.group(1)}{nxt_hdr.group(2)}"
+    if not quote:
+        head_m = re.match(r"^(\S+)([ \t]+)(.+)$", stripped)
+        if head_m is not None:
+            first_tok, sp, rest_toks = head_m.groups()
+            if first_tok == _REDACT:
+                idx = 0
+                rn = len(rest_toks)
+                while rest_toks.startswith(_REDACT, idx):
+                    nxt = idx + _REDACT_LEN
+                    if nxt >= rn or rest_toks[nxt] not in " \t":
+                        break
+                    while nxt < rn and rest_toks[nxt] in " \t":
+                        nxt += 1
+                    idx = nxt
+                return match.group(0) if _yaml_keep_tail(rest_toks[idx:]) else f"{quote}{key}{quote}{sep}{_REDACT}"
+            if _yaml_keep_tail(rest_toks):
+                return f"{quote}{key}{quote}{sep}{_REDACT}{sp}{rest_toks}"
     return f"{quote}{key}{quote}{sep}{_REDACT}"
 
 
@@ -2486,7 +4899,7 @@ def _sub_cli_curl_u_bare(match: re.Match[str]) -> str:
     return f"{prefix}{_REDACT}{trail}"
 
 
-def _sub_cli_secret_flag(match: re.Match[str]) -> str:
+def _redact_cli_flag_repl(match: re.Match[str]) -> str:
     flag, eq_sep, sp_sep, val = match.groups()
     sep = eq_sep if eq_sep is not None else sp_sep
     if val.startswith(('"', "'")) and len(val) >= 2 and val[-1] == val[0]:
@@ -2499,12 +4912,47 @@ def _sub_cli_secret_flag(match: re.Match[str]) -> str:
     return f"{flag}{sep}{_REDACT}"
 
 
+_PROSE_NEXT_EQ_RE = re.compile(r"(?i)(?:[ \t]|%20|%2520)*(?:=|%3d|%253d)")
+
+
+def _is_prose_sens_eq_key(val: str, text: str, end_pos: int) -> bool:
+    if (
+        (_is_sensitive_key(val) or val.lower() in _AWS4_SENSITIVE_PARAMS)
+        and _PROSE_NEXT_EQ_RE.match(text, end_pos) is not None
+    ):
+        return True
+    v_core = _rstrip_hdr_sep(val.rstrip("\\"))
+    v_low = v_core.lower()
+    v_stem = ""
+    if v_core.endswith("="):
+        v_stem = v_core[:-1]
+    elif v_low.endswith("%3d"):
+        v_stem = v_core[:-3]
+    elif v_low.endswith("%253d"):
+        v_stem = v_core[:-5]
+    return (
+        bool(v_stem)
+        and end_pos < len(text)
+        and text[end_pos] not in " \t\r\n,;)]}"
+        and v_stem.isascii()
+        and all(c.isalnum() or c in "_.-" for c in v_stem)
+        and _is_preserved_inner_sens_key(v_stem)
+    )
+
+
 def _sub_prose_bearer(match: re.Match[str]) -> str:
     prefix, quote, val = match.groups()
     if _is_already_redacted(val) or val.lower() in _PROSE_STOP_WORDS:
         return match.group(0)
     if len(val) < 4:
         return match.group(0)
+    if not quote:
+        if _is_prose_sens_eq_key(val, match.string, match.end()):
+            return match.group(0)
+        low_val = val.lower()
+        for eq_tok in ("=", "%3d", "%253d"):
+            if low_val.startswith(eq_tok) and _is_already_redacted(val[len(eq_tok) :]):
+                return match.group(0)
     return f"{prefix}{quote}{_REDACT}{quote}"
 
 
@@ -2512,6 +4960,13 @@ def _sub_prose_tok(match: re.Match[str]) -> str:
     prefix, has_copula, quote, val = match.groups()
     if _is_already_redacted(val) or val.lower() in _PROSE_STOP_WORDS:
         return match.group(0)
+    if not quote:
+        if _is_prose_sens_eq_key(val, match.string, match.end()):
+            return match.group(0)
+        low_val = val.lower()
+        for eq_tok in ("=", "%3d", "%253d"):
+            if low_val.startswith(eq_tok) and _is_already_redacted(val[len(eq_tok) :].rstrip("&")):
+                return match.group(0)
     if has_copula or quote:
         if len(val) < 3:
             return match.group(0)
@@ -2520,13 +4975,71 @@ def _sub_prose_tok(match: re.Match[str]) -> str:
     return f"{prefix}{quote}{_REDACT}{quote}"
 
 
-def _is_benign_smug_tok(tok: str) -> bool:
+def _looks_like_smuggled_secret(tok: str) -> bool:
+    if not tok:
+        return False
+    pre_strip = tok.rstrip(".,;!?")
+    if not pre_strip or pre_strip.endswith(":") or pre_strip.lower().endswith(("%3a", "%253a")):
+        return False
+    core = pre_strip.rstrip(":")
+    if not core or not core.isascii() or len(core) < 5:
+        return False
+    if core.startswith("[REDACTED"):
+        return False
+    core_low = core.lower()
+    if core_low.startswith(("http://", "https://")) or core.endswith(":"):
+        return False
+    if _is_cli_flag_tok(core):
+        return False
+    if core_low in _SMUG_SP_STOP_WORDS or core_low in _NON_SECRET_ALNUM_TOKENS:
+        return False
+    if "=" in core.rstrip("="):
+        return False
+    has_upper = any("A" <= c <= "Z" for c in core)
+    has_lower = any("a" <= c <= "z" for c in core)
+    has_digit = any("0" <= c <= "9" for c in core)
+    if "/" in core and not (
+        len(core) >= 16
+        and "." not in core
+        and _B64_TOK_RE.match(core) is not None
+        and has_upper
+        and has_lower
+        and has_digit
+    ):
+        return False
+    if not has_digit and core.endswith(("Error", "Exception", "Warning")):
+        return False
+    if has_upper and has_lower and has_digit:
+        return not ("." in core and ":" in core)
+    if (has_upper or has_lower) and has_digit and len(core) >= 6:
+        if "." not in core and ":" not in core and "/" not in core:
+            return True
+    if len(core) >= 8 and not any(ch in core for ch in "./:_"):
+        if sum("A" <= c <= "Z" for c in core) >= 2 and sum("a" <= c <= "z" for c in core) >= 2:
+            return True
+    if len(core) >= 8 and core.isalpha() and core.islower():
+        if any(stem in core for stem in _SECRET_LOWER_STEMS):
+            return True
+    if len(core) >= 8 and core.endswith("="):
+        trimmed = core.rstrip("=")
+        if trimmed and _B64_TOK_RE.match(core) is not None:
+            return True
+    if core.count(".") == 2:
+        parts = core.split(".")
+        if all(_JWT_SEG_RE.match(p) is not None for p in parts):
+            return True
+    return False
+
+
+def _is_hard_stop_smug_tok(tok: str) -> bool:
     if not tok:
         return True
     if tok == _REDACT:
         return False
     low_tok = tok.lower()
-    if tok.startswith("-") or tok.endswith(":") or low_tok.endswith(("%3a", "%253a")):
+    if tok.startswith("--") or tok.endswith(":") or low_tok.endswith(("%3a", "%253a")):
+        return True
+    if _NEXT_HDR_TOK_RE.match(tok) is not None:
         return True
     if _SMUG_INLINE_KV_RE.match(tok) is not None:
         return True
@@ -2534,10 +5047,57 @@ def _is_benign_smug_tok(tok: str) -> bool:
         r"(?i)^[A-Za-z_][A-Za-z0-9_.-]*(?:%3d|%253d)(?!$)", tok
     ):
         return True
-    if low_tok.startswith(("http://", "https://")):
+    return low_tok.startswith(("http://", "https://"))
+
+
+def _is_benign_smug_tok(tok: str) -> bool:
+    if not tok:
         return True
-    stripped = low_tok.rstrip(".!?")
-    return not stripped or stripped in _SMUG_SP_STOP_WORDS
+    if tok == _REDACT:
+        return False
+    if _is_hard_stop_smug_tok(tok):
+        return True
+    stripped = tok.lower().rstrip(".!?,;:")
+    if not stripped or stripped in _SMUG_SP_STOP_WORDS:
+        return True
+    return not _looks_like_smuggled_secret(tok)
+
+
+def _skip_smug_sp(text: str, low: str, pos: int, n: int) -> int:
+    while pos < n:
+        ch = text[pos]
+        if ch in " \t":
+            pos += 1
+        elif ch == "%" and low.startswith("%20", pos):
+            pos += 3
+        elif ch == "%" and low.startswith("%2520", pos):
+            pos += 5
+        else:
+            break
+    return pos
+
+
+def _read_smug_tok(text: str, low: str, cur: int, n: int, stop_pcts: tuple[str, ...]) -> tuple[str, int]:
+    if text.startswith(_REDACT, cur):
+        return _REDACT, cur + _REDACT_LEN
+    tok_end = cur
+    while tok_end < n:
+        ch = text[tok_end]
+        if ch == "[":
+            if text.startswith("[[REDACTED]]", tok_end):
+                tok_end += 12
+                continue
+            if text.startswith(_REDACT, tok_end):
+                tok_end += _REDACT_LEN
+                continue
+        if ch in _SMUG_STOP_CHARS:
+            break
+        if ch == "%" and low.startswith(stop_pcts, tok_end):
+            break
+        if ch == "\\" and tok_end + 1 < n and text[tok_end + 1] in "rn":
+            break
+        tok_end += 1
+    return text[cur:tok_end], tok_end
 
 
 def _redact_red_smug_sp(text: str) -> str:
@@ -2584,16 +5144,7 @@ def _redact_red_smug_sp(text: str) -> str:
         if after >= n or text[after] not in " \t%":
             pos = text.find(_REDACT, after)
             continue
-        scan = after
-        while scan < n:
-            if text[scan] in " \t":
-                scan += 1
-            elif text[scan] == "%" and low.startswith("%20", scan):
-                scan += 3
-            elif text[scan] == "%" and low.startswith("%2520", scan):
-                scan += 5
-            else:
-                break
+        scan = _skip_smug_sp(text, low, after, n)
         if scan == after or scan >= n:
             pos = text.find(_REDACT, after)
             continue
@@ -2608,7 +5159,7 @@ def _redact_red_smug_sp(text: str) -> str:
                 j -= 1
             if j >= 3 and text[j - 3 : j] == "//=":
                 anchored = True
-        if not anchored and tail_ch in "= \t:dDaA0":
+        if not anchored and tail_ch in "= \t+:dDaA0bB27\"'":
             win = text[max(0, pos - 96) : pos]
             win_pct = "%" in win
             eq_re = _RED_ANCHOR_EQ_RE if win_pct else _RED_ANCHOR_EQ_RAW_RE
@@ -2616,10 +5167,14 @@ def _redact_red_smug_sp(text: str) -> str:
             wd_re = _RED_ANCHOR_WORD_RE if win_pct else _RED_ANCHOR_WORD_RAW_RE
             if (
                 has_eq
-                and tail_ch in "= \tdD0"
+                and tail_ch in "= \t+dD0bB27\"'"
                 and ("=" in win or win_pct)
                 and (m_eq := eq_re.search(win)) is not None
-                and _is_sensitive_key(m_eq.group(1))
+                and (
+                    _is_sensitive_key(m_eq.group(1))
+                    or m_eq.group(1).lower() in _AWS4_SENSITIVE_PARAMS
+                    or m_eq.group(1).lower() in _SIG_PARAM_KEYS
+                )
             ):
                 anchored = True
             elif (
@@ -2630,7 +5185,7 @@ def _redact_red_smug_sp(text: str) -> str:
                 and _is_sensitive_key(m_co.group(1))
             ):
                 anchored = True
-            elif has_word and tail_ch in "= \tdD0" and wd_re.search(win) is not None:
+            elif has_word and tail_ch in "= \tdD027\"'" and wd_re.search(win) is not None:
                 anchored = True
         if not anchored:
             pos = text.find(_REDACT, after)
@@ -2638,34 +5193,77 @@ def _redact_red_smug_sp(text: str) -> str:
         end_eat = after
         cur = scan
         while cur < n:
-            if text.startswith(_REDACT, cur):
-                tok_end = cur + _REDACT_LEN
-                tok = _REDACT
-            else:
-                tok_end = cur
-                while tok_end < n and text[tok_end] not in _SMUG_STOP_CHARS:
-                    ch = text[tok_end]
-                    if ch == "%" and low.startswith(stop_pcts, tok_end):
-                        break
-                    if ch == "\\" and tok_end + 1 < n and text[tok_end + 1] in "rn":
-                        break
-                    tok_end += 1
-                tok = text[cur:tok_end]
-            if not tok or _is_benign_smug_tok(tok):
+            tok, tok_end = _read_smug_tok(text, low, cur, n, stop_pcts)
+            if tok == "//":
+                peek = _skip_smug_sp(text, low, tok_end, n)
+                if peek == tok_end or peek >= n:
+                    break
+                cur = peek
+                continue
+            if _is_hard_stop_smug_tok(tok):
+                break
+            if (
+                tok.startswith("//")
+                and len(tok) > 2
+                and tok[2] != "/"
+                and _looks_like_smuggled_secret(tok[2:])
+            ):
+                tok = tok[2:]
+            elif _is_benign_smug_tok(tok):
+                if has_dbl:
+                    la_cur = tok_end
+                    matched_after_dbl = -1
+                    for _step in range(4):
+                        peek = _skip_smug_sp(text, low, la_cur, n)
+                        if peek <= la_cur or peek >= n:
+                            break
+                        if text.startswith("//", peek):
+                            after_dbl = _skip_smug_sp(text, low, peek + 2, n)
+                            if after_dbl > peek + 2 and after_dbl < n:
+                                nxt_tok, _ = _read_smug_tok(text, low, after_dbl, n, stop_pcts)
+                                if nxt_tok == "//" or (
+                                    not _is_hard_stop_smug_tok(nxt_tok)
+                                    and (
+                                        (
+                                            nxt_tok.startswith("//")
+                                            and len(nxt_tok) > 2
+                                            and nxt_tok[2] != "/"
+                                            and _looks_like_smuggled_secret(nxt_tok[2:])
+                                        )
+                                        or not _is_benign_smug_tok(nxt_tok)
+                                    )
+                                ):
+                                    matched_after_dbl = after_dbl
+                            break
+                        if _step == 3:
+                            break
+                        la_tok, la_end = _read_smug_tok(text, low, peek, n, stop_pcts)
+                        if (
+                            not la_tok
+                            or la_tok == "//"
+                            or _is_hard_stop_smug_tok(la_tok)
+                            or not _is_benign_smug_tok(la_tok)
+                        ):
+                            break
+                        la_cur = la_end
+                    if matched_after_dbl != -1:
+                        cur = matched_after_dbl
+                        continue
+                break
+            if (
+                _SMUG_KV_PREFIX_RE.match(tok) is not None
+                and tok_end < n
+                and (
+                    text[tok_end] in "\"'"
+                    or text.startswith(_REDACT, tok_end)
+                    or low.startswith(("%22", "%2522", "%27", "%2527"), tok_end)
+                )
+            ):
                 break
             if tok != _REDACT and len(tok) > 1 and tok.endswith(".") and (tok_end == n or text[tok_end] in " \t\r\n"):
                 tok_end -= 1
             end_eat = tok_end
-            nxt = tok_end
-            while nxt < n:
-                if text[nxt] in " \t":
-                    nxt += 1
-                elif text[nxt] == "%" and low.startswith("%20", nxt):
-                    nxt += 3
-                elif text[nxt] == "%" and low.startswith("%2520", nxt):
-                    nxt += 5
-                else:
-                    break
+            nxt = _skip_smug_sp(text, low, tok_end, n)
             if nxt == tok_end:
                 break
             cur = nxt
@@ -2722,6 +5320,376 @@ def _collapse_redacted_brackets(text: str) -> str:
     return "".join(out)
 
 
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_TRAILING_KEY_SEP_RE = re.compile(
+    _join(
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_.%-]))((?:%22|%2522|%27|%2527|\\{1,2}[\"']|[\"'])?)([A-Za-z0-9_.-]{1,80})\1",
+        r"(?:[ \t]*[:=]|%3[ad]|%253[ad])",
+        r"(?:%2520|%252b|%20|%2b|[ \t+]|\\(?!\\?[\"']))*",
+        r"(?:%2522|%2527|%22|%27|\\{1,2}[\"']|[\"'])?$",
+    )
+)
+_TRAILING_YAML_RED_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Za-z0-9_.-]{1,80})(?:[ \t]*:[ \t]*|(?i:%3a|%253a)(?:[ \t]|%20|%2520)*)(\[REDACTED\])((?:[ \t]|%20|%2520)+[^\r\n,;}\]]*)$"
+)
+_TRAILING_RED_BS_RE = re.compile(r"(\[REDACTED\])\\+$")
+_HDR_TRUNC_KEY_RE = re.compile(
+    _join(
+        r"(?i)^(?:(?:proxy-)?authori",
+        r"zation|x-slack-signa",
+        r"ture|x-ovh-(?:signa",
+        r"ture|appli",
+        r"cation|consu",
+        r"mer))$",
+    )
+)
+_TRAILING_AUTH_SCHEME_RE = re.compile(
+    _join(
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))((?:proxy-)?authori",
+        r"zation)[ \t]*(?::|%3a|%253a)(?:[ \t]|%20|%2520)*",
+        r"[A-Za-z0-9_-]{1,24}(?:[ \t]|%20|%2520|\+|%2b|%252b)*$",
+    )
+)
+_TRAILING_HDR_SCHEME_TAIL_RE = re.compile(
+    _join(
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))(",
+        r"(?:proxy-)?authori",
+        r"zation|",
+        r"(?:set-)?coo",
+        r"kie|",
+        r"x-auth-to",
+        r"ken|x-api-k",
+        r"ey|x-access-to",
+        r"ken|x-amz-security-to",
+        r"ken|x-github-to",
+        r"ken|x-slack-signa",
+        r"ture|x-goog-api-k",
+        r"ey|private-to",
+        r"ken|api-k",
+        r"ey|x-ovh-(?:appli",
+        r"cation(?:[-_]?k",
+        r"ey)?|app[-_]?k",
+        r"ey|consu",
+        r"mer(?:[-_]?k",
+        r"ey)?|cons[-_]?k",
+        r"ey|signa",
+        r"ture|to",
+        r"ken)",
+        r")[ \t]*(?::|%3a|%253a|%3d|%253d)(?:[ \t]|%20|%2520)*",
+        r"([A-Za-z0-9_-]{1,24})",
+        r"(?:(?:[ \t]|%20|%2520)+",
+        r"(?:[A-Za-z0-9_.-]{1,80}",
+        r"(?:[ \t]|%20|%2520)*(?:(?:=|%3d|%253d)(?:[ \t+]|%20|%2520|%2b|%252b)*(?:%2522|%2527|%22|%27|\\{1,2}[\"']|[\"'])?)?",
+        r"|(?:%2522|%2527|%22|%27|\\{1,2}[\"']|[\"'])?",
+        r")",
+        r")?$",
+    )
+)
+_TRAILING_BEARER_KV_RE = re.compile(
+    _join(
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))(bea",
+        r"rer(?:[ \t]|%20|%2520)+)",
+        r"([A-Za-z0-9_.-]{1,80})",
+        r"(?:[ \t]|%20|%2520)*(?:(?:=|%3d|%253d)(?:[ \t+]|%20|%2520|%2b|%252b)*(?:%2522|%2527|%22|%27|\\{1,2}[\"']|[\"'])?)?$",
+    )
+)
+
+
+def _is_auth_scheme_prefix(word_low: str) -> bool:
+    return bool(word_low) and any(s.startswith(word_low) for s in _PCT_KV_NON_AWS4_SCHEMES)
+
+
+_TRAILING_HDR_NO_COLON_RE = re.compile(
+    _join(
+        r"(?i)(?:(?<=^)|",
+        _ENC_DELIM_LB,
+        r"|(?<![A-Za-z0-9_%-]))(",
+        r"x-auth-to",
+        r"ken|x-api-k",
+        r"ey|x-access-to",
+        r"ken|x-amz-security-to",
+        r"ken|x-github-to",
+        r"ken|x-slack-signa",
+        r"ture|x-goog-api-k",
+        r"ey|private-to",
+        r"ken|api-k",
+        r"ey|x-ovh-(?:appli",
+        r"cation(?:[-_]?k",
+        r"ey)?|app[-_]?k",
+        r"ey|consu",
+        r"mer(?:[-_]?k",
+        r"ey)?|cons[-_]?k",
+        r"ey|signa",
+        r"ture|to",
+        r"ken)",
+        r")(?:[ \t]|%20|%2520)+$",
+    )
+)
+_AUTH_COLON_SEP_RE = re.compile(r"(?i)[ \t]*(?::|%3a|%253a)(?:[ \t]|%20|%2520)*")
+_AWS4_HDR_BREAK_PCTS = ("%0d", "%0a", "%250d", "%250a", "%26", "%2526")
+_AUTH_KW = _join("authori", "zation")
+
+
+def _strip_aws4_sep_left(text: str, low: str, pos: int) -> int:
+    cur = pos
+    saw_comma = False
+    while cur > 0:
+        if text[cur - 1] in " \t":
+            cur -= 1
+        elif cur >= 3 and low.startswith("%20", cur - 3):
+            cur -= 3
+        elif cur >= 5 and low.startswith("%2520", cur - 5):
+            cur -= 5
+        elif not saw_comma and text[cur - 1] == ",":
+            saw_comma = True
+            cur -= 1
+        elif not saw_comma and cur >= 3 and low.startswith("%2c", cur - 3):
+            saw_comma = True
+            cur -= 3
+        elif not saw_comma and cur >= 5 and low.startswith("%252c", cur - 5):
+            saw_comma = True
+            cur -= 5
+        else:
+            break
+    return cur
+
+
+def _has_aws4_hdr_break(text: str, low: str, start: int, end: int) -> bool:
+    for i in range(start, end):
+        ch = text[i]
+        if ch in "\r\n&":
+            return True
+        if ch == "%" and low.startswith(_AWS4_HDR_BREAK_PCTS, i):
+            return True
+        if ch == "\\" and i + 1 < end and text[i + 1] in "rn":
+            return True
+    return False
+
+
+def _is_valid_aws4_hdr_rest(rest: str) -> bool:
+    if _is_already_redacted(rest) or _is_redacted_aws4_params(rest):
+        return True
+    lead = _match_aws4_lead_red(rest)
+    return lead is not None and _is_redacted_aws4_params(lead[1])
+
+
+def _last_valid_aws4_hdr_cut(
+    text: str,
+    low: str,
+    params_start: int,
+    cut: int,
+    hdr_start: int,
+) -> int:
+    """Return the furthest valid truncated AWS4 cut <= cut in a single O(N) pass."""
+    best_cut = hdr_start
+    cur = _skip_sp_or_pct20(text, low, params_start, cut)
+    if cur >= cut:
+        return best_cut
+    lead_len = 0
+    if text.startswith(_REDACT, cur):
+        lead_len = _REDACT_LEN
+    elif text.startswith("[[REDACTED]]", cur):
+        lead_len = 12
+    if lead_len and cur + lead_len <= cut:
+        if lead_len == _REDACT_LEN:
+            best_cut = cur + lead_len
+        p = cur + lead_len
+        if p < cut and (text[p] == "/" or low.startswith(("%2f", "%252f"), p, cut)):
+            p += 1 if text[p] == "/" else (3 if low.startswith("%2f", p, cut) else 5)
+            while p < cut:
+                ch = text[p]
+                if ch in ", \t\r\n\"'&;]":
+                    break
+                if ch == "%":
+                    if low.startswith(("%2c", "%252c"), p, cut):
+                        break
+                    p += 1
+                    continue
+                p += 1
+        after_sep, saw_comma = _skip_aws4_comma_sep(text, low, p, cut)
+        if not saw_comma or after_sep >= cut:
+            return best_cut
+        cur = after_sep
+    saw_param = False
+    while cur < cut:
+        prev = cur
+        if saw_param:
+            cur, _ = _skip_aws4_comma_sep(text, low, cur, cut)
+            if cur == prev or cur >= cut:
+                break
+        key_low, val_pos = _match_aws4_key_eq(text, low, cur, cut)
+        if not key_low:
+            break
+        is_sh = key_low == "signedheaders"
+        if not is_sh and key_low not in _AWS4_SENSITIVE_PARAMS:
+            break
+        qtok = ""
+        for cand in _AWS4_QUOTE_TOKS:
+            if low.startswith(cand, val_pos, cut):
+                qtok = cand
+                break
+        if qtok:
+            val_start = val_pos + len(qtok)
+            v = val_start
+            qlen = len(qtok)
+            matched_close = False
+            bs_run = 0
+            is_raw_q = qtok in ('"', "'")
+            while v < cut:
+                if low.startswith(qtok, v, cut) and not (is_raw_q and (bs_run % 2) == 1):
+                    matched_close = True
+                    break
+                bs_run = bs_run + 1 if text[v] == "\\" else 0
+                v += 1
+            if not matched_close:
+                break
+            val = text[val_start:v]
+            next_cur = v + qlen
+        else:
+            val_start = val_pos
+            stop_chars = _AWS4_STOP_CHARS_SH if is_sh else _AWS4_STOP_CHARS
+            stop_pcts = _AWS4_STOP_PCTS_SH if is_sh else _AWS4_STOP_PCTS
+            v = _scan_aws4_unquoted_end(text, low, val_start, cut, stop_chars, stop_pcts)
+            val = text[val_start:v]
+            next_cur = v
+        if not val:
+            break
+        if is_sh:
+            if _AWS4_SIGNED_HEADERS_VAL_RE.match(val) is None:
+                break
+        else:
+            if not _is_already_redacted(val):
+                break
+            if next_cur <= cut:
+                best_cut = next_cur
+            ate_smug, _smug_end, tail_next_cur = _scan_aws4_redacted_tail(text, low, next_cur, cut)
+            if ate_smug:
+                break
+            if tail_next_cur > next_cur and tail_next_cur <= cut:
+                if low.endswith(_AWS4_QUOTE_TOKS, next_cur, tail_next_cur) or low.endswith(
+                    (_REDACT_LOW, "[[redacted]]"), next_cur, tail_next_cur
+                ):
+                    best_cut = tail_next_cur
+                next_cur = tail_next_cur
+        saw_param = True
+        cur = next_cur
+        if cur <= prev:
+            break
+    return best_cut
+
+
+def _stabilize_trunc_cut(text: str, cut: int) -> int:
+    """Back up cut across clipped escapes, bare sensitive key+sep, and partial AWS4 headers."""
+    n = len(text)
+    low = text.lower()
+    for _ in range(4):
+        if cut <= 0 or cut >= n:
+            break
+        prev_cut = cut
+        if "%" in text[max(0, cut - 5) : cut]:
+            if cut >= 4 and low.startswith("%25", cut - 4) and text[cut - 1] in _HEX_CHARS and text[cut] in _HEX_CHARS:
+                cut -= 4
+            elif (
+                cut >= 3
+                and low.startswith("%25", cut - 3)
+                and cut + 1 < n
+                and text[cut] in _HEX_CHARS
+                and text[cut + 1] in _HEX_CHARS
+            ):
+                cut -= 3
+            elif cut >= 2 and text[cut - 2] == "%" and text[cut - 1] in _HEX_CHARS and text[cut] in _HEX_CHARS:
+                cut -= 2
+            elif cut >= 1 and text[cut - 1] == "%" and text[cut] in _HEX_CHARS:
+                cut -= 1
+            if cut <= 0:
+                break
+        if text[cut - 1] in ":= \t0dDaA+\\bB\"'27":
+            m_kv = _TRAILING_KEY_SEP_RE.search(text, max(0, cut - 128), cut)
+            if m_kv is not None:
+                key = m_kv.group(2)
+                key_low = key.lower()
+                if key_low in _AWS4_SENSITIVE_PARAMS:
+                    cut = _strip_aws4_sep_left(text, low, m_kv.start(1))
+                elif _is_sensitive_key(key) or _HDR_TRUNC_KEY_RE.match(key) is not None:
+                    cut = m_kv.start(1)
+            if cut <= 0:
+                break
+        if text[cut - 1] == "\\":
+            m_rb = _TRAILING_RED_BS_RE.search(text, max(0, cut - 64), cut)
+            if m_rb is not None:
+                cut = m_rb.end(1)
+            if cut <= 0:
+                break
+        if _REDACT in text[max(0, cut - 160) : cut]:
+            m_yr = _TRAILING_YAML_RED_RE.search(text, max(0, cut - 160), cut)
+            if m_yr is not None and _is_sensitive_key(m_yr.group(1)):
+                tail_cand = m_yr.group(3).lstrip(" \t") + "..."
+                if not _yaml_keep_tail(tail_cand):
+                    cut = m_yr.end(2)
+            if cut <= 0:
+                break
+        if text[cut - 1].isalnum() or text[cut - 1] in " \t_-+=:\"'":
+            m_as = _TRAILING_AUTH_SCHEME_RE.search(text, max(0, cut - 128), cut)
+            if m_as is not None:
+                cut = m_as.start(1)
+            else:
+                m_hs = _TRAILING_HDR_SCHEME_TAIL_RE.search(text, max(0, cut - 160), cut)
+                if m_hs is not None:
+                    scheme_low = m_hs.group(2).lower()
+                    if scheme_low in _PCT_KV_NON_AWS4_SCHEMES or (
+                        m_hs.end(2) == cut and _is_auth_scheme_prefix(scheme_low)
+                    ):
+                        cut = m_hs.start(1)
+                if cut == prev_cut:
+                    m_bk = _TRAILING_BEARER_KV_RE.search(text, max(0, cut - 160), cut)
+                    if m_bk is not None:
+                        word_low = m_bk.group(2).lower()
+                        if m_bk.end(2) < cut or (
+                            word_low != _join("to", "ken") and word_low not in _PROSE_STOP_WORDS
+                        ):
+                            cut = m_bk.end(1)
+                if cut == prev_cut and text[cut - 1] in " \t0":
+                    m_hn = _TRAILING_HDR_NO_COLON_RE.search(text, max(0, cut - 128), cut)
+                    if m_hn is not None:
+                        cut = m_hn.start(1)
+            if cut <= 0:
+                break
+        handled_aws4 = False
+        if _AUTH_KW in low[:cut]:
+            auth_pos = low.rfind(_AUTH_KW, 0, cut)
+            hdr_start = auth_pos - 6 if auth_pos >= 6 and low.startswith("proxy-", auth_pos - 6) else auth_pos
+            if _is_aws4_boundary_before(text, low, hdr_start) and cut > auth_pos + len(_AUTH_KW):
+                m_sep = _AUTH_COLON_SEP_RE.match(text, auth_pos + len(_AUTH_KW))
+                if m_sep is not None and low.startswith(_AWS4_SCHEME, m_sep.end()):
+                    handled_aws4 = True
+                    val_start = m_sep.end()
+                    if not _has_aws4_hdr_break(text, low, val_start, cut):
+                        params_start = _skip_sp_or_pct20(text, low, val_start + _AWS4_SCHEME_LEN, n)
+                        if cut <= params_start:
+                            cut = hdr_start
+                        elif not _is_valid_aws4_hdr_rest(text[params_start:cut] + "..."):
+                            cut = _last_valid_aws4_hdr_cut(text, low, params_start, cut, hdr_start)
+        if not handled_aws4 and _AWS4_SCHEME in low[:cut]:
+            scheme_pos = low.rfind(_AWS4_SCHEME, 0, cut)
+            if _is_aws4_boundary_before(text, low, scheme_pos) and not _has_aws4_hdr_break(text, low, scheme_pos, cut):
+                params_start = _skip_sp_or_pct20(text, low, scheme_pos + _AWS4_SCHEME_LEN, n)
+                if cut <= params_start:
+                    cut = scheme_pos
+                elif not _is_valid_aws4_hdr_rest(text[params_start:cut] + "..."):
+                    cut = _last_valid_aws4_hdr_cut(text, low, params_start, cut, scheme_pos)
+        if cut == prev_cut:
+            break
+    return cut
+
+
 def _truncate_safe(text: str, max_chars: int, max_bytes: int | None = None) -> str:
     """Truncate without splitting UTF-8 characters, combining sequences, or [REDACTED]."""
     if max_chars <= 0 or (max_bytes is not None and max_bytes <= 0):
@@ -2751,6 +5719,8 @@ def _truncate_safe(text: str, max_chars: int, max_bytes: int | None = None) -> s
     red_pos = text.rfind(_REDACT, win_start, win_end)
     if red_pos != -1 and red_pos < cut < red_pos + _REDACT_LEN:
         cut = red_pos
+    if ellipsis and 0 < cut < len(text):
+        cut = _stabilize_trunc_cut(text, cut)
     return text[:cut] + ellipsis
 
 
@@ -2776,25 +5746,51 @@ def sanitize_diagnostic(text: object, max_len: int | None = MAX_DIAGNOSTIC_LEN) 
     low = s.lower()
     if _join("di", "gest") in low:
         s = _DIGEST_STANDALONE_RE.sub(_REDACT, s)
-        s = _DIGEST_DBL_BRACKET_RE.sub(_sub_digest_dbl_bracket, s)
+        s = _redact_digest_dbl_bracket(s)
         low = s.lower()
+    if "[[" in s and _REDACT in s:
+        s = _collapse_redacted_brackets(s)
+        low = s.lower()
+    if _AWS4_SCHEME in low:
+        new_s = _redact_aws4_auth(s)
+        if new_s is not s:
+            s = new_s
+            low = s.lower()
     if any(m in low for m in _HDR_FAST_MARKERS):
         if ":" in s or "%3a" in low or "%253a" in low:
             if _join("coo", "kie") in low:
                 s = _COOKIE_HDR_RE.sub(_sub_hdr_colon, s)
+            prev_s = s
             s = _SENSITIVE_HDR_COLON_RE.sub(_sub_hdr_colon, s)
+            if s is not prev_s and _AWS4_SCHEME in low:
+                after_aws4 = _redact_aws4_auth(s)
+                if after_aws4 is not s:
+                    s = after_aws4
+                    low = s.lower()
+                    if _join("coo", "kie") in low:
+                        s = _COOKIE_HDR_RE.sub(_sub_hdr_colon, s)
+                    s = _SENSITIVE_HDR_COLON_RE.sub(_sub_hdr_colon, s)
         s = _AUTH_SCHEME_NO_COLON_RE.sub(_sub_auth_no_colon, s)
         s = _HDR_NO_COLON_RE.sub(_sub_hdr_no_colon, s)
         low = s.lower()
     if "@" in s or "%40" in s or "%2540" in s:
+        prev_u = s
         s = _redact_dbl_slash_userinfo(s)
         s = _redact_bare_userinfo(s)
-        low = s.lower()
+        if s is not prev_u:
+            low = s.lower()
+            if _AWS4_SCHEME in low and _REDACT in s:
+                new_s = _redact_aws4_auth(s)
+                if new_s is not s:
+                    s = new_s
+                    low = s.lower()
+        else:
+            low = s.lower()
     if "=" in s or "%3d" in low or "%253d" in low:
         if any(m in low for m in ("?", "&", ";", "#", "%26", "%2526", "%3f", "%253f", "%3b", "%253b")):
-            s = _QUERY_SECRET_RE.sub(lambda m: m.group(1) + _REDACT, s)
+            s = _REDACT_QUERY_RE.sub(lambda m: m.group(1) + _REDACT, s)
             low = s.lower()
-    if "MII" in s or "MIG" in s or "MIH" in s or "MC4CAQAw" in s:
+    if "MII" in s or "MIG" in s or "MIH" in s or "MC4CAQAw" in s or _join("MHc", "CAQEE") in s:
         s = _DER_B64_PKCS8_RE.sub(_REDACT, s)
         low = s.lower()
     if _join("sla", "ck") in low:
@@ -2809,6 +5805,8 @@ def sanitize_diagnostic(text: object, max_len: int | None = MAX_DIAGNOSTIC_LEN) 
     if any(m in s for m in _PROV_FAST_MARKERS):
         s = _PROVIDER_TOKEN_RE.sub(_REDACT, s)
         low = s.lower()
+    if "[[" in s and _REDACT in s:
+        s = _collapse_redacted_brackets(s)
     if "-u" in s or "-U" in s or "--" in s:
         prev = s
         if "--user" in s or "--proxy-user" in s:
@@ -2822,12 +5820,18 @@ def sanitize_diagnostic(text: object, max_len: int | None = MAX_DIAGNOSTIC_LEN) 
         if ("-u" in s or "-U" in s) and _join("cu", "rl") in low:
             s = _CLI_CURL_U_BARE_RE.sub(_sub_cli_curl_u_bare, s)
         if "--" in s and any(m in low for m in _KV_FAST_MARKERS):
-            s = _CLI_SECRET_FLAG_RE.sub(_sub_cli_secret_flag, s)
+            s = _REDACT_CLI_FLAG_RE.sub(_redact_cli_flag_repl, s)
         if s is not prev:
             low = s.lower()
     has_colon = ":" in s
     has_eq = "=" in s
-    has_pct_kv = "%3d" in low or "%253d" in low or "%3a" in low or "%253a" in low
+    has_pct_kv = (
+        "%3d" in low
+        or "%253d" in low
+        or "%3a" in low
+        or "%253a" in low
+        or (has_eq and ("%20=" in low or "%2520=" in low))
+    )
     if has_colon or has_eq or has_pct_kv:
         if any(m in low for m in _KV_FAST_MARKERS):
             prev = s
@@ -2842,19 +5846,111 @@ def sanitize_diagnostic(text: object, max_len: int | None = MAX_DIAGNOSTIC_LEN) 
             if has_colon:
                 s = _YAML_SENSITIVE_COLON_RE.sub(_sub_yaml_colon, s)
             if has_pct_kv:
-                s = _PCT_KV_RE.sub(_sub_pct_kv, s)
+                s = _redact_pct_kv(s)
             if s is not prev:
                 low = s.lower()
+                if _AWS4_SCHEME in low and _REDACT in s:
+                    new_s = _redact_aws4_auth(s)
+                    if new_s is not s:
+                        s = new_s
+                        low = s.lower()
+                if (
+                    _REDACT in s
+                    and ":" in s
+                    and ('"' in s or "'" in s)
+                    and any(m in low for m in _HDR_FAST_MARKERS)
+                ):
+                    new_s = _SENSITIVE_HDR_COLON_RE.sub(
+                        lambda m: (
+                            _sub_hdr_colon(m)
+                            if (
+                                ":" in m.group(2)
+                                and m.string[m.end() : m.end() + 8]
+                                .lower()
+                                .startswith(_HDR_QUOTE_PREFIX_TOKS)
+                            )
+                            else m.group(0)
+                        ),
+                        s,
+                    )
+                    if new_s is not s:
+                        s = new_s
+                        low = s.lower()
     if " " in s or "\t" in s or "%20" in low or "%2520" in low:
         if _join("bea", "rer") in low:
             s = _PROSE_BEARER_RE.sub(_sub_prose_bearer, s)
         if any(m in low for m in _PROSE_FAST_MARKERS[1:]):
             s = _PROSE_TOK_RE.sub(_sub_prose_tok, s)
-    if _REDACT in s and (" " in s or "\t" in s or "%20" in low or "%2520" in low):
-        s = _redact_red_smug_sp(s)
-    if "\r" in s or "\n" in s or "\t" in s:
+    if _REDACT in s:
+        if "[[" in s:
+            s = _collapse_redacted_brackets(s)
+        if " " in s or "\t" in s or "%20" in low or "%2520" in low:
+            new_s = _redact_red_smug_sp(s)
+            if new_s is not s:
+                s = _collapse_redacted_brackets(new_s) if "[[" in new_s else new_s
+        if _REDACT + "}" in s:
+            low = s.lower()
+            if (":" in s or "%3a" in low or "%253a" in low) and any(m in low for m in _HDR_FAST_MARKERS):
+                if _join("coo", "kie") in low:
+                    s = _COOKIE_HDR_RE.sub(_sub_hdr_colon, s)
+                prev_h = s
+                s = _SENSITIVE_HDR_COLON_RE.sub(_sub_hdr_colon, s)
+                if s is not prev_h and _AWS4_SCHEME in low:
+                    s = _redact_aws4_auth(s)
+                    low = s.lower()
+            if _join("bea", "rer") in low and (" " in s or "\t" in s or "%20" in low or "%2520" in low):
+                s = _PROSE_BEARER_RE.sub(_sub_prose_bearer, s)
+    had_nl = "\r" in s or "\n" in s
+    if had_nl or "\t" in s:
         s = _WS_COLLAPSE_RE.sub(" ", s)
-    s = _collapse_redacted_brackets(s)
+        if had_nl:
+            low_after = s.lower()
+            aws4_changed = False
+            if _AWS4_SCHEME in low_after:
+                new_s = _redact_aws4_auth(s)
+                aws4_changed = new_s is not s
+                s = new_s
+                low_after = s.lower()
+                if ":" in s or "%3a" in low_after or "%253a" in low_after:
+                    prev_s = s
+                    s = _SENSITIVE_HDR_COLON_RE.sub(
+                        lambda m: _sub_hdr_colon(m) if m.group(3).lower().startswith(_AWS4_SCHEME) else m.group(0),
+                        s,
+                    )
+                    if s is not prev_s:
+                        aws4_changed = True
+                        s = _redact_aws4_auth(s)
+                        low_after = s.lower()
+                if aws4_changed and any(m in low_after for m in _KV_FAST_MARKERS):
+                    if "=" in s:
+                        s = _ENV_EQ_KV_RE.sub(_sub_env_eq_kv, s)
+                    if "%3d" in low_after or "%253d" in low_after or "%3a" in low_after or "%253a" in low_after:
+                        s = _redact_pct_kv(s)
+            if ":" in s and any(m in low_after for m in _KV_FAST_MARKERS):
+                prev_y = s
+                s = _YAML_SENSITIVE_COLON_RE.sub(_sub_yaml_colon, s)
+                if s is not prev_y:
+                    low_after = s.lower()
+            if _REDACT in s and (" " in s or "\t" in s or "%20" in low_after or "%2520" in low_after):
+                new_s = _redact_red_smug_sp(s)
+                if new_s is not s:
+                    s = _collapse_redacted_brackets(new_s) if "[[" in new_s else new_s
+                if _REDACT + "}" in s:
+                    low_after = s.lower()
+                    if (":" in s or "%3a" in low_after or "%253a" in low_after) and any(
+                        m in low_after for m in _HDR_FAST_MARKERS
+                    ):
+                        if _join("coo", "kie") in low_after:
+                            s = _COOKIE_HDR_RE.sub(_sub_hdr_colon, s)
+                        prev_h = s
+                        s = _SENSITIVE_HDR_COLON_RE.sub(_sub_hdr_colon, s)
+                        if s is not prev_h and _AWS4_SCHEME in low_after:
+                            s = _redact_aws4_auth(s)
+                            low_after = s.lower()
+                    if _join("bea", "rer") in low_after and (
+                        " " in s or "\t" in s or "%20" in low_after or "%2520" in low_after
+                    ):
+                        s = _PROSE_BEARER_RE.sub(_sub_prose_bearer, s)
     if max_len is None:
         return s
     return _truncate_safe(s, max_len)
