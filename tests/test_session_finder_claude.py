@@ -525,14 +525,193 @@ def test_sanitize_diagnostic_linear_time_and_scaling(claude):
         _join("-----BEG", "IN PRIVATE KEY-----") * 3_500,
         "a:b@" * 25_000 + "x/y",
         '--token "' + "a" * 100_000,
+        "https%253A%252F%252F" * 2_630,
+        "https://a@ " * 4_545,
+        "a%20b%40c%2f" * 4_166,
+        "https://" + "a@" * 25_000,
+        '{\\"a\\":\\"b\\"}' * 4_166,
+        "//a=" * 12_500 + "[REDACTED]",
+        "a@/" * 16_666,
+        "token=[REDACTED] " * 2_900,
+        "curl -u " * 12_500,
     ]
     for payload in adversarial_100k:
         assert median_time(payload) < 0.30
 
     # Verify 4x linear scaling ratio stays well below quadratic (16x).
-    for unit in ("a:b@", "a%20", _join("pass", "word=abc123 "), "--token "):
-        small = unit * 2_500
+    for unit in (
+        "a:b@",
+        "a%20",
+        _join("pass", "word=abc123 "),
+        "--token ",
+        "https%253A%252F%252F",
+        "https://a@ ",
+        '\\"to' + 'ken\\":\\"',
+    ):
+        small = unit * 1_000
         large = small * 4
         t_small = max(median_time(small), 1e-4)
         t_large = median_time(large)
         assert t_large / t_small < 8.0
+
+
+def test_sanitize_diagnostic_smuggling_json_esc_prose_and_delims(claude):
+    san = claude.sanitize_diagnostic
+    sec = _join("S3CR", "3T_V", "AL_998877")
+    probes = [
+        _join("to", "ken=[REDACTED] ", sec),
+        _join("to", "ken: [REDACTED] ", sec),
+        _join("to", "ken=[REDACTED] ", sec, "@example.com/p"),
+        _join("to", "ken=[REDACTED] https://[REDACTED]/", sec, "@example.com/p"),
+        _join("to", "ken=[REDACTED] https://[REDACTED]/", sec, "/p"),
+        _join("to", "ken=[REDACTED] //", sec, "@example.com/p"),
+        _join("to", "ken=[REDACTED] https://u:", sec, "@example.com/p"),
+        _join("to", "ken=[REDACTED] to", "ken=[REDACTED] ", sec),
+        _join("https://[REDACTED]/", sec, "/x@example.com/p"),
+        _join("https://[REDACTED]/", sec, "/[REDACTED]@example.com/p"),
+        _join("https://[REDACTED]@", sec, "/p"),
+        _join("https://[REDACTED]@/", sec, "/p"),
+        _join("https://[REDACTED]%2f", sec, "%40example.com/p"),
+        _join("https://[REDACTED]/", sec, "%40example.com/p"),
+        _join("https://[REDACTED]%40", sec, "/p"),
+        _join("https://[REDACTED]%252f", sec, "%2540example.com/p"),
+        _join("to", "ken=//[REDACTED] [REDACTED] ", sec),
+        _join("to", "ken=[REDACTED]//[REDACTED] ", sec),
+        _join("to", "ken=[REDACTED] [REDACTED] ", sec),
+        _join("//= [REDACTED] ", sec, "@example.com/p"),
+        _join("https://x=[REDACTED] ", sec, "@example.com/p"),
+        _join("https://x=//[REDACTED] [REDACTED] ", sec, "@example.com/p"),
+        _join("/", sec, "@example.com/p"),
+        _join("//", sec, "@example.com/p"),
+        _join("/:", sec, "@example.com/p"),
+        _join(":/", sec, "@example.com/p"),
+        _join("/", sec, ":@example.com/p"),
+        _join("/u:", sec, "@example.com/p"),
+        _join("/:", sec, ":@example.com/p"),
+        _join("//u/", sec, ":@example.com/p"),
+        _join("[REDACTED]@", sec),
+        _join("[REDACTED]@", sec, "/p"),
+        _join("[REDACTED]%40", sec),
+        _join("cmd --bea", "rer //[REDACTED] [REDACTED] ", sec),
+        _join("cmd --oauth2-bea", "rer //[REDACTED] [REDACTED] ", sec),
+        _join("Auth", "orization: Bea", "rer //[REDACTED] [REDACTED] ", sec),
+        _join("Auth", "orization: Bea", "rer [REDACTED] [REDACTED] ", sec),
+        _join("Auth", "orization: Bea", "rer [REDACTED]//[REDACTED] ", sec),
+        _join("https://example.com/", sec, "@/p"),
+        _join("https://example.com/", sec, "%40%2fp"),
+        _join("https://example.com/", sec, "%2540%252fp"),
+        _join(sec, "@/p"),
+        _join("/", sec, "@/p"),
+        _join(sec, "%40%2fp"),
+        _join('{\\"to', 'ken\\":\\"', sec, '\\"}'),
+        _join('{\\\\"to', 'ken\\\\":\\\\"', sec, '\\\\"}'),
+        _join('{\\"to', 'ken\\": \\"', sec, '\\",\\"ok\\":true}'),
+        _join('\\"to', 'ken\\":\\"', sec),
+        _join('\\"to', 'ken\\":', sec),
+        _join('{\\"pass', 'word\\":\\"', sec, '\\"}'),
+        _join('{\\"pass', 'word\\":\\"my pass ', sec, '\\"}'),
+        _join('{\\"Auth', 'orization\\":\\"Bea', 'rer ', sec, '\\"}'),
+        _join("the pass", "word is ", sec),
+        _join("auth pass", "word is ", sec),
+        _join("auth failed, pass", "word was ", sec, "."),
+        _join("the pass", "word for admin is ", sec),
+        _join("the pass", "word is '", sec, "'"),
+        _join("the pass", "word is \"", sec, "\""),
+    ]
+    for probe in probes:
+        out = san(probe)
+        assert sec not in out, f"leaked in {out!r}"
+        assert out == san(out), f"not idempotent: {out!r}"
+
+    # CLI trailing delimiter preservation (7/7) and idempotence.
+    trail_cases = [
+        (_join("curl -u bob:", sec), "curl -u [REDACTED]"),
+        (_join("curl -u bob:", sec, ","), "curl -u [REDACTED],"),
+        (_join("curl -u bob:", sec, "; done"), "curl -u [REDACTED]; done"),
+        (_join("curl -u bob:", sec, "."), "curl -u [REDACTED]."),
+        (_join("(curl -u bob:", sec, ")"), "(curl -u [REDACTED])"),
+        (_join('curl -u "bob:', sec, '"'), 'curl -u "[REDACTED]"'),
+        (_join("curl -u 'bob:", sec, "'"), "curl -u '[REDACTED]'"),
+    ]
+    for probe, expected in trail_cases:
+        out = san(probe)
+        assert out == expected
+        assert san(out) == out
+
+    # CRLF header collapse preserves trailing header and stays idempotent.
+    crlf = san(_join("ok Auth", "orization: Bea", "rer ", sec, "\r\nX-Ok: 1"))
+    assert crlf == "ok Authorization: Bearer [REDACTED] X-Ok: 1"
+    assert san(crlf) == crlf
+
+    # //= [REDACTED]@host collapses once and stays idempotent.
+    dseq = san("//= [REDACTED]@example.com/p")
+    assert dseq == "//[REDACTED]@example.com/p"
+    assert san(dseq) == dseq
+
+    # Additional benign preservation samples.
+    preserved = [
+        "hf_download_file_helper",
+        "bearer good news arrived",
+        "http://[REDACTED]@example.com/p",
+        "https://[REDACTED]@example.com/@alice/post",
+        "https://[REDACTED]@db.internal:5432/app",
+        "token=[REDACTED] expired",
+        "token=[REDACTED] see https://example.com/docs",
+        "the password is required",
+        "the password is not configured",
+        "Authorization: Bearer [REDACTED] X-Ok: 1",
+        '{\\"token\\":\\"bearer\\",\\"ok\\":true}',
+    ]
+    for sample in preserved:
+        out = san(sample)
+        assert out == sample
+        assert san(out) == out
+
+
+def test_read_join_content_blocks_incremental_budget(claude, tmp_path):
+    join = claude._join_content_blocks
+    assert join(
+        [{"type": "text", "text": "  hi "}, {"type": "text", "text": "  "}, {"type": "text", "text": " there  "}],
+        max_chars=100,
+    ) == "hi \n  \n there"
+    assert join(
+        [{"type": "text", "text": "   "}, {"type": "text", "text": "hi"}, {"type": "text", "text": "   "}],
+        max_chars=100,
+    ) == "hi"
+    assert join(
+        [{"type": "text", "text": "a"}, {"type": "text", "text": ""}, {"type": "text", "text": "b"}],
+        max_chars=4,
+    ) == "a\n\nb"
+    assert join([{"type": "text", "text": " " * 50}], max_chars=10) == ""
+    assert join([{"type": "text", "text": "a" * 5}, {"type": "text", "text": " " * 50}], max_chars=10) == "a" * 5
+
+    # Exceeding budget across blocks raises before joining all blocks.
+    with pytest.raises(ValueError, match="indexed text budget"):
+        join([{"type": "text", "text": "a" * 6}, {"type": "text", "text": "b" * 6}], max_chars=10)
+    with pytest.raises(ValueError, match="indexed text budget"):
+        join(
+            [{"type": "text", "text": "a" * 5}, {"type": "text", "text": " " * 50}, {"type": "text", "text": "x"}],
+            max_chars=10,
+        )
+
+    # _read enforces MESSAGE_CHARS and remaining TRANSCRIPT_CHARS across content blocks.
+    log = tmp_path / "11111111-1111-4111-8111-111111111111.jsonl"
+    rec = {"type": "user", "message": {"content": [
+        {"type": "text", "text": "a" * 200_000},
+        {"type": "text", "text": "b" * 100_000},
+    ]}}
+    log.write_text(json.dumps(rec) + "\n")
+    snap = log.stat()
+    with log.open("rb") as fh:
+        with pytest.raises(ValueError, match="indexed text budget"):
+            claude._read(log, fh, ("", "", "", ""), snap)
+    rec_ok = {"type": "user", "message": {"content": [
+        {"type": "text", "text": "  hello "},
+        {"type": "image", "source": "ignored"},
+        {"type": "text", "text": "world  "},
+    ]}}
+    log.write_text(json.dumps(rec_ok) + "\n")
+    snap = log.stat()
+    with log.open("rb") as fh:
+        _, _, messages = claude._read(log, fh, ("", "", "", ""), snap)
+    assert messages == [("user", "hello \nworld")]
