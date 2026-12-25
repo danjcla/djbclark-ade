@@ -579,7 +579,23 @@ class SanitizeDiagnosticTests(unittest.TestCase):
             "auth: ok",
             "Authorization failed for alice",
             "https://[REDACTED] contact alice@example.com",
+            "https://[REDACTED] refused connection",
+            "https://[REDACTED] returned 500",
+            "https://[REDACTED]/api/v1",
+            "https://[REDACTED]@example.com/path",
+            "https://[REDACTED]@broker/api/v1",
+            "https://[REDACTED] example.com",
+            "https://[REDACTED] status=200",
+            "https://[REDACTED] X-Ok: 1",
             "mailto:alice@example.com",
+            "git@github.com:org/repo",
+            "@types/node",
+            "@babel/core",
+            "cli --token=[REDACTED] ok",
+            "curl -u [REDACTED] ok",
+            "Authorization: Bearer [REDACTED] X-Ok: 1",
+            "Authorization%3A%20Bearer%20[REDACTED] ok",
+            "https://example.com/token:[REDACTED]",
             "password required",
             "password rotation",
             "all tests pass ok",
@@ -587,6 +603,92 @@ class SanitizeDiagnosticTests(unittest.TestCase):
         for text in extra_preserved:
             with self.subTest(extra=text):
                 self.assertEqual(consumer.sanitize_diagnostic(text), text)
+
+    def test_wave3_canonical_and_expanded_probes(self) -> None:
+        sec = _join("WvThree", "Sec", "9876", "Xy")
+        sec1_full = _join("MHc", "CAQEE", "I" + "A" * 40 + "oAoGCCqGSM49AwEHoUQDQgAE" + "B" * 60)
+        sec1_short = _join("MHc", "CAQEE", "I" + "A" * 40 + "oAoGCCqGSM49AwEH")
+        cases = [
+            ("red_smug_tok_sp_no_at", _join("ht", "tps://[REDACTED] ", sec), [sec]),
+            ("red_smug_tok_sp_tok", _join("ht", "tps://[REDACTED] tok ", sec), [sec]),
+            ("red_smug_tok_sp_pair", _join("ht", "tps://[REDACTED] [REDACTED] ", sec), [sec]),
+            ("red_smug_tok_sp_ucolon", _join("ht", "tps://u:[REDACTED] ", sec), [sec]),
+            ("red_smug_tok_sp_qmark", _join("ht", "tps://a.com/p?[REDACTED] ", sec, "@example.com"), [sec]),
+            ("red_smug_tok_sp_enc40", _join("ht", "tps://[REDACTED] ", sec, "%40example.com"), [sec]),
+            ("tok_eq_red_sp", _join("tok=[REDACTED] ", sec), [sec]),
+            ("red_smug_at_slash_sp_red", _join("ht", "tps://[REDACTED]@[REDACTED] /", sec), [sec]),
+            ("red_smug_at_slash_chain", _join("ht", "tps://[REDACTED]@/", sec, " /", sec, "@example.com"), [sec]),
+            ("red_smug_at_slash_enc1", _join("ht", "tps://[REDACTED]%40/", sec), [sec]),
+            ("red_smug_at_slash_enc1_2f", _join("ht", "tps://[REDACTED]%40%2F", sec), [sec]),
+            ("red_smug_at_slash_enc2_2f", _join("ht", "tps://[REDACTED]%2540%252F", sec), [sec]),
+            ("red_smug_at_slash_prose_mid", _join("ht", "tps://[REDACTED]@/", sec, " contact alice@example.com"), [sec]),
+            ("red_smug_at_bare_path", _join("ht", "tps://[REDACTED]@", sec, "/p"), [sec]),
+            ("eq_dbl_slash_red_sp_pair", _join("url=//[REDACTED] [REDACTED] ", sec), [sec]),
+            ("eq_dbl_slash_red_colon_val", _join("foo=//[REDACTED]:", sec), [sec]),
+            ("dbl_slash_eq_red_sp", _join("//=[REDACTED] ", sec), [sec]),
+            ("dbl_slash_eq_sp_red_sp", _join("a//= [REDACTED] ", sec), [sec]),
+            ("dbl_slash_red_eq_red_sp", _join("//[REDACTED]=[REDACTED] ", sec), [sec]),
+            ("dbl_slash_val_eq_red_sp", _join("url=//", sec, "=[REDACTED] ", sec), [sec]),
+            ("dbl_slash_https_eq_red_sp", _join("ht", "tps://=[REDACTED] ", sec), [sec]),
+            ("slash_only_pw_bare_colon1", _join("u/", sec, ":[REDACTED]"), [sec]),
+            ("slash_only_pw_bare_colon1_at", _join("u/", sec, ":[REDACTED]@example.com"), [sec]),
+            ("slash_only_pw_bare_colon1_cl", _join("u:/", sec, ":[REDACTED]@example.com"), [sec]),
+            ("slash_only_pw_bare_colon1_sw", _join("u:", sec, "/[REDACTED]"), [sec]),
+            ("slash_only_pw_bare_colon1_enc", _join("u/", sec, ":%5BREDACTED%5D"), [sec]),
+            ("slash_only_pw_bare_colon1_e1", _join("u%2F", sec, "%3A[REDACTED]%40example.com"), [sec]),
+            ("red_at_bare_tok_eof", _join("[REDACTED]@", sec), [sec]),
+            ("red_at_bare_tok_sp_eof", _join("[REDACTED]@ ", sec), [sec]),
+            ("red_at_bare_tok_colon_eof", _join("[REDACTED]@:", sec), [sec]),
+            ("red_at_bare_tok_sp_chain", _join("[REDACTED]@tok ", sec, "@example.com"), [sec]),
+            ("red_at_bare_tok_path", _join("[REDACTED]@", sec, "/p"), [sec]),
+            ("red_at_bare_tok_enc1", _join("[REDACTED]%40", sec), [sec]),
+            ("red_at_bare_tok_enc2", _join("[REDACTED]%2540", sec), [sec]),
+            ("cli_bearer_dbl_slash_sp", _join("cu", "rl --bea", "rer //[REDACTED] [REDACTED] ", sec), [sec]),
+            ("cli_bearer_dbl_slash_eq_sp", _join("cu", "rl --bea", "rer=//[REDACTED] [REDACTED] ", sec), [sec]),
+            ("cli_bearer_dbl_slash_3red", _join("cu", "rl --bea", "rer //[REDACTED]:[REDACTED] [REDACTED] ", sec), [sec]),
+            ("cli_bearer_dbl_slash_tok", _join("cu", "rl --bea", "rer //[REDACTED]:[REDACTED] tok ", sec), [sec]),
+            ("cli_bearer_dbl_slash_1red", _join("cu", "rl --bea", "rer //[REDACTED] ", sec), [sec]),
+            ("cli_u_red_colon_red_sp", _join("cu", "rl -u [REDACTED]:[REDACTED] ", sec), [sec]),
+            ("sc_auth_enc1_bearer_red_sp", _join("Auth", "orization%3A%20Bea", "rer%20[REDACTED] ", sec), [sec]),
+            ("sc_auth_enc1_bearer_red_e20", _join("Auth", "orization%3A%20Bea", "rer%20[REDACTED]%20", sec), [sec]),
+            ("sc_auth_enc2_bearer_red_sp", _join("Auth", "orization%253A%2520Bea", "rer%2520[REDACTED] ", sec), [sec]),
+            ("ovh_cons_key_q", _join("ovh_cons_key='", sec, "'"), [sec]),
+            ("ovh_cons_key_dq", _join('ovh_cons_key="', sec, '"'), [sec]),
+            ("ovh_app_key_eq", _join("OVH_APP_KEY=", sec), [sec]),
+            ("der_b64_sec1_full", sec1_full, ["MHcCAQEE"]),
+            ("der_b64_sec1_short", sec1_short, ["MHcCAQEE"]),
+            ("at_slash_bare_empty", _join("@", sec, "/host"), [sec]),
+            ("at_slash_bare_pct_empty", _join("%40", sec, "%2Fhost"), [sec]),
+            ("at_slash_bare_dom", _join("u@", sec, "/example.com/p"), [sec]),
+            ("at_slash_bare_pct_dom", _join("u%40", sec, "%2Fexample.com/p"), [sec]),
+            ("at_slash_bare_xy", _join("x@", sec, "/y"), [sec]),
+            ("at_slash_bare_mix1", _join("u%40", sec, "/example.com/p"), [sec]),
+            ("at_slash_bare_mix2", _join("u@", sec, "%2Fexample.com/p"), [sec]),
+            ("at_slash_bare_lower_dom", _join("u@", "plainlower", "/example.com/p"), ["plainlower"]),
+            ("teams_outlook", _join("ht", "tps://outlook.office.com/webhook/abc-123@def-456/IncomingWebhook/", sec, "/xyz-999"), [sec]),
+            ("teams_outlook_o365", _join("outlook.office365.com/webhook/abc-123@def-456/IncomingWebhook/", sec, "/xyz-999"), [sec]),
+            ("teams_tenant_no_b2", _join("ht", "tps://tenant.webhook.office.com/webhook/abc-123@def-456/IncomingWebhook/", sec, "/xyz-999"), [sec]),
+            ("teams_schemeless_b2", _join("tenant.webhook.office.com/webhookb2/abc@def/IncomingWebhook/", sec, "/xyz"), [sec]),
+            ("teams_microsoft", _join("teams.microsoft.com/webhook/abc@def/IncomingWebhook/", sec, "/xyz"), [sec]),
+            ("teams_enc40", _join("ht", "tps://tenant.webhook.office.com/webhookb2/abc%40def/IncomingWebhook/", sec, "/xyz"), [sec]),
+            ("crlf_hdr", _join("Auth", "orization: Bea", "rer ", sec, "\r\nX-Ok: 1"), [sec]),
+        ]
+        for label, text, leaked in cases:
+            with self.subTest(label=label):
+                once = self._assert_redacted_and_idempotent(label, text, leaked)
+                self.assertNotIn("]]", once, f"bracket corruption in {label}: {once!r}")
+        self.assertEqual(
+            consumer.sanitize_diagnostic(_join("Auth", "orization: Bea", "rer ", sec, "\r\nX-Ok: 1")),
+            "Authorization: Bearer [REDACTED] X-Ok: 1",
+        )
+        self.assertEqual(
+            consumer.sanitize_diagnostic(_join("cli --token=", sec, " ok")),
+            "cli --token=[REDACTED] ok",
+        )
+        self.assertEqual(
+            consumer.sanitize_diagnostic(_join("cu", "rl -u alice:", sec, " ok")),
+            "curl -u [REDACTED] ok",
+        )
 
     def test_non_str_and_truncation(self) -> None:
         self.assertEqual(consumer.sanitize_diagnostic(b"hello\x1b[31m!"), "hello!")
@@ -638,6 +740,24 @@ class SanitizeDiagnosticTests(unittest.TestCase):
             basic_times[-1] / basic_floor,
             8.0,
             f"Basic_ non-linear: {list(zip(basic_sizes, basic_times, strict=True))}",
+        )
+
+        # 4-point linear scaling ladder for colon_dbl_red_sl up to 100k (regression guard for O(N^2) ReDoS).
+        dbl_sizes = (12500, 25000, 50000, 100000)
+        dbl_times = [
+            best_time(("://[REDACTED]/" * (size // 14 + 1))[:size])
+            for size in dbl_sizes
+        ]
+        self.assertLess(
+            dbl_times[-1],
+            0.15,
+            f"colon_dbl_red_sl_100k too slow: {list(zip(dbl_sizes, dbl_times, strict=True))}",
+        )
+        dbl_floor = max(dbl_times[1], 0.002)
+        self.assertLess(
+            dbl_times[-1] / dbl_floor,
+            8.0,
+            f"colon_dbl_red_sl non-linear: {list(zip(dbl_sizes, dbl_times, strict=True))}",
         )
 
         # Full 100k mixed and repeated-token payloads.
