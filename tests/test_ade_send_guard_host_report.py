@@ -555,3 +555,115 @@ sys.exit(1)
     assert receipt["deliveryStatus"] == "queued"
 
 
+def test_paseo_guard_ebadf_stderr_pass_redirect_and_refuse(sw, tmp_path):
+    """Deterministic EBADF regression test for every Python version (including Linux 3.12 and macOS 3.13+).
+
+    Closes fd 2 after interpreter startup so sys.stderr is still an open TextIOWrapper backed by a
+    closed fd (where write/flush raises OSError(EBADF)), then runs ade-paseo-guard through PASS,
+    REDIRECT, and REFUSE paths. None may exit 120 or corrupt stdout.
+    """
+    sent_log = tmp_path / "sent.jsonl"
+    fake_json_paseo = tmp_path / "paseo-ebadf"
+    fake_json_paseo.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+if a[:2] == ["daemon", "status"]:
+    print(json.dumps({{"daemonVersion": "0.21.1", "features": {{"systemMessageOrigin": True}}}}))
+    sys.exit(0)
+if a[:2] == ["agent", "inspect"]:
+    archived = os.environ.get("FAKE_A_ARCHIVED") == "1"
+    if a[2] == {A!r}:
+        print(json.dumps({{"Id": {A!r}, "ParentAgentId": None, "Archived": archived, "ServerId": {LOCAL_SRV!r}}}))
+        sys.exit(0)
+    if a[2] == {B!r}:
+        print(json.dumps({{"Id": {B!r}, "ParentAgentId": None, "Archived": False, "ServerId": {LOCAL_SRV!r}}}))
+        sys.exit(0)
+    sys.exit(1)
+if "send" in a:
+    with open({str(sent_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(a) + "\\n")
+    print(json.dumps({{"accepted": True, "deliveryStatus": "queued"}}))
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_json_paseo, 0o755)
+    runner = (
+        "import importlib.machinery, importlib.util, os, sys; "
+        "path = sys.argv[1]; "
+        "loader = importlib.machinery.SourceFileLoader('ade_paseo_guard', path); "
+        "spec = importlib.util.spec_from_loader(loader.name, loader); "
+        "mod = importlib.util.module_from_spec(spec); "
+        "loader.exec_module(mod); "
+        "assert sys.stderr is not None; "
+        "os.close(2); "
+        "raise SystemExit(mod.main(sys.argv[2:]))"
+    )
+    base_env = {
+        **sw.env,
+        "HOME": str(tmp_path),
+        "ADE_LOCAL_HOST": "bigmac",
+        "ADE_LOCAL_SERVER_ID": LOCAL_SRV,
+        "ADE_REAL_PASEO": str(fake_json_paseo),
+    }
+
+    # 1. PASS path with EBADF stderr: exit 0, valid JSON stdout, no guard chatter on stdout.
+    p_pass = subprocess.run(
+        [sys.executable, "-c", runner, str(ROOT / "bin" / "ade-paseo-guard"), "send", "--json", A, "hello ebadf pass"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=base_env,
+        timeout=30,
+        check=False,
+    )
+    assert p_pass.returncode == 0, f"expected exit 0, got {p_pass.returncode}; stdout={p_pass.stdout!r}"
+    assert "ade-paseo-guard:" not in p_pass.stdout
+    assert json.loads(p_pass.stdout) == {"accepted": True, "deliveryStatus": "queued"}
+
+    # 2. REFUSE path with EBADF stderr (archived agent without successor): exit 4 (EXIT_REFUSED), not 120.
+    p_refuse = subprocess.run(
+        [sys.executable, "-c", runner, str(ROOT / "bin" / "ade-paseo-guard"), "send", "--json", A, "hello ebadf refuse"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**base_env, "FAKE_A_ARCHIVED": "1"},
+        timeout=30,
+        check=False,
+    )
+    assert p_refuse.returncode == 4, f"expected exit 4, got {p_refuse.returncode}; stdout={p_refuse.stdout!r}"
+    assert p_refuse.stdout == ""
+
+    # 3. REDIRECT path with EBADF stderr (A -> B): exit 0, valid JSON stdout, target rewritten to B.
+    write_link(sw.state, sw.home, A, B)
+    p_redir = subprocess.run(
+        [sys.executable, "-c", runner, str(ROOT / "bin" / "ade-paseo-guard"), "send", "--json", A, "hello ebadf redirect"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**base_env, "FAKE_A_ARCHIVED": "1"},
+        timeout=30,
+        check=False,
+    )
+    assert p_redir.returncode == 0, f"expected exit 0, got {p_redir.returncode}; stdout={p_redir.stdout!r}"
+    assert "ade-paseo-guard:" not in p_redir.stdout
+    assert json.loads(p_redir.stdout) == {"accepted": True, "deliveryStatus": "queued"}
+    sent_calls = [json.loads(line) for line in sent_log.read_text(encoding="utf-8").splitlines()]
+    assert any(B in call for call in sent_calls), f"expected redirect to {B}, got {sent_calls!r}"
+
+    # 4. PASS execv path (no run_marked wrapper) with EBADF stderr: exit 0, valid JSON stdout.
+    p_exec = subprocess.run(
+        [sys.executable, "-c", runner, str(ROOT / "bin" / "ade-paseo-guard"), "send", "--json", B, "hello ebadf exec"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**base_env, "ADE_SEND_ORIGIN_OFF": "1"},
+        timeout=30,
+        check=False,
+    )
+    assert p_exec.returncode == 0, f"expected exit 0, got {p_exec.returncode}; stdout={p_exec.stdout!r}"
+    assert "ade-paseo-guard:" not in p_exec.stdout
+    assert json.loads(p_exec.stdout) == {"accepted": True, "deliveryStatus": "queued"}
+
