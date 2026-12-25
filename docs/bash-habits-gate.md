@@ -131,7 +131,8 @@ environment, not as a command prefix.
 "Make sure that always happens for everything using djbclark-ade": no agent holds its turn waiting. The gate denies a
 foreground command that polls in a loop (a `sleep` of 5 s or more per pass), sleeps more than 60 s in total, or runs a
 command that blocks by design (`gh run watch`, `gh pr checks --watch`, `gh event listen`, `gh-pr-wait`, `paseo wait`,
-`tail -f`). It passes a call with Claude Code's `run_in_background: true`, a command that backgrounds itself, and
+`tail -f`). It passes a call inside a Claude Code sub-agent (hook
+input `agent_id`; footer rule 5 keeps its bounded foreground wait), a call with `run_in_background: true`, a command that backgrounds itself, and
 `bin/ade-wake-when -- CMD`, which returns at once and sends the calling Paseo agent one queued message when CMD ends.
 Pi has no shell hook, so `pi-extensions/wait-guard` asks the gate (`--pi`, this rule only) before every `bash` call,
 calls made from codemode included. `BASH_HABITS_WAIT_OFF=1` turns off this rule alone. Not covered: OpenCode,

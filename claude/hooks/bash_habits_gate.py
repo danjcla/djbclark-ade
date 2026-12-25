@@ -1195,24 +1195,39 @@ FOREGROUND_WAIT_REASON = (
     "foreground polling loop until the operator had to interrupt it). Run it detached and end the turn or do other "
     "work: Claude Code sets `run_in_background: true` on this call; every other agent runs "
     "`~/src/djbclark-ade/bin/ade-wake-when -- CMD...` (or `-- bash -c '<loop>'`), which returns at once and sends "
-    "you a Paseo message when CMD ends. A check now is a one-shot command with no loop and no long sleep.")
+    "you a Paseo message when CMD ends. A check now is a one-shot command with no loop and no long sleep. (An in-process Claude sub-agent, which no wake reaches, is exempt from this rule.)")
 FOREGROUND_SLEEP_MAX = 60.0     # total literal sleep a foreground command may hold
 FOREGROUND_LOOP_SLEEP = 5.0     # a loop sleeping this long or longer per pass is a polling wait
 MAY_WAIT_RE = re.compile(r"sleep|watch|gh-pr-wait|wait|listen|tail")     # cheap prefilter: nothing else can wait
 
 
-def _sleep_seconds(stage: str) -> float:
-    """Seconds a `sleep` stage waits, 0.0 when it is not a literal sleep (same wrapper rules as `_short_sleep_arg`)."""
+def _unwrapped(stage: str) -> tuple[str, list[str]]:
+    """(command basename, its arguments) past shell keywords, wrappers, `rtk [proxy]`, `stdbuf` and `deadline ... --`."""
     head, rest = command_word(stage)
     for _ in range(8):
         base = os.path.basename(head)
-        if base not in SHELL_KW and base not in EXTRA_WRAP:
+        if base == "deadline" and "--" in rest:
+            rest = rest[rest.index("--") + 1:]
+        elif base in SHELL_KW or base in EXTRA_WRAP or base in ("rtk", "stdbuf"):
+            while rest and rest[0].startswith("-"):
+                rest = rest[1:]
+            if base == "rtk" and rest[:1] == ["proxy"]:
+                rest = rest[1:]
+        else:
             break
         head, rest = command_word(" ".join(rest))
-    if os.path.basename(head) not in ("sleep", "gsleep"):
+    return os.path.basename(head), rest
+
+
+def _sleep_seconds(stage: str) -> float:
+    """Seconds a `sleep` stage waits, 0.0 when it is not a literal sleep."""
+    base, rest = _unwrapped(stage)
+    if base not in ("sleep", "gsleep"):
         return 0.0
     total = 0.0
     for tok in _drop_redirections(" ".join(rest)):
+        if tok in ("inf", "infinity"):
+            return float("inf")
         m = SLEEP_DUR_RE.match(tok)
         if m:
             total += float(m.group("num")) * SLEEP_UNITS[(m.group("unit") or "").lower()]
@@ -1221,10 +1236,7 @@ def _sleep_seconds(stage: str) -> float:
 
 def _watch_command(stage: str) -> str | None:
     """The label of a command that by design blocks until something happens, else None."""
-    head, rest = command_word(stage)
-    if os.path.basename(head) == "deadline" and "--" in rest:
-        head, rest = command_word(" ".join(rest[rest.index("--") + 1:]))
-    base = os.path.basename(head)
+    base, rest = _unwrapped(stage)
     if base == "watch" and rest:
         return "watch"
     if base == "gh-pr-wait" and rest[:1] != ["cleanup"]:
@@ -1234,9 +1246,17 @@ def _watch_command(stage: str) -> str | None:
     if base == "tail" and any(re.fullmatch(r"-[0-9a-zA-Z]*[fF][0-9a-zA-Z]*|--follow(=.*)?", a) for a in rest):
         return "tail -f"
     if base == "gh":
-        if rest[:2] == ["run", "watch"] or rest[:2] == ["event", "listen"]:
-            return "gh " + " ".join(rest[:2])
-        if rest[:2] == ["pr", "checks"] and "--watch" in rest:
+        verbs, skip = [], False
+        for a in rest:
+            if skip:
+                skip = False
+            elif a in ("-R", "--repo"):
+                skip = True
+            elif not a.startswith("-"):
+                verbs.append(a)
+        if verbs[:2] == ["run", "watch"] or verbs[:2] == ["event", "listen"]:
+            return "gh " + " ".join(verbs[:2])
+        if verbs[:2] == ["pr", "checks"] and "--watch" in rest:
             return "gh pr checks --watch"
     return None
 
@@ -1244,7 +1264,8 @@ def _watch_command(stage: str) -> str | None:
 def foreground_wait_reason(cmd: str, depth: int = 0) -> str | None:
     """Deny reason when a foreground command would hold the turn waiting, else None.
 
-    A command that backgrounds itself (`&`, or `ade-wake-when`) is not judged here."""
+    A command that backgrounds itself with `&` is not judged here. `ade-wake-when`'s own arguments are not
+    commands of this shell, so only the rest of the line is judged."""
     if not MAY_WAIT_RE.search(cmd):
         return None
     plain = strip_literals(cmd)
@@ -1252,8 +1273,6 @@ def foreground_wait_reason(cmd: str, depth: int = 0) -> str | None:
         return None
     for view in command_views(plain):
         stages = [st for pl in re.split(r"&&|\|\||;|\n|&", view) for st in re.split(r"\|&?", pl)]
-        if any(os.path.basename(command_word(st)[0]) == "ade-wake-when" for st in stages):
-            return None
         sleeps = [_sleep_seconds(st) for st in stages]
         if LOOP_KW_RE.search(view) and max(sleeps, default=0.0) >= FOREGROUND_LOOP_SLEEP:
             return FOREGROUND_WAIT_REASON.format(what="a loop that sleeps between checks")
@@ -1267,6 +1286,8 @@ def foreground_wait_reason(cmd: str, depth: int = 0) -> str | None:
         raw = _drop_heredocs(cmd)
         spans = quoted_spans(raw)
         for m in SHELL_C.finditer(raw):
+            if "ade-wake-when" in re.split(r"[;&|\n]", raw[:m.start("sh")])[-1]:
+                continue
             if not _in_prose(raw, spans, m.start("sh")):
                 hit = foreground_wait_reason(m.group(2)[1:-1], depth + 1)
                 if hit:
@@ -2610,7 +2631,11 @@ def main() -> None:
     if isinstance(cmd, list):                    # an argv such as ["bash", "-lc", "<script>"]
         cmd = cmd[-1] if cmd else ""
     cmd = str(cmd or "")
-    waits = not (data.get("tool_input") or {}).get("run_in_background") and not os.environ.get("BASH_HABITS_WAIT_OFF")
+    tool_input = data.get("tool_input") or {}
+    # `agent_id` marks a call made inside a Claude Code sub-agent: no wake reaches it, so it waits in the foreground
+    # (docs/dispatch-footer.md rule 5)
+    waits = not (tool_input.get("run_in_background") or data.get("run_in_background") or data.get("is_background")
+                 or (mode == "--claude" and data.get("agent_id")) or os.environ.get("BASH_HABITS_WAIT_OFF"))
     if mode == "--pi":              # Pi runs the wait rule only (pi-extensions/wait-guard)
         try:
             waiting = foreground_wait_reason(cmd) if waits else None

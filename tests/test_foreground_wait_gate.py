@@ -22,6 +22,14 @@ from bash_habits_gate import foreground_wait_reason  # noqa: E402
     "cd r && deadline run --budget 45m -- gh-pr-wait 5",
     "paseo wait abc",
     "tail -f log",
+    "ade-wake-when -- true && sleep 600",
+    "rtk paseo wait abc",
+    "rtk proxy sleep 600",
+    "stdbuf -oL sleep 600",
+    "gh -R o/r event listen",
+    "gh -R o/r run watch 1 --interval 120",
+    "sleep infinity",
+    "deadline run --budget 1h -- sleep 600",
     "watch -n 5 date",
     "bash -c 'for i in 1 2; do sleep 50; done'",
 ])
@@ -47,7 +55,7 @@ def test_non_waiting_commands_pass(cmd):
 def _hook(mode, **tool_input):
     return subprocess.run([sys.executable, str(GATE), mode], capture_output=True, text=True,
                           input=json.dumps({"tool_name": "Bash", "tool_input": tool_input}),
-                          env={**os.environ, "BASH_HABITS_GATE_OFF": ""})
+                          env={**os.environ, "BASH_HABITS_GATE_OFF": "", "BASH_HABITS_WAIT_OFF": ""})
 
 
 def test_hook_modes_deny_and_run_in_background_passes():
@@ -74,3 +82,17 @@ def test_wake_when_returns_at_once_and_messages_the_caller(tmp_path):
         time.sleep(0.1)
     text = sent.read_text()
     assert "agent-1" in text and "rc=7" in text and "--behavior\nqueue" in text
+
+
+def test_claude_sub_agent_keeps_its_bounded_foreground_wait():
+    payload = {"tool_name": "Bash", "agent_id": "a1", "tool_input": {"command": "while kill -0 1; do sleep 10; done"}}
+    r = subprocess.run([sys.executable, str(GATE), "--claude"], input=json.dumps(payload), capture_output=True, text=True,
+                       env={**os.environ, "BASH_HABITS_GATE_OFF": "", "BASH_HABITS_WAIT_OFF": ""})
+    assert r.returncode == 0 and r.stdout == ""
+
+
+@pytest.mark.parametrize("budget", ["nan", "inf", "-1", "0"])
+def test_wake_when_refuses_an_unbounded_budget(budget):
+    r = subprocess.run([sys.executable, str(ROOT / "bin/ade-wake-when"), "--budget", budget, "--", "true"],
+                       capture_output=True, text=True, env={**os.environ, "PASEO_AGENT_ID": "x"})
+    assert r.returncode == 2
