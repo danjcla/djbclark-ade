@@ -1288,6 +1288,74 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         _join("[cu", "rl -u [REDACTED] :", secret, "] ok"),
         _join("[cu", "rl -u [REDACTED] ", secret, "] ok"),
         _join("cu", "rl -u [REDACTED] ", secret),
+        # Wave 8: cli_token_eq, tc_plain, slash_only_pw_bare, pct-encoded bearer smuggling, ovh_cons_key
+        _join("cli --to", "ken=", secret, " ok"),
+        _join("cli --to", "ken=[REDACTED] ", secret),
+        _join("cli --to", "ken=[REDACTED] ", secret, " ok"),
+        _join("cli --to", "ken=[REDACTED] // ", secret),
+        _join("cli --to", "ken=[REDACTED]", secret),
+        _join("cu", "rl -u user:", secret, " ok"),
+        _join("cu", "rl -u [REDACTED] ", secret, " ok"),
+        _join("u/", secret, "@example.com/p"),
+        _join("err: u/", secret, "@example.com/p"),
+        _join("u/", "sec", "ret", "pass", "@example.com/p"),
+        _join("user/", secret, "@example.com/p"),
+        _join("u%2F", secret, "%40example.com%2Fp"),
+        _join("u%252F", secret, "%2540example.com%252Fp"),
+        _join("u/", secret, "%40example.com%2Fp"),
+        _join("u%2F", secret, "@example.com/p"),
+        _join("Author", "ization%3A%20Be", "arer%20[REDACTED] ", secret),
+        _join("Author", "ization%3A%20Be", "arer%20[REDACTED] ", secret, " ok"),
+        _join("Author", "ization%3A%20Be", "arer%20[REDACTED]%20", secret),
+        _join("Author", "ization%3A%20Be", "arer%20[REDACTED]%20", secret, "%20ok"),
+        _join("Author", "ization%3A%20Be", "arer%20%5BREDACTED%5D ", secret),
+        _join("Author", "ization%3A%20Be", "arer%20[REDACTED] [REDACTED] ", secret),
+        _join("Author", "ization%3A%20Be", "arer%20[REDACTED] // ", secret),
+        _join("Author", "ization%253A%2520Be", "arer%2520[REDACTED] ", secret),
+        _join("Author", "ization%253A%2520Be", "arer%2520[REDACTED]%2520", secret),
+        _join("Author", "ization%3A Be", "arer [REDACTED] ", secret),
+        _join("Author", "ization%3A%20[REDACTED] ", secret),
+        _join("Be", "arer%20[REDACTED] ", secret),
+        _join("Be", "arer%20[REDACTED]%20", secret),
+        _join("Be", "arer%2520[REDACTED] ", secret),
+        _join("Be", "arer%20[REDACTED] %5BREDACTED%5D ", secret),
+        _join("ovh_cons_", 'key="', secret, '"'),
+        _join("ovh_cons_", "key='", secret, "'"),
+        _join("ovh_cons_", "key=", secret),
+        _join("ovh-cons-", "key=", secret),
+        _join("ovhcons", "key=", secret),
+        _join("export OVH_CONS_", 'KEY="', secret, '"'),
+        _join("MY_OVH_CONS_", "KEY=", secret),
+        _join('{"ovh_cons_', 'key": "', secret, '"}'),
+        _join('{\\"ovh_cons_', 'key\\": \\"', secret, '\\"}'),
+        _join("ovh_cons_", "key: ", secret),
+        _join("cmd --ovh-cons-", "key ", secret),
+        _join("X-Ovh-Cons-", "Key: ", secret),
+        _join("X-Ovh-Cons-", "Key ", secret),
+        _join("ovh_cons_", "key%3D", secret),
+        _join("ovh_cons_", "key%253D", secret),
+        _join("X-Ovh-Cons-", "Key%3A%20", secret),
+        _join("ovh_app_", 'key="', secret, '"'),
+        _join("ovh_app_", "key='", secret, "'"),
+        _join("ovh_app_", "key=", secret),
+        _join("ovh-app-", "key=", secret),
+        _join("ovhapp", "key=", secret),
+        _join("export OVH_APP_", 'KEY="', secret, '"'),
+        _join("MY_OVH_APP_", "KEY=", secret),
+        _join('{"ovh_app_', 'key": "', secret, '"}'),
+        _join("cmd --ovh-app-", "key ", secret),
+        _join("X-Ovh-App-", "Key: ", secret),
+        _join("X-Ovh-App-", "Key ", secret),
+        _join("ovh_app_", "key%3D", secret),
+        _join("ovh_app_", "key%253D", secret),
+        _join("X-Ovh-App-", "Key%3A%20", secret),
+        _join("bob/", "sec", "ret", "pass", "@example.com/p"),
+        _join("u/", "sec", "ret", "pass", "@example.com"),
+        "\n".join([
+            _join("-----BE", "GIN PUB", "LIC KEY-----"),
+            _join("MII", "EvgIBADANBgkqhkiG9w0", "BAQEFAASCBK", "A" * 47),
+            _join("-----E", "ND PUB", "LIC KEY-----"),
+        ]),
     ]
     der_fragments = (
         "EvgIBADANBgkqhkiG9w0",
@@ -1367,6 +1435,471 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
     assert gh_cache.sanitize_diagnostic(_join("cu", "rl ", "-", "u '", "alice", ":", secret, "' ok")) == "curl -u '[REDACTED]' ok"
     assert gh_cache.sanitize_diagnostic(_join("([cu", "rl ", "-", "u ", "alice", ":", secret, ",]) ok")) == "([curl -u [REDACTED],]) ok"
     assert gh_cache.sanitize_diagnostic("curl -u [REDACTED] https://example.com/ok") == "curl -u [REDACTED] https://example.com/ok"
+    # Wave 8 exact output & idempotency invariants.
+    assert gh_cache.sanitize_diagnostic(_join("cli --to", "ken=", secret, " ok")) == "cli --token=[REDACTED] ok"
+    assert gh_cache.sanitize_diagnostic("cli --token=[REDACTED] ok") == "cli --token=[REDACTED] ok"
+    assert gh_cache.sanitize_diagnostic("cli --token=[[REDACTED]] ok") == "cli --token=[REDACTED] ok"
+    assert gh_cache.sanitize_diagnostic(_join("cli --to", "ken=[REDACTED] ", secret)) == "cli --token=[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("cli --to", "ken=[REDACTED] ", secret, " ok")) == "cli --token=[REDACTED] ok"
+    assert gh_cache.sanitize_diagnostic(_join("cli --to", "ken=[REDACTED] // ", secret)) == "cli --token=[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("cli --to", "ken=[REDACTED]", secret)) == "cli --token=[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("cli --to", "ken=[REDACTED]ok")) == "cli --token=[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("cu", "rl -u user:", secret, " ok")) == "curl -u [REDACTED] ok"
+    assert gh_cache.sanitize_diagnostic("curl -u [REDACTED] ok") == "curl -u [REDACTED] ok"
+    assert gh_cache.sanitize_diagnostic(_join("cu", "rl -u [REDACTED] ", secret, " ok")) == "curl -u [REDACTED] ok"
+    assert gh_cache.sanitize_diagnostic(_join("u/", secret, "@example.com/p")) == "[REDACTED]@example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("u/", "sec", "ret", "pass", "@example.com/p")) == "[REDACTED]@example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("u%2F", secret, "%40example.com%2Fp")) == "[REDACTED]%40example.com%2Fp"
+    assert gh_cache.sanitize_diagnostic(_join("u%252F", secret, "%2540example.com%252Fp")) == "[REDACTED]%2540example.com%252Fp"
+    assert gh_cache.sanitize_diagnostic(_join("Author", "ization%3A%20Be", "arer%20[REDACTED] ", secret)) == "Authorization%3A%20[REDACTED]"
+    assert gh_cache.sanitize_diagnostic("Authorization%3A%20Bearer%20[REDACTED] ok") == "Authorization%3A%20[REDACTED] ok"
+    assert gh_cache.sanitize_diagnostic(_join("Author", "ization%3A%20Be", "arer%20[REDACTED] ", secret, " ok")) == "Authorization%3A%20[REDACTED] ok"
+    assert gh_cache.sanitize_diagnostic("Authorization%3A%20Bearer%20[REDACTED]%20ok") == "Authorization%3A%20[REDACTED]%20ok"
+    assert gh_cache.sanitize_diagnostic(_join("Author", "ization%3A%20Be", "arer%20[REDACTED]%20", secret, "%20ok")) == "Authorization%3A%20[REDACTED]%20ok"
+    assert gh_cache.sanitize_diagnostic(_join("Author", "ization%253A%2520Be", "arer%2520[REDACTED] ", secret)) == "Authorization%253A%2520[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("Author", "ization%3A Be", "arer [REDACTED] ", secret)) == "Authorization%3A [REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("Be", "arer%20[REDACTED] ", secret)) == "Bearer%20[REDACTED]"
+    assert gh_cache.sanitize_diagnostic("Bearer%20[REDACTED] ok") == "Bearer%20[REDACTED] ok"
+    assert gh_cache.sanitize_diagnostic(_join("Be", "arer%2520[REDACTED] ", secret)) == "Bearer%2520[REDACTED]"
+    assert gh_cache.sanitize_diagnostic("Bearer%2520[REDACTED] ok") == "Bearer%2520[REDACTED] ok"
+    assert gh_cache.sanitize_diagnostic(_join("ovh_cons_", 'key="', secret, '"')) == 'ovh_cons_key="[REDACTED]"'
+    assert gh_cache.sanitize_diagnostic(_join("ovh-cons-", "key=", secret)) == "ovh-cons-key=[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("ovhcons", "key=", secret)) == "ovhconskey=[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("export OVH_CONS_", 'KEY="', secret, '"')) == 'export OVH_CONS_KEY="[REDACTED]"'
+    assert gh_cache.sanitize_diagnostic(_join("ovh_cons_", "key%3D", secret)) == "ovh_cons_key%3D[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("ovh_cons_", "key%253D", secret)) == "ovh_cons_key%253D[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("cmd --ovh-cons-", "key ", secret)) == "cmd --ovh-cons-key [REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("X-Ovh-Cons-", "Key: ", secret)) == "X-Ovh-Cons-Key: [REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("ovhapp", "key=", secret)) == "ovhappkey=[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("ovh_app_", "key=", secret)) == "ovh_app_key=[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("ovh-app-", "key=", secret)) == "ovh-app-key=[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("cmd --ovh-app-", "key ", secret)) == "cmd --ovh-app-key [REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("X-Ovh-App-", "Key: ", secret)) == "X-Ovh-App-Key: [REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("X-Ovh-App-", "Key ", secret)) == "X-Ovh-App-Key [REDACTED]"
+    # C1 Pass-2/3 idempotency invariants across all 4 handlers.
+    for raw_inp, expected_out in (
+        (_join("cli --to", "ken=", secret, " owner/repo"), "cli --token=[REDACTED] owner/repo"),
+        (_join("cu", "rl -u user:", secret, " example.com/api"), "curl -u [REDACTED] example.com/api"),
+        (_join("Author", "ization%3A%20Be", "arer%20", secret, "%20done"), "Authorization%3A%20[REDACTED]%20done"),
+        (_join("Be", "arer%20", secret, "%20done"), "Bearer%20[REDACTED]%20done"),
+        (_join("cli --to", "ken=[REDACTED] ", secret, " ok"), "cli --token=[REDACTED] ok"),
+        ("cli --token=[REDACTED] retry", "cli --token=[REDACTED] retry"),
+        ("cli --token=[REDACTED] Api.Example.com:8080", "cli --token=[REDACTED] Api.Example.com:8080"),
+        ("cli --token=[REDACTED] page=2", "cli --token=[REDACTED] page=2"),
+        (_join("cli --to", "ken=[REDACTED] ", "DEAD", "1234"), "cli --token=[REDACTED]"),
+        (_join("cli --to", "ken=[REDACTED] ", "dG9r", "ZW4x=="), "cli --token=[REDACTED]"),
+        (_join("cli --to", "ken=//[REDACTED] ", "retry"), "cli --token=[REDACTED] retry"),
+        (_join("cli --to", "ken=[REDACTED] [REDACTED] ", "retry"), "cli --token=[REDACTED] retry"),
+        ("curl -u [REDACTED] retry", "curl -u [REDACTED] retry"),
+        (_join("cu", "rl -u [REDACTED] ", "DEAD", "1234 ok"), "curl -u [REDACTED] ok"),
+        (_join("Author", "ization%3A%20Be", "arer%20[REDACTED] ", secret), "Authorization%3A%20[REDACTED]"),
+        (_join("Author", "ization%3A%20Be", "arer%20[REDACTED]%20", secret), "Authorization%3A%20[REDACTED]"),
+        ("Authorization%3A%20Bearer%20[REDACTED]%20retry", "Authorization%3A%20[REDACTED]%20retry"),
+        ("Authorization%3A%20Bearer%20[REDACTED] retry", "Authorization%3A%20[REDACTED] retry"),
+        ("Authorization%3A%20Bearer%20[REDACTED] [REDACTED] retry", "Authorization%3A%20[REDACTED] retry"),
+        ("Bearer%20[REDACTED] retry", "Bearer%20[REDACTED] retry"),
+        ("Bearer%2520[REDACTED] retry", "Bearer%2520[REDACTED] retry"),
+        ("Bearer%20[REDACTED]%20[REDACTED]%20retry", "Bearer%20[REDACTED]%20retry"),
+        (_join("bob/", "sec", "ret", "pass", "@example.com/p"), "[REDACTED]@example.com/p"),
+        (_join("u/", "sec", "ret", "pass", "@example.com"), "[REDACTED]@example.com"),
+        (_join("user/", "sec", "ret", "pass", "@example.com"), "[REDACTED]@example.com"),
+        # Round 2 C1: repeated auth-scheme smuggling.
+        (_join("Be", "arer [REDACTED] Be", "arer ", secret), "Bearer [REDACTED]"),
+        (_join("Ba", "sic [REDACTED] Ba", "sic ", secret), "Basic [REDACTED]"),
+        (_join("To", "ken [REDACTED] Be", "arer ", secret, " retry"), "Token [REDACTED] retry"),
+        (_join("Be", "arer [REDACTED] Be", "arer ", secret, " Be", "arer ", secret), "Bearer [REDACTED]"),
+        (_join("Be", "arer ", secret, " Be", "arer ", secret), "Bearer [REDACTED]"),
+        (_join("Be", "arer%20[REDACTED]%20Be", "arer%20", secret), "Bearer%20[REDACTED]"),
+        (_join("Be", "arer%2520[REDACTED]%2520Be", "arer%2520", secret), "Bearer%2520[REDACTED]"),
+        (_join("Be", "arer%20[REDACTED]%20%5BREDACTED%5D%20Be", "arer%20", secret), "Bearer%20[REDACTED]"),
+        (_join("Author", "ization%3A%20Be", "arer%20[REDACTED]%20[REDACTED]%20Be", "arer%20", secret), "Authorization%3A%20[REDACTED]"),
+        (_join("Author", "ization%3A%20Be", "arer%20%5BREDACTED%5D%20%5BREDACTED%5D%20Be", "arer%20", secret), "Authorization%3A%20[REDACTED]"),
+        (_join("Author", "ization%3A%20Be", "arer%20[REDACTED]%20Be", "arer%20", secret, "%20ok"), "Authorization%3A%20[REDACTED]%20ok"),
+        ("Bearer [REDACTED] Bearer failed", "Bearer [REDACTED] Bearer failed"),
+        ("Bearer [REDACTED] Bearer ok", "Bearer [REDACTED] Bearer ok"),
+        # Round 2 Decision A: unified _looks_like_smuggled_secret & chained-stop rules.
+        (_join("cli --to", "ken=[REDACTED] -", "s3cr", "3tTok99"), "cli --token=[REDACTED]"),
+        (_join("Be", "arer [REDACTED] -", "s3cr", "3tTok99"), "Bearer [REDACTED]"),
+        (_join("Be", "arer [REDACTED] ", "Ab", "12c"), "Bearer [REDACTED]"),
+        (_join("Be", "arer [REDACTED] ", "tok", "123"), "Bearer [REDACTED]"),
+        (_join("Be", "arer [REDACTED] ", "MySec", "Tok"), "Bearer [REDACTED]"),
+        (_join("Be", "arer [REDACTED] ", "mysec", "ret"), "Bearer [REDACTED]"),
+        (_join("Be", "arer [REDACTED] ", "user", "passw"), "Bearer [REDACTED]"),
+        (_join("Be", "arer [REDACTED] ", "myapi", "key"), "Bearer [REDACTED]"),
+        (_join("Be", "arer [REDACTED] ", "mypriv", "key"), "Bearer [REDACTED]"),
+        (_join("Be", "arer [REDACTED] ", "long", "tokx"), "Bearer [REDACTED]"),
+        (_join("Be", "arer [REDACTED] ", "abc", "def=="), "Bearer [REDACTED]"),
+        (_join("Be", "arer [REDACTED] ", "aaaaaa", ".bbbbbb", ".cccccc"), "Bearer [REDACTED]"),
+        (_join("Be", "arer [REDACTED] ", "AbCd1234", "/EfGh5678"), "Bearer [REDACTED]"),
+        ("Bearer [REDACTED] [REDACTED] ok", "Bearer [REDACTED] ok"),
+        ("Bearer [REDACTED] [REDACTED] done", "Bearer [REDACTED] done"),
+        ("Bearer [REDACTED] [REDACTED] retry", "Bearer [REDACTED] retry"),
+        ("Bearer [REDACTED] [REDACTED] next", "Bearer [REDACTED] next"),
+        ("Bearer [REDACTED] [REDACTED] end", "Bearer [REDACTED] end"),
+        ("Bearer [REDACTED] [REDACTED] subcommand", "Bearer [REDACTED] subcommand"),
+        ("Bearer [REDACTED] [REDACTED] --verbose", "Bearer [REDACTED] --verbose"),
+        ("Bearer [REDACTED] [REDACTED] -v", "Bearer [REDACTED] -v"),
+        ("Bearer [REDACTED] [REDACTED] X-Ok:", "Bearer [REDACTED] X-Ok:"),
+        ("Bearer [REDACTED] [REDACTED] HTTPS://example.com", "Bearer [REDACTED] HTTPS://example.com"),
+        ("Bearer [REDACTED] [REDACTED] page=2", "Bearer [REDACTED] page=2"),
+        ("Bearer [REDACTED] sha256", "Bearer [REDACTED] sha256"),
+        ("Bearer [REDACTED] oauth2", "Bearer [REDACTED] oauth2"),
+        ("Bearer [REDACTED] ed25519", "Bearer [REDACTED] ed25519"),
+        ("Bearer [REDACTED] rsa2048", "Bearer [REDACTED] rsa2048"),
+        ("Bearer [REDACTED] x509", "Bearer [REDACTED] x509"),
+        ("Bearer [REDACTED] ValueError", "Bearer [REDACTED] ValueError"),
+        ("Bearer [REDACTED] RuntimeException", "Bearer [REDACTED] RuntimeException"),
+        ("Bearer [REDACTED] DeprecationWarning", "Bearer [REDACTED] DeprecationWarning"),
+        ("Bearer [REDACTED] owner/repo", "Bearer [REDACTED] owner/repo"),
+        # Round 2 C4: AWS4 balanced brackets, %09, smuggled tail, opaque leading token.
+        ("AWS4-HMAC-SHA256 Signature=[REDACTED]", "AWS4-HMAC-SHA256 [REDACTED]"),
+        ("[AWS4-HMAC-SHA256 Signature=[REDACTED]]", "[AWS4-HMAC-SHA256 [REDACTED]]"),
+        (_join("AWS4-HMAC-SHA256 Sig", "nature=[REDACTED] ", secret), "AWS4-HMAC-SHA256 [REDACTED]"),
+        (_join("AWS4-HMAC-SHA256 Sig", "nature=[REDACTED] ", secret, " ok"), "AWS4-HMAC-SHA256 [REDACTED] ok"),
+        ("AWS4-HMAC-SHA256 Signature=[REDACTED] [REDACTED] retry", "AWS4-HMAC-SHA256 [REDACTED] retry"),
+        (_join("AWS4-HMAC-SHA256%09Cred", "ential=abc, SignedHeaders=host, Sig", "nature=", secret), "AWS4-HMAC-SHA256%09[REDACTED]"),
+        (_join("AWS4-HMAC-SHA256%09Sig", "nature=[REDACTED]%09", secret), "AWS4-HMAC-SHA256%09[REDACTED]"),
+        (_join("AWS4-HMAC-SHA256 opaque", "Tok99, Sig", "nature=", secret), "AWS4-HMAC-SHA256 [REDACTED]"),
+        (_join("AWS4-HMAC-SHA256 [REDACTED], Sig", "nature=", secret), "AWS4-HMAC-SHA256 [REDACTED]"),
+        ("AWS4-HMAC-SHA256 failed, see docs", "AWS4-HMAC-SHA256 failed, see docs"),
+        # Round 2 I1: KV/YAML/enc/nocolon/colon-header idempotency & stopword preservation.
+        (_join("to", "ken=", secret, " retry"), "token=[REDACTED] retry"),
+        ("token=[REDACTED] [REDACTED] ok", "token=[REDACTED] ok"),
+        ("token=[REDACTED] [REDACTED] retry", "token=[REDACTED] retry"),
+        (_join("to", "ken: ", secret, " retry"), "token: [REDACTED] retry"),
+        (_join("to", "ken%3D", secret, "%20retry"), "token%3D[REDACTED]%20retry"),
+        (_join("to", "ken%253D", secret, "%2520retry"), "token%253D[REDACTED]%2520retry"),
+        ("token%3D[REDACTED]%20[REDACTED]%20ok", "token%3D[REDACTED]%20ok"),
+        (_join("X-Api-K", "ey ", secret, " retry"), "X-Api-Key [REDACTED] retry"),
+        ("X-Api-Key [REDACTED] [REDACTED] ok", "X-Api-Key [REDACTED] ok"),
+        ("X-Ovh-Cons-Key: [REDACTED] retry", "X-Ovh-Cons-Key: [REDACTED] retry"),
+        ("X-Ovh-App-Key: [REDACTED] retry", "X-Ovh-App-Key: [REDACTED] retry"),
+        ("X-Ovh-Cons-Key: [REDACTED] [REDACTED] ok", "X-Ovh-Cons-Key: [REDACTED] ok"),
+        (_join("X-Ovh-Cons-Key: [REDACTED] ", secret), "X-Ovh-Cons-Key: [REDACTED]"),
+        # Round 2 I2: trailing flags/args & uppercase scheme.
+        ("cli --token=[REDACTED] --verbose", "cli --token=[REDACTED] --verbose"),
+        ("cli --token=[REDACTED] [REDACTED] --verbose", "cli --token=[REDACTED] --verbose"),
+        ("cli --token=[REDACTED] -v", "cli --token=[REDACTED] -v"),
+        ("cli --token=[[REDACTED]] ok", "cli --token=[REDACTED] ok"),
+        ("cli --token=[[REDACTED]] done", "cli --token=[REDACTED] done"),
+        ("cli --token=[[REDACTED]] retry", "cli --token=[REDACTED] retry"),
+        ("cli --token=[REDACTED] // retry", "cli --token=[REDACTED] retry"),
+        ("curl -u [REDACTED] HTTPS://example.com", "curl -u [REDACTED] HTTPS://example.com"),
+        ("curl -u [REDACTED] HTTP://example.com", "curl -u [REDACTED] HTTP://example.com"),
+        ("curl -u [REDACTED] [REDACTED] retry", "curl -u [REDACTED] retry"),
+        ("curl -u [REDACTED] [[REDACTED]] done", "curl -u [REDACTED] done"),
+        # Round 2 I3: IPv6, 4-label numeric host, leading/nested/scheme slash-only bare userinfo.
+        (_join("u/", secret, "@[::1]/p"), "[REDACTED]@[::1]/p"),
+        (_join("u/", secret, "@[2001:db8::1]:8080/p"), "[REDACTED]@[2001:db8::1]:8080/p"),
+        (_join("u/", secret, "@999.999.999.999/p"), "[REDACTED]@999.999.999.999/p"),
+        (_join("/u/", secret, "@example.com/p"), "/[REDACTED]@example.com/p"),
+        (_join("a/u/", secret, "@example.com/p"), "a/[REDACTED]@example.com/p"),
+        (_join("https://u/", secret, "@example.com/p"), "https://[REDACTED]@example.com/p"),
+        (_join("https://user/", secret, "@example.com/p"), "https://[REDACTED]@example.com/p"),
+        ("/u/alice@example.com/p", "/u/alice@example.com/p"),
+        ("a/u/alice@example.com/p", "a/u/alice@example.com/p"),
+        ("https://u/alice@example.com/p", "https://u/alice@example.com/p"),
+        # Round 3 C1: YAML [REDACTED] Bearer/Basic/token chains without stray ']'.
+        (_join("to", "ken: [REDACTED] Be", "arer ", secret), "token: [REDACTED]"),
+        (_join("to", "ken: [REDACTED] Ba", "sic ", secret), "token: [REDACTED]"),
+        (_join("to", "ken: [REDACTED] to", "ken ", secret), "token: [REDACTED]"),
+        (_join("to", "ken: [REDACTED] Be", "arer ", secret, " ok"), "token: [REDACTED] ok"),
+        (_join("to", "ken: [REDACTED] Ba", "sic ", secret, " ok"), "token: [REDACTED] ok"),
+        (_join("to", "ken: [REDACTED] to", "ken ", secret, " ok"), "token: [REDACTED] ok"),
+        ("token: [REDACTED] Bearer [[REDACTED]]", "token: [REDACTED]"),
+        ("token: [REDACTED] Basic [[REDACTED]] ok", "token: [REDACTED] ok"),
+        ("token: [REDACTED] token [[REDACTED]]", "token: [REDACTED]"),
+        ("token: [REDACTED] Bearer [REDACTED]", "token: [REDACTED]"),
+        ("token: [REDACTED] Bearer [REDACTED] ok", "token: [REDACTED] ok"),
+        # Round 3 C2: AWS4 standalone opaque b64 with trailing '=' padding.
+        (_join("AWS4-HMAC-SHA256 AbCd", "1234==, Sig", "nature=", secret), "AWS4-HMAC-SHA256 [REDACTED]"),
+        (_join("AWS4-HMAC-SHA256 AbCd", "1234=, Sig", "nature=", secret), "AWS4-HMAC-SHA256 [REDACTED]"),
+        ("AWS4-HMAC-SHA256 SignedHeaders=, Signature=[REDACTED]", "AWS4-HMAC-SHA256 SignedHeaders=, Signature=[REDACTED]"),
+        ("AWS4-HMAC-SHA256 a=b, Signature=[REDACTED]", "AWS4-HMAC-SHA256 a=b, Signature=[REDACTED]"),
+        # Round 3 C3: bare userinfo optional ws + :// before [REDACTED]@ and two-segment u/<S>/p@.
+        (_join("u/", secret, ": [REDACTED]@example.com/p"), "[REDACTED]@example.com/p"),
+        (_join("u/", secret, " :[REDACTED]@example.com/p"), "[REDACTED]@example.com/p"),
+        (_join("u/", secret, " : [REDACTED]@example.com/p"), "[REDACTED]@example.com/p"),
+        (_join("u/", secret, "/ [REDACTED]@example.com/p"), "[REDACTED]@example.com/p"),
+        (_join("u/", secret, " /[REDACTED]@example.com/p"), "[REDACTED]@example.com/p"),
+        (_join("u/", secret, "/[REDACTED]@example.com/p"), "[REDACTED]@example.com/p"),
+        (_join("users/", secret, "/[REDACTED]@example.com/p"), "users/[REDACTED]@example.com/p"),
+        (_join("users/", secret, "/ [REDACTED]@example.com/p"), "users/[REDACTED]@example.com/p"),
+        (_join("u/", secret, "/p@example.com/p"), "[REDACTED]@example.com/p"),
+        (_join("u/", "sec", "ret", "pass", "/p@example.com/p"), "[REDACTED]@example.com/p"),
+        (_join("err: u/", secret, ": [REDACTED]@example.com/p"), "err: [REDACTED]@example.com/p"),
+        (_join("u%2F", secret, "%2F%5BREDACTED%5D%40example.com%2Fp"), "[REDACTED]%40example.com%2Fp"),
+        (_join("users%2F", secret, "%2F%5BREDACTED%5D%40example.com%2Fp"), "users%2F[REDACTED]%40example.com%2Fp"),
+        (_join("u%2F", secret, "%2Fp%40example.com%2Fp"), "[REDACTED]%40example.com%2Fp"),
+        ("email: [REDACTED]@example.com", "email: [REDACTED]@example.com"),
+        ("err: alice: [REDACTED]@example.com", "err: alice: [REDACTED]@example.com"),
+        ("u/alice/p@example.com/p", "u/alice/p@example.com/p"),
+        ("u/alice/[REDACTED]@example.com/p", "u/alice/[REDACTED]@example.com/p"),
+        ("users/alice/[REDACTED]@example.com/p", "users/alice/[REDACTED]@example.com/p"),
+        # Round 3 I1: trailing :/%3a/%253a, non-ASCII lowercase stem, and key= before quotes/[REDACTED].
+        (_join("to", "ken=[REDACTED] mypar", "am1=\"hello\""), "token=[REDACTED] myparam1=\"hello\""),
+        (_join("to", "ken=[REDACTED] mysec", "ret=\"hello\""), "token=[REDACTED] mysecret=\"hello\""),
+        (_join("to", "ken=[REDACTED] my_sec", "ret=\"", secret, "\""), "token=[REDACTED] my_secret=\"[REDACTED]\""),
+        (_join("to", "ken=[REDACTED] mypar", "am1='hello'"), "token=[REDACTED] myparam1='hello'"),
+        (_join("to", "ken%3D[REDACTED]%20mypar", "am1%3D%22hello%22"), "token%3D[REDACTED]%20myparam1%3D%22hello%22"),
+        (_join("to", "ken%253D[REDACTED]%2520mypar", "am1%253D%2522hello%2522"), "token%253D[REDACTED]%2520myparam1%253D%2522hello%2522"),
+        (_join("Be", "arer [REDACTED] caf\u00e9sec", "ret"), "Bearer [REDACTED] caf\u00e9secret"),
+        ("Bearer [REDACTED] X-Ok%3A", "Bearer [REDACTED] X-Ok%3A"),
+        ("Bearer [REDACTED] X-Ok%253A", "Bearer [REDACTED] X-Ok%253A"),
+        ("Bearer [REDACTED] Note:", "Bearer [REDACTED] Note:"),
+        # Round 3 I2: stop_fn before _looks_like_smuggled_secret in _consume_secret_red_chain.
+        (_join("to", "ken%3D", secret, "%20X-Ok%3A%201"), "token%3D[REDACTED]%20X-Ok%3A%201"),
+        (_join("to", "ken%253D", secret, "%2520X-Ok%253A%25201"), "token%253D[REDACTED]%2520X-Ok%253A%25201"),
+        ("token%3D[REDACTED]%20X-Ok%3A%201", "token%3D[REDACTED]%20X-Ok%3A%201"),
+        ("token%253D[REDACTED]%2520X-Ok%253A%25201", "token%253D[REDACTED]%2520X-Ok%253A%25201"),
+        # Round 3 I3: _is_chained_stop_tok_enc before _looks_like_smuggled_secret in _redact_auth_scheme_enc.
+        ("Bearer%20%5BREDACTED%5D%20HTTPS%3A%2F%2Fexample.com", "Bearer%20%5BREDACTED%5D%20HTTPS%3A%2F%2Fexample.com"),
+        ("Bearer%2520%255BREDACTED%255D%2520HTTPS%253A%252F%252Fexample.com", "Bearer%2520%255BREDACTED%255D%2520HTTPS%253A%252F%252Fexample.com"),
+        # Round 3 I4: trailing punctuation after Bearer [REDACTED], non-secret kv, and auth scheme headers.
+        ("Bearer [REDACTED].", "Bearer [REDACTED]."),
+        ("Bearer [REDACTED]:", "Bearer [REDACTED]:"),
+        ("X-Api-Key: [REDACTED] key=val", "X-Api-Key: [REDACTED] key=val"),
+        ("X-Api-Key: [REDACTED] [REDACTED] key=val", "X-Api-Key: [REDACTED] key=val"),
+        ("Authorization: Bearer [REDACTED] retry", "Authorization: [REDACTED] retry"),
+        ("Authorization: Bearer [REDACTED] ok", "Authorization: [REDACTED] ok"),
+        ("Authorization: Bearer [REDACTED] done", "Authorization: [REDACTED] done"),
+        ("Authorization: Bearer [REDACTED] --verbose", "Authorization: [REDACTED] --verbose"),
+        ("Authorization: Bearer [REDACTED] HTTPS://example.com", "Authorization: [REDACTED] HTTPS://example.com"),
+    ):
+        p1 = gh_cache.sanitize_diagnostic(raw_inp)
+        p2 = gh_cache.sanitize_diagnostic(p1)
+        p3 = gh_cache.sanitize_diagnostic(p2)
+        assert p1 == expected_out, (raw_inp, p1, expected_out)
+        assert p2 == p1, (raw_inp, p1, p2)
+        assert p3 == p2, (raw_inp, p2, p3)
+
+    # I1: strict ASN.1 DER SPKI / PKCS#1 builders and forgery rejection.
+    def _der_len(n: int) -> bytes:
+        if n < 0x80:
+            return bytes([n])
+        raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        return bytes([0x80 | len(raw)]) + raw
+
+    def _der_tlv(tag: int, body: bytes) -> bytes:
+        return bytes([tag]) + _der_len(len(body)) + body
+
+    def _wrap_b64(data: bytes, width: int = 64) -> str:
+        encoded = base64.b64encode(data).decode("ascii")
+        return "\n".join(encoded[i:i + width] for i in range(0, len(encoded), width))
+
+    rsa_mod = b"\x00\xc5" + bytes(range(1, 255)) + b"\x01"
+    valid_pkcs1_rsa_der = _der_tlv(0x30, _der_tlv(0x02, rsa_mod) + _der_tlv(0x02, b"\x01\x00\x01"))
+    valid_pkcs1_rsa_b64 = base64.b64encode(valid_pkcs1_rsa_der).decode("ascii")
+    rsa_alg_id = _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2a864886f70d010101")) + b"\x05\x00")
+    valid_rsa_spki_der = _der_tlv(0x30, rsa_alg_id + _der_tlv(0x03, b"\x00" + valid_pkcs1_rsa_der))
+    valid_rsa_spki_b64 = base64.b64encode(valid_rsa_spki_der).decode("ascii")
+    ed25519_alg_id = _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2b6570")))
+    valid_ed25519_spki_der = _der_tlv(0x30, ed25519_alg_id + _der_tlv(0x03, b"\x00" + bytes(range(32))))
+    valid_ed25519_spki_b64 = base64.b64encode(valid_ed25519_spki_der).decode("ascii")
+    ec_alg_id = _der_tlv(
+        0x30,
+        _der_tlv(0x06, bytes.fromhex("2a8648ce3d0201"))
+        + _der_tlv(0x06, bytes.fromhex("2a8648ce3d030107")),
+    )
+    valid_ec_spki_der = _der_tlv(0x30, ec_alg_id + _der_tlv(0x03, b"\x00\x04" + bytes(range(64))))
+    valid_ec_spki_b64 = base64.b64encode(valid_ec_spki_der).decode("ascii")
+    valid_ec_comp_der = _der_tlv(0x30, ec_alg_id + _der_tlv(0x03, b"\x00\x02" + bytes(range(32))))
+    x25519_alg_id = _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2b656e")))
+    valid_x25519_spki_der = _der_tlv(0x30, x25519_alg_id + _der_tlv(0x03, b"\x00" + bytes(range(32))))
+    ed448_alg_id = _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2b6571")))
+    valid_ed448_spki_der = _der_tlv(0x30, ed448_alg_id + _der_tlv(0x03, b"\x00" + bytes(57)))
+    x448_alg_id = _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2b656f")))
+    valid_x448_spki_der = _der_tlv(0x30, x448_alg_id + _der_tlv(0x03, b"\x00" + bytes(56)))
+    dsa_p = b"\x00\xc5" + bytes(62) + b"\x01"
+    dsa_q = b"\x00\x91" + bytes(18) + b"\x01"
+    dsa_g = b"\x02"
+    dsa_params = _der_tlv(0x30, _der_tlv(0x02, dsa_p) + _der_tlv(0x02, dsa_q) + _der_tlv(0x02, dsa_g))
+    dsa_alg_id = _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2a8648ce380401")) + dsa_params)
+    valid_dsa_spki_der = _der_tlv(0x30, dsa_alg_id + _der_tlv(0x03, b"\x00" + _der_tlv(0x02, b"\x05")))
+    fake_oid_der = _der_tlv(
+        0x30,
+        _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2a0304"))) + _der_tlv(0x03, b"\x00" + bytes(140)),
+    )
+    fake_oid_b64 = base64.b64encode(fake_oid_der).decode("ascii")
+    # C2 adversarial forgeries.
+    ed25519_short_b64 = base64.b64encode(
+        _der_tlv(0x30, ed25519_alg_id + _der_tlv(0x03, b"\x00" + bytes(31)))
+    ).decode("ascii")
+    ed25519_long_b64 = base64.b64encode(
+        _der_tlv(0x30, ed25519_alg_id + _der_tlv(0x03, b"\x00" + bytes(33)))
+    ).decode("ascii")
+    ed25519_with_null_b64 = base64.b64encode(
+        _der_tlv(0x30, _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2b6570")) + b"\x05\x00") + _der_tlv(0x03, b"\x00" + bytes(32)))
+    ).decode("ascii")
+    x25519_wrong_len_b64 = base64.b64encode(
+        _der_tlv(0x30, x25519_alg_id + _der_tlv(0x03, b"\x00" + bytes(31)))
+    ).decode("ascii")
+    ed448_wrong_len_b64 = base64.b64encode(
+        _der_tlv(0x30, ed448_alg_id + _der_tlv(0x03, b"\x00" + bytes(56)))
+    ).decode("ascii")
+    x448_wrong_len_b64 = base64.b64encode(
+        _der_tlv(0x30, x448_alg_id + _der_tlv(0x03, b"\x00" + bytes(57)))
+    ).decode("ascii")
+    rsa_no_null_b64 = base64.b64encode(
+        _der_tlv(0x30, _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2a864886f70d010101"))) + _der_tlv(0x03, b"\x00" + valid_pkcs1_rsa_der))
+    ).decode("ascii")
+    rsa_garbage_bits_b64 = base64.b64encode(
+        _der_tlv(0x30, rsa_alg_id + _der_tlv(0x03, b"\x00" + bytes(range(140))))
+    ).decode("ascii")
+    even_mod = b"\x00\xc5" + bytes(62) + b"\x02"
+    even_mod_rsa = rsa_mod[:-1] + b"\x02"
+    short_mod = b"\x00\xc5" + bytes(61) + b"\x01"
+    pkcs1_even_mod = _der_tlv(0x30, _der_tlv(0x02, even_mod_rsa) + _der_tlv(0x02, b"\x01\x00\x01"))
+    pkcs1_e1 = _der_tlv(0x30, _der_tlv(0x02, rsa_mod) + _der_tlv(0x02, b"\x01"))
+    pkcs1_e2 = _der_tlv(0x30, _der_tlv(0x02, rsa_mod) + _der_tlv(0x02, b"\x02"))
+    pkcs1_short_mod = _der_tlv(0x30, _der_tlv(0x02, short_mod) + _der_tlv(0x02, b"\x01\x00\x01"))
+    rsa_even_mod_b64 = base64.b64encode(_der_tlv(0x30, rsa_alg_id + _der_tlv(0x03, b"\x00" + pkcs1_even_mod))).decode("ascii")
+    rsa_e1_b64 = base64.b64encode(_der_tlv(0x30, rsa_alg_id + _der_tlv(0x03, b"\x00" + pkcs1_e1))).decode("ascii")
+    rsa_e2_b64 = base64.b64encode(_der_tlv(0x30, rsa_alg_id + _der_tlv(0x03, b"\x00" + pkcs1_e2))).decode("ascii")
+    ec_fake_curve_b64 = base64.b64encode(
+        _der_tlv(
+            0x30,
+            _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2a8648ce3d0201")) + _der_tlv(0x06, bytes.fromhex("2a0304")))
+            + _der_tlv(0x03, b"\x00\x04" + bytes(64)),
+        )
+    ).decode("ascii")
+    ec_bad_prefix_b64 = base64.b64encode(
+        _der_tlv(0x30, ec_alg_id + _der_tlv(0x03, b"\x00\x05" + bytes(64)))
+    ).decode("ascii")
+    ec_wrong_len_b64 = base64.b64encode(
+        _der_tlv(0x30, ec_alg_id + _der_tlv(0x03, b"\x00\x04" + bytes(63)))
+    ).decode("ascii")
+    dsa_no_params_b64 = base64.b64encode(
+        _der_tlv(0x30, _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2a8648ce380401"))) + _der_tlv(0x03, b"\x00" + _der_tlv(0x02, b"\x05")))
+    ).decode("ascii")
+    dsa_bad_params_b64 = base64.b64encode(
+        _der_tlv(
+            0x30,
+            _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2a8648ce380401")) + _der_tlv(0x30, b"\x04\x40" + bytes(64)))
+            + _der_tlv(0x03, b"\x00" + _der_tlv(0x02, b"\x05")),
+        )
+    ).decode("ascii")
+    dsa_even_p_params = _der_tlv(0x30, _der_tlv(0x02, even_mod) + _der_tlv(0x02, dsa_q) + _der_tlv(0x02, dsa_g))
+    dsa_even_p_b64 = base64.b64encode(
+        _der_tlv(
+            0x30,
+            _der_tlv(0x30, _der_tlv(0x06, bytes.fromhex("2a8648ce380401")) + dsa_even_p_params)
+            + _der_tlv(0x03, b"\x00" + _der_tlv(0x02, b"\x05")),
+        )
+    ).decode("ascii")
+    dsa_bad_y_b64 = base64.b64encode(
+        _der_tlv(0x30, dsa_alg_id + _der_tlv(0x03, b"\x00" + _der_tlv(0x02, b"\x00")))
+    ).decode("ascii")
+    trailing_rsa_spki_b64 = base64.b64encode(valid_rsa_spki_der + b"\x01\x02\x03\x04").decode("ascii")
+    truncated_rsa_b64 = _join("MIIBIjAN", "BgkqhkiG9w0BAQEFAAOCAQ8A", "A" * 40)
+    forged_pkcs1_b64 = _join("MIIBCg", "KCAQEA", "A" * 64)
+
+    all_c2_spki_forgeries = (
+        ed25519_short_b64,
+        ed25519_long_b64,
+        ed25519_with_null_b64,
+        x25519_wrong_len_b64,
+        ed448_wrong_len_b64,
+        x448_wrong_len_b64,
+        rsa_no_null_b64,
+        rsa_garbage_bits_b64,
+        rsa_even_mod_b64,
+        rsa_e1_b64,
+        rsa_e2_b64,
+        ec_fake_curve_b64,
+        ec_bad_prefix_b64,
+        ec_wrong_len_b64,
+        dsa_no_params_b64,
+        dsa_bad_params_b64,
+        dsa_even_p_b64,
+        dsa_bad_y_b64,
+    )
+    all_c2_pkcs1_forgeries = (
+        base64.b64encode(pkcs1_even_mod).decode("ascii"),
+        base64.b64encode(pkcs1_e1).decode("ascii"),
+        base64.b64encode(pkcs1_e2).decode("ascii"),
+        base64.b64encode(pkcs1_short_mod).decode("ascii"),
+    )
+    for bad_b64 in all_c2_spki_forgeries:
+        assert not gh_cache._is_valid_spki_der(bad_b64, allow_pkcs1_rsa=True), bad_b64
+        pem_bad = "\n".join([_join("-----BE", "GIN PUB", "LIC KEY-----"), bad_b64, _join("-----E", "ND PUB", "LIC KEY-----")])
+        assert gh_cache.sanitize_diagnostic(pem_bad) == "[REDACTED]", bad_b64
+    for bad_b64 in all_c2_pkcs1_forgeries:
+        assert not gh_cache._is_valid_spki_der(bad_b64, allow_pkcs1_rsa=True), bad_b64
+        assert not gh_cache._is_valid_spki_der(bad_b64, pkcs1_only=True), bad_b64
+        pem_bad = "\n".join([_join("-----BE", "GIN RSA PUB", "LIC KEY-----"), bad_b64, _join("-----E", "ND RSA PUB", "LIC KEY-----")])
+        assert gh_cache.sanitize_diagnostic(pem_bad) == "[REDACTED]", bad_b64
+    assert gh_cache._is_valid_spki_der(valid_rsa_spki_b64)
+    assert gh_cache._is_valid_spki_der(valid_pkcs1_rsa_b64, pkcs1_only=True)
+    assert gh_cache._is_valid_spki_der(valid_ed25519_spki_b64)
+    assert gh_cache._is_valid_spki_der(valid_ec_spki_b64)
+    assert gh_cache._is_valid_spki_der(base64.b64encode(valid_ec_comp_der).decode("ascii"))
+    assert gh_cache._is_valid_spki_der(base64.b64encode(valid_x25519_spki_der).decode("ascii"))
+    assert gh_cache._is_valid_spki_der(base64.b64encode(valid_ed448_spki_der).decode("ascii"))
+    assert gh_cache._is_valid_spki_der(base64.b64encode(valid_x448_spki_der).decode("ascii"))
+    assert gh_cache._is_valid_spki_der(base64.b64encode(valid_dsa_spki_der).decode("ascii"))
+
+    for forged_spki in (
+        truncated_rsa_b64,
+        trailing_rsa_spki_b64,
+        fake_oid_b64,
+        forged_pkcs1_b64,
+        rsa_no_null_b64,
+        rsa_garbage_bits_b64,
+        rsa_even_mod_b64,
+        rsa_e1_b64,
+        rsa_e2_b64,
+        "\n".join([_join("-----BE", "GIN PUB", "LIC KEY-----"), truncated_rsa_b64, _join("-----E", "ND PUB", "LIC KEY-----")]),
+        "\n".join([_join("-----BE", "GIN PUB", "LIC KEY-----"), trailing_rsa_spki_b64, _join("-----E", "ND PUB", "LIC KEY-----")]),
+        "\n".join([_join("-----BE", "GIN PUB", "LIC KEY-----"), fake_oid_b64, _join("-----E", "ND PUB", "LIC KEY-----")]),
+        "\n".join([_join("-----BE", "GIN RSA PUB", "LIC KEY-----"), forged_pkcs1_b64, _join("-----E", "ND RSA PUB", "LIC KEY-----")]),
+        "\n".join([_join("-----BE", "GIN PUB", "LIC KEY-----"), valid_rsa_spki_b64, _join("-----E", "ND RSA PUB", "LIC KEY-----")]),
+        "\n".join([_join("-----BE", "GIN RSA PUB", "LIC KEY-----"), valid_rsa_spki_b64, _join("-----E", "ND RSA PUB", "LIC KEY-----")]),
+        "\n".join([_join("-----BE", "GIN PUB", "LIC KEY-----"), valid_pkcs1_rsa_b64, _join("-----E", "ND PUB", "LIC KEY-----")]),
+        "\n".join([_join("-----BE", "GIN PUB", "LIC KEY-----"), valid_rsa_spki_b64[:64], "BBBB" * 10]),
+        "\n".join([_join("-----BE", "GIN EC PUB", "LIC KEY-----"), valid_ec_spki_b64, _join("-----E", "ND EC PUB", "LIC KEY-----")]),
+        # Round 2 C3: forged multiline PUBLIC KEY PEM body lines must never leak.
+        "\n".join([
+            _join("-----BE", "GIN PUB", "LIC KEY-----"),
+            _join("MIIBIjAN", "BgkqhkiG9w0BAQEFAAOCAQ8A ", secret),
+            _join("-----E", "ND PUB", "LIC KEY-----"),
+        ]),
+        "\n".join([
+            _join("-----BE", "GIN RSA PUB", "LIC KEY-----"),
+            _join("MIIBCg", "KCAQEA ", secret),
+            _join("-----E", "ND RSA PUB", "LIC KEY-----"),
+        ]),
+    ):
+        cleaned = gh_cache.sanitize_diagnostic(forged_spki)
+        assert cleaned == "[REDACTED]", (forged_spki, cleaned)
+        assert gh_cache.sanitize_diagnostic(cleaned) == cleaned
+
+    forged_pub_then_priv = "\n".join([
+        _join("-----BE", "GIN PUB", "LIC KEY-----"),
+        _join("MIIBIjAN ", secret),
+        _join("-----BE", "GIN PRI", "VATE KEY-----"),
+        secret,
+        _join("-----E", "ND PRI", "VATE KEY-----"),
+    ])
+    fptp_cleaned = gh_cache.sanitize_diagnostic(forged_pub_then_priv)
+    assert fptp_cleaned == "[REDACTED]\n[REDACTED]" and secret not in fptp_cleaned
+    forged_pub_tail = "\n".join([
+        _join("-----BE", "GIN PUB", "LIC KEY-----"),
+        _join("MIIBIjAN ", secret),
+        _join("-----E", "ND PUB", "LIC KEY----- after"),
+    ])
+    assert gh_cache.sanitize_diagnostic(forged_pub_tail) == "[REDACTED]\nafter"
+
+    mixed_pem = _join(
+        "-----BE", "GIN PUB", "LIC KEY----- ",
+        valid_rsa_spki_b64,
+        " -----E", "ND PUB", "LIC KEY----- ",
+        "-----BE", "GIN PRI", "VATE KEY----- ", secret, " -----E", "ND PRI", "VATE KEY-----",
+    )
+    mixed_cleaned = gh_cache.sanitize_diagnostic(mixed_pem)
+    assert "PUBLIC KEY" in mixed_cleaned and valid_rsa_spki_b64 in mixed_cleaned
+    assert "PRIVATE KEY" not in mixed_cleaned and secret not in mixed_cleaned
+    assert gh_cache.sanitize_diagnostic(mixed_cleaned) == mixed_cleaned
 
     # Curl URL preservation.
     for curl_sample in (
@@ -1439,6 +1972,71 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         "rate limit token [REDACTED] exhausted",
         "Token expired",
         "Digest mismatch",
+        "alice@example.com",
+        "/srv/users/alice@example.com/file",
+        "org/repo/git@github.com",
+        "https://example.com/u/alice@example.com/p",
+        "alice/bob@example.com",
+        "team/user1@example.com",
+        "users/alice@example.com/profile",
+        "users/alice@example.com",
+        "docs/alice@example.com/p",
+        "u/git@github.com/org/repo",
+        "u/alice@example.com/p",
+        "org/repo@main",
+        "dir/file@2x.png",
+        "from/alice_smith@example.com",
+        "example.com/alice@example.com/p",
+        "packages/foo@1.2.3/bar",
+        "https%3A%2F%2Fexample.com%2Fu%2Falice%40example.com%2Fp",
+        valid_rsa_spki_b64,
+        valid_pkcs1_rsa_b64,
+        valid_ed25519_spki_b64,
+        "\n".join([
+            _join("-----BE", "GIN PUB", "LIC KEY-----"),
+            _wrap_b64(valid_rsa_spki_der),
+            _join("-----E", "ND PUB", "LIC KEY-----"),
+        ]),
+        "\n".join([
+            _join("-----BE", "GIN RSA PUB", "LIC KEY-----"),
+            _wrap_b64(valid_pkcs1_rsa_der),
+            _join("-----E", "ND RSA PUB", "LIC KEY-----"),
+        ]),
+        "\n".join([
+            _join("-----BE", "GIN PUB", "LIC KEY-----"),
+            _wrap_b64(valid_ed25519_spki_der),
+            _join("-----E", "ND PUB", "LIC KEY-----"),
+        ]),
+        "\n".join([
+            _join("-----BE", "GIN PUB", "LIC KEY-----"),
+            _wrap_b64(valid_ec_spki_der),
+            _join("-----E", "ND PUB", "LIC KEY-----"),
+        ]),
+        "\n".join([
+            _join("-----BE", "GIN PUB", "LIC KEY-----"),
+            _wrap_b64(valid_ec_comp_der),
+            _join("-----E", "ND PUB", "LIC KEY-----"),
+        ]),
+        "\n".join([
+            _join("-----BE", "GIN PUB", "LIC KEY-----"),
+            _wrap_b64(valid_x25519_spki_der),
+            _join("-----E", "ND PUB", "LIC KEY-----"),
+        ]),
+        "\n".join([
+            _join("-----BE", "GIN PUB", "LIC KEY-----"),
+            _wrap_b64(valid_ed448_spki_der),
+            _join("-----E", "ND PUB", "LIC KEY-----"),
+        ]),
+        "\n".join([
+            _join("-----BE", "GIN PUB", "LIC KEY-----"),
+            _wrap_b64(valid_x448_spki_der),
+            _join("-----E", "ND PUB", "LIC KEY-----"),
+        ]),
+        "\n".join([
+            _join("-----BE", "GIN PUB", "LIC KEY-----"),
+            _wrap_b64(valid_dsa_spki_der),
+            _join("-----E", "ND PUB", "LIC KEY-----"),
+        ]),
     ):
         assert gh_cache.sanitize_diagnostic(benign) == benign
 
@@ -1494,6 +2092,27 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         lambda n: "Bearer" + "%20" * ((n - 6) // 3),
         lambda n: "[curl -u a:b] " * (n // 14),
         lambda n: "curl -u " + "[REDACTED] " * (n // 11),
+        lambda n: "cli --token=" + "[REDACTED] " * (n // 11),
+        lambda n: "cli --token=" + "[[REDACTED]]" * (n // 12),
+        lambda n: "curl -u " + "[REDACTED] ok " * (n // 14),
+        lambda n: "u/a@" * (n // 4),
+        lambda n: "u%2Fa%40" * (n // 8),
+        lambda n: "Authorization%3A%20Bearer%20" + "[REDACTED]%20" * (n // 13),
+        lambda n: "Authorization%3A%20Bearer%20" + "[REDACTED] " * (n // 11),
+        lambda n: "Bearer%20" + "[REDACTED]%20" * (n // 13),
+        lambda n: "Bearer%20" + "%5BREDACTED%5D%20" * (n // 17),
+        lambda n: "Bearer%2520" + "[REDACTED]%2520" * (n // 15),
+        lambda n: _join("-----BE", "GIN PUB", "LIC KEY----- ") * (n // 27),
+        lambda n: "MIIBIjAN" + "A" * n,
+        lambda n: "Bearer " + "[REDACTED] Bearer " * (n // 18),
+        lambda n: "Bearer%20" + "[REDACTED]%20Bearer%20" * (n // 22),
+        lambda n: "Authorization%3A%20Bearer%20" + "[REDACTED]%20Bearer%20" * (n // 22),
+        lambda n: "AWS4-HMAC-SHA256 " + "[REDACTED], " * (n // 12),
+        lambda n: "X-Api-Key " + "[REDACTED] " * (n // 11) + "ok",
+        lambda n: "X-Ovh-Cons-Key: " + "[REDACTED] " * (n // 11) + "retry",
+        lambda n: "token=" + "[REDACTED] " * (n // 11) + "retry",
+        lambda n: "token%3D" + "[REDACTED]%20" * (n // 13) + "retry",
+        lambda n: "token: " + "[REDACTED] " * (n // 11) + "retry",
     ):
         s50 = probe(50_000)
         s100 = probe(100_000)
@@ -1510,3 +2129,155 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
     assert t_enc2_3200 < max(t_enc2_800 * 6.5, 0.05), (
         f"enc2_https_rep 4x scaling superlinear: 800={t_enc2_800:.3f}s 3200={t_enc2_3200:.3f}s"
     )
+
+
+def test_round4_cli_flag_yaml_auth_and_encoded_ws_userinfo():
+    import time
+
+    tok = _join("s3c", "r3t", "Tok99", "XyZ")
+    flag_abc = _join("-", "abc", "123")
+    flag_sec = _join("-", "s3c", "r3t")
+    flag_hex = _join("-", "dead", "beef", "1234")
+
+    # I1: CLI flag preservation rejects digits and non-ASCII lowercase chars.
+    assert gh_cache._is_cli_flag_tok(flag_abc) is False
+    assert gh_cache._is_cli_flag_tok(flag_sec) is False
+    assert gh_cache._is_cli_flag_tok(flag_hex) is False
+    assert gh_cache._is_cli_flag_tok("-__") is False
+    assert gh_cache._is_cli_flag_tok("-a\u00e9") is False
+    for benign_flag in ("-v", "-flag", "-dry-run", "--verbose", "-foo_bar"):
+        assert gh_cache._is_cli_flag_tok(benign_flag) is True
+
+    for sample, leaked in (
+        (_join("cli --to", "ken=[REDACTED] ", flag_abc), flag_abc),
+        (_join("cli --to", "ken=[REDACTED] ", flag_sec), flag_sec),
+        (_join("cli --to", "ken=[REDACTED] ", flag_hex), flag_hex),
+        (_join("to", "ken: [REDACTED] ", flag_sec), flag_sec),
+        (_join("to", "ken: [REDACTED] ", flag_hex), flag_hex),
+    ):
+        p1 = gh_cache.sanitize_diagnostic(sample)
+        p2 = gh_cache.sanitize_diagnostic(p1)
+        p3 = gh_cache.sanitize_diagnostic(p2)
+        assert leaked not in p1, f"leaked {leaked!r} in {p1!r}"
+        assert p1 == p2 == p3
+
+    for benign_sample in (
+        _join("cli --to", "ken=[REDACTED] -v"),
+        _join("cli --to", "ken=[REDACTED] -flag"),
+        _join("cli --to", "ken=[REDACTED] -dry-run"),
+        _join("cli --to", "ken=[REDACTED] --verbose"),
+    ):
+        assert gh_cache.sanitize_diagnostic(benign_sample) == benign_sample
+
+    # C1: YAML secret key with auth scheme collapses to a single [REDACTED] on Pass 1.
+    for sample, expected in (
+        (_join("to", "ken: Bea", "rer [REDACTED]"), _join("to", "ken: [REDACTED]")),
+        (_join("to", "ken: to", "ken ", tok), _join("to", "ken: [REDACTED]")),
+        (_join("to", "ken: Ba", "sic ", tok), _join("to", "ken: [REDACTED]")),
+        (_join("to", "ken: Bea", "rer ", tok, " ok"), _join("to", "ken: [REDACTED] ok")),
+        (_join("api_", "key: Bea", "rer ", tok), _join("api_", "key: [REDACTED]")),
+        (_join("to", "ken: Bea", "rer [REDACTED] ok"), _join("to", "ken: [REDACTED] ok")),
+        (_join("to", "ken: Bea", "rer [REDACTED] ", tok), _join("to", "ken: [REDACTED]")),
+    ):
+        p1 = gh_cache.sanitize_diagnostic(sample)
+        p2 = gh_cache.sanitize_diagnostic(p1)
+        p3 = gh_cache.sanitize_diagnostic(p2)
+        assert tok not in p1
+        assert p1 == expected, f"{sample!r}: expected {expected!r}, got {p1!r}"
+        assert p1 == p2 == p3
+
+    # C2: Bare userinfo expansion across encoded/raw whitespace and colon/slash separators.
+    for sample, expected in (
+        (_join("u%2F", tok, "%3A%20[REDACTED]%40example.com/p"), "[REDACTED]%40example.com/p"),
+        (_join("u%2F", tok, "%2F%20[REDACTED]%40example.com/p"), "[REDACTED]%40example.com/p"),
+        (_join("u%2F", tok, "%20%3A[REDACTED]%40example.com/p"), "[REDACTED]%40example.com/p"),
+        (_join("u%2F", tok, "%20%2F[REDACTED]%40example.com/p"), "[REDACTED]%40example.com/p"),
+        (_join("u%252F", tok, "%253A%2520[REDACTED]%2540example.com/p"), "[REDACTED]%2540example.com/p"),
+        (_join("u%252F", tok, "%252F%2520[REDACTED]%2540example.com/p"), "[REDACTED]%2540example.com/p"),
+        (_join("u/", tok, "%3a [REDACTED]@example.com/p"), "[REDACTED]@example.com/p"),
+        (_join("u/", tok, "%2f [REDACTED]@example.com/p"), "[REDACTED]@example.com/p"),
+        (_join("u%252F", tok, "%2520%253A[REDACTED]%2540example.com/p"), "[REDACTED]%2540example.com/p"),
+        (_join("u%252F", tok, "%2520%252F[REDACTED]%2540example.com/p"), "[REDACTED]%2540example.com/p"),
+    ):
+        p1 = gh_cache.sanitize_diagnostic(sample)
+        p2 = gh_cache.sanitize_diagnostic(p1)
+        p3 = gh_cache.sanitize_diagnostic(p2)
+        assert tok not in p1, f"leaked in {sample!r} -> {p1!r}"
+        assert p1 == expected, f"{sample!r}: expected {expected!r}, got {p1!r}"
+        assert p1 == p2 == p3
+
+    for benign in (
+        "a%20%20%20[REDACTED]%40example.com/p",
+        "u%2Fpath%20%2F[REDACTED]%40example.com/p",
+    ):
+        assert gh_cache.sanitize_diagnostic(benign) == benign
+
+    # O(N) linear scaling sanity for new %20/%2520 backward walks.
+    def _median_elapsed(sample: str, trials: int = 3) -> float:
+        samples: list[float] = []
+        for _ in range(trials):
+            t0 = time.perf_counter()
+            gh_cache.sanitize_diagnostic(sample)
+            samples.append(time.perf_counter() - t0)
+        samples.sort()
+        return samples[len(samples) // 2]
+
+    for probe in (
+        lambda n: "a" + "%20" * (n // 3) + "%3A[REDACTED]%40x.com/p",
+        lambda n: "a%3A" + "%20" * (n // 3) + "[REDACTED]%40x.com/p",
+        lambda n: "u%2Fa%20%3A[REDACTED]%40" * (n // 23),
+        lambda n: "u%2Fa%20%2F[REDACTED]%40" * (n // 23),
+        lambda n: "u%252Fa%2520%252F[REDACTED]%2540" * (n // 33),
+        lambda n: "to" + "ken: Bea" + "rer " + "[REDACTED] " * (n // 11),
+    ):
+        t50 = _median_elapsed(probe(50_000))
+        t100 = _median_elapsed(probe(100_000))
+        assert t50 < 0.5, f"50k probe too slow: {t50:.3f}s"
+        assert t100 < max(t50 * 6.0, 0.05), f"superlinear scaling: 50k={t50:.3f}s 100k={t100:.3f}s"
+
+
+def test_round5_yaml_auth_schemes_and_colon():
+    tok = _join("s3c", "r3t", "Tok99", "XyZ")
+    sig = _join("AbCd", "EfGh", "1234", "5678")
+    cases = (
+        (
+            _join("to", "ken: AWS4-HMAC-SHA256 Credential=", tok, ", Signature=", sig),
+            _join("to", "ken: [REDACTED]"),
+        ),
+        (
+            _join("to", "ken: Digest username=alice, response=", tok),
+            _join("to", "ken: [REDACTED]"),
+        ),
+        (
+            _join("to", "ken: AWS4-HMAC-SHA256 Credential=[REDACTED], Signature=[REDACTED]"),
+            _join("to", "ken: [REDACTED]"),
+        ),
+        (
+            _join("to", "ken: Bea", "rer: [REDACTED] ok"),
+            _join("to", "ken: [REDACTED] ok"),
+        ),
+        (
+            _join("to", "ken: Bea", "rer: [REDACTED] ", tok),
+            _join("to", "ken: [REDACTED]"),
+        ),
+        (
+            _join("api_", "key: AWS4-HMAC-SHA256 Credential=", tok, ", Signature=", sig),
+            _join("api_", "key: [REDACTED]"),
+        ),
+        (
+            _join("to", "ken: Digest [REDACTED]"),
+            _join("to", "ken: [REDACTED]"),
+        ),
+        (
+            _join("to", "ken: AWS4-HMAC-SHA256 [REDACTED]"),
+            _join("to", "ken: [REDACTED]"),
+        ),
+    )
+    for sample, expected in cases:
+        p1 = gh_cache.sanitize_diagnostic(sample)
+        p2 = gh_cache.sanitize_diagnostic(p1)
+        p3 = gh_cache.sanitize_diagnostic(p2)
+        assert tok not in p1, f"secret leaked in {sample!r} -> {p1!r}"
+        assert sig not in p1, f"signature leaked in {sample!r} -> {p1!r}"
+        assert p1 == expected, f"{sample!r}: expected {expected!r}, got {p1!r}"
+        assert p1 == p2 == p3
