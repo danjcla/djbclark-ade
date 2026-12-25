@@ -35,7 +35,7 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple, Type
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Type
 
 try:
     import tomllib  # type: ignore[import-not-found]
@@ -1673,6 +1673,185 @@ def filter_sync_tree(
     }
 
 
+def _expand_expected_dirs(
+    expected_files: Iterable[str],
+    expected_dirs: Iterable[str],
+) -> FrozenSet[str]:
+    """Return normalized expected relative directory paths including all ancestor directories."""
+    dir_acc: set[str] = set()
+    for raw_d in expected_dirs:
+        norm_d = SyncPolicy._norm_rel(raw_d)
+        if not norm_d:
+            continue
+        parts = [p for p in norm_d.split("/") if p]
+        for idx in range(1, len(parts) + 1):
+            dir_acc.add("/".join(parts[:idx]))
+    for raw_f in expected_files:
+        norm_f = SyncPolicy._norm_rel(raw_f)
+        if not norm_f:
+            continue
+        parts = [p for p in norm_f.split("/") if p]
+        for idx in range(1, len(parts)):
+            dir_acc.add("/".join(parts[:idx]))
+    return frozenset(dir_acc)
+
+
+def _remove_dir_tree_nofollow(
+    dir_fd: int,
+    display_root: Path,
+    *,
+    exc_cls: Type[TransferError] = TransferError,
+) -> int:
+    """Recursively remove all entries inside an already-opened O_NOFOLLOW|O_DIRECTORY fd without following symlinks."""
+    st_dir = os.fstat(dir_fd)
+    if not stat.S_ISDIR(st_dir.st_mode):
+        raise exc_cls(f"refusing non-directory fd during prune: {display_root!r}")
+    if (stat.S_IMODE(st_dir.st_mode) & 0o700) != 0o700:
+        with contextlib.suppress(OSError):
+            os.fchmod(dir_fd, stat.S_IMODE(st_dir.st_mode) | 0o700)
+
+    removed = 0
+    for name in sorted(os.listdir(dir_fd)):
+        child_display = display_root / name
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            # Never follow symlinks: unlink the symlink itself so external targets remain untouched.
+            os.unlink(name, dir_fd=dir_fd)
+            removed += 1
+        elif stat.S_ISDIR(st.st_mode):
+            child_fd = _open_no_follow_dir_fd(
+                name,
+                dir_fd=dir_fd,
+                display=str(child_display),
+                exc_cls=exc_cls,
+            )
+            try:
+                removed += _remove_dir_tree_nofollow(child_fd, child_display, exc_cls=exc_cls)
+            finally:
+                os.close(child_fd)
+            os.rmdir(name, dir_fd=dir_fd)
+            removed += 1
+        else:
+            os.unlink(name, dir_fd=dir_fd)
+            removed += 1
+    return removed
+
+
+def _prune_extra_dest_entries(
+    dst_root_fd: int,
+    dst_root: Path,
+    expected_files: Iterable[str],
+    expected_dirs: Iterable[str],
+) -> int:
+    """Prune destination-only files, symlinks, and unwanted directories via O_NOFOLLOW dir-FDs."""
+    expected_file_set = frozenset(SyncPolicy._norm_rel(p) for p in expected_files if p)
+    expected_dir_set = _expand_expected_dirs(expected_file_set, expected_dirs)
+
+    def _walk(cur_fd: int, rel_prefix: str) -> int:
+        removed = 0
+        for name in sorted(os.listdir(cur_fd)):
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            display = dst_root / rel
+            try:
+                st = os.lstat(name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                if rel in expected_dir_set:
+                    raise TransferError(f"refusing symlink at expected destination directory: {display!r}")
+                if rel not in expected_file_set:
+                    os.unlink(name, dir_fd=cur_fd)
+                    removed += 1
+            elif stat.S_ISDIR(st.st_mode):
+                child_fd = _open_no_follow_dir_fd(
+                    name,
+                    dir_fd=cur_fd,
+                    display=str(display),
+                    exc_cls=TransferError,
+                )
+                if rel in expected_dir_set:
+                    try:
+                        removed += _walk(child_fd, rel)
+                    finally:
+                        os.close(child_fd)
+                else:
+                    try:
+                        removed += _remove_dir_tree_nofollow(child_fd, display, exc_cls=TransferError)
+                    finally:
+                        os.close(child_fd)
+                    os.rmdir(name, dir_fd=cur_fd)
+                    removed += 1
+            else:
+                if rel in expected_dir_set or rel not in expected_file_set:
+                    os.unlink(name, dir_fd=cur_fd)
+                    removed += 1
+        return removed
+
+    return _walk(dst_root_fd, "")
+
+
+def find_unexpected_dest_entries(
+    dest_root: Path,
+    expected_files: Iterable[str],
+    *,
+    expected_dirs: Optional[Iterable[str]] = None,
+    exclude_git_metadata: bool = False,
+) -> List[str]:
+    """Return sorted relative paths in dest_root outside expected_files/expected_dirs via O_NOFOLLOW dir-FDs."""
+    dst = Path(validate_abs_path(str(dest_root), "dest_root"))
+    expected_file_set = frozenset(SyncPolicy._norm_rel(p) for p in expected_files if p)
+    expected_dir_set: Optional[FrozenSet[str]] = (
+        _expand_expected_dirs(expected_file_set, expected_dirs) if expected_dirs is not None else None
+    )
+
+    unexpected: List[str] = []
+    root_fd, _ = _open_or_create_dir_fd_from_root(
+        dst,
+        create=False,
+        label="destination root",
+        exc_cls=TransferError,
+    )
+
+    def _scan(cur_fd: int, rel_prefix: str) -> None:
+        for name in sorted(os.listdir(cur_fd)):
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if exclude_git_metadata and _is_git_metadata_path(rel):
+                continue
+            try:
+                st = os.lstat(name, dir_fd=cur_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                if rel not in expected_file_set:
+                    unexpected.append(rel)
+            elif stat.S_ISDIR(st.st_mode):
+                child_fd = _open_no_follow_dir_fd(
+                    name,
+                    dir_fd=cur_fd,
+                    display=str(dst / rel),
+                    exc_cls=TransferError,
+                )
+                before_count = len(unexpected)
+                try:
+                    _scan(child_fd, rel)
+                finally:
+                    os.close(child_fd)
+                if expected_dir_set is not None and rel not in expected_dir_set and len(unexpected) == before_count:
+                    unexpected.append(rel + "/")
+            else:
+                if rel not in expected_file_set:
+                    unexpected.append(rel)
+
+    try:
+        _scan(root_fd, "")
+    finally:
+        os.close(root_fd)
+    return sorted(unexpected)
+
+
 def copy_safe_tree(
     src_root: Path,
     dest_root: Path,
@@ -1680,6 +1859,7 @@ def copy_safe_tree(
     *,
     dry_run: bool = False,
     allow_nonempty_dest: bool = False,
+    prune_extra: bool = False,
     git_bin: str = "git",
     allowed_abs_roots: Sequence[Path] = (),
     home: Optional[Path] = None,
@@ -1696,7 +1876,7 @@ def copy_safe_tree(
         reasons = "; ".join(f"{r['path']}: {r['reason']}" for r in classified["refused"][:5])
         raise TransferError(f"sync refused unsafe paths: {reasons}")
     if dry_run:
-        return {**classified, "copied": 0, "dry_run": True}
+        return {**classified, "copied": 0, "pruned": 0, "dry_run": True}
 
     src = Path(validate_abs_path(str(src_root), "src_root"))
     dst = Path(validate_abs_path(str(dest_root), "dest_root"))
@@ -1718,6 +1898,7 @@ def copy_safe_tree(
         exc_cls=TransferError,
     )
     dst_root_fd = -1
+    pruned = 0
     try:
         dst_root_fd, _ = _open_or_create_dir_fd_from_root(
             dst,
@@ -1726,6 +1907,13 @@ def copy_safe_tree(
             label="destination root",
             exc_cls=TransferError,
         )
+        if prune_extra:
+            pruned = _prune_extra_dest_entries(
+                dst_root_fd,
+                dst,
+                classified["included"],
+                classified["included_dirs"],
+            )
         for rel_dir in classified["included_dirs"]:
             parts = Path(rel_dir).parts
             sub_fd = _ensure_safe_subdir_fd(dst_root_fd, parts, dst, exc_cls=TransferError)
@@ -1764,7 +1952,7 @@ def copy_safe_tree(
         if dst_root_fd >= 0:
             os.close(dst_root_fd)
         os.close(src_root_fd)
-    return {**classified, "copied": copied, "dry_run": False}
+    return {**classified, "copied": copied, "pruned": pruned, "dry_run": False}
 
 
 # ---------------------------------------------------------------------------
@@ -4160,6 +4348,18 @@ class TransferController:
                 if (not is_git or (not _is_git_metadata_path(rel) and rel not in tracked))
             ]
             checked_counts[label] = len(extra_rel_paths)
+            if self.cfg.sync_mode == "local" and not self.cfg.allow_nonempty_dest:
+                unexpected_dest = find_unexpected_dest_entries(
+                    dst_ws,
+                    classified["included"],
+                    expected_dirs=classified.get("included_dirs"),
+                    exclude_git_metadata=is_git,
+                )
+                if unexpected_dest:
+                    preview = ", ".join(unexpected_dest[:10])
+                    raise TransferError(
+                        f"unexpected destination-only entries in {label} ({len(unexpected_dest)}): {preview}"
+                    )
             if not extra_rel_paths:
                 continue
             src_hashes = hash_relative_entries(src_ws, extra_rel_paths)
@@ -4292,6 +4492,7 @@ class TransferController:
             )
 
         total_copied = 0
+        total_pruned = 0
         excluded_cache: List[str] = []
         excluded_secret: List[Dict[str, str]] = []
         workspace_exclusions: Dict[str, Dict[str, Any]] = {}
@@ -4435,18 +4636,21 @@ class TransferController:
             for ws in workspace_mappings:
                 src_ws = Path(ws["source_cwd"])
                 dst_ws = Path(ws["destination_cwd"])
+                is_resumed_owned = ws["destination_cwd"] in resumable_owned_cwds
                 res = copy_safe_tree(
                     src_ws,
                     dst_ws,
                     self.policy,
                     dry_run=dry_run,
-                    allow_nonempty_dest=(self.cfg.allow_nonempty_dest or ws["destination_cwd"] in resumable_owned_cwds),
+                    allow_nonempty_dest=(self.cfg.allow_nonempty_dest or is_resumed_owned),
+                    prune_extra=(self.cfg.allow_nonempty_dest or is_resumed_owned),
                     git_bin=self.cfg.tools.git_bin,
                     allowed_abs_roots=allowed_roots,
                 )
                 classified_by_label[ws["label"]] = res
                 _record_ws_exclusions(ws, res)
                 total_copied += int(res.get("copied", 0))
+                total_pruned += int(res.get("pruned", 0))
                 excluded_cache.extend(f"{ws['label']}/{p}" for p in res.get("excluded_cache", []))
                 excluded_secret.extend(
                     {"path": f"{ws['label']}/{item['path']}", "pattern": item["pattern"]}
@@ -4501,6 +4705,7 @@ class TransferController:
                 "mode": self.cfg.sync_mode,
                 "workspaces": workspace_mappings,
                 "copied": total_copied,
+                "pruned": total_pruned,
                 "excluded_cache_count": len(excluded_cache),
                 "excluded_secret_count": len(excluded_secret),
                 "workspace_exclusions": workspace_exclusions,
@@ -5775,7 +5980,7 @@ def _add_tool_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--allow-nonempty-dest",
         action="store_true",
-        help="Explicitly allow copying/rsyncing into a pre-populated destination workspace (with rsync --delete)",
+        help="Explicitly allow copying/rsyncing into a pre-populated destination workspace (pruning destination-only entries in both local and rsync --delete modes)",
     )
     parser.add_argument(
         "--allow-archive-worktree-with-excluded",

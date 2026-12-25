@@ -4394,3 +4394,163 @@ def test_plan_threads_dest_parity_report_into_the_planner(tmp_path: Path) -> Non
     for cmd in planner_cmds:
         assert "--dest-parity-report" in cmd
         assert str(parity_file) in cmd
+def test_low3_local_resume_prunes_stale_dest_entries_without_following_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #1875 lead BLOCK regression: In default sync_mode='local', --resume into its own owned partial
+    destination MUST prune stale destination-only files, nested dirs, empty dirs, and symlinks without
+    following symlinks outside destination_cwd (and still refuse a symlink at an expected dir)."""
+    sub = tmp_path / "prune_resume"
+    sub.mkdir()
+    src_root = sub / "src-root"
+    dst_root = sub / "dst-root"
+    state_dir = sub / "state"
+    src_claude = sub / "src-claude"
+    dst_claude = sub / "dst-claude"
+    outside_dir = sub / "outside-target"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "keep.txt"
+    outside_file.write_text("must-survive\n", encoding="utf-8")
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(
+        sub,
+        src_root=src_root,
+        dst_root=dst_root,
+        call_log=sub / "calls.jsonl",
+        state_cfg_path=sub / "fake-cfg.json",
+    )
+
+    tid = "xfer-low3-local-prune"
+    base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id=tid,
+    )
+
+    # 1. Fail Stage 3 after copy has populated destination_cwd so owned_dest_cwds is recorded.
+    orig_rewrites = ade_transfer.TransferController._run_dest_rewrites
+
+    def _fail_after_copy(
+        self: ade_transfer.TransferController,
+        workspace_mappings: Sequence[Mapping[str, str]],
+        *,
+        dry_run: bool = False,
+    ):
+        if not dry_run:
+            raise ade_transfer.TransferError("injected Stage 3 failure after partial copy")
+        return orig_rewrites(self, workspace_mappings, dry_run=dry_run)
+
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _fail_after_copy)
+    rc1 = ade_transfer.main(["run", "--apply", *base])
+    assert rc1 == ade_transfer.EXIT_ERROR
+
+    dest_main = dst_root / "demo-repo-wks_main"
+    assert dest_main.is_dir()
+
+    # Plant stale destination-only entries: top-level file, nested dir + file + external dir symlink,
+    # empty stale dir, and top-level stale symlink pointing outside destination_cwd.
+    (dest_main / "stale.txt").write_text("stale-top\n", encoding="utf-8")
+    (dest_main / "stale_dir" / "sub").mkdir(parents=True)
+    (dest_main / "stale_dir" / "old.txt").write_text("stale-nested\n", encoding="utf-8")
+    os.symlink(str(outside_dir), str(dest_main / "stale_dir" / "nested_link"))
+    (dest_main / "stale_empty_dir").mkdir()
+    os.symlink(str(outside_dir), str(dest_main / "stale_link"))
+
+    # 2. Resume WITHOUT --allow-nonempty-dest in default sync_mode='local'.
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", orig_rewrites)
+    rc2 = ade_transfer.main(["run", "--apply", "--resume", tid, *base])
+    assert rc2 == ade_transfer.EXIT_OK
+
+    ledger = ade_transfer.load_ledger(ade_transfer.ledger_path_for(state_dir, tid))
+    assert ledger["stages"]["sync_repo_worktrees"]["status"] == ade_transfer.STAGE_STATUS_DONE
+    assert ledger["stages"]["verify_retire_source"]["status"] == ade_transfer.STAGE_STATUS_DONE
+
+    # Every stale destination-only entry MUST be deleted, while outside target stays untouched!
+    assert not os.path.lexists(dest_main / "stale.txt"), "top-level stale.txt survived --resume"
+    assert not os.path.lexists(dest_main / "stale_dir"), "nested stale_dir survived --resume"
+    assert not os.path.lexists(dest_main / "stale_empty_dir"), "stale_empty_dir survived --resume"
+    assert not os.path.lexists(dest_main / "stale_link"), "stale_link survived --resume"
+    assert outside_dir.is_dir(), "external symlink target directory was touched!"
+    assert outside_file.read_text(encoding="utf-8") == "must-survive\n"
+
+    # 3. Direct unit check: copy_safe_tree with prune_extra=True MUST still refuse a symlink at an expected dir.
+    src_u = tmp_path / "src_pivot"
+    dst_u = tmp_path / "dst_pivot"
+    (src_u / "pivot").mkdir(parents=True)
+    (src_u / "pivot" / "ok.txt").write_text("ok\n", encoding="utf-8")
+    dst_u.mkdir()
+    os.symlink(str(outside_dir), str(dst_u / "pivot"))
+    policy = ade_transfer.SyncPolicy((), (), ())
+    with pytest.raises(ade_transfer.TransferError, match="symlink"):
+        ade_transfer.copy_safe_tree(src_u, dst_u, policy, allow_nonempty_dest=True, prune_extra=True)
+    assert outside_file.read_text(encoding="utf-8") == "must-survive\n"
+
+
+def test_low3_stage3_local_parity_refuses_unexpected_destination_only_extra_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #1875 lead BLOCK regression: If an unexpected destination-only file appears after copy
+    before parity in local mode (without --allow-nonempty-dest), Stage 3 parity MUST fail closed
+    and refuse retirement."""
+    sub = tmp_path / "parity_extra"
+    sub.mkdir()
+    src_root = sub / "src-root"
+    dst_root = sub / "dst-root"
+    state_dir = sub / "state"
+    src_claude = sub / "src-claude"
+    dst_claude = sub / "dst-claude"
+
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(
+        sub,
+        src_root=src_root,
+        dst_root=dst_root,
+        call_log=sub / "calls.jsonl",
+        state_cfg_path=sub / "fake-cfg.json",
+    )
+
+    tid = "xfer-low3-parity-extra"
+    base = _base_cli_args(
+        state_dir=state_dir,
+        src_root=src_root,
+        dst_root=dst_root,
+        src_claude=src_claude,
+        dst_claude=dst_claude,
+        tools=tools,
+        transfer_id=tid,
+    )
+
+    orig_rewrites = ade_transfer.TransferController._run_dest_rewrites
+
+    def _inject_post_copy_extra(
+        self: ade_transfer.TransferController,
+        workspace_mappings: Sequence[Mapping[str, str]],
+        *,
+        dry_run: bool = False,
+    ):
+        result = orig_rewrites(self, workspace_mappings, dry_run=dry_run)
+        if not dry_run:
+            dest_main = dst_root / "demo-repo-wks_main"
+            (dest_main / "post_copy_stale.txt").write_text("rogue-extra\n", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _inject_post_copy_extra)
+    rc = ade_transfer.main(["run", "--apply", *base])
+    assert rc == ade_transfer.EXIT_ERROR
+
+    ledger = ade_transfer.load_ledger(ade_transfer.ledger_path_for(state_dir, tid))
+    st3 = ledger["stages"]["sync_repo_worktrees"]
+    assert st3["status"] == ade_transfer.STAGE_STATUS_FAILED
+    assert "post_copy_stale.txt" in (st3.get("error") or "")
+    assert "unexpected" in (st3.get("error") or "").lower()
+    assert not tools["retire_marker"].exists(), "source must NOT be retired when destination has unexpected extra files"
+
+
+
