@@ -1198,6 +1198,7 @@ FOREGROUND_WAIT_REASON = (
     "you a Paseo message when CMD ends. A check now is a one-shot command with no loop and no long sleep. (An in-process Claude sub-agent, which no wake reaches, is exempt from this rule.)")
 FOREGROUND_SLEEP_MAX = 60.0     # total literal sleep a foreground command may hold
 FOREGROUND_LOOP_SLEEP = 5.0     # a loop sleeping this long or longer per pass is a polling wait
+QUOTED_FLAG = re.compile(r"""(?<![^\s])(["'])(-{1,2}[A-Za-z][\w=-]*)\1(?![^\s;|&)])""")
 MAY_WAIT_RE = re.compile(r"sleep|watch|gh-pr-wait|wait|listen|tail")     # cheap prefilter: nothing else can wait
 
 
@@ -1206,9 +1207,11 @@ def _unwrapped(stage: str) -> tuple[str, list[str]]:
     head, rest = command_word(stage)
     for _ in range(8):
         base = os.path.basename(head)
-        if base == "deadline" and "--" in rest:
+        if base.startswith("-") or base.isdigit():          # an option `nice -n 10` or `env -i` left behind
+            pass
+        elif base == "deadline" and "--" in rest:
             rest = rest[rest.index("--") + 1:]
-        elif base in SHELL_KW or base in EXTRA_WRAP or base in ("rtk", "stdbuf"):
+        elif base in SHELL_KW or base in EXTRA_WRAP or base in ("rtk", "stdbuf", "setsid", "caffeinate"):
             while rest and rest[0].startswith("-"):
                 rest = rest[1:]
             if base == "rtk" and rest[:1] == ["proxy"]:
@@ -1245,6 +1248,8 @@ def _watch_command(stage: str) -> str | None:
         return "paseo wait"
     if base == "tail" and any(re.fullmatch(r"-[0-9a-zA-Z]*[fF][0-9a-zA-Z]*|--follow(=.*)?", a) for a in rest):
         return "tail -f"
+    if base == "gh-pr-checks" and any(a.split("=")[0] == "--watch" for a in rest):
+        return "gh pr checks --watch"
     if base == "gh":
         verbs, skip = [], False
         for a in rest:
@@ -1256,7 +1261,7 @@ def _watch_command(stage: str) -> str | None:
                 verbs.append(a)
         if verbs[:2] == ["run", "watch"] or verbs[:2] == ["event", "listen"]:
             return "gh " + " ".join(verbs[:2])
-        if verbs[:2] == ["pr", "checks"] and "--watch" in rest:
+        if verbs[:2] == ["pr", "checks"] and any(a.split("=")[0] == "--watch" for a in rest):
             return "gh pr checks --watch"
     return None
 
@@ -1268,7 +1273,8 @@ def foreground_wait_reason(cmd: str, depth: int = 0) -> str | None:
     commands of this shell, so only the rest of the line is judged."""
     if not MAY_WAIT_RE.search(cmd):
         return None
-    plain = strip_literals(cmd)
+    # `sleep "45"` and `tail "-f"` are the same waits: unquote numbers and short flags before literals are blanked
+    plain = strip_literals(QUOTED_FLAG.sub(r"\2", QUOTED_NUMBER.sub(r"\2", cmd)))
     if bg_operator(plain):
         return None
     for view in command_views(plain):
