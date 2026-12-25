@@ -537,6 +537,218 @@ def test_sanitize_diagnostic_linear_scaling_and_latency():
     assert 1.5 <= ratio <= 8.0, f"non-linear 4x scaling ratio: {ratio:.2f}x (25k={t25:.4f}s, 100k={t100:.4f}s)"
 
 
+def test_sanitize_diagnostic_wave2_regressions_and_cli_scaling():
+    import statistics
+    import time
+
+    mod = _load_template()
+    san = mod.sanitize_diagnostic
+
+    wave2_leaks = [
+        # PPK escaped MAC boundary and Private-Hash field redaction.
+        (
+            "putty_ppk_esc_pub_priv_mac_nonhex",
+            _join(
+                "PuTTY-User-Key-File-",
+                "3: ssh-ed25519\\nPublic-Lines: 1\\n",
+                "AAAAPUB", "1\\nPrivate-Lines: 1\\n",
+                "AAAAPRIV", "1\\nPrivate-MAC: ",
+                "deadbeef", "SEC99\\nX-Ok: 1",
+            ),
+            _join("deadbeef", "SEC99"),
+        ),
+        (
+            "putty_ppk_esc_pub_priv_mac_esctab",
+            _join(
+                "PuTTY-User-Key-File-",
+                "3: ssh-ed25519\\nPublic-Lines: 1\\n",
+                "AAAAPUB", "2\\nPrivate-Lines: 1\\n",
+                "AAAAPRIV", "2\\nPrivate-MAC:\\t",
+                "deadbeef", "01234567", "89abcdef\\n",
+            ),
+            _join("deadbeef", "01234567", "89abcdef"),
+        ),
+        (
+            "putty_ppk_esc_pub_priv_mac_spcolon",
+            _join(
+                "PuTTY-User-Key-File-",
+                "3: ssh-ed25519\\nPublic-Lines: 1\\n",
+                "AAAAPUB", "3\\nPrivate-Lines: 1\\n",
+                "AAAAPRIV", "3\\nPrivate-MAC : ",
+                "deadbeef", "01234567\\nX-Ok: 1",
+            ),
+            _join("deadbeef", "01234567"),
+        ),
+        (
+            "putty_ppk_esc_pub_priv_mac_quote_cmt",
+            _join(
+                "PuTTY-User-Key-File-",
+                '3: ssh-ed25519\\nComment: "k"\\nPublic-Lines: 1\\n',
+                "AAAAPUB", "4\\nPrivate-Lines: 1\\n",
+                "AAAAPRIV", "4\\nPrivate-MAC: ",
+                "01234567", "89abcdef\\n",
+            ),
+            _join("AAAAPRIV", "4"),
+        ),
+        (
+            "putty_ppk_esc_hdrless_mac_nonhex",
+            _join("Private-Lines: 1\\n", "AAAAPRIV", "5\\nPrivate-MAC: ", "deadbeef", "SEC99\\n"),
+            _join("SEC", "99"),
+        ),
+        (
+            "putty_ppk_esc_after_mac_priv_hash",
+            _join(
+                "PuTTY-User-Key-File-",
+                "3: ssh-ed25519\\nPublic-Lines: 1\\n",
+                "AAAAPUB", "6\\nPrivate-Lines: 1\\n",
+                "AAAAPRIV", "6\\nPrivate-MAC: ",
+                "deadbeef", "01234567\\nPrivate-Hash: ",
+                "cafebabe", "12345678\\n",
+            ),
+            _join("cafebabe", "12345678"),
+        ),
+        ("ppk_hash_only_hex", _join("Private-", "Hash: ", "deadbeef", "01234567", "89abcdef"), _join("deadbeef", "01234567", "89abcdef")),
+        ("ppk_hash_only_nonhex", _join("Private-", "Hash: ", "synth", "HASHval999"), _join("synth", "HASHval999")),
+        ("ppk_hash_only_quoted", _join("Private-", 'Hash: "', "synth", 'HASHval999"'), _join("synth", "HASHval999")),
+        # 14 extra leak families.
+        ("red_smug_tok_sp_no_at", _join("https://", "[REDACTED] ", "SMUG_", "SP_A"), _join("SMUG_", "SP_A")),
+        ("red_smug_tok_sp_mid", _join("https://", "tok [REDACTED] ", "SMUG_", "SP_B@example.com/p"), _join("SMUG_", "SP_B")),
+        ("red_smug_tok_sp_user", _join("https://", "user:[REDACTED] ", "SMUG_", "SP_C"), _join("SMUG_", "SP_C")),
+        ("red_smug_tok_sp_host", _join("https://", "example.com [REDACTED] ", "SMUG_", "SP_D@evil.com/p"), _join("SMUG_", "SP_D")),
+        ("red_smug_tok_sp_bearer_colon", _join("Bearer ", "[REDACTED]:", "SMUG_", "SP_E"), _join("SMUG_", "SP_E")),
+        ("red_smug_at_slash_host", _join("https://", "[REDACTED]@example.com/", "SMUG_", "AS_1@evil.com"), _join("SMUG_", "AS_1")),
+        ("red_smug_at_slash_empty", _join("https://", "[REDACTED]@/", "SMUG_", "AS_2"), _join("SMUG_", "AS_2")),
+        ("red_smug_at_slash_pct", _join("https%3A%2F%2F", "[REDACTED]%40example.com%2F", "SMUG_", "AS_3%40evil.com"), _join("SMUG_", "AS_3")),
+        ("dbl_slash_eq_red_sp_one", _join("url=//", "[REDACTED] ", "DBL_", "SP_1"), _join("DBL_", "SP_1")),
+        ("dbl_slash_eq_red_sp_two", _join("url=//", "[REDACTED] [REDACTED] ", "DBL_", "SP_2A ", "DBL_", "SP_2B"), _join("DBL_", "SP_2B")),
+        ("dbl_slash_eq_red_sp_pct", _join("url=//", "[REDACTED]%20", "DBL_", "SP_3"), _join("DBL_", "SP_3")),
+        ("dbl_slash_eq_red_sp_colon", _join("url=//", "[REDACTED]:", "DBL_", "SP_4"), _join("DBL_", "SP_4")),
+        ("slash_only_pw_bare_raw", _join("bare/", "SL_", "PW_1@example.com/p"), _join("SL_", "PW_1")),
+        ("slash_only_pw_bare_root", _join("/", "SL_", "PW_2@example.com/p"), _join("SL_", "PW_2")),
+        ("slash_only_pw_bare_empty_port", _join("https://user:/", "SL_", "PW_3"), _join("SL_", "PW_3")),
+        ("slash_only_pw_bare_colon1_host", _join("https://example.com:/", "SL_", "C1_1@evil.com/p"), _join("SL_", "C1_1")),
+        ("slash_only_pw_bare_colon1_raw", _join("user:/", "SL_", "C1_2@example.com/p"), _join("SL_", "C1_2")),
+        ("slash_only_pw_bare_colon2_host", _join("https://example.com:443/", "SL_", "C2_1@evil.com/p"), _join("SL_", "C2_1")),
+        ("slash_only_pw_bare_colon2_ipv6", _join("https://[::1]:80/", "SL_", "C2_2@evil.com/p"), _join("SL_", "C2_2")),
+        ("slash_only_pw_bare_colon2_raw", _join("a:b:c/", "SL_", "C2_3@example.com/p"), _join("SL_", "C2_3")),
+        ("red_at_bare_tok_dbl", _join("//", "[REDACTED]@", "RAB_", "1@example.com"), _join("RAB_", "1")),
+        ("red_at_bare_tok_host", _join("https://", "[REDACTED]@a.b/", "RAB_", "2@example.com"), _join("RAB_", "2")),
+        ("red_at_bare_tok_raw", _join("[REDACTED]@", "RAB_", "3@example.com"), _join("RAB_", "3")),
+        ("red_at_bare_tok_sp", _join("https://", "[REDACTED]@bare ", "RAB_", "4@example.com"), _join("RAB_", "4")),
+        ("cli_bearer_dbl_slash_red_red_colon", _join("tool --bearer //", "[REDACTED]:[REDACTED] ", "CB_", "RR_1"), _join("CB_", "RR_1")),
+        ("cli_bearer_dbl_slash_red_red_sp", _join("tool --bearer //", "[REDACTED] [REDACTED] ", "CB_", "RR_2"), _join("CB_", "RR_2")),
+        ("cli_bearer_dbl_slash_red_red_bare", _join("Bearer //", "[REDACTED]:[REDACTED] ", "CB_", "RR_3"), _join("CB_", "RR_3")),
+        ("at_slash_bare_uri_host", _join("https://", "example.com/", "ASB_", "U1@evil.com"), _join("ASB_", "U1")),
+        ("at_slash_bare_uri_local", _join("https://", "localhost/", "ASB_", "U2@evil.com"), _join("ASB_", "U2")),
+        ("at_slash_bare_pct_uri_host", _join("https%3A%2F%2F", "example.com%2F", "ASB_", "P1%40evil.com"), _join("ASB_", "P1")),
+        ("at_slash_bare_raw_bare", _join("bare/", "ASB_", "R1@example.com"), _join("ASB_", "R1")),
+        ("at_slash_bare_raw_eq", _join("url=bare/", "ASB_", "R2@example.com"), _join("ASB_", "R2")),
+        ("query_sig_plain", _join("https://example.com/p?", "sig=", "QSIG_", "VAL1&a=1"), _join("QSIG_", "VAL1")),
+        ("query_sig_amz", _join("https://example.com/p?", "X-Amz-Signature=", "QSIG_", "VAL2&a=1"), _join("QSIG_", "VAL2")),
+        ("query_sig_goog", _join("https://example.com/p?", "X-Goog-Signature=", "QSIG_", "VAL3"), _join("QSIG_", "VAL3")),
+        ("query_sig_hmac", _join("https://example.com/p?", "hmac=", "QSIG_", "VAL4"), _join("QSIG_", "VAL4")),
+        ("query_sig_sas", _join("https://example.com/p?", "sas=", "QSIG_", "VAL5"), _join("QSIG_", "VAL5")),
+        ("query_sig_pct", _join("https://example.com/p?", "sig%3D", "QSIG_", "VAL6%26a%3D1"), _join("QSIG_", "VAL6")),
+        ("cli_u_attached_plain", _join("cu", "rl -u", "alice", ":", "CLI_UA_", "1 https://example.com"), _join("CLI_UA_", "1")),
+        ("cli_u_attached_sgl", _join("cu", "rl -u'", "alice", ":", "CLI_UA_", "2' https://example.com"), _join("CLI_UA_", "2")),
+        ("cli_u_attached_dbl", _join("cu", 'rl -u"', "alice", ":", "CLI_UA_", '3" https://example.com'), _join("CLI_UA_", "3")),
+        ("cli_u_attached_nocolon_user", _join("cu", "rl -u", ":", "CLI_UA_", "4 https://example.com"), _join("CLI_UA_", "4")),
+        ("prose_auth_pw_plain", _join("authenticated with pass", "word ", "PROSE_PW_", "1"), _join("PROSE_PW_", "1")),
+        ("prose_auth_pw_is", _join("auth pass", "word is ", "PROSE_PW_", "2"), _join("PROSE_PW_", "2")),
+        ("prose_auth_pw_colon_is", _join("pass", "word: is ", "PROSE_PW_", "3"), _join("PROSE_PW_", "3")),
+        ("prose_auth_pw_eq", _join("auth with p", "w=", "PROSE_PW_", "4"), _join("PROSE_PW_", "4")),
+        ("prose_auth_pw_auth_colon", _join("au", "th: user/", "PROSE_PW_", "5"), _join("PROSE_PW_", "5")),
+        ("prose_auth_pw_nospace_colon", _join("au", "th:", "PROSE_PW_", "6"), _join("PROSE_PW_", "6")),
+    ]
+    for name, raw, forbidden in wave2_leaks:
+        out = san(raw)
+        assert forbidden not in out, f"{name}: leaked {forbidden!r} in {out!r}"
+        assert san(out) == out, f"{name}: not idempotent: {out!r} -> {san(out)!r}"
+
+    # PPK block keeps trailing non-secret header after escaped newline.
+    ppk_tail = _join(
+        "PuTTY-User-Key-File-",
+        "3: ssh-ed25519\\nPublic-Lines: 1\\n",
+        "AAAAPUB", "T\\nPrivate-Lines: 1\\n",
+        "AAAAPRIV", "T\\nPrivate-MAC: ",
+        "deadbeef", "01234567\\nX-Ok: 1",
+    )
+    assert san(ppk_tail) == "[REDACTED]\\nX-Ok: 1"
+    assert san(san(ppk_tail)) == "[REDACTED]\\nX-Ok: 1"
+
+    # CRLF header boundary idempotency and preservation of ' X-Ok: 1'.
+    crlf_cases = [
+        (_join("Author", "ization: Bearer ", "CRLF_", "S1\r\nX-Ok: 1"), "Authorization: [REDACTED] X-Ok: 1"),
+        (_join("Author", "ization: Bearer ", "CRLF_", "S2\rX-Ok: 1"), "Authorization: [REDACTED] X-Ok: 1"),
+        (_join("Author", "ization: Bearer ", "CRLF_", "S3\\r\\nX-Ok: 1"), "Authorization: [REDACTED]\\r\\nX-Ok: 1"),
+        (_join("Coo", "kie: sid=", "CRLF_", "S4\r\nX-Ok: 1"), "Cookie: [REDACTED] X-Ok: 1"),
+        (_join("Author", "ization: Bearer ", "CRLF_", "S5\r\n X-Ok: 1"), "Authorization: [REDACTED]  X-Ok: 1"),
+        (_join("Author", "ization: Bearer ", "CRLF_", "S6\\r\\nX-Api-Key: ", "CRLF_", "S7\\r\\nX-Ok: 1"), "Authorization: [REDACTED]\\r\\nX-Api-Key: [REDACTED]\\r\\nX-Ok: 1"),
+    ]
+    for raw, expected in crlf_cases:
+        out = san(raw)
+        assert out == expected, f"crlf mismatch: {raw!r} -> {out!r} != {expected!r}"
+        assert san(out) == out, f"crlf non-idempotent: {out!r} -> {san(out)!r}"
+
+    # CLI trailing punctuation preservation (',', ';', '.', ')') and idempotency.
+    tc_cases = [
+        (_join("tool --", "token ", "TC_", "1, done"), "tool --token [REDACTED], done"),
+        (_join("tool --", "token ", "TC_", "2; echo ok"), "tool --token [REDACTED]; echo ok"),
+        (_join("tool --", "token ", "TC_", "3."), "tool --token [REDACTED]."),
+        (_join("(tool --", "token ", "TC_", "4)"), "(tool --token [REDACTED])"),
+        (_join("cu", "rl -u ", "alice", ":", "TC_", "5, done"), "curl -u [REDACTED], done"),
+        (_join("cu", "rl -u ", "alice", ":", "TC_", "6; echo ok"), "curl -u [REDACTED]; echo ok"),
+        (_join("cu", "rl -u ", "alice", ":", "TC_", "7."), "curl -u [REDACTED]."),
+        (_join("(cu", "rl -u ", "alice", ":", "TC_", "8)"), "(curl -u [REDACTED])"),
+        (_join("sshpass -p ", "TC_", "9, echo"), "sshpass -p [REDACTED], echo"),
+        (_join("mysql -p", "TC_", "10."), "mysql -p[REDACTED]."),
+        (_join("(redis-cli -a ", "TC_", "11)"), "(redis-cli -a [REDACTED])"),
+        (_join("openssl req -passin pass:", "TC_", "12;"), "openssl req -passin pass:[REDACTED];"),
+        (_join("Bearer ", "TC_", "13."), "Bearer [REDACTED]."),
+    ]
+    for raw, expected in tc_cases:
+        out = san(raw)
+        assert out == expected, f"tc mismatch: {raw!r} -> {out!r} != {expected!r}"
+        assert san(out) == out, f"tc non-idempotent: {out!r} -> {san(out)!r}"
+
+    # 26th ANSI case (unterminated OSC) and extra preservation checks.
+    osc_out = san("\x1b]0;spoof_unterm")
+    assert "spoof_unterm" not in osc_out and san(osc_out) == osc_out
+    for clean in (
+        "password is missing",
+        "password: is empty",
+        "auth: failed",
+        "curl -unix:///var/run/docker.sock",
+        "curl -url:https://example.com",
+        "tool -u https://example.com",
+        "@babel/core@7.24.0",
+        "git@github.com:org/repo.git",
+        "https://[REDACTED]@db/api",
+        "https://[REDACTED]:8080/api",
+    ):
+        assert san(clean) == clean, f"clean altered: {clean!r} -> {san(clean)!r}"
+
+    # Linear timing check on adversarial cli_u_100k and space-padded header inputs.
+    def med(payload: str) -> float:
+        samples = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            san(payload)
+            samples.append(time.perf_counter() - t0)
+        return statistics.median(samples)
+
+    for lbl, builder in (
+        ("cli_u_spaces", lambda s: ("-u " * (s // 3)) + ":x"),
+        ("cli_u_attached", lambda s: "-u" + ("a" * s) + ":x"),
+        ("auth_hdr_red_sp", lambda s: "Authorization: [REDACTED]" + (" " * s) + "X-Ok: 1"),
+    ):
+        t25 = med(builder(25_000))
+        t100 = med(builder(100_000))
+        ratio = t100 / max(t25, 1e-6)
+        assert ratio <= 8.0, f"{lbl} non-linear 4x ratio: {ratio:.2f}x (25k={t25:.4f}s, 100k={t100:.4f}s)"
+        assert t100 < 0.60, f"{lbl} 100k too slow: {t100:.4f}s"
+
+
 def test_read_bounded_and_validate_path_hardening(tmp_path: Path, monkeypatch):
     import os
 
