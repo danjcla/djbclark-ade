@@ -2882,3 +2882,184 @@ def test_aui_sanitize_diagnostic_50k_timings_and_linear_scaling():
         if ratio >= 7.5:
             nonlinear.append(f"{name}={t_lo:.4f}s->{t_hi:.4f}s({ratio:.2f}x)")
     assert not nonlinear, f"probes scaled nonlinearly for 4x input: {', '.join(nonlinear)}"
+
+
+def test_aui_sanitize_diagnostic_wave2_leaks_and_preservations():
+    red = "[REDACTED]"
+    sec = _aui_join("S3c", "Ret", "Val", "9876543210")
+
+    cases = [
+        ("sc_ovh_app_key_eq", _aui_join("OVH_APP_", "KEY=", sec), [sec]),
+        ("ovh_cons_key_q", _aui_join("ovh_cons_", "key='", sec, "'"), [sec]),
+        ("ovh_cons_key_dq", _aui_join("ovh_cons_", 'key="', sec, '"'), [sec]),
+        ("ovh_cons_key_eq", _aui_join("OVH_CONS_", "KEY=", sec), [sec]),
+        ("ovh_app_key_q", _aui_join("ovh_app_", "key='", sec, "'"), [sec]),
+        ("ovh_app_key_json", _aui_join('{"ovh_app_', 'key":"', sec, '"}'), [sec]),
+        ("ovh_cons_key_json", _aui_join('{"ovh_cons_', 'key":"', sec, '"}'), [sec]),
+        ("ovh_x_app", _aui_join("X-Ovh-App: ", sec), [sec]),
+        ("ovh_x_cons", _aui_join("X-Ovh-Cons: ", sec), [sec]),
+        ("enc1_tok_q", _aui_join("https://example.com/?to", "ken%3D", sec), [sec]),
+        ("enc1_tok_bare", _aui_join("to", "ken%3D", sec), [sec]),
+        ("enc1_tok_lower", _aui_join("to", "ken%3d", sec, "%26a=1"), [sec]),
+        ("enc2_tok_q", _aui_join("https://example.com/?to", "ken%253D", sec), [sec]),
+        ("enc2_tok_amp", _aui_join("a=1%2526to", "ken%253D", sec), [sec]),
+        ("enc2_tok_bare", _aui_join("to", "ken%253D", sec), [sec]),
+        ("enc1_bearer", _aui_join("Authori", "zation%3A%20Bea", "rer%20", sec), [sec]),
+        ("enc2_bearer", _aui_join("Authori", "zation%253A%2520Bea", "rer%2520", sec), [sec]),
+        ("enc1_cookie", _aui_join("Coo", "kie%3A%20sid%3D", sec), [sec]),
+        ("enc1_cookie_eq", _aui_join("Coo", "kie%3A%20sid=", sec), [sec]),
+        ("enc2_cookie", _aui_join("Coo", "kie%253A%2520sid%253D", sec), [sec]),
+        ("sc_auth_enc1_bearer_red_sp", _aui_join("Authori", "zation%3A%20Bea", "rer%20", red, " ", sec), [sec]),
+        ("sc_auth_enc1_bearer_red_pct20", _aui_join("Authori", "zation%3A%20Bea", "rer%20", red, "%20", sec), [sec]),
+        ("sc_auth_enc2_bearer_red_sp", _aui_join("Authori", "zation%253A%2520Bea", "rer%2520", red, " ", sec), [sec]),
+        ("slash_only_pw_bare_u_sl", _aui_join("u/", sec, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare_sl_at", _aui_join(sec, "/@example.com/p"), [sec]),
+        ("slash_only_pw_bare_sp_sl", _aui_join(sec, " /@example.com/p"), [sec]),
+        ("slash_only_pw_bare_sl_sp", _aui_join(sec, "/ @example.com/p"), [sec]),
+        ("slash_only_pw_bare_alice_sl", "alice/@db", ["alice"]),
+        ("slash_only_pw_bare_alice_dblsl", _aui_join("alice://", sec, "@db"), ["alice", sec]),
+        ("slash_only_pw_bare_colon1_red", _aui_join("u/", sec, ":", red, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon1_pw", _aui_join("u/", sec, ":pw@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon1_enc1", _aui_join("alice%2F", sec, "%3A", red, "%40db"), [sec]),
+        ("slash_only_pw_bare_colon2_x", _aui_join("u:", sec, "/x@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon2_red", _aui_join("u:", sec, "/", red, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon2_bare", _aui_join("u:", sec, "/@example.com/p"), [sec]),
+        ("https_colon1_red", _aui_join("https://alice/", sec, ":", red, "@example.com/p"), [sec]),
+        ("https_colon2_x", _aui_join("https://alice:", sec, "/x@example.com/p"), [sec]),
+        ("bare_u_col_sp_at", "u: @example.com/p", ["u:"]),
+        ("der_b64_sec1", _aui_join("MHc", "CAQEE", "I", "A" * 60), [_aui_join("MHc", "CAQEE")]),
+        ("der_b64_ed25519", _aui_join("MC4", "CAQAw", "B" * 55), [_aui_join("MC4", "CAQAw")]),
+        ("at_slash_bare_uri", _aui_join("@", sec, "/example.com/p"), [sec]),
+        ("at_slash_bare_pct_uri", _aui_join("%40", sec, "%2Fexample.com/p"), [sec]),
+        ("at_slash_bare_u", _aui_join("u@", sec, "/example.com/p"), [sec]),
+        ("at_slash_bare_u_pct", _aui_join("u%40", sec, "%2Fexample.com/p"), [sec]),
+        ("at_slash_bare_xy", _aui_join("x@", sec, "/y"), [sec]),
+        ("teams_webhook", _aui_join("https://org.webhook.off", "ice.com/webhookb2/aaa@bbb/IncomingWebhook/ccc/", sec), [sec]),
+        ("teams_webhook_outlook", _aui_join("https://outlook.off", "ice.com/webhook/aaa@bbb/IncomingWebhook/ccc/", sec), [sec]),
+        ("telegram_bot", _aui_join("https://api.tele", "gram.org/bot123456789:", "AA", "B" * 33, "/sendMessage"), ["123456789", "B" * 33]),
+        ("telegram_bot_bare", _aui_join("bot123456789:", "AA", "B" * 33), ["123456789", "B" * 33]),
+        ("aws4_sig", _aui_join("Authori", "zation: AWS4-HMAC-SHA256 Credential=AKIA1234/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=", sec), [sec, "AKIA1234"]),
+        ("cli_bearer_dbl_slash_red_red", _aui_join("cu", "rl -H 'Authori", "zation: Bea", "rer //", red, " ", red, " ", sec, "'"), [sec]),
+        ("digest_hdr", _aui_join("Authori", "zation: Di", "gest user", 'name="alice", response="', sec, '"'), [sec]),
+        ("digest_standalone", _aui_join("Di", "gest user", 'name="alice", nonce="n1", response="', sec, '"'), [sec, "n1"]),
+        ("crlf_hdr", _aui_join("Authori", "zation: Bea", "rer ", sec, "\r\nX-Ok: 1"), [sec]),
+        ("crlf_hdr_enc1", _aui_join("Authori", "zation%3A%20Bea", "rer%20", sec, "%0d%0aX-Ok%3A%201"), [sec]),
+    ]
+    for name, inp, forbidden in cases:
+        once = aui.sanitize_diagnostic(inp, max_len=None)
+        twice = aui.sanitize_diagnostic(once, max_len=None)
+        for bad in forbidden:
+            assert bad not in once, f"{name} leaked {bad!r}: {once!r}"
+        assert twice == once, f"{name} not idempotent: {once!r} != {twice!r}"
+
+    for safe in (
+        "https://example.com/@alice/guide?page=2",
+        "https://example.com/docs/alice@example.com",
+        "contact: alice@example.com",
+        "alice@example.com/guide",
+        "packages/@scope/pkg",
+        "git@github.com:org/repo.git",
+        _aui_join("Di", "gest ", red, " X-Ok: 1"),
+        _aui_join("Authori", "zation: Bea", "rer ", red, " X-Ok: 1"),
+        _aui_join("Authori", "zation%3A%20Bea", "rer%20", red, "%20X-Ok%3A%201"),
+        _aui_join("cli --to", "ken=", red, " ok"),
+    ):
+        assert aui.sanitize_diagnostic(safe, max_len=None) == safe
+
+    for name, raw, expected in (
+        ("tc_dq", _aui_join("cu", 'rl -u "alice:', sec, '"'), f'curl -u "{red}"'),
+        ("tc_sq", _aui_join("cu", "rl -u 'alice:", sec, "'"), f"curl -u '{red}'"),
+    ):
+        once = aui.sanitize_diagnostic(raw, max_len=None)
+        assert once == expected, f"{name}: {once!r} != {expected!r}"
+        assert aui.sanitize_diagnostic(once, max_len=None) == expected
+
+
+def test_aui_sanitize_diagnostic_wave2_redos_fork_guarded():
+    import os
+    import re
+    import select
+    import signal
+    import time
+
+    try:
+        import re._parser as re_parser
+    except ImportError:
+        import sre_parse as re_parser
+
+    def has_nested_q(nodes, under_q=False):
+        hits = []
+        for op, av in nodes:
+            op_name = str(op)
+            if op_name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+                lo, hi, sub = av
+                is_unbounded = hi == re_parser.MAXREPEAT or hi > 1
+                if under_q and is_unbounded and (hi == re_parser.MAXREPEAT or hi > 2):
+                    hits.append((op_name, lo, hi))
+                hits.extend(has_nested_q(sub, under_q=under_q or is_unbounded))
+            elif op_name == "SUBPATTERN":
+                hits.extend(has_nested_q(av[3], under_q=under_q))
+            elif op_name == "BRANCH":
+                for branch in av[1]:
+                    hits.extend(has_nested_q(branch, under_q=under_q))
+        return hits
+
+    nested = []
+    for attr in sorted(dir(aui)):
+        obj = getattr(aui, attr)
+        if isinstance(obj, re.Pattern) and has_nested_q(re_parser.parse(obj.pattern)):
+            nested.append(attr)
+    assert not nested, f"nested quantifiers remain in: {nested}"
+
+    def run_fork_timed(payload: str, timeout: float = 1.0) -> tuple[float, str]:
+        r_fd, w_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(r_fd)
+            t0 = time.perf_counter()
+            out = aui.sanitize_diagnostic(payload, max_len=None)
+            dt = time.perf_counter() - t0
+            os.write(w_fd, f"{dt:.6f}|{out[:120]}".encode("utf-8", "replace"))
+            os.close(w_fd)
+            os._exit(0)
+        os.close(w_fd)
+        deadline = time.monotonic() + timeout
+        chunks = []
+        try:
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    raise AssertionError(f"ReDoS timeout ({timeout}s) for payload len={len(payload)}")
+                rd, _, _ = select.select([r_fd], [], [], rem)
+                if rd:
+                    chunk = os.read(r_fd, 4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+        finally:
+            os.close(r_fd)
+        os.waitpid(pid, 0)
+        dt_s, out = b"".join(chunks).decode("utf-8", "replace").split("|", 1)
+        return float(dt_s), out
+
+    red = "[REDACTED]"
+    sec = _aui_join("S3c", "Ret", "Val", "9876543210")
+    redos_cases = [
+        ("aws4_auth_1000", _aui_join("Authori", "zation: AWS4-HMAC-SHA256 ") + "a" * 1000 + "'"),
+        ("aws4_auth_50k", _aui_join("Authori", "zation: AWS4-HMAC-SHA256 ") + "a" * 50000 + "'"),
+        ("auth_bearer_red_50", _aui_join("Authori", "zation: Bea", "rer ") + ("//" + red + " ") * 50 + "'"),
+        ("cli_bearer_dbl_slash_red_red_50", _aui_join("cu", "rl -H 'Authori", "zation: Bea", "rer ") + ("//" + red + " ") * 50 + sec + "'"),
+        ("digest_hdr_50k", _aui_join("Authori", "zation: Di", "gest ") + 'username="alice", ' * 2700 + _aui_join('response="', sec, '"')),
+        ("digest_standalone_50k", _aui_join("Di", "gest ") + 'username="alice", ' * 2700 + _aui_join('response="', sec, '"')),
+    ]
+    if hasattr(os, "fork"):
+        for label, payload in redos_cases:
+            dt, out = run_fork_timed(payload)
+            assert dt < 0.05, f"{label} took {dt:.4f}s (expected <0.05s)"
+            assert sec not in out, f"{label} leaked secret"
+    else:
+        for label, payload in redos_cases:
+            out = aui.sanitize_diagnostic(payload, max_len=None)
+            assert sec not in out, f"{label} leaked secret"
