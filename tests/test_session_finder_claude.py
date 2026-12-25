@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import statistics
 import sys
 import time
 from unittest.mock import patch
@@ -361,6 +360,12 @@ def test_sanitize_diagnostic_secrets_and_idempotence(claude):
     hex16 = hex32[:16]
     b64der = base64.b64encode(b"\x30\x82\x02\x00" + b"Q" * 70).decode()
     b64der_ec = base64.b64encode(b"\x30\x81\x99" + b"R" * 70).decode()
+    b64der_ed25519 = base64.b64encode(
+        b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20" + b"S" * 32
+    ).decode()
+    b64der_ed25519_long = base64.b64encode(
+        b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20" + b"S" * 60
+    ).decode()
     probes = [
         # trail_cli (7+)
         (_join("cmd --to", "ken ", sec), sec),
@@ -406,10 +411,15 @@ def test_sanitize_diagnostic_secrets_and_idempotence(claude):
         # PEM closed & unclosed
         (_join("-----BEG", "IN RSA PRIVATE KEY-----\n", "MIIE", "FAKEBODY\n", "-----E", "ND RSA PRIVATE KEY----- ok"), "FAKEBODY"),
         (_join("-----BEG", "IN OPENSSH PRIVATE KEY-----\n", "b3BlbnNzaC", "FAKEBODY"), "FAKEBODY"),
-        # DER PKCS#8 (>=80)
+        # DER PKCS#8 (>=80 and Ed25519 MC4CAQAw >=64)
         (b64der, b64der[:30]),
         (b64der_ec, b64der_ec[:30]),
         (_join("key=", b64der), b64der[:30]),
+        (b64der_ed25519, b64der_ed25519[:20]),
+        (b64der_ed25519_long, b64der_ed25519_long[:20]),
+        (_join("key=", b64der_ed25519), b64der_ed25519[:20]),
+        (_join("MC4", "CAQAw", "Q\\/R" * 19), _join("MC4", "CAQAw")),
+        (b64der_ed25519.replace("+", "%2B").replace("/", "%2F").replace("=", "%3D"), b64der_ed25519[:20]),
         # URIs
         (_join("https://user:p%40ss%2F", sec, "@example.com/path"), sec),
         (_join("user:p%2F", sec, "@/var/run/app.sock"), sec),
@@ -501,13 +511,32 @@ def test_sanitize_diagnostic_secrets_and_idempotence(claude):
 def test_sanitize_diagnostic_linear_time_and_scaling(claude):
     san = claude.sanitize_diagnostic
 
-    def median_time(payload: str) -> float:
+    def best_time(payload: str) -> float:
         samples = []
         for _ in range(3):
             t0 = time.perf_counter()
             san(payload)
             samples.append(time.perf_counter() - t0)
-        return statistics.median(samples)
+        return min(samples)
+
+    # Verify 4x linear scaling ratio stays well below quadratic (16x) before
+    # running the heavy 100k burst loop.
+    for unit in (
+        "a:b@",
+        "a%20",
+        _join("pass", "word=abc123 "),
+        "--token ",
+        "https%253A%252F%252F",
+        "https://a@ ",
+        '\\"to' + 'ken\\":\\"',
+        "=//[REDACTED] ",
+        "https://[REDACTED] a ",
+    ):
+        small = unit * 1_000
+        large = small * 4
+        t_small = max(best_time(small), 1e-4)
+        t_large = best_time(large)
+        assert t_large / t_small < 8.0
 
     adversarial_100k = [
         "a" * 100_000,
@@ -531,28 +560,21 @@ def test_sanitize_diagnostic_linear_time_and_scaling(claude):
         "https://" + "a@" * 25_000,
         '{\\"a\\":\\"b\\"}' * 4_166,
         "//a=" * 12_500 + "[REDACTED]",
+        "=//" * 16_666 + "[REDACTED]",
+        "=//[REDACTED] " * 3_571,
+        "url=//[REDACTED] [REDACTED] " * 1_850,
+        "[REDACTED] " * 4_545,
+        "https://[REDACTED] " * 2_631,
+        "https://[REDACTED] a " * 2_380 + "@example.com",
+        "M" * 100_000,
+        "MC4" * 33_333,
+        _join("MC4", "CAQAw") * 12_500,
         "a@/" * 16_666,
         "token=[REDACTED] " * 2_900,
         "curl -u " * 12_500,
     ]
     for payload in adversarial_100k:
-        assert median_time(payload) < 0.30
-
-    # Verify 4x linear scaling ratio stays well below quadratic (16x).
-    for unit in (
-        "a:b@",
-        "a%20",
-        _join("pass", "word=abc123 "),
-        "--token ",
-        "https%253A%252F%252F",
-        "https://a@ ",
-        '\\"to' + 'ken\\":\\"',
-    ):
-        small = unit * 1_000
-        large = small * 4
-        t_small = max(median_time(small), 1e-4)
-        t_large = median_time(large)
-        assert t_large / t_small < 8.0
+        assert best_time(payload) < 0.30
 
 
 def test_sanitize_diagnostic_smuggling_json_esc_prose_and_delims(claude):
@@ -575,10 +597,41 @@ def test_sanitize_diagnostic_smuggling_json_esc_prose_and_delims(claude):
         _join("https://[REDACTED]/", sec, "%40example.com/p"),
         _join("https://[REDACTED]%40", sec, "/p"),
         _join("https://[REDACTED]%252f", sec, "%2540example.com/p"),
+        _join("https://[REDACTED] ", sec, "@example.com/p"),
+        _join("https://[REDACTED] ", sec, " @example.com/p"),
+        _join("https://[REDACTED]", sec, " @example.com/p"),
+        _join("https://[REDACTED]/", sec, " @example.com/p"),
+        _join("https://[REDACTED]:", sec, " @example.com/p"),
+        _join("https://[REDACTED] ", sec, " [REDACTED]@example.com/p"),
+        _join("https://[REDACTED] ", sec, " %40example.com/p"),
+        _join("https://[REDACTED] ", sec, " %2540example.com/p"),
+        _join("https://[REDACTED] ", sec, " @/", sec, "/p"),
+        _join("https://user:[REDACTED] ", sec, "@example.com/p"),
+        _join("//[REDACTED] ", sec, "@example.com/p"),
+        _join("//[REDACTED]", sec, " @example.com/p"),
+        _join("[REDACTED]", sec, " @example.com/p"),
+        _join("[REDACTED] ", sec, "@example.com/p"),
+        _join("[REDACTED] ", sec, " @example.com/p"),
+        _join("to", "ken=[REDACTED] https://[REDACTED] ", sec, "@example.com/p"),
+        _join("https://[REDACTED] [REDACTED] ", sec),
+        _join("https://[REDACTED] [REDACTED] ", sec, "@example.com/p"),
+        _join("https://[REDACTED] ", sec, "@example.com/@alice/post"),
         _join("to", "ken=//[REDACTED] [REDACTED] ", sec),
         _join("to", "ken=[REDACTED]//[REDACTED] ", sec),
         _join("to", "ken=[REDACTED] [REDACTED] ", sec),
+        _join("to", "ken=[REDACTED] a=//[REDACTED] [REDACTED] ", sec),
         _join("//= [REDACTED] ", sec, "@example.com/p"),
+        _join("=//[REDACTED] [REDACTED] ", sec),
+        _join("url=//[REDACTED] [REDACTED] ", sec),
+        _join("x=//[REDACTED] [REDACTED] ", sec),
+        _join("https://a/b=//[REDACTED] [REDACTED] ", sec),
+        _join("https://example.com/p?q=//[REDACTED] [REDACTED] ", sec),
+        _join("url=//[REDACTED] ", sec),
+        _join("url=//[REDACTED] [REDACTED] ", sec, "@example.com/p"),
+        _join("url=//[REDACTED] [REDACTED] ", sec, " @example.com/p"),
+        _join("url=//[REDACTED] [REDACTED] ", sec, ","),
+        _join("url= //[REDACTED] [REDACTED] ", sec),
+        _join("url=// [REDACTED] [REDACTED] ", sec),
         _join("https://x=[REDACTED] ", sec, "@example.com/p"),
         _join("https://x=//[REDACTED] [REDACTED] ", sec, "@example.com/p"),
         _join("/", sec, "@example.com/p"),
@@ -643,10 +696,14 @@ def test_sanitize_diagnostic_smuggling_json_esc_prose_and_delims(claude):
     assert crlf == "ok Authorization: Bearer [REDACTED] X-Ok: 1"
     assert san(crlf) == crlf
 
-    # //= [REDACTED]@host collapses once and stays idempotent.
+    # //= [REDACTED]@host and =//[REDACTED] [REDACTED] collapse once and stay idempotent.
     dseq = san("//= [REDACTED]@example.com/p")
     assert dseq == "//[REDACTED]@example.com/p"
     assert san(dseq) == dseq
+    assert san(_join("=//[REDACTED] [REDACTED] ", sec)) == "=//[REDACTED]"
+    assert san(_join("to", "ken=//[REDACTED] [REDACTED] ", sec)) == "token=[REDACTED]"
+    assert san(_join("https://[REDACTED] ", sec, " @example.com/p")) == "https://[REDACTED]@example.com/p"
+    assert san(_join("https://[REDACTED] ", sec, "@example.com/@alice/post")) == "https://[REDACTED]@example.com/@alice/post"
 
     # Additional benign preservation samples.
     preserved = [
@@ -655,6 +712,12 @@ def test_sanitize_diagnostic_smuggling_json_esc_prose_and_delims(claude):
         "http://[REDACTED]@example.com/p",
         "https://[REDACTED]@example.com/@alice/post",
         "https://[REDACTED]@db.internal:5432/app",
+        "https://[REDACTED] see alice@example.com",
+        "https://[REDACTED] example.com/@alice/post",
+        "https://[REDACTED] failed; contact alice@example.com",
+        "https://[REDACTED] GET /api/v1",
+        "url=//[REDACTED] expired",
+        "url=//[REDACTED] --verbose",
         "token=[REDACTED] expired",
         "token=[REDACTED] see https://example.com/docs",
         "the password is required",
