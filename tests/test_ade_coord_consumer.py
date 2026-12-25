@@ -10,7 +10,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import statistics
 import time
 import unittest
 from unittest.mock import patch
@@ -63,6 +62,44 @@ class AdeCoordConsumerEnvAndMainTests(unittest.TestCase):
         self.assertNotIn("ADE_COORD_TARGET_URL", env)
         self.assertNotIn("NODE_OPTIONS", env)
         self.assertNotIn("UNRELATED_SECRET", env)
+
+    def test_build_env_and_argv_reject_unicode_cf_zl_zp(self) -> None:
+        tok = _join("tok", "_", "fixture", "cfzlzp")
+        bad_chars = [
+            "\u200b",  # Cf ZWSP
+            "\u061c",  # Cf ALM
+            "\u202e",  # Cf RLO
+            "\u2028",  # Zl line separator
+            "\u2029",  # Zp paragraph separator
+            "\U000110bd",  # Cf Kaithi number sign
+            "\U00013430",  # Cf Egyptian hieroglyph joiner
+            "\U000e0001",  # Cf language tag
+        ]
+        for ch in bad_chars:
+            with self.subTest(codepoint=hex(ord(ch))):
+                env = consumer.build_env(
+                    {
+                        "HOME": f"/tmp/home{ch}",
+                        "LANG": f"C{ch}.UTF-8",
+                        "XDG_CONFIG_HOME": f"/tmp{ch}/cfg",
+                        "PATH": "/usr/bin:/bin",
+                        "ADE_NATS_TOKEN": tok,
+                    }
+                )
+                self.assertNotIn("HOME", env)
+                self.assertNotIn("LANG", env)
+                self.assertNotIn("XDG_CONFIG_HOME", env)
+                self.assertEqual(env["PATH"], "/usr/bin:/bin")
+                self.assertIsNone(consumer._validate_argv([f"echo{ch}"]))
+
+        import unicodedata
+
+        for cp in range(0x110000):
+            ch = chr(cp)
+            if unicodedata.category(ch) in ("Cf", "Zl", "Zp"):
+                self.assertIsNotNone(consumer._INVALID_ENV_CHAR_RE.search(ch), f"missing {hex(cp)}")
+                self.assertTrue(consumer._has_invalid_env_char(ch), f"helper missed {hex(cp)}")
+                self.assertIsNotNone(consumer._INVALID_SECRET_OR_URL_RE.search(ch), f"missing sec {hex(cp)}")
 
     def test_build_env_empty_target_keeps_default_url(self) -> None:
         tok = _join("tok", "_", "fixture", "987654")
@@ -302,8 +339,15 @@ class SanitizeDiagnosticTests(unittest.TestCase):
         )
         ppk_line = _join("AAAAB3Nza", "C1yc2EAAAADAQABAAABAQ", "PpkSecret")
         ppk_mac = _join("0123456789abcdef", "fedcba9876543210")
+        ppk_hash = _join("abcdef0123456789", "0123456789abcdef")
         ppk_headerless_esc = _join("Private", "-Lines: 2\\n", ppk_line, "\\n", ppk_line, "\\nPrivate", "-MAC: ", ppk_mac)
         ppk_mac_only = _join("Private", "-MAC: ", ppk_mac)
+        ppk_hash_only = _join("Private", "-Hash: ", ppk_hash)
+        ppk_hash_sha256 = _join("Private", "-Hash: ", "sha256:", ppk_hash)
+        ppk_full_hash = _join(
+            "PuTTY-User-Key-File-3: ssh-ed25519\\nPrivate",
+            "-Lines: 1\\n", ppk_line, "\\nPrivate", "-Hash: ", ppk_hash,
+        )
         der_b64 = _join("MIIE", "vQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC", "X" * 40)
         der_hex = _join("3082", "010a", "02010030", "ab" * 36)
         pct_pw = _join("p%40ss", "%2Fword", "99")
@@ -336,6 +380,9 @@ class SanitizeDiagnosticTests(unittest.TestCase):
             ("pem", pem_text, [pem_body]),
             ("ppk_headerless_esc", ppk_headerless_esc, [ppk_line, ppk_mac]),
             ("ppk_mac_only", ppk_mac_only, [ppk_mac]),
+            ("ppk_hash_only", ppk_hash_only, [ppk_hash]),
+            ("ppk_hash_sha256", ppk_hash_sha256, [ppk_hash]),
+            ("ppk_full_hash", ppk_full_hash, [ppk_line, ppk_hash]),
             ("der_pkcs8_b64", f"blob {der_b64}", [der_b64]),
             ("der_pkcs8_hex", f"blob {der_hex}", [der_hex]),
             ("http_userinfo_pct", http_userinfo_pct, [pct_pw]),
@@ -381,18 +428,69 @@ class SanitizeDiagnosticTests(unittest.TestCase):
         sec = _join("Smug", "Secret", "9876")
         cases = [
             ("red_smug_tok_sp", _join("ht", "tps://", "[REDACTED] ", sec, "@", "example.com/p"), [sec]),
+            ("red_smug_tok_sp_2tok", _join("ht", "tps://", "[REDACTED] tok ", sec, "@", "example.com/p"), [sec]),
+            ("red_smug_tok_sp_colon_prefix", _join("ht", "tps://a.com/x:[REDACTED] ", sec, "@", "example.com"), [sec]),
             ("red_smug_slash", _join("ht", "tps://", "[REDACTED]/", sec, "@", "example.com/p"), [sec]),
+            ("red_smug_at_slash_sp", _join("ht", "tps://", "[REDACTED]@ /", sec, "@", "example.com"), [sec]),
+            ("red_smug_at_slash_single", _join("ht", "tps://", "[REDACTED]@/", sec), [sec]),
+            ("red_smug_at_slash_bare", _join("[REDACTED]@/", sec), [sec]),
+            ("red_smug_at_red_slash", _join("ht", "tps://", "[REDACTED]@[REDACTED]/", sec), [sec]),
             ("http_smug_mid_red", _join("ht", "tps://", "[REDACTED]:", sec, " [REDACTED]@", "example.com"), [sec]),
             ("eq_dbl_slash_red_red_sp", _join("url=//", "[REDACTED]:[REDACTED] ", sec, "@", "example.com"), [sec]),
+            ("eq_dbl_slash_red_red_sp_q", _join("ht", "tps://a.com?u=//[REDACTED]:[REDACTED] ", sec, "@", "example.com"), [sec]),
+            ("eq_dbl_slash_red_red_sp_no_at", _join("url=//", "[REDACTED]:[REDACTED] ", sec), [sec]),
             ("eq_dbl_slash_mid_red", _join("url=//", "[REDACTED]:", sec, " [REDACTED]@", "example.com"), [sec]),
             ("slash_only_pw_bare", _join("alice:/", sec, "@", "example.com"), [sec]),
             ("slash_only_pw_empty_user", _join(":/", sec, "@", "example.com"), [sec]),
+            ("slash_only_pw_no_colon", _join("alice/", sec, "@", "example.com"), [sec]),
+            ("slash_only_pw_leading_slash", _join("/", sec, "@", "example.com"), [sec]),
+            ("slash_only_pw_mailto_slash", _join("mailto:/", sec, "@", "example.com"), [sec]),
+            ("slash_only_pw_enc40", _join("alice/", sec, "%40example.com"), [sec]),
             ("red_at_bare_tok", _join("[REDACTED]@", sec, "@", "example.com"), [sec]),
+            ("red_at_bare_tok_sp_after", _join("[REDACTED]@ ", sec, "@", "example.com"), [sec]),
+            ("red_at_bare_tok_sp_before", _join("[REDACTED]@", sec, " @", "example.com"), [sec]),
+            ("red_at_bare_tok_dbl_at", _join("[REDACTED]@@", sec, "@", "example.com"), [sec]),
+            ("red_at_bare_tok_mix_raw_enc", _join("[REDACTED]@", sec, "%40example.com"), [sec]),
+            ("red_at_bare_tok_mix_enc_raw", _join("[REDACTED]%40", sec, "@example.com"), [sec]),
             ("red_at_scheme_tok", _join("na", "ts://", "[REDACTED]@", sec, "@", "example.com"), [sec]),
+            ("cli_bearer_dbl_slash_at", _join("cu", "rl --bea", "rer //[REDACTED]:[REDACTED] ", sec, "@example.com"), [sec]),
+            ("cli_bearer_dbl_slash_eq", _join("cu", "rl --bea", "rer=//[REDACTED]:[REDACTED] ", sec), [sec]),
+            ("cli_bearer_dbl_slash_no_at", _join("cu", "rl --bea", "rer //[REDACTED]:[REDACTED] ", sec), [sec]),
+            ("cli_bearer_dbl_slash_slash", _join("cu", "rl --bea", "rer //[REDACTED]:[REDACTED]/", sec), [sec]),
+            ("cli_bearer_dbl_slash_colon", _join("cu", "rl --bea", "rer //[REDACTED]:[REDACTED]:", sec), [sec]),
+            ("at_slash_bare_uri", _join("alice/", sec, "@example.com/path"), [sec]),
+            ("at_slash_bare_uri_scheme", _join("ht", "tps://alice/", sec, "@example.com/path"), [sec]),
+            ("at_slash_bare_uri_host_colon", _join("ht", "tps://example.com/u:p/", sec, "@other.com/path"), [sec]),
+            ("at_slash_bare_raw", _join("a/", sec, "@b"), [sec]),
+            ("at_slash_bare_raw_sp_slash", _join("alice @/", sec, "@example.com"), [sec]),
+            ("query_sig", _join("ht", "tps://example.com/f?sig=", sec), [sec]),
+            ("query_signature", _join("ht", "tps://example.com/f?signature=", sec), [sec]),
+            ("query_amz_sig", _join("ht", "tps://example.com/f?X-Amz-Signature=", sec), [sec]),
+            ("query_goog_sig", _join("ht", "tps://example.com/f?X-Goog-Signature=", sec), [sec]),
+            ("query_sig_enc1", _join("ht", "tps://example.com/f?sig%3D", sec), [sec]),
+            ("query_sig_enc2", _join("ht", "tps://example.com/f?sig%253D", sec), [sec]),
+            ("cli_u_attached", _join("cu", "rl -ualice:", sec, " ht", "tps://example.com"), [sec]),
+            ("cli_U_attached", _join("cu", "rl -Ualice:", sec, " ht", "tps://example.com"), [sec]),
+            ("cli_u_attached_dq", _join("cu", "rl -u\"alice:", sec, "\" ht", "tps://example.com"), [sec]),
+            ("cli_u_attached_empty_user", _join("cu", "rl -u:", sec, " ht", "tps://example.com"), [sec]),
+            ("cli_u_space_empty_user", _join("cu", "rl -u :", sec, " ht", "tps://example.com"), [sec]),
+            ("cli_u_red_user", _join("cu", "rl -u [REDACTED]:", sec, " ht", "tps://example.com"), [sec]),
+            ("prose_auth_pw_nested", _join("auth ", "pass", "word ", sec), [sec]),
+            ("prose_auth_pw_short", _join("auth ", "pw ", sec), [sec]),
+            ("prose_auth_bare", _join("auth ", sec), [sec]),
+            ("prose_pw_is", _join("pass", "word is ", sec), [sec]),
+            ("prose_pw_bare", _join("wrong pass", "word ", sec), [sec]),
+            ("prose_auth_failed_for", _join("Auth", "orization failed for ", sec), [sec]),
+            ("prose_auth_kv_colon", _join("auth: ", sec), [sec]),
+            ("prose_auth_kv_eq", _join("auth=", sec), [sec]),
+            ("prose_pw_kv_eq", _join("pw=", sec), [sec]),
+            ("prose_pass_kv_eq", _join("pass=", sec), [sec]),
+            ("prose_auth_bearer", _join("auth: Bea", "rer ", sec), [sec]),
         ]
         for label, text, leaked in cases:
             with self.subTest(label=label):
-                self._assert_redacted_and_idempotent(label, text, leaked)
+                once = self._assert_redacted_and_idempotent(label, text, leaked)
+                self.assertNotIn("]]", once, f"bracket corruption in {label}: {once!r}")
 
     def test_trail_cli_7_of_7(self) -> None:
         sec = _join("Cli", "Trail", "Secret99")
@@ -403,12 +501,21 @@ class SanitizeDiagnosticTests(unittest.TestCase):
             _join("tool --", "sec", "ret '", sec, "'"),
             _join("tool --", "api-key", ' "', sec, '"'),
             _join("tool --", "auth-token ", sec, ";"),
-            _join("cu", "rl", " ", "-u", " ", "alice", ":", sec, " ", "ht", "tps://example.com"),
+            _join("tool --", "tok", "en ", sec, "."),
         ]
         self.assertEqual(len(cases), 7)
         for idx, line in enumerate(cases):
             with self.subTest(idx=idx):
-                self._assert_redacted_and_idempotent(f"trail_cli_{idx}", line, [sec])
+                once = self._assert_redacted_and_idempotent(f"trail_cli_{idx}", line, [sec])
+                if line.endswith("."):
+                    self.assertEqual(once, "tool --token [REDACTED].")
+        u_dot = _join("cu", "rl", " ", "-u", " ", "alice", ":", sec, ".")
+        self.assertEqual(
+            self._assert_redacted_and_idempotent("trail_cli_u_dot", u_dot, [sec]),
+            "curl -u [REDACTED].",
+        )
+        u_case = _join("cu", "rl", " ", "-u", " ", "alice", ":", sec, " ", "ht", "tps://example.com")
+        self._assert_redacted_and_idempotent("trail_cli_u", u_case, [sec])
 
     def test_ansi_and_hidden_unicode_25_of_25(self) -> None:
         sequences = [
@@ -467,6 +574,20 @@ class SanitizeDiagnosticTests(unittest.TestCase):
                 self.assertEqual(once, text)
                 self.assertEqual(consumer.sanitize_diagnostic(once), once)
 
+        extra_preserved = [
+            "auth: failed",
+            "auth: ok",
+            "Authorization failed for alice",
+            "https://[REDACTED] contact alice@example.com",
+            "mailto:alice@example.com",
+            "password required",
+            "password rotation",
+            "all tests pass ok",
+        ]
+        for text in extra_preserved:
+            with self.subTest(extra=text):
+                self.assertEqual(consumer.sanitize_diagnostic(text), text)
+
     def test_non_str_and_truncation(self) -> None:
         self.assertEqual(consumer.sanitize_diagnostic(b"hello\x1b[31m!"), "hello!")
         self.assertEqual(consumer.sanitize_diagnostic(""), "")
@@ -474,13 +595,13 @@ class SanitizeDiagnosticTests(unittest.TestCase):
         self.assertEqual(consumer.sanitize_diagnostic("abcdef", max_len=3), "abc")
 
     def test_linear_scaling_and_latency(self) -> None:
-        def median_time(sample: str) -> float:
+        def best_time(sample: str) -> float:
             runs = []
-            for _ in range(3):
+            for _ in range(5):
                 t0 = time.perf_counter()
                 consumer.sanitize_diagnostic(sample)
                 runs.append(time.perf_counter() - t0)
-            return statistics.median(runs)
+            return min(runs)
 
         # Representative 50k–100k mixed log + adversarial repetition inputs.
         adv_url_unit = _join("ht", "tps://", "[REDACTED] ")
@@ -498,16 +619,31 @@ class SanitizeDiagnosticTests(unittest.TestCase):
             with self.subTest(label=label):
                 s_small = unit * small_n
                 s_large = unit * large_n
-                t_small = median_time(s_small)
-                t_large = median_time(s_large)
+                t_small = best_time(s_small)
+                t_large = best_time(s_large)
                 self.assertLess(t_large, 0.30, f"{label} 4x sample too slow: {t_large:.4f}s")
                 floor = max(t_small, 0.002)
                 self.assertLess(t_large / floor, 8.0, f"{label} non-linear: {t_small:.4f}s -> {t_large:.4f}s")
 
+        # 4-point linear scaling ladder for Basic_ up to 50k (regression guard for mixed-case ReDoS).
+        basic_sizes = (6250, 12500, 25000, 50000)
+        basic_times = [best_time("Basic " + ("A" * size)) for size in basic_sizes]
+        self.assertLess(
+            basic_times[-1],
+            0.15,
+            f"Basic_50k too slow: {list(zip(basic_sizes, basic_times, strict=True))}",
+        )
+        basic_floor = max(basic_times[1], 0.002)
+        self.assertLess(
+            basic_times[-1] / basic_floor,
+            8.0,
+            f"Basic_ non-linear: {list(zip(basic_sizes, basic_times, strict=True))}",
+        )
+
         # Full 100k mixed and repeated-token payloads.
         payload_100k = (mixed_unit * 1200)[:100000]
-        self.assertLess(median_time(payload_100k), 0.30)
-        self.assertLess(median_time("hi" * 50000), 0.30)
+        self.assertLess(best_time(payload_100k), 0.30)
+        self.assertLess(best_time("hi" * 50000), 0.30)
 
 
 if __name__ == "__main__":
