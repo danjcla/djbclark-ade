@@ -198,9 +198,10 @@ _CLI_U_COLON_RE = re.compile(
     r"|[^\s\"'<>]*:[^\s\"'<>]*)"
 )
 _CURL_CMD_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])curl(?=[ \t])")
-_CURL_U_VAL_RE = re.compile(
-    r'(?:(?:\[+REDACTED\]+[ \t]+)+)?(?!-|https?://)("(?:\\[^\n]|[^"\\\n])*"|\'(?:\\[^\n]|[^\'\\\n])*\'|\[+REDACTED\]+|[^\s"\'<>]+)'
+_CURL_SINGLE_U_VAL_RE = re.compile(
+    r'(?!-|https?://)("(?:\\[^\n]|[^"\\\n])*"|\'(?:\\[^\n]|[^\'\\\n])*\'|\[+REDACTED\]+|[^\s"\'<>]+)'
 )
+_CURL_REDACTED_TOK_RE = re.compile(r"^\[+REDACTED\]+$")
 
 _DIGEST_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(Digest)([ \t]+)(?:\[+REDACTED\]+[ \t]*,?[ \t]+)*"
@@ -208,13 +209,28 @@ _DIGEST_RE = re.compile(
 )
 _AWS4_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(AWS4-HMAC-SHA256)([ \t]+)(?:\[+REDACTED\]+[ \t]*,?[ \t]+)*"
-    r"(?:(?:Credential|SignedHeaders|Signature)=[^\s,\"';\n\]\)}]+(?:[ \t]*,[ \t]*|(?=$|[\s\"';\n\]\)}])))+"
+    r"(?:(?:Credential|SignedHeaders|Signature)=[^\s,\"';\n\]\)}]+(?:[ \t]*,[ \t]*|(?=$|[\s,\"';\n\]\)}])))+"
 )
 _AUTH_SCHEME_SMUGGLED_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(bearer|basic|token)([ \t]+)(?:\[+REDACTED\]+[ \t]*(?://?[ \t]*)?)+(\(?)([^\s\"'<>;,\]}\[()]+)(\)?)"
 )
 _AUTH_SCHEME_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(bearer|basic|token)([ \t]+)(?!\[REDACTED\](?=$|[\s\"'<>;,\]}]))([^\s\"'<>;,\]}]+)"
+)
+_ENC_HDR_START_RE = re.compile(rf"(?i)({_SECRET_HEADER_NAMES})(%253[Aa]|%3[Aa])")
+_AUTH_SCHEME_ENC1_RE = re.compile(
+    r"(?i)(^|[^A-Za-z0-9_-]|%(?:2[02367]|3[BbDdFf]|0[AaDd]|25(?:2[02367]|3[BbDdFf]|0[AaDd])))"
+    r"(bearer|basic|token)((?:%20)+)"
+    r"(?:(?:\[+|(?:%5[Bb])+)REDACTED(?:\]+|(?:%5[Dd])+)(?:%20)+)?"
+    r"(?!\[REDACTED\](?=$|[\s\"'<>;,\]}\)]|%(?:20|26|3[Bb]|23|3[Ff]|22|27|0[AaDd]|25(?:20|26|3[Bb]|23|3[Ff]|22|27|0[AaDd]))))"
+    r"((?:(?!%(?:20|26|3[Bb]|23|3[Ff]|22|27|0[AaDd]|25(?:20|26|3[Bb]|23|3[Ff]|22|27|0[AaDd])))[^\s\"'<>;,\]}\)])+)"
+)
+_AUTH_SCHEME_ENC2_RE = re.compile(
+    r"(?i)(^|[^A-Za-z0-9_-]|%(?:2[02367]|3[BbDdFf]|0[AaDd]|25(?:2[02367]|3[BbDdFf]|0[AaDd])))"
+    r"(bearer|basic|token)((?:%2520)+)"
+    r"(?:(?:\[+|(?:%255[Bb])+)REDACTED(?:\]+|(?:%255[Dd])+)(?:%2520)+)?"
+    r"(?!\[REDACTED\](?=$|[\s\"'<>;,\]}\)]|%(?:25(?:20|26|3[Bb]|23|3[Ff]|22|27|0[AaDd])|20|26|3[Bb]|23|3[Ff]|22|27|0[AaDd])))"
+    r"((?:(?!%(?:25(?:20|26|3[Bb]|23|3[Ff]|22|27|0[AaDd])|20|26|3[Bb]|23|3[Ff]|22|27|0[AaDd]))[^\s\"'<>;,\]}\)])+)"
 )
 _AUTH_PROSE_STOPWORDS = frozenset({
     "is", "was", "were", "are", "be", "been", "being", "do", "does", "did",
@@ -312,6 +328,7 @@ _IS_SECRET_KEY_RE = re.compile(
 _HAS_HDR_WORD_RE = re.compile(r"authorization|cookie|key|-token|secret|ovh")
 _HAS_NOCOLON_WORD_RE = re.compile(r"(?:key|token|application|consumer|signature)[ \t]")
 _HAS_AUTH_SCHEME_RE = re.compile(r"(?:bearer|basic|token)[ \t]")
+_HAS_AUTH_SCHEME_ENC_RE = re.compile(r"(?:bearer|basic|token)%(?:20|2520)")
 _HAS_PARAM_WORD_RE = re.compile(r"secret|token|key|pass|pwd|auth|cred|session|sig|bearer|ovh")
 _HAS_NESTED_KEY_RE = re.compile(
     r"url|uri|redirect|callback|return|dest|continue|location|target|href|next|goto|link|ref|src"
@@ -1188,6 +1205,142 @@ def _is_valid_bare_host(tok: str) -> bool:
     return "." in host_part and bool(_BARE_HOST_RE.fullmatch(host_part))
 
 
+def _bare_seg_allows_colon(
+    text: str,
+    low_text: str,
+    limit: int,
+    pos: int,
+    seg: list[int],
+    stop_before: frozenset[str],
+    has_pct: bool,
+) -> int:
+    """Return start index of a bare `user:pass/tail@` segment before `limit`, or -1 (strictly O(N))."""
+    if seg[0] < pos:
+        seg[0] = pos
+        seg[1] = pos
+        seg[2] = -1
+        seg[3] = -1
+        seg[4] = -1
+        seg[5] = 0
+        seg[6] = 0
+    i, word_start, colon_pos, colon_end, first_slash, colon_count, bad = seg
+    while i < limit:
+        ch = text[i]
+        if ch in stop_before:
+            i += 1
+            word_start = i
+            colon_pos = -1
+            colon_end = -1
+            first_slash = -1
+            colon_count = 0
+            bad = 0
+            continue
+        if has_pct and ch == "%":
+            low5 = low_text[i:i + 5]
+            if low5.startswith(("%20", "%3f", "%23", "%26", "%3b", "%3d")):
+                i += 3
+                word_start = i
+                colon_pos = -1
+                colon_end = -1
+                first_slash = -1
+                colon_count = 0
+                bad = 0
+                continue
+            if low5 in ("%2520", "%253f", "%2523", "%2526", "%253b", "%253d"):
+                i += 5
+                word_start = i
+                colon_pos = -1
+                colon_end = -1
+                first_slash = -1
+                colon_count = 0
+                bad = 0
+                continue
+            if low_text.startswith("%3a%2f%2f", i):
+                bad = 1
+                i += 9
+                continue
+            if low_text.startswith("%253a%252f%252f", i):
+                bad = 1
+                i += 15
+                continue
+            c_step = 3 if low5.startswith("%3a") else (5 if low5 == "%253a" else 0)
+            if c_step:
+                if colon_count == 0:
+                    colon_pos = i
+                    colon_end = i + c_step
+                colon_count += 1
+                i += c_step
+                continue
+            s_step = 3 if low5.startswith("%2f") else (5 if low5 == "%252f" else 0)
+            if s_step:
+                if colon_count == 0:
+                    word_start = i + s_step
+                elif first_slash < 0:
+                    if (
+                        colon_count == 1
+                        and _is_valid_bare_host(text[word_start:colon_pos])
+                        and text[colon_end:i].isdigit()
+                    ):
+                        word_start = i + s_step
+                        colon_pos = -1
+                        colon_end = -1
+                        first_slash = -1
+                        colon_count = 0
+                    else:
+                        first_slash = i
+                i += s_step
+                continue
+        if ch == ":":
+            if text.startswith("://", i):
+                bad = 1
+                i += 3
+                continue
+            if colon_count == 0:
+                colon_pos = i
+                colon_end = i + 1
+            colon_count += 1
+            i += 1
+            continue
+        if ch == "/":
+            if colon_count == 0:
+                word_start = i + 1
+            elif first_slash < 0:
+                if (
+                    colon_count == 1
+                    and _is_valid_bare_host(text[word_start:colon_pos])
+                    and text[colon_end:i].isdigit()
+                ):
+                    word_start = i + 1
+                    colon_pos = -1
+                    colon_end = -1
+                    first_slash = -1
+                    colon_count = 0
+                else:
+                    first_slash = i
+            i += 1
+            continue
+        i += 1
+    seg[0] = i
+    seg[1] = word_start
+    seg[2] = colon_pos
+    seg[3] = colon_end
+    seg[4] = first_slash
+    seg[5] = colon_count
+    seg[6] = bad
+    if bad or colon_count == 0:
+        return -1
+    if colon_count == 1:
+        if low_text[word_start:colon_pos] == "mailto":
+            return -1
+        if (
+            first_slash < 0
+            and _is_valid_bare_host(text[word_start:colon_pos])
+            and text[colon_end:limit].isdigit()
+        ):
+            return -1
+    return word_start
+
+
 def _redact_bare_userinfo(text: str) -> str:
     has_pct = "%" in text
     if not has_pct:
@@ -1223,6 +1376,7 @@ def _redact_bare_userinfo(text: str) -> str:
     n = len(text)
     stop_before = _BARE_STOP_BEFORE_AT
     stop_chars = _PLAIN_AUTH_STOP_CHARS
+    seg = [0, 0, -1, -1, -1, 0, 0]
     out: list[str] = []
     pos = 0
     if not has_pct:
@@ -1290,6 +1444,10 @@ def _redact_bare_userinfo(text: str) -> str:
                         left = k
                         saw_smug_slash = True
                         continue
+                    colon_start = _bare_seg_allows_colon(text, low_text, k, pos, seg, stop_before, False)
+                    if colon_start >= 0:
+                        left = colon_start
+                        break
                     break
                 left -= 1
             last_at = at_pos
@@ -1434,6 +1592,10 @@ def _redact_bare_userinfo(text: str) -> str:
                     left = k
                     saw_smug_slash = True
                     continue
+                colon_start = _bare_seg_allows_colon(text, low_text, k, pos, seg, stop_before, True)
+                if colon_start >= 0:
+                    left = colon_start
+                    break
                 break
             if has_pct:
                 sl_len = _match_encoded_slash_before(low_text, left, pos)
@@ -1468,6 +1630,10 @@ def _redact_bare_userinfo(text: str) -> str:
                         left = k
                         saw_smug_slash = True
                         continue
+                    colon_start = _bare_seg_allows_colon(text, low_text, k, pos, seg, stop_before, True)
+                    if colon_start >= 0:
+                        left = colon_start
+                        break
                     break
                 if (
                     (left - 3 >= pos and low_text[left - 3:left] in ("%3f", "%23", "%26", "%3b", "%20"))
@@ -1567,6 +1733,61 @@ def _redact_bare_userinfo(text: str) -> str:
     return "".join(out)
 
 
+def _update_delim_bal(text: str, start: int, end: int, bals: list[int]) -> None:
+    b, p, c = bals
+    for idx in range(start, end):
+        ch = text[idx]
+        if ch == "[":
+            b += 1
+        elif ch == "]":
+            if b > 0:
+                b -= 1
+        elif ch == "(":
+            p += 1
+        elif ch == ")":
+            if p > 0:
+                p -= 1
+        elif ch == "{":
+            c += 1
+        elif ch == "}":
+            if c > 0:
+                c -= 1
+    bals[0] = b
+    bals[1] = p
+    bals[2] = c
+
+
+def _strip_cli_u_trail(val: str, bals: list[int]) -> tuple[str, str]:
+    """Strip trailing `,;.` and balanced closing `)]}` from an unquoted CLI `-u` value."""
+    b_rem, p_rem, c_rem = bals
+    diff_b = (val.count("]") - val.count("[")) if (b_rem > 0 and "]" in val) else 0
+    diff_p = (val.count(")") - val.count("(")) if (p_rem > 0 and ")" in val) else 0
+    diff_c = (val.count("}") - val.count("{")) if (c_rem > 0 and "}" in val) else 0
+    end = len(val)
+    while end > 1:
+        ch = val[end - 1]
+        if ch in ",;.":
+            end -= 1
+            continue
+        if ch == "]" and b_rem > 0 and diff_b > 0:
+            end -= 1
+            b_rem -= 1
+            diff_b -= 1
+            continue
+        if ch == ")" and p_rem > 0 and diff_p > 0:
+            end -= 1
+            p_rem -= 1
+            diff_p -= 1
+            continue
+        if ch == "}" and c_rem > 0 and diff_c > 0:
+            end -= 1
+            c_rem -= 1
+            diff_c -= 1
+            continue
+        break
+    return val[:end], val[end:]
+
+
 def _redact_curl_u_flags(text: str) -> str:
     if "-u" not in text and "-U" not in text:
         return text
@@ -1590,11 +1811,23 @@ def _redact_curl_u_flags(text: str) -> str:
         ):
             tail = line[m.end():]
             if "REDACTED" not in tail:
-                def _simple_u_repl(sm: re.Match[str]) -> str:
+                s_bals = [0, 0, 0]
+                s_bal_pos = 0
+
+                def _simple_u_repl(
+                    sm: re.Match[str],
+                    _line: str = line,
+                    _base: int = m.end(),
+                    _bals: list[int] = s_bals,
+                ) -> str:
+                    nonlocal s_bal_pos
                     head = sm.group(1)
+                    val_abs = _base + sm.start() + len(head)
                     val = sm.group(0)[len(head):]
-                    stripped = val.rstrip(",;.")
-                    trail = val[len(stripped):] if (stripped and len(stripped) < len(val)) else ""
+                    if s_bal_pos < val_abs:
+                        _update_delim_bal(_line, s_bal_pos, val_abs, _bals)
+                        s_bal_pos = val_abs
+                    _stripped, trail = _strip_cli_u_trail(val, _bals)
                     return f"{head}[REDACTED]{trail}"
 
                 new_tail = _CURL_SIMPLE_U_RE.sub(_simple_u_repl, tail)
@@ -1608,7 +1841,7 @@ def _redact_curl_u_flags(text: str) -> str:
         n = len(line)
         line_changed = False
         bal_pos = 0
-        bal = 0
+        bals = [0, 0, 0]
         while i < n:
             # Skip whitespace.
             while i < n and (line[i] == " " or line[i] == "\t"):
@@ -1648,26 +1881,44 @@ def _redact_curl_u_flags(text: str) -> str:
                 while k < n and (line[k] == " " or line[k] == "\t"):
                     k += 1
                 if k < n and line[k] != "-" and not line.startswith(("http://", "https://"), k):
-                    vm = _CURL_U_VAL_RE.match(line, k)
-                    if vm:
+                    if bal_pos < k:
+                        _update_delim_bal(line, bal_pos, k, bals)
+                        bal_pos = k
+                    cur = k
+                    raw_val = ""
+                    val_end = k
+                    matched = False
+                    while cur < n:
+                        vm = _CURL_SINGLE_U_VAL_RE.match(line, cur)
+                        if not vm:
+                            break
+                        matched = True
                         raw_val = vm.group(1)
                         val_end = vm.end()
                         is_dq = len(raw_val) >= 2 and raw_val[0] == '"' and raw_val[-1] == '"'
                         is_sq = len(raw_val) >= 2 and raw_val[0] == "'" and raw_val[-1] == "'"
-                        if raw_val.startswith("[") and raw_val.endswith("]") and "REDACTED" in raw_val:
-                            bal += line.count("[", bal_pos, k) - line.count("]", bal_pos, k)
-                            bal_pos = k
-                            diff = raw_val.count("]") - raw_val.count("[")
-                            if diff > 0 and bal > 0:
-                                excess = min(diff, bal)
-                                if raw_val.endswith("]" * excess):
-                                    raw_val = raw_val[:-excess]
-                                    val_end -= excess
+                        trail = ""
                         if not is_dq and not is_sq:
-                            stripped = raw_val.rstrip(",;.")
-                            if stripped and len(stripped) < len(raw_val):
-                                val_end -= len(raw_val) - len(stripped)
-                                raw_val = stripped
+                            raw_val, trail = _strip_cli_u_trail(raw_val, bals)
+                            if trail:
+                                val_end -= len(trail)
+                        if not trail and _CURL_REDACTED_TOK_RE.fullmatch(raw_val):
+                            nxt = val_end
+                            while nxt < n and (line[nxt] == " " or line[nxt] == "\t"):
+                                nxt += 1
+                            if (
+                                nxt > val_end
+                                and nxt < n
+                                and line[nxt] != "-"
+                                and not line.startswith(("http://", "https://"), nxt)
+                                and _CURL_SINGLE_U_VAL_RE.match(line, nxt)
+                            ):
+                                cur = nxt
+                                continue
+                        break
+                    if matched:
+                        is_dq = len(raw_val) >= 2 and raw_val[0] == '"' and raw_val[-1] == '"'
+                        is_sq = len(raw_val) >= 2 and raw_val[0] == "'" and raw_val[-1] == "'"
                         if is_dq:
                             repl = '"[REDACTED]"'
                         elif is_sq:
@@ -1701,6 +1952,145 @@ def _auth_scheme_repl(m: re.Match[str]) -> str:
     if val.lower() in _AUTH_PROSE_STOPWORDS:
         return m.group(0)
     return f"{scheme}{sep}[REDACTED]"
+
+
+def _auth_scheme_enc_repl(m: re.Match[str]) -> str:
+    pre, scheme, sep, val = m.group(1), m.group(2), m.group(3), m.group(4)
+    val_low = val.lower()
+    if val_low in _AUTH_PROSE_STOPWORDS or val_low in ("%5bredacted%5d", "%255bredacted%255d"):
+        return m.group(0)
+    return f"{pre}{scheme}{sep}[REDACTED]"
+
+
+def _is_enc_hdr_left_ok(low: str, start: int) -> bool:
+    if start == 0:
+        return True
+    prev = low[start - 1]
+    if not (prev.isalnum() or prev in "_-"):
+        return True
+    if start >= 3 and low[start - 3] == "%" and low[start - 2:start] in (
+        "20", "22", "23", "26", "27", "3b", "3d", "3f", "0a", "0d",
+    ):
+        return True
+    if start >= 5 and low[start - 5:start - 2] == "%25" and low[start - 2:start] in (
+        "20", "22", "23", "26", "27", "3b", "3d", "3f", "0a", "0d",
+    ):
+        return True
+    return False
+
+
+def _redact_encoded_headers(text: str, low: str) -> str:
+    """Redact 1x (`%3A`) and 2x (`%253A`) percent-encoded secret header values in O(N) time."""
+    n = len(text)
+    out: list[str] = []
+    pos = 0
+    bal_pos = 0
+    bals = [0, 0, 0]
+    for m in _ENC_HDR_START_RE.finditer(text):
+        start = m.start()
+        if start < pos or not _is_enc_hdr_left_ok(low, start):
+            continue
+        val_start = m.end()
+        while val_start < n:
+            ch = text[val_start]
+            if ch in " \t+":
+                val_start += 1
+            elif low.startswith("%20", val_start):
+                val_start += 3
+            elif low.startswith("%2520", val_start):
+                val_start += 5
+            else:
+                break
+        if val_start >= n:
+            break
+        q_tok = ""
+        if low.startswith("%2522", val_start):
+            q_tok = "%2522"
+        elif low.startswith("%2527", val_start):
+            q_tok = "%2527"
+        elif low.startswith("%22", val_start):
+            q_tok = "%22"
+        elif low.startswith("%27", val_start):
+            q_tok = "%27"
+        if q_tok:
+            val_start += len(q_tok)
+        is_digest = not q_tok and low.startswith("digest", val_start)
+        scan = val_start
+        close_q_end = 0
+        while scan < n:
+            ch = text[scan]
+            if ch in "\r\n\"'<>&#":
+                break
+            if ch == " " or ch == "\t":
+                if low[val_start:scan] in ("bearer", "basic", "token", "digest"):
+                    while scan < n and text[scan] in " \t":
+                        scan += 1
+                    continue
+                break
+            if ch == "%":
+                l5 = low[scan:scan + 5]
+                if q_tok and low.startswith(q_tok, scan):
+                    close_q_end = scan + len(q_tok)
+                    break
+                if l5.startswith(("%26", "%23", "%3f", "%0a", "%0d")):
+                    break
+                if l5 in ("%2526", "%2523", "%253f", "%250a", "%250d"):
+                    break
+                if not q_tok and not is_digest:
+                    if l5.startswith(("%22", "%27")) or l5 in ("%2522", "%2527"):
+                        break
+            scan += 1
+        if scan == val_start and not close_q_end:
+            continue
+        if not q_tok and not is_digest:
+            if bal_pos < val_start:
+                _update_delim_bal(text, bal_pos, val_start, bals)
+                bal_pos = val_start
+            raw_val = text[val_start:scan]
+            b_rem, p_rem, c_rem = bals
+            diff_b = (raw_val.count("]") - raw_val.count("[")) if (b_rem > 0 and "]" in raw_val) else 0
+            diff_p = (raw_val.count(")") - raw_val.count("(")) if (p_rem > 0 and ")" in raw_val) else 0
+            diff_c = (raw_val.count("}") - raw_val.count("{")) if (c_rem > 0 and "}" in raw_val) else 0
+            while scan > val_start + 1:
+                tc = text[scan - 1]
+                if tc == "]" and b_rem > 0 and diff_b > 0:
+                    scan -= 1
+                    b_rem -= 1
+                    diff_b -= 1
+                    continue
+                if tc == ")" and p_rem > 0 and diff_p > 0:
+                    scan -= 1
+                    p_rem -= 1
+                    diff_p -= 1
+                    continue
+                if tc == "}" and c_rem > 0 and diff_c > 0:
+                    scan -= 1
+                    c_rem -= 1
+                    diff_c -= 1
+                    continue
+                break
+        val = text[val_start:scan]
+        if not q_tok and val in (
+            "[REDACTED]",
+            "%5BREDACTED%5D",
+            "%5bredacted%5d",
+            "%255BREDACTED%255D",
+            "%255bredacted%255d",
+        ):
+            continue
+        if q_tok and close_q_end and val == "[REDACTED]":
+            continue
+        out.append(text[pos:val_start])
+        out.append("[REDACTED]")
+        if close_q_end:
+            out.append(text[scan:close_q_end])
+            pos = close_q_end
+        else:
+            pos = scan
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _redact_json_esc_kv(text: str) -> str:
@@ -1788,7 +2178,7 @@ def _sanitize_single_line_passes(text: str, *, depth: int) -> str:
     has_dquote = '"' in s
     has_squote = "'" in s
 
-    # Headers (colon forms, then no-colon API-key forms).
+    # Headers (colon forms, 1x/2x pct-encoded colon forms, then no-colon API-key forms).
     if has_colon and _HAS_HDR_WORD_RE.search(low_s):
         if has_dquote:
             s = _HDR_DQ_NAME_RE.sub(r'\1[REDACTED]"', s)
@@ -1799,6 +2189,12 @@ def _sanitize_single_line_passes(text: str, *, depth: int) -> str:
         if has_squote:
             s = _HDR_IN_SQ_RE.sub(r"\1[REDACTED]'", s)
         s = _HDR_UNQUOTED_RE.sub(r"\1\2[REDACTED]", s)
+        low_s = s.lower()
+    if "%" in s and ("%3a" in low_s or "%253a" in low_s) and _HAS_HDR_WORD_RE.search(low_s):
+        s_enc_hdr = _redact_encoded_headers(s, low_s)
+        if s_enc_hdr is not s:
+            s = s_enc_hdr
+            low_s = s.lower()
     if _HAS_NOCOLON_WORD_RE.search(low_s):
         if has_dquote:
             s = _NOCOLON_DQ_RE.sub(r'\1[REDACTED]"', s)
@@ -1822,35 +2218,32 @@ def _sanitize_single_line_passes(text: str, *, depth: int) -> str:
         s = _CLI_LONG_FLAG_RE.sub(_cli_long_repl, s)
     if "-u" in s or "-U" in s:
         if has_colon:
-            def _cli_u_repl(m: re.Match[str]) -> str:
-                full = m.group(0)
-                head = m.group(1) if len(m.groups()) == 2 else f"{m.group(1)}{m.group(2)}"
-                val = m.group(len(m.groups()))
-                trail = ""
-                is_quoted = len(val) >= 2 and (
-                    (val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")
-                )
-                if (
-                    not is_quoted
-                    and val
-                    and val[-1] == "]"
-                    and "[" not in val
-                    and s[:m.start()].count("[") > s[:m.start()].count("]")
-                    and full.endswith("]")
-                ):
-                    val = val[:-1]
-                    trail = "]"
-                if not is_quoted and val:
-                    stripped = val.rstrip(",;.")
-                    if stripped and len(stripped) < len(val):
-                        trail = val[len(stripped):] + trail
-                return f"{head}[REDACTED]{trail}"
+            def _make_cli_u_repl(src: str) -> Callable[[re.Match[str]], str]:
+                bals = [0, 0, 0]
+                bal_pos = 0
 
-            s = _CLI_U_ATTACHED_RE.sub(_cli_u_repl, s)
-            s = _CLI_U_COLON_RE.sub(_cli_u_repl, s)
+                def _cli_u_repl(m: re.Match[str]) -> str:
+                    nonlocal bal_pos
+                    head = m.group(1) if len(m.groups()) == 2 else f"{m.group(1)}{m.group(2)}"
+                    val = m.group(len(m.groups()))
+                    val_start = m.start(len(m.groups()))
+                    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                        return f'{head}"[REDACTED]"'
+                    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+                        return f"{head}'[REDACTED]'"
+                    if bal_pos < val_start:
+                        _update_delim_bal(src, bal_pos, val_start, bals)
+                        bal_pos = val_start
+                    _stripped, trail = _strip_cli_u_trail(val, bals)
+                    return f"{head}[REDACTED]{trail}"
+
+                return _cli_u_repl
+
+            s = _CLI_U_ATTACHED_RE.sub(_make_cli_u_repl(s), s)
+            s = _CLI_U_COLON_RE.sub(_make_cli_u_repl(s), s)
         s = _redact_curl_u_flags(s)
 
-    # RFC 7616 Digest, AWS4, and Bearer/Basic/Token (smuggled tails first).
+    # RFC 7616 Digest, AWS4, and Bearer/Basic/Token (raw, smuggled tails, and 1x/2x pct-encoded).
     low_s = s.lower()
     if "digest" in low_s and "=" in s:
         s = _DIGEST_RE.sub(r"\1\2[REDACTED]", s)
@@ -1860,6 +2253,12 @@ def _sanitize_single_line_passes(text: str, *, depth: int) -> str:
         if "redacted" in low_s:
             s = _AUTH_SCHEME_SMUGGLED_RE.sub(_auth_scheme_smuggled_repl, s)
         s = _AUTH_SCHEME_RE.sub(_auth_scheme_repl, s)
+        low_s = s.lower()
+    if "%" in s and _HAS_AUTH_SCHEME_ENC_RE.search(low_s):
+        if "%20" in low_s:
+            s = _AUTH_SCHEME_ENC1_RE.sub(_auth_scheme_enc_repl, s)
+        if "%2520" in low_s:
+            s = _AUTH_SCHEME_ENC2_RE.sub(_auth_scheme_enc_repl, s)
 
     # URI userinfo (raw, 1x, 2x pct-encoded, bare @/, slash-only pw, spaced/slashed [REDACTED] <S>@host) & bare userinfo.
     s = _redact_uri_userinfo(s)

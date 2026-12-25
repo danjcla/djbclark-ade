@@ -1247,6 +1247,47 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         _join("https%253A%252F%252F%255BREDACTED%255D%2540", secret, "%252Fp"),
         _join("https://alice:", secret, "@", secret, "/p"),
         _join("hf", "_", secret, "1234"),
+        # Wave 7: bare user:pass/tail@, 1x/2x pct-encoded headers & auth schemes, curl -u delimiters/quotes
+        _join("u:", secret, "/x@example.com/p"),
+        _join("u:", secret, "/x/y@example.com/p"),
+        _join("err: u:", secret, "/x@example.com/p"),
+        _join("foo/u:", secret, "/x@example.com/p"),
+        _join("u%3A", secret, "%2Fx%40example.com%2Fp"),
+        _join("u%253A", secret, "%252Fx%2540example.com%252Fp"),
+        _join("u:", secret, "%2Fx@example.com/p"),
+        _join("u:", secret, "/x%40example.com/p"),
+        _join("u:", secret, "/[REDACTED]@example.com/p"),
+        _join("example.com:8080/u:", secret, "/x@example.com/p"),
+        _join("Author", "ization%3A%20Be", "arer%20", secret),
+        _join("Author", "ization%3A+Be", "arer+", secret),
+        _join("Author", "ization%3A Be", "arer ", secret),
+        _join("Author", "ization%3ABe", "arer%20", secret),
+        _join("Author", "ization%3A%20Be", "arer%20%5BREDACTED%5D%20", secret),
+        _join("Author", "ization%3A%20Be", "arer%20", secret, "%26ok%3D1"),
+        _join("Author", "ization%3A%20Di", "gest%20username%3D%22m%22%2C%20response%3D%22", secret, "%22"),
+        _join("Author", "ization%253A%2520Be", "arer%2520", secret),
+        _join("Author", "ization%253A%2520Be", "arer%2520", secret, "%2526ok%253D1"),
+        _join("Be", "arer%20", secret),
+        _join("Be", "arer%20%5BREDACTED%5D%20", secret),
+        _join("Be", "arer%2520", secret),
+        _join("Be", "arer%2520%255BREDACTED%255D%2520", secret),
+        _join("Ba", "sic%20", secret),
+        _join("To", "ken%2520", secret),
+        _join("Coo", "kie%3A%20sid%3D", secret),
+        _join("Coo", "kie%3A%20a%3D1%3B%20sid%3D", secret, "%26ok%3D1"),
+        _join("Set-Coo", "kie%3A%20sid%3D", secret, "%3B%20HttpOnly"),
+        _join("Coo", "kie%253A%2520sid%253D", secret),
+        _join("X-Api-K", "ey%3A%20", secret),
+        _join("Author", "ization%3A%20Be", "arer%20", secret, "%0ACoo", "kie%3A%20sid%3D", secret),
+        _join("https://example.com/?url=https%3A%2F%2Fe.example%2F%3Fh%3DAuthor", "ization%253A%2520Be", "arer%2520", secret),
+        _join("(cu", "rl -u alice:", secret, ") ok"),
+        _join("[cu", "rl -u alice:", secret, "] ok"),
+        _join("{cu", "rl -u alice:", secret, "} ok"),
+        _join("cu", 'rl -u "alice:', secret, '" ok'),
+        _join("cu", "rl -u 'alice:", secret, "' ok"),
+        _join("[cu", "rl -u [REDACTED] :", secret, "] ok"),
+        _join("[cu", "rl -u [REDACTED] ", secret, "] ok"),
+        _join("cu", "rl -u [REDACTED] ", secret),
     ]
     der_fragments = (
         "EvgIBADANBgkqhkiG9w0",
@@ -1280,7 +1321,7 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
     ):
         assert gh_cache.sanitize_diagnostic(ansi_in) == ansi_exp
 
-    # Exact Wave 3/5 formatting, trailing CLI delimiter, & bracket-preservation invariants.
+    # Exact Wave 3/5/6/7 formatting, trailing CLI delimiter, & bracket-preservation invariants.
     assert gh_cache.sanitize_diagnostic(_join("https://", "[REDACTED]%2f", secret, "%40example.com/p")) == "https://[REDACTED]%40example.com/p"
     assert gh_cache.sanitize_diagnostic(_join("http://", "alice:", secret, "%2Fx@example.com/p")) == "http://[REDACTED]@example.com/p"
     assert gh_cache.sanitize_diagnostic(_join("https://", "alice:", secret, "%2Fx%40example.com/p")) == "https://[REDACTED]%40example.com/p"
@@ -1309,6 +1350,23 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
     assert gh_cache.sanitize_diagnostic(_join("https%253A%252F%252F%255BREDACTED%255D%2540", secret, "%252Fp")) == "https%253A%252F%252F[REDACTED]%252Fp"
     assert gh_cache.sanitize_diagnostic(_join("https://alice:", secret, "@", secret, "/p")) == "https://[REDACTED]/p"
     assert gh_cache.sanitize_diagnostic(_join("hf", "_", secret, "1234")) == "[REDACTED]"
+    assert gh_cache.sanitize_diagnostic(_join("u:", secret, "/x@example.com/p")) == "[REDACTED]@example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("u%3A", secret, "%2Fx%40example.com%2Fp")) == "[REDACTED]%40example.com%2Fp"
+    assert gh_cache.sanitize_diagnostic(_join("u%253A", secret, "%252Fx%2540example.com%252Fp")) == "[REDACTED]%2540example.com%252Fp"
+    assert gh_cache.sanitize_diagnostic(_join("u:", "12345", "/x@example.com/p")) == "[REDACTED]@example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("Author", "ization%3A%20Be", "arer%20", secret, "%26ok%3D1")) == "Authorization%3A%20[REDACTED]%26ok%3D1"
+    assert gh_cache.sanitize_diagnostic(_join("Author", "ization%253A%2520Be", "arer%2520", secret, "%2526ok%253D1")) == "Authorization%253A%2520[REDACTED]%2526ok%253D1"
+    assert gh_cache.sanitize_diagnostic(_join("Coo", "kie%3A%20a%3D1%3B%20sid%3D", secret, "%26ok%3D1")) == "Cookie%3A%20[REDACTED]%26ok%3D1"
+    assert gh_cache.sanitize_diagnostic(_join("%22Author", "ization%3A%20Be", "arer%20", secret, "%22")) == "%22Authorization%3A%20[REDACTED]%22"
+    assert gh_cache.sanitize_diagnostic(_join("(Author", "ization%3A%20Be", "arer%20", secret, ")")) == "(Authorization%3A%20[REDACTED])"
+    assert gh_cache.sanitize_diagnostic(_join("(cu", "rl ", "-", "u ", "alice", ":", secret, ") ok")) == "(curl -u [REDACTED]) ok"
+    assert gh_cache.sanitize_diagnostic(_join("(cu", "rl ", "-", "u ", secret, ") ok")) == "(curl -u [REDACTED]) ok"
+    assert gh_cache.sanitize_diagnostic(_join("[cu", "rl ", "-", "u ", "alice", ":", secret, "] ok")) == "[curl -u [REDACTED]] ok"
+    assert gh_cache.sanitize_diagnostic(_join("{cu", "rl ", "-", "u ", "alice", ":", secret, "} ok")) == "{curl -u [REDACTED]} ok"
+    assert gh_cache.sanitize_diagnostic(_join("cu", "rl ", "-", 'u "', "alice", ":", secret, '" ok')) == 'curl -u "[REDACTED]" ok'
+    assert gh_cache.sanitize_diagnostic(_join("cu", "rl ", "-", "u '", "alice", ":", secret, "' ok")) == "curl -u '[REDACTED]' ok"
+    assert gh_cache.sanitize_diagnostic(_join("([cu", "rl ", "-", "u ", "alice", ":", secret, ",]) ok")) == "([curl -u [REDACTED],]) ok"
+    assert gh_cache.sanitize_diagnostic("curl -u [REDACTED] https://example.com/ok") == "curl -u [REDACTED] https://example.com/ok"
 
     # Curl URL preservation.
     for curl_sample in (
@@ -1316,6 +1374,8 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         _join("cu", "rl ", "-", "U ", "alice", ":", secret, " https://example.com/ok"),
         _join("cu", "rl ", "-", "u ", "alice :", secret, " https://example.com/ok"),
         _join("cu", "rl ", "-", "U ", "alice: ", secret, " https://example.com/ok"),
+        _join("cu", "rl ", "-", 'u "', "alice", ":", secret, '" https://example.com/ok'),
+        _join("cu", "rl ", "-", "u '", "alice", ":", secret, "' https://example.com/ok"),
         _join("cu", "rl ", "--oauth2-be", "arer ", secret, " https://example.com/ok"),
         _join("cu", "rl ", '-H "Author', "ization: Be", "arer ", secret, '" https://example.com/ok'),
         _join("cu", "rl ", '-H "X-Api-K', "ey: ", secret, '" https://example.com/ok'),
@@ -1350,6 +1410,16 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         "https%253A%252F%252Fexample.com:8443/@alice/post",
         "https%3A%2F%2F[REDACTED]%40example.com%2Fp",
         "[REDACTED]@example.com/a",
+        "example.com:8080/foo@bar",
+        "localhost:8080/a/b@c",
+        "mailto:alice/x@example.com",
+        "mailto%3Aalice%2Fx%40example.com",
+        "Content-Type%3A%20application%2Fjson",
+        "Bearer%20authentication%20failed",
+        "Bearer%20[REDACTED]%20arrived",
+        "Bearer%20%5BREDACTED%5D",
+        "Authorization%3A%20[REDACTED]",
+        "myAuthorization%3A%20foo",
         "hf_download_file_helper",
         "hf_1234567890_foo",
         "file:///etc/passwd",
@@ -1417,6 +1487,13 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         lambda n: "https%3A%2F%2Fa:b" * (n // 17),
         lambda n: "https%3A%2F%2Fa@" * (n // 16),
         lambda n: "https%3A%2F%2F[REDACTED]@x/" * (n // 27),
+        lambda n: "a:b/" * (n // 4) + "@",
+        lambda n: "a%3Ab%2F" * (n // 8) + "%40",
+        lambda n: "Authorization%3A" + "%20" * ((n - 16) // 3),
+        lambda n: "Cookie%3A%20a%3D1%3B%20" * (n // 23),
+        lambda n: "Bearer" + "%20" * ((n - 6) // 3),
+        lambda n: "[curl -u a:b] " * (n // 14),
+        lambda n: "curl -u " + "[REDACTED] " * (n // 11),
     ):
         s50 = probe(50_000)
         s100 = probe(100_000)
