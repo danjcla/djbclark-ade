@@ -339,3 +339,375 @@ def test_ss_assert_declared_uses_exact_set_membership_and_fails_closed(tmp_path:
     assert exc_utf8.value.code == mod.EXIT_PREFLIGHT
     assert exc_utf8.value.__cause__ is None
     assert exc_utf8.value.__context__ is None
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+def test_sanitize_diagnostic_redacts_all_probe_families_and_is_idempotent():
+    mod = _load_template()
+    san = mod.sanitize_diagnostic
+
+    redaction_cases = [
+        # Core provider tokens, JWT, cookies, age keys, PEM, PPK, DER PKCS#8, pct URIs, enc1/enc2, digest.
+        ("openai_sk", _join("err=", "sk-", "proj-", "AbCdEf", "GhIjKl", "MnOpQr", "StUvWx", "1234"), _join("AbCdEf", "GhIjKl", "MnOpQr", "StUvWx", "1234")),
+        ("openai_sk_plain", _join("k ", "sk-", "AbCdEf", "GhIjKl", "MnOpQr", "St1234"), _join("AbCdEf", "GhIjKl", "MnOpQr", "St1234")),
+        ("google_aiza", _join("k=", "AIza", "SyAbCd", "EfGhIj", "KlMnOp", "QrStUv", "WxYz01", "23456"), _join("SyAbCd", "EfGhIj", "KlMnOp", "QrStUv", "WxYz01", "23456")),
+        ("gitlab_pat", _join("tok ", "glpat-", "AbCdEf", "GhIjKl", "MnOp1234"), _join("AbCdEf", "GhIjKl", "MnOp1234")),
+        ("hf_tok", _join("tok ", "hf_", "AbCdEf", "GhIjKl", "MnOpQr", "StUvWx", "1234"), _join("AbCdEf", "GhIjKl", "MnOpQr", "StUvWx", "1234")),
+        ("gh_pat", _join("tok ", "ghp_", "AbCdEf", "GhIjKl", "MnOpQr", "St1234", "56"), _join("AbCdEf", "GhIjKl", "MnOpQr", "St1234", "56")),
+        ("aws_key", _join("key ", "AKIA", "0123", "4567", "89AB", "CDEF"), _join("0123", "4567", "89AB", "CDEF")),
+        ("jwt", _join("j=", "eyJhbG", "ciOiJI", "UzI1NiJ9", ".", "eyJzdW", "IiOiIx", "MjM0NTYifQ", ".", "SflKxw", "RJSMeK", "KF2QT4", "fwpMeJ", "f36POk6y"), _join("eyJzdW", "IiOiIx", "MjM0NTYifQ")),
+        ("cookie_hdr", _join("Cookie", ": ", "sid=synth", "eticVAL999", "; pref=dark"), _join("synth", "eticVAL999")),
+        ("set_cookie_hdr", _join("Set-Cookie", ": ", "session=SYN", "TH987; HttpOnly"), _join("SYN", "TH987")),
+        ("age_secret_upper", _join("AGE-", "SECRET-", "KEY-", "1QPZRY", "9X8GF2", "TVDW0S", "3JN54K", "HCE"), _join("1QPZRY", "9X8GF2", "TVDW0S", "3JN54K", "HCE")),
+        ("age_secret_lower", _join("age-", "secret-", "key-", "1qpzry", "9x8gf2", "tvdw0s", "3jn54"), _join("1qpzry", "9x8gf2", "tvdw0s", "3jn54")),
+        ("age_secret_20", _join("Age-", "Secret-", "Key-", "ABCDE", "FGHIJ", "KLMNO", "PQRST"), _join("ABCDE", "FGHIJ", "KLMNO", "PQRST")),
+        ("pem", _join("-----BEGIN ", "OPENSSH ", "PRIVATE KEY", "-----\n", "AAAASEC", "RET99\n", "-----END ", "OPENSSH ", "PRIVATE KEY", "-----"), _join("AAAASEC", "RET99")),
+        ("ppk_full", _join("PuTTY-User-Key-File-", "3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\n", "AAAAPPK", "SEC\n", "Private-", "MAC: ", "01234567", "89abcdef", "01234567", "89abcdef"), _join("AAAAPPK", "SEC")),
+        ("ppk_headerless_esc", _join("Private-", "Lines: 2\\n", "AAAAPPK", "ESC1\\nBBBPPK", "ESC2\\n", "Private-", "MAC: ", "deadbeef", "01234567", "89abcdef"), _join("AAAAPPK", "ESC1")),
+        ("ppk_headerless_esc_nomac", _join('"Private-', 'Lines: 1\\n', "AAAAPPK", "ESCNO", '\\n"'), _join("AAAAPPK", "ESCNO")),
+        ("ppk_mac_only", _join("Private-", "MAC: ", "deadbeef", "01234567", "89abcdef", "01234567", "89abcdef"), _join("deadbeef", "01234567", "89abcdef")),
+        ("der_pkcs8_rsa", _join("MII", "EvgIBA", "DANBgk", "qhkiG9", "w0BAQE", "FAASCBK", "A" * 50), _join("EvgIBA", "DANBgk", "qhkiG")),
+        ("der_pkcs8_ec", _join("MIG", "HAgEAM", "BMGByq", "GSM49A", "gEGCCq", "GSM49AwEH", "B" * 50), _join("HAgEAM", "BMGByq", "GSM49")),
+        ("der_pkcs8_80", _join("MII", "Q" * 77), "Q" * 40),
+        ("der_pkcs8_ed25519", _join("MC4CAQ", "AwBQYD", "2VwBCI", "EI", "C" * 44), _join("2VwBCI", "EI")),
+        ("http_userinfo_pct1", _join("https://", "alice%3A", "MyPctSec", "@example.com/p"), "MyPctSec"),
+        ("http_userinfo_pct2", _join("https://", "alice:", "p%40MyPctSec2", "@example.com/p"), "MyPctSec2"),
+        ("http_userinfo_pct3", _join("https://", "alice%3A", "MyPctSec3", "%40example.com/p"), "MyPctSec3"),
+        ("http_userinfo_pct4", _join("https%3A%2F%2F", "alice%3A", "MyPctSec4", "%40example.com%2Fp"), "MyPctSec4"),
+        ("http_userinfo_pct_slash_host", _join("https://", "a.b%2F", "MyPctSec5", "@example.com/p"), "MyPctSec5"),
+        ("at_slash_bare_pct_uri1", _join("https://", "bare%2F", "SlashPctTok1", "@example.com/p"), "SlashPctTok1"),
+        ("at_slash_bare_pct_uri2", _join("https://", "bare%2F", "SlashPctTok2", "%40example.com/p"), "SlashPctTok2"),
+        ("at_slash_bare_pct_uri3", _join("https://", "bare/part%20", "SlashPctTok3", "@example.com/p"), "SlashPctTok3"),
+        ("enc1_tok", _join("access_", "token", "%3D", "EncOne", "Secret123", "%26ok%3D1"), _join("EncOne", "Secret123")),
+        ("enc1_bearer", _join("Bearer", "%20", "EncBearer", "Tok123"), _join("EncBearer", "Tok123")),
+        ("enc1_cookie", _join("Cookie", "%3A%20", "sid%3D", "EncCook123"), "EncCook123"),
+        ("enc2_tok", _join("pass", "word", "%253D", "EncTwo", "Secret456", "%2526ok%253D1"), _join("EncTwo", "Secret456")),
+        ("enc2_bearer", _join("Bearer", "%2520", "EncTwo", "Bearer456"), _join("EncTwo", "Bearer456")),
+        ("enc2_auth", _join("Author", "ization", "%253A%2520", "Basic%2520", "ZHVtbX", "k6c2Vj"), _join("ZHVtbX", "k6c2Vj")),
+        ("enc_u003d", _join("tok", "en", "\\u003d", "EscUnicode", "Tok99"), _join("EscUnicode", "Tok99")),
+        ("digest_hdr", _join("Author", "ization", ": ", 'Digest username="alice", realm="r", nonce="n1", response="', "deadbeef", "DIGEST99", '"'), _join("deadbeef", "DIGEST99")),
+        ("digest_bare", _join("Digest ", 'username="alice", nonce="n2", response="', "cafeBABE", '99"'), _join("cafeBABE", "99")),
+        ("basic_hdr", _join("Author", "ization", ": ", "Basic ", "YWxpY2", "U6c2Vj", "cmV0"), _join("YWxpY2", "U6c2Vj", "cmV0")),
+        ("basic_bare", _join("Basic ", "YWxpY2", "U6c2Vj", "cmV0"), _join("YWxpY2", "U6c2Vj", "cmV0")),
+        ("auth_hdr_quoted", _join('-H "Author', "ization", ": ", "Bearer ", "QAuth", "Tok99", '" --verbose'), _join("QAuth", "Tok99")),
+        # Webhooks (Discord 1-22 digits, Slack standard/short/gov, Teams, Telegram).
+        ("discord_full", _join("https://discord.com/api/v10/webhooks/", "123456", "789012", "345678", "/", "AbCdEf", "Gh_Tok123"), _join("AbCdEf", "Gh_Tok123")),
+        ("discord_short_id", _join("https://discord.com/api/webhooks/", "42", "/", "DiscShort", "Tok9"), _join("DiscShort", "Tok9")),
+        ("discord_22_id", _join("https://canary.discordapp.com/api/webhooks/", "123456", "789012", "345678", "9012", "/", "Disc22", "Tok9"), _join("Disc22", "Tok9")),
+        ("discord_pct", _join("https://discord.com%2Fapi%2Fwebhooks%2F", "999", "%2F", "DiscPct", "Tok9"), _join("DiscPct", "Tok9")),
+        ("slack_std", _join("https://hooks.slack.com/services/", "T00001/", "B00002/", "AbCdEf", "123456"), _join("AbCdEf", "123456")),
+        ("slack_short", _join("https://hooks.slack.com/services/", "T1/", "B2/", "x9y8"), "x9y8"),
+        ("slack_gov", _join("https://hooks.slack-gov.com/services/", "T01/", "B02/", "GovTok", "77"), _join("GovTok", "77")),
+        ("slack_noscheme", _join("hooks.slack.com/services/", "T11/", "B22/", "NoScheme", "Tok"), _join("NoScheme", "Tok")),
+        ("teams", _join("https://contoso.webhook.office.com/webhookb2/", "aaa-bbb/", "IncomingWebhook/", "TeamsTok", "99"), _join("TeamsTok", "99")),
+        ("telegram", _join("https://api.telegram.org/bot", "12345678", ":AA", "BbCcDd", "EeFfGg", "HhIiJj", "KkLlMm", "NnOo"), _join("BbCcDd", "EeFfGg", "HhIiJj", "KkLlMm", "NnOo")),
+        # OVH env/JSON/escaped-JSON/headers/CLI.
+        ("ovh_env_ck", _join("OVH_CON", "SUMER_KEY", "=", "ovhCK_", "SYNTH_999"), _join("ovhCK_", "SYNTH_999")),
+        ("ovh_env_as", _join("OVH_APP", "LICATION_SECRET", "=", "ovhAS_", "SYNTH_888"), _join("ovhAS_", "SYNTH_888")),
+        ("ovh_env_ak", _join("OVH_APP", "LICATION_KEY", "=", "ovhAK_", "SYNTH_777"), _join("ovhAK_", "SYNTH_777")),
+        ("ovh_json_ck", _join('{"', "consumer", "Key", '": "', "ovhJson", "CK_666", '"}'), _join("ovhJson", "CK_666")),
+        ("ovh_esc_json_ck", _join('{\\"', "consumer", "Key", '\\":\\"', "ovhEsc", "CK_555", '\\"}'), _join("ovhEsc", "CK_555")),
+        ("ovh_json_as", _join('{"', "application", "Secret", '": "', "ovhJson", "AS_444", '"}'), _join("ovhJson", "AS_444")),
+        ("ovh_hdr", _join("X-Ovh-", "Consumer", ": ", "ovhHdr", "CK_333"), _join("ovhHdr", "CK_333")),
+        ("ovh_hdr_sig", _join("X-Ovh-", "Signature", ": ", "$1$dead", "beefSIG222"), _join("dead", "beefSIG222")),
+        ("ovh_cli", _join("tool --", "consumer", "-key ", "ovhCli", "CK_111"), _join("ovhCli", "CK_111")),
+        # Extra smuggling cases.
+        ("red_smug_tok_sp_1", _join("https://", "[REDACTED]", " ", "SMUG_TOK_SP_1", "@example.com/p"), "SMUG_TOK_SP_1"),
+        ("red_smug_tok_sp_2", _join("https://", "[REDACTED]:[REDACTED]", " ", "SMUG_TOK_SP_2", "@example.com/p"), "SMUG_TOK_SP_2"),
+        ("red_smug_tok_sp_3", _join("https://user:", "[REDACTED]", " ", "SMUG_TOK_SP_3", "@example.com/p"), "SMUG_TOK_SP_3"),
+        ("red_smug_tok_sp_4", _join("Bearer ", "[REDACTED]", "SMUG_TOK_SP_4"), "SMUG_TOK_SP_4"),
+        ("red_smug_slash_1", _join("https://", "[REDACTED]/", "SMUG_SLASH_1", "@example.com/p"), "SMUG_SLASH_1"),
+        ("red_smug_slash_2", _join("https://user:", "[REDACTED]/", "SMUG_SLASH_2", "@example.com/p"), "SMUG_SLASH_2"),
+        ("red_smug_slash_3", _join("https://", "[REDACTED]:a/", "SMUG_SLASH_3", "@example.com/p"), "SMUG_SLASH_3"),
+        ("eq_dbl_slash_red_red_sp_1", _join("url=//", "[REDACTED]:[REDACTED]", " ", "EQ_DBL_SEC_1", "@host.example/p"), "EQ_DBL_SEC_1"),
+        ("eq_dbl_slash_red_red_sp_2", _join("url=//", "[REDACTED] [REDACTED]", " ", "EQ_DBL_SEC_2", "@host.example/p"), "EQ_DBL_SEC_2"),
+        ("eq_dbl_slash_red_red_sp_3", _join("url=//", "[REDACTED]:[REDACTED]", " ", "EQ_DBL_SEC_3"), "EQ_DBL_SEC_3"),
+        ("eq_dbl_slash_red_red_sp_4", _join("url=//", "[REDACTED] [REDACTED]", " ", "EQ_DBL_SEC_4"), "EQ_DBL_SEC_4"),
+        ("slash_only_pw_bare_1", _join("https://user:/", "SLASH_PW_1", "@example.com/p"), "SLASH_PW_1"),
+        ("slash_only_pw_bare_2", _join("https://:/", "SLASH_PW_2", "@example.com/p"), "SLASH_PW_2"),
+        ("slash_only_pw_bare_3", _join("https:///", "SLASH_PW_3", "@example.com/p"), "SLASH_PW_3"),
+        ("slash_only_pw_bare_4", _join("https://bare/", "SLASH_PW_4", "@example.com/p"), "SLASH_PW_4"),
+        ("red_at_bare_tok_1", _join("https://", "[REDACTED]", "@", "RED_AT_TOK_1", "@example.com/p"), "RED_AT_TOK_1"),
+        ("red_at_bare_tok_2", _join("https://", "[REDACTED]:[REDACTED]", "@", "RED_AT_TOK_2", "@example.com/p"), "RED_AT_TOK_2"),
+        ("red_at_bare_tok_3", _join("://", "[REDACTED]", "@", "RED_AT_TOK_3", "@example.com/p"), "RED_AT_TOK_3"),
+        ("red_at_bare_tok_4", _join("https://", "[REDACTED]", "@bare/", "RED_AT_TOK_4", "@example.com/p"), "RED_AT_TOK_4"),
+        # 7 trail_cli cases.
+        ("cli_token", _join("tool --", "token", " ", "CLI_TOK_1"), "CLI_TOK_1"),
+        ("cli_token_eq", _join("tool --", "token", "=", "CLI_TOK_2"), "CLI_TOK_2"),
+        ("cli_password", _join("tool --", "password", " ", '"CLI PASS 3"'), "CLI PASS 3"),
+        ("cli_api_key", _join("tool --", "api-key", " ", "CLI_KEY_4"), "CLI_KEY_4"),
+        ("cli_secret_argv", _join("['tool', '--", "secret", "', '", "CLI_SEC_5", "']"), "CLI_SEC_5"),
+        ("cli_curl_u", _join("curl -u ", "alice:CLI_PASS_6", " https://example.com"), "CLI_PASS_6"),
+        ("cli_client_secret", _join("tool --", "client-secret", " ", "CLI_CS_7", " --dry-run"), "CLI_CS_7"),
+    ]
+    for name, raw, forbidden in redaction_cases:
+        out = san(raw)
+        assert forbidden not in out, f"{name}: leaked {forbidden!r} in {out!r}"
+        assert san(out) == out, f"{name}: not idempotent: {out!r} -> {san(out)!r}"
+
+    # 25 ANSI / control / invisible / bidi / ISO-2022 / lone-surrogate cases.
+    ansi_cases = [
+        ("sgr_color", "\x1b[31merr\x1b[0m", "\x1b"),
+        ("sgr_truecolor", "\x1b[38;2;255;0;128mhi\x1b[0m", "\x1b"),
+        ("cursor_move", "\x1b[2J\x1b[Hok", "\x1b"),
+        ("dec_private", "\x1b[?25lhide\x1b[?25h", "\x1b"),
+        ("bracket_paste", "\x1b[200~x\x1b[201~", "\x1b"),
+        ("c1_csi", "\x9b31mred\x9b0m", "\x9b"),
+        ("osc_bel", "\x1b]0;spoof\x07ok", "spoof"),
+        ("osc_st", "\x1b]0;spoof\x1b\\ok", "spoof"),
+        ("osc_8", "\x1b]8;;https://evil.example\x1b\\link\x1b]8;;\x1b\\", "evil.example"),
+        ("c1_osc", "\x9d0;spoof\x9cok", "spoof"),
+        ("dcs", "\x1bP+q436f\x1b\\ok", "436f"),
+        ("sos", "\x1bXhidden\x1b\\ok", "hidden"),
+        ("pm", "\x1b^priv\x1b\\ok", "priv"),
+        ("apc", "\x1b_Gf=32;AAA\x1b\\ok", "Gf=32"),
+        ("iso2022_jp", "\x1b$B$3$s\x1b(Bok", "\x1b"),
+        ("iso2022_utf8", "\x1b%Gok\x1b%@", "\x1b"),
+        ("iso2022_sosi", "a\x0eb\x0fc", "\x0e"),
+        ("zwsp", "a\u200bb", "\u200b"),
+        ("zwj", "a\u200db", "\u200d"),
+        ("bidi_alm", "a\u061cb", "\u061c"),
+        ("bidi_rlo", "a\u202eb", "\u202e"),
+        ("bidi_isolate", "a\u2066b\u2069", "\u2066"),
+        ("bom_tag", "\ufeffa\U000e0041b", "\ufeff"),
+        ("lone_surrogate", "a\ud800b\udfffc", "\ud800"),
+        ("c0_c1_ls", "a\x00b\x07c\x08d\x7fe\x85f\u2028g\u2029h", "\x85"),
+    ]
+    assert len(ansi_cases) == 25
+    for name, raw, forbidden in ansi_cases:
+        out = san(raw)
+        assert forbidden not in out, f"{name}: {forbidden!r} survived in {out!r}"
+        assert san(out) == out, f"{name}: not idempotent"
+
+    # ZWSP / ANSI smuggling inside a token must still be redacted.
+    smuggled = _join("tok ", "gh", "\u200b", "p_", "\x1b[31m", "AbCdEfGhIjKlMnOpQrSt123456")
+    assert "AbCdEfGhIjKlMnOpQrSt123456" not in san(smuggled)
+
+    # 9 preservation cases.
+    pres_cases = [
+        ("prose_bearer", "Use a Bearer token in the Authorization header"),
+        ("prose_tok", "token expired, please re-authenticate"),
+        ("token_ttl", "token_ttl=3600"),
+        ("git_push_u", "git push -u origin main"),
+        ("clean_url", "https://example.com/api/v1/status?page=2&limit=10"),
+        ("email_path", "https://example.com/users/alice@example.com"),
+        ("url_then_email", "See https://example.com or email alice@example.com"),
+        ("token_file_flag", "tool --token-file /tmp/tok.txt --dry-run"),
+        ("verdict", "VERDICT: operator-script-template: ok (mode=dry-run, sha8=deadbeef)"),
+    ]
+    assert len(pres_cases) == 9
+    for name, expected in pres_cases:
+        assert san(expected) == expected, f"{name}: altered unexpectedly"
+        assert san(san(expected)) == expected
+
+    # DER PKCS#8 boundary: length 79 stays unredacted, length 80 is redacted.
+    assert san(_join("MII", "Q" * 76)) == _join("MII", "Q" * 76)
+    assert san(_join("MII", "Q" * 77)) == "[REDACTED]"
+
+    # max_len truncation, bytes input, and non-str coercion.
+    assert san(b"ok\x1b[0m", max_len=None) == "ok"
+    assert san("abcdefghij", max_len=6) == "abc..."
+    assert san(42) == "42"
+
+
+def test_sanitize_diagnostic_linear_scaling_and_latency():
+    import statistics
+    import time
+
+    mod = _load_template()
+    san = mod.sanitize_diagnostic
+    unit = "ok step=1 mode=dry-run status=200 sha8=deadbeef https://example.com/a/b\n"
+
+    def median_time(size: int) -> float:
+        payload = (unit * ((size // len(unit)) + 1))[:size]
+        samples = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            san(payload)
+            samples.append(time.perf_counter() - t0)
+        return statistics.median(samples)
+
+    t25 = median_time(25_000)
+    t100 = median_time(100_000)
+    assert t100 < 0.30, f"100k median too slow: {t100:.4f}s"
+    ratio = t100 / max(t25, 1e-6)
+    assert 1.5 <= ratio <= 8.0, f"non-linear 4x scaling ratio: {ratio:.2f}x (25k={t25:.4f}s, 100k={t100:.4f}s)"
+
+
+def test_read_bounded_and_validate_path_hardening(tmp_path: Path, monkeypatch):
+    import os
+
+    mod = _load_template()
+    root = tmp_path / "root"
+    root.mkdir()
+    priv = root / "priv.txt"
+    priv.write_text("hello", encoding="utf-8")
+    priv.chmod(0o600)
+    assert mod.read_bounded_text(priv, require_private=True, allowed_root=root) == "hello"
+
+    # Symlink target rejected (O_NOFOLLOW).
+    link = root / "link.txt"
+    link.symlink_to(priv)
+    with pytest.raises(mod.StepError) as exc_sym:
+        mod.read_bounded_bytes(link)
+    assert exc_sym.value.code == mod.EXIT_PREFLIGHT
+
+    # FIFO rejected without blocking (O_NONBLOCK + S_ISREG).
+    fifo = root / "pipe"
+    os.mkfifo(fifo)
+    with pytest.raises(mod.StepError) as exc_fifo:
+        mod.read_bounded_bytes(fifo)
+    assert exc_fifo.value.code == mod.EXIT_PREFLIGHT
+
+    # Directory, oversized file, non-private mode, and bad UTF-8 rejected.
+    with pytest.raises(mod.StepError):
+        mod.read_bounded_bytes(root)
+    with pytest.raises(mod.StepError):
+        mod.read_bounded_bytes(priv, max_bytes=3)
+    world = root / "world.txt"
+    world.write_text("x", encoding="utf-8")
+    world.chmod(0o644)
+    with pytest.raises(mod.StepError):
+        mod.read_bounded_bytes(world, require_private=True)
+    bad_utf8 = root / "bad.bin"
+    bad_utf8.write_bytes(b"\xff\xfe")
+    with pytest.raises(mod.StepError) as exc_utf8:
+        mod.read_bounded_text(bad_utf8)
+    assert exc_utf8.value.__cause__ is None
+    assert exc_utf8.value.__context__ is None
+
+    # Path / HOME / tilde validation.
+    for bad_path in ("", "-flag", "a\x00b", "a\u202eb", "a\ud800b", "~otheruser/.ssh"):
+        with pytest.raises(mod.StepError) as exc_p:
+            mod.validate_path(bad_path)
+        assert exc_p.value.code == mod.EXIT_USAGE
+    with pytest.raises(mod.StepError):
+        mod.validate_path(root / ".." / "escape", reject_dotdot=True)
+    with pytest.raises(mod.StepError):
+        mod.validate_path(tmp_path / "outside.txt", allowed_root=root)
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(mod.os, "environ", {"HOME": str(fake_home)})
+    assert mod.validate_path("~/sub/file.txt") == fake_home / "sub" / "file.txt"
+    monkeypatch.setattr(mod.os, "environ", {"HOME": "relative/home"})
+    with pytest.raises(mod.StepError) as exc_home:
+        mod.validate_path("~/sub/file.txt")
+    assert exc_home.value.code == mod.EXIT_USAGE
+
+
+def test_atomic_write_private_extra_guards_and_json_strict(tmp_path: Path):
+    mod = _load_template()
+    root = tmp_path / "w"
+    root.mkdir()
+    good = root / "ok.json"
+    mod.atomic_write_private(good, '{"a": 1}\n', mode=0o400, allowed_root=root)
+    assert stat.S_IMODE(good.stat().st_mode) == 0o400
+    assert mod.load_json_private(good, allowed_root=root) == {"a": 1}
+
+    # Bool mode rejected, symlink target and symlink parent rejected.
+    with pytest.raises(mod.StepError) as exc_bool:
+        mod.atomic_write_private(root / "b.json", "{}", mode=True)
+    assert exc_bool.value.code == mod.EXIT_USAGE
+    sym_target = root / "sym.json"
+    sym_target.symlink_to(good)
+    with pytest.raises(mod.StepError) as exc_sym_t:
+        mod.atomic_write_private(sym_target, "{}")
+    assert exc_sym_t.value.code == mod.EXIT_STORE
+    sym_parent = root / "symdir"
+    real_dir = tmp_path / "realdir"
+    real_dir.mkdir()
+    sym_parent.symlink_to(real_dir)
+    with pytest.raises(mod.StepError) as exc_sym_p:
+        mod.atomic_write_private(sym_parent / "f.json", "{}")
+    assert exc_sym_p.value.code == mod.EXIT_STORE
+
+    # JSON strictness: NaN/Infinity, depth, node count, byte limit, and root shape.
+    for bad_json in ("NaN", '{"x": Infinity}', '{"x": -Infinity}', "{" * 40 + "}" * 40, "[1,2,3,4,5,6]"):
+        with pytest.raises(mod.StepError) as exc_j:
+            mod.parse_json_strict(bad_json, max_depth=8, max_nodes=4)
+        assert exc_j.value.code == mod.EXIT_USAGE
+        assert exc_j.value.__cause__ is None
+        assert exc_j.value.__context__ is None
+    list_file = root / "list.json"
+    mod.atomic_write_private(list_file, "[1, 2]\n", mode=0o600)
+    with pytest.raises(mod.StepError) as exc_type:
+        mod.load_json_private(list_file, expected_type=dict)
+    assert exc_type.value.code == mod.EXIT_USAGE
+
+
+def test_toml_shape_bounded_subprocess_notify_sigint_and_ast(tmp_path: Path, monkeypatch):
+    import ast
+    import math
+
+    mod = _load_template()
+
+    # Malformed TOML shape must fail closed.
+    bad_shape_dir = tmp_path / "bad-shape"
+    bad_shape_dir.mkdir()
+    for idx, content in enumerate(('profiles = "oops"\n', "[profiles]\ndefault = 123\n")):
+        d = bad_shape_dir / str(idx)
+        d.mkdir()
+        exe, _, _ = _make_fake_secretspec(d, stdout_val=content, exit_code=0)
+        with pytest.raises(mod.StepError) as exc_shape:
+            mod.ss_declared_names("shape check", secretspec_bin=str(exe))
+        assert exc_shape.value.code == mod.EXIT_PREFLIGHT
+
+    # Bounded stdout cap kills overly chatty broker without leaking output.
+    secret_chunk = "NOISY_SECRET_PART_"
+    noisy_exe = tmp_path / "noisy-ss"
+    noisy_exe.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"sys.stdout.write({secret_chunk!r} * 5000)\n",
+        encoding="utf-8",
+    )
+    noisy_exe.chmod(0o700)
+    with pytest.raises(mod.StepError) as exc_cap:
+        mod.ss_get("TEST_CAP_SECRET", "cap test", secretspec_bin=str(noisy_exe), max_bytes=128)
+    assert exc_cap.value.code == mod.EXIT_PREFLIGHT
+    assert "OutputTooLarge" in str(exc_cap.value)
+    assert secret_chunk not in str(exc_cap.value)
+
+    # Timeout and reason validation.
+    for bad_timeout in (True, 0, -1, math.inf, math.nan, 9999):
+        with pytest.raises(mod.StepError) as exc_to:
+            mod.ss_get("TEST_TO", "ok", secretspec_bin=str(noisy_exe), timeout=bad_timeout)
+        assert exc_to.value.code == mod.EXIT_USAGE
+    for bad_reason in ("", "--flag", "bad\nline", "bad\u202eline"):
+        with pytest.raises(mod.StepError) as exc_r:
+            mod.ss_get("TEST_REASON", bad_reason, secretspec_bin=str(noisy_exe))
+        assert exc_r.value.code == mod.EXIT_USAGE
+
+    # Lone surrogate rejected in ss_set dry-run without uncaught UnicodeEncodeError.
+    with pytest.raises(mod.StepError) as exc_surr:
+        mod.ss_set("TEST_SURR", "\ud800", "dry surr", dry_run=True)
+    assert exc_surr.value.code == mod.EXIT_USAGE
+
+    # notify_agent sanitizes ANSI and secrets before passing argv to paseo.
+    paseo_exe, paseo_argv = _make_fake_paseo(tmp_path, exit_code=0)
+    dirty_msg = _join("done \x1b[31m", "token=", "SuperSecretNotify99", "\x1b[0m")
+    assert mod.notify_agent(VALID_UUID, dirty_msg, paseo_bin=str(paseo_exe)) is True
+    sent = json.loads(paseo_argv.read_text(encoding="utf-8"))
+    assert "SuperSecretNotify99" not in sent[5]
+    assert "\x1b" not in sent[5]
+
+    # KeyboardInterrupt maps to exit code 130.
+    def _raise_sigint(_checks):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mod, "run_preflight", _raise_sigint)
+    with pytest.raises(SystemExit) as exc_sig:
+        mod.main([])
+    assert exc_sig.value.code == 130
+
+    # Template source hygiene: Python 3.10 AST, zero assert, zero suppression comments.
+    src = TEMPLATE.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(TEMPLATE), feature_version=(3, 10))
+    assert not [n for n in ast.walk(tree) if isinstance(n, ast.Assert)]
+    assert _join("type: ", "ignore") not in src
+    assert _join("no", "sec") not in src
+    assert _join("# ", "noqa") not in src
