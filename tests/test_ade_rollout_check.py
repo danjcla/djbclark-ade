@@ -976,6 +976,13 @@ def test_duplicate_none_ids_do_not_emit_spurious_duplicate_errors():
     _join("MI", "IE", "A" * 76),
     _join("htt", "ps://discord.com/api/webhooks/123456/", _FAKE_SEC),
     _join("htt", "ps://hooks.slack-gov.com/services/T1/B2/", _FAKE_SEC),
+    _join("PuTTY-User-Key-File-3: ssh-ed25519\\nPublic-Lines: 1\\nAAAA\\nPrivate-Lines: 1\\n", _FAKE_SEC, "\\nPrivate-", "MAC: ", "ab" * 32),
+    _join("foo\\nPrivate-", "MAC: ", "ab" * 32),
+    _join("MC4", "CAQAw", "B" * 56),
+    _join("MHc", "CAQEE", "I", "F" * 64),
+    _join("htt", "ps://contoso.webhook.office.com/webhookb2/11111111-2222-3333-4444-555555555555@66666666-7777-8888-9999-000000000000/IncomingWebhook/", _FAKE_SEC, "/aaaaaaaa"),
+    _join("htt", "ps://api.telegram.org/bot123456789:AA", _FAKE_SEC, "/sendMessage"),
+    _join("bot123456789:AA", _FAKE_SEC),
 ])
 def test_expanded_secret_shapes_refused_and_never_echoed(tmp_path, secret):
     text = MINIMAL.replace('run = "demo verify"', f'run = "demo verify --arg {secret}"')
@@ -1211,4 +1218,175 @@ def test_sanitize_diagnostic_linear_timing_and_scaling():
     ):
         t_small = max(med(maker(25000)), 1e-4)
         t_large = med(maker(100000))
+        assert t_large / t_small < 10.0, (t_small, t_large)
+
+
+def test_sanitize_diagnostic_wave2_vectors_and_idempotency():
+    s = rc.sanitize_diagnostic
+    sec = _FAKE_SEC
+    sec2 = _join("Xy8z", "Wr3M", "k6Vc", "9Pj")
+    cases = [
+        # Core: escaped PPK boundary, Ed25519 DER, SEC1 DER
+        (_join("PuTTY-User-Key-File-3: ssh-ed25519\\nPublic-Lines: 1\\nAAAA\\nPrivate-Lines: 1\\n", sec, "\\nPrivate-", "MAC: ", "ab" * 32), (sec, "ab" * 32)),
+        (_join("PuTTY-User-Key-File-2: ssh-rsa\\nEncryption: none\\nComment: x\\nPublic-Lines: 2\\nAAAAB3", sec2, "\\nBBBB\\nPrivate-Lines: 2\\nCCCC", sec, "\\nDDDD\\nPrivate-", "MAC: ", "cd" * 32), (sec, "cd" * 32)),
+        (_join("PuTTY-User-Key-File-3: ssh-ed25519\\r\\nEncryption: none\\r\\nPublic-Lines: 1\\r\\nAAAA\\r\\nPrivate-Lines: 1\\r\\n", sec, "\\r\\nPrivate-", "MAC: ", "ef" * 32), (sec, "ef" * 32)),
+        (_join("foo\\nPrivate-", "MAC: ", "ab" * 32), ("ab" * 32,)),
+        (_join("foo\\nPrivate-", "Hash: ", "cd" * 20), ("cd" * 20,)),
+        (_join("MC4", "CAQAw", "B" * 56), ("B" * 20,)),
+        (_join("MC4", "CAQAw", "BQADBQAD", "D" * 48), ("D" * 20,)),
+        (_join("MHc", "CAQEE", "I", "F" * 80), ("F" * 20,)),
+        (_join("MHc", "CAQEE", "I", "G" * 48), ("G" * 20,)),
+        # Encoded headers, Bearer, Cookie, and side-catch
+        (_join("Authori", "zation%3A%20Bea", "rer%20", sec), (sec,)),
+        (_join("Authori", "zation%3A+Bea", "rer+", sec), (sec,)),
+        (_join("Bea", "rer%20", sec), (sec,)),
+        (_join("Authori", "zation%253A%2520Bea", "rer%2520", sec), (sec,)),
+        (_join("Bea", "rer%2520", sec), (sec,)),
+        (_join("Coo", "kie%3A%20sid%3D", sec), (sec,)),
+        (_join("Coo", "kie%3A%20sid=", sec, "%3B%20a=1"), (sec,)),
+        (_join("Coo", "kie%253A%2520sid%253D", sec), (sec,)),
+        (_join("Authori", "zation%3A%20Bea", "rer%20[REDACTED] ", sec), (sec,)),
+        (_join("Authori", "zation%3A%20Bea", "rer%20[redacted]%20", sec), (sec,)),
+        (_join("Authori", "zation%253A%2520Bea", "rer%2520[REDACTED] ", sec), (sec,)),
+        (_join("Authori", "zation\\u003a\\u0020Bea", "rer\\u0020", sec), (sec,)),
+        # Redaction smuggling (lower and upper [REDACTED])
+        (_join("tok", "en=[redacted] ", sec), (sec,)),
+        (_join("tok", "en=[REDACTED] ", sec), (sec,)),
+        (_join("tok", "en=[REDACTED] [REDACTED] ", sec), (sec,)),
+        (_join("htt", "ps://example.com?tok", "en=[redacted] ", sec), (sec,)),
+        (_join("htt", "ps://example.com?tok", "en=[REDACTED] ", sec), (sec,)),
+        (_join("tok", "en=[redacted] ", sec, "@example.com"), (sec,)),
+        (_join("tok", "en=[redacted] htt", "ps://example.com/", sec), (sec,)),
+        (_join("tok", "en=http://[redacted] ", sec), (sec,)),
+        (_join("htt", "ps://[redacted]/", sec, "@example.com"), (sec,)),
+        (_join("htt", "ps://[REDACTED]/", sec, "@example.com"), (sec,)),
+        (_join("htt", "ps://[redacted] /", sec), (sec,)),
+        (_join("htt", "ps://[redacted]@", sec, "/path"), (sec,)),
+        (_join("htt", "ps://[REDACTED]@", sec, "/path"), (sec,)),
+        (_join("htt", "ps://[REDACTED]@", sec, "%2Fpath"), (sec,)),
+        (_join("url=//[redacted]:[redacted] ", sec, "@example.com"), (sec,)),
+        (_join("url=//[REDACTED]:[REDACTED] ", sec), (sec,)),
+        (_join("url=//[redacted]/[redacted] ", sec), (sec,)),
+        (_join("x=https://[redacted]:", sec), (sec,)),
+        (_join("//=[redacted] ", sec), (sec,)),
+        (_join("//=[REDACTED] ", sec), (sec,)),
+        (_join("//=[redacted] ", sec, "@example.com"), (sec,)),
+        (_join("foo//=", sec, " bar"), (sec,)),
+        (_join("foo//=[redacted]:", sec), (sec,)),
+        (_join("/", sec, "@example.com"), (sec,)),
+        (_join("prefix /", sec, "@example.com"), (sec,)),
+        (_join("/", sec, "@"), (sec,)),
+        (_join("foo/", sec, "@example.com"), (sec,)),
+        (_join("[redacted]@", sec), (sec,)),
+        (_join("[REDACTED]@", sec), (sec,)),
+        (_join("cmd --bea", "rer //[REDACTED]/[REDACTED] ", sec), (sec,)),
+        (_join("cmd --tok", "en [REDACTED] ", sec), (sec,)),
+        (_join("cmd --tok", "en=[REDACTED] ", sec), (sec,)),
+        (_join("Bea", "rer [REDACTED] ", sec), (sec,)),
+        (_join("Bea", "rer%20[REDACTED]%20", sec), (sec,)),
+        (_join("Bas", "ic [REDACTED] ", sec), (sec,)),
+        (_join("tok", "en=[redacted] foo=[redacted] ", sec), (sec,)),
+        # Attached -u
+        (_join("curl -u", "alice:", sec, " https://example.com"), (sec,)),
+        (_join("curl -u", sec), (sec,)),
+        (_join("curl -u\"", "alice:", sec, "\""), (sec,)),
+        (_join("curl -u'", "alice:", sec, "'"), (sec,)),
+        (_join("curl -u", "alice:", sec, ", ok"), (sec,)),
+        (_join("cmd -u", "alice:", sec), (sec,)),
+        # Bare @<S>/ and %40<S>%2F
+        (_join("@", sec, "/example.com/p"), (sec,)),
+        (_join("%40", sec, "%2Fexample.com/p"), (sec,)),
+        (_join("u@", sec, "/example.com/p"), (sec,)),
+        (_join("u%40", sec, "%2Fexample.com/p"), (sec,)),
+        (_join("u%40", sec, "%2F"), (sec,)),
+        (_join("x@", sec, "/y"), (sec,)),
+        (_join("u\\u0040", sec, "\\u002fexample.com/p"), (sec,)),
+        (_join("htt", "ps://", sec, "%40example.invalid"), (sec,)),
+        # Teams webhooks and Telegram bot tokens
+        (_join("htt", "ps://contoso.webhook.office.com/webhookb2/11111111-2222-3333-4444-555555555555@66666666-7777-8888-9999-000000000000/IncomingWebhook/", sec, "/aaaaaaaa"), (sec,)),
+        (_join("htt", "ps://contoso.webhook.office.us/webhookb2/11111111-2222-3333-4444-555555555555@66666666-7777-8888-9999-000000000000/IncomingWebhook/", sec, "/aaaaaaaa"), (sec,)),
+        (_join("htt", "ps://outlook.office.com/webhook/11111111-2222-3333-4444-555555555555/IncomingWebhook/", sec, "/aaaaaaaa"), (sec,)),
+        (_join("htt", "ps://prod-12.westus.logic.azure.com:443/workflows/abc/triggers/manual/paths/invoke?api-version=2016-06-01&sig=", sec), (sec,)),
+        (_join("htt", "ps://api.telegram.org/bot123456789:AA", sec, "/sendMessage"), (sec,)),
+        (_join("htt", "ps://api.telegram.org/file/bot123456789:AA", sec, "/photos/x.jpg"), (sec,)),
+        (_join("htt", "ps://api.telegram.org/bot123456789%3AAA", sec, "/getMe"), (sec,)),
+        (_join("bot123456789:AA", sec), (sec,)),
+        (_join("123456789:AA", "Z" * 20), ("Z" * 16,)),
+    ]
+    for sample, secrets in cases:
+        out = s(sample)
+        for secret in secrets:
+            assert secret not in out, (sample, out)
+        assert s(out) == out, (sample, out, s(out))
+
+    # CRLF header idempotency: preserve next header line across passes.
+    auth_crlf = _join("Authori", "zation: Bea", "rer ", sec, "\r\nX-Ok: 1")
+    cookie_crlf = _join("Coo", "kie: sid=", sec, "\r\nX-Ok: 1")
+    multi_crlf = _join("Authori", "zation: Bea", "rer ", sec, "\r\nX-Ok: 1\r\nX-API-Key: ", sec2)
+    assert s(auth_crlf) == "Authorization: [redacted] X-Ok: 1"
+    assert s(s(auth_crlf)) == "Authorization: [redacted] X-Ok: 1"
+    assert s(cookie_crlf) == "Cookie: [redacted] X-Ok: 1"
+    assert s(s(cookie_crlf)) == "Cookie: [redacted] X-Ok: 1"
+    assert s(multi_crlf) == "Authorization: [redacted] X-Ok: 1 X-API-Key: [redacted]"
+    assert s(s(multi_crlf)) == "Authorization: [redacted] X-Ok: 1 X-API-Key: [redacted]"
+
+    # Benign preservations alongside new rules.
+    for text in (
+        "https://[redacted]:443/api",
+        "https://[redacted]@example.com",
+        "alice@example.com/path",
+        "@alice",
+        "cli --token=[redacted] ok",
+        "cli --token [redacted] ok",
+        "token=[redacted] ok",
+        _join("Authori", "zation%3A%20[redacted]%20X-Ok%3A%201"),
+        "pytest -ufoo",
+    ):
+        assert s(text) == text
+        assert s(s(text)) == text
+
+
+def test_sanitize_diagnostic_cli_trailing_punctuation_tc7():
+    s = rc.sanitize_diagnostic
+    sec = _FAKE_SEC
+    for delim in (",", ";", ".", ")", ""):
+        inp = _join("cu", "rl", " -u ", "ali", "ce:", sec, delim, " ok")
+        out = s(inp)
+        assert out == f"curl -u [redacted]{delim} ok", (delim, out)
+        assert s(out) == out
+        flag_inp = _join("cmd --tok", "en=", sec, delim, " ok")
+        flag_out = s(flag_inp)
+        assert flag_out == f"cmd --token=[redacted]{delim} ok", (delim, flag_out)
+        assert s(flag_out) == flag_out
+    for quote in ('"', "'"):
+        inp = _join("cu", "rl", " -u ", quote, "ali", "ce:", sec, quote, " ok")
+        out = s(inp)
+        assert out == f"curl -u {quote}[redacted]{quote} ok", (quote, out)
+        assert s(out) == out
+
+
+def test_sanitize_diagnostic_wave2_linear_scaling():
+    s = rc.sanitize_diagnostic
+    s("warmup")
+
+    def med(text: str) -> float:
+        vals = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            s(text)
+            vals.append(time.perf_counter() - t0)
+        return statistics.median(vals)
+
+    for maker in (
+        lambda n: "token=" + "[redacted] " * (n // 11),
+        lambda n: "x=" + "=[redacted] " * (n // 12),
+        lambda n: "Authorization: " + "a" + " " * n + "b: ",
+        lambda n: "Authorization%3A%20Bearer%20" + "[redacted]%20" * (n // 13),
+        lambda n: "PuTTY-User-Key-File-3: ssh-ed25519\\nPublic-Lines: 1\\n" + "AAAA\\n" * (n // 6),
+        lambda n: "a@b/" * (n // 4),
+        lambda n: "Bearer " + "[redacted] " * (n // 11),
+        lambda n: "token=" + "[" * n,
+    ):
+        t_small = max(med(maker(12500)), 1e-4)
+        t_large = med(maker(50000))
         assert t_large / t_small < 10.0, (t_small, t_large)
