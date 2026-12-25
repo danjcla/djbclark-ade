@@ -142,6 +142,9 @@ def test_stdin_bounds_and_strict_json(tmp_path: Path) -> None:
         ("neg_inf", io.StringIO('{"cwd": "' + str(tmp_path) + '", "x": -Infinity}')),
         ("dup_key", io.StringIO('{"cwd": "' + str(tmp_path) + '", "cwd": "' + str(tmp_path) + '"}')),
         ("deep_nest", io.StringIO('{"a":' * 2000 + "1" + "}" * 2000)),
+        ("deep_nest_arr", io.StringIO("[" * 2000 + "1" + "]" * 2000)),
+        ("depth_33_obj", io.StringIO('{"a":' * (HOOK.MAX_JSON_DEPTH + 1) + "1" + "}" * (HOOK.MAX_JSON_DEPTH + 1))),
+        ("depth_33_arr", io.StringIO("[" * (HOOK.MAX_JSON_DEPTH + 1) + "1" + "]" * (HOOK.MAX_JSON_DEPTH + 1))),
         ("over_cap_str", io.StringIO(json.dumps({"cwd": str(tmp_path)}) + pad)),
         ("over_cap_utf8", io.StringIO('{"cwd": "' + str(tmp_path) + '", "e": "' + ("\U0001f600" * (HOOK.MAX_STDIN_BYTES // 3)) + '"}')),
         ("lone_surrogate", io.StringIO('{"cwd": "' + str(tmp_path) + '", "s": "\ud800"}')),
@@ -160,6 +163,23 @@ def test_stdin_bounds_and_strict_json(tmp_path: Path) -> None:
     assert HOOK.main(stdin=closed, environ={}, stdout=io.StringIO()) == 0
     assert path.read_bytes() == original
 
+    # Valid nested MCP JSON at exactly MAX_JSON_DEPTH (with escaped quotes and braces inside strings) succeeds.
+    nested: Any = "leaf"
+    for _ in range(HOOK.MAX_JSON_DEPTH - 1):
+        nested = {"n": nested}
+    payload_at_cap = {
+        "cwd": str(tmp_path),
+        "meta": nested,
+        "braces": 'escaped \\"quote\\" ' + ("{" * 50) + ("[" * 50),
+    }
+    out_cap = io.StringIO()
+    assert HOOK.main(stdin=io.StringIO(json.dumps(payload_at_cap)), environ={}, stdout=out_cap) == 0
+    assert out_cap.getvalue() != ""
+    assert json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["graft"]["alwaysLoad"] is True
+
+    # Reset for BytesIO/TextIOWrapper smoke check.
+    path = _write_mcp(tmp_path, {"mcpServers": {"graft": {"command": "graft"}}})
+
     # Valid BytesIO and TextIOWrapper inputs succeed.
     wrapped = io.TextIOWrapper(io.BytesIO(json.dumps({"cwd": str(tmp_path)}).encode("utf-8")), encoding="utf-8")
     out_ok = io.StringIO()
@@ -175,7 +195,11 @@ def test_path_validation_and_fallbacks(tmp_path: Path, monkeypatch: pytest.Monke
     original = path.read_bytes()
 
     # Invalid cwd must reject without falling back to CLAUDE_PROJECT_DIR.
-    invalid_cwds: list[Any] = [123, ["x"], {}, "   ", f"{proj}\x00", f"{proj}\n", f"{proj}\x7f", f"{proj}\ud800", "~/sub", "~other/sub"]
+    invalid_cwds: list[Any] = [
+        123, ["x"], {}, "   ", f"{proj}\x00", f"{proj}\n", f"{proj}\x7f", f"{proj}\ud800",
+        f"{proj}\u200b", f"{proj}\u202e", f"{proj}\u2028", f"{proj}\u2029",
+        "~/sub", "~other/sub",
+    ]
     for bad in invalid_cwds:
         out = io.StringIO()
         rc = HOOK.main(
@@ -187,8 +211,11 @@ def test_path_validation_and_fallbacks(tmp_path: Path, monkeypatch: pytest.Monke
         assert out.getvalue() == ""
         assert path.read_bytes() == original
 
-    # Unexpanded ~ rejected when HOME is blank, relative, ~, or contains control chars.
-    for bad_home in ("", "   ", "relative/home", "~/nested", f"{tmp_path}\x00bad", f"{tmp_path}\nbad"):
+    # Unexpanded ~ rejected when HOME is blank, relative, ~, or contains control/format/separator chars.
+    for bad_home in (
+        "", "   ", "relative/home", "~/nested", f"{tmp_path}\x00bad", f"{tmp_path}\nbad",
+        f"{tmp_path}\u200bbad", f"{tmp_path}\u2028bad", f"{tmp_path}\u2029bad",
+    ):
         out = io.StringIO()
         rc = HOOK.main(
             stdin=io.StringIO(json.dumps({"cwd": "~/proj"})),
@@ -288,6 +315,8 @@ def test_mcp_json_strict_validation_and_size_bounds(tmp_path: Path) -> None:
         b'{"mcpServers": {"graft": {"command": "graft", "x": Infinity}}}',
         b'{"mcpServers": {"graft": {"command": "graft"}}, "mcpServers": {"graft": {"alwaysLoad": true}}}',
         b'{"a":' * 2000 + b"1" + b"}" * 2000,
+        b'{"a":' * (HOOK.MAX_JSON_DEPTH + 1) + b"1" + b"}" * (HOOK.MAX_JSON_DEPTH + 1),
+        b"[" * (HOOK.MAX_JSON_DEPTH + 1) + b"1" + b"]" * (HOOK.MAX_JSON_DEPTH + 1),
         b"\xff\xfe",
         b"[]",
         b"{" + b" " * (HOOK.MAX_MCP_JSON_BYTES + 10),
@@ -324,18 +353,25 @@ def test_atomic_write_fsync_toctou_cleanup_and_keyboard_interrupt(
     path = _write_mcp(tmp_path, {"mcpServers": {"graft": {"command": "graft"}}})
     original = path.read_bytes()
 
-    # Spy on fsync calls for both file and parent dir_fd.
-    fsync_fds: list[int] = []
+    # Spy on fchmod and fsync call order for both file and parent dir_fd.
+    events: list[tuple[str, int]] = []
+    real_fchmod = HOOK.os.fchmod
     real_fsync = HOOK.os.fsync
 
+    def _spy_fchmod(fd: int, mode: int) -> None:
+        events.append(("fchmod", fd))
+        real_fchmod(fd, mode)
+
     def _spy_fsync(fd: int) -> None:
-        fsync_fds.append(fd)
+        events.append(("fsync", fd))
         real_fsync(fd)
 
+    monkeypatch.setattr(HOOK.os, "fchmod", _spy_fchmod)
     monkeypatch.setattr(HOOK.os, "fsync", _spy_fsync)
     out = io.StringIO()
     assert HOOK.main(stdin=io.StringIO(json.dumps({"cwd": str(tmp_path)})), environ={}, stdout=out) == 0
-    assert len(fsync_fds) == 2
+    assert [ev[0] for ev in events] == ["fchmod", "fsync", "fsync"]
+    assert events[0][1] == events[1][1]
     assert out.getvalue() != ""
 
     # Reset and simulate target swapped to symlink before os.replace.
@@ -474,10 +510,33 @@ def test_sanitize_diagnostic_core_webhook_ovh_and_extra_probes() -> None:
         "digest_hdr": (_join("Authoriz", 'ation: Digest username="alice", realm="r", nonce="n123", response="', "dead", 'beef"'), _join("dead", "beef")),
         "digest_bare": (_join('Digest username="alice", realm="r", nonce="n123", response="', "cafe", 'babe"'), _join("cafe", "babe")),
         "red_smug_tok_sp": (_join("tok", "en=[REDACTED]\u200b ", "s3cr3t", "88 next"), _join("s3cr3t", "88")),
+        "red_smug_tok_sp_plain": (_join("tok", "en=[REDACTED] ", "s3cr3t", "89 next"), _join("s3cr3t", "89")),
+        "red_smug_tok_sp_ctrl": (_join("tok", "en=[REDACTED]\x08 ", "s3cr3t", "90"), _join("s3cr3t", "90")),
+        "red_smug_tok_sp_uri": (_join("https://[REDACTED] ", "s3cr3t", "91@example.com/a"), _join("s3cr3t", "91")),
+        "red_smug_tok_sp_uri_user": (_join("https://user:[REDACTED] ", "s3cr3t", "92@example.com/a"), _join("s3cr3t", "92")),
         "red_smug_slash": (_join("tok", "en=[REDACTED]\u200b/", "s3cr3t", "77"), _join("s3cr3t", "77")),
+        "red_smug_slash_plain": (_join("https://[REDACTED]/", "s3cr3t", "78"), _join("s3cr3t", "78")),
+        "red_smug_at_slash": (_join("[REDACTED]@/", "s3cr3t", "76"), _join("s3cr3t", "76")),
+        "red_smug_at_slash_zwsp": (_join("[REDACTED] \u200b @/ ", "s3cr3t", "75"), _join("s3cr3t", "75")),
         "eq_dbl_slash_red_red_sp": (_join("url=//[REDACTED] [REDACTED] ", "s3cr3t", "66"), _join("s3cr3t", "66")),
+        "dbl_slash_eq_red_sp": (_join("//tok", "en=[REDACTED] ", "s3cr3t", "65"), _join("s3cr3t", "65")),
+        "dbl_slash_eq_bare": (_join("//=[REDACTED] ", "s3cr3t", "64"), _join("s3cr3t", "64")),
+        "cli_bearer_dbl_slash_red_red": (_join("curl --bea", "rer //[REDACTED] [REDACTED] ", "s3cr3t", "63"), _join("s3cr3t", "63")),
+        "cli_bearer_dbl_slash_eq": (_join("cmd --bea", "rer=//[REDACTED] [REDACTED] ", "s3cr3t", "62"), _join("s3cr3t", "62")),
         "slash_only_pw_bare": (_join("///", "s3cr3t", "44", "@example.com/path"), _join("s3cr3t", "44")),
         "slash_only_pw_bare2": (_join("user:/", "s3cr3t", "33", "@example.com/path"), _join("s3cr3t", "33")),
+        "at_slash_bare_uri": (_join("https://example.com/u:", "s3cr3t", "51@host"), _join("s3cr3t", "51")),
+        "at_slash_bare_uri_at": (_join("https://u:p@/", "s3cr3t", "52"), _join("s3cr3t", "52")),
+        "at_slash_bare_pct_uri_http": (_join("http_u%2F", "s3cr3t", "53@host/path"), _join("s3cr3t", "53")),
+        "at_slash_bare_pct_uri_at": (_join("https://u%40/", "s3cr3t", "54"), _join("s3cr3t", "54")),
+        "at_slash_bare_raw_dot": (_join("user.name/", "s3cr3t", "55@example.com/path"), _join("s3cr3t", "55")),
+        "at_slash_bare_raw_at": (_join("u@/", "s3cr3t", "56"), _join("s3cr3t", "56")),
+        "query_sig": (_join("https://x.test/f?sig=", "s3cr3t", "57&ok=1"), _join("s3cr3t", "57")),
+        "query_signature": (_join("https://x.test/f?X-Amz-Signature=", "s3cr3t", "58&ok=1"), _join("s3cr3t", "58")),
+        "cli_u_attached": (_join("curl -u", "alice:", "s3cr3t", "59 https://x.test"), _join("s3cr3t", "59")),
+        "cli_u_attached_combo": (_join("curl -sSLu", "alice:", "s3cr3t", "60 https://x.test"), _join("s3cr3t", "60")),
+        "prose_auth_pw": (_join("authenticated with pass", "word ", "s3cr3t", "61"), _join("s3cr3t", "61")),
+        "prose_auth_pw_is": (_join("pass", "word is ", "s3cr3t", "67"), _join("s3cr3t", "67")),
         "red_at_bare_tok": (_join("[REDACTED]@", "s3cr3t", "22"), _join("s3cr3t", "22")),
         "red_at_bare_tok2": (_join("tok", "en=[REDACTED]@", "s3cr3t", "11"), _join("s3cr3t", "11")),
         "wh_slack": (_join("https://hooks.", "slack.", "com/services/", "T12345/", "B67890/", "secretXYZ"), _join("secret", "XYZ")),
@@ -494,6 +553,27 @@ def test_sanitize_diagnostic_core_webhook_ovh_and_extra_probes() -> None:
         cleaned = s(payload)
         assert secret not in cleaned, f"leak in {name}: {cleaned!r}"
         assert s(cleaned) == cleaned, f"non-idempotent {name}: {cleaned!r} -> {s(cleaned)!r}"
+
+    # Encoded https userinfo emits a single [REDACTED] and is idempotent.
+    for enc_payload in (
+        _join("https%3A%2F%2F", "usr%3A", "pw123", "%40example.com%2Fapi"),
+        _join("https%253A%252F%252F", "usr%253A", "pw123", "%2540example.com%252Fapi"),
+    ):
+        cleaned = s(enc_payload)
+        assert "[REDACTED][REDACTED]" not in cleaned, cleaned
+        assert "pw123" not in cleaned, cleaned
+        assert s(cleaned) == cleaned, f"{cleaned!r} -> {s(cleaned)!r}"
+
+    # Flattened CRLF headers preserve the following header (` X-Ok: 1`) across repeated passes.
+    for hdr_payload in (
+        _join("Authoriz", "ation: Bea", "rer tok", "123\r\nX-Ok: 1"),
+        _join("Coo", "kie: sid=abc", "123\r\nX-Ok: 1"),
+        _join("Set-Coo", "kie: sid=abc", "123\r\nX-Ok: 1"),
+    ):
+        cleaned = s(hdr_payload)
+        assert " X-Ok: 1" in cleaned, cleaned
+        assert "123" not in cleaned, cleaned
+        assert s(cleaned) == cleaned, f"{cleaned!r} -> {s(cleaned)!r}"
 
     # Quoted curl headers keep their closing quote and following URL intact.
     assert s(_join('curl -H "Authoriz', 'ation: Bearer tok123456" https://example.com/api')) == (
@@ -527,6 +607,11 @@ def test_sanitize_diagnostic_cli_ansi_and_preservation() -> None:
         cleaned = s(payload)
         assert secret not in cleaned
         assert s(cleaned) == cleaned
+
+    # Trailing period in CLI flag value is preserved (tc_dot).
+    tc_dot = s(_join("cmd --tok", "en s3cr3t."))
+    assert tc_dot == "cmd --token [REDACTED]."
+    assert s(tc_dot) == tc_dot
 
     ansi_probes = [
         "a\x1b[31mb", "a\x1b[38;5;196mb", "a\x1b[2Jb", "a\x1b[?25lb",
@@ -575,6 +660,10 @@ def test_sanitize_diagnostic_linear_performance() -> None:
         lambda n: (_join("tok", "en=x ") * (n // 8 + 1))[:n],
         lambda n: ("[REDACTED]@" * (n // 11 + 1))[:n],
         lambda n: ("a@" * (n // 2 + 1))[:n],
+        lambda n: ("[REDACTED]\u200b " * (n // 12 + 1))[:n],
+        lambda n: ("//[REDACTED] " * (n // 13 + 1))[:n],
+        lambda n: (_join("tok", "en=[REDACTED] ") * (n // 17 + 1))[:n],
+        lambda n: ("curl -u " * (n // 8 + 1))[:n],
     ]
     for make in builders:
         t_50k = _median_time(make(50_000))

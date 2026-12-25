@@ -23,6 +23,7 @@ sys.dont_write_bytecode = True
 MCP_FILENAME = ".mcp.json"
 MAX_STDIN_BYTES = 1024 * 1024
 MAX_MCP_JSON_BYTES = 4 * 1024 * 1024
+MAX_JSON_DEPTH = 32
 DEFAULT_FILE_MODE = 0o600
 _REDACTED = "[REDACTED]"
 _MAX_COMBINING_MARKS = 2
@@ -66,16 +67,15 @@ _ANSI_OR_ESC_PATTERN = (
 )
 _ANSI_OR_ESC_RE = re.compile(_ANSI_OR_ESC_PATTERN)
 
-_SMUG_CHAR_PATTERN = (
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
-    r"\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2"
-    r"\u115f\u1160\u17b4\u17b5\u180b-\u180f"
-    r"\u200b-\u200f\u202a-\u202e\u2060-\u206f"
-    r"\u3164\ud800-\udfff\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb"
-    r"\U000e0000-\U000e01ef]"
+_RED_AT_SLASH_RE = re.compile(
+    r"(?i)(\[REDACTED\])[ \t]*(?:@|%40|%2540)(?:/|%2f|%252f)+[^\s\"'`,;}\])@&?#]+"
 )
-_RED_SMUG_TRAIL_RE = re.compile(
-    r"(\[REDACTED\])[ \t]*(?:" + _ANSI_OR_ESC_PATTERN + r"|" + _SMUG_CHAR_PATTERN + r")+[ \t/]*([^\s@\"'`,;}\])]+)"
+_RED_SLASH_TRAIL_RE = re.compile(
+    r"(?i)(\[REDACTED\])[ \t]*(?:/|%2f|%252f)+[ \t]*([^\s\"'`,;}\])@&?#]+)"
+)
+_DBL_SLASH_EQ_RED_RE = re.compile(
+    r"(?i)(//[A-Za-z0-9._-]{0,40}=[ \t]*)\[REDACTED\](?:[ \t:-]*\[REDACTED\])*[ \t]+"
+    r"(?![A-Za-z][A-Za-z0-9-]{0,40}:[ \t])[^\s\"'`,;}\])@&?#]+"
 )
 _FAST_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _NON_ASCII_RE = re.compile(r"[^\x00-\x7f]")
@@ -120,12 +120,8 @@ _DER_PKCS8_RE = re.compile(
 )
 _DER_ED25519_PKCS8_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])MC[48]CAQAw[A-Za-z0-9+/=_-]{40,}")
 
-_EQ_DBL_SLASH_RED_RE = re.compile(
-    r"(?i)(=\s*(?:[A-Za-z][A-Za-z0-9+.-]{1,12}:)?//)\s*"
-    r"\[REDACTED\](?:[:/\s-]*\[REDACTED\])+\s+[^\s\"'`,;}\])]+(?:\s+[^\s\"'`,;}\])]+)*"
-)
 _EQ_DBL_SLASH_SINGLE_RED_RE = re.compile(
-    r"(?i)(=\s*//)\s*\[REDACTED\]\s+[^\s\"'`,;}\])@]+"
+    r"(?i)(=[ \t]*//)[ \t]*\[REDACTED\][ \t]+(?!\[REDACTED\])(?![A-Za-z][A-Za-z0-9-]{0,40}:[ \t])[^\s\"'`,;}\])@&?#]+"
 )
 
 _SLASH_ENC = r"(?:/|%2[fF]|%252[fF])"
@@ -176,6 +172,10 @@ _SCHEME_URI_RE = re.compile(
 _SCHEMELESS_URI_RE = re.compile(
     r"(?<![A-Za-z0-9+.:/-])(//|%2[fF]%2[fF]|%252[fF]%252[fF])([^\s\"'`,;}\])]+)"
 )
+_HAS_ENC_SCHEME_RE = re.compile(
+    r"(?i)^[A-Za-z][A-Za-z0-9+.-]{1,15}(?:%3a|%253a)(?:%2f%2f|%252f%252f)"
+)
+_HTTP_HDR_BOUNDARY_RE = re.compile(r"[ \t]+[A-Za-z][A-Za-z0-9-]{0,40}:[ \t]")
 _PCT_SLASH_RE = re.compile(r"%2[fF]|%252[fF]")
 _PCT_SPECIAL_RE = re.compile(r"%(?:25)?(?:2[fF]|3[aA]|40)")
 _HOST_PORT_RE = re.compile(r"^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$")
@@ -267,6 +267,28 @@ _STATUS_WORDS = frozenset((
     "unavailable", "unset", "valid",
 ))
 _JSON_LITERALS = frozenset(("true", "false", "null", _REDACTED.lower()))
+_SAFE_AFTER_RED_WORDS = (
+    _PROSE_WORDS
+    | _STATUS_WORDS
+    | _JSON_LITERALS
+    | frozenset((
+        "next", "done", "now", "here", "after", "before", "when", "then",
+        "also", "still", "again", "see", "via", "use", "using", "retry",
+        "error", "err", "info", "warn", "debug", "msg", "status", "code",
+        "line", "file", "path", "host", "port", "user", "name", "http",
+        "https", "curl", "wget", "git", "set", "changed", "updated", "reset",
+    ))
+)
+_PROSE_AUTH_PW_RE = re.compile(
+    r"(?i)\b((?:password|passwd|passphrase|pwd|pw)"
+    r"[ \t]+(?:is|was|with|using|set[ \t]+to)[ \t]+"
+    r"|(?:authenticated?|auth(?:entication|orization)?|login|logged[ \t]+in|sign(?:ed)?[ \t]+in|using|with|bad|wrong|invalid)"
+    r"[ \t]+(?:(?:with|for|using|header|failed|as)[ \t]+)?(?:(?:with|for|using|header|failed|as)[ \t]+)?"
+    r"(?:password|passwd|passphrase|pwd|pw|secret|token)[ \t]+)"
+    + r"(\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|"
+    + _TOK_VAL_BODY
+    + r")"
+)
 
 _CLI_FLAG_SET = frozenset((
     "token", "password", "passwd", "pass", "pw", "secret", "apikey",
@@ -282,7 +304,7 @@ _CLI_FLAG_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9_-])--([A-Za-z][A-Za-z0-9-]{1,24})(?:(=)|([ \t]+))"
 )
 _CLI_CURL_SHORT_U_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])(-u\s+)"
+    r"(?i)(?<![A-Za-z0-9_-])(-u[ \t]*)"
     + r"(\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|"
     + _TOK_VAL_BODY
     + r":"
@@ -292,7 +314,7 @@ _CLI_CURL_SHORT_U_RE = re.compile(
     + r")"
 )
 _CLI_CURL_CTX_U_RE = re.compile(
-    r"(?i)\b((?:curl|wget|http|https)\b[^|;&\r\n]{0,200}\s-u\s+)"
+    r"(?i)\b((?:curl|wget|http|https)\b[^|;&\r\n]{0,200}[ \t]-[A-Za-z]{0,12}u[ \t]*)"
     + r"(\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|"
     + _TOK_VAL_BODY
     + r")"
@@ -327,6 +349,8 @@ _SECRET_KEY_SET = frozenset((
     "registrytoken", "jwttoken", "ovhaccesstoken", "xauthtoken", "xaccesstoken",
     "xgitlabtoken", "xgithubtoken", "xslacksignature", "xhubsignature",
     "xhubsignature256", "awssessiontoken", "token", "jwt", "pat",
+    "sig", "signature", "xamzsignature", "xgoogsignature", "xamzsecuritytoken",
+    "xamzcredential", "oauthsignature", "hmac", "sas",
     "sessionid", "sid", "credentials", "credential",
 ))
 _KV_KEY_PLAIN_RE = re.compile(
@@ -386,7 +410,7 @@ _TOKEN_PREFIX_RE = re.compile(
 _AGE_SECRET_RE = re.compile(r"(?i)(?<![A-Za-z0-9])AGE-SECRET-KEY-[0-9A-Z]{20,}")
 _STANDALONE_RED_AT_TOK_RE = re.compile(
     r"(?<![:/A-Za-z0-9])\[REDACTED\](?:@|%40|%2540)(?!localhost(?:$|[:/\s\"',;}\])]))"
-    r"([A-Za-z0-9_%+=-]{4,})(?=$|[\s\"',;}\])/:])",
+    r"([A-Za-z0-9_%+=-]{4,})(?=$|[\s\"',;}\]):])",
     re.I,
 )
 
@@ -395,12 +419,13 @@ def _find_last_at(segment: str) -> tuple[int, str]:
     """Return `(index, matched_at_token)` for the rightmost `@` / `%40` / `%2540`, or `(-1, '')`."""
     best_idx = segment.rfind("@")
     best_tok = "@" if best_idx != -1 else ""
-    low = segment.lower()
-    for token in ("%40", "%2540"):
-        idx = low.rfind(token)
-        if idx > best_idx:
-            best_idx = idx
-            best_tok = segment[idx : idx + len(token)]
+    if "%" in segment:
+        low = segment.lower()
+        for token in ("%40", "%2540"):
+            idx = low.rfind(token)
+            if idx > best_idx:
+                best_idx = idx
+                best_tok = segment[idx : idx + len(token)]
     return best_idx, best_tok
 
 
@@ -461,6 +486,312 @@ def _is_bare_token_host(host: str) -> bool:
     return "_" in host or len(host) >= 16
 
 
+def _is_smug_char(ch: str) -> bool:
+    cp = ord(ch)
+    if (cp < 0x20 and ch not in ("\n", "\r", "\t")) or (0x7F <= cp <= 0x9F):
+        return True
+    if cp < 0x80:
+        return False
+    cat = unicodedata.category(ch)
+    return (
+        cat in ("Cf", "Co", "Cs", "Zl", "Zp", "Zs", "Mn", "Mc", "Me")
+        or (0xFE00 <= cp <= 0xFE0F)
+        or (0xE0100 <= cp <= 0xE01EF)
+        or cp in _EXTRA_IGNORABLES
+    )
+
+
+def _starts_with_enc_slash(text: str, pos: int = 0) -> bool:
+    if pos >= len(text):
+        return False
+    ch = text[pos]
+    if ch == "/":
+        return True
+    if ch != "%":
+        return False
+    low = text[pos : pos + 5].lower()
+    return low.startswith(("%2f", "%252f"))
+
+
+def _match_enc_at(text: str, pos: int) -> int:
+    if pos >= len(text):
+        return 0
+    if text[pos] == "@":
+        return 1
+    low = text[pos : pos + 5].lower()
+    if low.startswith("%2540"):
+        return 5
+    if low.startswith("%40"):
+        return 3
+    return 0
+
+
+def _match_enc_slash(text: str, pos: int) -> int:
+    if pos >= len(text):
+        return 0
+    if text[pos] == "/":
+        return 1
+    low = text[pos : pos + 5].lower()
+    if low.startswith("%252f"):
+        return 5
+    if low.startswith("%2f"):
+        return 3
+    return 0
+
+
+def _strip_red_smug_trail(text: str) -> str:
+    """Linear O(N) stripping of ANSI/control/invisible smuggling + trailing token after `[REDACTED]`."""
+    out: list[str] = []
+    out_pos = 0
+    search_from = 0
+    n = len(text)
+    red_len = len(_REDACTED)
+    delims = " \t\r\n\"'`,;})]"
+    while search_from < n:
+        pos = text.find(_REDACTED, search_from)
+        if pos == -1:
+            break
+        cur = pos + red_len
+        mid = cur
+        saw_smug = False
+        while mid < n:
+            ch = text[mid]
+            if ch in (" ", "\t"):
+                mid += 1
+                continue
+            if ch in ("\x1b", "\x9b", "\x9d", "\x90", "\x98", "\x9e", "\x9f"):
+                m = _ANSI_OR_ESC_RE.match(text, mid)
+                if m is not None and m.end() > mid:
+                    saw_smug = True
+                    mid = m.end()
+                    continue
+            if _is_smug_char(ch):
+                saw_smug = True
+                mid += 1
+                continue
+            break
+        if not saw_smug:
+            search_from = cur
+            continue
+        end = mid
+        at_len = _match_enc_at(text, end)
+        if at_len:
+            sl_len = _match_enc_slash(text, end + at_len)
+            if sl_len:
+                end += at_len + sl_len
+                while end < n:
+                    extra_sl = _match_enc_slash(text, end)
+                    if extra_sl:
+                        end += extra_sl
+                    elif text[end] in (" ", "\t"):
+                        end += 1
+                    else:
+                        break
+                while end < n and text[end] not in delims and text[end] != "@":
+                    end += 1
+            else:
+                host_end = end + at_len
+                while host_end < n and text[host_end] not in delims and text[host_end] not in "/@?":
+                    host_end += 1
+                host_seg = text[end + at_len : host_end]
+                if host_seg and "." not in host_seg and host_seg.lower() != "localhost":
+                    end = host_end
+        else:
+            while end < n:
+                sl_len = _match_enc_slash(text, end)
+                if sl_len:
+                    end += sl_len
+                elif text[end] in (" ", "\t"):
+                    end += 1
+                else:
+                    break
+            if end < n and text[end] in ('"', "'") and mid > cur:
+                q = text[end]
+                if end + 1 < n and text[end + 1] not in " \t\r\n,:}]":
+                    close_q = text.find(q, end + 1)
+                    nl_pos = text.find("\n", end + 1)
+                    if close_q != -1 and (nl_pos == -1 or close_q < nl_pos):
+                        end = close_q + 1
+            else:
+                tok_start = end
+                while end < n and text[end] not in delims and text[end] != "@":
+                    end += 1
+                if end == tok_start:
+                    end = mid
+        out.append(text[out_pos:cur])
+        out_pos = end
+        search_from = end
+    if out_pos == 0:
+        return text
+    if out_pos < n:
+        out.append(text[out_pos:])
+    return "".join(out)
+
+
+def _redact_red_slash_trail(match: re.Match[str]) -> str:
+    start = match.start()
+    text = match.string
+    if start > 0 and text[start - 1] == "/" and not (start >= 2 and text[start - 2] == "/"):
+        return match.group(0)
+    return match.group(1)
+
+
+def _redact_dbl_slash_red_runs(text: str) -> str:
+    """Linear O(N) collapse of `//[REDACTED] [REDACTED] secret` (incl. `url=//`, `Bearer //`, `--bearer //`)."""
+    out: list[str] = []
+    out_pos = 0
+    pos = 0
+    n = len(text)
+    red_len = len(_REDACTED)
+    delims = " \t\r\n\"'`,;})]"
+    while pos < n:
+        sl = text.find("//", pos)
+        if sl == -1:
+            break
+        cur = sl + 2
+        while cur < n and text[cur] in (" ", "\t"):
+            cur += 1
+        if not text.startswith(_REDACTED, cur):
+            pos = cur
+            continue
+        run_end = cur + red_len
+        count = 1
+        while run_end < n:
+            scan = run_end
+            while scan < n and text[scan] in (" ", "\t", ":", "/", "-"):
+                scan += 1
+            if scan < n and text.startswith(_REDACTED, scan):
+                run_end = scan + red_len
+                count += 1
+            else:
+                break
+        if count < 2:
+            pos = run_end
+            continue
+        sp = run_end
+        while sp < n and text[sp] in (" ", "\t"):
+            sp += 1
+        if sp == run_end or sp >= n or text[sp] in delims or text[sp] == "@":
+            pos = run_end
+            continue
+        # Stop before HTTP header boundaries such as ` X-Ok: 1`.
+        hdr_m = _HTTP_HDR_BOUNDARY_RE.match(text, run_end)
+        if hdr_m is not None:
+            pos = run_end
+            continue
+        end = sp
+        while end < n and text[end] not in delims and text[end] != "@":
+            end += 1
+        if end == sp:
+            pos = run_end
+            continue
+        # Keep scanning extra space-separated secret tokens after `=` + `//` (not headers).
+        pre_eq = sl
+        while pre_eq > 0 and text[pre_eq - 1] not in " \t\r\n=\"'`,;({[":
+            pre_eq -= 1
+        eq_scan = pre_eq
+        while eq_scan > 0 and text[eq_scan - 1] in (" ", "\t"):
+            eq_scan -= 1
+        if eq_scan > 0 and text[eq_scan - 1] == "=":
+            while end < n:
+                nx = end
+                while nx < n and text[nx] in (" ", "\t"):
+                    nx += 1
+                if nx == end or nx >= n or text[nx] in delims or text[nx] == "@":
+                    break
+                if _HTTP_HDR_BOUNDARY_RE.match(text, end) is not None:
+                    break
+                tok_end = nx
+                while tok_end < n and text[tok_end] not in delims and text[tok_end] != "@":
+                    tok_end += 1
+                if tok_end == nx:
+                    break
+                end = tok_end
+        out.append(text[out_pos:cur])
+        out.append(_REDACTED)
+        out_pos = end
+        pos = end
+    if out_pos == 0:
+        return text
+    if out_pos < n:
+        out.append(text[out_pos:])
+    return "".join(out)
+
+
+def _redact_red_sp_trail(text: str) -> str:
+    """Linear O(N) redaction of secrets smuggled after `[REDACTED] ` in key/URI/auth contexts."""
+    out: list[str] = []
+    out_pos = 0
+    search_from = 0
+    n = len(text)
+    red_len = len(_REDACTED)
+    delims = " \t\r\n\"'`,;})]&?#"
+    while search_from < n:
+        pos = text.find(_REDACTED, search_from)
+        if pos == -1:
+            break
+        cur = pos + red_len
+        sp = cur
+        while sp < n and text[sp] in (" ", "\t"):
+            sp += 1
+        if sp == cur or sp >= n or text[sp] in delims or text[sp] in ("@", "-"):
+            search_from = cur
+            continue
+        # Determine whether `[REDACTED]` sits in a credential context (`=`, `:`, `//`, `Bearer `, `Basic `, `[REDACTED] `).
+        pre_end = pos
+        while pre_end > 0 and text[pre_end - 1] in (" ", "\t"):
+            pre_end -= 1
+        is_dbl_slash = pre_end >= 2 and text[pre_end - 2 : pre_end] == "//"
+        is_kv = pre_end > 0 and text[pre_end - 1] in ("=", ":")
+        is_red_prev = pre_end >= red_len and text[pre_end - red_len : pre_end] == _REDACTED
+        is_auth_prev = False
+        for scheme_w in ("bearer", "basic"):
+            w_len = len(scheme_w)
+            if pre_end >= w_len and text[pre_end - w_len : pre_end].lower() == scheme_w:
+                b_idx = pre_end - w_len - 1
+                if b_idx < 0 or (not text[b_idx].isalnum() and text[b_idx] not in ("_", "-")):
+                    is_auth_prev = True
+                    break
+        if not (is_dbl_slash or is_kv or is_red_prev or is_auth_prev):
+            search_from = cur
+            continue
+        if text.startswith(_REDACTED, sp):
+            search_from = sp
+            continue
+        end = sp
+        while end < n and text[end] not in delims and text[end] != "@":
+            end += 1
+        if end == sp:
+            search_from = cur
+            continue
+        tok = text[sp:end]
+        # Preserve HTTP header boundaries (e.g. `Authorization: Bearer [REDACTED] X-Ok: 1`).
+        if tok.endswith(":") and (end == n or text[end] in (" ", "\t", "\n")):
+            search_from = end
+            continue
+        # Preserve non-secret `key=val` parameters and plain `http(s)://` URLs without userinfo.
+        if "=" in tok:
+            k_part = tok.split("=", 1)[0].lower().replace("-", "").replace("_", "")
+            if k_part and k_part not in _SECRET_KEY_SET:
+                search_from = end
+                continue
+        tok_low = tok.lower()
+        if not is_dbl_slash and tok_low.startswith(("http://", "https://")):
+            search_from = end
+            continue
+        if not is_dbl_slash and not is_red_prev and tok_low in _SAFE_AFTER_RED_WORDS:
+            search_from = end
+            continue
+        out.append(text[out_pos:cur])
+        out_pos = end
+        search_from = end
+    if out_pos == 0:
+        return text
+    if out_pos < n:
+        out.append(text[out_pos:])
+    return "".join(out)
+
+
 def _redact_uri_body(prefix: str, rest: str) -> str:
     low_rest = rest.lower()
     if "@" not in rest and "%40" not in low_rest and "%2540" not in low_rest:
@@ -481,6 +812,8 @@ def _redact_uri_body(prefix: str, rest: str) -> str:
         if at_idx == -1:
             return prefix + rest
         after = auth_path[at_idx + len(at_tok) :]
+        if _starts_with_enc_slash(after):
+            return prefix + _REDACTED + tail
         if _REDACTED in auth_path[:at_idx] and _is_bare_token_host(after):
             return prefix + _REDACTED + tail
         return prefix + _REDACTED + at_tok + after + tail
@@ -489,22 +822,21 @@ def _redact_uri_body(prefix: str, rest: str) -> str:
     at_idx, at_tok = _find_last_at(before_slash)
     if at_idx != -1:
         after_at = auth_path[at_idx + len(at_tok) :]
+        if _starts_with_enc_slash(after_at):
+            return prefix + _REDACTED + tail
         host_part = after_at.split("/", 1)[0]
         if before_slash[:at_idx] == _REDACTED and _is_bare_token_host(host_part) and "/" not in after_at:
             return prefix + _REDACTED + tail
         return prefix + _REDACTED + at_tok + after_at + tail
 
-    # Allow clean `host/@user` paths (e.g., https://medium.com/@alice/post).
+    # Search forward from slash_pos for userinfo smuggled after `/` (e.g. `user:/pw@host` or `host/u:pw@h`),
+    # while allowing clean `host/@user` paths (e.g. `https://medium.com/@alice/post`).
     suspicious_before = (
         before_slash == ""
         or before_slash == _REDACTED
         or "%" in before_slash
         or (":" in before_slash and not _HOST_PORT_RE.match(before_slash))
     )
-    if not suspicious_before:
-        return prefix + rest
-
-    # Search forward from slash_pos for the first path segment holding `@` (e.g., user:/pw@host).
     seg_start = slash_pos + 1
     while seg_start <= len(auth_path):
         next_slash = auth_path.find("/", seg_start)
@@ -513,6 +845,13 @@ def _redact_uri_body(prefix: str, rest: str) -> str:
         at_idx, at_tok = _find_last_at(seg)
         if at_idx != -1:
             after_at = auth_path[seg_start + at_idx + len(at_tok) :]
+            if _starts_with_enc_slash(after_at):
+                return prefix + _REDACTED + tail
+            if not suspicious_before and at_idx == 0 and next_slash != -1 and seg_end > seg_start + len(at_tok):
+                seg_start = next_slash + 1
+                continue
+            if not suspicious_before and at_idx == 0 and next_slash == -1 and len(seg) > len(at_tok):
+                break
             return prefix + _REDACTED + at_tok + after_at + tail
         if next_slash == -1:
             break
@@ -525,6 +864,7 @@ def _redact_bare_at_uris(text: str, low: str) -> str:
     out: list[str] = []
     seen_end = 0
     n = len(text)
+    red_len = len(_REDACTED)
     next_at = text.find("@", 0)
     next_40 = low.find("%40", 0)
     next_2540 = low.find("%2540", 0)
@@ -546,7 +886,12 @@ def _redact_bare_at_uris(text: str, low: str) -> str:
         if pos == -1:
             break
         left = pos
-        while left > seen_end and text[left - 1] not in delims:
+        while left > seen_end:
+            if text[left - 1] == "]" and left - seen_end >= red_len and text[left - red_len : left] == _REDACTED:
+                left -= red_len
+                continue
+            if text[left - 1] in delims:
+                break
             left -= 1
         right = pos + len(at_tok)
         while right < n and text[right] not in delims:
@@ -555,7 +900,7 @@ def _redact_bare_at_uris(text: str, low: str) -> str:
             out.append(text[seen_end:left])
         tok = text[left:right]
         seen_end = right
-        if "://" in tok or (_PCT_SLASH_RE.search(tok) and tok.lower().startswith("http")):
+        if "://" in tok or ("%" in tok and _HAS_ENC_SCHEME_RE.match(tok)):
             out.append(tok)
             continue
         out.append(_redact_one_bare_at(tok))
@@ -565,24 +910,49 @@ def _redact_bare_at_uris(text: str, low: str) -> str:
 
 
 def _redact_one_bare_at(tok: str) -> str:
-    q_idx = len(tok)
-    for sep in ("?", "#"):
-        idx = tok.find(sep)
-        if idx != -1 and idx < q_idx:
-            q_idx = idx
-    auth_path = tok[:q_idx]
-    tail = tok[q_idx:]
+    if "?" in tok or "#" in tok:
+        q_idx = len(tok)
+        for sep in ("?", "#"):
+            idx = tok.find(sep)
+            if idx != -1 and idx < q_idx:
+                q_idx = idx
+        auth_path = tok[:q_idx]
+        tail = tok[q_idx:]
+    else:
+        auth_path = tok
+        tail = ""
     at_idx, at_tok = _find_last_at(auth_path)
     if at_idx == -1:
         return tok
     prefix = auth_path[:at_idx]
     after = auth_path[at_idx + len(at_tok) :]
 
-    if prefix == _REDACTED:
-        host_part = after.split("/", 1)[0]
-        if host_part and host_part.lower() != "localhost" and "." not in host_part and ":" not in host_part:
-            return _REDACTED + tail
-        return tok
+    if _starts_with_enc_slash(after):
+        return _REDACTED + tail
+
+    has_pct = "%" in auth_path
+    if prefix.endswith(_REDACTED):
+        low_pre = prefix[: -len(_REDACTED)].lower()
+        if low_pre == "":
+            host_part = after.split("/", 1)[0]
+            if (
+                "/" not in after
+                and host_part
+                and host_part.lower() != "localhost"
+                and "." not in host_part
+                and ":" not in host_part
+            ):
+                return _REDACTED + tail
+            return tok
+        if low_pre.endswith(("//", "%2f%2f", "%252f%252f")):
+            return tok
+
+    if "@" in prefix:
+        return _REDACTED + at_tok + after + tail
+    if has_pct:
+        low_prefix = prefix.lower()
+        if "%40" in low_prefix or "%2540" in low_prefix:
+            return _REDACTED + at_tok + after + tail
 
     if ":" in prefix:
         head, rest = prefix.split(":", 1)
@@ -596,14 +966,16 @@ def _redact_one_bare_at(tok: str) -> str:
             return tok
         return _REDACTED + at_tok + after + tail
 
-    after_host = after[: after.find("/") if "/" in after else len(after)]
-    if _PCT_SPECIAL_RE.search(prefix) or _PCT_SLASH_RE.search(after_host):
-        return _REDACTED + at_tok + after + tail
+    if has_pct:
+        after_host = after[: after.find("/") if "/" in after else len(after)]
+        if _PCT_SPECIAL_RE.search(prefix) or _PCT_SLASH_RE.search(after_host):
+            return _REDACTED + at_tok + after + tail
 
     if "/" in prefix:
-        first_seg = prefix.split("/", 1)[0]
-        if first_seg and "." in first_seg and ":" not in first_seg and "%" not in first_seg:
-            return tok
+        if prefix.endswith("/") and ":" not in prefix and not has_pct:
+            first_seg = prefix.split("/", 1)[0]
+            if first_seg and "." in first_seg:
+                return tok
         return _REDACTED + at_tok + after + tail
 
     return tok
@@ -653,14 +1025,37 @@ def _redact_cookie_in_quotes(match: re.Match[str]) -> str:
     return f"{quote}{prefix}{_REDACTED}{quote}"
 
 
+def _split_hdr_tail(val: str) -> tuple[str, str]:
+    """Split off a trailing flattened HTTP header (e.g. ` X-Ok: 1`) outside quotes."""
+    in_dq = False
+    in_sq = False
+    scan = 0
+    for m in _HTTP_HDR_BOUNDARY_RE.finditer(val):
+        start = m.start()
+        while scan < start:
+            ch = val[scan]
+            if ch == "\\" and (in_dq or in_sq):
+                scan += 2
+                continue
+            if ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "'" and not in_dq:
+                in_sq = not in_sq
+            scan += 1
+        if not in_dq and not in_sq:
+            return val[:start], val[start:]
+    return val, ""
+
+
 def _redact_cookie_line(match: re.Match[str]) -> str:
     start = match.start()
     if start > 0 and match.string[start - 1] in ('"', "'"):
         return match.group(0)
     prefix, val = match.group(1), match.group(2)
-    if val.strip() == _REDACTED:
+    head, tail = _split_hdr_tail(val)
+    if head.strip() == _REDACTED:
         return match.group(0)
-    return prefix + _REDACTED
+    return prefix + _REDACTED + tail
 
 
 def _redact_auth_in_quotes(match: re.Match[str]) -> str:
@@ -682,16 +1077,17 @@ def _redact_auth_line(match: re.Match[str]) -> str:
     if start > 0 and match.string[start - 1] in ('"', "'"):
         return match.group(0)
     prefix, val = match.group(1), match.group(2)
-    if val.strip() == _REDACTED:
+    head, tail = _split_hdr_tail(val)
+    if head.strip() == _REDACTED:
         return match.group(0)
-    scheme_m = _STD_AUTH_SCHEME_RE.match(val)
+    scheme_m = _STD_AUTH_SCHEME_RE.match(head)
     if scheme_m:
         scheme = scheme_m.group(1)
-        rest = val[len(scheme) :]
+        rest = head[len(scheme) :]
         if rest.strip() == _REDACTED:
             return match.group(0)
-        return f"{prefix}{scheme}{_REDACTED}"
-    return f"{prefix}{_REDACTED}"
+        return f"{prefix}{scheme}{_REDACTED}{tail}"
+    return f"{prefix}{_REDACTED}{tail}"
 
 
 def _redact_basic_standalone(match: re.Match[str]) -> str:
@@ -721,6 +1117,25 @@ def _redact_bearer_standalone(match: re.Match[str]) -> str:
     return prefix + _REDACTED
 
 
+def _redact_prose_auth_pw(match: re.Match[str]) -> str:
+    prefix, raw_val = match.group(1), match.group(2)
+    if raw_val.startswith(('"', "'")):
+        return prefix + _redact_quoted_inner(raw_val)
+    if raw_val == _REDACTED:
+        return match.group(0)
+    low_val = raw_val.lower()
+    if low_val in _PROSE_WORDS or low_val in _STATUS_WORDS or low_val in _JSON_LITERALS:
+        return match.group(0)
+    return prefix + _REDACTED
+
+
+def _split_trailing_dot(raw_val: str) -> tuple[str, str]:
+    stripped = raw_val.rstrip(".")
+    if not stripped:
+        return raw_val, ""
+    return stripped, raw_val[len(stripped) :]
+
+
 def _redact_cli_flags(text: str) -> str:
     out: list[str] = []
     pos = 0
@@ -734,13 +1149,17 @@ def _redact_cli_flags(text: str) -> str:
         if val_m is None:
             continue
         raw_val = val_m.group(1)
-        if raw_val == _REDACTED:
-            continue
-        out.append(text[pos : m.end()])
         if raw_val.startswith(('"', "'")):
-            out.append(_redact_quoted_inner(raw_val))
+            repl = _redact_quoted_inner(raw_val)
+            if repl == raw_val:
+                continue
         else:
-            out.append(_REDACTED)
+            core, trail_dot = _split_trailing_dot(raw_val)
+            if core == _REDACTED:
+                continue
+            repl = _REDACTED + trail_dot
+        out.append(text[pos : m.end()])
+        out.append(repl)
         pos = val_m.end()
     if pos == 0:
         return text
@@ -751,11 +1170,12 @@ def _redact_cli_flags(text: str) -> str:
 
 def _redact_cli_short(match: re.Match[str]) -> str:
     prefix, raw_val = match.group(1), match.group(2)
-    if raw_val == _REDACTED:
-        return match.group(0)
     if raw_val.startswith(('"', "'")):
         return prefix + _redact_quoted_inner(raw_val)
-    return prefix + _REDACTED
+    core, trail_dot = _split_trailing_dot(raw_val)
+    if core == _REDACTED:
+        return match.group(0)
+    return prefix + _REDACTED + trail_dot
 
 
 def _redact_kv_assignments(text: str) -> str:
@@ -814,10 +1234,9 @@ def sanitize_diagnostic(raw: object, limit: int | None = None) -> str:
     if not text:
         return ""
 
-    # Pre-strip smuggling/ANSI runs immediately after `[REDACTED]` so trailing tokens cannot evade redaction.
-    if "\x1b" in text or "\x9b" in text or "\x9d" in text or not text.isascii() or "\x00" in text:
-        if _REDACTED in text:
-            text = _RED_SMUG_TRAIL_RE.sub(r"\1", text)
+    # Pre-strip smuggling/ANSI/control runs immediately after `[REDACTED]` so trailing tokens cannot evade redaction.
+    if _REDACTED in text and (not text.isascii() or "\x1b" in text or _FAST_CTRL_RE.search(text) is not None):
+        text = _strip_red_smug_trail(text)
     text = _strip_unicode_smuggling(text)
     low = text.lower()
 
@@ -843,10 +1262,19 @@ def sanitize_diagnostic(raw: object, limit: int | None = None) -> str:
     if "MC4CAQAw" in text or "MC8CAQAw" in text:
         text = _DER_ED25519_PKCS8_RE.sub(_REDACTED, text)
 
-    # Redacted schemeless `=//[REDACTED] [REDACTED] secret` forms and webhooks.
-    if _REDACTED in text and "//" in text and "=" in text:
-        text = _EQ_DBL_SLASH_RED_RE.sub(r"\1" + _REDACTED, text)
-        text = _EQ_DBL_SLASH_SINGLE_RED_RE.sub(r"\1" + _REDACTED, text)
+    # Redacted smuggling (`[REDACTED]@/s`, `[REDACTED]/s`, `//k=[REDACTED] s`, `//[REDACTED] [REDACTED] s`, `=[REDACTED] s`).
+    if _REDACTED in text:
+        if "@" in text or "%40" in low or "%2540" in low:
+            text = _RED_AT_SLASH_RE.sub(r"\1", text)
+        if "//" in text:
+            text = _redact_dbl_slash_red_runs(text)
+            if "=" in text:
+                text = _DBL_SLASH_EQ_RED_RE.sub(r"\1" + _REDACTED, text)
+                text = _EQ_DBL_SLASH_SINGLE_RED_RE.sub(r"\1" + _REDACTED, text)
+        if "/" in text or "%2f" in low or "%252f" in low:
+            text = _RED_SLASH_TRAIL_RE.sub(_redact_red_slash_trail, text)
+        if " " in text or "\t" in text:
+            text = _redact_red_sp_trail(text)
         low = text.lower()
     if "hooks.slack" in low or "govslack.com" in low:
         text = _WEBHOOK_SLACK_RE.sub(r"\1" + _REDACTED, text)
@@ -866,7 +1294,7 @@ def sanitize_diagnostic(raw: object, limit: int | None = None) -> str:
         text = _redact_bare_at_uris(text, low)
         low = text.lower()
 
-    # Headers, auth schemes, CLI flags, and key/value (incl. env, JSON, enc1, enc2).
+    # Headers, auth schemes, CLI flags, prose auth passwords, and key/value (incl. env, JSON, enc1, enc2).
     if "cookie" in low:
         text = _COOKIE_HDR_QUOTED_RE.sub(lambda m: m.group(1) + _redact_quoted_inner(m.group(2)), text)
         text = _COOKIE_HDR_IN_QUOTES_RE.sub(_redact_cookie_in_quotes, text)
@@ -885,13 +1313,17 @@ def sanitize_diagnostic(raw: object, limit: int | None = None) -> str:
         text = _BEARER_STANDALONE_RE.sub(_redact_bearer_standalone, text)
     if "--" in text:
         text = _redact_cli_flags(text)
-    if "-u" in low:
-        text = _CLI_CURL_SHORT_U_RE.sub(_redact_cli_short, text)
+    if "-" in text and ("-u" in low or ("u" in low and ("curl" in low or "wget" in low or "http" in low))):
+        if "-u" in low:
+            text = _CLI_CURL_SHORT_U_RE.sub(_redact_cli_short, text)
         text = _CLI_CURL_CTX_U_RE.sub(_redact_cli_short, text)
     if "-b" in low:
         text = _CLI_SHORT_B_RE.sub(_redact_cli_short, text)
     if "=" in text or ":" in text or "%3d" in low or "%3a" in low or "%253d" in low or "%253a" in low:
         text = _redact_kv_assignments(text)
+        low = text.lower()
+    if "password" in low or "passwd" in low or "passphrase" in low or "pwd" in low or "pw " in low or "secret" in low or "token" in low:
+        text = _PROSE_AUTH_PW_RE.sub(_redact_prose_auth_pw, text)
         low = text.lower()
 
     # Standalone token prefixes and age secret keys.
@@ -910,6 +1342,42 @@ def sanitize_diagnostic(raw: object, limit: int | None = None) -> str:
     return text
 
 
+_JSON_OUT_RE = re.compile(r'["{}\[\]]')
+_JSON_STR_RE = re.compile(r'["\\]')
+
+
+def _check_json_depth(raw_text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Raise ValueError if JSON object/array nesting exceeds `max_depth`."""
+    depth = 0
+    pos = 0
+    n = len(raw_text)
+    in_str = False
+    while pos < n:
+        if in_str:
+            m = _JSON_STR_RE.search(raw_text, pos)
+            if m is None:
+                return
+            if m.group(0) == "\\":
+                pos = m.end() + 1
+            else:
+                in_str = False
+                pos = m.end()
+            continue
+        m = _JSON_OUT_RE.search(raw_text, pos)
+        if m is None:
+            return
+        ch = m.group(0)
+        pos = m.end()
+        if ch == '"':
+            in_str = True
+        elif ch in ("{", "["):
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds max depth {max_depth}")
+        elif depth > 0:
+            depth -= 1
+
+
 def _reject_json_constant(val: str) -> NoReturn:
     raise ValueError(f"invalid JSON constant: {sanitize_diagnostic(val, 32)}")
 
@@ -924,6 +1392,7 @@ def _strict_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _strict_json_loads(raw_text: str) -> Any:
+    _check_json_depth(raw_text)
     return json.loads(
         raw_text,
         parse_constant=_reject_json_constant,
@@ -967,7 +1436,7 @@ def _has_invalid_path_chars(path: str) -> bool:
         cp = ord(ch)
         if cp < 0x20 or cp == 0x7F:
             return True
-        if unicodedata.category(ch) in ("Cc", "Cs"):
+        if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp"):
             return True
     return False
 
@@ -1115,8 +1584,8 @@ def _atomic_write_json_at(
             tmp_fd = -1
             fh.write(payload_bytes)
             fh.flush()
-            os.fsync(fh.fileno())
             os.fchmod(fh.fileno(), target_mode)
+            os.fsync(fh.fileno())
         if not _verify_target_unchanged(dir_fd, orig_dev, orig_ino):
             return False
         os.replace(tmp_name, MCP_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
