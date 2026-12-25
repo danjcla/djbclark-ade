@@ -388,7 +388,7 @@ _TOKEN_PREFIX_RE = re.compile(
     r"glpat-[A-Za-z0-9_-]{8,}|"
     r"npm_[A-Za-z0-9]{8,}|"
     r"pypi-[A-Za-z0-9_-]{12,}|"
-    r"hf_[A-Za-z0-9]{8,}|"
+    r"hf_[A-Za-z0-9]{8,}(?![A-Za-z0-9_])|"
     r"sbp_[A-Za-z0-9]{12,}|"
     r"dop_v1_[a-f0-9]{16,}|"
     r"ya29\.[A-Za-z0-9_-]{12,}|"
@@ -910,6 +910,7 @@ def _redact_uri_userinfo(text: str) -> str:
         steps: list[tuple[int, int, int]] = []
         last_ev_step = 0
         last_at = -1
+        last_at_len = 0
         bare_end = -1
         saw_bare_trigger = False
         while scan < n:
@@ -963,8 +964,9 @@ def _redact_uri_userinfo(text: str) -> str:
                 if fail_end > skip_red_until:
                     skip_red_until = fail_end
 
-            if ch == "@" and enc_level == 0:
+            if ch == "@":
                 last_at = scan
+                last_at_len = 1
                 saw_bare_trigger = False
                 bare_end = -1
                 last_ev_step = len(steps)
@@ -982,7 +984,7 @@ def _redact_uri_userinfo(text: str) -> str:
                 scan += 1
                 prev_kind = "at"
                 continue
-            if ch == ":" and enc_level == 0:
+            if ch == ":":
                 if prev_kind == "at":
                     tok_e = _tok_end(scan + 1, enc_level)
                     if tok_e > scan + 1:
@@ -992,7 +994,7 @@ def _redact_uri_userinfo(text: str) -> str:
                 scan += 1
                 prev_kind = "colon"
                 continue
-            if ch == "/" and enc_level <= 1:
+            if ch == "/":
                 if prev_kind in ("start", "colon", "at", "redacted", "slash"):
                     if prev_kind == "at" or prev_kind == "colon" or (prev_kind == "start" and scheme_name != "file"):
                         tok_s = scan + 1
@@ -1030,7 +1032,7 @@ def _redact_uri_userinfo(text: str) -> str:
                 while sp_scan < n and text[sp_scan] in " \t":
                     sp_scan += 1
                 if sp_scan < n and (
-                    (text[sp_scan] == "@" and enc_level == 0)
+                    text[sp_scan] == "@"
                     or (has_pct and text[sp_scan] == "%" and _match_encoded_at(text, sp_scan, enc_level))
                 ):
                     scan = sp_scan
@@ -1048,6 +1050,7 @@ def _redact_uri_userinfo(text: str) -> str:
                     at_len = 0
                 if at_len:
                     last_at = scan
+                    last_at_len = at_len
                     saw_bare_trigger = False
                     bare_end = -1
                     last_ev_step = len(steps)
@@ -1148,9 +1151,11 @@ def _redact_uri_userinfo(text: str) -> str:
                 if dm is not None:
                     dm[s_pos] |= bit
         if last_at >= start and not (saw_bare_trigger and bare_end > last_at):
+            tok_s = last_at + last_at_len
+            tok_e = _tok_end(tok_s, enc_level)
             out.append(text[pos:start])
             out.append("[REDACTED]")
-            pos = last_at
+            pos = tok_e if (tok_e > tok_s and not _is_valid_bare_host(text[tok_s:tok_e])) else last_at
         elif saw_bare_trigger and bare_end > start:
             out.append(text[pos:start])
             out.append("[REDACTED]")
@@ -1173,22 +1178,10 @@ def _plain_bare_repl(m: re.Match[str]) -> str:
     return "[REDACTED]@"
 
 
-def _is_red_at_bare_host(
-    text: str,
-    left: int,
-    after: int,
-    tok_e: int,
-    has_pct: bool,
-    low_text: str,
-) -> bool:
-    if left >= 3 and text[left - 3:left] == "://":
-        return True
-    if has_pct and (
-        (left >= 9 and low_text[left - 9:left] == "%3a%2f%2f")
-        or (left >= 15 and low_text[left - 15:left] == "%253a%252f%252f")
-    ):
-        return True
-    tok = text[after:tok_e]
+def _is_valid_bare_host(tok: str) -> bool:
+    tok = tok.rstrip(".,)")
+    if not tok:
+        return False
     host_part = tok.rsplit(":", 1)[0] if (":" in tok and tok.rsplit(":", 1)[1].isdigit()) else tok
     if host_part.lower() == "localhost":
         return True
@@ -1349,7 +1342,7 @@ def _redact_bare_userinfo(text: str) -> str:
                     if (
                         tok_e > at_end
                         and (tok_e >= n or text[tok_e] != "@")
-                        and not _is_red_at_bare_host(text, left, at_end, tok_e, False, low_text)
+                        and not _is_valid_bare_host(text[at_end:tok_e])
                     ):
                         out.append(text[pos:left])
                         out.append("[REDACTED]")
@@ -1542,7 +1535,7 @@ def _redact_bare_userinfo(text: str) -> str:
                     if (
                         tok_e > after
                         and (tok_e >= n or text[tok_e] != "@")
-                        and not _is_red_at_bare_host(text, left, after, tok_e, has_pct, low_text)
+                        and not _is_valid_bare_host(text[after:tok_e])
                     ):
                         out.append(text[pos:left])
                         out.append("[REDACTED]")

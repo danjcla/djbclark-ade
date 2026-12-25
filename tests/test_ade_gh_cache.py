@@ -1235,6 +1235,18 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         _join("cu", "rl -u ", secret, "; done"),
         _join("[cu", "rl -u alice:", secret, ",]"),
         _join("--to", "ken=[[REDACTED]][[REDACTED]] ", secret),
+        # Wave 6: mixed-encoding userinfo, non-host [REDACTED]@<S>/p, hf_ token boundary
+        _join("https%3A%2F%2F", "alice:", secret, "@example.com/p"),
+        _join("https%253A%252F%252F", "alice:", secret, "@example.com/p"),
+        _join("https%3A%2F%2F", "alice%3A", secret, "@example.com/p"),
+        _join("https%253A%252F%252F", "alice%253A", secret, "@example.com/p"),
+        _join("https://[REDACTED]@", secret, "/p"),
+        _join("https://[REDACTED]@", secret),
+        _join("https%3A%2F%2F[REDACTED]@", secret, "/p"),
+        _join("https%3A%2F%2F%5BREDACTED%5D%40", secret, "%2Fp"),
+        _join("https%253A%252F%252F%255BREDACTED%255D%2540", secret, "%252Fp"),
+        _join("https://alice:", secret, "@", secret, "/p"),
+        _join("hf", "_", secret, "1234"),
     ]
     der_fragments = (
         "EvgIBADANBgkqhkiG9w0",
@@ -1290,6 +1302,13 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
     assert gh_cache.sanitize_diagnostic(_join("cu", "rl -u alice:", secret, ".")) == "curl -u [REDACTED]."
     assert gh_cache.sanitize_diagnostic(_join("--to", "ken=eyJ", "aaaaaaaaaa.", secret, "bbb.cccccc; done")) == "--token=[REDACTED]; done"
     assert gh_cache.sanitize_diagnostic(_join("[cu", "rl -u alice:", secret, ",]")) == "[curl -u [REDACTED],]"
+    assert gh_cache.sanitize_diagnostic(_join("https%3A%2F%2F", "alice:", secret, "@example.com/p")) == "https%3A%2F%2F[REDACTED]@example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("https%253A%252F%252F", "alice:", secret, "@example.com/p")) == "https%253A%252F%252F[REDACTED]@example.com/p"
+    assert gh_cache.sanitize_diagnostic(_join("https://[REDACTED]@", secret, "/p")) == "https://[REDACTED]/p"
+    assert gh_cache.sanitize_diagnostic(_join("https%3A%2F%2F%5BREDACTED%5D%40", secret, "%2Fp")) == "https%3A%2F%2F[REDACTED]%2Fp"
+    assert gh_cache.sanitize_diagnostic(_join("https%253A%252F%252F%255BREDACTED%255D%2540", secret, "%252Fp")) == "https%253A%252F%252F[REDACTED]%252Fp"
+    assert gh_cache.sanitize_diagnostic(_join("https://alice:", secret, "@", secret, "/p")) == "https://[REDACTED]/p"
+    assert gh_cache.sanitize_diagnostic(_join("hf", "_", secret, "1234")) == "[REDACTED]"
 
     # Curl URL preservation.
     for curl_sample in (
@@ -1322,9 +1341,17 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         "https://[REDACTED]/path",
         "https://[REDACTED]/path?user=bob@example.com",
         "https://[REDACTED]@example.com/path",
+        "https://[REDACTED]@example.com/p",
         "https://[REDACTED]@example.com:8080/p",
-        "https://[REDACTED]@internal/p",
+        "https://[REDACTED]@localhost/p",
+        "https://[REDACTED]@localhost:8080/p",
+        "https%3A%2F%2Fexample.com/@alice/post",
+        "https%253A%252F%252Fexample.com/@alice/post",
+        "https%253A%252F%252Fexample.com:8443/@alice/post",
+        "https%3A%2F%2F[REDACTED]%40example.com%2Fp",
         "[REDACTED]@example.com/a",
+        "hf_download_file_helper",
+        "hf_1234567890_foo",
         "file:///etc/passwd",
         "git@github.com:org/repo.git",
         "mailto:alice@example.com",
@@ -1385,6 +1412,11 @@ def test_sanitize_diagnostic_leaks_idempotency_preservation_and_linear_time():
         lambda n: "https://a@" + "https%253A%252F%252F" * (n // 20),
         lambda n: "https%253A%252F%252F[REDACTED]x" * (n // 31),
         lambda n: "https://[REDACTED]/a/" * (n // 21),
+        lambda n: "https%253A%252F%252Fa:b" * (n // 23),
+        lambda n: "https%253A%252F%252Fa@" * (n // 22),
+        lambda n: "https%3A%2F%2Fa:b" * (n // 17),
+        lambda n: "https%3A%2F%2Fa@" * (n // 16),
+        lambda n: "https%3A%2F%2F[REDACTED]@x/" * (n // 27),
     ):
         s50 = probe(50_000)
         s100 = probe(100_000)
