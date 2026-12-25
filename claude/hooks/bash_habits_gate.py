@@ -75,6 +75,9 @@ macOS-only too: `open-clean` exists only for the Mac `open`.
 Words inside quotes, heredoc bodies and comments do not count. Fails open on any parse error.
 The tool table is separate from bin/gnu-tools-check's, which flags every long option on its
 basics (its job is to find code to review); a hook that blocks a live command must not guess.
+10. A foreground wait (deny, 2026-12-24): `foreground_wait_reason`, docs/bash-habits-gate.md "Foreground waits".
+    `BASH_HABITS_WAIT_OFF=1` turns off this rule alone.
+
 Escape hatch for the operator: BASH_HABITS_GATE_OFF=1.
 """
 
@@ -1184,6 +1187,90 @@ def gh_poll_loop_warning(text: str, depth: int = 0) -> str | None:
             hit = gh_poll_loop_warning("\n".join(body), depth + 1) if fed else None
             if hit:
                 return hit
+    return None
+
+
+FOREGROUND_WAIT_REASON = (
+    "This command holds the turn waiting ({what}). No agent blocks its turn on a wait (2026-12-24: a lead sat in a "
+    "foreground polling loop until the operator had to interrupt it). Run it detached and end the turn or do other "
+    "work: Claude Code sets `run_in_background: true` on this call; every other agent runs "
+    "`~/src/djbclark-ade/bin/ade-wake-when -- CMD...` (or `-- bash -c '<loop>'`), which returns at once and sends "
+    "you a Paseo message when CMD ends. A check now is a one-shot command with no loop and no long sleep.")
+FOREGROUND_SLEEP_MAX = 60.0     # total literal sleep a foreground command may hold
+FOREGROUND_LOOP_SLEEP = 5.0     # a loop sleeping this long or longer per pass is a polling wait
+MAY_WAIT_RE = re.compile(r"sleep|watch|gh-pr-wait|wait|listen|tail")     # cheap prefilter: nothing else can wait
+
+
+def _sleep_seconds(stage: str) -> float:
+    """Seconds a `sleep` stage waits, 0.0 when it is not a literal sleep (same wrapper rules as `_short_sleep_arg`)."""
+    head, rest = command_word(stage)
+    for _ in range(8):
+        base = os.path.basename(head)
+        if base not in SHELL_KW and base not in EXTRA_WRAP:
+            break
+        head, rest = command_word(" ".join(rest))
+    if os.path.basename(head) not in ("sleep", "gsleep"):
+        return 0.0
+    total = 0.0
+    for tok in _drop_redirections(" ".join(rest)):
+        m = SLEEP_DUR_RE.match(tok)
+        if m:
+            total += float(m.group("num")) * SLEEP_UNITS[(m.group("unit") or "").lower()]
+    return total
+
+
+def _watch_command(stage: str) -> str | None:
+    """The label of a command that by design blocks until something happens, else None."""
+    head, rest = command_word(stage)
+    if os.path.basename(head) == "deadline" and "--" in rest:
+        head, rest = command_word(" ".join(rest[rest.index("--") + 1:]))
+    base = os.path.basename(head)
+    if base == "watch" and rest:
+        return "watch"
+    if base == "gh-pr-wait" and rest[:1] != ["cleanup"]:
+        return "gh-pr-wait"
+    if base == "paseo" and rest[:1] == ["wait"]:
+        return "paseo wait"
+    if base == "tail" and any(re.fullmatch(r"-[0-9a-zA-Z]*[fF][0-9a-zA-Z]*|--follow(=.*)?", a) for a in rest):
+        return "tail -f"
+    if base == "gh":
+        if rest[:2] == ["run", "watch"] or rest[:2] == ["event", "listen"]:
+            return "gh " + " ".join(rest[:2])
+        if rest[:2] == ["pr", "checks"] and "--watch" in rest:
+            return "gh pr checks --watch"
+    return None
+
+
+def foreground_wait_reason(cmd: str, depth: int = 0) -> str | None:
+    """Deny reason when a foreground command would hold the turn waiting, else None.
+
+    A command that backgrounds itself (`&`, or `ade-wake-when`) is not judged here."""
+    if not MAY_WAIT_RE.search(cmd):
+        return None
+    plain = strip_literals(cmd)
+    if bg_operator(plain):
+        return None
+    for view in command_views(plain):
+        stages = [st for pl in re.split(r"&&|\|\||;|\n|&", view) for st in re.split(r"\|&?", pl)]
+        if any(os.path.basename(command_word(st)[0]) == "ade-wake-when" for st in stages):
+            return None
+        sleeps = [_sleep_seconds(st) for st in stages]
+        if LOOP_KW_RE.search(view) and max(sleeps, default=0.0) >= FOREGROUND_LOOP_SLEEP:
+            return FOREGROUND_WAIT_REASON.format(what="a loop that sleeps between checks")
+        if sum(sleeps) > FOREGROUND_SLEEP_MAX:
+            return FOREGROUND_WAIT_REASON.format(what=f"sleep totalling {sum(sleeps):g} s")
+        for st in stages:
+            label = _watch_command(st)
+            if label:
+                return FOREGROUND_WAIT_REASON.format(what=f"`{label}`")
+    if depth < 3:
+        raw = _drop_heredocs(cmd)
+        spans = quoted_spans(raw)
+        for m in SHELL_C.finditer(raw):
+            if not _in_prose(raw, spans, m.start("sh")):
+                hit = foreground_wait_reason(m.group(2)[1:-1], depth + 1)
+                if hit:
+                    return hit
     return None
 
 
@@ -2361,8 +2448,10 @@ def _budget() -> float:
     return min(value, BUDGET_MAX) if value > 0 else BUDGET_SECONDS
 
 
-def _check_shell(cmd: str, explicit_sends: bool) -> tuple[str | None, str | None]:
+def _check_shell(cmd: str, explicit_sends: bool, waits: bool = False) -> tuple[str | None, str | None]:
     reason, warning = check(cmd)
+    if waits and (reason is None or _rewritable(reason)):
+        reason = foreground_wait_reason(cmd) or reason
     if explicit_sends and (reason is None or _rewritable(reason)):
         try:
             from archived_send_gate import explicit_behavior_reason  # noqa: PLC0415
@@ -2373,16 +2462,16 @@ def _check_shell(cmd: str, explicit_sends: bool) -> tuple[str | None, str | None
     return reason, warning
 
 
-def _check_guarded(cmd: str, explicit_sends: bool = False) -> tuple[str | None, str | None]:
+def _check_guarded(cmd: str, explicit_sends: bool = False, waits: bool = False) -> tuple[str | None, str | None]:
     """`check(cmd)` as `main()` ran it before the budget: an error inside the scan passes the command on (None, None)."""
     try:
-        return _check_shell(cmd, explicit_sends)
+        return _check_shell(cmd, explicit_sends, waits)
     except (re.error, TypeError, AttributeError, IndexError):
         return None, None
 
 
 def check_within_budget(cmd: str, deadline: float | None = None, *,
-                        explicit_sends: bool = False) -> tuple[str | None, str | None]:
+                        explicit_sends: bool = False, waits: bool = False) -> tuple[str | None, str | None]:
     """`check(cmd)`, failing CLOSED when it runs past the budget: a gate killed by the hook timeout lets the command run
     unchecked (rounds 1 to 3 of PR 918 each found a quadratic scan, and `$((` x 2000 is slow on master too). `check` runs in
     a forked child that reports through a pipe; the parent waits with a timeout and kills the child. A signal timer is not
@@ -2402,7 +2491,7 @@ def check_within_budget(cmd: str, deadline: float | None = None, *,
         if left <= 0:
             return BUDGET_REASON.format(budget=budget), None
     if not hasattr(os, "fork"):
-        return _check_guarded(cmd, explicit_sends)
+        return _check_guarded(cmd, explicit_sends, waits)
     rfd = wfd = -1
     try:
         rfd, wfd = os.pipe()
@@ -2414,7 +2503,7 @@ def check_within_budget(cmd: str, deadline: float | None = None, *,
                     os.close(fd)
                 except OSError:
                     pass
-        return _check_guarded(cmd, explicit_sends)
+        return _check_guarded(cmd, explicit_sends, waits)
     if pid == 0:
         status = 1
         try:
@@ -2422,7 +2511,7 @@ def check_within_budget(cmd: str, deadline: float | None = None, *,
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
             signal.alarm(int(math.ceil(left)) + CHILD_GRACE)
             try:
-                payload = json.dumps(["ok", *_check_shell(cmd, explicit_sends)])
+                payload = json.dumps(["ok", *_check_shell(cmd, explicit_sends, waits)])
             except (re.error, TypeError, AttributeError, IndexError):
                 payload = json.dumps(["skip", None, None])      # main() passes the command on these, as before
             data = payload.encode()
@@ -2521,11 +2610,21 @@ def main() -> None:
     if isinstance(cmd, list):                    # an argv such as ["bash", "-lc", "<script>"]
         cmd = cmd[-1] if cmd else ""
     cmd = str(cmd or "")
+    waits = not (data.get("tool_input") or {}).get("run_in_background") and not os.environ.get("BASH_HABITS_WAIT_OFF")
+    if mode == "--pi":              # Pi runs the wait rule only (pi-extensions/wait-guard)
+        try:
+            waiting = foreground_wait_reason(cmd) if waits else None
+        except (re.error, TypeError, AttributeError, IndexError):
+            waiting = None
+        if waiting:
+            print(waiting, file=sys.stderr)
+            sys.exit(2)
+        sys.exit(0)
     deadline = time.monotonic() + _budget()
     if mode == "--claude" and data.get("tool_name") == "Bash" and "paseo" in cmd:
-        reason, warn = check_within_budget(cmd, deadline, explicit_sends=True)
+        reason, warn = check_within_budget(cmd, deadline, explicit_sends=True, waits=waits)
     else:
-        reason, warn = check_within_budget(cmd, deadline)
+        reason, warn = check_within_budget(cmd, deadline, waits=waits)
     rewritten = None
     if _rewritable(reason):
         # a worktree-isolated sub-agent's guard refuses a command a hook changed (claude/hooks/rtk_hook.py), so it is denied there
