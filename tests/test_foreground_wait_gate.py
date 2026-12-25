@@ -36,6 +36,11 @@ from bash_habits_gate import foreground_wait_reason  # noqa: E402
     "gh-pr-checks 5 --watch --interval 60",
     "nice -n 10 sleep 600",
     "env -i sleep 600",
+    'sleep "infinity"',
+    "sleep '600s'",
+    "paseo 'wait' abc",
+    "env -u FOO sleep 600",
+    "env --chdir /tmp sleep 600",
     "setsid -w sleep 600",
     "deadline run --budget 1h -- sleep 600",
     "watch -n 5 date",
@@ -55,6 +60,7 @@ def test_foreground_waits_are_denied(cmd):
     "~/src/djbclark-ade/bin/ade-wake-when -- bash -c 'while true; do sleep 90; done'",
     "nohup ./wait.sh >log 2>&1 &",
     "tail -5 log",
+    "gh pr checks 5 --watch=false",
 ])
 def test_non_waiting_commands_pass(cmd):
     assert foreground_wait_reason(cmd) is None
