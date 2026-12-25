@@ -406,6 +406,99 @@ class AdeReadyFailClosedTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 2, f"expected exit 2 for pattern {pat!r}, stdout={res.stdout}")
                 self.assertIn("invalid files pattern", res.stderr)
 
+    def _init_full_queue_repo(self, repo: Path) -> None:
+        _init_repo(repo)
+        qd = repo / "docs" / "queue.d"
+        (qd / "_header.md").write_text("# Queue\n\nIntro.\n", encoding="utf-8")
+        headings = {
+            "stale": "## Stale\n",
+            "carried": "## Carried\n",
+            "closed": "## Closed\n",
+            "done": "## Done\n",
+        }
+        for sec, heading in headings.items():
+            sdir = qd / sec
+            sdir.mkdir(parents=True, exist_ok=True)
+            (sdir / "_section.md").write_text(heading, encoding="utf-8")
+
+    def test_kind_docs_and_shared_fragment_passes_both_ade_queue_and_ade_ready(self) -> None:
+        import ade_queue
+
+        bin_queue = ROOT / "bin" / "ade-queue"
+        with TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            state = base / "state"
+            self._init_full_queue_repo(repo)
+            _write_fragment(
+                repo,
+                "14",
+                "docs-with-shared",
+                "Docs update",
+                kind="docs",
+                shared=["changelog.d/*"],
+            )
+
+            self.assertEqual(ade_ready.ALLOWED_KEYS, ade_queue.KEYS)
+            _, _, loaded = ade_queue.load(repo)
+            self.assertEqual(len(loaded["carried"]), 1)
+            self.assertEqual(loaded["carried"][0].kind, "docs")
+            self.assertEqual(loaded["carried"][0].shared, ["changelog.d/*"])
+
+            build = subprocess.run(
+                [sys.executable, str(bin_queue), "--repo", str(repo), "build"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            check = subprocess.run(
+                [sys.executable, str(bin_queue), "--repo", str(repo), "build", "--check"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(check.returncode, 0, check.stderr)
+
+            res = _run_cli("--repo", str(repo), "--state-dir", str(state), "--json")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["counts"]["ready"], 1)
+            self.assertEqual(data["items"][0]["id"], "14")
+            self.assertEqual(data["items"][0]["state"], "ready")
+
+    def test_invalid_kind_and_shared_rejected_consistently_by_both_tools(self) -> None:
+        bin_queue = ROOT / "bin" / "ade-queue"
+        bad_cases = [
+            ("empty-kind", "kind:\n"),
+            ("uppercase-kind", "kind: Docs\n"),
+            ("digit-kind", "kind: 123\n"),
+            ("slash-kind", "kind: docs/extra\n"),
+            ("non-list-shared", "shared: changelog.d/*\n"),
+            ("abs-shared", "shared: [/etc/passwd]\n"),
+            ("dotdot-shared", "shared: [a/../b]\n"),
+        ]
+        for label, extra_line in bad_cases:
+            with self.subTest(case=label), TemporaryDirectory() as td:
+                base = Path(td)
+                repo = base / "repo"
+                state = base / "state"
+                self._init_full_queue_repo(repo)
+                frag = repo / "docs" / "queue.d" / "carried" / "5-bad.md"
+                frag.write_text(
+                    f"---\nid: 5\nstatus: open\n{extra_line}---\n**Bad {label}**: body.\n",
+                    encoding="utf-8",
+                )
+                q_res = subprocess.run(
+                    [sys.executable, str(bin_queue), "--repo", str(repo), "validate"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(q_res.returncode, 1, f"ade-queue should reject {label}: {q_res.stdout}")
+                r_res = _run_cli("--repo", str(repo), "--state-dir", str(state), "--json")
+                self.assertEqual(r_res.returncode, 2, f"ade-ready should reject {label}: {r_res.stdout}")
+
 
 class AdeReadyDependencyAndGitLogTests(unittest.TestCase):
     def test_dep_open_vs_landed_in_git_log_vs_typo_warning(self) -> None:

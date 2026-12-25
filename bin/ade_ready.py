@@ -207,39 +207,12 @@ def _scoped_state_dir(state_dir: Optional[Path]) -> Iterator[None]:
 
 
 def _parse_frontmatter(text: str, where: str) -> tuple[dict[str, str], str]:
-    """Parse `---` front matter supporting ade_queue keys plus optional `shared` and `kind`."""
-    lines = text.split("\n")
-    if not lines or lines[0].rstrip() != "---":
-        raise ReadyError([f"{where}: must start with a `---` front matter line"])
+    """Parse `---` front matter using `ade_queue.parse_fragment` so both tools enforce identical keys."""
+    aq = _queue_mod()
     try:
-        end = next(i for i in range(1, len(lines)) if lines[i].rstrip() == "---")
-    except StopIteration:
-        raise ReadyError([f"{where}: front matter is not closed by `---`"]) from None
-    meta: dict[str, str] = {}
-    problems: list[str] = []
-    for n, line in enumerate(lines[1:end], 2):
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        m = re.match(r"^([a-z_]+):\s*(.*?)\s*$", line)
-        if not m:
-            problems.append(f"{where}:{n}: not a `key: value` line")
-            continue
-        k, v = m.group(1), m.group(2)
-        if k not in ALLOWED_KEYS:
-            problems.append(f"{where}:{n}: unknown key {k!r} (one of {', '.join(ALLOWED_KEYS)})")
-        elif k in meta:
-            problems.append(f"{where}:{n}: duplicate key {k!r}")
-        else:
-            if k in ("files", "deps", "shared") and "]" in v:
-                idx = v.rindex("]")
-                tail = v[idx + 1 :].strip()
-                if not tail or tail.startswith("#"):
-                    v = v[: idx + 1]
-            meta[k] = v
-    if problems:
-        raise ReadyError(problems)
-    body = "\n".join(lines[end + 1 :]).strip("\n")
-    return meta, body
+        return aq.parse_fragment(text, where)
+    except aq.QueueError as exc:
+        raise ReadyError(exc.problems) from None
 
 
 def _check_queue_dir_chain(repo: Path, section: str) -> Path:
@@ -310,9 +283,12 @@ def load_carried_items(repo: Path) -> list[QueueItem]:
             else:
                 problems.append(f"{rel}: order {meta['order']!r} must be an integer")
 
-        kind = meta.get("kind", "")
-        if kind and not KIND_RE.match(kind):
-            problems.append(f"{rel}: kind {kind!r} must match {KIND_RE.pattern}")
+        kind = ""
+        if "kind" in meta:
+            if aq.KIND_RE.match(meta["kind"]):
+                kind = meta["kind"]
+            else:
+                problems.append(f"{rel}: kind {meta['kind']!r} must match {aq.KIND_RE.pattern}")
 
         lists: dict[str, list[str]] = {"files": [], "shared": [], "deps": []}
         for k in ("files", "shared", "deps"):
