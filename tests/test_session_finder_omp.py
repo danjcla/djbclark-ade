@@ -87,7 +87,23 @@ def test_resume_contract_and_validation(tmp_path, monkeypatch):
     noncanonical = root / "proj" / "daily.jsonl"
     assert omp.RESUME(f"omp:{noncanonical}", "/unused") == f"omp --resume={noncanonical}"
 
-    for bad in (None, 123, b"omp:/a", "", "pi:/a", f"omp:{canonical}\x00", f"omp:{canonical}\n", f"omp:{canonical}\ud800", f"omp:{canonical}\x9b"):
+    for bad in (
+        None,
+        123,
+        b"omp:/a",
+        "",
+        "pi:/a",
+        f"omp:{canonical}\x00",
+        f"omp:{canonical}\n",
+        f"omp:{canonical}\ud800",
+        f"omp:{canonical}\x9b",
+        f"omp:{canonical}\u200b",
+        f"omp:{canonical}\u202e",
+        f"omp:{canonical}\u2066",
+        f"omp:{canonical}\u061c",
+        f"omp:{canonical}\u2028",
+        f"omp:{canonical}\u2029",
+    ):
         assert omp.RESUME(bad, "/unused") == ""
 
     def bad_resolve(self):
@@ -294,7 +310,18 @@ def test_live_among_validation_isolation_and_strict_json(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", fake_ok)
     valid_ids = [f"s{i}" for i in range(199)]
-    bad_ids = ["bad\x00id", "bad\nid", "bad\x1bid", "bad\ud800id"]
+    bad_ids = [
+        "bad\x00id",
+        "bad\nid",
+        "bad\x1bid",
+        "bad\ud800id",
+        "bad\u200bid",
+        "bad\u202eid",
+        "bad\u2066id",
+        "bad\u061cid",
+        "bad\u2028id",
+        "bad\u2029id",
+    ]
     held, unknown = omp.live_among([*valid_ids, *bad_ids, {"unhashable": 1}, "", 99, valid_ids[0]])
     assert len(seen_calls) == 1
     cmd, kwargs = seen_calls[0]
@@ -537,3 +564,182 @@ def test_sanitize_diagnostic_linear_scaling_and_latency():
                 break
         assert t_large < 0.30, (t_small, t_large, ratio)
         assert ratio < 8.0, (t_small, t_large, ratio)
+
+
+def test_text_incremental_message_char_bounding():
+    cases = [
+        [{"type": "text", "text": "  hello  "}],
+        [{"type": "text", "text": "   "}, {"type": "text", "text": "  abc  "}, {"type": "text", "text": "   "}],
+        [{"type": "text", "text": "a"}, {"type": "text", "text": ""}, {"type": "text", "text": "b"}],
+        [{"type": "text", "text": "a"}, {"type": "text", "text": " "}, {"type": "text", "text": "b"}],
+        [{"type": "text", "text": "  a  "}, {"type": "text", "text": "  b  "}],
+        [{"type": "text", "text": "  "}, {"type": "text", "text": ""}],
+    ]
+    for blocks in cases:
+        expected = "\n".join(b["text"] for b in blocks).strip()
+        assert omp._text(blocks, 100) == expected
+
+    # Leading/trailing whitespace blocks must not falsely trip the stripped budget.
+    padded = [{"type": "text", "text": " " * 40}, {"type": "text", "text": "ok"}, {"type": "text", "text": " " * 40}]
+    assert omp._text(padded, 2) == "ok"
+    assert omp._text([{"type": "text", "text": "abc"}, {"type": "text", "text": "def"}], 7) == "abc\ndef"
+    with pytest.raises(ValueError, match="character budget"):
+        omp._text([{"type": "text", "text": "abc"}, {"type": "text", "text": "def"}], 6)
+    with pytest.raises(ValueError, match="character budget"):
+        omp._text("x" * 9, 8)
+    # Must stop on early budget overflow rather than accepting oversized block lists.
+    with pytest.raises(ValueError, match="character budget"):
+        omp._text([{"type": "text", "text": "a" * 50} for _ in range(100)], 200)
+
+
+def test_sanitize_diagnostic_wave2_ppk_smuggling_and_quoted_cli():
+    san = omp.sanitize_diagnostic
+    s = _join("s3cr", "3tZ9", "xQ7m", "K2p")
+    red = _join("[", "REDAC", "TED]")
+    ppk_b64 = "AAAAB3NzaC1yc2EAAAADAQABAAABAQ" + "Z" * 16
+    ppk_mac = "0123456789abcdef" * 3
+
+    wave2_leaks = [
+        # 5 PPK leaks + escaped separator/hash edge cases
+        (
+            _join(
+                "PuTTY-User-", "Key-File-2: ssh-rsa\nEncryption: none\nComment: t\n",
+                "Public-Lines: 1\nPUBDATA123456\nPrivate-Lines: 1\n", ppk_b64,
+                "\nPrivate-", "MAC: ", ppk_mac,
+            ),
+            ("Z" * 16, ppk_mac, "-MAC:"),
+        ),
+        (
+            _join(
+                "PuTTY-User-", "Key-File-3: ssh-ed25519\nEncryption: aes256-cbc\n",
+                "Key-Der", "ivation: Argon2id\nArgon2-Memory: 8192\nArgon2-Passes: 13\n",
+                "Argon2-Parallelism: 1\nArgon2-Salt: ", ppk_mac,
+                "\nPublic-Lines: 1\nPUBDATA123456\nPrivate-Lines: 1\n", ppk_b64,
+                "\nPrivate-", "MAC: ", ppk_mac,
+            ),
+            ("Z" * 16, ppk_mac, "-MAC:"),
+        ),
+        (
+            _join(
+                "Public-Lines: 1\nPUBDATA123456\nPrivate-Lines: 1\n", ppk_b64,
+                "\nPrivate-", "MAC: ", ppk_mac,
+            ),
+            ("Z" * 16, ppk_mac, "-MAC:"),
+        ),
+        (
+            _join(
+                "Public-Lines: 1\\nPUBDATA123456\\nPrivate-Lines: 1\\n", ppk_b64,
+                "\\nPrivate-", "MAC: ", ppk_mac,
+            ),
+            ("Z" * 16, ppk_mac, "-MAC:"),
+        ),
+        (
+            _join("Private-Lines: 1\\n", ppk_b64, "\\nPrivate-", "MAC: ", ppk_mac),
+            ("Z" * 16, ppk_mac, "-MAC:"),
+        ),
+        (_join("err\\nPrivate-", "MAC: ", ppk_mac), (ppk_mac,)),
+        (_join("err Private-", "Hash: ", ppk_mac), (ppk_mac,)),
+        # 12 extra smuggling/bare/prose leaks + mixed encodings
+        (_join("tok", "en=", red, " ", s), (s,)),
+        (_join("tok", "en=", red, " https://", s, "@example.com/p"), (s,)),
+        (_join("tok", "en=", red, " ", s, "@example.com/p"), (s,)),
+        (_join("https://", red, " ", s, "@example.com/p"), (s,)),
+        (_join("https://tok", "en=", red, " ", s, "@example.com/p"), (s,)),
+        (_join("https://", red, "/", s, "@example.com/p"), (s,)),
+        (_join("https://", red, "/", s, "/", red, "@example.com/p"), (s,)),
+        (_join("https://", red, "@/", s, "@example.com/p"), (s,)),
+        (_join("https://", red, "@", s, "/p"), (s,)),
+        (_join("https://", red, "@/", s, "/p"), (s,)),
+        (_join("tok", "en=// ", red, " ", red, " ", s), (s,)),
+        (_join("tok", "en=", red, "] ", s), (s,)),
+        (_join("tok", "en=[", red, " ", red, " ", s), (s,)),
+        (_join("//= ", red, " ", s, "@example.com/p"), (s,)),
+        (_join("tok", "en=//= ", red, " ", s), (s,)),
+        (_join("https:///", s, "@example.com/p"), (s,)),
+        (_join("///", s, "@example.com/p"), (s,)),
+        (_join("https:///:", s, "@example.com/p"), (s,)),
+        (_join("https://user:/", s, "@example.com/p"), (s,)),
+        (_join("///:", s, "@example.com/p"), (s,)),
+        (_join("/:", s, "@example.com/p"), (s,)),
+        (_join("https:///:u:", s, "@example.com/p"), (s,)),
+        (_join("https:///", s, ":pw@example.com/p"), (s,)),
+        (_join("///:u:", s, "@example.com/p"), (s,)),
+        (_join(red, "@", s), (s,)),
+        (_join('--header "Author', 'ization: Bearer // ', red, " ", red, " ", s, '"'), (s,)),
+        (_join("--bea", "rer=// ", red, " ", red, " ", s), (s,)),
+        (_join("--bea", "rer // ", red, " ", red, " ", s), (s,)),
+        (_join("--oauth2-bea", "rer=// ", red, " ", red, " ", s), (s,)),
+        (_join("--oauth2-bea", "rer=", s), (s,)),
+        (_join("--tok", "en=// ", red, " ", red, " ", s), (s,)),
+        (_join("Bea", "rer // ", red, " ", red, " ", s), (s,)),
+        (_join("auth pass", "word is ", s), (s,)),
+        (_join("the auth pass", "word is ", s), (s,)),
+        (_join("my pass", "word is: ", s), (s,)),
+        (_join("pass", 'word was "', s, '"'), (s,)),
+        (_join("https%3A%2F%2Falice:", s, "@example.com/p"), (s,)),
+        (_join("https%253A%252F%252Falice:", s, "@example.com/p"), (s,)),
+        (_join("https%3A%2F%2Falice%3A", s, "%40example.com%2Fp"), (s,)),
+        (_join("https%253A%252F%252Falice%253A", s, "%2540example.com%252Fp"), (s,)),
+        (_join("curl -u alice: ", s, " https://example.com"), (s,)),
+        (_join('curl -u"alice: ', s, '"'), (s,)),
+        (_join("curl -u'alice: ", s, "'"), (s,)),
+        (_join('curl --user="alice: ', s, '"'), (s,)),
+        (_join('cmd="curl -u alice:', s, '"'), (s,)),
+    ]
+    for inp, markers in wave2_leaks:
+        out = san(inp)
+        for marker in markers:
+            assert marker not in out, (inp, marker, out)
+        assert san(out) == out, (inp, out, san(out))
+
+    # Quoted CLI userinfo + delimiter preservation + benign preservation.
+    exact_cases = [
+        (_join('"curl -u alice:', s, '"'), f'"curl -u {red}"'),
+        (_join("'curl -u alice:", s, "'"), f"'curl -u {red}'"),
+        (_join('curl -u "alice:', s, '"'), f'curl -u "{red}"'),
+        (_join("curl -u 'alice:", s, "'"), f"curl -u '{red}'"),
+        (_join("curl -u alice:", s, ", ok"), f"curl -u {red}, ok"),
+        (_join("curl -u alice:", s, ". ok"), f"curl -u {red}. ok"),
+        (_join("(curl -u alice:", s, ")"), f"(curl -u {red})"),
+        (_join("curl -u alice:", s, "; ok"), f"curl -u {red}; ok"),
+        (_join("tok", "en=", red, " ", s, " end"), f"token={red} end"),
+        (_join("tok", "en=", red, " ok"), f"token={red} ok"),
+        (_join("//= ", red, " ", s, "@example.com/p"), f"//{red}@example.com/p"),
+        (_join("https://tok", "en=", red, " ", s, "@example.com/p"), f"https://{red}@example.com/p"),
+        ("https://example.com/@alice", "https://example.com/@alice"),
+        ("https://example.com/users/alice@example.org", "https://example.com/users/alice@example.org"),
+        ("https://example.com:8443/users/alice@example.org", "https://example.com:8443/users/alice@example.org"),
+        (f"https://{red}@example.com/@alice", f"https://{red}@example.com/@alice"),
+        ("ssh://git@github.com/org/repo", "ssh://git@github.com/org/repo"),
+        ("the password is required", "the password is required"),
+        ("token is invalid", "token is invalid"),
+        ("hf_download_file_helper", "hf_download_file_helper"),
+    ]
+    for inp, expected in exact_cases:
+        out = san(inp)
+        assert out == expected, (inp, out, expected)
+        assert san(out) == out, (out, san(out))
+
+
+def test_sanitize_diagnostic_pct_mixed_four_point_ladder():
+    san = omp.sanitize_diagnostic
+    ladders = (
+        ("pct_mixed", lambda n: "https://" + "%252f%2540" * n + "example.com", (625, 1250, 2500, 5000)),
+        ("pct_mix_3a_20", lambda n: "a%3a%20b" * n, (800, 1600, 3200, 6400)),
+        ("pct_mix_colon_at", lambda n: "%253a%2540" * n, (625, 1250, 2500, 5000)),
+        ("brack_at", lambda n: ("[" * n + "@") * 2, (1000, 2000, 4000, 8000)),
+        ("https_bare_at", lambda n: "https://" + "a@" * n + "example.com", (3125, 6250, 12500, 25000)),
+        ("https_ats_sp", lambda n: "https://" + "a@ " * n + "example.com", (2000, 4000, 8000, 16000)),
+    )
+    for name, make, points in ladders:
+        samples = [make(n) for n in points]
+        san(samples[0])
+        timings = []
+        ratio = float("inf")
+        for _ in range(3):
+            timings = [_median_elapsed(lambda s=sample: san(s)) for sample in samples]
+            ratio = timings[-1] / max(timings[0], 1e-6)
+            if timings[-1] < 0.30 and ratio < 16.0:
+                break
+        assert timings[-1] < 0.30, (name, points, timings)
+        assert ratio < 16.0, (name, points, timings, ratio)
