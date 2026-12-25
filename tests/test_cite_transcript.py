@@ -45,6 +45,10 @@ DB_PW_KEY = _join("data", "base_", PW_KEY)
 TOK_KEY = _join("to", "ken")
 PEM_START = _join("-----", "BEG", "IN ", "PRI", "VATE ", "KEY-----")
 PEM_END = _join("-----", "E", "ND ", "PRI", "VATE ", "KEY-----")
+PGP_START = _join("-----", "BEG", "IN ", "PGP ", "PRI", "VATE ", "KEY ", "BLOCK-----")
+PGP_END = _join("-----", "E", "ND ", "PGP ", "PRI", "VATE ", "KEY ", "BLOCK-----")
+PGP_PUB_START = _join("-----", "BEG", "IN ", "PGP ", "PUB", "LIC ", "KEY ", "BLOCK-----")
+PGP_PUB_END = _join("-----", "E", "ND ", "PGP ", "PUB", "LIC ", "KEY ", "BLOCK-----")
 PPK_HDR_2 = _join("PuTTY-User-", "Key-File-2: ", "ssh-rsa")
 PPK_HDR_3 = _join("PuTTY-User-", "Key-File-3: ", "ssh-ed25519")
 PPK_PRIV_LINES = _join("Private-", "Lines")
@@ -337,7 +341,7 @@ def test_sanitize_diagnostic_classes_and_idempotency():
             [RED, "ok"],
             ["\x1b", "\x07", "\x9b", "\u202e", "\u2028", "\ud800", "\udfff", "\x00", "A1b2C3d4E5f6G7h8I9j0"],
         ),
-        # PEM raw, escaped, and truncated
+        # PEM/PGP raw, escaped, CRLF, truncated, and public-key preservation
         (
             _join("err ", PEM_START, "\nSECRETBODYLINE\n", PEM_END, " tail"),
             [RED, "tail"],
@@ -347,6 +351,31 @@ def test_sanitize_diagnostic_classes_and_idempotency():
             _join("err ", PEM_START, "\\nTRUNCATEDSECRET"),
             [RED],
             ["TRUNCATEDSECRET", PEM_START],
+        ),
+        (
+            _join("err ", PGP_START, "\nVersion: GnuPG\n\nPGPBODYSECRET\n=ABCD\n", PGP_END, " tail"),
+            [_join("err ", RED, " tail")],
+            ["PGPBODYSECRET", "Version: GnuPG", "=ABCD", PGP_START, PGP_END],
+        ),
+        (
+            _join("err ", PGP_START, "\\nVersion: GnuPG\\n\\nESCPGPBODY\\n", PGP_END, " tail"),
+            [_join("err ", RED, " tail")],
+            ["ESCPGPBODY", "Version: GnuPG", PGP_START, PGP_END],
+        ),
+        (
+            _join("err ", PGP_START, "\r\nVersion: GnuPG\r\n\r\nCRLFPGPBODY\r\n", PGP_END, " tail"),
+            [_join("err ", RED, " tail")],
+            ["CRLFPGPBODY", "Version: GnuPG", PGP_START, PGP_END],
+        ),
+        (
+            _join("err ", PGP_START, "\\nTRUNCPGPSECRET"),
+            [_join("err ", RED)],
+            ["TRUNCPGPSECRET", PGP_START],
+        ),
+        (
+            _join("ok ", PGP_PUB_START, "\nPUBKEYBODY\n", PGP_PUB_END, " tail"),
+            [_join("ok ", PGP_PUB_START, "\nPUBKEYBODY\n", PGP_PUB_END, " tail")],
+            [RED],
         ),
         # PuTTY PPK escaped v2 with bad_tail, headerless bad_tail, and v3 raw CR
         (

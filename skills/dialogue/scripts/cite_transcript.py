@@ -601,6 +601,8 @@ _KEY_PART_RE = re.compile(r"[_.-]+")
 _PEM_BEGIN_MARK = _join("-----", "BEG", "IN ")
 _PEM_END_MARK = _join("-----", "E", "ND ")
 _PEM_KEY_SUFFIX = _join("PRIV", "ATE ", "KEY-----")
+_PEM_KEY_BLOCK_SUFFIX = _join("PRIV", "ATE ", "KEY ", "BLOCK-----")
+_PEM_KEY_SUFFIXES = (_PEM_KEY_SUFFIX, _PEM_KEY_BLOCK_SUFFIX)
 
 
 class InputValidationError(ValueError):
@@ -950,7 +952,7 @@ def _redact_pem_blocks(text: str) -> str:
             out.append(text[pos:])
             break
         label = text[start + begin_len : header_end + 5]
-        if not label.endswith(_PEM_KEY_SUFFIX) or len(label) > 64:
+        if not label.endswith(_PEM_KEY_SUFFIXES) or len(label) > 64:
             out.append(text[pos : header_end + 5])
             pos = header_end + 5
             continue
