@@ -113,3 +113,9 @@ def test_wake_when_refuses_an_unbounded_budget(budget):
     r = subprocess.run([sys.executable, str(ROOT / "bin/ade-wake-when"), "--budget", budget, "--", "true"],
                        capture_output=True, text=True, env={**os.environ, "PASEO_AGENT_ID": "x"})
     assert r.returncode == 2
+
+
+def test_quoted_watch_false_passes_the_whole_hook():
+    for mode in ("--claude", "--codex", "--pi"):
+        r = _hook(mode, command='gh pr checks 5 --watch="false"')
+        assert (r.returncode, r.stdout) == (0, ""), mode

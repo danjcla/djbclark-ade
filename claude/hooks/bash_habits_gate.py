@@ -1033,10 +1033,13 @@ def gh_watch(args: list[str]) -> str | None:
     return GH_WATCH_REASON.format(what=what)
 
 
+QUOTED_VALUE = re.compile(r"""(?<==)(["'])(\w+)\1""")     # `--watch="false"` reads as `--watch=false`
+
+
 def gh_watch_in(text: str, depth: int = 0) -> str | None:
     """A gh-watch denial for any stage of `text`, looking inside `bash -c '...'` bodies and
     heredocs fed to a shell."""
-    orig = QUOTED_NUMBER.sub(r"\2", text)           # `--interval "60"` is 60
+    orig = QUOTED_NUMBER.sub(r"\2", QUOTED_VALUE.sub(r"\2", text))           # `--interval "60"` is 60
     # a backslash-newline joins lines (an odd run of backslashes only), but not inside a heredoc body
     text = _join_continuations(orig)
     plain = strip_literals(text)
