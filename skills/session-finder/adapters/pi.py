@@ -152,7 +152,13 @@ _DISCORD_REL_WEBHOOK_RE = re.compile(
     )
 )
 _TEAMS_WEBHOOK_RE = re.compile(
-    _join(r"(?i)(webhook\.office\.com/webhookb2/)[^\s'\"<>?#]+")
+    _join(r"(?i)((?:outlook|webhook)\.office(?:365)?\.com/webhook(?:b2)?/)[^\s'\"<>?#]+")
+)
+_TEAMS_WORKFLOW_RE = re.compile(
+    _join(
+        r"(?i)((?:logic\.azure\.com(?::\d{1,5})?|api\.powerplatform\.com"
+        r"(?:/[A-Za-z0-9_\-]+){0,6})/workflows/)[^\s'\"<>?#]+"
+    )
 )
 
 # URI / URL linear token scanning.
@@ -163,6 +169,7 @@ _ANY_SCHEME_RE = re.compile(
 )
 _SCHEME_Q_H_RE = re.compile(r"(?i)\?|#|%3f|%23|%253f|%2523")
 _SCHEME_SLASH_RE = re.compile(r"(?i)/|%2f|%252f")
+_SCHEME_COLON_RE = re.compile(r"(?i):|%3a|%253a")
 _SCHEME_AT_RE = re.compile(r"(?i)@|%40|%2540")
 _AT_SLASH_RE = re.compile(r"(?i)(?:@|%40|%2540)(?:/|%2f|%252f)")
 _QUERY_SEP_RE = re.compile(r"(?i)(&|%26|%2526|#|\?|%23|%2523)")
@@ -215,7 +222,7 @@ _HEADER_NAMES = _join(
     "|x-(?:[A-Za-z0-9]+-)*(?:token|key|secret|signature|auth|cookie|password))",
 )
 _HEADER_RE = re.compile(
-    _join(r"(?i)(?<![A-Za-z0-9_\-])(", _HEADER_NAMES, r")((?::|%3[aA]|%253[aA])(?:[ \t]*|%20|%2520))")
+    _join(r"(?i)(?<![A-Za-z0-9_\-])(", _HEADER_NAMES, r")((?::|%3[aA]|%253[aA])(?:(?:%20|%2520)+|[ \t]*))")
 )
 _HEADER_AUTH_SCHEME_RE = re.compile(
     _join(
@@ -422,7 +429,7 @@ _SPECIAL_TOKEN_RE = re.compile(
         r"|x(?:key|smtp)sib-[0-9a-f]{40,}-[A-Za-z0-9]{12,}",
         r"|flyV1 [A-Za-z0-9+/=._\-]{16,}",
         r"|[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_\-]{30,}",
-        r"|[0-9]{8,12}:AA[A-Za-z0-9_\-]{25,}",
+        r"|(?:[Bb][Oo][Tt])?[0-9]{7,12}:AA[A-Za-z0-9_\-]{20,}",
         r"|[MNO][A-Za-z0-9_\-]{22,28}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{25,}",
         ")",
     )
@@ -432,7 +439,7 @@ _SPECIAL_TOKEN_RE = re.compile(
 _KV_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-])"
     r"(\\\"|\"|')?([A-Za-z][A-Za-z0-9_.\-]{0,127})(\1)?"
-    r"([ \t]*(?:=|:(?!//)|%3[dDaA]|%253[dDaA])(?:[ \t]*|%20|%2520))"
+    r"([ \t]*(?:=|:(?!//)|%3[dDaA]|%253[dDaA])(?:(?:%20|%2520)+|[ \t]*))"
     r"(\\\"(?:[^\\\"]|\\(?!\"))*\\\"|\"[^\"]*\"|'[^']*'|\[REDACTED(?::[a-z-]+)?\][^\s'\"<>;&,)}\]]*|[^\s'\"<>;&,)}\]]+)"
 )
 _SENSITIVE_EXACT_KEYS = frozenset({
@@ -440,6 +447,7 @@ _SENSITIVE_EXACT_KEYS = frozenset({
     _join("sec", "ret"), _join("tok", "en"), _join("api", "key"), _join("ap", "ikey"),
     _join("ovh_", "sig"), _join("ovh_sig", "nature"), _join("sig", "nature"),
     _join("consumer", "key"), _join("consumer_", "key"), _join("ovh_consumer_", "key"),
+    _join("cons", "key"), _join("cons_", "key"), _join("ovh_cons_", "key"), _join("ovhcons", "key"),
     _join("application", "key"), _join("application_", "key"), _join("ovh_application_", "key"),
     _join("app", "key"), _join("app_", "key"), _join("ovh_app_", "key"),
     _join("application", "secret"), _join("app", "secret"),
@@ -453,6 +461,7 @@ _SENSITIVE_SUFFIX_WORDS = (
     _join("access_", "key"), _join("secret_", "key"), _join("private_", "key"),
     _join("signing_", "key"), _join("master_", "key"), _join("encryption_", "key"),
     _join("consumer_", "key"), _join("consumer", "key"),
+    _join("cons_", "key"), _join("ovh_cons_", "key"), _join("ovhcons", "key"),
     _join("application_", "key"), _join("application", "key"),
     _join("app_", "key"), _join("app", "key"),
     _join("app_", "secret"), _join("application_", "secret"), _join("application", "secret"),
@@ -510,7 +519,7 @@ def _compute_sensitive_key(norm: str) -> bool:
     for word in (
         _join("pass", "word"), _join("pass", "wd"), _join("pass", "phrase"),
         _join("sec", "ret"), _join("tok", "en"), _join("api", "key"),
-        _join("consumer", "key"), _join("application", "key"), _join("app", "key"),
+        _join("consumer", "key"), _join("ovhcons", "key"), _join("application", "key"), _join("app", "key"),
         _join("private", "key"), _join("secret", "key"),
         _join("signing", "key"), _join("access", "key"), _join("account", "key"),
         _join("sig", "nature"),
@@ -750,7 +759,7 @@ def _scrub_path_at_slash(path_part: str) -> str:
     return "".join(out)
 
 
-def _scrub_scheme_segment(segment: str) -> str:
+def _scrub_scheme_segment(segment: str, *, is_raw_scheme: bool = True) -> str:
     if not segment:
         return segment
     has_pct = "%" in segment
@@ -778,10 +787,20 @@ def _scrub_scheme_segment(segment: str) -> str:
         if "%40" not in bq_low and "%2540" not in bq_low:
             return before_q + rest_q
 
+    sm = None
     if has_pct:
-        sm = _SCHEME_SLASH_RE.search(before_q)
-        pre_slash = before_q[:sm.start()] if sm is not None else before_q
-        slash_start = sm.start() if sm is not None else len(before_q)
+        if is_raw_scheme:
+            raw_sl = before_q.find("/")
+            if raw_sl != -1:
+                pre_slash = before_q[:raw_sl]
+                slash_start = raw_sl
+            else:
+                pre_slash = before_q
+                slash_start = len(before_q)
+        else:
+            sm = _SCHEME_SLASH_RE.search(before_q)
+            pre_slash = before_q[:sm.start()] if sm is not None else before_q
+            slash_start = sm.start() if sm is not None else len(before_q)
     else:
         sl_idx = before_q.find("/")
         pre_slash = before_q[:sl_idx] if sl_idx != -1 else before_q
@@ -802,6 +821,19 @@ def _scrub_scheme_segment(segment: str) -> str:
                 extend_past_slash = True
     elif (":" in pre_slash or (has_pct and ("%3a" in pre_low or "%253a" in pre_low))) and not _HOST_PORT_ONLY_RE.match(pre_slash):
         extend_past_slash = True
+    elif not is_raw_scheme and has_pct and sm is not None and sm.group(0) != "/":
+        first_at = _SCHEME_AT_RE.search(before_q, sm.end())
+        if first_at is not None:
+            between = before_q[sm.end():first_at.start()]
+            next_sl = _SCHEME_SLASH_RE.search(before_q, sm.end())
+            same_seg = next_sl is None or first_at.start() < next_sl.start()
+            col_m = _SCHEME_COLON_RE.search(between)
+            if col_m is not None:
+                lhs = between[:col_m.start()].lower()
+                if not _SAFE_HOST_RE.match(pre_low) or lhs not in _EMAIL_LABEL_PREFIXES:
+                    extend_past_slash = True
+            elif same_seg and between and not _SAFE_HOST_RE.match(pre_low):
+                extend_past_slash = True
 
     if extend_past_slash:
         if not has_pct:
@@ -818,8 +850,6 @@ def _scrub_scheme_segment(segment: str) -> str:
             at_start, at_end, at_sep = last_at_m.start(), last_at_m.end(), last_at_m.group(0)
         userinfo = before_q[:at_start]
         after_at = before_q[at_end:]
-        if not userinfo:
-            return before_q + rest_q
         sm_after = _SCHEME_SLASH_RE.search(after_at) if has_pct else None
         if not has_pct:
             sl_after_idx = after_at.find("/")
@@ -828,6 +858,10 @@ def _scrub_scheme_segment(segment: str) -> str:
         else:
             host = after_at[:sm_after.start()] if sm_after is not None else after_at
             after_auth = after_at[sm_after.start():] if sm_after is not None else ""
+        if not userinfo:
+            if after_auth and host and not _SAFE_HOST_RE.match(host.lower()):
+                return _REDACTED + _scrub_path_at_slash(after_auth) + rest_q
+            return before_q + rest_q
         if (not host or host in _REDACTED_MARKERS) and after_auth:
             # Empty or marker host right after '@' followed by '/<secret>...' (e.g. https://alice@/<S>/p or https://[REDACTED]@[REDACTED]/<S>/p).
             first_sl_end = sm_after.end() if has_pct and sm_after is not None else len(host) + 1
@@ -838,11 +872,14 @@ def _scrub_scheme_segment(segment: str) -> str:
                 n_idx = after_at.find("/", first_sl_end)
                 tail_after = after_at[n_idx:] if n_idx != -1 else ""
             return _REDACTED + _scrub_path_at_slash(tail_after) + rest_q
+        host_low = host.lower()
         if userinfo == _REDACTED:
-            if host and not _SAFE_HOST_RE.match(host):
+            if host and not _SAFE_HOST_RE.match(host_low):
                 return _REDACTED + _scrub_path_at_slash(after_auth) + rest_q
             return before_q[:at_end] + host + _scrub_path_at_slash(after_auth) + rest_q
-        if _REDACTED in userinfo and host and not _SAFE_HOST_RE.match(host):
+        if host and after_auth and not _SAFE_HOST_RE.match(host_low):
+            return _REDACTED + _scrub_path_at_slash(after_auth) + rest_q
+        if _REDACTED in userinfo and host and not _SAFE_HOST_RE.match(host_low):
             return _REDACTED + _scrub_path_at_slash(after_auth) + rest_q
         return _REDACTED + at_sep + host + _scrub_path_at_slash(after_auth) + rest_q
 
@@ -860,14 +897,32 @@ def _scrub_scheme_segment(segment: str) -> str:
         if at_start != -1:
             userinfo = authority[:at_start]
             host = authority[at_end:]
+            if has_pct and "%" in host:
+                sm_h = _SCHEME_SLASH_RE.search(host)
+                if sm_h is not None:
+                    after_auth = host[sm_h.start():] + after_auth
+                    host = host[:sm_h.start()]
+                    if (not host or host in _REDACTED_MARKERS) and after_auth:
+                        next_sl = _SCHEME_SLASH_RE.search(after_auth, sm_h.end() - sm_h.start())
+                        tail_after = after_auth[next_sl.start():] if next_sl is not None else ""
+                        return _REDACTED + _scrub_path_at_slash(tail_after) + rest_q
+            host_low = host.lower()
             if userinfo == _REDACTED:
-                if host and not _SAFE_HOST_RE.match(host):
+                if host and not _SAFE_HOST_RE.match(host_low):
                     authority = _REDACTED
+                else:
+                    authority = f"{userinfo}{at_sep}{host}"
             elif userinfo:
-                if _REDACTED in userinfo and host and not _SAFE_HOST_RE.match(host):
+                if host and after_auth and not _SAFE_HOST_RE.match(host_low):
+                    authority = _REDACTED
+                elif _REDACTED in userinfo and host and not _SAFE_HOST_RE.match(host_low):
                     authority = _REDACTED
                 else:
                     authority = f"{_REDACTED}{at_sep}{host}"
+            elif host and after_auth and not _SAFE_HOST_RE.match(host_low):
+                authority = _REDACTED
+            else:
+                authority = f"{at_sep}{host}"
     return authority + _scrub_path_at_slash(after_auth) + rest_q
 
 
@@ -923,7 +978,9 @@ def _collapse_uri_sp_smuggling(text: str) -> str:
             nxt_tok = text[j:k]
             nxt_low = nxt_tok.lower()
             if nxt_tok and ("@" in nxt_tok or "%40" in nxt_low or "%2540" in nxt_low):
-                scrubbed = _scrub_scheme_segment(f"{_REDACTED}{nxt_tok}")
+                scrubbed = _scrub_scheme_segment(
+                    f"{_REDACTED}{nxt_tok}", is_raw_scheme=("://" in scheme_prefix),
+                )
                 out.append(scheme_prefix)
                 out.append(scrubbed)
                 pos = k
@@ -957,7 +1014,7 @@ def _collapse_uri_sp_smuggling(text: str) -> str:
             sm = _SCHEME_SLASH_RE.search(right)
             host_part = right[:sm.start()] if sm is not None else right
             tail_part = right[sm.start():] if sm is not None else ""
-            if host_part and not _SAFE_HOST_RE.match(host_part):
+            if host_part and not _SAFE_HOST_RE.match(host_part.lower()):
                 return f"{_REDACTED}{_scrub_path_at_slash(tail_part)}"
             return m.group(0)
 
@@ -975,14 +1032,14 @@ def _scrub_uri_token(tok: str) -> str:
         pos = 0
         m = scheme_re.search(tok, 0)
         if m is None and tok.startswith("://"):
-            return "://" + _scrub_scheme_segment(tok[3:])
+            return "://" + _scrub_scheme_segment(tok[3:], is_raw_scheme=True)
         while m is not None:
             out.append(tok[pos:m.start()])
             out.append(m.group(1))
             auth_start = m.end()
             nxt_scheme = scheme_re.search(tok, auth_start)
             seg_end = nxt_scheme.start() if nxt_scheme else len(tok)
-            out.append(_scrub_scheme_segment(tok[auth_start:seg_end]))
+            out.append(_scrub_scheme_segment(tok[auth_start:seg_end], is_raw_scheme=("://" in m.group(1))))
             pos = seg_end
             m = nxt_scheme
         if out:
@@ -990,7 +1047,7 @@ def _scrub_uri_token(tok: str) -> str:
             return "".join(out)
         if "://" in tok:
             idx = tok.find("://")
-            return tok[:idx + 3] + _scrub_scheme_segment(tok[idx + 3:])
+            return tok[:idx + 3] + _scrub_scheme_segment(tok[idx + 3:], is_raw_scheme=True)
         return tok
 
     if "@" not in tok:
@@ -1031,9 +1088,14 @@ def _scrub_uri_token(tok: str) -> str:
         if eq_idx < first_at_start:
             prefix = core[:eq_idx + 1]
             core = core[eq_idx + 1:]
-    while core and core[0] in "([{,;" and not core.startswith("[REDACTED"):
-        prefix += core[0]
-        core = core[1:]
+    stripped = core.lstrip("([{,;")
+    lead_len = len(core) - len(stripped)
+    if lead_len and stripped.startswith("REDACTED") and core[lead_len - 1] == "[":
+        lead_len -= 1
+        stripped = core[lead_len:]
+    if lead_len:
+        prefix += core[:lead_len]
+        core = stripped
     had_dbl_slash = had_dbl_slash_eq
     if core.startswith("//"):
         prefix += "//"
@@ -1054,7 +1116,17 @@ def _scrub_uri_token(tok: str) -> str:
         at_start, at_end, at_sep = at_idx, at_idx + 1, "@"
     left = core[:at_start]
     right = core[at_end:]
+    if has_pct_tok and "%" in right:
+        sm = _SCHEME_SLASH_RE.search(right)
+        host_part = right[:sm.start()] if sm is not None else right
+        tail_part = right[sm.start():] if sm is not None else ""
+    else:
+        sl_i = right.find("/")
+        host_part = right[:sl_i] if sl_i != -1 else right
+        tail_part = right[sl_i:] if sl_i != -1 else ""
     if not left:
+        if host_part and tail_part and not _SAFE_HOST_RE.match(host_part.lower()):
+            return f"{prefix}{_REDACTED}{_scrub_path_at_slash(tail_part)}"
         return tok
 
     # Empty host right after '@' followed by '/<secret>...' (e.g. alice@/<S>/p).
@@ -1070,15 +1142,7 @@ def _scrub_uri_token(tok: str) -> str:
         return f"{prefix}{_REDACTED}{_scrub_path_at_slash(tail_after)}"
 
     if left == _REDACTED:
-        if has_pct_tok and "%" in right:
-            sm = _SCHEME_SLASH_RE.search(right)
-            host_part = right[:sm.start()] if sm is not None else right
-            tail_part = right[sm.start():] if sm is not None else ""
-        else:
-            sl_i = right.find("/")
-            host_part = right[:sl_i] if sl_i != -1 else right
-            tail_part = right[sl_i:] if sl_i != -1 else ""
-        if host_part and not _SAFE_HOST_RE.match(host_part):
+        if host_part and not _SAFE_HOST_RE.match(host_part.lower()):
             return f"{prefix}{_REDACTED}{_scrub_path_at_slash(tail_part)}"
         if had_dbl_slash_eq:
             return f"{prefix}{_REDACTED}{at_sep}{right}"
@@ -1096,6 +1160,15 @@ def _scrub_uri_token(tok: str) -> str:
         lhs = left.partition(":")[0].lower()
         if lhs in _EMAIL_LABEL_PREFIXES:
             return tok
+    if host_part and tail_part and not _SAFE_HOST_RE.match(host_part.lower()):
+        is_git_scp = (
+            left == "git"
+            and ":" in host_part
+            and not host_part.startswith("[")
+            and bool(_SAFE_HOST_RE.match(host_part.split(":", 1)[0].lower()))
+        )
+        if not is_git_scp:
+            return f"{prefix}{_REDACTED}{_scrub_path_at_slash(tail_part)}"
     if not (has_colon or has_pct or has_slash or had_dbl_slash or has_red):
         return tok
     if _BARE_HOST_SLASH_RE.match(right) or _BARE_HOST_RE.match(right) or has_red:
@@ -1133,11 +1206,12 @@ def _scrub_headers(text: str) -> str:
         if name in ("authorization", "proxy-authorization"):
             vm = _HEADER_AUTH_SCHEME_RE.match(text, val_start)
             val_end = vm.end() if vm else val_start
+            pm = None
             if "%3" in sep or "%253" in sep:
                 pm = _PCT_NL_STOP_RE.search(text, val_start, val_end)
                 if pm is not None:
                     val_end = pm.start()
-            elif val_end > val_start:
+            if pm is None and val_end > val_start:
                 matched_auth = text[val_start:val_end]
                 if (
                     matched_auth.lower().startswith(("bearer", "basic", "token", "oauth"))
@@ -1628,6 +1702,8 @@ def sanitize_diagnostic(value: object) -> str:
         text = _DISCORD_WEBHOOK_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
         text = _DISCORD_REL_WEBHOOK_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
         text = _TEAMS_WEBHOOK_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
+    if "workflows/" in low:
+        text = _TEAMS_WORKFLOW_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)
     text = _scrub_uris(text)
     if "digest" in low:
         text = _DIGEST_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", text)

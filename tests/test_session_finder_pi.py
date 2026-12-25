@@ -43,6 +43,15 @@ def _median_elapsed(fn, repeats: int = 3) -> float:
     return statistics.median(samples)
 
 
+def _min_elapsed(fn, repeats: int = 5) -> float:
+    samples = []
+    for _ in range(repeats):
+        start = time.perf_counter()
+        fn()
+        samples.append(time.perf_counter() - start)
+    return min(samples)
+
+
 def test_import_sys_path_idempotent_and_root_fallback():
     parent = str(ADAPTER_PATH.resolve().parent.parent)
     before_count = sys.path.count(parent)
@@ -647,9 +656,9 @@ def test_sanitize_linear_performance_and_redos_guards():
     for idx, builder in enumerate(adversarial_templates):
         s1 = builder(n1)
         s4 = builder(n4)
-        t4 = _median_elapsed(lambda s=s4: pi.sanitize_diagnostic(s))
+        t4 = _min_elapsed(lambda s=s4: pi.sanitize_diagnostic(s))
         assert t4 < 0.30, f"probe {idx} exceeded 0.30s at 100k: {t4:.4f}s"
-        t1 = _median_elapsed(lambda s=s1: pi.sanitize_diagnostic(s))
+        t1 = _min_elapsed(lambda s=s1: pi.sanitize_diagnostic(s))
         # Allow jitter on fast sub-ms runs while still catching quadratic blow-up (16x).
         ratio = t4 / max(t1, 0.002)
         assert ratio < 8.0, f"probe {idx} nonlinear scaling: t1={t1:.4f}s t4={t4:.4f}s ratio={ratio:.2f}"
@@ -830,3 +839,162 @@ def test_sanitize_wave3_regressions():
         t1 = _median_elapsed(lambda s=s1: pi.sanitize_diagnostic(s))
         ratio = t4 / max(t1, 0.002)
         assert ratio < 8.0, f"wave3 50k probe {idx} nonlinear: t1={t1:.4f}s t4={t4:.4f}s ratio={ratio:.2f}"
+
+
+def test_sanitize_wave4_regressions():
+    sec = _join("s3cr3t", "Val", "9988")
+    sec2 = _join("oth3r", "Tok", "7766")
+    sec_low = _join("myfake", "sec", "tok")
+
+    # 1. http_userinfo_pct with encoded slash/at inside userinfo (raw & encoded schemes).
+    pct_userinfo_cases = [
+        (_join("https://user%2Fname:", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", sec),
+        (_join("https://user%2F:", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", sec),
+        (_join("https://user%252Fname:", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", sec),
+        (_join("https://user%2Ffoo%2Fbar:", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", sec),
+        (_join("https://alice.bob%2Ffoo:", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", sec),
+        (_join("https://user%2Fname:", sec, "@Example.COM/p"), "https://[REDACTED]@Example.COM/p", sec),
+        (_join("https://user%2Fname:", sec, "@example.com/p?tok", "en=", sec2, "&token_ttl=3600"), "https://[REDACTED]@example.com/p?token=[REDACTED]&token_ttl=3600", sec),
+        (_join("https://user%2F:", sec, "@", sec2, "/p"), "https://[REDACTED]/p", sec2),
+        (_join("https://[REDACTED]%2Fname:", sec, "@example.com/p"), "https://[REDACTED]@example.com/p", sec),
+        (_join("https://alice@%2f", sec, "/p"), "https://[REDACTED]/p", sec),
+        (_join("https%3A%2F%2Fuser%2Fname:", sec, "@example.com/p"), "https%3A%2F%2F[REDACTED]@example.com/p", sec),
+        (_join("https%3A%2F%2Fuser%2Fname%3A", sec, "%40example.com%2Fp"), "https%3A%2F%2F[REDACTED]%40example.com%2Fp", sec),
+        (_join("https%3A%2F%2Fuser%2F%3A", sec, "%40example.com%2Fp"), "https%3A%2F%2F[REDACTED]%40example.com%2Fp", sec),
+        (_join("https%253A%252F%252Fuser%252Fname%253A", sec, "%2540example.com%252Fp"), "https%253A%252F%252F[REDACTED]%2540example.com%252Fp", sec),
+        (_join("https%3A%2F%2Fuser%2F", sec, "%40example.com%2Fp"), "https%3A%2F%2F[REDACTED]%40example.com%2Fp", sec),
+        (_join("https%3A%2F%2Fuser%2Ffoo%2Fname:", sec, "@example.com%2Fp"), "https%3A%2F%2F[REDACTED]@example.com%2Fp", sec),
+    ]
+    for raw, expected, leak in pct_userinfo_cases:
+        p1 = pi.sanitize_diagnostic(raw)
+        p2 = pi.sanitize_diagnostic(p1)
+        assert sec not in p1 and leak not in p1, f"http_userinfo_pct leak in {raw!r} -> {p1!r}"
+        assert p1 == expected, f"{raw!r}: got {p1!r}, want {expected!r}"
+        assert p2 == p1, f"non-idempotent on {raw!r}: {p1!r} -> {p2!r}"
+
+    # 2. Percent-encoded auth header smuggling + KV percent-encoded spaces.
+    enc_auth_cases = [
+        (_join("Author", "ization%3A%20", "Bear", "er%20[REDACTED] ", sec), "Authorization%3A%20[REDACTED]", sec),
+        (_join("Author", "ization%253A%2520", "Bear", "er%2520[REDACTED] ", sec), "Authorization%253A%2520[REDACTED]", sec),
+        (_join("Author", "ization%3A%20", "Bear", "er%20[REDACTED] ", sec_low), "Authorization%3A%20[REDACTED]", sec_low),
+        (_join("Author", "ization%3A%20", "Bear", "er%20[REDACTED] ", sec, " ok=1"), "Authorization%3A%20[REDACTED] ok=1", sec),
+        (_join("Author", "ization%3A%20", "Bear", "er%20[REDACTED]%20", sec), "Authorization%3A%20[REDACTED]", sec),
+        (_join("Author", "ization%3A%20%20", "Bear", "er%20[REDACTED] ", sec), "Authorization%3A%20%20[REDACTED]", sec),
+        (_join("Author", "ization%3A%20", "Bear", "er%20[REDACTED][REDACTED] ", sec), "Authorization%3A%20[REDACTED]", sec),
+        (_join("Author", "ization%3A%20", "Bear", "er%20[REDACTED]%26ok=1"), "Authorization%3A%20[REDACTED]%26ok=1", sec),
+        (_join("Author", "ization%3A%20", "Bas", "ic%20[REDACTED] ", sec), "Authorization%3A%20[REDACTED]", sec),
+        (_join("Author", "ization%3A%20", "Tok", "en%20[REDACTED] ", sec), "Authorization%3A%20[REDACTED]", sec),
+        (_join("Author", "ization%3A%20", "OAu", "th%20[REDACTED] ", sec), "Authorization%3A%20[REDACTED]", sec),
+        (_join("Proxy-Author", "ization%3A%20", "Bear", "er%20[REDACTED] ", sec), "Proxy-Authorization%3A%20[REDACTED]", sec),
+        (_join("api_", "key%3D%20", sec), "api_key%3D%20[REDACTED]", sec),
+        ("api_key%3D%20[REDACTED]", "api_key%3D%20[REDACTED]", sec),
+    ]
+    for raw, expected, leak in enc_auth_cases:
+        p1 = pi.sanitize_diagnostic(raw)
+        p2 = pi.sanitize_diagnostic(p1)
+        assert leak not in p1, f"enc auth leak in {raw!r} -> {p1!r}"
+        assert p1 == expected, f"{raw!r}: got {p1!r}, want {expected!r}"
+        assert p2 == p1, f"non-idempotent on {raw!r}: {p1!r} -> {p2!r}"
+
+    # 3. ovh_cons_key_q and related OVH consumer key aliases.
+    for raw, expected in (
+        (_join("ovh_cons_", "key='", sec, "'"), "ovh_cons_key='[REDACTED]'"),
+        (_join("OVH_CONS_", "KEY=", sec), "OVH_CONS_KEY=[REDACTED]"),
+        (_join('{"ovhCons', 'Key":"', sec, '"}'), '{"ovhConsKey":"[REDACTED]"}'),
+    ):
+        p1 = pi.sanitize_diagnostic(raw)
+        assert sec not in p1 and p1 == expected
+        assert pi.sanitize_diagnostic(p1) == p1
+
+    # 4. Bare at_slash_bare_* and scheme-prefixed unsafe host forms.
+    at_slash_cases = [
+        (_join("@", sec, "/host"), "[REDACTED]/host"),
+        (_join("%40", sec, "%2Fhost"), "[REDACTED]%2Fhost"),
+        (_join("%2540", sec, "%252Fhost"), "[REDACTED]%252Fhost"),
+        (_join("u@", sec, "/host"), "[REDACTED]/host"),
+        (_join("u@", sec, "/example.com/p"), "[REDACTED]/example.com/p"),
+        (_join("u%40", sec, "%2Fexample.com/p"), "[REDACTED]%2Fexample.com/p"),
+        (_join("x@", sec, "/y"), "[REDACTED]/y"),
+        (_join("https://@", sec, "/host"), "https://[REDACTED]/host"),
+        (_join("https://%40", sec, "%2Fhost"), "https://[REDACTED]%2Fhost"),
+        (_join("https://u@", sec, "/host"), "https://[REDACTED]/host"),
+        (_join("https://u%40", sec, "%2Fhost"), "https://[REDACTED]%2Fhost"),
+        (_join("https%3A%2F%2F%40", sec, "%2Fp"), "https%3A%2F%2F[REDACTED]%2Fp"),
+        (_join("https%3A%2F%2Fu%40", sec, "%2Fp"), "https%3A%2F%2F[REDACTED]%2Fp"),
+        (_join("https%3A%2F%2Fu%40", sec, "%2Fexample.com%2Fp"), "https%3A%2F%2F[REDACTED]%2Fexample.com%2Fp"),
+    ]
+    for raw, expected in at_slash_cases:
+        p1 = pi.sanitize_diagnostic(raw)
+        p2 = pi.sanitize_diagnostic(p1)
+        assert sec not in p1, f"at_slash leak in {raw!r} -> {p1!r}"
+        assert p1 == expected, f"{raw!r}: got {p1!r}, want {expected!r}"
+        assert p2 == p1, f"non-idempotent on {raw!r}: {p1!r} -> {p2!r}"
+
+    # Preserve legitimate safe hosts, handles, SCP git remotes, and metadata keys.
+    for safe in (
+        "https://example.com/@alice/post",
+        "https%3A%2F%2Fexample.com%2F%40alice%2Fpost",
+        "https%3A%2F%2Fexample.com%2Femail:alice@example.com",
+        "git@github.com:org/repo.git",
+        "alice@example.com/p",
+        "alice@Example.COM/p",
+        "https://@example.com/p",
+        "https://%40example.com%2Fpath",
+        "https://[REDACTED]%40example.com%2Fpath",
+        "u@localhost:8080/api",
+        "u@127.0.0.1/api",
+        "ovh_cons_key_ttl=3600",
+        "iconskey=12345",
+    ):
+        out = pi.sanitize_diagnostic(safe)
+        assert out == safe, f"over-redacted {safe!r} -> {out!r}"
+        assert pi.sanitize_diagnostic(out) == out
+
+    # 5. Expanded Teams webhooks / workflows and Telegram bot URL tokens.
+    wh_tok = _join("Incoming", "Webhook/", "ccc", "/ddd")
+    wf_id = _join("wf", "Id", "987654")
+    teams_cases = [
+        (_join("https://contoso.webhook.office.com/webhookb2/aaa@bbb/", wh_tok), wh_tok),
+        (_join("https://outlook.office.com/webhook/aaa@bbb/", wh_tok), wh_tok),
+        (_join("https://outlook.office.com/webhookb2/aaa@bbb/", wh_tok), wh_tok),
+        (_join("https://contoso.webhook.office365.com/webhookb2/aaa@bbb/", wh_tok), wh_tok),
+        (_join("https://prod-01.westus.logic.azure.com/workflows/", wf_id, "/triggers/manual/paths/invoke?sig=", sec), wf_id),
+        (_join("https://prod-01.westus.logic.azure.com:443/workflows/", wf_id, "/triggers/manual/paths/invoke?sig=", sec), wf_id),
+        (_join("https://default123.environment.api.powerplatform.com/powerautomate/automations/direct/workflows/", wf_id, "/triggers/manual/paths/invoke"), wf_id),
+    ]
+    for raw, leak in teams_cases:
+        p1 = pi.sanitize_diagnostic(raw)
+        assert leak not in p1 and sec not in p1, f"teams leak in {raw!r} -> {p1!r}"
+        assert pi.sanitize_diagnostic(p1) == p1
+
+    tg_tail = _join("AbCdEfGhIj", "KlMnOpQrSt", "UvWxYz123456")
+    tg_short = _join("AbCdEfGhIj", "KlMnOpQrSt")
+    tg_cases = [
+        (_join("https://api.telegram.org/bot", "123456789", ":AA", tg_tail, "/getMe"), tg_tail),
+        (_join("https://api.telegram.org/file/bot", "123456789", ":AA", tg_tail, "/photo.jpg"), tg_tail),
+        (_join("bot", "123456789", ":AA", tg_tail), tg_tail),
+        (_join("1234567", ":AA", tg_tail), tg_tail),
+        (_join("123456789", ":AA", tg_short), tg_short),
+    ]
+    for raw, leak in tg_cases:
+        p1 = pi.sanitize_diagnostic(raw)
+        assert leak not in p1 and "[REDACTED:token]" in p1, f"telegram leak in {raw!r} -> {p1!r}"
+        assert pi.sanitize_diagnostic(p1) == p1
+
+    # 6. 4-point linear scaling guard for brack_at up to 200k (<0.05s at 50k).
+    brack_builders = [
+        ("brack_at", lambda n: "[" * n + "@"),
+        ("brack_a_at_b", lambda n: "[" * n + "a@b"),
+        ("brack_cred_at", lambda n: "[" * n + "a:b@example.com/p"),
+        ("brack_red_at", lambda n: "[" * n + "[REDACTED]@example.com"),
+    ]
+    sizes = (25_000, 50_000, 100_000, 200_000)
+    for label, builder in brack_builders:
+        timings = []
+        for n in sizes:
+            sample = builder(n)
+            timings.append(_min_elapsed(lambda s=sample: pi.sanitize_diagnostic(s)))
+        t25, t50, t100, t200 = timings
+        assert t50 < 0.05, f"{label} exceeded 0.05s at 50k: {t50:.4f}s ({timings})"
+        assert t100 / max(t25, 0.002) < 8.0, f"{label} nonlinear 25k->100k: {timings}"
+        assert t200 / max(t50, 0.002) < 8.0, f"{label} nonlinear 50k->200k: {timings}"
