@@ -1198,7 +1198,7 @@ FOREGROUND_WAIT_REASON = (
     "you a Paseo message when CMD ends. A check now is a one-shot command with no loop and no long sleep. (An in-process Claude sub-agent, which no wake reaches, is exempt from this rule.)")
 FOREGROUND_SLEEP_MAX = 60.0     # total literal sleep a foreground command may hold
 FOREGROUND_LOOP_SLEEP = 5.0     # a loop sleeping this long or longer per pass is a polling wait
-QUOTED_WORD = re.compile(r"""(?<![^\s])(["'])([\w.=-]+)\1(?![^\s;|&)])""")     # a whole quoted word: "wait", '60.5'
+QUOTED_WORD = re.compile(r"""(?<![^\s=])(["'])([\w.=-]+)\1(?![^\s;|&)])""")    # a quoted word or `=` value: "wait", ="false"
 ENV_VALUE_OPTS = ("-u", "--unset", "-C", "--chdir")                               # `env` options that take the next word
 MAY_WAIT_RE = re.compile(r"sleep|watch|gh-pr-wait|wait|listen|tail")     # cheap prefilter: nothing else can wait
 
@@ -1210,7 +1210,7 @@ def _unwrapped(stage: str) -> tuple[str, list[str]]:
         base = os.path.basename(head)
         if base in ENV_VALUE_OPTS:
             rest = rest[1:]
-        elif base.startswith("-") or base.isdigit():          # an option `nice -n 10` or `env -i` left behind
+        elif head.startswith("-") or base.isdigit():     # head, not base: `--chdir=/tmp` has basename `tmp`          # an option `nice -n 10` or `env -i` left behind
             pass
         elif base == "deadline" and "--" in rest:
             rest = rest[rest.index("--") + 1:]

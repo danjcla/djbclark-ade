@@ -40,6 +40,8 @@ from bash_habits_gate import foreground_wait_reason  # noqa: E402
     "sleep '600s'",
     "paseo 'wait' abc",
     "env -u FOO sleep 600",
+    "env --chdir=/tmp sleep 600",
+    "env -C/tmp paseo wait abc",
     "env --chdir /tmp sleep 600",
     "setsid -w sleep 600",
     "deadline run --budget 1h -- sleep 600",
@@ -61,6 +63,7 @@ def test_foreground_waits_are_denied(cmd):
     "nohup ./wait.sh >log 2>&1 &",
     "tail -5 log",
     "gh pr checks 5 --watch=false",
+    'gh pr checks 5 --watch="false" --interval 60',
 ])
 def test_non_waiting_commands_pass(cmd):
     assert foreground_wait_reason(cmd) is None
