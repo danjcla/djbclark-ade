@@ -140,21 +140,7 @@ def _resolve_host_and_server(
                 pass
     if host is None and isinstance(explicit_host, str):
         host = _valid_host_label(explicit_host, server_id=sid)
-    if host is None and isinstance(remote_host, str) and cfg is not None:
-        cand: str | None = None
-        ep = cli_endpoint(remote_host)
-        if ep is not None:
-            cand = _valid_host_label(urlsplit(ep).hostname, server_id=sid)
-        elif "://" not in remote_host:
-            raw_host = remote_host.split(":", 1)[0] if ":" in remote_host else remote_host
-            cand = _valid_host_label(raw_host, server_id=sid)
-        if cand is not None:
-            try:
-                hcfg = cfg.host_by_name(cand)
-                if hcfg and isinstance(hcfg.name, str):
-                    host = _valid_host_label(hcfg.name, server_id=sid)
-            except Exception:  # noqa: BLE001
-                pass
+    _ = remote_host  # unverified caller endpoint must never be promoted into a fleet host name without a mapped ServerId
     local_match = is_local or (
         sid is not None and (
             (fleet is not None and getattr(fleet, "local_server", None) == sid)
@@ -1627,11 +1613,12 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             return registered
     if d.host is None and d.server_id is None:
         local_rec = None
-        if d.action == REDIRECT and not d.check_registered:
-            try:
-                local_rec = _record(inspect_fn, d.target)
-            except Exception:  # noqa: BLE001
-                local_rec = None
+        if d.action == REDIRECT:
+            if not d.check_registered:
+                try:
+                    local_rec = _record(inspect_fn, d.target)
+                except Exception:  # noqa: BLE001
+                    local_rec = None
         elif record is not None and isinstance(record.get("Id"), str):
             local_rec = record
         if local_rec is not None:

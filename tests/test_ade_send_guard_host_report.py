@@ -449,3 +449,109 @@ def test_enrolled_owner_local_pass_and_redirect_report_host_and_server_id(tmp_pa
     d_redir = guard.guard(A, paseo="/nonexistent/paseo", env=env, fleet_leads=[])
     assert (d_redir.action, d_redir.target, d_redir.host, d_redir.server_id) == (guard.REDIRECT, B, "bigmac", LOCAL_SRV)
 
+
+def test_redirect_with_check_registered_never_stamps_predecessor_host(tmp_path, monkeypatch):
+    """Bugbot 5051067053: local redirect whose successor is missing locally must not stamp predecessor host."""
+    overlay = _write_fleet_overlay(tmp_path)
+    predecessor_rec = {"Id": A, "Archived": True, "ServerId": LOCAL_SRV}
+    monkeypatch.setattr(
+        guard,
+        "paseo_inspect",
+        lambda *_a, **_k: (lambda ident: predecessor_rec if ident == A else None),
+    )
+    monkeypatch.setattr(
+        guard,
+        "decide",
+        lambda *_a, **_k: guard.Decision(guard.REDIRECT, B, reason="successor", check_registered=True),
+    )
+    monkeypatch.setattr(guard, "_registered_legacy_route", lambda *_a, **_k: None)
+    env = {"HOME": str(tmp_path), "ADE_FLEET_OVERLAY": str(overlay), "ADE_PASEO_TRANSPORT": "cli"}
+
+    d = guard.guard(A, paseo="/nonexistent/paseo", env=env, fleet_leads=[])
+    assert d.action == guard.REDIRECT
+    assert d.target == B
+    assert d.host is None
+    assert d.server_id is None
+
+
+def test_remote_host_does_not_infer_fleet_host_from_url_first_dns_label(tmp_path):
+    """Bugbot 5051067061: --host URL whose first DNS label matches fleet config must not verify without ServerId."""
+    fake_paseo = tmp_path / "paseo"
+    fake_paseo.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if "--host" in args and "inspect" in args:
+    print(json.dumps({{"Id": {A!r}, "Archived": False, "Status": "idle"}}))
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_paseo, 0o755)
+    overlay = _write_fleet_overlay(tmp_path)
+    env = {
+        "PATH": f"{tmp_path}:{os.environ.get('PATH', '')}",
+        "HOME": str(tmp_path),
+        "ADE_FLEET_OVERLAY": str(overlay),
+        "ADE_PASEO_TRANSPORT": "cli",
+    }
+
+    for endpoint in ("wss://bigmac.other.example:7263", "bigmac.other.example:7263", "bigmac:7263"):
+        d = guard.guard(A, paseo=str(fake_paseo), env=env, remote_host=endpoint, fleet_leads=[])
+        assert d.action == guard.PASS
+        assert d.server_id is None
+        assert d.host is None, f"unmapped endpoint {endpoint!r} must not infer fleet host {d.host!r}"
+
+
+def test_paseo_guard_closed_stderr_does_not_corrupt_json_stdout(sw, tmp_path):
+    """Bugbot 5051067070: closed stderr (fd 2 closed -> sys.stderr is None) must not leak location onto stdout."""
+    fake_json_paseo = tmp_path / "paseo-json"
+    fake_json_paseo.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+a = sys.argv[1:]
+if a[:2] == ["daemon", "status"]:
+    print(json.dumps({{"daemonVersion": "0.21.1", "features": {{"systemMessageOrigin": True}}}}))
+    sys.exit(0)
+if a[:2] == ["agent", "inspect"] and a[2] == {A!r}:
+    print(json.dumps({{"Id": {A!r}, "ParentAgentId": None, "Archived": False, "ServerId": {LOCAL_SRV!r}}}))
+    sys.exit(0)
+if "send" in a:
+    print(json.dumps({{"accepted": True, "deliveryStatus": "queued"}}))
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_json_paseo, 0o755)
+    env = {
+        **sw.env,
+        "HOME": str(tmp_path),
+        "ADE_LOCAL_HOST": "bigmac",
+        "ADE_LOCAL_SERVER_ID": LOCAL_SRV,
+        "ADE_REAL_PASEO": str(fake_json_paseo),
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys; os.close(2); os.execve(sys.argv[1], sys.argv[1:], os.environ)",
+            str(ROOT / "bin" / "ade-paseo-guard"),
+            "send",
+            "--json",
+            A,
+            "hello closed stderr",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert "ade-paseo-guard:" not in proc.stdout
+    receipt = json.loads(proc.stdout)
+    assert receipt["deliveryStatus"] == "queued"
+
+

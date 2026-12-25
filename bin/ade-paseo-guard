@@ -182,7 +182,7 @@ def run_marked(real: str, args: list[str], env: dict) -> tuple[int, str]:
     def pump() -> None:
         for line in proc.stderr:  # type: ignore[union-attr]
             kept.append(line)
-            if ORIGIN_UNSUPPORTED_MSG not in line:  # that one error is answered by the retry, not shown
+            if ORIGIN_UNSUPPORTED_MSG not in line and sys.stderr is not None:  # that one error is answered by the retry, not shown
                 try:
                     sys.stderr.write(line)
                     sys.stderr.flush()
@@ -264,7 +264,8 @@ def run(argv: list[str], env=None) -> int:
                 where = f" on {target_srv}" if target_srv else ""
                 dest_loc = sg.format_target_location(getattr(d, "host", None), getattr(d, "server_id", None) or target_srv)
                 dest_suffix = f" on {dest_loc}" if dest_loc else ""
-                print(f"ade-paseo-guard: {target} was replaced by {d.target}{where}; sending to {d.target}{dest_suffix}", file=sys.stderr)
+                if sys.stderr is not None:
+                    print(f"ade-paseo-guard: {target} was replaced by {d.target}{where}; sending to {d.target}{dest_suffix}", file=sys.stderr)
                 args[idx] = d.target
                 if target_srv or getattr(d, "target_route_resolved", False):
                     args = rewrite_host_flag(args, d.target_endpoint)
@@ -280,7 +281,7 @@ def run(argv: list[str], env=None) -> int:
                         args[send:send] = ["--behavior", "queue"]
             elif d.action == sg.PASS:
                 loc = sg.format_target_location(getattr(d, "host", None), getattr(d, "server_id", None))
-                if loc:
+                if loc and sys.stderr is not None:
                     print(f"ade-paseo-guard: target {d.target} found on {loc}", file=sys.stderr)
                 if (
                     not d.replaced_by
@@ -435,8 +436,10 @@ def run(argv: list[str], env=None) -> int:
             args = unmarked_args
             drop_origin = preset
             print("ade-paseo-guard: system origin check failed; dropping PASEO_SEND_ORIGIN/--origin.", file=sys.stderr)
-    sys.stdout.flush()
-    sys.stderr.flush()
+    if sys.stdout is not None:
+        sys.stdout.flush()
+    if sys.stderr is not None:
+        sys.stderr.flush()
     try:
         if origin_env is not None:
             run_env = {k: v for k, v in origin_env.items() if not (clear_host and k == "PASEO_HOST")}
