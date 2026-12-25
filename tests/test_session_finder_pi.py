@@ -764,3 +764,69 @@ def test_sanitize_wave2_regressions():
     crlf_out = pi.sanitize_diagnostic(_join("Author", "ization: Bear", "er ", sec, "\r\nX-Ok: 1"))
     assert sec not in crlf_out and "X-Ok: 1" in crlf_out
     assert pi.sanitize_diagnostic(crlf_out) == crlf_out
+
+
+def test_sanitize_wave3_regressions():
+    sec = _join("s3cr3t", "Val", "9988")
+    sec_low = _join("myfake", "sec", "tok")
+    cred = _join("al", "ice", ":", "s3cr", "3t99")
+
+    # 1. eq_dbl_slash_red_red_sp and repeated/adjacent [REDACTED] smuggling.
+    eq_cases = [
+        (_join("url=//[REDACTED] [REDACTED] ", sec), "url=//[REDACTED]"),
+        (_join("url=//[REDACTED] [REDACTED] ", sec_low), "url=//[REDACTED]"),
+        (_join("url=//[REDACTED] [REDACTED] ", sec, " extra"), "url=//[REDACTED] extra"),
+        (_join("url=//[REDACTED] [REDACTED] ", sec, " ok=1"), "url=//[REDACTED] ok=1"),
+        (_join("url=//[REDACTED] [REDACTED] ", sec, ")"), "url=//[REDACTED])"),
+        (_join("url=//[REDACTED] [REDACTED] ", sec, "@example.com/p"), "url=//[REDACTED]@example.com/p"),
+        (_join("url=//[REDACTED] [REDACTED] [REDACTED] ", sec), "url=//[REDACTED]"),
+        (_join("url=//[REDACTED]   [REDACTED]   ", sec), "url=//[REDACTED]"),
+        (_join("url=//[REDACTED][REDACTED] ", sec), "url=//[REDACTED]"),
+        (_join("url=//[REDACTED]:[REDACTED] ", sec), "url=//[REDACTED]"),
+        (_join("url=//[REDACTED]/[REDACTED] ", sec), "url=//[REDACTED]"),
+        (_join("url=//[REDACTED] [REDACTED]:[REDACTED] ", sec), "url=//[REDACTED]"),
+        (_join("url=// [REDACTED] [REDACTED] ", sec), "url=//[REDACTED]"),
+        (_join("=//[REDACTED] [REDACTED] ", sec), "=//[REDACTED]"),
+        (_join("url=//[REDACTED] [REDACTED] ", sec, " https://example.com/p"), "url=//[REDACTED] https://example.com/p"),
+        ("url=//[REDACTED] [REDACTED]", "url=//[REDACTED]"),
+        ("url=//[REDACTED][REDACTED]", "url=//[REDACTED]"),
+        ("url=//[REDACTED] [REDACTED] expired", "url=//[REDACTED] expired"),
+        ("url=//[REDACTED][REDACTED] ok=1", "url=//[REDACTED] ok=1"),
+        ("url=//[REDACTED] ok=1", "url=//[REDACTED] ok=1"),
+        ("url=//[REDACTED] expired", "url=//[REDACTED] expired"),
+        (_join("url=//[redacted] [redacted] ", sec), "url=//[REDACTED]"),
+    ]
+    for raw, expected in eq_cases:
+        p1 = pi.sanitize_diagnostic(raw)
+        p2 = pi.sanitize_diagnostic(p1)
+        assert sec not in p1 and sec_low not in p1, f"leak in {raw!r} -> {p1!r}"
+        assert p1 == expected, f"unexpected output for {raw!r}: got {p1!r}, want {expected!r}"
+        assert p2 == p1, f"non-idempotent on {raw!r}: {p1!r} -> {p2!r}"
+
+    # 2. Preserve quotes on curl -u "..." / '...' (tc_dq, tc_sq).
+    for q in ('"', "'"):
+        raw = _join("curl ", "-u ", q, cred, q, " https://example.com")
+        want = _join("curl ", "-u ", q, "[REDACTED]", q, " https://example.com")
+        p1 = pi.sanitize_diagnostic(raw)
+        p2 = pi.sanitize_diagnostic(p1)
+        assert cred not in p1 and p1 == want, f"got {p1!r}, want {want!r}"
+        assert p2 == p1
+
+    # 3. Linear 50k scaling for eq_dbl_open_50k and slash-separated marker runs.
+    n1, n4 = 12_500, 50_000
+    builders = [
+        lambda n: "=//" + "[" * n,
+        lambda n: "=//" + "[REDACTED]//" * max(1, n // 12),
+        lambda n: "://" + "[REDACTED]//" * max(1, n // 12),
+        lambda n: "://" + "[" * n,
+        lambda n: "https://e.com/?" + "a=b&" * max(1, n // 4),
+        lambda n: "https://a/" * max(1, n // 10),
+    ]
+    for idx, builder in enumerate(builders):
+        s1 = builder(n1)
+        s4 = builder(n4)
+        t4 = _median_elapsed(lambda s=s4: pi.sanitize_diagnostic(s))
+        assert t4 < 0.25, f"wave3 50k probe {idx} too slow: {t4:.4f}s"
+        t1 = _median_elapsed(lambda s=s1: pi.sanitize_diagnostic(s))
+        ratio = t4 / max(t1, 0.002)
+        assert ratio < 8.0, f"wave3 50k probe {idx} nonlinear: t1={t1:.4f}s t4={t4:.4f}s ratio={ratio:.2f}"

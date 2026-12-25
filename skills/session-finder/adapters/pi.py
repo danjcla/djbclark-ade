@@ -186,14 +186,14 @@ _BARE_HOST_RE = re.compile(
 )
 _URI_SP_SMUG_RE = re.compile(
     r"(?i)((?:[A-Za-z][A-Za-z0-9+.\-]{0,15}(?://|%3a%2f%2f|%253a%252f%252f)|//)"
-    r"(?:=[ \t]*)?(?:[A-Za-z][A-Za-z0-9_.\-]*=)?\[REDACTED(?::[a-z-]+)?\]"
-    r"(?:[:/]+\[REDACTED(?::[a-z-]+)?\])*)(?=[ \t])"
+    r"(?:=?[ \t]*)?(?:[A-Za-z][A-Za-z0-9_.\-]*=)?\[REDACTED(?::[a-z-]+)?\]"
+    r"(?:[:/]*\[REDACTED(?::[a-z-]+)?\])*)"
 )
 _RED_SP_AT_RE = re.compile(
     r"(?i)\[REDACTED(?::[a-z-]+)?\][ \t]+(?:@|%40|%2540)([^\s'\"<>]+)"
 )
 _SMUG_MARKER_TOK_RE = re.compile(
-    r"^(?://=?|\[)*\[REDACTED(?::[a-z-]+)?\](?:\]|\[REDACTED(?::[a-z-]+)?\]|//=?)*$"
+    r"(?i)^(?://=?|\[)*\[REDACTED(?::[a-z-]+)?\](?:\]|(?::+|/(?!/))?\[REDACTED(?::[a-z-]+)?\]|//=?)*$"
 )
 _EMAIL_LABEL_PREFIXES = frozenset({
     "mailto", "email", "from", "to", "cc", "bcc", "contact", "reply-to",
@@ -887,6 +887,8 @@ def _collapse_uri_sp_smuggling(text: str) -> str:
             out.append(text[pos:m.start()])
             head = m.group(1)
             is_dbl_eq = head.startswith("//=")
+            is_eq_dbl_slash = head.startswith("//") and m.start() > 0 and text[m.start() - 1] == "="
+            has_multi_marker = head.lower().count("[redacted") >= 2
             sm = _ANY_SCHEME_RE.match(head)
             if sm is not None:
                 scheme_prefix = sm.group(1)
@@ -895,6 +897,10 @@ def _collapse_uri_sp_smuggling(text: str) -> str:
             else:
                 scheme_prefix = ""
             cursor = m.end()
+            if not (cursor < n and text[cursor] in " \t"):
+                out.append(f"{scheme_prefix}{_REDACTED}" if is_eq_dbl_slash and has_multi_marker else head)
+                pos = cursor
+                continue
             consumed_markers = False
             while cursor < n and text[cursor] in " \t":
                 j = cursor
@@ -921,7 +927,7 @@ def _collapse_uri_sp_smuggling(text: str) -> str:
                 out.append(scheme_prefix)
                 out.append(scrubbed)
                 pos = k
-            elif is_dbl_eq and nxt_tok:
+            elif (is_dbl_eq or (is_eq_dbl_slash and (consumed_markers or has_multi_marker))) and nxt_tok:
                 core_nxt, _ = _trim_unbalanced_close(nxt_tok)
                 if _is_smug_trailing_token(core_nxt):
                     out.append(f"{scheme_prefix}{_REDACTED}")
@@ -929,12 +935,18 @@ def _collapse_uri_sp_smuggling(text: str) -> str:
                 elif consumed_markers:
                     out.append(f"{scheme_prefix}{_REDACTED}")
                     pos = cursor
+                elif has_multi_marker:
+                    out.append(f"{scheme_prefix}{_REDACTED}")
+                    pos = m.end()
                 else:
                     out.append(head)
                     pos = m.end()
             elif consumed_markers:
                 out.append(f"{scheme_prefix}{_REDACTED}")
                 pos = cursor
+            elif is_eq_dbl_slash and has_multi_marker:
+                out.append(f"{scheme_prefix}{_REDACTED}")
+                pos = m.end()
             else:
                 out.append(head)
                 pos = m.end()
@@ -1093,7 +1105,7 @@ def _scrub_uri_token(tok: str) -> str:
 
 def _scrub_uris(text: str) -> str:
     has_pct = "%" in text
-    if "://" not in text and "@" not in text and "//=" not in text:
+    if "://" not in text and "@" not in text and "//=" not in text and "=//" not in text:
         if not has_pct:
             return text
         low = text.lower()
@@ -1345,22 +1357,25 @@ def _scrub_cli(text: str) -> str:
     def _repl_short_space(m: re.Match[str]) -> str:
         flag, sep, raw_val = m.group(1), m.group(2), m.group(3)
         if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("\"", "'"):
+            quote = raw_val[0]
             inner, suffix = raw_val[1:-1], ""
         else:
+            quote = ""
             inner, suffix = _trim_unbalanced_close(raw_val)
         if not inner or inner in _REDACTED_MARKERS:
             return m.group(0)
+        red = f"{quote}{_REDACTED}{quote}"
         if flag in ("-u", "-U", "-a") and ":" in inner:
-            return f"{flag}{sep}{_REDACTED}{suffix}"
+            return f"{flag}{sep}{red}{suffix}"
         cmd, docker_login = _lookup_cmd(m.start())
         if flag in ("-u", "-U") and cmd == "curl":
-            return f"{flag}{sep}{_REDACTED}{suffix}"
+            return f"{flag}{sep}{red}{suffix}"
         if flag == "-a" and cmd in ("http", "https", "redis-cli"):
-            return f"{flag}{sep}{_REDACTED}{suffix}"
+            return f"{flag}{sep}{red}{suffix}"
         if flag == "-p" and cmd in ("sshpass", "mysql", "mariadb", "mysqldump"):
-            return f"{flag}{sep}{_REDACTED}{suffix}"
+            return f"{flag}{sep}{red}{suffix}"
         if flag == "-p" and cmd == "docker" and docker_login:
-            return f"{flag}{sep}{_REDACTED}{suffix}"
+            return f"{flag}{sep}{red}{suffix}"
         return m.group(0)
 
     text = _CLI_SHORT_SPACE_RE.sub(_repl_short_space, text)
