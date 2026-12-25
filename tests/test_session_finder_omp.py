@@ -743,3 +743,98 @@ def test_sanitize_diagnostic_pct_mixed_four_point_ladder():
                 break
         assert timings[-1] < 0.30, (name, points, timings)
         assert ratio < 16.0, (name, points, timings, ratio)
+
+
+def test_sanitize_diagnostic_wave3_residuals_and_eq_dbl_ladder():
+    san = omp.sanitize_diagnostic
+    s = _join("s3cr", "3tZ9", "xQ7m", "K2p")
+    red = _join("[", "REDAC", "TED]")
+
+    wave3_leaks = [
+        # 1. eq_dbl_slash_red_red_sp: =//[REDACTED] [REDACTED] <S>
+        (_join("=//", red, " ", red, " ", s), (s,)),
+        (_join("x=//", red, " ", red, " ", s), (s,)),
+        (_join("url=//", red, " ", red, " ", s), (s,)),
+        (_join("foo=//", red, " ", red, " ", s), (s,)),
+        (_join("foo= // ", red, " ", red, " ", s), (s,)),
+        (_join("=// ", red, " ", red, " ", s), (s,)),
+        (_join("=//[", red, " ", red, " ", s), (s,)),
+        (_join("=//", red, " ", s), (s,)),
+        (_join("=//", red, " ", red, " ", s, " end"), (s,)),
+        (_join("=//", red, " ", red, " ", s, "@example.com/p"), (s,)),
+        (_join("tok", "en=//", red, " ", red, " ", s), (s,)),
+        # 2. dbl_slash_eq_red_sp: //...=[REDACTED] <S>
+        (_join("//=", red, " ", s), (s,)),
+        (_join("//= ", red, " ", s), (s,)),
+        (_join("//foo=", red, " ", s), (s,)),
+        (_join("//foo= ", red, " ", s), (s,)),
+        (_join("//foo =", red, " ", s), (s,)),
+        (_join("//foo = ", red, " ", s), (s,)),
+        (_join("//foo=", red, " ", red, " ", s), (s,)),
+        (_join("//a/b=", red, " ", s), (s,)),
+        (_join("//a/b?k=", red, " ", s), (s,)),
+        (_join("https://foo=", red, " ", s), (s,)),
+        (_join("https://a/b?k=", red, " ", s), (s,)),
+        (_join("//foo=", red, "&bar=", red, " ", s), (s,)),
+        (_join("//foo=", red, " ", s, "@example.com/p"), (s,)),
+        (_join("// ", red, " ", red, " ", s), (s,)),
+        (_join("//tok", "en=", red, " ", s), (s,)),
+        # 3. slash_only_pw_bare_colon2: bare u:<S>/x@example.com/p
+        (_join("u:", s, "/x@example.com/p"), (s,)),
+        (_join("/u:", s, "/x@example.com/p"), (s,)),
+        (_join("user:", s, "/path@example.com/p"), (s,)),
+        (_join("u%3A", s, "%2Fx%40example.com%2Fp"), (s,)),
+        (_join("u:", s, "/a/b@example.com/p"), (s,)),
+        (_join("u:", s, "/@example.com/p"), (s,)),
+        (_join("u:", s, "/git@github.com/org/repo"), (s,)),
+        (_join("u:", s, "/x@/api/v1"), (s,)),
+        (_join("https://example.com/u:", s, "/x@example.com/p"), (s,)),
+        (_join("https://example.com:8443/u:", s, "/x@example.com/p"), (s,)),
+        (_join(":", s, "/x@example.com/p"), (s,)),
+    ]
+    for inp, markers in wave3_leaks:
+        out = san(inp)
+        for marker in markers:
+            assert marker not in out, (inp, marker, out)
+        assert san(out) == out, (inp, out, san(out))
+
+    exact_wave3 = [
+        (_join("=//", red, " ", red, " ", s), "=//" + red),
+        (_join("=//", red, " ", red, " ", s, " end"), "=//" + red + " end"),
+        (_join("//foo=", red, " ", s), f"//foo={red}"),
+        (_join("tok", "en=//", red, " ", red, " ", s), f"token={red}"),
+        (_join("u:", s, "/x@example.com/p"), f"{red}@example.com/p"),
+        (_join("/u:", s, "/x@example.com/p"), f"/{red}@example.com/p"),
+        (_join("u:", s, "/x@example.com/@alice"), f"{red}@example.com/@alice"),
+        ("from:alice/x@example.com/p", "from:alice/x@example.com/p"),
+        ("path:/var/log/alice@example.com", "path:/var/log/alice@example.com"),
+        ("https://example.com:8443/users/alice@example.org", "https://example.com:8443/users/alice@example.org"),
+        ("=//" + red + " ok", "=//" + red + " ok"),
+        (f"//foo={red} ok", f"//foo={red} ok"),
+        (f"//foo= {red} ok", f"//foo= {red} ok"),
+        (f"url=//{red}@example.com/p", f"url=//{red}@example.com/p"),
+        (f"https://{red}@example.com/@alice", f"https://{red}@example.com/@alice"),
+        ("see //path/to/file ok", "see //path/to/file ok"),
+    ]
+    for inp, expected in exact_wave3:
+        out = san(inp)
+        assert out == expected, (inp, out, expected)
+        assert san(out) == out, (out, san(out))
+
+    ladders = (
+        ("eq_dbl_open", lambda n: "=//" + "[" * n, (6250, 12500, 25000, 50000)),
+        ("eq_dbl_open_red", lambda n: "=//" + "[" * n + red, (6250, 12500, 25000, 50000)),
+        ("dbl_no_slash_eq_red", lambda n: "a" * n + _join("=", red) * 200, (6250, 12500, 25000, 50000)),
+    )
+    for name, make, points in ladders:
+        samples = [make(n) for n in points]
+        san(samples[0])
+        timings = []
+        ratio = float("inf")
+        for _ in range(3):
+            timings = [_median_elapsed(lambda sample=sample: san(sample)) for sample in samples]
+            ratio = timings[-1] / max(timings[0], 1e-6)
+            if timings[-1] < 0.30 and ratio < 16.0:
+                break
+        assert timings[-1] < 0.30, (name, points, timings)
+        assert ratio < 16.0, (name, points, timings, ratio)

@@ -440,18 +440,12 @@ _PROSE_SECRET_RE = re.compile(
         r"(\"[^\"]+\"|'[^']+'|[^\s,;\"')\]}]+)",
     )
 )
-_SMUG_TRIGGER_RE = re.compile(
-    _join(
-        r"(?i)(?:",
-        r"(?<![A-Za-z0-9_-])(--(?:", "|".join(_CLI_FLAGS), r"))(\s*=\s*|\s+)",
-        r"|(?<![A-Za-z0-9])(Bearer|Basic)(\s*(?:=|:(?!//)|%253d|%3d)|(?:\s+|%2520|%20))",
-        r"|(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9_-]{1,48})(\s*(?:=|:(?!//)|%253d|%3d)\s*)",
-        r")",
-        r"((?:\\?[\"'])?)",
-        r"[\s/=\[]*",
-        r"(\[REDACTED(?:-KEY)?\])",
-    )
-)
+_RED_TOK_RE = re.compile(_join(r"\[", r"REDAC", r"TED(?:-KEY)?\]"))
+_SMUG_LEAD_EQ_RE = re.compile(r"[ \t]*=[ \t]*")
+_SMUG_CLI_WORD_RE = re.compile(_join(r"(?i)--(?:", "|".join(_CLI_FLAGS), r")$"))
+_SMUG_SCHEME_WORD_RE = re.compile(r"(?i)(Bearer|Basic)$")
+_SMUG_KEY_WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,48}$")
+_SMUG_STOP_SCAN_CHARS = frozenset(" \t\r\n;,)'\"<>(")
 _SMUG_WS_BEFORE_KV_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9_-]{1,48})\s*(?:=|:(?!//)|%253d|%3d)\s*$"
 )
@@ -612,7 +606,27 @@ def _classify_userinfo_prefix(
         if not tail or tail.startswith(("/", "%2f", "%2F", "%252f", "%252F")):
             return seg_start, ""
 
-    # 5. Trailing segment after last logical '/' (if any).
+    # 5. Check earlier slash-delimited segments for non-port colons ('u:<S>/x@host', '/u:<S>/x@host', ':<S>/x@host').
+    colon_start = scheme_m.end() if scheme_m is not None else 0
+    if _PCT_COLON_RE.search(chunk, colon_start) is not None:
+        seg_pos = colon_start
+        for sm in _PCT_SLASH_RE.finditer(chunk, colon_start):
+            seg = chunk[seg_pos:sm.start()]
+            if seg:
+                cm = _PCT_COLON_RE.search(seg)
+                if cm is not None:
+                    user = seg[:cm.start()]
+                    secret = seg[cm.end():]
+                    if (
+                        secret
+                        and user.lower() not in _BARE_EMAIL_PREFIXES
+                        and not user.startswith(_RED_PREFIX)
+                        and _has_nonport_colon(seg)
+                    ):
+                        return seg_start + seg_pos, ""
+            seg_pos = sm.end()
+
+    # 6. Trailing segment after last logical '/' (if any).
     last_slash_end = 0
     for sm in _PCT_SLASH_RE.finditer(chunk):
         last_slash_end = sm.end()
@@ -752,43 +766,207 @@ def _redact_prose_secret(match: re.Match[str]) -> str:
     return f"{lead}{sep}{_REDACTED}{trail}"
 
 
+def _check_word_boundary(text: str, start: int, allow_hyphen_underscore: bool) -> bool:
+    if start == 0:
+        return True
+    ch = text[start - 1]
+    if ch.isascii() and ch.isalnum():
+        return False
+    if allow_hyphen_underscore and ch in "_-":
+        return False
+    return True
+
+
+def _match_key_before_sep(
+    text: str, floor: int, sep_start: int, sep_raw: str, raw_after: str, allow_colon_slash: bool
+) -> tuple[int, str, str, bool] | None:
+    """Match CLI flag, Bearer/Basic, or secret KV key ending at sep_start."""
+    if sep_raw == ":" and not allow_colon_slash and raw_after.startswith("//"):
+        return None
+    ws_l = sep_start
+    while ws_l > floor and text[ws_l - 1] in " \t":
+        ws_l -= 1
+    win_start = max(floor, ws_l - 64)
+    window = text[win_start:ws_l]
+    extra = any(ch in raw_after for ch in "/=[")
+    cm = _SMUG_CLI_WORD_RE.search(window)
+    if cm is not None:
+        abs_start = win_start + cm.start()
+        if _check_word_boundary(text, abs_start, True):
+            full_sep = text[ws_l:sep_start] + sep_raw
+            if "=" in full_sep:
+                return abs_start, cm.group(0), "=", extra
+            if full_sep or (raw_after and raw_after[0] in " \t"):
+                return abs_start, cm.group(0), " ", extra
+    bm = _SMUG_SCHEME_WORD_RE.search(window)
+    if bm is not None:
+        abs_start = win_start + bm.start()
+        if _check_word_boundary(text, abs_start, False):
+            full_sep = text[ws_l:sep_start] + sep_raw
+            low_sep = full_sep.lower()
+            if "=" in full_sep:
+                return abs_start, bm.group(1), "=", extra
+            if ":" in full_sep or "%3d" in low_sep or "%253d" in low_sep:
+                norm = ": " if ":" in full_sep else full_sep
+                return abs_start, bm.group(1), norm, extra
+            if full_sep or (raw_after and raw_after[0] in " \t"):
+                return abs_start, bm.group(1), " ", extra
+    if sep_raw:
+        km = _SMUG_KEY_WORD_RE.search(window)
+        if km is not None:
+            abs_start = win_start + km.start()
+            if _check_word_boundary(text, abs_start, False) and _is_secret_kv_key(km.group(0)):
+                full_sep = text[ws_l:sep_start] + sep_raw
+                if full_sep.endswith(":") and raw_after and raw_after[0] in " \t":
+                    full_sep += " "
+                if full_sep.lower() in ("%20", "%2520"):
+                    return None
+                return abs_start, km.group(0), full_sep, extra
+    return None
+
+
 def _collapse_smuggled_redacted(text: str) -> str:
     n = len(text)
     pos = 0
     out: list[str] = []
     changed = False
+    scanned_no_dbl_floor = 0
+    dbl_slash_run_end = -1
     while pos < n:
-        m = _SMUG_TRIGGER_RE.search(text, pos)
-        if m is None:
+        rm = _RED_TOK_RE.search(text, pos)
+        if rm is None:
             break
-        if m.group(1) is not None:
-            key, sep = m.group(1), m.group(2)
-            norm_sep = "=" if "=" in sep else " "
-        elif m.group(3) is not None:
-            key, sep = m.group(3), m.group(4)
-            low_sep = sep.lower()
-            if "=" in sep:
-                norm_sep = "="
-            elif ":" in sep or "%3d" in low_sep or "%253d" in low_sep:
-                norm_sep = ": " if ":" in sep else sep
-            else:
-                norm_sep = " "
+        red_start, red_end = rm.start(), rm.end()
+        red_tok = rm.group(0)
+        j = red_start
+        while j > pos and text[j - 1] in " \t/=[":
+            j -= 1
+        raw_after_q = text[j:red_start]
+        quote = ""
+        q_pos = j
+        if j - pos >= 2 and text[j - 2:j] in ('\\"', "\\'"):
+            quote = text[j - 2:j]
+            q_pos = j - 2
+        elif j - pos >= 1 and text[j - 1] in ('"', "'"):
+            quote = text[j - 1]
+            q_pos = j - 1
+        if quote:
+            j_pre = q_pos
+            while j_pre > pos and text[j_pre - 1] in " \t/=[":
+                j_pre -= 1
+            raw_before_q = text[j_pre:q_pos]
         else:
-            key, sep = m.group(5), m.group(6)
-            if not _is_secret_kv_key(key):
-                out.append(text[pos:m.end()])
-                pos = m.end()
-                continue
-            norm_sep = sep
-        quote = m.group(7)
-        red_tok = m.group(8)
-        raw_between = m.group(0)[m.end(7) - m.start():m.start(8) - m.start()]
-        consumed_extra = any(ch in raw_between for ch in "/=[")
-        j = m.end()
-        last_consumed = j
+            j_pre = j
+            raw_before_q = raw_after_q
+            raw_after_q = ""
+
+        rep_start = -1
+        head = ""
+        consumed_extra = False
+        keep_if_noop = False
+        is_dbl_slash = False
+
+        # Trigger A/B/C: CLI flag, Bearer/Basic, or secret KV key.
+        eq_m = _SMUG_LEAD_EQ_RE.match(raw_before_q)
+        sep_matched = None
+        if eq_m is not None:
+            sep_matched = _match_key_before_sep(
+                text, pos, j_pre, eq_m.group(0), raw_before_q[eq_m.end():] + raw_after_q, True
+            )
+        elif j_pre > pos and text[j_pre - 1] == ":":
+            sep_matched = _match_key_before_sep(
+                text, pos, j_pre - 1, ":", raw_before_q + raw_after_q, False
+            )
+        else:
+            low_tail = text[max(pos, j_pre - 5):j_pre].lower()
+            enc_sep = ""
+            if low_tail.endswith("%253d"):
+                enc_sep = text[j_pre - 5:j_pre]
+            elif low_tail.endswith("%3d"):
+                enc_sep = text[j_pre - 3:j_pre]
+            elif low_tail.endswith("%2520"):
+                enc_sep = text[j_pre - 5:j_pre]
+            elif low_tail.endswith("%20"):
+                enc_sep = text[j_pre - 3:j_pre]
+            if enc_sep:
+                sep_matched = _match_key_before_sep(
+                    text, pos, j_pre - len(enc_sep), enc_sep, raw_before_q + raw_after_q, False
+                )
+            else:
+                sep_matched = _match_key_before_sep(
+                    text, pos, j_pre, "", raw_before_q + raw_after_q, False
+                )
+        if sep_matched is not None:
+            rep_start, key, norm_sep, consumed_extra = sep_matched
+            head = f"{key}{norm_sep}{quote}{red_tok}"
+        else:
+            eq_idx = raw_before_q.find("=")
+            # Trigger D: '=//[REDACTED] [REDACTED] <S>' (including non-secret key prefixes).
+            if eq_idx >= 0 and (
+                "//" in raw_before_q[eq_idx + 1:] or (quote and "//" in raw_after_q)
+            ):
+                rep_start = j_pre + eq_idx
+                dbl_in_before = raw_before_q.find("//", eq_idx + 1)
+                if dbl_in_before >= 0:
+                    rest_after = raw_before_q[dbl_in_before + 2:] + raw_after_q
+                else:
+                    dbl_in_after = raw_after_q.find("//")
+                    rest_after = raw_after_q[dbl_in_after + 2:]
+                consumed_extra = any(ch in rest_after for ch in "/=[")
+                head = f"=//{quote}{red_tok}"
+                keep_if_noop = True
+                is_dbl_slash = True
+            # Trigger E1: '//[...=[REDACTED]] <S>' directly inside raw_before_q.
+            elif (dbl_idx := raw_before_q.find("//")) >= 0:
+                eq_after = raw_before_q.find("=", dbl_idx + 2)
+                if eq_after >= 0:
+                    rep_start = j_pre + eq_after
+                    rest_after = raw_before_q[eq_after + 1:] + raw_after_q
+                    head = f"={quote}{red_tok}"
+                else:
+                    rep_start = j_pre + dbl_idx
+                    rest_after = raw_before_q[dbl_idx + 2:] + raw_after_q
+                    head = f"//{quote}{red_tok}"
+                consumed_extra = any(ch in rest_after for ch in "/=[")
+                keep_if_noop = True
+                is_dbl_slash = True
+            # Trigger E2: '//...=[REDACTED] <S>' with non-whitespace token between '//' and '='.
+            elif eq_idx >= 0:
+                stop_floor = max(pos, scanned_no_dbl_floor)
+                scan_p = j_pre
+                found_dbl = False
+                hit_stop = False
+                while scan_p > stop_floor:
+                    if text[scan_p - 1] in _SMUG_STOP_SCAN_CHARS:
+                        hit_stop = True
+                        break
+                    if scan_p >= 2 and text[scan_p - 2:scan_p] == "//":
+                        found_dbl = True
+                        break
+                    scan_p -= 1
+                if not found_dbl and not hit_stop:
+                    if stop_floor == pos and pos == dbl_slash_run_end:
+                        found_dbl = True
+                    else:
+                        scanned_no_dbl_floor = red_end
+                if found_dbl:
+                    rep_start = j_pre + eq_idx
+                    rest_after = raw_before_q[eq_idx + 1:] + raw_after_q
+                    consumed_extra = any(ch in rest_after for ch in "/=[")
+                    head = f"={quote}{red_tok}"
+                    keep_if_noop = True
+                    is_dbl_slash = True
+
+        if rep_start < 0:
+            out.append(text[pos:red_end])
+            pos = red_end
+            continue
+
+        j_fwd = red_end
+        last_consumed = j_fwd
         saw_sep = False
-        while j < n:
-            k = j
+        while j_fwd < n:
+            k = j_fwd
             while k < n and text[k] in " \t/=":
                 if text[k] in "/=":
                     consumed_extra = True
@@ -801,28 +979,28 @@ def _collapse_smuggled_redacted(text: str) -> str:
                 if p < n and text[p] not in "\"',;)}]":
                     consumed_extra = True
                     saw_sep = True
-                    j = p
+                    j_fwd = p
                     last_consumed = k + 1
                     continue
             if text.startswith(_RED_PREFIX + "]", k):
                 consumed_extra = True
                 saw_sep = True
-                j = k + len(_RED_PREFIX) + 1
-                last_consumed = j
+                j_fwd = k + len(_RED_PREFIX) + 1
+                last_consumed = j_fwd
                 continue
             if text.startswith(_RED_PREFIX + "-KEY]", k):
                 consumed_extra = True
                 saw_sep = True
-                j = k + len(_RED_PREFIX) + 5
-                last_consumed = j
+                j_fwd = k + len(_RED_PREFIX) + 5
+                last_consumed = j_fwd
                 continue
-            j = k
+            j_fwd = k
             break
-        if saw_sep and j < n:
-            end_tok = j
+        if saw_sep and j_fwd < n:
+            end_tok = j_fwd
             while end_tok < n and text[end_tok] not in " \t\r\n,;\"')}]":
                 end_tok += 1
-            tok = text[j:end_tok]
+            tok = text[j_fwd:end_tok]
             tok_core = tok.rstrip(".")
             low_core = tok_core.lower()
             lhs, eq, rhs = tok_core.partition("=")
@@ -839,13 +1017,20 @@ def _collapse_smuggled_redacted(text: str) -> str:
                 or (not consumed_extra and low_core in _SMUG_STOPWORDS)
             )
             if not skip_tok:
-                last_consumed = j + len(tok_core)
-        replacement = f"{key}{norm_sep}{quote}{red_tok}"
-        out.append(text[pos:m.start()])
-        out.append(replacement)
-        if text[m.start():last_consumed] != replacement:
+                last_consumed = j_fwd + len(tok_core)
+        if keep_if_noop and not consumed_extra and last_consumed == red_end:
+            out.append(text[pos:red_end])
+            pos = red_end
+            if is_dbl_slash:
+                dbl_slash_run_end = red_end
+            continue
+        out.append(text[pos:rep_start])
+        out.append(head)
+        if text[rep_start:last_consumed] != head:
             changed = True
         pos = last_consumed
+        if is_dbl_slash:
+            dbl_slash_run_end = last_consumed
     if not changed:
         return text
     out.append(text[pos:])
