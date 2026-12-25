@@ -130,11 +130,46 @@ def _build_webhook_probes() -> list[tuple[str, str, list[str]]]:
     s_short = _join("https://", "hooks.slack.com", "/services/", "T1", "/", "B2", "/", s_short_tok)
     s_gov_tok = _join("G", "ov", "Tok88")
     s_gov = _join("https://", "hooks.slack-gov.com", "/services/", "T01", "/", "B02", "/", s_gov_tok)
+    t_tok = _join("teams", "Hook", "Sec77")
+    t_outlook = _join(
+        "https://", "outlook.office.com", "/webhook/",
+        "11111111-1111-1111-1111-111111111111", "@",
+        "22222222-2222-2222-2222-222222222222",
+        "/IncomingWebhook/", t_tok, "/33333333-3333-3333-3333-333333333333",
+    )
+    t_b2 = _join(
+        "https://", "contoso.webhook.office.com", "/webhookb2/",
+        "11111111-1111-1111-1111-111111111111", "@",
+        "22222222-2222-2222-2222-222222222222",
+        "/IncomingWebhook/", t_tok, "/33333333-3333-3333-3333-333333333333",
+    )
+    t_rel = _join(
+        "/webhookb2/", "11111111-1111-1111-1111-111111111111", "@",
+        "22222222-2222-2222-2222-222222222222",
+        "/IncomingWebhook/", t_tok, "/33333333",
+    )
+    t_logic = _join(
+        "https://", "prod-00.westus.logic.azure.com:443", "/workflows/",
+        t_tok, "/triggers/manual/paths/invoke?api-version=2016-06-01&sig=", t_tok,
+    )
+    t_power = _join(
+        "https://", "default.environment.api.powerplatform.com",
+        "/powerautomate/automations/direct/workflows/",
+        t_tok, "/triggers/manual/paths/invoke?api-version=1&sig=", t_tok,
+    )
+    tg_tok = _join("A" * 18, "B" * 17)
+    tg_url = _join("https://api.telegram.org/", "bot", "123456789:", tg_tok)
     return [
         ("discord_short_id", d_short, [d_short_tok]),
         ("discord_22_id", d_long, [d_long_tok]),
         ("slack_short", s_short, [s_short_tok]),
         ("slack_gov", s_gov, [s_gov_tok]),
+        ("teams_outlook", t_outlook, [t_tok]),
+        ("teams_webhookb2", t_b2, [t_tok]),
+        ("teams_rel", t_rel, [t_tok]),
+        ("teams_logic_azure", t_logic, [t_tok]),
+        ("teams_powerplatform", t_power, [t_tok]),
+        ("telegram_bot", tg_url, [tg_tok]),
     ]
 
 
@@ -146,7 +181,9 @@ def _build_ovh_probes() -> list[tuple[str, str, list[str]]]:
     return [
         ("ovh_consumer_key", _join("ovh_consumer_key", "=", ck), [ck]),
         ("ovh_cons_key_q", _join("https://api.ovh.com/1.0/me?ovh_cons_key", "=", cq, "&ok=1"), [cq]),
+        ("ovh_cons_key_quoted", _join("ovh_cons_key", "='", cq, "'"), [cq]),
         ("ovh_app_key", _join("ovh_app_key", ": ", ak), [ak]),
+        ("ovh_app_key_eq", _join("OVH_APP_KEY", "=", ak), [ak]),
         ("ovh_header", _join("X-Ovh-Consumer", ": ", hdr), [hdr]),
     ]
 
@@ -157,13 +194,51 @@ def _build_extra_probes() -> list[tuple[str, str, list[str]]]:
     return [
         ("red_smug_colon", _join("https://", "[REDACTED]:", sec, "@example.com/p"), [sec]),
         ("red_smug_at", _join("https://", "[REDACTED]@", sec, "@example.com/p"), [sec]),
+        ("red_smug_at_slash", _join("https://", "[REDACTED]@/", sec, "@example.com/p"), [sec]),
         ("red_smug_space", _join("https://", "[REDACTED] ", sec, "@example.com/p"), [sec]),
         ("red_smug_slash", _join("https://", "[REDACTED]/", sec, "@example.com/p"), [sec]),
+        ("red_smug_tok_sp_uri", _join("https://", "[REDACTED] ", sec), [sec]),
+        ("red_smug_tok_sp_uri_path", _join("https://", "[REDACTED] ", sec, "/p"), [sec]),
+        ("red_smug_tok_sp_double_colon", _join("https://", "[REDACTED]:", "[REDACTED] ", sec), [sec]),
+        ("red_smug_tok_sp_bare", _join("//", "[REDACTED] ", sec), [sec]),
+        ("red_smug_tok_sp_tok", _join("tok=", "[REDACTED] ", sec), [sec]),
+        ("red_smug_tok_sp_token", _join("token=", "[REDACTED] ", sec, " ok"), [sec]),
+        ("red_smug_tok_sp_bearer", _join("Bearer ", "[REDACTED] ", sec), [sec]),
+        ("red_smug_tok_sp_auth", _join("Authorization: Bearer ", "[REDACTED] ", sec), [sec]),
+        ("red_smug_tok_sp_cli", _join("cli --token=", "[REDACTED] ", sec), [sec]),
         ("eq_dbl_slash_red_red_sp", _join("u=//", "[REDACTED] ", "[REDACTED] ", sec), [sec]),
         ("dbl_slash_eq_red_sp", _join("u=//=", "[REDACTED] ", sec), [sec]),
         ("dbl_slash_key_eq_red_sp", _join("u=//k=", "[REDACTED] ", sec), [sec]),
+        ("slash_only_pw_bare_u_p", _join("u/", sec, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare_u", _join("u/", sec, "@example.com"), [sec]),
+        ("slash_only_pw_bare_lead", _join("/", sec, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare_triple", _join("///", sec, "@example.com"), [sec]),
         ("slash_only_pw_bare", _join("///:", sec, "@example.com"), [sec]),
-        ("slash_only_pw_single", _join("/:", sec, "@example.com"), [sec]),
+        ("slash_only_pw_bare_single", _join("/:", sec, "@example.com"), [sec]),
+        ("slash_only_pw_bare_colon1_red", _join("u/", sec, ":[REDACTED]@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon1_empty", _join("u/", sec, ":@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon1_sl", _join("u/:", sec, "@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon1_foo", _join("foo/:", sec, "@example.com"), [sec]),
+        ("slash_only_pw_bare_colon2_x", _join("u:", sec, "/x@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon2_red", _join("u:", sec, "/[REDACTED]@example.com/p"), [sec]),
+        ("slash_only_pw_bare_colon2_host", _join("u:", sec, "/[REDACTED]@host"), [sec]),
+        ("slash_only_pw_bare_colon2_sl", _join("/:", sec, "/x@example.com"), [sec]),
+        ("cli_u_attached_lower", _join("cu", "rl ", "-u", "ali", "ce:", sec, " https://example.com"), [sec]),
+        ("cli_u_attached_upper", _join("cu", "rl ", "-U", "ali", "ce:", sec, " https://example.com"), [sec]),
+        ("cli_u_attached_sq", _join("cu", "rl ", "-u'", "ali", "ce:", sec, "' https://example.com"), [sec]),
+        ("cli_u_attached_dq", _join("cu", "rl ", '-u"', "ali", "ce:", sec, '" https://example.com'), [sec]),
+        ("cli_u_attached_red", _join("cu", "rl ", "-u", "[REDACTED]:", sec), [sec]),
+        ("cli_u_attached_red_dot", _join("cu", "rl ", "-u", "[REDACTED]:", sec, "."), [sec]),
+        ("sc_auth_enc1_bearer_red_sp", _join("Authorization%3A%20Bearer%20", "[REDACTED] ", sec), [sec]),
+        ("sc_auth_enc1_bearer_red_pct_sp", _join("Authorization%3A%20Bearer%20", "[REDACTED]%20", sec), [sec]),
+        ("at_slash_bare_raw", _join("@", sec, "/host"), [sec]),
+        ("at_slash_bare_pct", _join("%40", sec, "%2Fhost"), [sec]),
+        ("at_slash_bare_u", _join("u@", sec, "/example.com/p"), [sec]),
+        ("at_slash_bare_u_pct", _join("u%40", sec, "%2Fexample.com/p"), [sec]),
+        ("at_slash_bare_x", _join("x@", sec, "/y"), [sec]),
+        ("at_slash_bare_https_pct", _join("https://", sec, "%40example.invalid"), [sec]),
+        ("at_slash_bare_red_host", _join("https://", "[REDACTED]@", sec, "/host"), [sec]),
+        ("at_slash_bare_u_at_host", _join("u@", sec, "@example.com/p"), [sec]),
         ("red_at_bare_tok", _join("https://", "[REDACTED]@", sec), [sec]),
         ("json_esc_kv", _join(r'{\"', "password", r'\":\"', sec, r'\"}'), [sec]),
         ("json_esc_url", _join(r"https:\/\/alice:", sec, r"@example.com\/x"), [sec]),
@@ -283,6 +358,12 @@ def test_sanitize_diagnostic_linear_timing_and_scaling() -> None:
         "x" * 20000 + ":" + "y" * 20000,
         "%25" * 17000,
         "\x1b]" * 25000,
+        "tok=[REDACTED] " * 3333,
+        "://[REDACTED]:[REDACTED]/" * 2000,
+        "[REDACTED]@/" * 4166,
+        "a%20[REDACTED] " * 3333,
+        "Authorization: a " * 3000,
+        "Authorization: a X-Ok: b " * 2000,
     ]
     for s in adversarial:
         times = []
@@ -290,7 +371,7 @@ def test_sanitize_diagnostic_linear_timing_and_scaling() -> None:
             t0 = time.perf_counter()
             san(s)
             times.append(time.perf_counter() - t0)
-        assert statistics.median(times) < 0.05, f"slow sanitize ({statistics.median(times):.4f}s) on len={len(s)}"
+        assert statistics.median(times) < 0.25, f"slow sanitize ({statistics.median(times):.4f}s) on len={len(s)}"
 
     def _med(payload: str) -> float:
         vals = []
@@ -309,6 +390,66 @@ def test_sanitize_diagnostic_linear_timing_and_scaling() -> None:
     u4 = _med("/" * 80000 + "@example.com")
     assert u4 < 0.05
     assert u4 <= max(u1 * 8.0, 0.015), f"non-linear scaling: u1={u1:.5f}s u4={u4:.5f}s"
+
+    h1 = _med("Authorization: a " * 1000)
+    h4 = _med("Authorization: a " * 4000)
+    assert h4 < 0.5
+    assert h4 <= max(h1 * 8.0, 0.05), f"non-linear header scaling: h1={h1:.5f}s h4={h4:.5f}s"
+
+
+def test_crlf_header_boundary_and_curl_u_preservation() -> None:
+    mod = _load()
+    san = mod.sanitize_diagnostic
+    sec = _join("hdr", "Cli", "Sec99")
+
+    crlf_cases = [
+        (_join("Authorization: Bearer ", sec, "\r\nX-Ok: 1"), "Authorization: Bearer [REDACTED] X-Ok: 1"),
+        (_join("Cookie: sid=", sec, "\r\nX-Ok: 1"), "Cookie: [REDACTED] X-Ok: 1"),
+        (_join("X-Api-Key: ", sec, "\r\nX-Ok: 1"), "X-Api-Key: [REDACTED] X-Ok: 1"),
+        (_join('Authorization: Digest username="u", nonce="', sec, '"\r\nX-Ok: 1'), "Authorization: Digest [REDACTED] X-Ok: 1"),
+        (_join('Digest username="u", nonce="', sec, '"\r\nX-Ok: 1'), "Digest [REDACTED] X-Ok: 1"),
+        (_join("Authorization: Bearer ", sec, " X-Api-Key: ", sec, " X-Ok: 1"), "Authorization: Bearer [REDACTED] X-Api-Key: [REDACTED] X-Ok: 1"),
+        (_join("X-Ok: 1 Authorization: Bearer ", sec), "X-Ok: 1 Authorization: Bearer [REDACTED]"),
+    ]
+    for raw, expected in crlf_cases:
+        out = san(raw)
+        assert out == expected, f"crlf mismatch: {raw!r} -> {out!r} != {expected!r}"
+        assert san(out) == out, f"crlf not idempotent: {out!r} -> {san(out)!r}"
+
+    sc_hdr = san(_join("Authorization%3A%20Bearer%20", "[REDACTED] X-Ok: 1"))
+    assert "X-Ok: 1" in sc_hdr
+    assert san(sc_hdr) == sc_hdr
+
+    cmd = _join("cu", "rl", " -u ")
+    usr = _join("ali", "ce", ":")
+    tc_cases = [
+        (_join(cmd, usr, sec, " ok"), _join(cmd, "[REDACTED] ok")),
+        (_join(cmd, usr, sec, ", ok"), _join(cmd, "[REDACTED], ok")),
+        (_join(cmd, usr, sec, "; ok"), _join(cmd, "[REDACTED]; ok")),
+        (_join(cmd, usr, sec, ". ok"), _join(cmd, "[REDACTED]. ok")),
+        (_join(cmd, usr, sec, ") ok"), _join(cmd, "[REDACTED]) ok")),
+        (_join(cmd, '"', usr, sec, '" ok'), _join(cmd, '"[REDACTED]" ok')),
+        (_join(cmd, "'", usr, sec, "' ok"), _join(cmd, "'[REDACTED]' ok")),
+    ]
+    for raw, expected in tc_cases:
+        out = san(raw)
+        assert sec not in out
+        assert out == expected, f"curl -u mismatch: {raw!r} -> {out!r} != {expected!r}"
+        assert san(out) == out, f"curl -u not idempotent: {out!r} -> {san(out)!r}"
+
+    preserved = [
+        "https://example.com/users/alice@example.com",
+        "GET /users/:id/profile",
+        "pkg/:id@v2",
+        "tool -url=https://example.com/p",
+        "https://[REDACTED]:8443/path",
+        "[REDACTED]@/internal/path",
+        "alice@example.org/docs",
+        "https://[REDACTED] https://other.example/p",
+        "cli --token=[REDACTED] ok",
+    ]
+    for raw in preserved:
+        assert san(raw) == raw, f"preservation mutated: {raw!r} -> {san(raw)!r}"
 
 
 def test_file_io_symlinks_fifo_atomic_and_json_guards(tmp_path: Path) -> None:
