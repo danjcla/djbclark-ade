@@ -838,3 +838,107 @@ def test_sanitize_diagnostic_wave3_residuals_and_eq_dbl_ladder():
                 break
         assert timings[-1] < 0.30, (name, points, timings)
         assert ratio < 16.0, (name, points, timings, ratio)
+
+
+def test_sanitize_diagnostic_wave4_ovh_pct_bearer_and_bare_slash():
+    san = omp.sanitize_diagnostic
+    s = _join("s3cr", "3tZ9", "xQ7m", "K2p")
+    red = _join("[", "REDAC", "TED]")
+    auth_pct = _join("Auth", "oriz", "ation", "%3A%20", "Bear", "er%20")
+    auth_pct2 = _join("Auth", "oriz", "ation", "%253A", "%2520", "Bear", "er%2520")
+    auth_hdr_pct = _join("Auth", "oriz", "ation", "%3A%20")
+    auth_hdr_pct2 = _join("Auth", "oriz", "ation", "%253A", "%2520")
+    auth_hdr_sp = _join("Auth", "oriz", "ation", "%3A ")
+    proxy_basic_pct = _join("Prox", "y-Au", "thor", "izat", "ion", "%3A%20", "Bas", "ic%20")
+    x_api_pct = _join("x-ap", "i-ke", "y%3A%20")
+    ovh_app_u = _join("OVH_", "APP_", "KEY")
+    ovh_app_l = _join("ovh_", "app_", "key")
+    ovh_cons_u = _join("OVH_", "CONS_", "KEY")
+    ovh_cons_l = _join("ovh_", "cons_", "key")
+
+    wave4_leaks = [
+        # 1. OVH_APP_KEY / ovh_app_key / ovh_cons_key KV and env redaction
+        (_join(ovh_app_u, "=", s), s),
+        (_join(ovh_app_l, "=", s), s),
+        (_join("OVH-", "APP-", "KEY=", s), s),
+        (_join("PROD_", ovh_app_u, "=", s), s),
+        (_join(ovh_app_u, '="', s, '"'), s),
+        (_join(ovh_app_l, "%3D", s), s),
+        (_join(ovh_app_u, "=", red, " ", s), s),
+        (_join(ovh_cons_u, "=", s), s),
+        (_join(ovh_cons_l, "=", s), s),
+        (_join("PROD_", ovh_cons_u, "=", s), s),
+        (_join(ovh_cons_u, "=", red, " ", s), s),
+        # 2. Percent-encoded Bearer/header [REDACTED] <S> smuggling collapse
+        (_join(auth_pct, red, " ", s), s),
+        (_join(auth_pct2, red, " ", s), s),
+        (_join(auth_pct, red, "%20", s), s),
+        (_join(auth_pct2, red, "%2520", s), s),
+        (_join(auth_pct, red, " ", red, " ", s), s),
+        (_join(auth_pct, red, " ", s, " ok"), s),
+        (_join("Auth", "oriz", "ation", "%3A%20", "Bear", "er ", red, " ", s), s),
+        (_join("Auth", "oriz", "ation", "%3A", "Bear", "er%20", red, " ", s), s),
+        (_join(auth_hdr_pct, red, " ", s), s),
+        (_join(auth_hdr_pct2, red, " ", s), s),
+        (_join(auth_hdr_sp, red, " ", s), s),
+        (_join(proxy_basic_pct, red, " ", s), s),
+        (_join(x_api_pct, red, " ", s), s),
+        (_join("Bear", "er%20", red, " ", s), s),
+        (_join("Bear", "er%2520", red, " ", s), s),
+        # 3. Bare single-slash userinfo: u/<S>@example.com/p
+        (_join("u/", s, "@example.com/p"), s),
+        (_join("u/", s, "@example.com/p ok"), s),
+        (_join("u/", s, "@example.com/@alice"), s),
+        (_join("u%2F", s, "%40example.com%2Fp"), s),
+        (_join("u%252F", s, "%2540example.com%252Fp"), s),
+        (_join("u/a:", s, "@example.com/p"), s),
+        (_join("u/:", s, "@example.com/p"), s),
+        (_join("user/", s, "@example.com/p"), s),
+        (_join("url=u/", s, "@example.com/p"), s),
+    ]
+    for inp, marker in wave4_leaks:
+        out = san(inp)
+        assert marker not in out, (inp, marker, out)
+        assert san(out) == out, (inp, out, san(out))
+
+    exact_wave4 = [
+        (_join(auth_pct, red, " ", s), _join(auth_pct, red)),
+        (_join(auth_pct, red, " ", s, " ok"), _join(auth_pct, red, " ok")),
+        (_join(auth_pct, red, " ok"), _join(auth_pct, red, " ok")),
+        (_join(auth_pct2, red, " ok"), _join(auth_pct2, red, " ok")),
+        (_join(auth_pct, red, "%20ok"), _join(auth_pct, red, "%20ok")),
+        (_join(auth_pct, red, "%20", s), _join(auth_pct, red)),
+        (_join(auth_hdr_pct, red, " ok"), _join(auth_hdr_pct, red, " ok")),
+        (_join(auth_hdr_sp, red, " ok"), _join(auth_hdr_sp, red, " ok")),
+        (_join("Bear", "er%20", red, " ok"), _join("Bear", "er%20", red, " ok")),
+        (_join("Bear", "er%20", red, " ", s), _join("Bear", "er%20", red)),
+        (_join("u/", s, "@example.com/p"), f"u/{red}@example.com/p"),
+        (_join("u/", s, "@example.com/@alice"), f"u/{red}@example.com/@alice"),
+        (_join("u%2F", s, "%40example.com%2Fp"), f"u%2F{red}@example.com%2Fp"),
+        ("u/git@github.com/org/repo", "u/git@github.com/org/repo"),
+        ("u/alice@example.com/p", "u/alice@example.com/p"),
+        ("from/alice_smith@example.com", "from/alice_smith@example.com"),
+        ("from:alice/alice_smith@example.com", "from:alice/alice_smith@example.com"),
+        ("example.com/alice_smith@example.org", "example.com/alice_smith@example.org"),
+    ]
+    for inp, expected in exact_wave4:
+        out = san(inp)
+        assert out == expected, (inp, out, expected)
+        assert san(out) == out, (inp, out, san(out))
+
+    # Guard slash_at linear scaling alongside existing ladders.
+    for name, make, points in (
+        ("slash_at", lambda n: "/" + "a@" * n + "example.com", (3125, 6250, 12500, 25000)),
+        ("slash_at_rep", lambda n: ("u/a@" * n) + "example.com", (2000, 4000, 8000, 16000)),
+    ):
+        samples = [make(n) for n in points]
+        san(samples[0])
+        timings = []
+        ratio = float("inf")
+        for _ in range(3):
+            timings = [_median_elapsed(lambda sample=sample: san(sample)) for sample in samples]
+            ratio = timings[-1] / max(timings[0], 1e-6)
+            if timings[-1] < 0.30 and ratio < 16.0:
+                break
+        assert timings[-1] < 0.30, (name, points, timings)
+        assert ratio < 16.0, (name, points, timings, ratio)

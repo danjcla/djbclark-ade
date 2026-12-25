@@ -387,6 +387,8 @@ _KV_KEY_SET = frozenset({
     "ovh_consumer_key", "ovhconsumerkey", "consumer_key", "consumerkey",
     "ovh_application_secret", "ovh_app_secret", "application_secret",
     "applicationsecret", "ovh_application_key", "application_key",
+    _join("ovh_", "app_key"), _join("ovh", "appkey"),
+    _join("ovh_", "cons_key"), _join("ovh", "conskey"),
     "applicationkey", "ovh_sig", "ovh_signature", "ovhsignature",
     "sig", "signature", "accountkey", "sharedaccesskey",
     "sharedaccesssignature", "aws_secret_access_key", "aws_session_token",
@@ -398,7 +400,9 @@ _KV_KEY_SUFFIXES = (
     "_signing_secret", "_auth_token", "_access_token", "_refresh_token",
     "_id_token", "_session_token", "_bearer_token", "_api_token",
     "_bot_token", "_oauth_token", "_csrf_token", "_consumer_key",
-    "_application_secret", "_application_key", "_ovh_sig", "_signature",
+    "_application_secret", "_application_key",
+    _join("_ovh_", "app_key"), _join("_ovh_", "cons_key"),
+    "_ovh_sig", "_signature",
     "_token", "_secret", "_" + _PW_WORD, "_" + _PWD_WORD, "_" + _PPH_WORD,
 )
 _KV_SCHEME_WORDS = frozenset({"bearer", "basic", "digest", "token", "apikey", "bot", "negotiate", "ntlm"})
@@ -650,14 +654,22 @@ def _classify_userinfo_prefix(
             return seg_start + last_slash_end, ""
         return None
 
-    # 5b. Single leading '/' (slash_only_pw_bare*): '/<S>@host', '/:<S>@host', '/u:<S>@host'.
-    if last_slash_end > 0 and chunk.startswith(("/", "%2f", "%2F", "%252f", "%252F")):
-        slash_count = sum(1 for _ in _PCT_SLASH_RE.finditer(chunk))
-        if slash_count == 1 and (
-            _has_nonport_colon(tail)
-            or _is_secret_like_segment(tail)
-        ):
-            return seg_start + last_slash_end, ""
+    # 5b. Single '/' (slash_only_pw_bare*): '/<S>@host', '/:<S>@host', '/u:<S>@host', 'u/<S>@host'.
+    if last_slash_end > 0:
+        slash_m = _PCT_SLASH_RE.search(chunk)
+        if slash_m is not None and _PCT_SLASH_RE.search(chunk, slash_m.end()) is None:
+            prefix = chunk[:slash_m.start()]
+            if prefix:
+                cm = _PCT_COLON_RE.search(prefix)
+                pfx_head = prefix[:cm.start()] if cm is not None else prefix
+                pfx_ok = (
+                    pfx_head.lower() not in _BARE_EMAIL_PREFIXES
+                    and not _is_benign_host_segment(prefix)
+                )
+            else:
+                pfx_ok = True
+            if pfx_ok and (_has_nonport_colon(tail) or _is_secret_like_segment(tail)):
+                return seg_start + last_slash_end, ""
 
     # 5c. Non-port colon in tail: ':<S>@host', 'u:<S>@host', 'host/a:<S>@host'.
     colon_m = _PCT_COLON_RE.search(tail)
@@ -771,7 +783,8 @@ def _check_word_boundary(text: str, start: int, allow_hyphen_underscore: bool) -
         return True
     ch = text[start - 1]
     if ch.isascii() and ch.isalnum():
-        return False
+        low_pfx = text[max(0, start - 5):start].lower()
+        return low_pfx.endswith(("%20", "%2520", "%3a", "%253a"))
     if allow_hyphen_underscore and ch in "_-":
         return False
     return True
@@ -810,16 +823,22 @@ def _match_key_before_sep(
                 norm = ": " if ":" in full_sep else full_sep
                 return abs_start, bm.group(1), norm, extra
             if full_sep or (raw_after and raw_after[0] in " \t"):
-                return abs_start, bm.group(1), " ", extra
+                norm = full_sep if low_sep in ("%20", "%2520") else " "
+                return abs_start, bm.group(1), norm, extra
     if sep_raw:
         km = _SMUG_KEY_WORD_RE.search(window)
         if km is not None:
             abs_start = win_start + km.start()
             if _check_word_boundary(text, abs_start, False) and _is_secret_kv_key(km.group(0)):
                 full_sep = text[ws_l:sep_start] + sep_raw
-                if full_sep.endswith(":") and raw_after and raw_after[0] in " \t":
+                low_full = full_sep.lower()
+                if (
+                    (full_sep.endswith(":") or low_full.endswith(("%3a", "%253a")))
+                    and raw_after
+                    and raw_after[0] in " \t"
+                ):
                     full_sep += " "
-                if full_sep.lower() in ("%20", "%2520"):
+                if low_full in ("%20", "%2520"):
                     return None
                 return abs_start, km.group(0), full_sep, extra
     return None
@@ -878,16 +897,12 @@ def _collapse_smuggled_redacted(text: str) -> str:
                 text, pos, j_pre - 1, ":", raw_before_q + raw_after_q, False
             )
         else:
-            low_tail = text[max(pos, j_pre - 5):j_pre].lower()
+            low_tail = text[max(pos, j_pre - 10):j_pre].lower()
             enc_sep = ""
-            if low_tail.endswith("%253d"):
-                enc_sep = text[j_pre - 5:j_pre]
-            elif low_tail.endswith("%3d"):
-                enc_sep = text[j_pre - 3:j_pre]
-            elif low_tail.endswith("%2520"):
-                enc_sep = text[j_pre - 5:j_pre]
-            elif low_tail.endswith("%20"):
-                enc_sep = text[j_pre - 3:j_pre]
+            for cand in ("%253a%2520", "%253a", "%253d", "%2520", "%3a%20", "%3a", "%3d", "%20"):
+                if low_tail.endswith(cand):
+                    enc_sep = text[j_pre - len(cand):j_pre]
+                    break
             if enc_sep:
                 sep_matched = _match_key_before_sep(
                     text, pos, j_pre - len(enc_sep), enc_sep, raw_before_q + raw_after_q, False
@@ -967,11 +982,23 @@ def _collapse_smuggled_redacted(text: str) -> str:
         saw_sep = False
         while j_fwd < n:
             k = j_fwd
-            while k < n and text[k] in " \t/=":
-                if text[k] in "/=":
-                    consumed_extra = True
-                saw_sep = True
-                k += 1
+            while k < n:
+                if text[k] in " \t/=":
+                    if text[k] in "/=":
+                        consumed_extra = True
+                    saw_sep = True
+                    k += 1
+                    continue
+                if text[k] == "%":
+                    if text.startswith("20", k + 1):
+                        saw_sep = True
+                        k += 3
+                        continue
+                    if text.startswith("2520", k + 1):
+                        saw_sep = True
+                        k += 5
+                        continue
+                break
             if k < n and text[k] == "]":
                 p = k + 1
                 while p < n and text[p] in " \t/=":
