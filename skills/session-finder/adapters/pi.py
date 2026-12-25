@@ -157,15 +157,47 @@ _TEAMS_WEBHOOK_RE = re.compile(
 
 # URI / URL linear token scanning.
 _WS_TOKEN_RE = re.compile(r"[^\s'\"<>]+")
-_SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]{1,15}://)")
-_PCT_SCHEME_RE = re.compile(r"(?i)([A-Za-z][A-Za-z0-9+.\-]{1,15}%3A%2F%2F)")
+_RAW_SCHEME_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]{0,15}://)")
+_ANY_SCHEME_RE = re.compile(
+    r"(?i)([A-Za-z][A-Za-z0-9+.\-]{0,15}(?::%2f%2f|://|%3a%2f%2f|%253a%252f%252f))"
+)
+_SCHEME_Q_H_RE = re.compile(r"(?i)\?|#|%3f|%23|%253f|%2523")
+_SCHEME_SLASH_RE = re.compile(r"(?i)/|%2f|%252f")
+_SCHEME_AT_RE = re.compile(r"(?i)@|%40|%2540")
+_AT_SLASH_RE = re.compile(r"(?i)(?:@|%40|%2540)(?:/|%2f|%252f)")
+_QUERY_SEP_RE = re.compile(r"(?i)(&|%26|%2526|#|\?|%23|%2523)")
 _PCT_BYTE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+_SAFE_HOST_RE = re.compile(
+    r"^(?:\[[0-9A-Fa-f:]+\](?::\d{1,5})?|localhost(?::\d{1,5})?"
+    r"|(?:[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?\.)+[a-z]{2,24}(?::\d{1,5})?"
+    r"|\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?)$"
+)
+_HOST_PORT_ONLY_RE = re.compile(
+    r"^(?:\[[0-9A-Fa-f:]+\]|localhost|(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,24}"
+    r"|\d{1,3}(?:\.\d{1,3}){3})(?::|%3[aA]|%253[aA])\d{1,5}$"
+)
 _BARE_HOST_SLASH_RE = re.compile(
-    r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.\-]+)(?::\d{1,5})?(?:/|%2[fF])"
+    r"(?i)^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.\-]+)(?:(?::|%3a|%253a)\d{1,5})?(?:/|%2f|%252f)"
 )
 _BARE_HOST_RE = re.compile(
-    r"^(?:\[[0-9A-Fa-f:]+\]|localhost(?::\d{1,5})?|[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+(?::\d{1,5})?)(?:$|[?#:,;)])"
+    r"(?i)^(?:\[[0-9A-Fa-f:]+\](?::\d{1,5})?|localhost(?::\d{1,5})?"
+    r"|[A-Za-z0-9\-]+:\d{1,5}|[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+(?::\d{1,5})?)"
+    r"(?:$|[?#:,;)]|%2[36]|%3[fF]|%25(?:2[36]|3[fF]))"
 )
+_URI_SP_SMUG_RE = re.compile(
+    r"(?i)((?:[A-Za-z][A-Za-z0-9+.\-]{0,15}(?://|%3a%2f%2f|%253a%252f%252f)|//)"
+    r"(?:=[ \t]*)?(?:[A-Za-z][A-Za-z0-9_.\-]*=)?\[REDACTED(?::[a-z-]+)?\]"
+    r"(?:[:/]+\[REDACTED(?::[a-z-]+)?\])*)(?=[ \t])"
+)
+_RED_SP_AT_RE = re.compile(
+    r"(?i)\[REDACTED(?::[a-z-]+)?\][ \t]+(?:@|%40|%2540)([^\s'\"<>]+)"
+)
+_SMUG_MARKER_TOK_RE = re.compile(
+    r"^(?://=?|\[)*\[REDACTED(?::[a-z-]+)?\](?:\]|\[REDACTED(?::[a-z-]+)?\]|//=?)*$"
+)
+_EMAIL_LABEL_PREFIXES = frozenset({
+    "mailto", "email", "from", "to", "cc", "bcc", "contact", "reply-to",
+})
 
 # HTTP Digest auth (strictly LL(1), zero backtracking).
 _DIGEST_KEY = r"(?:username|realm|nonce|uri|response|opaque|cnonce|qop|nc|algorithm|userhash)"
@@ -177,7 +209,7 @@ _DIGEST_RE = re.compile(
 # Sensitive HTTP headers (including percent-encoded ':' and space).
 _HEADER_NAMES = _join(
     "(?:authorization|proxy-authorization|set-cookie|cookie|private-token|job-token|deploy-token",
-    "|api-key|apikey|x-ovh-consumer|x-ovh-signature|x-amz-security-token|x-amz-signature",
+    "|api-key|apikey|x-ovh-application|x-ovh-consumer|x-ovh-signature|x-amz-security-token|x-amz-signature",
     "|x-amz-credential|x-goog-api-key|x-stripe-signature|x-slack-signature",
     "|x-hub-signature-256|x-hub-signature|x-gitlab-token|x-vault-token|x-auth-token",
     "|x-(?:[A-Za-z0-9]+-)*(?:token|key|secret|signature|auth|cookie|password))",
@@ -255,12 +287,47 @@ _PROSE_STOPWORDS = frozenset({
     "false", "ttl", "type", "unset", "user", "valid", "validation", "value",
     "verification", "wrong",
 })
+_PROSE_SMUG_STOPWORDS = _PROSE_STOPWORDS | frozenset({
+    "the", "and", "for", "but", "not", "was", "are", "were", "with", "from",
+    "that", "this", "have", "has", "been", "will", "would", "can", "could",
+    "into", "over", "under", "after", "before", "when", "where", "while",
+    "then", "than", "else", "next", "done", "end", "here", "there", "now",
+    "see", "use", "via", "per", "all", "any", "out", "off", "log", "logs",
+    "msg", "err", "info", "warn", "debug", "line", "host", "port", "http",
+    "https", "curl", "ssh", "git", "get", "post", "put", "delete", "patch",
+    "head", "status", "code", "http/1.1", "http/2", "reg", "db",
+})
+_PROSE_AUTH_STOPWORDS = _PROSE_STOPWORDS | frozenset({
+    "short", "long", "weak", "strong", "unknown", "hidden", "masked", "cached",
+    "stored", "loaded", "read", "sent", "used", "checked", "still", "already",
+    "never", "always", "optional", "mandatory", "different", "correct",
+    "unchanged", "changed", "updated", "rotated", "reset", "needed", "unsafe",
+    "safe", "shared", "default", "custom", "local", "remote", "active",
+    "inactive", "locked", "unlocked", "public", "private", "encrypted",
+    "plaintext", "hashed", "salted", "length", "policy", "expired",
+})
+_PROSE_AUTH_RE = re.compile(
+    _join(
+        r"(?i)(?<![A-Za-z0-9_\-])(",
+        r"(?:pass", r"word|pass", r"wd|pass", r"phrase|sec", r"ret|tok", r"en",
+        r"|api[\s_\-]key|consumer[\s_\-]key|application[\s_\-]key|application[\s_\-]secret)",
+        r"(?:[ \t]+for[ \t]+[A-Za-z0-9_.@\-]+)?",
+        r"[ \t]+(?:is|was|are|were|set[ \t]+to|equals?)(?:[ \t]*[:=])?[ \t]+)",
+        r"(\"[^\"]*\"|'[^']*'|[^\s'\"<>;&,)]+)",
+    )
+)
+_PROSE_WITH_PW_RE = re.compile(
+    _join(
+        r"(?i)(?<![A-Za-z0-9_\-])(with[ \t]+(?:pass", r"word|pass", r"wd|pass", r"phrase)[ \t]+)",
+        r"(\"[^\"]*\"|'[^']*'|[^\s'\"<>;&,)]+)",
+    )
+)
 
 # High-risk token prefixes (70+ vendor/format signatures, all dynamically joined).
 _TOKEN_PREFIXES = (
     _join("sk", "-"),
     _join("gs", "k_"), _join("xa", "i-"), _join("pp", "lx-"),
-    _join("h", "f_"), _join("r", "8_"), _join("cs", "k-"),
+    _join("r", "8_"), _join("cs", "k-"),
     _join("AI", "za"), _join("ya", "29."), _join("1/", "/"),
     _join("EA", "AA"), _join("AT", "BB"),
     _join("np", "m_"), _join("py", "pi-"),
@@ -338,6 +405,7 @@ _SPECIAL_TOKEN_RE = re.compile(
     _join(
         r"(?<![A-Za-z0-9_\-])(?:",
         r"(?i:AGE-SECRET-", r"KEY-1[0-9A-Za-z]{20,})",
+        r"|", _join("h", "f_", r"[A-Za-z0-9]{12,}(?![A-Za-z0-9_])"),
         r"|eyJ[A-Za-z0-9_\-]{6,}\.eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{4,}",
         r"|(?:AKIA|ASIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|APKA|AROA|ASCA)[A-Z0-9]{12,}",
         r"|S[AOUCNX][A-Z2-7]{54}(?![A-Za-z0-9])",
@@ -371,7 +439,10 @@ _SENSITIVE_EXACT_KEYS = frozenset({
     _join("pass", "word"), _join("pass", "wd"), _join("pass", "phrase"), _join("pw", "d"),
     _join("sec", "ret"), _join("tok", "en"), _join("api", "key"), _join("ap", "ikey"),
     _join("ovh_", "sig"), _join("ovh_sig", "nature"), _join("sig", "nature"),
-    _join("consumer", "key"), _join("application", "secret"), _join("app", "secret"),
+    _join("consumer", "key"), _join("consumer_", "key"), _join("ovh_consumer_", "key"),
+    _join("application", "key"), _join("application_", "key"), _join("ovh_application_", "key"),
+    _join("app", "key"), _join("app_", "key"), _join("ovh_app_", "key"),
+    _join("application", "secret"), _join("app", "secret"),
     _join("account", "key"), _join("sharedaccess", "signature"), _join("authorization"),
     _join("auth"), _join("ps", "k"), _join("ot", "p"), _join("si", "g"),
     _join("hm", "ac"), _join("cookie"), _join("set-cookie"),
@@ -381,8 +452,10 @@ _SENSITIVE_SUFFIX_WORDS = (
     _join("sec", "ret"), _join("tok", "en"), _join("api_", "key"), _join("apikey"),
     _join("access_", "key"), _join("secret_", "key"), _join("private_", "key"),
     _join("signing_", "key"), _join("master_", "key"), _join("encryption_", "key"),
-    _join("consumer_", "key"), _join("consumer", "key"), _join("app_", "secret"),
-    _join("application_", "secret"), _join("application", "secret"),
+    _join("consumer_", "key"), _join("consumer", "key"),
+    _join("application_", "key"), _join("application", "key"),
+    _join("app_", "key"), _join("app", "key"),
+    _join("app_", "secret"), _join("application_", "secret"), _join("application", "secret"),
     _join("account_", "key"), _join("account", "key"), _join("shared_", "key"),
     _join("auth_", "key"), _join("service_", "key"), _join("license_", "key"),
     _join("ovh_", "sig"), _join("sig", "nature"), _join("x-amz-credential"),
@@ -402,7 +475,7 @@ _NON_SECRET_SUFFIXES = (
     "line", "col", "policy", "id",
 )
 _SENSITIVE_KEY_CACHE: dict[str, bool] = {}
-_QUERY_PAIR_RE = re.compile(r"([A-Za-z0-9_.\-%]+)(=|%3[dD]|%253[dD])([^&#]*)")
+_QUERY_PAIR_RE = re.compile(r"(?i)^([A-Za-z0-9_.\-%]+)(=|%3d|%253d)(.*)$")
 
 
 def _normalize_key(raw: str) -> str:
@@ -433,11 +506,12 @@ def _compute_sensitive_key(norm: str) -> bool:
         return False
     if norm.endswith(_SENSITIVE_SUFFIX_WORDS):
         return True
-    # Catch camelCase variants without underscores (e.g. consumerKey, appSecret, accessToken).
+    # Catch camelCase variants without underscores (e.g. consumerKey, applicationKey, appSecret, accessToken).
     for word in (
         _join("pass", "word"), _join("pass", "wd"), _join("pass", "phrase"),
         _join("sec", "ret"), _join("tok", "en"), _join("api", "key"),
-        _join("consumer", "key"), _join("private", "key"), _join("secret", "key"),
+        _join("consumer", "key"), _join("application", "key"), _join("app", "key"),
+        _join("private", "key"), _join("secret", "key"),
         _join("signing", "key"), _join("access", "key"), _join("account", "key"),
         _join("sig", "nature"),
     ):
@@ -539,118 +613,494 @@ def _scrub_ppk(text: str) -> str:
     return text
 
 
+def _is_smug_trailing_token(core: str) -> bool:
+    if not core or core.startswith("-") or core.endswith(":"):
+        return False
+    low = core.lower()
+    if low in _PROSE_SMUG_STOPWORDS:
+        return False
+    if core.startswith(("\"", "'")):
+        return False
+    if "=" in core and not core.startswith("//"):
+        lhs, _, _ = core.partition("=")
+        if lhs and not _is_sensitive_key(lhs):
+            return False
+    if low.startswith(("http://", "https://")) and "@" not in core and "%40" not in low and "%2540" not in low:
+        return False
+    return True
+
+
+def _consume_smug_tail(text: str, start: int, *, stop_chars: str) -> int:
+    cursor = start
+    n = len(text)
+    while cursor < n and text[cursor] in " \t":
+        j = cursor
+        while j < n and text[j] in " \t":
+            j += 1
+        k = j
+        while k < n and text[k] not in stop_chars:
+            k += 1
+        if j == k:
+            break
+        tok = text[j:k]
+        if _SMUG_MARKER_TOK_RE.match(tok):
+            cursor = k
+            continue
+        core, _ = _trim_unbalanced_close(tok)
+        if _is_smug_trailing_token(core):
+            return j + len(core)
+        break
+    return cursor
+
+
+_RED_MARKER_AT_RE = re.compile(r"\[REDACTED(?::[a-z-]+)?\]")
+
+
+def _extend_redacted_val(text: str, end_pos: int, raw_val: str) -> int:
+    if "[REDACTED" not in raw_val:
+        return end_pos
+    open_b = raw_val.count("[")
+    close_b = raw_val.count("]")
+    n = len(text)
+    while end_pos < n:
+        ch = text[end_pos]
+        if ch == "]" and close_b < open_b:
+            close_b += 1
+            end_pos += 1
+            continue
+        rm = _RED_MARKER_AT_RE.match(text, end_pos)
+        if rm is not None:
+            open_b += 1
+            close_b += 1
+            end_pos = rm.end()
+            continue
+        if ch not in " \t'\"<>;&,)}]":
+            end_pos += 1
+            continue
+        break
+    return end_pos
+
+
 def _scrub_query(query: str) -> str:
     if not query or ("=" not in query and "%3" not in query and "%253" not in query):
         return query
-
-    def _repl(m: re.Match[str]) -> str:
+    if "%" not in query and "#" not in query and "?" not in query:
+        parts = query.split("&")
+        changed = False
+        for idx, seg in enumerate(parts):
+            if "=" not in seg:
+                continue
+            key, _, val = seg.partition("=")
+            if not val or val in _REDACTED_MARKERS:
+                continue
+            if _is_sensitive_key(key, allow_oauth_code=True):
+                parts[idx] = f"{key}={_REDACTED}"
+                changed = True
+        return "&".join(parts) if changed else query
+    parts = _QUERY_SEP_RE.split(query)
+    changed = False
+    for idx in range(0, len(parts), 2):
+        seg = parts[idx]
+        if not seg or ("=" not in seg and "%3" not in seg and "%253" not in seg):
+            continue
+        m = _QUERY_PAIR_RE.match(seg)
+        if m is None:
+            continue
         key, sep, val = m.group(1), m.group(2), m.group(3)
         if not val or val in _REDACTED_MARKERS:
-            return m.group(0)
+            continue
         if _is_sensitive_key(key, allow_oauth_code=True):
-            return f"{key}{sep}{_REDACTED}"
-        return m.group(0)
+            parts[idx] = f"{key}{sep}{_REDACTED}"
+            changed = True
+    return "".join(parts) if changed else query
 
-    return _QUERY_PAIR_RE.sub(_repl, query)
+
+def _scrub_path_at_slash(path_part: str) -> str:
+    if not path_part:
+        return path_part
+    if "%" not in path_part:
+        if "@/" not in path_part:
+            return path_part
+    else:
+        low = path_part.lower()
+        if "@" not in path_part and "%40" not in low and "%2540" not in low:
+            return path_part
+    out: list[str] = []
+    last_out = 0
+    for m in _AT_SLASH_RE.finditer(path_part):
+        prefix_slice = path_part[last_out:m.start()]
+        if "%" not in prefix_slice:
+            sl_idx = prefix_slice.rfind("/")
+            seg_start = last_out + sl_idx + 1 if sl_idx != -1 else last_out
+        else:
+            seg_start = last_out
+            for sm in _SCHEME_SLASH_RE.finditer(path_part, last_out, m.start()):
+                seg_start = sm.end()
+        seg = path_part[seg_start:m.start()]
+        if seg and seg not in _REDACTED_MARKERS:
+            out.append(path_part[last_out:seg_start])
+            out.append(_REDACTED)
+            out.append(m.group(0))
+        else:
+            out.append(path_part[last_out:m.end()])
+        last_out = m.end()
+    if not out:
+        return path_part
+    out.append(path_part[last_out:])
+    return "".join(out)
+
+
+def _scrub_scheme_segment(segment: str) -> str:
+    if not segment:
+        return segment
+    has_pct = "%" in segment
+    if has_pct:
+        qm = _SCHEME_Q_H_RE.search(segment)
+        if qm is not None:
+            before_q, q_sep, after_q = segment[:qm.start()], qm.group(0), segment[qm.end():]
+            rest_q = q_sep + _scrub_query(after_q)
+        else:
+            before_q, rest_q = segment, ""
+    else:
+        q_idx = segment.find("?")
+        h_idx = segment.find("#")
+        if q_idx != -1 and (h_idx == -1 or q_idx < h_idx):
+            before_q, rest_q = segment[:q_idx], segment[q_idx:q_idx + 1] + _scrub_query(segment[q_idx + 1:])
+        elif h_idx != -1:
+            before_q, rest_q = segment[:h_idx], segment[h_idx:h_idx + 1] + _scrub_query(segment[h_idx + 1:])
+        else:
+            before_q, rest_q = segment, ""
+
+    if "@" not in before_q:
+        if not has_pct:
+            return before_q + rest_q
+        bq_low = before_q.lower()
+        if "%40" not in bq_low and "%2540" not in bq_low:
+            return before_q + rest_q
+
+    if has_pct:
+        sm = _SCHEME_SLASH_RE.search(before_q)
+        pre_slash = before_q[:sm.start()] if sm is not None else before_q
+        slash_start = sm.start() if sm is not None else len(before_q)
+    else:
+        sl_idx = before_q.find("/")
+        pre_slash = before_q[:sl_idx] if sl_idx != -1 else before_q
+        slash_start = sl_idx if sl_idx != -1 else len(before_q)
+
+    pre_low = pre_slash.lower() if (has_pct or "[" in pre_slash) else pre_slash
+    extend_past_slash = False
+    if not pre_slash or "[redacted" in pre_low or pre_slash.startswith("="):
+        extend_past_slash = True
+    elif "@" in pre_slash or (has_pct and ("%40" in pre_low or "%2540" in pre_low)):
+        if not has_pct:
+            first_at_idx = pre_slash.find("@")
+            if first_at_idx != -1 and (first_at_idx + 1 == len(pre_slash) or "[redacted" in pre_slash[:first_at_idx].lower()):
+                extend_past_slash = True
+        else:
+            first_at = _SCHEME_AT_RE.search(pre_slash)
+            if first_at is not None and (first_at.end() == len(pre_slash) or "[redacted" in pre_slash[:first_at.start()].lower()):
+                extend_past_slash = True
+    elif (":" in pre_slash or (has_pct and ("%3a" in pre_low or "%253a" in pre_low))) and not _HOST_PORT_ONLY_RE.match(pre_slash):
+        extend_past_slash = True
+
+    if extend_past_slash:
+        if not has_pct:
+            at_idx = before_q.rfind("@")
+            if at_idx == -1:
+                return _scrub_path_at_slash(before_q) + rest_q
+            at_start, at_end, at_sep = at_idx, at_idx + 1, "@"
+        else:
+            last_at_m = None
+            for am in _SCHEME_AT_RE.finditer(before_q):
+                last_at_m = am
+            if last_at_m is None:
+                return _scrub_path_at_slash(before_q) + rest_q
+            at_start, at_end, at_sep = last_at_m.start(), last_at_m.end(), last_at_m.group(0)
+        userinfo = before_q[:at_start]
+        after_at = before_q[at_end:]
+        if not userinfo:
+            return before_q + rest_q
+        sm_after = _SCHEME_SLASH_RE.search(after_at) if has_pct else None
+        if not has_pct:
+            sl_after_idx = after_at.find("/")
+            host = after_at[:sl_after_idx] if sl_after_idx != -1 else after_at
+            after_auth = after_at[sl_after_idx:] if sl_after_idx != -1 else ""
+        else:
+            host = after_at[:sm_after.start()] if sm_after is not None else after_at
+            after_auth = after_at[sm_after.start():] if sm_after is not None else ""
+        if (not host or host in _REDACTED_MARKERS) and after_auth:
+            # Empty or marker host right after '@' followed by '/<secret>...' (e.g. https://alice@/<S>/p or https://[REDACTED]@[REDACTED]/<S>/p).
+            first_sl_end = sm_after.end() if has_pct and sm_after is not None else len(host) + 1
+            next_sl = _SCHEME_SLASH_RE.search(after_at, first_sl_end) if has_pct else None
+            if has_pct:
+                tail_after = after_at[next_sl.start():] if next_sl is not None else ""
+            else:
+                n_idx = after_at.find("/", first_sl_end)
+                tail_after = after_at[n_idx:] if n_idx != -1 else ""
+            return _REDACTED + _scrub_path_at_slash(tail_after) + rest_q
+        if userinfo == _REDACTED:
+            if host and not _SAFE_HOST_RE.match(host):
+                return _REDACTED + _scrub_path_at_slash(after_auth) + rest_q
+            return before_q[:at_end] + host + _scrub_path_at_slash(after_auth) + rest_q
+        if _REDACTED in userinfo and host and not _SAFE_HOST_RE.match(host):
+            return _REDACTED + _scrub_path_at_slash(after_auth) + rest_q
+        return _REDACTED + at_sep + host + _scrub_path_at_slash(after_auth) + rest_q
+
+    authority = pre_slash
+    after_auth = before_q[slash_start:]
+    if "@" in authority or (has_pct and ("%40" in pre_low or "%2540" in pre_low)):
+        if not has_pct:
+            at_idx = authority.rfind("@")
+            at_start, at_end, at_sep = (at_idx, at_idx + 1, "@") if at_idx != -1 else (-1, -1, "")
+        else:
+            last_at_m = None
+            for am in _SCHEME_AT_RE.finditer(authority):
+                last_at_m = am
+            at_start, at_end, at_sep = (last_at_m.start(), last_at_m.end(), last_at_m.group(0)) if last_at_m else (-1, -1, "")
+        if at_start != -1:
+            userinfo = authority[:at_start]
+            host = authority[at_end:]
+            if userinfo == _REDACTED:
+                if host and not _SAFE_HOST_RE.match(host):
+                    authority = _REDACTED
+            elif userinfo:
+                if _REDACTED in userinfo and host and not _SAFE_HOST_RE.match(host):
+                    authority = _REDACTED
+                else:
+                    authority = f"{_REDACTED}{at_sep}{host}"
+    return authority + _scrub_path_at_slash(after_auth) + rest_q
+
+
+def _collapse_uri_sp_smuggling(text: str) -> str:
+    low = text.lower()
+    if "[redacted" not in low:
+        return text
+    if "://" in text or "//" in text or "%3a%2f%2f" in low or "%253a%252f%252f" in low or ":%2f%2f" in low:
+        out: list[str] = []
+        pos = 0
+        n = len(text)
+        while True:
+            m = _URI_SP_SMUG_RE.search(text, pos)
+            if m is None:
+                out.append(text[pos:])
+                break
+            out.append(text[pos:m.start()])
+            head = m.group(1)
+            is_dbl_eq = head.startswith("//=")
+            sm = _ANY_SCHEME_RE.match(head)
+            if sm is not None:
+                scheme_prefix = sm.group(1)
+            elif head.startswith("//"):
+                scheme_prefix = "//"
+            else:
+                scheme_prefix = ""
+            cursor = m.end()
+            consumed_markers = False
+            while cursor < n and text[cursor] in " \t":
+                j = cursor
+                while j < n and text[j] in " \t":
+                    j += 1
+                k = j
+                while k < n and text[k] not in " \t'\"<>;&,)":
+                    k += 1
+                if j < k and _SMUG_MARKER_TOK_RE.match(text[j:k]):
+                    cursor = k
+                    consumed_markers = True
+                    continue
+                break
+            j = cursor
+            while j < n and text[j] in " \t":
+                j += 1
+            k = j
+            while k < n and text[k] not in " \t'\"<>":
+                k += 1
+            nxt_tok = text[j:k]
+            nxt_low = nxt_tok.lower()
+            if nxt_tok and ("@" in nxt_tok or "%40" in nxt_low or "%2540" in nxt_low):
+                scrubbed = _scrub_scheme_segment(f"{_REDACTED}{nxt_tok}")
+                out.append(scheme_prefix)
+                out.append(scrubbed)
+                pos = k
+            elif is_dbl_eq and nxt_tok:
+                core_nxt, _ = _trim_unbalanced_close(nxt_tok)
+                if _is_smug_trailing_token(core_nxt):
+                    out.append(f"{scheme_prefix}{_REDACTED}")
+                    pos = j + len(core_nxt)
+                elif consumed_markers:
+                    out.append(f"{scheme_prefix}{_REDACTED}")
+                    pos = cursor
+                else:
+                    out.append(head)
+                    pos = m.end()
+            elif consumed_markers:
+                out.append(f"{scheme_prefix}{_REDACTED}")
+                pos = cursor
+            else:
+                out.append(head)
+                pos = m.end()
+        text = "".join(out)
+    if "@" in text or "%40" in text.lower() or "%2540" in text.lower():
+        def _repl_red_sp_at(m: re.Match[str]) -> str:
+            right = m.group(1)
+            sm = _SCHEME_SLASH_RE.search(right)
+            host_part = right[:sm.start()] if sm is not None else right
+            tail_part = right[sm.start():] if sm is not None else ""
+            if host_part and not _SAFE_HOST_RE.match(host_part):
+                return f"{_REDACTED}{_scrub_path_at_slash(tail_part)}"
+            return m.group(0)
+
+        text = _RED_SP_AT_RE.sub(_repl_red_sp_at, text)
+    return text
 
 
 def _scrub_uri_token(tok: str) -> str:
-    if "://" in tok:
-        # Handle embedded URLs (e.g. prefix=https://user:pass@host/path?token=x).
+    has_pct_tok = "%" in tok
+    if "://" in tok or (has_pct_tok and (
+        "%3a%2f%2f" in tok.lower() or "%253a%252f%252f" in tok.lower() or ":%2f%2f" in tok.lower()
+    )):
+        scheme_re = _ANY_SCHEME_RE if has_pct_tok else _RAW_SCHEME_RE
         out: list[str] = []
         pos = 0
-        m = _SCHEME_RE.search(tok, 0)
+        m = scheme_re.search(tok, 0)
+        if m is None and tok.startswith("://"):
+            return "://" + _scrub_scheme_segment(tok[3:])
         while m is not None:
             out.append(tok[pos:m.start()])
             out.append(m.group(1))
             auth_start = m.end()
-            nxt_scheme = _SCHEME_RE.search(tok, auth_start)
+            nxt_scheme = scheme_re.search(tok, auth_start)
             seg_end = nxt_scheme.start() if nxt_scheme else len(tok)
-            segment = tok[auth_start:seg_end]
-            cut = len(segment)
-            for delim in ("/", "?", "#"):
-                idx = segment.find(delim)
-                if idx != -1 and idx < cut:
-                    cut = idx
-            authority, rest = segment[:cut], segment[cut:]
-            if "@" in authority:
-                userinfo, _, host = authority.rpartition("@")
-                if userinfo and userinfo != _REDACTED:
-                    authority = f"{_REDACTED}@{host}"
-            if rest and ("?" in rest or "#" in rest):
-                q_idx = rest.find("?")
-                h_idx = rest.find("#")
-                if q_idx != -1 and (h_idx == -1 or q_idx < h_idx):
-                    path_part = rest[:q_idx + 1]
-                    after_q = rest[q_idx + 1:]
-                    qh_idx = after_q.find("#")
-                    if qh_idx != -1:
-                        rest = path_part + _scrub_query(after_q[:qh_idx]) + _scrub_query(after_q[qh_idx:])
-                    else:
-                        rest = path_part + _scrub_query(after_q)
-                elif h_idx != -1:
-                    rest = rest[:h_idx + 1] + _scrub_query(rest[h_idx + 1:])
-            out.append(authority + rest)
+            out.append(_scrub_scheme_segment(tok[auth_start:seg_end]))
             pos = seg_end
             m = nxt_scheme
-        out.append(tok[pos:])
-        return "".join(out)
-
-    lower = tok.lower()
-    if "%3a%2f%2f" in lower:
-        m = _PCT_SCHEME_RE.search(tok)
-        if m is not None:
-            head = tok[:m.end()]
-            tail = tok[m.end():]
-            stop = len(tail)
-            for sep in ("%2f", "%3f", "%23"):
-                idx = tail.lower().find(sep)
-                if idx != -1 and idx < stop:
-                    stop = idx
-            authority, rest = tail[:stop], tail[stop:]
-            idx_at = authority.lower().rfind("%40")
-            if idx_at != -1:
-                userinfo = authority[:idx_at]
-                if userinfo and userinfo != _REDACTED:
-                    authority = _REDACTED + authority[idx_at:]
-            return head + authority + rest
+        if out:
+            out.append(tok[pos:])
+            return "".join(out)
+        if "://" in tok:
+            idx = tok.find("://")
+            return tok[:idx + 3] + _scrub_scheme_segment(tok[idx + 3:])
+        return tok
 
     if "@" not in tok:
-        return tok
+        if not has_pct_tok:
+            return tok
+        lower = tok.lower()
+        if "%40" not in lower and "%2540" not in lower:
+            return tok
 
     # Preserve leading wrappers like key=, (, [, {, //
     prefix = ""
     core = tok
-    if "=" in core:
+    if has_pct_tok:
+        first_at_m = _SCHEME_AT_RE.search(core)
+        if first_at_m is None:
+            return tok
+        first_at_start = first_at_m.start()
+    else:
+        first_at_start = core.find("@")
+        if first_at_start == -1:
+            return tok
+    had_dbl_slash_eq = False
+    if core.startswith("//="):
+        prefix = "//"
+        core = core[3:]
+        had_dbl_slash_eq = True
+        if has_pct_tok:
+            first_at_m = _SCHEME_AT_RE.search(core)
+            if first_at_m is None:
+                return tok
+            first_at_start = first_at_m.start()
+        else:
+            first_at_start = core.find("@")
+            if first_at_start == -1:
+                return tok
+    elif "=" in core:
         eq_idx = core.find("=")
-        if eq_idx < core.find("@"):
+        if eq_idx < first_at_start:
             prefix = core[:eq_idx + 1]
             core = core[eq_idx + 1:]
-    while core and core[0] in "([{,;":
+    while core and core[0] in "([{,;" and not core.startswith("[REDACTED"):
         prefix += core[0]
         core = core[1:]
+    had_dbl_slash = had_dbl_slash_eq
     if core.startswith("//"):
         prefix += "//"
         core = core[2:]
+        had_dbl_slash = True
 
-    left, sep, right = core.rpartition("@")
-    if not sep or not left or left == _REDACTED:
+    if has_pct_tok:
+        last_at = None
+        for am in _SCHEME_AT_RE.finditer(core):
+            last_at = am
+        if last_at is None:
+            return tok
+        at_start, at_end, at_sep = last_at.start(), last_at.end(), last_at.group(0)
+    else:
+        at_idx = core.rfind("@")
+        if at_idx == -1:
+            return tok
+        at_start, at_end, at_sep = at_idx, at_idx + 1, "@"
+    left = core[:at_start]
+    right = core[at_end:]
+    if not left:
         return tok
+
+    # Empty host right after '@' followed by '/<secret>...' (e.g. alice@/<S>/p).
+    if right.startswith("/") or (has_pct_tok and right.lower().startswith(("%2f", "%252f"))):
+        first_sl = _SCHEME_SLASH_RE.match(right) if has_pct_tok else None
+        first_sl_end = first_sl.end() if first_sl is not None else 1
+        next_sl = _SCHEME_SLASH_RE.search(right, first_sl_end) if has_pct_tok else None
+        if has_pct_tok:
+            tail_after = right[next_sl.start():] if next_sl is not None else ""
+        else:
+            n_idx = right.find("/", first_sl_end)
+            tail_after = right[n_idx:] if n_idx != -1 else ""
+        return f"{prefix}{_REDACTED}{_scrub_path_at_slash(tail_after)}"
+
+    if left == _REDACTED:
+        if has_pct_tok and "%" in right:
+            sm = _SCHEME_SLASH_RE.search(right)
+            host_part = right[:sm.start()] if sm is not None else right
+            tail_part = right[sm.start():] if sm is not None else ""
+        else:
+            sl_i = right.find("/")
+            host_part = right[:sl_i] if sl_i != -1 else right
+            tail_part = right[sl_i:] if sl_i != -1 else ""
+        if host_part and not _SAFE_HOST_RE.match(host_part):
+            return f"{prefix}{_REDACTED}{_scrub_path_at_slash(tail_part)}"
+        if had_dbl_slash_eq:
+            return f"{prefix}{_REDACTED}{at_sep}{right}"
+        return tok
+
     if left.lower().startswith("mailto:") and "/" not in right and "%2f" not in right.lower():
         return tok
 
-    has_colon = ":" in left
-    has_pct = _PCT_BYTE_RE.search(left) is not None
-    if not (has_colon or has_pct):
+    left_low = left.lower() if has_pct_tok else left
+    has_colon = ":" in left or (has_pct_tok and ("%3a" in left_low or "%253a" in left_low))
+    has_pct = _PCT_BYTE_RE.search(left) is not None if has_pct_tok else False
+    has_slash = "/" in left or (has_pct_tok and ("%2f" in left_low or "%252f" in left_low))
+    has_red = _REDACTED in left
+    if has_colon and not has_pct and not has_slash and not had_dbl_slash and not has_red and not _BARE_HOST_SLASH_RE.match(right):
+        lhs = left.partition(":")[0].lower()
+        if lhs in _EMAIL_LABEL_PREFIXES:
+            return tok
+    if not (has_colon or has_pct or has_slash or had_dbl_slash or has_red):
         return tok
-    if _BARE_HOST_SLASH_RE.match(right) or (has_colon and has_pct and _BARE_HOST_RE.match(right)):
-        return f"{prefix}{_REDACTED}@{right}"
+    if _BARE_HOST_SLASH_RE.match(right) or _BARE_HOST_RE.match(right) or has_red:
+        return f"{prefix}{_REDACTED}{at_sep}{right}"
     return tok
 
 
 def _scrub_uris(text: str) -> str:
-    if "://" not in text and "@" not in text and "%3a%2f%2f" not in text.lower():
-        return text
+    has_pct = "%" in text
+    if "://" not in text and "@" not in text and "//=" not in text:
+        if not has_pct:
+            return text
+        low = text.lower()
+        if "%40" not in low and "%2540" not in low and "%3a%2f%2f" not in low and "%253a%252f%252f" not in low and ":%2f%2f" not in low:
+            return text
+    if "[REDACTED" in text or "[redacted" in text.lower():
+        text = _collapse_uri_sp_smuggling(text)
     return _WS_TOKEN_RE.sub(lambda m: _scrub_uri_token(m.group(0)), text)
 
 
@@ -675,6 +1125,13 @@ def _scrub_headers(text: str) -> str:
                 pm = _PCT_NL_STOP_RE.search(text, val_start, val_end)
                 if pm is not None:
                     val_end = pm.start()
+            elif val_end > val_start:
+                matched_auth = text[val_start:val_end]
+                if (
+                    matched_auth.lower().startswith(("bearer", "basic", "token", "oauth"))
+                    and ("[REDACTED" in matched_auth or "//" in matched_auth)
+                ):
+                    val_end = _consume_smug_tail(text, val_end, stop_chars=" \t'\"<>;&,)")
         elif name in ("cookie", "set-cookie"):
             val_end = _scan_cookie_value(text, val_start)
         else:
@@ -800,20 +1257,59 @@ def _scrub_cli(text: str) -> str:
     if "-" not in text:
         return text
 
-    def _repl_long(m: re.Match[str]) -> str:
-        flag, sep, raw_val = m.group(1), m.group(2), m.group(3)
-        if raw_val.startswith('\\"') and raw_val.endswith('\\"') and len(raw_val) >= 4:
-            inner = raw_val[2:-2]
-            return m.group(0) if inner in _REDACTED_MARKERS else f'{flag}{sep}\\"{_REDACTED}\\"'
-        if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("\"", "'"):
-            inner = raw_val[1:-1]
-            return m.group(0) if inner in _REDACTED_MARKERS else f"{flag}{sep}{raw_val[0]}{_REDACTED}{raw_val[-1]}"
-        core, suffix = _trim_unbalanced_close(raw_val)
-        if not core or core in _REDACTED_MARKERS:
-            return m.group(0)
-        return f"{flag}{sep}{_REDACTED}{suffix}"
+    if "--" in text:
+        if "[REDACTED" not in text and "//" not in text and "[[" not in text:
+            def _repl_long(m: re.Match[str]) -> str:
+                flag, sep, raw_val = m.group(1), m.group(2), m.group(3)
+                if raw_val.startswith('\\"') and raw_val.endswith('\\"') and len(raw_val) >= 4:
+                    inner = raw_val[2:-2]
+                    return m.group(0) if inner in _REDACTED_MARKERS else f'{flag}{sep}\\"{_REDACTED}\\"'
+                if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("\"", "'"):
+                    inner = raw_val[1:-1]
+                    return m.group(0) if inner in _REDACTED_MARKERS else f"{flag}{sep}{raw_val[0]}{_REDACTED}{raw_val[-1]}"
+                core, suffix = _trim_unbalanced_close(raw_val)
+                if not core or core in _REDACTED_MARKERS:
+                    return m.group(0)
+                return f"{flag}{sep}{_REDACTED}{suffix}"
 
-    text = _CLI_LONG_RE.sub(_repl_long, text)
+            text = _CLI_LONG_RE.sub(_repl_long, text)
+        else:
+            parts: list[str] = []
+            pos = 0
+            while True:
+                m = _CLI_LONG_RE.search(text, pos)
+                if m is None:
+                    parts.append(text[pos:])
+                    break
+                parts.append(text[pos:m.start()])
+                flag, sep, raw_val = m.group(1), m.group(2), m.group(3)
+                end_pos = m.end()
+                if raw_val.startswith('\\"') and raw_val.endswith('\\"') and len(raw_val) >= 4:
+                    inner = raw_val[2:-2]
+                    parts.append(m.group(0) if inner in _REDACTED_MARKERS else f'{flag}{sep}\\"{_REDACTED}\\"')
+                elif len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("\"", "'"):
+                    inner = raw_val[1:-1]
+                    parts.append(m.group(0) if inner in _REDACTED_MARKERS else f"{flag}{sep}{raw_val[0]}{_REDACTED}{raw_val[-1]}")
+                else:
+                    core, suffix = _trim_unbalanced_close(raw_val)
+                    is_smug_marker = (
+                        not suffix
+                        and (
+                            "//" in core
+                            or "[[" in core
+                            or "][" in core
+                            or core.count("[REDACTED") >= 2
+                        )
+                    )
+                    if is_smug_marker:
+                        end_pos = _consume_smug_tail(text, m.end(), stop_chars=" \t'\"<>;&,|}")
+                        parts.append(f"{flag}{sep}{_REDACTED}")
+                    elif not core or core in _REDACTED_MARKERS:
+                        parts.append(m.group(0))
+                    else:
+                        parts.append(f"{flag}{sep}{_REDACTED}{suffix}")
+                pos = end_pos
+            text = "".join(parts)
     text = _CLI_SHORT_ATTACHED_RE.sub(lambda m: f"{m.group(1)} {_REDACTED}", text)
 
     seg_cache = {"sep": -1, "start": -1, "cmd": "", "docker_login": False}
@@ -911,52 +1407,185 @@ def _scrub_auth_schemes(text: str) -> str:
     if "bearer" not in low and "basic" not in low and "token" not in low:
         return text
 
-    def _repl(m: re.Match[str]) -> str:
+    if "[REDACTED" not in text and "//" not in text:
+        def _repl(m: re.Match[str]) -> str:
+            scheme, sep, raw_val = m.group(1), m.group(2), m.group(3)
+            core, suffix = _trim_unbalanced_close(raw_val)
+            if core in _REDACTED_MARKERS or not _is_credential_value(core):
+                return m.group(0)
+            return f"{scheme}{sep}{_REDACTED}{suffix}"
+
+        return _AUTH_SCHEME_RE.sub(_repl, text)
+
+    parts: list[str] = []
+    pos = 0
+    while True:
+        m = _AUTH_SCHEME_RE.search(text, pos)
+        if m is None:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos:m.start()])
         scheme, sep, raw_val = m.group(1), m.group(2), m.group(3)
         core, suffix = _trim_unbalanced_close(raw_val)
-        if core in _REDACTED_MARKERS or not _is_credential_value(core):
-            return m.group(0)
-        return f"{scheme}{sep}{_REDACTED}{suffix}"
-
-    return _AUTH_SCHEME_RE.sub(_repl, text)
+        end_pos = m.end()
+        if not suffix and ("[REDACTED" in core or core in ("//", "//=", "///") or core.startswith(("//[", "//="))):
+            end_pos = _consume_smug_tail(text, m.end(), stop_chars=" \t'\"<>;&,)}")
+            if end_pos > m.end() or core not in _REDACTED_MARKERS:
+                parts.append(f"{scheme}{sep}{_REDACTED}")
+            else:
+                parts.append(m.group(0))
+        elif core in _REDACTED_MARKERS or not _is_credential_value(core):
+            parts.append(m.group(0))
+        else:
+            parts.append(f"{scheme}{sep}{_REDACTED}{suffix}")
+        pos = end_pos
+    return "".join(parts)
 
 
 def _scrub_kv(text: str) -> str:
     if "=" not in text and ":" not in text and "%3" not in text and "%253" not in text:
         return text
 
-    def _repl(m: re.Match[str]) -> str:
+    if "[REDACTED" not in text and "//" not in text:
+        def _repl(m: re.Match[str]) -> str:
+            q = m.group(1) or ""
+            key = m.group(2)
+            q_end = m.group(3) or ""
+            sep = m.group(4)
+            raw_val = m.group(5)
+            if not _is_sensitive_key(key):
+                return m.group(0)
+            if raw_val.startswith('\\"') and raw_val.endswith('\\"') and len(raw_val) >= 4:
+                inner = raw_val[2:-2]
+                if not inner or inner in _REDACTED_MARKERS or inner.lower() in ("null", "true", "false"):
+                    return m.group(0)
+                return f'{q}{key}{q_end}{sep}\\"{_REDACTED}\\"'
+            if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("\"", "'"):
+                inner = raw_val[1:-1]
+                if not inner or inner in _REDACTED_MARKERS or inner.lower() in ("null", "true", "false"):
+                    return m.group(0)
+                return f"{q}{key}{q_end}{sep}{raw_val[0]}{_REDACTED}{raw_val[-1]}"
+            pct_tail = ""
+            if "%3" in sep or "%253" in sep:
+                pm = _PCT_NL_STOP_RE.search(raw_val)
+                if pm is not None:
+                    pct_tail = raw_val[pm.start():]
+                    raw_val = raw_val[:pm.start()]
+            core, suffix = _trim_unbalanced_close(raw_val)
+            if not core or core in _REDACTED_MARKERS or core.lower() in ("null", "true", "false"):
+                return m.group(0)
+            if sep.lstrip().startswith(":") and not q and core.lower() in _PROSE_STOPWORDS:
+                return m.group(0)
+            return f"{q}{key}{q_end}{sep}{_REDACTED}{suffix}{pct_tail}"
+
+        return _KV_RE.sub(_repl, text)
+
+    parts: list[str] = []
+    pos = 0
+    while True:
+        m = _KV_RE.search(text, pos)
+        if m is None:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos:m.start()])
         q = m.group(1) or ""
         key = m.group(2)
         q_end = m.group(3) or ""
         sep = m.group(4)
         raw_val = m.group(5)
+        end_pos = m.end()
         if not _is_sensitive_key(key):
-            return m.group(0)
+            parts.append(m.group(0))
+            pos = end_pos
+            continue
         if raw_val.startswith('\\"') and raw_val.endswith('\\"') and len(raw_val) >= 4:
             inner = raw_val[2:-2]
             if not inner or inner in _REDACTED_MARKERS or inner.lower() in ("null", "true", "false"):
-                return m.group(0)
-            return f'{q}{key}{q_end}{sep}\\"{_REDACTED}\\"'
+                parts.append(m.group(0))
+            else:
+                parts.append(f'{q}{key}{q_end}{sep}\\"{_REDACTED}\\"')
+            pos = end_pos
+            continue
         if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("\"", "'"):
             inner = raw_val[1:-1]
             if not inner or inner in _REDACTED_MARKERS or inner.lower() in ("null", "true", "false"):
-                return m.group(0)
-            return f"{q}{key}{q_end}{sep}{raw_val[0]}{_REDACTED}{raw_val[-1]}"
+                parts.append(m.group(0))
+            else:
+                parts.append(f"{q}{key}{q_end}{sep}{raw_val[0]}{_REDACTED}{raw_val[-1]}")
+            pos = end_pos
+            continue
         pct_tail = ""
-        if "%3" in sep or "%253" in sep:
+        is_pct = "%3" in sep or "%253" in sep
+        if is_pct:
             pm = _PCT_NL_STOP_RE.search(raw_val)
             if pm is not None:
                 pct_tail = raw_val[pm.start():]
                 raw_val = raw_val[:pm.start()]
+        else:
+            ext_end = _extend_redacted_val(text, end_pos, raw_val)
+            if ext_end > end_pos:
+                end_pos = ext_end
+                raw_val = text[m.start(5):end_pos]
         core, suffix = _trim_unbalanced_close(raw_val)
+        if not is_pct and not suffix and (
+            "[REDACTED" in core
+            or core in ("//", "//=", "///")
+            or core.startswith(("//[", "//="))
+        ):
+            new_end = _consume_smug_tail(text, end_pos, stop_chars=" \t'\"<>;&,)}")
+            if new_end > end_pos:
+                end_pos = new_end
+                parts.append(f"{q}{key}{q_end}{sep}{_REDACTED}")
+                pos = end_pos
+                continue
         if not core or core in _REDACTED_MARKERS or core.lower() in ("null", "true", "false"):
-            return m.group(0)
-        if sep.lstrip().startswith(":") and not q and core.lower() in _PROSE_STOPWORDS:
-            return m.group(0)
-        return f"{q}{key}{q_end}{sep}{_REDACTED}{suffix}{pct_tail}"
+            parts.append(m.group(0))
+        elif sep.lstrip().startswith(":") and not q and core.lower() in _PROSE_STOPWORDS:
+            parts.append(m.group(0))
+        else:
+            parts.append(f"{q}{key}{q_end}{sep}{_REDACTED}{suffix}{pct_tail}")
+        pos = end_pos
+    return "".join(parts)
 
-    return _KV_RE.sub(_repl, text)
+
+def _scrub_prose_auth(text: str) -> str:
+    low = text.lower()
+    if "pass" not in low and "sec" not in low and "tok" not in low and "key" not in low:
+        return text
+    if not any(kw in low for kw in (" is", " was", " are", " were", " set ", " equal", "with ")):
+        return text
+
+    def _repl(m: re.Match[str], *, force_pw: bool = False) -> str:
+        prefix, raw_val = m.group(1), m.group(2)
+        if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("\"", "'"):
+            q = raw_val[0]
+            inner = raw_val[1:-1]
+            inner_low = inner.lower()
+            if not inner or inner in _REDACTED_MARKERS or inner_low in _PROSE_AUTH_STOPWORDS:
+                return m.group(0)
+            if (force_pw or "pass" in prefix.lower()) and len(inner) >= 4:
+                return f"{prefix}{q}{_REDACTED}{q}"
+            if _is_credential_value(inner):
+                return f"{prefix}{q}{_REDACTED}{q}"
+            return m.group(0)
+        core, suffix = _trim_unbalanced_close(raw_val)
+        core_low = core.lower()
+        if not core or core in _REDACTED_MARKERS or core_low in _PROSE_AUTH_STOPWORDS:
+            return m.group(0)
+        if (force_pw or "pass" in prefix.lower()) and len(core) >= 4:
+            if "=" in core:
+                lhs, _, _ = core.partition("=")
+                if lhs and not _is_sensitive_key(lhs):
+                    return m.group(0)
+            return f"{prefix}{_REDACTED}{suffix}"
+        if _is_credential_value(core):
+            return f"{prefix}{_REDACTED}{suffix}"
+        return m.group(0)
+
+    text = _PROSE_AUTH_RE.sub(_repl, text)
+    if "with " in text.lower():
+        text = _PROSE_WITH_PW_RE.sub(lambda m: _repl(m, force_pw=False), text)
+    return text
 
 
 def sanitize_diagnostic(value: object) -> str:
@@ -998,6 +1627,7 @@ def sanitize_diagnostic(value: object) -> str:
     text = _scrub_prefix_tokens(text)
     text = _SPECIAL_TOKEN_RE.sub(_REDACTED_TOKEN, text)
     text = _scrub_kv(text)
+    text = _scrub_prose_auth(text)
     return text
 
 

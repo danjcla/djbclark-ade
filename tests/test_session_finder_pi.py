@@ -465,7 +465,7 @@ def test_sanitize_adversarial_categories():
         (_join("Public", "-Lines: 1\\n", b64_a, "\\nPrivate", "-Lines: 1\\n", b64_b, "\\nPrivate", "-MAC: ", mac_hex), (b64_a, b64_b, mac_hex)),
         (_join("Private", "-MAC: ", mac_hex), (mac_hex,)),
         (_join("Private", "-Hash: ", mac_hex), (mac_hex,)),
-        (_join("PuTTY-User-Key-File-3: ssh-ed25519\\nEncryption: none\\nPublic", "-Lines: 1\\n", b64_a, "\\nPrivate", "-Lines: 1\\n", b64_b, "\\nPrivate", "-MAC: ", mac_hex), (b64_a, b64_b, mac_hex)),
+        (_join("PuTTY-User-", "Key-File-3: ssh-ed25519\\n", "Encryption: none\\nPublic", "-Lines: 1\\n", b64_a, "\\nPrivate", "-Lines: 1\\n", b64_b, "\\nPrivate", "-MAC: ", mac_hex), (b64_a, b64_b, mac_hex)),
     ]
     for raw, leaks in ppk_cases:
         out = pi.sanitize_diagnostic(raw)
@@ -638,6 +638,11 @@ def test_sanitize_linear_performance_and_redos_guards():
         lambda n: "\x1b]" * (n // 2),
         lambda n: "tok" + "en=" + "a" + ")" * n,
         lambda n: "MII" * (n // 3),
+        lambda n: "https%253A%252F%252F" * max(1, n // 38),
+        lambda n: "https://a@ b " * max(1, n // 26),
+        lambda n: "a%2fb%3ac@" * max(1, n // 20),
+        lambda n: "https://e.com/?" + "a=b&" * max(1, n // 8),
+        lambda n: "https://a/" * max(1, n // 20),
     ]
     for idx, builder in enumerate(adversarial_templates):
         s1 = builder(n1)
@@ -648,3 +653,114 @@ def test_sanitize_linear_performance_and_redos_guards():
         # Allow jitter on fast sub-ms runs while still catching quadratic blow-up (16x).
         ratio = t4 / max(t1, 0.002)
         assert ratio < 8.0, f"probe {idx} nonlinear scaling: t1={t1:.4f}s t4={t4:.4f}s ratio={ratio:.2f}"
+
+
+def test_sanitize_wave2_regressions():
+    sec = _join("s3cr3t", "Val", "9988")
+    sec_low = _join("myfake", "sec", "tok")
+
+    # 1. Mixed-encoded and double-encoded URI core leaks + query.
+    enc_uri_cases = [
+        (_join("https%3A%2F%2Falice:", sec, "@example.com/path"), sec),
+        (_join("https%3A%2F%2Falice:", sec, "@example.com%2Fpath%3Ftok", "en%3D", sec_low), sec),
+        (_join("https%253A%252F%252Falice%253A", sec, "%2540example.com%252Fpath"), sec),
+        (_join("https%253A%252F%252Falice:", sec, "@example.com/path"), sec),
+        (_join("https%253A%252F%252Fexample.com%252Fp%253Ftok", "en%253D", sec, "%2526ok%253D1"), sec),
+    ]
+    for raw, leak in enc_uri_cases:
+        out = pi.sanitize_diagnostic(raw)
+        assert leak not in out, f"encoded URI leak in {raw!r} -> {out!r}"
+        assert pi.sanitize_diagnostic(out) == out
+
+    # 2. OVH application/app key variants.
+    for raw in (
+        _join("OVH_APPLICATION_", "KEY=", sec),
+        _join("OVH_APP_", "KEY=", sec),
+        _join('{"application', 'Key":"', sec, '"}'),
+        _join('{"app', 'Key":"', sec, '"}'),
+        _join("X-Ovh-", "Application: ", sec),
+        _join("https://example.com/?ovh_app_", "key=", sec, "&ok=1"),
+    ):
+        out = pi.sanitize_diagnostic(raw)
+        assert sec not in out, f"OVH app key leak in {raw!r} -> {out!r}"
+        assert pi.sanitize_diagnostic(out) == out
+
+    # 3. hf_helper preservation and hf_ token redaction.
+    for safe in (
+        "hf_download_file_helper",
+        "call hf_download_file_helper_v2 now",
+        "https://[REDACTED]@example.com/p",
+        "[REDACTED]@example.com",
+        _join("tok", "en=[REDACTED] ok=1"),
+        _join("tok", "en=[REDACTED] X-Ok: 1"),
+        _join("tok", "en=[REDACTED] expired"),
+        _join("the pass", "word is missing"),
+        _join("the pass", "word is too short"),
+        "email:alice@example.com",
+    ):
+        out = pi.sanitize_diagnostic(safe)
+        assert out == safe, f"over-redacted {safe!r} -> {out!r}"
+        assert pi.sanitize_diagnostic(out) == out
+
+    for hf_tail in ("AbCdEfGhIjKlMnOpQrStUvWxYz12345678", "abcdefghijklmnopqrstuvwxyz012345", "AbCdEf123456"):
+        hf_tok = _join("h", "f_", hf_tail)
+        out = pi.sanitize_diagnostic(f"err {hf_tok} end")
+        assert hf_tail not in out and "[REDACTED:token]" in out
+        assert pi.sanitize_diagnostic(out) == out
+
+    # 4. All 16 extra smuggling/bare/prose regressions + edge variants.
+    extra_cases = [
+        (_join("tok", "en=[REDACTED] ", sec), sec),
+        (_join("tok", "en=[REDACTED] ", sec_low), sec_low),
+        (_join("dict[tok", "en=[REDACTED] ", sec, "]"), sec),
+        (_join("tok", "en=[REDACTED] ", sec, "@example.com/p"), sec),
+        (_join("tok", "en=[REDACTED] ", sec, " https://example.com/p"), sec),
+        (_join("https://[REDACTED] ", sec, "@example.com/p"), sec),
+        (_join("https://[REDACTED]:[REDACTED] ", sec, "@example.com/p"), sec),
+        (_join("https://[REDACTED]/", sec, "/[REDACTED]@example.com/p"), sec),
+        (_join("https://[REDACTED]@", sec, "/p"), sec),
+        (_join("https://[REDACTED]@/", sec, "/p"), sec),
+        (_join("https://[REDACTED]@[REDACTED]/", sec, "/p"), sec),
+        (_join("https://[REDACTED]%2f", sec, "@example.com/a"), sec),
+        (_join("https://[REDACTED]%2f", sec, "%40example.com/p"), sec),
+        (_join("https%3A%2F%2F[REDACTED]%2F", sec, "%40example.com%2Fp"), sec),
+        (_join("https%253A%252F%252F[REDACTED]%252F", sec, "%2540example.com%252Fp"), sec),
+        (_join("tok", "en=//[REDACTED][REDACTED] ", sec), sec),
+        (_join("tok", "en=//[REDACTED] [REDACTED] ", sec), sec),
+        (_join("tok", "en=[REDACTED][REDACTED] ", sec), sec),
+        (_join("tok", "en=// [REDACTED] ", sec), sec),
+        (_join("//= [REDACTED] ", sec, "@example.com/p"), sec),
+        (_join("//=[REDACTED] ", sec, "@example.com/p"), sec),
+        (_join("//= [REDACTED] ", sec), sec),
+        (_join("user/", sec, "@example.com/p"), sec),
+        (_join("//", sec, "@example.com/p"), sec),
+        (_join("user/", sec, "@example.com:8080"), sec),
+        (_join(":/", sec, "@example.com"), sec),
+        (_join("user:pw/", sec, "@example.com:8080"), sec),
+        (_join("alice:", sec, "@example.com:8080"), sec),
+        (_join("[REDACTED]@", sec), sec),
+        (_join("[REDACTED]@", sec, "/p"), sec),
+        (_join("[REDACTED] @", sec), sec),
+        (_join('--header "Author', 'ization: Bear', 'er //[REDACTED][REDACTED] ', sec, '"'), sec),
+        (_join("curl --oauth2-bearer //[REDACTED][REDACTED] ", sec), sec),
+        (_join("Bear", "er //[REDACTED][REDACTED] ", sec), sec),
+        (_join("https://alice@/", sec, "@example.com/a"), sec),
+        (_join("https://alice@/", sec, "/p"), sec),
+        (_join("https://example.com/", sec, "%40%2fp"), sec),
+        (_join("https://alice@%2f", sec, "%40example.com/a"), sec),
+        (_join("alice@/", sec, "@example.com"), sec),
+        (_join("alice@/", sec, "/p"), sec),
+        (_join(sec, "@/p"), sec),
+        (_join("the pass", "word is ", sec), sec),
+        (_join("the pass", "word is ", sec_low), sec_low),
+        (_join("failed with pass", "word ", sec), sec),
+    ]
+    for raw, leak in extra_cases:
+        out = pi.sanitize_diagnostic(raw)
+        assert leak not in out, f"Wave 2 leak in {raw!r} -> {out!r}"
+        assert pi.sanitize_diagnostic(out) == out, f"non-idempotent on {raw!r}: {out!r} -> {pi.sanitize_diagnostic(out)!r}"
+
+    assert pi.sanitize_diagnostic(_join("dict[tok", "en=[REDACTED] ", sec, "]")) == "dict[token=[REDACTED]]"
+    crlf_out = pi.sanitize_diagnostic(_join("Author", "ization: Bear", "er ", sec, "\r\nX-Ok: 1"))
+    assert sec not in crlf_out and "X-Ok: 1" in crlf_out
+    assert pi.sanitize_diagnostic(crlf_out) == crlf_out
