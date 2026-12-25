@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
+import statistics
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -812,3 +815,400 @@ def test_a_run_with_a_placeholder_is_refused_and_a_variable_is_accepted(tmp_path
 def test_a_run_with_an_environment_variable_is_accepted(tmp_path):
     text = MINIMAL.replace('run = "demo verify"', 'run = "python3 -I -B \\"$KIT\\"/check.py --out \\"$RUN/x.json\\" 2>&1"')
     assert errors_for(tmp_path, text) == []
+
+
+def _join(*parts: str) -> str:
+    return "".join(parts)
+
+
+_FAKE_SEC = _join("Zr9x", "Qp2L", "m7Vb", "4Nk")
+_FAKE_PW = _join("HuNt", "3r2!", "sEcR", "3t")
+
+
+def test_load_rejects_symlink_hook_file(tmp_path):
+    target = tmp_path / "real.toml"
+    target.write_text(MINIMAL)
+    link = tmp_path / ".ade" / "rollout.toml"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target)
+    code_repo, result_repo = run_json("--repo", str(tmp_path))
+    assert code_repo == 2 and result_repo["ok"] is False
+    code_file, result_file = run_json("--file", str(link))
+    assert code_file == 2 and result_file["ok"] is False
+
+
+def test_repo_mode_rejects_symlinked_ade_dir(tmp_path):
+    real_dir = tmp_path / "real_ade"
+    real_dir.mkdir()
+    (real_dir / "rollout.toml").write_text(MINIMAL)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".ade").symlink_to(real_dir)
+    code, result = run_json("--repo", str(repo))
+    assert code == 2 and result["ok"] is False
+
+
+def test_load_rejects_directory_and_fifo(tmp_path):
+    ade_dir = tmp_path / ".ade"
+    ade_dir.mkdir()
+    code_dir, result_dir = run_json("--file", str(ade_dir))
+    assert code_dir == 2 and result_dir["ok"] is False
+    fifo = ade_dir / "rollout.toml"
+    os.mkfifo(fifo)
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "bin/ade-rollout-check"), "--repo", str(tmp_path), "--json"],
+        capture_output=True, text=True, check=False, timeout=5,
+    )
+    assert proc.returncode == 2
+    assert json.loads(proc.stdout)["ok"] is False
+
+
+def test_load_rejects_oversized_hook_file(tmp_path):
+    path = write(tmp_path, MINIMAL + "\n# " + "a" * (rc.MAX_TOML_BYTES + 16) + "\n")
+    code, result = run_json("--file", str(path))
+    assert code == 2 and result["ok"] is False
+
+
+def test_load_closes_fd_cleanly_on_error(tmp_path, monkeypatch):
+    bad = write(tmp_path, "schema = [\n")
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open = os.open
+    real_close = os.close
+
+    def track_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def track_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "close", track_close)
+    with pytest.raises(rc.tomllib.TOMLDecodeError):
+        rc.load(bad)
+    assert opened and opened == closed
+
+
+@pytest.mark.parametrize("raw_val", ["nan", "+nan", "-nan", "inf", "+inf", "-inf"])
+def test_non_finite_toml_floats_rejected(tmp_path, raw_val):
+    text = MINIMAL.replace("timeout_s = 120", f"timeout_s = {raw_val}", 1)
+    code, result = run_json("--repo", str(write(tmp_path, text).parent.parent))
+    assert code == 2 and result["ok"] is False
+
+
+def test_validate_rejects_non_finite_and_bad_roots():
+    for bad in ("not-a-dict", {"x": float("nan")}, {"x": float("inf")}, {1: "a"}, {"k\x00": "v"}):
+        report, order = rc.validate(bad)
+        assert report.errors and order == []
+
+
+def test_validate_rejects_bool_and_float_schema(tmp_path):
+    assert any("`schema`" in e for e in errors_for(tmp_path, MINIMAL.replace("schema = 1", "schema = true")))
+    assert any("`schema`" in e for e in errors_for(tmp_path, MINIMAL.replace("schema = 1", "schema = 1.0")))
+
+
+def test_deep_nesting_in_validate_and_strings_does_not_recurse():
+    nested: dict = {"leaf": "ok"}
+    for _ in range(rc.MAX_TOML_DEPTH + 10):
+        nested = {"child": nested}
+    report, order = rc.validate(nested)
+    assert any("nesting exceeds" in e for e in report.errors)
+    assert order == []
+    assert isinstance(rc._strings(nested), list)
+
+
+def test_command_words_bounds_size_tokens_and_nul():
+    assert rc.command_words("echo a\x00b") is None
+    assert rc.command_words("echo " + "a" * rc.MAX_COMMAND_CHARS) is None
+    assert rc.command_words(" ".join(["a"] * (rc.MAX_COMMAND_TOKENS + 5))) is None
+
+
+def test_key_name_rejects_trailing_newline(tmp_path):
+    text = MINIMAL.replace('secrets = ["DEMO_DEPLOY_TOKEN"]', 'secrets = ["DEMO_DEPLOY_TOKEN\\n"]')
+    assert any("key names only" in e for e in errors_for(tmp_path, text))
+
+
+def test_null_bytes_rejected_in_text_fields():
+    base = rc.load(EXAMPLE)
+    base["project"] = "demo\x00name"
+    report, _ = rc.validate(base)
+    assert any("`project` must be a non-empty string" in e for e in report.errors)
+    base = rc.load(EXAMPLE)
+    base["hosts"][0]["skip"] = "reason\x00bad"
+    report, _ = rc.validate(base)
+    assert any("`skip` must be a non-empty reason" in e for e in report.errors)
+    base = rc.load(EXAMPLE)
+    base["quiet"]["listing"] = ["paseo", "ls\x00bad", "--background"]
+    report, _ = rc.validate(base)
+    assert any("`listing` must be a list of non-empty strings" in e for e in report.errors)
+
+
+def test_not_ready_tail_regex_is_linear():
+    payload = "tail -" + "f" * 50000
+    t0 = time.perf_counter()
+    assert rc.NOT_READY_TEXT.search(payload) is None
+    assert time.perf_counter() - t0 < 0.05
+
+
+def test_duplicate_none_ids_do_not_emit_spurious_duplicate_errors():
+    data = rc.load(EXAMPLE)
+    data["hold"]["conditions"] = [{"describe": "one"}, {"describe": "two"}]
+    data["hosts"] = [{"platform": "linux", "role": "remote"}, {"platform": "linux", "role": "remote"}]
+    data["checks"] = [
+        {"phase": "baseline", "on_fail": "hold", "describe": "a", "platforms": ["linux"]},
+        {"phase": "baseline", "on_fail": "hold", "describe": "b", "platforms": ["linux"]},
+    ]
+    report, _ = rc.validate(data)
+    assert not any("duplicate" in e for e in report.errors), report.errors
+
+
+@pytest.mark.parametrize("secret", [
+    _join("AI", "za", "SyAbCdEfGhIjKlMnOpQrStUvWxYz12"),
+    _join("gl", "pat-", "AbCdEf1234567890xyZ_"),
+    _join("hf", "_", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"),
+    _join("eyJ", "hbGciOiJIUzI1NiJ9", ".", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", ".", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6y"),
+    _join("AGE-SECRET-", "KEY-1", "q" * 25),
+    _join("-----BEGIN PGP ", "PRIVATE KEY BLOCK-----"),
+    _join("Private-", "MAC: ", "ef" * 32),
+    _join("MI", "IE", "A" * 76),
+    _join("htt", "ps://discord.com/api/webhooks/123456/", _FAKE_SEC),
+    _join("htt", "ps://hooks.slack-gov.com/services/T1/B2/", _FAKE_SEC),
+])
+def test_expanded_secret_shapes_refused_and_never_echoed(tmp_path, secret):
+    text = MINIMAL.replace('run = "demo verify"', f'run = "demo verify --arg {secret}"')
+    code, result = run_json("--repo", str(write(tmp_path, text).parent.parent))
+    assert code == 1
+    assert any("looks like a credential" in e for e in result["errors"])
+    assert secret not in json.dumps(result)
+
+
+@pytest.mark.parametrize("flag, bad_path", [
+    ("--file", ""),
+    ("--repo", "   "),
+    ("--file", "a\x07b"),
+    ("--file", "~otheruser/rollout.toml"),
+    ("--repo", "~otheruser"),
+])
+def test_cli_rejects_empty_control_and_named_tilde_paths(flag, bad_path):
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "bin/ade-rollout-check"), flag, bad_path],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 2
+
+
+def test_cli_tilde_validates_home(tmp_path):
+    hook = write(tmp_path, MINIMAL)
+    assert hook.exists()
+    for bad_home in ("", "relative/dir", "/"):
+        env = dict(os.environ)
+        env["HOME"] = bad_home
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bin/ade-rollout-check"), "--file", "~/.ade/rollout.toml", "--json"],
+            capture_output=True, text=True, check=False, env=env,
+        )
+        assert proc.returncode == 2, bad_home
+    good_env = dict(os.environ)
+    good_env["HOME"] = str(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "bin/ade-rollout-check"), "--file", "~/.ade/rollout.toml", "--json"],
+        capture_output=True, text=True, check=False, env=good_env,
+    )
+    assert proc.returncode == 0
+    assert json.loads(proc.stdout)["ok"] is True
+
+
+def test_cli_parser_error_is_sanitized(capsys):
+    tok = _join("gh", "p_", "Z" * 36)
+    code = rc.main([_join("--bogus-", tok)])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert tok not in err
+    assert rc.REDACTED in err
+
+
+def test_keyboard_interrupt_returns_130(tmp_path, monkeypatch):
+    def interrupt(_path):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rc, "_load_repo_hook", interrupt)
+    assert rc.main(["--repo", str(tmp_path)]) == 130
+
+
+def test_unknown_key_display_is_truncated_and_sanitized(tmp_path):
+    data = rc.load(EXAMPLE)
+    data["a" * 300] = "v"
+    data["bad\x1b[31mkey"] = "v"
+    report, _ = rc.validate(data)
+    assert any("..." in e and "a" * 200 not in e for e in report.errors)
+    assert all("\x1b" not in e for e in report.errors)
+    assert tmp_path.exists()
+
+
+def test_json_output_sanitizes_malicious_file_path(tmp_path, capsys):
+    tok = _join("gh", "p_", "Q" * 36)
+    bad_file = tmp_path / _join("roll-", tok, ".toml")
+    code = rc.main(["--file", str(bad_file), "--json"])
+    assert code == 2
+    out = capsys.readouterr().out
+    assert tok not in out
+    assert json.loads(out)["ok"] is False
+
+
+def test_sanitize_diagnostic_core_webhook_ovh_extra_and_cli_probes():
+    s = rc.sanitize_diagnostic
+    core = [
+        (_join("sk", "-", "a1B2c3D4e5F6g7H8i9J0k1L2"), "a1B2c3D4e5F6g7H8i9J0k1L2"),
+        (_join("AI", "za", "SyAbCdEfGhIjKlMnOpQrStUvWxYz12"), "SyAbCdEfGhIjKlMnOpQrStUvWxYz12"),
+        (_join("gl", "pat-", "AbCdEf1234567890xyZ_"), "AbCdEf1234567890xyZ_"),
+        (_join("hf", "_", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"), "AbCdEfGhIjKlMnOpQrStUvWxYz123456"),
+        (_join("eyJ", "hbGciOiJIUzI1NiJ9", ".", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", ".", "SflKxwRJSMeKKF2QT4fwpMeJf36POk6y"), "SflKxwRJSMeKKF2QT4fwpMeJf36POk6y"),
+        (_join("Coo", "kie: sid=", _FAKE_SEC, "; theme=dark"), _FAKE_SEC),
+        (_join("Authori", "zation: Dig", 'est username="alice", response="deadbeef123456"'), "deadbeef123456"),
+        (_join("-----BEGIN PGP ", "PRIVATE KEY BLOCK-----\n", _FAKE_SEC, "\n-----END PGP ", "PRIVATE KEY BLOCK-----"), _FAKE_SEC),
+        (_join("Private-", "Hash: ", "cd" * 20), "cd" * 20),
+        (_join("AGE-SECRET-", "KEY-1", "q" * 25), "q" * 20),
+        (_join("age-secret-", "key-1", "z" * 20), "z" * 20),
+        (_join("Private-", "Lines: 2\\nAAAA", _FAKE_SEC, "BBBB\\nPrivate-", "MAC: ", "01" * 32), _FAKE_SEC),
+        (_join("Private-", "Lines: 2\\nAAAA", _FAKE_SEC, "BBBB\\nPrivate-", "MAC: ", "01" * 32), "01" * 32),
+        (_join("MI", "IE", "A" * 76), "A" * 20),
+        (_join("htt", "ps://alice%3A", "p%40ss%3A123", "@example.com/api"), "p%40ss"),
+        (_join("tok%2F", _FAKE_SEC, "@example.com"), _FAKE_SEC),
+        (_join("htt", "ps%3A%2F%2Falice%3A", _FAKE_SEC, "%40example.com%2Fapi"), _FAKE_SEC),
+        (_join("htt", "ps%253A%252F%252Falice%253A", _FAKE_SEC, "%2540example.com"), _FAKE_SEC),
+        (_join("htt", "ps://alice:", _FAKE_SEC, "%2540example.com"), _FAKE_SEC),
+        (_join("htt", "ps://alice%253A", _FAKE_SEC, "@example.com"), _FAKE_SEC),
+        (_join("htt", "ps://alice%3A", _FAKE_SEC, "%2540example.com"), _FAKE_SEC),
+    ]
+    webhook = [
+        (_join("htt", "ps://discord.com/api/webhooks/1/", _FAKE_SEC), _FAKE_SEC),
+        (_join("htt", "ps://discord.com/api/webhooks/", "9" * 22, "/", _FAKE_SEC), _FAKE_SEC),
+        (_join("htt", "ps://canary.discordapp.com/api/v10/webhooks/123/", _FAKE_SEC), _FAKE_SEC),
+        (_join("htt", "ps://hooks.slack.com/services/T1/B2/", _FAKE_SEC), _FAKE_SEC),
+        (_join("htt", "ps://hooks.slack-gov.com/services/T0/B0/", _FAKE_SEC), _FAKE_SEC),
+    ]
+    ovh = [
+        (_join("OVH_CONSUMER_", "KEY=", _FAKE_SEC), _FAKE_SEC),
+        (_join("htt", "ps://api.example.com/v1?ovh_cons_", "key=", _FAKE_SEC, "&x=1"), _FAKE_SEC),
+        (_join("OVH_APP_", "KEY=", _FAKE_SEC), _FAKE_SEC),
+        (_join("X-Ovh-", "Consumer: ", _FAKE_SEC), _FAKE_SEC),
+        (_join("X-Ovh-", "Application: ", _FAKE_SEC), _FAKE_SEC),
+    ]
+    extra = [
+        (_join("htt", "ps://[redacted]:", _FAKE_SEC, "@example.com"), _FAKE_SEC),
+        (_join("htt", "ps://[redacted]@", _FAKE_SEC, "@example.com"), _FAKE_SEC),
+        (_join("htt", "ps://", _FAKE_SEC, ":[redacted]@example.com"), _FAKE_SEC),
+        (_join("url=//[redacted]:[redacted] ", _FAKE_SEC, "@example.com"), _FAKE_SEC),
+        (_join("url=//[redacted]:[redacted] ", _FAKE_SEC), _FAKE_SEC),
+        (_join("//=[redacted] ", _FAKE_SEC, "@example.com"), _FAKE_SEC),
+        (_join("//=[redacted] ", _FAKE_SEC), _FAKE_SEC),
+        (_join("///", _FAKE_SEC, "@example.com"), _FAKE_SEC),
+        (_join("[redacted]@", _FAKE_SEC), _FAKE_SEC),
+        (_join(r'{\"tok', r'en\": \"', _FAKE_SEC, r'\"}'), _FAKE_SEC),
+        (_join(r'{\"Authori', r'zation\": \"Bea', r'rer ', _FAKE_SEC, r'\"}'), _FAKE_SEC),
+        (_join(r'\"htt', r'ps:\/\/alice\u003a', _FAKE_SEC, r'\u0040example.com\"'), _FAKE_SEC),
+        (_join("htt", "ps://example.com/dl?sig=", _FAKE_SEC, "&expires=999"), _FAKE_SEC),
+        (_join("authenticated with pass", "word ", _FAKE_SEC), _FAKE_SEC),
+        (_join("pass", "word was '", _FAKE_PW, "'"), _FAKE_PW),
+    ]
+    trail_cli = [
+        (_join("cmd --tok", "en ", _FAKE_SEC), _FAKE_SEC),
+        (_join("cmd --tok", "en=", _FAKE_SEC), _FAKE_SEC),
+        (_join("cmd --pass", "word '", _FAKE_PW, "'"), _FAKE_PW),
+        (_join("cmd --api-", "key ", _FAKE_SEC), _FAKE_SEC),
+        (_join("cmd --sec", "ret=", _FAKE_SEC), _FAKE_SEC),
+        (_join("curl -u alice:", _FAKE_SEC), _FAKE_SEC),
+        (_join("curl -s -u ", _FAKE_SEC, " https://example.com"), _FAKE_SEC),
+    ]
+    for sample, secret in (*core, *webhook, *ovh, *extra, *trail_cli):
+        out = s(sample)
+        assert secret not in out, (sample, out)
+        assert s(out) == out, (sample, out, s(out))
+
+
+def test_sanitize_diagnostic_ansi_and_preservation_probes():
+    s = rc.sanitize_diagnostic
+    ansi_cases = [
+        ("a\x1b[31mred\x1b[0mb", ("\x1b", "[31m")),
+        ("a\x9b31mb", ("\x9b",)),
+        ("a\x1b]0;title\x07b", ("\x1b", "\x07", "title")),
+        ("a\x1b]8;;https://evil.test\x1b\\link", ("\x1b", "evil.test")),
+        ("a\x1bPfoo\x1b\\b", ("\x1b", "foo")),
+        ("a\x1b_bar\x1b\\b", ("\x1b", "bar")),
+        ("a\x1b^baz\x1b\\b", ("\x1b", "baz")),
+        ("a\x1bXqux\x1b\\b", ("\x1b", "qux")),
+        ("a\x1b$Bfoo\x1b(Bb", ("\x1b", "$B", "(B")),
+        ("a\x1b$(Dfoo\x1b(B", ("\x1b", "$(D")),
+        ("a\x0eb\x0fc", ("\x0e", "\x0f")),
+        ("a\x8eb\x8fc", ("\x8e", "\x8f")),
+        ("a\x1bcb", ("\x1b",)),
+        ("a\u200bb", ("\u200b",)),
+        ("a\u200cb", ("\u200c",)),
+        ("a\u200db", ("\u200d",)),
+        ("a\u061cb", ("\u061c",)),
+        ("a\u202eb\u202cc", ("\u202e", "\u202c")),
+        ("a\u2066b\u2069c", ("\u2066", "\u2069")),
+        ("\ufeffabc", ("\ufeff",)),
+        ("a\u00adb", ("\u00ad",)),
+        ("a\U000e0041b", ("\U000e0041",)),
+        ("a\ud800b\udfffc", ("\ud800", "\udfff")),
+        ("a\x00b\x07c\x08d", ("\x00", "\x07", "\x08")),
+        ("a\r\nb\rc\td", ("\r", "\n", "\t")),
+        ("a\x7fb\x85c", ("\x7f", "\x85")),
+    ]
+    for sample, forbidden in ansi_cases:
+        out = s(sample)
+        assert not any(tok in out for tok in forbidden), (sample, out)
+        assert s(out) == out
+
+    pres_cases = [
+        "use hf_helper to download public models",
+        "missing bearer token in request header",
+        "expected Bearer authentication header",
+        "token expired before refresh completed",
+        "config token_ttl=3600 seconds",
+        "git push -u origin main",
+        "https://api.example.com/v1/health?page=2&limit=10",
+        "6d324abab0aaeb3da090b6c8da43d12ee8541519841d9adc6441e6e5edfce617",
+        "9989e1d7-833d-47d1-91c9-154ea4c9060b",
+    ]
+    for text in pres_cases:
+        assert s(text) == text
+        assert s(s(text)) == text
+
+
+def test_sanitize_diagnostic_linear_timing_and_scaling():
+    s = rc.sanitize_diagnostic
+    s("warmup")
+    for payload in (
+        "https://" + "/" * 50000,
+        "/" * 50000 + "@example.com",
+        "a@" * 25000,
+        "a@ " * 16666,
+        "https://example.com/" + "a" * 100000,
+    ):
+        samples = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            s(payload)
+            samples.append(time.perf_counter() - t0)
+        assert statistics.median(samples) < 0.30
+
+    def med(text: str) -> float:
+        vals = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            s(text)
+            vals.append(time.perf_counter() - t0)
+        return statistics.median(vals)
+
+    for maker in (
+        lambda n: "https://" + "/" * n,
+        lambda n: "/" * n + "@example.com",
+    ):
+        t_small = max(med(maker(25000)), 1e-4)
+        t_large = med(maker(100000))
+        assert t_large / t_small < 10.0, (t_small, t_large)
