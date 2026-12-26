@@ -27,6 +27,9 @@ class _FakeProtocol:
         self.role_record = copy.deepcopy(role_record)
         self.ops = copy.deepcopy(ops or [])
         self.pending_inbox = pending_inbox
+        self.unresolved_assignments = []
+        self.receipts = {}
+        self.reports = {}
         self.calls = []
         self.artifacts = {}
         self.reconciled_ops = []
@@ -40,6 +43,8 @@ class _FakeProtocol:
         if command == "role get":
             return self.current_snap()
         if command == "role transition":
+            if args.get("voluntary_retirement") and args.get("caller_owner") != self.role_record["owner"]:
+                raise coord.CoordinationError("CURRENT_OWNER_REQUIRED")
             self.rev += 1
             self.role_record["state"] = args["state"]
             if args.get("voluntary_retirement"):
@@ -58,6 +63,7 @@ class _FakeProtocol:
             self.role_record["ownership_epoch"] = args["priorEpoch"] + 1
             self.role_record["state"] = "active"
             self.role_record["handoff"] = {"checkpoint_digest": args["checkpoint_digest"]}
+            self.role_record.pop("voluntary_retirement", None)
             self.role_record.pop("quiescence", None)
             self.role_record.pop("checkpoint_digest", None)
             self.role_record.pop("quiescent_revision", None)
@@ -70,16 +76,22 @@ class _FakeProtocol:
             self.role_record["ownership_epoch"] = args["priorEpoch"] + 1
             self.role_record["state"] = "active"
             self.role_record["recovery"] = args["recovery_evidence"]
+            self.role_record.pop("voluntary_retirement", None)
             return self.current_snap()
         if command == "role retire":
             if not _retirement_proof:
                 raise coord.CoordinationError("RETIREMENT_PROOF_REQUIRED")
+            voluntary = (args.get("retirement_evidence") or {}).get("kind") == "voluntary"
+            if voluntary and args.get("caller_owner") != self.role_record["owner"]:
+                raise coord.CoordinationError("CURRENT_OWNER_REQUIRED")
             if self.pending_inbox > 0 and not args.get("abandon_unprocessed"):
                 raise coord.CoordinationError("UNPROCESSED_INBOX_BLOCKS_RETIRE")
             self.rev += 1
             self.role_record["state"] = "retired"
             self.role_record["controller"] = False
             self.role_record["wake"] = False
+            if not voluntary:
+                self.role_record.pop("voluntary_retirement", None)
             self.role_record["retirement"] = {
                 **args["retirement_evidence"],
                 "abandoned_inbox_count": self.pending_inbox,
@@ -95,6 +107,12 @@ class _FakeProtocol:
             return {"base64": self.artifacts[sha]}
         if command == "shared-operation list":
             return copy.deepcopy(self.ops)
+        if command == "assignment unresolved":
+            return copy.deepcopy(self.unresolved_assignments)
+        if command == "receipt status":
+            return copy.deepcopy(self.receipts.get((args["role_id"], args["message_id"], args["stage"])))
+        if command == "report status":
+            return copy.deepcopy(self.reports.get((args["role_id"], args["message_id"])))
         if command == "shared-operation inspect":
             for op in self.ops:
                 if op["record"]["id"] == args["id"]:
@@ -836,3 +854,187 @@ def test_voluntary_retirement_is_owner_bound_and_retryable(tmp_path, monkeypatch
     assert "processes_stopped" not in result["record"]["retirement"]
     assert "jobs_stopped" not in result["record"]["retirement"]
     assert sum(command == "role retire" for command, *_ in broker.calls) == 1
+
+
+def test_voluntary_retire_passes_caller_owner_and_blocks_unresolved_assignments(tmp_path, monkeypatch):
+    import pytest
+
+    owner = {"agent": "owner", "host": "host", "server": "server"}
+    record = {"role_id": "site", "generation": "g", "owner": owner,
+              "ownership_epoch": 1, "state": "active", "bindings": [],
+              "controlled_pilot": False}
+    cfg = {"generation": "g", "state_dir": str(tmp_path),
+           "identity": {"host": "host", "server": "server"},
+           "roles": {"site": {}}, "claims": {}, "assignments": {}}
+    broker = _FakeProtocol(role_record=record)
+    pending_path = tmp_path / "pending_assignments.json"
+
+    def protocol(command, args, **kwargs):
+        if command == "outbox status":
+            return []
+        return broker(command, args, **kwargs)
+
+    def native(command, *_):
+        return {"daemonVersion": "1", "serverId": "server"} if command == "daemon-status" else {
+            "Id": "owner", "Archived": False, "Status": "running",
+        }
+
+    monkeypatch.setattr(handoff_mod, "local_role_claims", lambda *_, **__: [])
+    monkeypatch.setenv("PASEO_AGENT_ID", "owner")
+
+    # (a) Corrupt pending_assignments.json fails closed before draining.
+    pending_path.write_text("{", encoding="utf-8")
+    os.chmod(pending_path, 0o600)
+    with pytest.raises(coord.CoordinationError, match="ASSIGNMENT_STATE_UNKNOWN"):
+        handoff_mod.voluntary_retire({"role_id": "site"}, cfg=cfg, protocol=protocol, native_call=native)
+    assert broker.role_record["state"] == "active"
+
+    # (a) Pending assignment targeting role blocks before draining.
+    pending_path.write_text(json.dumps([{"role_id": "site", "worker_id": "w1", "message_id": "m1"}]), encoding="utf-8")
+    os.chmod(pending_path, 0o600)
+    with pytest.raises(coord.CoordinationError, match="UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE"):
+        handoff_mod.voluntary_retire({"role_id": "site"}, cfg=cfg, protocol=protocol, native_call=native)
+    assert broker.role_record["state"] == "active"
+    pending_path.unlink()
+
+    # (b) Broker unresolved assignment blocks before draining.
+    broker.unresolved_assignments = [{"worker_id": "w1", "message_id": "m1", "kind": "initial", "revision": 5}]
+    with pytest.raises(coord.CoordinationError, match="UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE"):
+        handoff_mod.voluntary_retire({"role_id": "site"}, cfg=cfg, protocol=protocol, native_call=native)
+    assert broker.role_record["state"] == "active"
+    broker.unresolved_assignments = []
+
+    # (c) Static assignment without message_id blocks before draining.
+    cfg["assignments"] = {"w_static": {"recipient_role": "site"}}
+    with pytest.raises(coord.CoordinationError, match="UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE"):
+        handoff_mod.voluntary_retire({"role_id": "site"}, cfg=cfg, protocol=protocol, native_call=native)
+    assert broker.role_record["state"] == "active"
+
+    # (c) Static assignment without processed receipt blocks before draining.
+    cfg["assignments"] = {"w_static": {"recipient_role": "site", "message_id": "m_static"}}
+    with pytest.raises(coord.CoordinationError, match="UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE"):
+        handoff_mod.voluntary_retire({"role_id": "site"}, cfg=cfg, protocol=protocol, native_call=native)
+    assert broker.role_record["state"] == "active"
+
+    # (c) Mismatched report sender blocks before draining.
+    broker.receipts[("site", "m_static", "processed")] = {"record": {"disposition": "done"}}
+    broker.reports[("site", "m_static")] = {"record": {"report": {"payload": {"sender": "other_worker"}}}}
+    with pytest.raises(coord.CoordinationError, match="UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE"):
+        handoff_mod.voluntary_retire({"role_id": "site"}, cfg=cfg, protocol=protocol, native_call=native)
+    assert broker.role_record["state"] == "active"
+
+    # Matching processed receipt + sender lets drain start, then post-drain pending assignment blocks retire.
+    broker.reports[("site", "m_static")] = {"record": {"report": {"payload": {"sender": "w_static"}}}}
+
+    def protocol_post_drain(command, args, **kwargs):
+        if command == "outbox status":
+            return []
+        res = broker(command, args, **kwargs)
+        if command == "role transition":
+            broker.unresolved_assignments = [{"worker_id": "w2", "message_id": "m2", "kind": "round", "revision": 12}]
+        return res
+
+    with pytest.raises(coord.CoordinationError, match="UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE"):
+        handoff_mod.voluntary_retire({"role_id": "site"}, cfg=cfg, protocol=protocol_post_drain, native_call=native)
+    assert broker.role_record["state"] == "draining"
+    assert not any(cmd == "role retire" for cmd, *_ in broker.calls)
+
+    # Clear post-drain blocker and verify retry commits retirement with caller_owner on both calls.
+    broker.unresolved_assignments = []
+    retired = handoff_mod.voluntary_retire({"role_id": "site"}, cfg=cfg, protocol=protocol, native_call=native)
+    assert retired["record"]["state"] == "retired"
+    transition_calls = [args for cmd, args, _ in broker.calls if cmd == "role transition"]
+    retire_calls = [args for cmd, args, _ in broker.calls if cmd == "role retire"]
+    assert len(transition_calls) == 1 and transition_calls[0]["caller_owner"] == owner
+    assert len(retire_calls) == 1 and retire_calls[0]["caller_owner"] == owner
+
+
+def test_voluntary_retire_writes_admission_marker_before_post_drain_outbox_and_blocks_outgoing(tmp_path, monkeypatch):
+    import pytest
+
+    owner = {"agent": "owner", "host": "host", "server": "server"}
+    record = {"role_id": "site", "generation": "g", "owner": owner,
+              "ownership_epoch": 1, "state": "active", "bindings": [],
+              "controlled_pilot": False}
+    cfg = {"generation": "g", "state_dir": str(tmp_path),
+           "identity": {"host": "host", "server": "server"},
+           "roles": {"site": {}}, "claims": {}, "assignments": {}}
+    broker = _FakeProtocol(role_record=record)
+    marker_path = handoff_mod.admission_marker_path(tmp_path, "site")
+    observed_after_drain = []
+    drained = {"seen": False}
+
+    def protocol(command, args, **kwargs):
+        if command == "outbox status":
+            if drained["seen"]:
+                marker = json.loads(marker_path.read_text(encoding="utf-8")) if marker_path.exists() else None
+                observed_after_drain.append(marker)
+                return [{"role": "other_role", "stage": "local-buffered", "intent": json.dumps({"payload": {"sender": "owner"}})}]
+            return []
+        res = broker(command, args, **kwargs)
+        if command == "role transition":
+            drained["seen"] = True
+        return res
+
+    def native(command, *_):
+        return {"daemonVersion": "1", "serverId": "server"} if command == "daemon-status" else {
+            "Id": "owner", "Archived": False, "Status": "running",
+        }
+
+    monkeypatch.setattr(handoff_mod, "local_role_claims", lambda *_, **__: [])
+    monkeypatch.setenv("PASEO_AGENT_ID", "owner")
+
+    with pytest.raises(coord.CoordinationError, match="OUTBOX_NOT_FLUSHED"):
+        handoff_mod.voluntary_retire({"role_id": "site"}, cfg=cfg, protocol=protocol, native_call=native)
+    assert len(observed_after_drain) == 1
+    assert observed_after_drain[0] is not None
+    assert observed_after_drain[0]["state"] == "draining"
+    assert observed_after_drain[0]["attempt_id"] == "voluntary-retire"
+    assert not any(cmd == "role retire" for cmd, *_ in broker.calls)
+
+    def protocol_clean(command, args, **kwargs):
+        if command == "outbox status":
+            return []
+        return broker(command, args, **kwargs)
+
+    retired = handoff_mod.voluntary_retire({"role_id": "site"}, cfg=cfg, protocol=protocol_clean, native_call=native)
+    assert retired["record"]["state"] == "retired"
+    final_marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert final_marker["state"] == "retired"
+    assert final_marker["role_retired"] is True
+
+
+def test_recover_transfer_and_retire_clear_voluntary_retirement_on_dead_owner(tmp_path, monkeypatch):
+    helper = HandoffRecoverTests()
+    for retire in (False, True):
+        subdir = tmp_path / ("retire" if retire else "transfer")
+        root, state_dir, cfg, rec, _prior, next_owner = helper._env_setup(subdir, resource_free=True)
+        rec["state"] = "draining"
+        rec["voluntary_retirement"] = True
+        broker = _FakeProtocol(role_record=rec)
+        native_dead = lambda *a: (
+            {"daemonVersion": "0.14.0", "serverId": "s1"}
+            if a == ("daemon-status",)
+            else {"Provider": "claude", "Status": "closed", "Archived": True, "PendingPermissions": []}
+        )
+        req = {"role_id": "pilot", "attempt_id": f"rec-vol-{retire}"}
+        if retire:
+            req["retire"] = True
+        else:
+            req["next_owner"] = next_owner
+        with patch.dict(os.environ, {"ADE_STATE_DIR": str(root / "claims")}), patch.object(
+            coord, "config", return_value=cfg
+        ), patch.object(coord, "snapshot", side_effect=lambda *a, _broker=broker, **kw: _broker.current_snap()):
+            out = handoff_mod.recover(
+                req, cfg=cfg, native_call=native_dead, inspect=lambda _pid: None, users=lambda _p: [], protocol=broker,
+            )
+        assert "voluntary_retirement" not in broker.role_record
+        if retire:
+            assert out["status"] == "retired"
+            assert broker.role_record["state"] == "retired"
+            marker = json.loads(handoff_mod.admission_marker_path(state_dir, "pilot").read_text(encoding="utf-8"))
+            assert marker["role_retired"] is True
+        else:
+            assert out["status"] == "recovered"
+            assert broker.role_record["state"] == "active"
+            assert broker.role_record["owner"] == next_owner

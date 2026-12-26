@@ -597,13 +597,55 @@ def voluntary_retire(request, *, cfg=None, native_call=native, protocol=call):
             row["record"]["state"] not in ("SUCCEEDED", "NOT_APPLIED") for row in operations
         ):
             raise CoordinationError("SHARED_OPERATION_UNKNOWN")
+        pending_path = root / "pending_assignments.json"
+        if _verify_private_regular_file(pending_path):
+            try:
+                pending_rows = json.loads(pending_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise CoordinationError("ASSIGNMENT_STATE_UNKNOWN") from exc
+            if not isinstance(pending_rows, list) or any(not isinstance(row, dict) for row in pending_rows):
+                raise CoordinationError("ASSIGNMENT_STATE_UNKNOWN")
+            if any(row.get("role_id") == role for row in pending_rows):
+                raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
+        unresolved = protocol("assignment unresolved", {"role_id": role}, cfg=cfg)
+        if not isinstance(unresolved, list):
+            raise CoordinationError("ASSIGNMENT_STATE_UNKNOWN")
+        if unresolved:
+            raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
+        assignments = cfg.get("assignments", {})
+        if not isinstance(assignments, dict):
+            raise CoordinationError("ASSIGNMENT_STATE_UNKNOWN")
+        for worker_id, meta in assignments.items():
+            if not isinstance(meta, dict):
+                raise CoordinationError("ASSIGNMENT_STATE_UNKNOWN")
+            if meta.get("recipient_role") != role:
+                continue
+            msg_id = meta.get("message_id")
+            if not isinstance(msg_id, str) or not msg_id:
+                raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
+            receipt = protocol("receipt status", {"role_id": role, "message_id": msg_id, "stage": "processed"}, cfg=cfg)
+            if not (isinstance(receipt, dict) and isinstance(receipt.get("record"), dict)):
+                raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
+            rep = protocol("report status", {"role_id": role, "message_id": msg_id}, cfg=cfg)
+            if not (isinstance(rep, dict) and isinstance(rep.get("record"), dict)):
+                raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
+            report_obj = rep["record"].get("report")
+            payload = report_obj.get("payload") if isinstance(report_obj, dict) else None
+            if isinstance(payload, dict) and "sender" in payload and payload["sender"] != worker_id:
+                raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
         outbox = protocol("outbox status", {}, cfg=cfg)
         if not isinstance(outbox, list):
             raise CoordinationError("OUTBOX_STATUS_UNKNOWN")
         for row in outbox:
-            if row["stage"] == "broker-accepted":
+            if row.get("stage") == "broker-accepted":
                 continue
-            payload = json.loads(row["intent"])["payload"]
+            try:
+                intent_obj = json.loads(row["intent"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise CoordinationError("OUTBOX_STATUS_UNKNOWN") from exc
+            if not isinstance(intent_obj, dict):
+                raise CoordinationError("OUTBOX_STATUS_UNKNOWN")
+            payload = intent_obj.get("payload")
             if row["role"] == role or (isinstance(payload, dict) and payload.get("sender") == actor):
                 raise CoordinationError("OUTBOX_NOT_FLUSHED")
 
@@ -619,14 +661,14 @@ def voluntary_retire(request, *, cfg=None, native_call=native, protocol=call):
         if (prior["state"] == "retired" and prior.get("voluntary_retirement") is True
                 and proof.get("kind") == "voluntary" and proof.get("prior_owner") == owner
                 and proof.get("prior_epoch") == prior["ownership_epoch"]):
-            mark_admission(root, role, prior, "retired", "voluntary-retire")
+            mark_admission(root, role, prior, "retired", "voluntary-retire", role_retired=True)
             return current
         if prior.get("controlled_pilot") is True:
             raise CoordinationError("NON_PILOT_REQUIRED")
         if prior["state"] == "active":
             empty(prior)
             current = protocol("role transition", {
-                "snapshot": current, "state": "draining", "voluntary_retirement": True,
+                "snapshot": current, "state": "draining", "voluntary_retirement": True, "caller_owner": owner,
             }, cfg=cfg, _retirement_proof=True)
         # Re-read the broker after the drain, including on retries and lost acknowledgements.
         current = protocol("role get", {"role_id": role}, cfg=cfg)
@@ -638,13 +680,13 @@ def voluntary_retire(request, *, cfg=None, native_call=native, protocol=call):
         mark_admission(root, role, record, "draining", "voluntary-retire")
         empty(record)
         retired = protocol("role retire", {
-            "snapshot": current, "priorOwner": owner, "priorEpoch": record["ownership_epoch"],
+            "snapshot": current, "priorOwner": owner, "priorEpoch": record["ownership_epoch"], "caller_owner": owner,
             "retirement_evidence": {
                 "kind": "voluntary", "prior_owner": owner, "prior_epoch": record["ownership_epoch"],
                 "prior_revision": current["revision"], "operations_reconciled": True,
             },
         }, cfg=cfg, _retirement_proof=True)
-        mark_admission(root, role, record, "retired", "voluntary-retire")
+        mark_admission(root, role, record, "retired", "voluntary-retire", role_retired=True)
         return retired
 
 
@@ -772,7 +814,7 @@ def recover(request, *, cfg=None, native_call=native, inspect=process_identity, 
             raise CoordinationError("REMOTE_RESOURCE_ADAPTER_REQUIRED")
 
         def finish_recover(res_role, wake_list):
-            mark_admission(root, role, prior, "retired", attempt)
+            mark_admission(root, role, prior, "retired", attempt, role_retired=intent["retire"])
             if intent["retire"]:
                 out = {"status": "retired", "role": res_role, "wake_reconciled": wake_list}
             else:

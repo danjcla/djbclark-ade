@@ -381,10 +381,17 @@ def _coordinated_agent_reason(agent, cfg):
     with _archive_db(state / "coord.sqlite") as db:
         if db.execute("PRAGMA user_version").fetchone() != (1,):
             raise ValueError("coordination receipt schema unknown")
-        if any(db.execute(
-            "SELECT 1 FROM outbox WHERE role=? AND (stage IS NULL OR stage!='broker-accepted') LIMIT 1", (role,)
-        ).fetchone() for role in roles):
-            return "NATS local-buffered outbox"
+        for outbox_role, intent_raw in db.execute(
+            "SELECT role, intent FROM outbox WHERE stage IS NULL OR stage != 'broker-accepted'"
+        ):
+            if outbox_role in roles:
+                return "NATS local-buffered outbox"
+            intent_obj = json.loads(intent_raw)
+            if not isinstance(intent_obj, dict):
+                raise ValueError("invalid outbox intent")
+            payload = intent_obj.get("payload")
+            if isinstance(payload, dict) and payload.get("sender") == agent:
+                return "NATS local-buffered outbox"
         if assignment is None:
             if voluntary_owner:
                 return None

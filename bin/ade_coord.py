@@ -464,7 +464,7 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
     allowed = {
         "role get", "role create", "role transition", "role transfer", "role recover-transfer", "role retire",
         "role enroll", "role update-policy", "role assign-worker", "role bind-resources",
-        "alias get", "alias bind", "assignment get", "assignment bind", "claim get", "claim bind",
+        "alias get", "alias bind", "assignment get", "assignment bind", "assignment unresolved", "receipt status", "claim get", "claim bind",
         "report publish", "report buffer", "report flush", "report status",
         "inbox list", "inbox read", "inbox dispose", "inbox intake", "inbox pull", "inbox ack",
         "outbox status", "outbox reconcile",
