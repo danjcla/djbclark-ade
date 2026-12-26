@@ -234,6 +234,11 @@ _MUST_BE_AMBIGUOUS_CODES: frozenset[str] = frozenset({
 })
 
 _DARWIN_ROOT_SYMLINKS = frozenset({"tmp", "var", "etc"})
+_UNSUPPORTED_FSYNC_ERRNOS = frozenset({
+    errno.EINVAL,
+    errno.ENOTSUP,
+    getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+})
 
 
 class JournalCapacityError(RuntimeError):
@@ -524,6 +529,7 @@ def _open_trusted_dir_chain(
         for idx, part in enumerate(parts):
             cur_path = f"{cur_path}/{part}"
             require_owner = idx >= strict_start
+            created_new = False
             try:
                 nxt_fd = os.open(part, dflags, dir_fd=cur_fd)
             except FileNotFoundError:
@@ -533,6 +539,7 @@ def _open_trusted_dir_chain(
                     os.mkdir(part, 0o700, dir_fd=cur_fd)
                 except FileExistsError:
                     pass
+                created_new = True
                 nxt_fd = os.open(part, dflags, dir_fd=cur_fd)
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
@@ -541,6 +548,8 @@ def _open_trusted_dir_chain(
 
             try:
                 _verify_component_dir_fd(nxt_fd, cur_path, require_owner=require_owner)
+                if created_new and _fsync_dirfd(cur_fd) is not None:
+                    raise PreDispatchDurabilityError("pre_dispatch_durability_failed")
             except BaseException:
                 os.close(nxt_fd)
                 raise
@@ -712,14 +721,49 @@ def _load_json_from_dirfd(dirfd: int, filename: str, max_bytes: int = MAX_MARKER
 
 
 def _fsync_dirfd(dirfd: int) -> str | None:
-    """Sync directory FD after os.replace; benign unsupported-fs errnos return None, unexpected errors return 'dir_fsync_failed'."""
+    """Strict directory fsync: ONLY EINVAL/ENOTSUP/EOPNOTSUPP (unsupported fs) return None; EIO/EBADF/EROFS return 'dir_fsync_failed'."""
     try:
         os.fsync(dirfd)
         return None
     except OSError as exc:
-        if exc.errno in (errno.EINVAL, errno.ENOTSUP, errno.EROFS, errno.EBADF):
+        if exc.errno in _UNSUPPORTED_FSYNC_ERRNOS:
             return None
         return "dir_fsync_failed"
+
+
+def _fsync_file_fd(fd: int) -> str | None:
+    """Strict file fsync: ONLY EINVAL/ENOTSUP/EOPNOTSUPP return None; EIO/EBADF/EROFS return 'dir_fsync_failed'."""
+    try:
+        os.fsync(fd)
+        return None
+    except OSError as exc:
+        if exc.errno in _UNSUPPORTED_FSYNC_ERRNOS:
+            return None
+        return "dir_fsync_failed"
+
+
+def _confirm_state_durability_locked(dirfd: int, window_key: str) -> str | None:
+    """Strictly confirm durability of existing <window-key>.state.json and its parent dirfd under .exec lock."""
+    state_name = _state_filename(window_key)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(state_name, flags, dir_fd=dirfd)
+    except OSError:
+        return "dir_fsync_failed"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or (st.st_mode & 0o022):
+            return "dir_fsync_failed"
+        if _fsync_file_fd(fd) is not None:
+            return "dir_fsync_failed"
+    finally:
+        os.close(fd)
+    return _fsync_dirfd(dirfd)
 
 
 def _encode_bounded_state_json(payload: dict[str, Any], max_bytes: int = MAX_MARKER_BYTES) -> bytes:
@@ -1839,11 +1883,66 @@ def _journal_remove_attempt(
         _atomic_write_json_in_dir(dirfd, _journal_filename(window_key), payload)
 
 
-def _journal_clear_all(dirfd: int, window_key: str) -> None:
-    """Clear the entire unresolved journal (ONLY called after verified matching-digest succeeded commit)."""
-    with contextlib.suppress(OSError):
+def _journal_clear_all(dirfd: int, window_key: str) -> str | None:
+    """Unlink unresolved journal and strictly sync dirfd; returns 'dir_fsync_failed' if post-unlink sync fails."""
+    try:
         os.unlink(_journal_filename(window_key), dir_fd=dirfd)
-        _fsync_dirfd(dirfd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return "dir_fsync_failed"
+    return _fsync_dirfd(dirfd)
+
+
+def _read_local_window_snapshot(
+    dirfd: int,
+    *,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    now_ts: float,
+    valid_non_excluded_hosts: set[str],
+) -> tuple[str | None, dict[str, Any] | None, str | None, dict[str, Any] | None, str | None, dict[str, Any] | None]:
+    """Unified journal-aware local readback classifier shared by precheck, initiator-lock contention, and --dry-run.
+
+    Returns (state_kind, state_rec, journal_kind, journal_rec, effective_kind, effective_rec) where
+    effective_kind enforces:
+      corrupt_journal > corrupt_state > config_conflict >
+      succeeded (clean window, or verified matching-digest with journal -> 'succeeded_with_journal') >
+      running > ambiguous > unresolved_journal (including legacy_v1 + live journal!) > None.
+    """
+    k, rec = _read_state_from_dirfd(
+        dirfd, job=job, window_key=window_key, command_digest=command_digest,
+        now_ts=now_ts, valid_non_excluded_hosts=valid_non_excluded_hosts,
+    )
+    jk, jrec = _read_journal_from_dirfd(
+        dirfd, job=job, window_key=window_key, command_digest=command_digest,
+        now_ts=now_ts, valid_non_excluded_hosts=valid_non_excluded_hosts,
+    )
+    if jk == "corrupt_journal":
+        return k, rec, jk, jrec, "corrupt_journal", jrec
+    if k == "corrupt_state":
+        return k, rec, jk, jrec, "corrupt_state", rec
+    if k == "config_conflict" and rec is not None:
+        return k, rec, jk, jrec, "config_conflict", rec
+    if jk == "config_conflict" and jrec is not None:
+        return k, rec, jk, jrec, "config_conflict", jrec
+    has_live_journal = jk == "dispatched" and jrec is not None
+    if k == "succeeded" and rec is not None:
+        if rec.get("legacy_v1") is True:
+            if has_live_journal:
+                return k, rec, jk, jrec, "unresolved_journal", jrec
+            return k, rec, jk, jrec, "succeeded", rec
+        if has_live_journal:
+            return k, rec, jk, jrec, "succeeded_with_journal", rec
+        return k, rec, jk, jrec, "succeeded", rec
+    if k == "running" and rec is not None:
+        return k, rec, jk, jrec, "running", rec
+    if k == "ambiguous" and rec is not None:
+        return k, rec, jk, jrec, "ambiguous", rec
+    if has_live_journal:
+        return k, rec, jk, jrec, "unresolved_journal", jrec
+    return k, rec, jk, jrec, None, None
 
 
 def read_local_state(
@@ -1901,6 +2000,7 @@ def _publish_state_monotonic_locked(
     valid_non_excluded_hosts: set[str],
     allow_overlap_on_ambiguous: bool = False,
     enrich_same_attempt: bool = False,
+    confirm_existing_durability: bool = False,
 ) -> tuple[str, dict[str, Any] | None, str | None]:
     """Single monotonic publication protocol for <window-key>.state.json under .exec.<window-key>.lock.
 
@@ -1950,6 +2050,9 @@ def _publish_state_monotonic_locked(
             ):
                 dur_warn = _atomic_write_json_in_dir(dirfd, _state_filename(window_key), clean_new)
                 return "ok", clean_new, dur_warn
+            if confirm_existing_durability and cur_rec.get("legacy_v1") is not True:
+                dur_warn = _confirm_state_durability_locked(dirfd, window_key)
+                return "already_succeeded", cur_rec, dur_warn
             return "already_succeeded", cur_rec, None
         if cur_kind == "running" and cur_rec is not None:
             if cur_rec.get("attempt_id") != clean_new.get("attempt_id"):
@@ -2007,6 +2110,9 @@ _REMOTE_TRUST_HELPERS = (
     "uid = os.geteuid()\n"
     "dflags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)\n"
     "fflags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)\n"
+    "UNSUP_FSYNC = (errno.EINVAL, errno.ENOTSUP, getattr(errno, 'EOPNOTSUPP', errno.ENOTSUP))\n"
+    "class PreDurErr(OSError):\n"
+    "    pass\n"
     "def norm_darwin(p):\n"
     "    parts = [x for x in p.split('/') if x and x != '.']\n"
     "    if parts and parts[0] in ('tmp', 'var', 'etc'):\n"
@@ -2036,6 +2142,7 @@ _REMOTE_TRUST_HELPERS = (
     "    try:\n"
     "        for idx, part in enumerate(parts):\n"
     "            req_owner = idx >= strict_start\n"
+    "            created_new = False\n"
     "            try:\n"
     "                nxt = os.open(part, dflags, dir_fd=cur)\n"
     "            except FileNotFoundError:\n"
@@ -2045,6 +2152,7 @@ _REMOTE_TRUST_HELPERS = (
     "                    os.mkdir(part, 0o700, dir_fd=cur)\n"
     "                except FileExistsError:\n"
     "                    pass\n"
+    "                created_new = True\n"
     "                nxt = os.open(part, dflags, dir_fd=cur)\n"
     "            st = os.fstat(nxt)\n"
     "            if not stat.S_ISDIR(st.st_mode):\n"
@@ -2061,6 +2169,12 @@ _REMOTE_TRUST_HELPERS = (
     "                        os.close(nxt); raise PermissionError(part)\n"
     "                else:\n"
     "                    os.close(nxt); raise PermissionError(part)\n"
+    "            if created_new:\n"
+    "                try:\n"
+    "                    os.fsync(cur)\n"
+    "                except OSError as exc:\n"
+    "                    if exc.errno not in UNSUP_FSYNC:\n"
+    "                        os.close(nxt); raise PreDurErr('pre_dispatch_durability_failed')\n"
     "            os.close(cur)\n"
     "            cur = nxt\n"
     "        return cur\n"
@@ -2144,7 +2258,7 @@ _REMOTE_TRUST_HELPERS = (
     "        os.fsync(dfd)\n"
     "        return None\n"
     "    except OSError as exc:\n"
-    "        if exc.errno in (errno.EINVAL, errno.ENOTSUP, errno.EROFS, errno.EBADF):\n"
+    "        if exc.errno in UNSUP_FSYNC:\n"
     "            return None\n"
     "        return 'dir_fsync_failed'\n"
 )
@@ -2376,17 +2490,21 @@ def check_peer_state(
     now_ts: float,
     valid_non_excluded_hosts: set[str],
     allow_overlap_on_ambiguous: bool = False,
+    allow_legacy: bool = True,
     ssh_timeout_s: int = 4,
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Scan ALL reachable non-excluded peers; never mask config_conflict behind an earlier succeeded peer.
+    """Scan ALL reachable non-excluded peers without masking conflicts, inaccessible/corrupt, or live state behind legacy_v1.
 
-    Priority: config_conflict > succeeded > corrupt_state > ambiguous (unless overridden) > running.
+    Strict precedence:
+      config_conflict > inaccessible/corrupt_state > digest-verified succeeded >
+      ambiguous (unless overridden) > running > legacy_v1 succeeded (ONLY if allow_legacy is True).
     """
     conflict_rec: dict[str, Any] | None = None
-    succeeded_rec: dict[str, Any] | None = None
     corrupt_rec: dict[str, Any] | None = None
+    verified_succeeded_rec: dict[str, Any] | None = None
     ambiguous_rec: dict[str, Any] | None = None
     running_rec: dict[str, Any] | None = None
+    legacy_succeeded_rec: dict[str, Any] | None = None
 
     for h in sorted(hosts.keys()):
         if h == local_host:
@@ -2449,12 +2567,14 @@ def check_peer_state(
 
         if kind == "config_conflict" and rec is not None and conflict_rec is None:
             conflict_rec = rec
-        elif kind == "succeeded" and rec is not None:
-            # Prefer a strict-digest succeeded record over a legacy_v1 one if multiple peers respond
-            if succeeded_rec is None or (succeeded_rec.get("legacy_v1") is True and rec.get("legacy_v1") is not True):
-                succeeded_rec = rec
         elif kind == "corrupt_state" and rec is not None and corrupt_rec is None:
             corrupt_rec = rec
+        elif kind == "succeeded" and rec is not None:
+            if rec.get("legacy_v1") is True:
+                if allow_legacy and legacy_succeeded_rec is None:
+                    legacy_succeeded_rec = rec
+            elif verified_succeeded_rec is None:
+                verified_succeeded_rec = rec
         elif kind == "ambiguous" and rec is not None and not allow_overlap_on_ambiguous and ambiguous_rec is None:
             ambiguous_rec = rec
         elif kind == "running" and rec is not None and running_rec is None:
@@ -2462,14 +2582,16 @@ def check_peer_state(
 
     if conflict_rec is not None:
         return "config_conflict", conflict_rec
-    if succeeded_rec is not None:
-        return "succeeded", succeeded_rec
     if corrupt_rec is not None:
         return "corrupt_state", corrupt_rec
+    if verified_succeeded_rec is not None:
+        return "succeeded", verified_succeeded_rec
     if ambiguous_rec is not None:
         return "ambiguous", ambiguous_rec
     if running_rec is not None:
         return "running", running_rec
+    if allow_legacy and legacy_succeeded_rec is not None:
+        return "succeeded", legacy_succeeded_rec
     return None, None
 
 
@@ -3304,6 +3426,8 @@ def _build_remote_exec_wrapper_script(
         "    return aid, st\n"
         "try:\n"
         "    dfd = open_job_dir(cfg['state_dir'], cfg['job'], create=True)\n"
+        "except PreDurErr:\n"
+        "    emit({'status': 'pre_dispatch_durability_failed', 'reason_code': 'pre_dispatch_durability_failed'}); sys.exit(0)\n"
         "except BaseException:\n"
         "    emit({'status': 'wrapper_error', 'reason_code': 'remote_wrapper_error'}); sys.exit(0)\n"
         "lfd = -1; locked = False\n"
@@ -3666,7 +3790,17 @@ def execute_on_host(
 
         with contextlib.ExitStack() as stack:
             if local_dirfd is None:
-                dfd = stack.enter_context(_open_trusted_job_dir(state_dir, job, create=True))
+                try:
+                    dfd = stack.enter_context(_open_trusted_job_dir(state_dir, job, create=True))
+                except PreDispatchDurabilityError:
+                    return {
+                        "host": host, "attempt_id": attempt_id, "ok": False,
+                        "short_circuit": "pre_dispatch_durability_failed", "ambiguous": True,
+                        "rc": None, "reason_code": "pre_dispatch_durability_failed",
+                        "reason": "pre_dispatch_durability_failed",
+                        "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
+                        "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
+                    }
                 assert dfd is not None
             else:
                 dfd = local_dirfd
@@ -4346,84 +4480,122 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.dry_run:
-        kind, rec = read_local_state(
-            state_dir, args.job, window_key,
-            command_digest=command_digest, now_ts=now_ts,
-            valid_non_excluded_hosts=valid_non_excluded,
-        )
-        if kind == "config_conflict":
+        eff_kind: str | None = None
+        eff_rec: dict[str, Any] | None = None
+        jrec_dry: dict[str, Any] | None = None
+        with _open_trusted_job_dir(state_dir, args.job, create=False) as dry_fd:
+            if dry_fd is not None:
+                _, _, _, jrec_dry, eff_kind, eff_rec = _read_local_window_snapshot(
+                    dry_fd, job=args.job, window_key=window_key,
+                    command_digest=command_digest, now_ts=now_ts,
+                    valid_non_excluded_hosts=valid_non_excluded,
+                )
+        if eff_kind == "config_conflict":
             _emit({
                 "schema_version": SCHEMA_VERSION, "job": args.job, "mode": args.mode,
                 "window_key": window_key, "command_digest": command_digest,
-                "status": "config_conflict", "conflict": rec, "local_host": local_host,
+                "status": "config_conflict", "conflict": eff_rec, "local_host": local_host,
                 "candidates": candidates, "skipped": skipped, "attempts": [],
             }, args.json)
             return 2
-        if kind == "corrupt_state" or (kind == "ambiguous" and not args.allow_overlap_on_ambiguous):
+        if eff_kind in ("corrupt_state", "corrupt_journal"):
             _emit({
                 "schema_version": SCHEMA_VERSION, "job": args.job, "mode": args.mode,
                 "window_key": window_key, "command_digest": command_digest,
-                "status": "ambiguous_fail_closed", "state_record": rec, "local_host": local_host,
+                "status": "ambiguous_fail_closed", "state_record": eff_rec, "local_host": local_host,
                 "candidates": candidates, "skipped": skipped, "attempts": [],
             }, args.json)
             return 1
-        status = "already_succeeded" if kind == "succeeded" else ("in_progress" if kind == "running" else "dry_run")
+        if eff_kind == "ambiguous" and not args.allow_overlap_on_ambiguous:
+            _emit({
+                "schema_version": SCHEMA_VERSION, "job": args.job, "mode": args.mode,
+                "window_key": window_key, "command_digest": command_digest,
+                "status": "ambiguous_fail_closed", "state_record": eff_rec, "local_host": local_host,
+                "candidates": candidates, "skipped": skipped, "attempts": [],
+            }, args.json)
+            return 1
+        if eff_kind in ("unresolved_journal", "succeeded_with_journal") and not args.allow_overlap_on_ambiguous:
+            _emit({
+                "schema_version": SCHEMA_VERSION, "job": args.job, "mode": args.mode,
+                "window_key": window_key, "command_digest": command_digest,
+                "status": "unresolved_journal", "state_record": eff_rec if eff_kind == "succeeded_with_journal" else None,
+                "journal": jrec_dry, "local_host": local_host,
+                "candidates": candidates, "skipped": skipped, "attempts": [],
+            }, args.json)
+            return 1
+        status = "already_succeeded" if eff_kind == "succeeded" else ("in_progress" if eff_kind == "running" else "dry_run")
         result = {
             "schema_version": SCHEMA_VERSION, "job": args.job, "mode": args.mode,
             "window_key": window_key, "command_digest": command_digest,
-            "status": status, "host": rec.get("executor_host") if (kind == "succeeded" and rec) else None,
+            "status": status, "host": eff_rec.get("executor_host") if (eff_kind == "succeeded" and eff_rec) else None,
             "local_host": local_host, "candidates": candidates, "skipped": skipped, "attempts": [],
         }
-        if kind == "running" and rec is not None:
-            result["state_record"] = rec
+        if eff_kind == "running" and eff_rec is not None:
+            result["state_record"] = eff_rec
+        if jrec_dry is not None:
+            result["journal"] = jrec_dry
         _emit(result, args.json)
-        if kind == "running":
+        if eff_kind == "running":
             return 4
-        return 0 if (kind == "succeeded" or candidates) else 3
+        return 0 if (eff_kind == "succeeded" or candidates) else 3
 
     try:
         with _open_trusted_job_dir(state_dir, args.job, create=True) as _check_fd:
             assert _check_fd is not None
+    except PreDispatchDurabilityError:
+        _emit({
+            "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+            "command_digest": command_digest, "status": "pre_dispatch_durability_failed",
+            "host": local_host, "reason_code": "pre_dispatch_durability_failed",
+            "candidates": candidates, "skipped": skipped, "attempts": [],
+        }, args.json)
+        return 1
     except (OSError, PermissionError, ValueError) as exc:
         print(f"ade-fleet-schedule-run: unsafe state directory {state_dir}: {exc}", file=sys.stderr)
         return 2
 
-    with _initiator_lock(state_dir, args.job, window_key) as (got_lock, job_dirfd):
+    try:
+        init_cm = _initiator_lock(state_dir, args.job, window_key)
+        got_lock, job_dirfd = init_cm.__enter__()
+    except PreDispatchDurabilityError:
+        _emit({
+            "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+            "command_digest": command_digest, "status": "pre_dispatch_durability_failed",
+            "host": local_host, "reason_code": "pre_dispatch_durability_failed",
+            "candidates": candidates, "skipped": skipped, "attempts": [],
+        }, args.json)
+        return 1
+
+    try:
         if not got_lock:
-            now_lock = time.time()
-            k, rec = _read_state_from_dirfd(
+            _, _, _, _, eff_l, eff_l_rec = _read_local_window_snapshot(
                 job_dirfd, job=args.job, window_key=window_key,
-                command_digest=command_digest, now_ts=now_lock,
+                command_digest=command_digest, now_ts=time.time(),
                 valid_non_excluded_hosts=valid_non_excluded,
             )
-            jk_l, jrec_l = _read_journal_from_dirfd(
-                job_dirfd, job=args.job, window_key=window_key,
-                command_digest=command_digest, now_ts=now_lock,
-                valid_non_excluded_hosts=valid_non_excluded,
-            )
-            has_unres_l = jk_l == "dispatched" and jrec_l is not None
-            if k == "config_conflict" and rec is not None:
-                _emit({
-                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
-                    "command_digest": command_digest, "status": "config_conflict", "conflict": rec,
-                    "candidates": candidates, "skipped": skipped, "attempts": [],
-                }, args.json)
-                return 2
-            if jk_l == "config_conflict" and jrec_l is not None:
-                _emit({
-                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
-                    "command_digest": command_digest, "status": "config_conflict", "conflict": jrec_l,
-                    "candidates": candidates, "skipped": skipped, "attempts": [],
-                }, args.json)
-                return 2
-            if k == "succeeded" and rec is not None and not (has_unres_l and rec.get("legacy_v1") is True):
-                _emit({**rec, "status": "already_succeeded", "candidates": candidates, "skipped": skipped}, args.json)
-                return 0
-            if k == "corrupt_state" or jk_l == "corrupt_journal" or (k == "ambiguous" and rec is not None and not args.allow_overlap_on_ambiguous):
+            if eff_l in ("corrupt_journal", "corrupt_state"):
                 _emit({
                     "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
                     "command_digest": command_digest, "status": "ambiguous_fail_closed",
-                    "state_record": rec if k in ("corrupt_state", "ambiguous") else jrec_l,
+                    "state_record": eff_l_rec,
+                    "candidates": candidates, "skipped": skipped, "attempts": [],
+                }, args.json)
+                return 1
+            if eff_l == "config_conflict" and eff_l_rec is not None:
+                _emit({
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "config_conflict", "conflict": eff_l_rec,
+                    "candidates": candidates, "skipped": skipped, "attempts": [],
+                }, args.json)
+                return 2
+            if eff_l == "succeeded" and eff_l_rec is not None:
+                _emit({**eff_l_rec, "status": "already_succeeded", "candidates": candidates, "skipped": skipped}, args.json)
+                return 0
+            if eff_l == "ambiguous" and eff_l_rec is not None and not args.allow_overlap_on_ambiguous:
+                _emit({
+                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                    "command_digest": command_digest, "status": "ambiguous_fail_closed",
+                    "state_record": eff_l_rec,
                     "candidates": candidates, "skipped": skipped, "attempts": [],
                 }, args.json)
                 return 1
@@ -4459,6 +4631,7 @@ def main(argv: list[str] | None = None) -> int:
                 job_dirfd, job=args.job, window_key=window_key,
                 command_digest=command_digest, new_record=rec,
                 valid_non_excluded_hosts=valid_non_excluded,
+                confirm_existing_durability=was_unresolved,
             )
             if pub_out == "config_conflict":
                 return 2, {
@@ -4496,8 +4669,17 @@ def main(argv: list[str] | None = None) -> int:
                     "durability_warning": pub_dw,
                     "candidates": candidates, "skipped": skipped, **extra_att,
                 }
+            clr_dw: str | None = None
             if rec.get("legacy_v1") is not True:
-                _journal_clear_all(job_dirfd, window_key)
+                clr_dw = _journal_clear_all(job_dirfd, window_key)
+            if clr_dw is not None:
+                st_warn = "peer_succeeded_durability_warning" if was_unresolved else clean_status
+                return 0, {
+                    **final_rec, "status": st_warn,
+                    "local_cache_status": "ok_durability_warning",
+                    "durability_warning": clr_dw,
+                    "candidates": candidates, "skipped": skipped, **extra_att,
+                }
             st_ok = "reconciled_succeeded" if was_unresolved else clean_status
             return 0, {
                 **final_rec, "status": st_ok, "local_cache_status": "ok",
@@ -4506,57 +4688,83 @@ def main(argv: list[str] | None = None) -> int:
 
         def _precheck_state() -> tuple[int, dict[str, Any]] | None:
             check_now = time.time()
-            k, rec = _read_state_from_dirfd(
-                job_dirfd, job=args.job, window_key=window_key,
-                command_digest=command_digest, now_ts=check_now,
-                valid_non_excluded_hosts=valid_non_excluded,
-            )
-            jk, jrec = _read_journal_from_dirfd(
+            k, rec, jk, jrec, eff, eff_rec = _read_local_window_snapshot(
                 job_dirfd, job=args.job, window_key=window_key,
                 command_digest=command_digest, now_ts=check_now,
                 valid_non_excluded_hosts=valid_non_excluded,
             )
 
-            # Corrupt local state or journal ALWAYS fails closed
-            if k == "corrupt_state":
+            if eff in ("corrupt_journal", "corrupt_state"):
                 return 1, {
                     "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
                     "command_digest": command_digest, "status": "ambiguous_fail_closed",
-                    "state_record": rec, "candidates": candidates, "skipped": skipped,
+                    "state_record": eff_rec, "candidates": candidates, "skipped": skipped,
                 }
-            if jk == "corrupt_journal":
-                return 1, {
-                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
-                    "command_digest": command_digest, "status": "ambiguous_fail_closed",
-                    "state_record": jrec, "candidates": candidates, "skipped": skipped,
-                }
-            if k == "config_conflict" and rec is not None:
+            if eff == "config_conflict" and eff_rec is not None:
                 return 2, {
                     "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
-                    "command_digest": command_digest, "status": "config_conflict", "conflict": rec,
+                    "command_digest": command_digest, "status": "config_conflict", "conflict": eff_rec,
                     "candidates": candidates, "skipped": skipped,
                 }
-            if jk == "config_conflict" and jrec is not None:
-                return 2, {
-                    "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
-                    "command_digest": command_digest, "status": "config_conflict", "conflict": jrec,
-                    "candidates": candidates, "skipped": skipped,
-                }
-            has_live_journal = jk == "dispatched" and jrec is not None
-            if k == "succeeded" and rec is not None:
-                # Check unresolved journal BEFORE taking any legacy_v1 fast-path!
-                if _can_accept_succeeded_record(rec, has_unresolved_evidence=has_live_journal):
-                    if has_live_journal:
-                        _journal_clear_all(job_dirfd, window_key)
-                    return 0, {**rec, "status": "already_succeeded", "candidates": candidates, "skipped": skipped}
-            if k == "running" and rec is not None:
+            if eff == "succeeded" and eff_rec is not None:
+                return 0, {**eff_rec, "status": "already_succeeded", "candidates": candidates, "skipped": skipped}
+            if eff == "succeeded_with_journal" and eff_rec is not None:
+                # Re-confirm strict durability of pre-existing succeeded state UNDER .exec lock before clearing journal!
+                with _lock_in_dirfd(job_dirfd, _exec_lock_filename(window_key)) as got_exec:
+                    if not got_exec:
+                        return 0, {
+                            **eff_rec, "status": "peer_succeeded_local_cache_busy",
+                            "local_cache_status": "skipped_busy",
+                            "candidates": candidates, "skipped": skipped,
+                        }
+                    ck, crec = _read_state_from_dirfd(
+                        job_dirfd, job=args.job, window_key=window_key,
+                        command_digest=command_digest, now_ts=time.time(),
+                        valid_non_excluded_hosts=valid_non_excluded,
+                    )
+                    if ck == "config_conflict":
+                        return 2, {
+                            "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                            "command_digest": command_digest, "status": "config_conflict", "conflict": crec,
+                            "candidates": candidates, "skipped": skipped,
+                        }
+                    if ck != "succeeded" or not isinstance(crec, dict) or crec.get("legacy_v1") is True or crec.get("command_digest") != command_digest:
+                        return 1, {
+                            "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
+                            "command_digest": command_digest, "status": "local_cache_corrupt",
+                            "local_cache_status": "corrupt", "state_record": crec,
+                            "candidates": candidates, "skipped": skipped,
+                        }
+                    dur_warn = _confirm_state_durability_locked(job_dirfd, window_key)
+                    if dur_warn is not None:
+                        # Keep BOTH visible succeeded AND .journal.json intact; NEVER clear journal or report clean already_succeeded!
+                        return 0, {
+                            **crec, "status": "local_succeeded_durability_warning",
+                            "local_cache_status": "ok_durability_warning",
+                            "durability_warning": dur_warn,
+                            "candidates": candidates, "skipped": skipped,
+                        }
+                    clr_dw = _journal_clear_all(job_dirfd, window_key)
+                    if clr_dw is not None:
+                        return 0, {
+                            **crec, "status": "local_succeeded_durability_warning",
+                            "local_cache_status": "ok_durability_warning",
+                            "durability_warning": clr_dw,
+                            "candidates": candidates, "skipped": skipped,
+                        }
+                    return 0, {
+                        **crec, "status": "reconciled_succeeded", "local_cache_status": "ok",
+                        "candidates": candidates, "skipped": skipped,
+                    }
+            if eff == "running" and eff_rec is not None:
                 return 4, {
                     "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
                     "command_digest": command_digest, "status": "in_progress",
-                    "host": rec.get("executor_host"), "state_record": rec,
+                    "host": eff_rec.get("executor_host"), "state_record": eff_rec,
                     "candidates": candidates, "skipped": skipped,
                 }
 
+            has_live_journal = jk == "dispatched" and jrec is not None
             local_unresolved = (k == "ambiguous" and rec is not None) or has_live_journal
 
             pk, prec = check_peer_state(
@@ -4569,6 +4777,7 @@ def main(argv: list[str] | None = None) -> int:
                 now_ts=check_now,
                 valid_non_excluded_hosts=valid_non_excluded,
                 allow_overlap_on_ambiguous=args.allow_overlap_on_ambiguous,
+                allow_legacy=not local_unresolved,
                 ssh_timeout_s=args.ssh_timeout,
             )
             if pk == "config_conflict" and prec is not None:
@@ -4791,6 +5000,7 @@ def main(argv: list[str] | None = None) -> int:
                         command_digest=command_digest, new_record=state_rec,
                         valid_non_excluded_hosts=valid_non_excluded,
                         enrich_same_attempt=(host == local_host),
+                        confirm_existing_durability=True,
                     )
                     if pub_dw:
                         dur_warn = pub_dw
@@ -4819,7 +5029,10 @@ def main(argv: list[str] | None = None) -> int:
                             local_cache_status = "ok_durability_warning"
                             # Preserve remote journal honesty if local cache dir fsync warned
                         else:
-                            _journal_clear_all(job_dirfd, window_key)
+                            clr_dw = _journal_clear_all(job_dirfd, window_key)
+                            if clr_dw is not None:
+                                dur_warn = clr_dw
+                                local_cache_status = "ok_durability_warning"
                     else:
                         _emit({
                             "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
@@ -4923,6 +5136,8 @@ def main(argv: list[str] | None = None) -> int:
             "candidates": candidates, "skipped": skipped, "attempts": attempts,
         }, args.json)
         return 1
+    finally:
+        init_cm.__exit__(None, None, None)
 
 
 if __name__ == "__main__":

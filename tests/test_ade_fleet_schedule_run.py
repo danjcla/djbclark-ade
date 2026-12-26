@@ -619,6 +619,13 @@ def test_post_rename_dir_fsync_error_preserves_visible_succeeded(tmp_path: Path,
     bf, lb = _write_beacons(tmp_path, {})
     monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
 
+    # Pre-create the job directory so this test specifically exercises post-rename succeeded dir fsync (not ancestor mkdir fsync)
+    fdir = state / "fsync-job"
+    fdir.mkdir(parents=True, mode=0o700)
+    for anc in (state.parent.parent.parent, state.parent.parent, state.parent, state, fdir):
+        if anc.exists():
+            os.chmod(anc, 0o700)
+
     real_fsync = os.fsync
     dir_fsync_calls = {"n": 0}
 
@@ -1789,3 +1796,351 @@ def test_r6_legacy_journal_blocks_local_and_wrapper_and_reconciliation_cache_rac
     assert out_e["durability_warning"] == "dir_fsync_failed"
     assert jp_c.exists()
     monkeypatch.setattr(mod, "_publish_state_monotonic_locked", orig_pub)
+
+
+# --- 13. Round 7 regressions (HIGH II.1, HIGH II.2, MEDIUM II.3, MEDIUM II.4) ---
+
+
+def test_r7_ancestor_dir_fsync_and_strict_ebadf_erofs_pre_dispatch_gate(tmp_path: Path, monkeypatch, capsys):
+    """Newly created ancestor dir fsync EIO aborts BEFORE SSH/child; EBADF and EROFS fail closed pre-dispatch."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=False, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+
+    real_fsync = os.fsync
+    ran: list[list[str]] = []
+
+    def track_sub(argv, **kw):
+        if _is_reader_cmd(argv):
+            return _empty_reader()
+        ran.append(argv)
+        return _bproc(0, b"ok")
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", track_sub)
+
+    # 1. Brand-new nested state/job hierarchy with EIO on ancestor parent_fd fsync -> pre_dispatch_durability_failed, zero SSH/child!
+    nested_state = Path(os.environ["HOME"]) / "nested-root" / "sub-a" / "fleet-state"
+
+    def fail_first_dir_fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "ancestor parent dir fsync EIO")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(mod.os, "fsync", fail_first_dir_fsync)
+    rc_anc = mod.main([
+        "--job", "brand-new-job", "--window-key", "2026-12-26", "--hosts", "vps-hub",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(nested_state), "--no-notify", "--json", "--", "work",
+    ])
+    assert rc_anc == 1 and ran == []
+    assert json.loads(capsys.readouterr().out)["status"] == "pre_dispatch_durability_failed"
+
+    # 2. Brand-new nested hierarchy inside REAL remote wrapper with ancestor dir fsync EIO -> pre_dispatch_durability_failed, zero child!
+    w_nested = tmp_path / "wrap-new-root" / "sub-b"
+    marker_w = tmp_path / "wrap-anc-child.txt"
+    wcfg = {
+        "state_dir": str(w_nested), "job": "new-wrap-job", "window_key": "2026-12-26", "is_daily": True,
+        "command_digest": "e" * 64, "attempt_id": "att-wanc-1", "initiator_host": "mac",
+        "target_host": "vps-hub", "mode": "exec", "allow_exit": [0],
+        "allow_overlap_on_ambiguous": False, "valid_non_excluded_hosts": ["vps-hub", "mac"],
+        "argv": [sys.executable, "-c", f"open({str(marker_w)!r}, 'w').write('ran')"],
+        "exec_path_list": ["/usr/bin"], "timeout_s": 5, "grace_s": 1, "claim_ttl_s": 120,
+        "max_capture_bytes": 65536, "max_marker_bytes": 65536,
+        "state_name": "2026-12-26.state.json", "legacy_done_name": "2026-12-26.done.json",
+        "lock_name": ".exec.2026-12-26.lock",
+    }
+    wscript = mod._build_remote_exec_wrapper_script(wcfg)
+    inject_anc = (
+        "import os as _os, stat as _st, errno as _er\n"
+        "_orig_fsync = _os.fsync\n"
+        "def _fail_dir(fd):\n"
+        "    if _st.S_ISDIR(_os.fstat(fd).st_mode): raise OSError(_er.EIO, 'anc eio')\n"
+        "    return _orig_fsync(fd)\n"
+        "_os.fsync = _fail_dir\n"
+    )
+    pw = subprocess.run([sys.executable, "-c", inject_anc + wscript], capture_output=True, timeout=15)
+    assert pw.returncode == 0
+    sw = mod._parse_and_validate_wrapper_sentinel(pw.stdout, expected_attempt_id="att-wanc-1")
+    assert sw is not None and sw["status"] == "pre_dispatch_durability_failed"
+    assert not marker_w.exists()
+
+    # 3. Strict pre-dispatch policy: EBADF and EROFS MUST fail closed (never treated as clean durability!)
+    monkeypatch.setattr(mod.os, "fsync", real_fsync)
+    pre_dir = state / "strict-err"
+    pre_dir.mkdir(parents=True, mode=0o700)
+    for anc in (state.parent.parent.parent, state.parent.parent, state.parent, state, pre_dir):
+        if anc.exists():
+            os.chmod(anc, 0o700)
+
+    for err_no in (errno.EBADF, errno.EROFS):
+        def _fail_err(fd, _e=err_no):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(_e, "simulated strict err")
+            return real_fsync(fd)
+
+        monkeypatch.setattr(mod.os, "fsync", _fail_err)
+        rc_e = mod.main([
+            "--job", "strict-err", "--window-key", "2026-12-26", "--hosts", "vps-hub",
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--json", "--", "work",
+        ])
+        assert rc_e == 1 and ran == []
+        assert json.loads(capsys.readouterr().out)["status"] == "pre_dispatch_durability_failed"
+    monkeypatch.setattr(mod.os, "fsync", real_fsync)
+
+
+def test_r7_two_invocation_durability_reconfirmation_before_journal_clear(tmp_path: Path, monkeypatch, capsys):
+    """Persistent EIO across two runs keeps journal & warns on BOTH runs; healthy run 2 confirms durability, clears journal, and reconciles."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=False, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+    now = time.time()
+
+    digest = mod.compute_command_digest(mode="exec", job="dur-two", raw_cmd=["true"], allow_exit={0})
+    jdir = state / "dur-two"
+    jdir.mkdir(parents=True, mode=0o700)
+    for anc in (state.parent.parent.parent, state.parent.parent, state.parent, state, jdir):
+        if anc.exists():
+            os.chmod(anc, 0o700)
+    jp = jdir / "2026-12-26.journal.json"
+    jp.write_text(json.dumps({
+        "schema_version": 1, "job": "dur-two", "window_key": "2026-12-26", "command_digest": digest,
+        "unresolved": {"att-1": {"attempt_id": "att-1", "target_host": "vps-hub", "initiator_host": "mac", "started_at": mod._utc_now_iso(now - 30), "started_epoch": now - 30}},
+    }), encoding="utf-8")
+    os.chmod(jp, 0o600)
+
+    peer_ok = {
+        "schema_version": 1, "state": "succeeded", "job": "dur-two", "window_key": "2026-12-26",
+        "command_digest": digest, "executor_host": "vps-hub", "exit_code": 0, "attempt_id": "att-1",
+    }
+    monkeypatch.setattr(
+        mod, "_run_subprocess_bounded",
+        lambda argv, **kw: _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": peer_ok, "legacy_done": None}).encode("utf-8")),
+    )
+
+    real_fsync = os.fsync
+
+    def eio_dir(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "persistent dir EIO")
+        return real_fsync(fd)
+
+    args = [
+        "--job", "dur-two", "--window-key", "2026-12-26", "--fleet-overlay", str(fleet),
+        "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ]
+
+    # Invocation 1 (EIO active): writes visible succeeded, warns peer_succeeded_durability_warning, keeps journal
+    monkeypatch.setattr(mod.os, "fsync", eio_dir)
+    assert mod.main(args) == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["status"] == "peer_succeeded_durability_warning"
+    assert out1["durability_warning"] == "dir_fsync_failed"
+    assert (jdir / "2026-12-26.state.json").exists()
+    assert jp.exists()
+
+    # Invocation 2 (EIO STILL active!): MUST NOT clear journal or return clean already_succeeded!
+    assert mod.main(args) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["status"] == "local_succeeded_durability_warning"
+    assert out2["durability_warning"] == "dir_fsync_failed"
+    assert (jdir / "2026-12-26.state.json").exists()
+    assert jp.exists()
+
+    # Invocation 3 (fsync healed!): confirms strict durability under .exec lock, clears journal, reports reconciled_succeeded!
+    monkeypatch.setattr(mod.os, "fsync", real_fsync)
+    assert mod.main(args) == 0
+    out3 = json.loads(capsys.readouterr().out)
+    assert out3["status"] == "reconciled_succeeded"
+    assert out3["local_cache_status"] == "ok"
+    assert not jp.exists()
+
+    # Invocation 4 (clean window): ordinary already_succeeded
+    assert mod.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "already_succeeded"
+
+
+def test_r7_peer_precedence_inaccessible_and_running_never_masked_by_legacy_v1(tmp_path: Path, monkeypatch, capsys):
+    """Peer scan ranks inaccessible/corrupt & running ABOVE digest-less legacy_v1 across both unresolved and clean journals."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=True, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+    now = time.time()
+
+    def seed_journal(job: str, digest: str):
+        jdir = state / job
+        jdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(jdir, 0o700)
+        jp = jdir / "2026-12-26.journal.json"
+        jp.write_text(json.dumps({
+            "schema_version": 1, "job": job, "window_key": "2026-12-26", "command_digest": digest,
+            "unresolved": {"att-p": {"attempt_id": "att-p", "target_host": "vps-hub", "initiator_host": "mac", "started_at": mod._utc_now_iso(now - 30), "started_epoch": now - 30}},
+        }), encoding="utf-8")
+        os.chmod(jp, 0o600)
+
+    # 1. Local unresolved journal + peer bigmac legacy_v1 + peer vps-hub running + --allow-overlap-on-ambiguous -> exit 4 (in_progress), zero launch!
+    dig1 = mod.compute_command_digest(mode="exec", job="prec-run", raw_cmd=["true"], allow_exit={0})
+    seed_journal("prec-run", dig1)
+    launches: list[list[str]] = []
+
+    def fake_legacy_and_running(argv, **kw):
+        if _is_reader_cmd(argv):
+            if "bigmac" in argv:
+                return _bproc(0, json.dumps({
+                    "status": "ok", "state_exists": False, "state": None,
+                    "legacy_done": {"schema_version": 1, "status": "succeeded", "job": "prec-run", "window_key": "2026-12-26", "host": "bigmac", "exit_code": 0},
+                }).encode("utf-8"))
+            return _bproc(0, json.dumps({
+                "status": "ok", "state_exists": True, "legacy_done": None,
+                "state": {
+                    "schema_version": 1, "state": "running", "job": "prec-run", "window_key": "2026-12-26",
+                    "command_digest": dig1, "attempt_id": "att-live", "executor_host": "vps-hub",
+                    "started_epoch": now - 10.0, "ttl_s": 120.0, "expires_epoch": now + 110.0,
+                },
+            }).encode("utf-8"))
+        launches.append(argv)
+        return _bproc(0, b"ok")
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_legacy_and_running)
+    rc1 = mod.main([
+        "--job", "prec-run", "--window-key", "2026-12-26", "--allow-overlap-on-ambiguous",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc1 == 4 and launches == []
+    assert json.loads(capsys.readouterr().out)["status"] == "in_progress"
+
+    # 2. Local unresolved journal + peer bigmac legacy_v1 + peer vps-hub inaccessible + --allow-overlap-on-ambiguous -> exit 1 (peer_state_inaccessible), zero launch!
+    dig2 = mod.compute_command_digest(mode="exec", job="prec-inacc-u", raw_cmd=["true"], allow_exit={0})
+    seed_journal("prec-inacc-u", dig2)
+
+    def fake_legacy_and_inacc(job_name: str):
+        def _fn(argv, **kw):
+            if _is_reader_cmd(argv):
+                if "bigmac" in argv:
+                    return _bproc(0, json.dumps({
+                        "status": "ok", "state_exists": False, "state": None,
+                        "legacy_done": {"schema_version": 1, "status": "succeeded", "job": job_name, "window_key": "2026-12-26", "host": "bigmac", "exit_code": 0},
+                    }).encode("utf-8"))
+                return _bproc(0, json.dumps({"status": "inaccessible", "state_exists": False, "state": None, "legacy_done": None}).encode("utf-8"))
+            launches.append(argv)
+            return _bproc(0, b"ok")
+        return _fn
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_legacy_and_inacc("prec-inacc-u"))
+    rc2 = mod.main([
+        "--job", "prec-inacc-u", "--window-key", "2026-12-26", "--allow-overlap-on-ambiguous",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc2 == 1 and launches == []
+    assert json.loads(capsys.readouterr().out)["state_record"]["reason_code"] == "peer_state_inaccessible"
+
+    # 3. Clean empty journal + peer bigmac legacy_v1 + peer vps-hub inaccessible -> exit 1 (peer_state_inaccessible), NOT exit 0!
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_legacy_and_inacc("prec-inacc-clean"))
+    rc3 = mod.main([
+        "--job", "prec-inacc-clean", "--window-key", "2026-12-26",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc3 == 1 and launches == []
+    assert json.loads(capsys.readouterr().out)["state_record"]["reason_code"] == "peer_state_inaccessible"
+
+
+def test_r7_unified_readback_legacy_with_corrupt_journal_under_contention_and_dry_run(tmp_path: Path, monkeypatch, capsys):
+    """Daily legacy .done.json + corrupt (or live) .journal.json fails closed under BOTH initiator-lock contention AND --dry-run."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=False, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+
+    # (1) Daily legacy .done.json + CORRUPT .journal.json
+    jdir = state / "unif-corrupt"
+    jdir.mkdir(parents=True, mode=0o700)
+    for anc in (state.parent.parent.parent, state.parent.parent, state.parent, state, jdir):
+        if anc.exists():
+            os.chmod(anc, 0o700)
+    (jdir / "2026-12-26.done.json").write_text(json.dumps({
+        "schema_version": 1, "status": "succeeded", "job": "unif-corrupt",
+        "window_key": "2026-12-26", "host": "mac", "exit_code": 0,
+    }), encoding="utf-8")
+    os.chmod(jdir / "2026-12-26.done.json", 0o600)
+    (jdir / "2026-12-26.journal.json").write_text("{broken-json", encoding="utf-8")
+    os.chmod(jdir / "2026-12-26.journal.json", 0o600)
+
+    # (a) Under --dry-run -> exit 1 (ambiguous_fail_closed / corrupt_journal_file), NOT exit 0!
+    rc_dry = mod.main([
+        "--job", "unif-corrupt", "--window-key", "2026-12-26", "--dry-run",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--json", "--", "true",
+    ])
+    assert rc_dry == 1
+    out_dry = json.loads(capsys.readouterr().out)
+    assert out_dry["status"] == "ambiguous_fail_closed"
+    assert out_dry["state_record"]["reason_code"] == "corrupt_journal_file"
+
+    # (b) Under an independently held .init.<window-key>.lock -> exit 1 (corrupt_journal_file), NOT exit 0!
+    dfd = os.open(jdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    lfd = mod._open_and_verify_lock_fd(dfd, ".init.2026-12-26.lock")
+    fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        rc_cont = mod.main([
+            "--job", "unif-corrupt", "--window-key", "2026-12-26",
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+        ])
+        assert rc_cont == 1
+        out_cont = json.loads(capsys.readouterr().out)
+        assert out_cont["status"] == "ambiguous_fail_closed"
+        assert out_cont["state_record"]["reason_code"] == "corrupt_journal_file"
+    finally:
+        fcntl.flock(lfd, fcntl.LOCK_UN)
+        os.close(lfd)
+        os.close(dfd)
+
+    # (2) Daily legacy .done.json + LIVE unresolved .journal.json
+    dig_u = mod.compute_command_digest(mode="exec", job="unif-live", raw_cmd=["true"], allow_exit={0})
+    jdir2 = state / "unif-live"
+    jdir2.mkdir(parents=True, mode=0o700)
+    os.chmod(jdir2, 0o700)
+    (jdir2 / "2026-12-26.done.json").write_text(json.dumps({
+        "schema_version": 1, "status": "succeeded", "job": "unif-live",
+        "window_key": "2026-12-26", "host": "mac", "exit_code": 0,
+    }), encoding="utf-8")
+    os.chmod(jdir2 / "2026-12-26.done.json", 0o600)
+    now = time.time()
+    (jdir2 / "2026-12-26.journal.json").write_text(json.dumps({
+        "schema_version": 1, "job": "unif-live", "window_key": "2026-12-26", "command_digest": dig_u,
+        "unresolved": {"att-u": {"attempt_id": "att-u", "target_host": "vps-hub", "initiator_host": "mac", "started_at": mod._utc_now_iso(now - 20), "started_epoch": now - 20}},
+    }), encoding="utf-8")
+    os.chmod(jdir2 / "2026-12-26.journal.json", 0o600)
+
+    # (a) --dry-run -> exit 1 (unresolved_journal), NOT already_succeeded!
+    rc_dry2 = mod.main([
+        "--job", "unif-live", "--window-key", "2026-12-26", "--dry-run",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--json", "--", "true",
+    ])
+    assert rc_dry2 == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "unresolved_journal"
+
+    # (b) Contended .init lock -> exit 4 (locked_busy), NOT exit 0!
+    dfd2 = os.open(jdir2, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    lfd2 = mod._open_and_verify_lock_fd(dfd2, ".init.2026-12-26.lock")
+    fcntl.flock(lfd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        rc_cont2 = mod.main([
+            "--job", "unif-live", "--window-key", "2026-12-26",
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+        ])
+        assert rc_cont2 == 4
+        assert json.loads(capsys.readouterr().out)["status"] == "locked_busy"
+    finally:
+        fcntl.flock(lfd2, fcntl.LOCK_UN)
+        os.close(lfd2)
+        os.close(dfd2)
