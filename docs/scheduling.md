@@ -1037,21 +1037,27 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
   `config_conflict` > `inaccessible` / `corrupt_state` > digest-verified `succeeded` > `ambiguous` > `running` >
   `legacy_v1` `succeeded` (with `legacy_v1` honored ONLY when zero unresolved local journal exists AND no peer reported
   conflict, inaccessible/corrupt, ambiguous — tracked independently of `--allow-overlap-on-ambiguous` and propagated
-  as `allow_legacy=false` into candidate execution, the remote wrapper, and wrapper short-circuit acceptance so a
-  target holding a legacy receipt cannot reintroduce or cache it — or running). The remote peer reader distinguishes missing directories
-  (`ENOENT` -> `absent`) from permission/untrusted-path errors (`inaccessible`, which fails closed as
-  `peer_state_inaccessible`). Remote wrapper and remote replica writer share the same state classifier: the replica
-  writer refuses to overwrite any unknown `state`, malformed `ambiguous`, invalid `running`, or corrupt record
-  (`corrupt_existing`). State records distinguish `executor_host` from `replicated_from` and require explicit integer
-  `exit_code` (`0..255`) on `succeeded` records; third-host observers accept a peer's replica whose `executor_host` is
-  a valid non-excluded host in `fleet.toml` (SSH authenticates the peer endpoint; cryptographic / broker-wide authority
-  belongs to Epic `#1954`). Remote replication emits a typed JSON ack (`__ADE_FLEET_WRITER_ACK__:<json>`) bound to exact
-  `attempt_id` and `command_digest` under `.exec.<window-key>.lock`, respects existing daily legacy `.done.json`, and
-  surfaces any peer `config_conflict` explicitly (`replication_conflicts`). Legacy Round 1 `<window-key>.done.json`
-  fallback is enforced in code for **daily** (`YYYY-MM-DD`) windows only when `<window-key>.state.json` is absent
-  (preserving `legacy_v1: true` without fabricating a `command_digest`), and may ONLY short-circuit a clean window with
-  zero unresolved `.journal.json` entries (checked in local precheck, contention, `--dry-run`, peer precheck, AND
-  remote wrapper `already_succeeded` returns).
+  monotonically as `allow_legacy=false` across local rechecks, peer rescans, local target admission, remote wrapper
+  admission for **both** cached `legacy_v1: true` `.state.json` and raw daily `.done.json` while preserving corrupt
+  fail-closed and genuine digest-matched `succeeded`, and initiator acceptance — or running). The remote workload
+  wrapper validates `allow_legacy` as a strict boolean and fails closed (`corrupt_state` / `invalid_allow_legacy_config`)
+  before creating directories or executing any child if missing or non-boolean; the remote replica writer explicitly
+  sets `allow_legacy: true` to preserve valid existing daily legacy receipts (`already_succeeded`) while rejecting
+  corrupt records (`corrupt_existing`). The remote peer reader distinguishes missing directories (`ENOENT` -> `absent`)
+  from permission/untrusted-path errors (`inaccessible`, which fails closed as `peer_state_inaccessible`). Remote
+  wrapper and remote replica writer share the same state classifier: the replica writer refuses to overwrite any unknown
+  `state`, malformed `ambiguous`, invalid `running`, or corrupt record (`corrupt_existing`). State records distinguish
+  `executor_host` from `replicated_from` and require explicit integer `exit_code` (`0..255`) on `succeeded` records;
+  third-host observers accept a peer's replica whose `executor_host` is a valid non-excluded host in `fleet.toml` (SSH
+  authenticates the peer endpoint; cryptographic / broker-wide authority belongs to Epic `#1954`). Remote replication
+  emits a typed JSON ack (`__ADE_FLEET_WRITER_ACK__:<json>`) bound to exact `attempt_id` and `command_digest` under
+  `.exec.<window-key>.lock`, respects existing daily legacy `.done.json`/`.state.json`, and surfaces any peer
+  `config_conflict` explicitly (`replication_conflicts`). Legacy Round 1 `<window-key>.done.json` fallback is enforced
+  in code for **daily** (`YYYY-MM-DD`) windows only when `<window-key>.state.json` is absent (preserving
+  `legacy_v1: true` without fabricating a `command_digest`), and may ONLY short-circuit a clean window with zero
+  unresolved `.journal.json` entries and zero observed peer ambiguity (checked across local precheck/recheck,
+  contention, `--dry-run`, peer precheck, local/remote target admission, AND remote wrapper `already_succeeded`
+  returns).
 - **Outside-`$HOME` state & hourly DST keys:** passing `--state-dir` outside `$HOME` fails closed (exit `2`) unless
   `--remote-state-dir` is explicitly provided; raw `--remote-state-dir` is validated before path normalization to
   reject empty strings, leading `//`, `.` or `..` segments, control characters, bare `/`, and bare `__HOME__`/`__ADE__`.

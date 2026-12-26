@@ -352,7 +352,7 @@ def test_real_concurrent_target_wrappers_mutual_exclusion(tmp_path: Path):
     base_cfg = {
         "state_dir": str(rstate), "job": "conc-job", "window_key": "2026-12-26", "is_daily": True,
         "command_digest": digest, "initiator_host": "mac", "target_host": "vps-hub",
-        "mode": "exec", "allow_exit": [0], "allow_overlap_on_ambiguous": False,
+        "mode": "exec", "allow_exit": [0], "allow_overlap_on_ambiguous": False, "allow_legacy": True,
         "valid_non_excluded_hosts": ["mac", "vps-hub"],
         "exec_path_list": ["/usr/bin", "/bin"], "timeout_s": 10, "grace_s": 2.0,
         "claim_ttl_s": 120.0, "max_capture_bytes": 65536, "max_marker_bytes": 65536,
@@ -393,7 +393,7 @@ def test_crossed_initiator_and_target_locks_do_not_deadlock(tmp_path: Path):
             "state_dir": str(state), "job": "cross-job", "window_key": "2026-12-26", "is_daily": True,
             "command_digest": digest, "attempt_id": "att-cross", "initiator_host": "mac",
             "target_host": "vps-hub", "mode": "exec", "allow_exit": [0],
-            "allow_overlap_on_ambiguous": False, "valid_non_excluded_hosts": ["mac", "vps-hub"],
+            "allow_overlap_on_ambiguous": False, "allow_legacy": True, "valid_non_excluded_hosts": ["mac", "vps-hub"],
             "argv": [sys.executable, "-c", "print('ran')"], "exec_path_list": ["/usr/bin", "/bin"],
             "timeout_s": 10, "grace_s": 2.0, "claim_ttl_s": 120.0,
             "max_capture_bytes": 65536, "max_marker_bytes": 65536,
@@ -1025,7 +1025,7 @@ def test_200kib_remote_output_and_real_signal_in_wrapper(tmp_path: Path):
     base_cfg = {
         "state_dir": str(rstate), "job": "bigout-job", "window_key": "2026-12-26", "is_daily": True,
         "command_digest": digest, "initiator_host": "mac", "target_host": "vps-hub",
-        "mode": "exec", "allow_exit": [0, 143], "allow_overlap_on_ambiguous": False,
+        "mode": "exec", "allow_exit": [0, 143], "allow_overlap_on_ambiguous": False, "allow_legacy": True,
         "valid_non_excluded_hosts": ["mac", "vps-hub"],
         "exec_path_list": ["/usr/bin", "/bin"], "timeout_s": 10, "grace_s": 2.0,
         "claim_ttl_s": 120.0, "max_capture_bytes": mod.MAX_CAPTURE_BYTES,
@@ -1061,7 +1061,7 @@ def test_physical_target_hold_revalidated_inside_exec_lock_and_no_env_override(t
     base_cfg = {
         "state_dir": str(rstate), "job": "hold-job", "window_key": "2026-12-26", "is_daily": True,
         "command_digest": digest, "initiator_host": "mac", "mode": "paseo-agent",
-        "allow_exit": [0], "allow_overlap_on_ambiguous": False,
+        "allow_exit": [0], "allow_overlap_on_ambiguous": False, "allow_legacy": True,
         "valid_non_excluded_hosts": ["bigmac", "mac", "vps-hub"],
         "argv": [sys.executable, "-c", f"open({str(marker_file)!r}, 'w').write('ran')"],
         "exec_path_list": ["/usr/bin", "/bin"], "timeout_s": 10, "grace_s": 2.0,
@@ -1426,7 +1426,7 @@ def test_r6_journal_capacity_full_and_pre_dispatch_durability_gate(tmp_path: Pat
         "state_dir": str(w_state), "job": "wdur", "window_key": "2026-12-26", "is_daily": True,
         "command_digest": "d" * 64, "attempt_id": "att-wdur-1", "initiator_host": "mac",
         "target_host": "vps-hub", "mode": "exec", "allow_exit": [0],
-        "allow_overlap_on_ambiguous": False, "valid_non_excluded_hosts": ["vps-hub", "mac"],
+        "allow_overlap_on_ambiguous": False, "allow_legacy": True, "valid_non_excluded_hosts": ["vps-hub", "mac"],
         "argv": [sys.executable, "-c", f"open({str(marker_file)!r}, 'w').write('ran')"],
         "exec_path_list": ["/usr/bin"], "timeout_s": 5, "grace_s": 1, "claim_ttl_s": 120,
         "max_capture_bytes": 65536, "max_marker_bytes": 65536,
@@ -1466,7 +1466,7 @@ def test_r6_flat_unresolved_attempts_preserves_both_a_and_b_and_capacity(tmp_pat
             "state_dir": str(w_state), "job": "u-job", "window_key": "2026-12-26", "is_daily": True,
             "command_digest": digest, "attempt_id": attempt_id, "initiator_host": "mac",
             "target_host": "vps-hub", "mode": mode, "allow_exit": [0],
-            "allow_overlap_on_ambiguous": allow_overlap, "valid_non_excluded_hosts": ["vps-hub", "mac"],
+            "allow_overlap_on_ambiguous": allow_overlap, "allow_legacy": True, "valid_non_excluded_hosts": ["vps-hub", "mac"],
             "argv": argv, "exec_path_list": ["/usr/bin"], "timeout_s": 5, "grace_s": 1, "claim_ttl_s": 120,
             "max_capture_bytes": 65536, "max_marker_bytes": 65536,
             "state_name": "2026-12-26.state.json", "legacy_done_name": "2026-12-26.done.json",
@@ -1844,7 +1844,7 @@ def test_r7_ancestor_dir_fsync_and_strict_ebadf_erofs_pre_dispatch_gate(tmp_path
         "state_dir": str(w_nested), "job": "new-wrap-job", "window_key": "2026-12-26", "is_daily": True,
         "command_digest": "e" * 64, "attempt_id": "att-wanc-1", "initiator_host": "mac",
         "target_host": "vps-hub", "mode": "exec", "allow_exit": [0],
-        "allow_overlap_on_ambiguous": False, "valid_non_excluded_hosts": ["vps-hub", "mac"],
+        "allow_overlap_on_ambiguous": False, "allow_legacy": True, "valid_non_excluded_hosts": ["vps-hub", "mac"],
         "argv": [sys.executable, "-c", f"open({str(marker_w)!r}, 'w').write('ran')"],
         "exec_path_list": ["/usr/bin"], "timeout_s": 5, "grace_s": 1, "claim_ttl_s": 120,
         "max_capture_bytes": 65536, "max_marker_bytes": 65536,
@@ -2205,7 +2205,7 @@ def test_r8_persistent_ancestor_eio_blocks_both_run1_and_run2_local_and_wrapper(
             "state_dir": str(w_state), "job": "w-retry-anc", "window_key": "2026-12-26", "is_daily": True,
             "command_digest": "f" * 64, "attempt_id": attempt_id, "initiator_host": "mac",
             "target_host": "vps-hub", "mode": "exec", "allow_exit": [0],
-            "allow_overlap_on_ambiguous": False, "valid_non_excluded_hosts": ["vps-hub", "mac"],
+            "allow_overlap_on_ambiguous": False, "allow_legacy": True, "valid_non_excluded_hosts": ["vps-hub", "mac"],
             "argv": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
             "exec_path_list": ["/usr/bin"], "timeout_s": 5, "grace_s": 1, "claim_ttl_s": 120,
             "max_capture_bytes": 65536, "max_marker_bytes": 65536,
@@ -2638,3 +2638,301 @@ def test_r9_peer_ambiguity_propagates_allow_legacy_false_to_wrapper_and_acceptan
     out_b2 = json.loads(capsys.readouterr().out)
     assert out_b2["status"] == "ambiguous_fail_closed"
     assert out_b2["state_record"]["executor_host"] == "bigmac"
+
+
+# --- 16. Round 10 regressions (MEDIUM II.1, MEDIUM II.2, explicit allow_legacy policy, real two-FD inode check) ---
+
+
+def test_r10_local_legacy_receipt_between_candidates_cannot_bypass_peer_ambiguity(tmp_path: Path, monkeypatch, capsys):
+    """Local legacy receipt (raw .done.json OR cached legacy_v1 .state.json) appearing between candidates cannot bypass recorded peer ambiguity."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=True, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+    now = time.time()
+
+    def run_two_candidate_case(job_name: str, inject_fn):
+        dig = mod.compute_command_digest(mode="exec", job=job_name, raw_cmd=["true"], allow_exit={0})
+        amb_bigmac = {
+            "schema_version": 1, "state": "ambiguous", "job": job_name, "window_key": "2026-12-26",
+            "command_digest": dig, "executor_host": "bigmac", "attempt_id": "att-amb-bigmac",
+            "started_epoch": now - 60.0, "reason_code": "timeout_paseo",
+        }
+        cand2_calls: list[list[str]] = []
+
+        def fake_sub(argv, **kw):
+            if _is_reader_cmd(argv):
+                if "bigmac" in argv:
+                    return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac, "legacy_done": None}).encode("utf-8"))
+                return _empty_reader()
+            if _is_writer_cmd(argv):
+                return _bproc(0, _make_bound_writer_ack(argv, "ok"))
+            if "vps-hub" in argv:
+                # Candidate 1 fails definitively pre-connect (retires its own journal entry), then inject local file before Candidate 2 recheck!
+                inject_fn(state / job_name, dig)
+                return _bproc(255, b"", b"ssh: connect to host vps-hub port 22: Connection refused\n")
+            cand2_calls.append(argv)
+            return _bproc(0, b"cand2-ok")
+
+        monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_sub)
+        rc = mod.main([
+            "--job", job_name, "--window-key", "2026-12-26",
+            "--hosts", "vps-hub,mac", "--strict-order", "--allow-overlap-on-ambiguous",
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+        ])
+        out = json.loads(capsys.readouterr().out)
+        return rc, out, cand2_calls, dig
+
+    # (a) Raw daily .done.json appearing locally before Candidate 2 -> MUST NOT exit 0 early; runs Candidate 2 to digest-verified succeeded!
+    def inject_raw_done(jdir: Path, _dig: str):
+        p = jdir / "2026-12-26.done.json"
+        p.write_text(json.dumps({
+            "schema_version": 1, "status": "succeeded", "job": jdir.name,
+            "window_key": "2026-12-26", "host": "mac", "exit_code": 0,
+        }), encoding="utf-8")
+        os.chmod(p, 0o600)
+
+    rc_a, out_a, calls_a, dig_a = run_two_candidate_case("r10-raw-done", inject_raw_done)
+    assert rc_a == 0 and len(calls_a) == 1
+    assert out_a["status"] == "succeeded" and out_a.get("legacy_v1") is not True and out_a["command_digest"] == dig_a
+
+    # (b) Cached legacy_v1: true .state.json appearing locally before Candidate 2 -> MUST NOT exit 0 early; runs Candidate 2!
+    def inject_cached_legacy(jdir: Path, _dig: str):
+        p = jdir / "2026-12-26.state.json"
+        p.write_text(json.dumps({
+            "schema_version": 1, "state": "succeeded", "job": jdir.name,
+            "window_key": "2026-12-26", "legacy_v1": True, "executor_host": "mac", "host": "mac", "exit_code": 0,
+        }), encoding="utf-8")
+        os.chmod(p, 0o600)
+
+    rc_b, out_b, calls_b, dig_b = run_two_candidate_case("r10-cached-leg", inject_cached_legacy)
+    assert rc_b == 0 and len(calls_b) == 1
+    assert out_b["status"] == "succeeded" and out_b.get("legacy_v1") is not True and out_b["command_digest"] == dig_b
+
+    # (c) Genuine digest-verified .state.json appearing locally before Candidate 2 -> STILL fast-returns already_succeeded without running Candidate 2!
+    def inject_verified(jdir: Path, dig: str):
+        p = jdir / "2026-12-26.state.json"
+        p.write_text(json.dumps({
+            "schema_version": 1, "state": "succeeded", "job": jdir.name,
+            "window_key": "2026-12-26", "command_digest": dig, "executor_host": "mac", "host": "mac",
+            "exit_code": 0, "attempt_id": "att-verified",
+        }), encoding="utf-8")
+        os.chmod(p, 0o600)
+
+    rc_c, out_c, calls_c, _ = run_two_candidate_case("r10-verified", inject_verified)
+    assert rc_c == 0 and calls_c == [] and out_c["status"] == "already_succeeded"
+
+    # (d) Corrupt legacy_v1 .state.json (non-null command_digest) appearing locally before Candidate 2 -> STILL fails closed exit 1!
+    def inject_corrupt_legacy(jdir: Path, dig: str):
+        p = jdir / "2026-12-26.state.json"
+        p.write_text(json.dumps({
+            "schema_version": 1, "state": "succeeded", "job": jdir.name,
+            "window_key": "2026-12-26", "legacy_v1": True, "command_digest": dig,
+            "executor_host": "mac", "host": "mac", "exit_code": 0,
+        }), encoding="utf-8")
+        os.chmod(p, 0o600)
+
+    rc_d, out_d, calls_d, _ = run_two_candidate_case("r10-corrupt-leg", inject_corrupt_legacy)
+    assert rc_d == 1 and calls_d == [] and out_d["status"] == "ambiguous_fail_closed"
+    assert out_d["state_record"]["reason_code"] == "corrupt_state_file"
+
+
+def test_r10_cached_legacy_state_json_blocked_in_remote_wrapper_local_target_and_explicit_policy(tmp_path: Path, monkeypatch, capsys):
+    """Cached legacy_v1 .state.json is ignored under allow_legacy=False (remote wrapper & local target); wrapper fails closed on missing/bad allow_legacy; writer preserves legacy; real two-FD _same_dir_inode."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=True, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+    now = time.time()
+
+    # (a) Real generated remote wrapper on Candidate B holding cached legacy_v1: true .state.json with allow_legacy=False
+    b_root = tmp_path / "b_cached_root"
+    b_jdir = b_root / "r10-wrap-leg"
+    b_jdir.mkdir(parents=True, mode=0o700)
+    os.chmod(b_root, 0o700)
+    os.chmod(b_jdir, 0o700)
+    b_st = b_jdir / "2026-12-26.state.json"
+    b_st.write_text(json.dumps({
+        "schema_version": 1, "state": "succeeded", "job": "r10-wrap-leg",
+        "window_key": "2026-12-26", "legacy_v1": True, "executor_host": "vps-hub", "host": "vps-hub", "exit_code": 0,
+    }), encoding="utf-8")
+    os.chmod(b_st, 0o600)
+
+    marker_a = tmp_path / "r10-wrap-ran.txt"
+    cmd_a = [sys.executable, "-c", f"open({str(marker_a)!r}, 'w').write('ok')"]
+    dig_a = mod.compute_command_digest(mode="exec", job="r10-wrap-leg", raw_cmd=cmd_a, allow_exit={0})
+    amb_bigmac = {
+        "schema_version": 1, "state": "ambiguous", "job": "r10-wrap-leg", "window_key": "2026-12-26",
+        "command_digest": dig_a, "executor_host": "bigmac", "attempt_id": "att-bm-1",
+        "started_epoch": now - 60.0, "reason_code": "timeout_paseo",
+    }
+    cached_leg_b = json.loads(b_st.read_text(encoding="utf-8"))
+
+    def fake_real_wrap_cached(argv, **kw):
+        if _is_reader_cmd(argv):
+            if "bigmac" in argv:
+                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac, "legacy_done": None}).encode("utf-8"))
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": cached_leg_b, "legacy_done": None}).encode("utf-8"))
+        if _is_writer_cmd(argv):
+            return _bproc(0, _make_bound_writer_ack(argv, "ok"))
+        cfg = _extract_embedded_cfg(argv)
+        assert cfg["allow_legacy"] is False
+        cfg["state_dir"] = str(b_root)
+        p = subprocess.run([sys.executable, "-c", mod._build_remote_exec_wrapper_script(cfg)], capture_output=True, timeout=15)
+        return _bproc(p.returncode, p.stdout, p.stderr)
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_real_wrap_cached)
+    rc_a = mod.main([
+        "--job", "r10-wrap-leg", "--window-key", "2026-12-26", "--hosts", "vps-hub", "--strict-order",
+        "--allow-overlap-on-ambiguous", "--fleet-overlay", str(fleet),
+        "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", *cmd_a,
+    ])
+    assert rc_a == 0 and marker_a.exists()
+    out_a = json.loads(capsys.readouterr().out)
+    assert out_a["status"] == "succeeded" and out_a.get("legacy_v1") is not True and out_a["command_digest"] == dig_a
+    assert json.loads(b_st.read_text(encoding="utf-8"))["command_digest"] == dig_a
+
+    # Also verify directly on the wrapper: corrupt legacy_v1 .state.json -> corrupt_state even with allow_legacy=False;
+    # genuine digest-verified succeeded .state.json -> already_succeeded even with allow_legacy=False!
+    base_wcfg = {
+        "state_dir": str(b_root), "job": "r10-wrap-leg", "window_key": "2026-12-26", "is_daily": True,
+        "command_digest": dig_a, "attempt_id": "att-chk", "initiator_host": "mac", "target_host": "vps-hub",
+        "mode": "exec", "allow_exit": [0], "allow_overlap_on_ambiguous": True, "allow_legacy": False,
+        "valid_non_excluded_hosts": ["bigmac", "mac", "vps-hub"],
+        "argv": [sys.executable, "-c", "print('should-not-run')"],
+        "exec_path_list": ["/usr/bin"], "timeout_s": 5, "grace_s": 1, "claim_ttl_s": 120,
+        "max_capture_bytes": 65536, "max_marker_bytes": 65536,
+        "state_name": "2026-12-26.state.json", "legacy_done_name": "2026-12-26.done.json",
+        "lock_name": ".exec.2026-12-26.lock",
+    }
+    # Digest-verified .state.json (just written above!) -> already_succeeded even with allow_legacy=False
+    p_ver = subprocess.run([sys.executable, "-c", mod._build_remote_exec_wrapper_script(base_wcfg)], capture_output=True, timeout=15)
+    s_ver = mod._parse_and_validate_wrapper_sentinel(
+        p_ver.stdout, expected_attempt_id="att-chk", job="r10-wrap-leg", window_key="2026-12-26",
+        command_digest=dig_a, valid_non_excluded_hosts={"bigmac", "mac", "vps-hub"}, queried_peer_host="vps-hub",
+    )
+    assert s_ver is not None and s_ver["status"] == "already_succeeded"
+
+    # Corrupt legacy_v1 .state.json (carries command_digest) -> corrupt_state even with allow_legacy=False
+    b_st.write_text(json.dumps({
+        "schema_version": 1, "state": "succeeded", "job": "r10-wrap-leg", "window_key": "2026-12-26",
+        "legacy_v1": True, "command_digest": dig_a, "executor_host": "vps-hub", "host": "vps-hub", "exit_code": 0,
+    }), encoding="utf-8")
+    os.chmod(b_st, 0o600)
+    p_cor = subprocess.run([sys.executable, "-c", mod._build_remote_exec_wrapper_script(base_wcfg)], capture_output=True, timeout=15)
+    s_cor = mod._parse_and_validate_wrapper_sentinel(p_cor.stdout, expected_attempt_id="att-chk")
+    assert s_cor is not None and s_cor["status"] == "corrupt_state"
+
+    # (b) Local target holding BOTH live .journal.json AND cached legacy_v1: true .state.json with --allow-overlap-on-ambiguous
+    dig_loc = mod.compute_command_digest(mode="exec", job="r10-loc-leg", raw_cmd=["true"], allow_exit={0})
+    jdir_l = state / "r10-loc-leg"
+    jdir_l.mkdir(parents=True, mode=0o700)
+    for anc in (state.parent.parent.parent, state.parent.parent, state.parent, state, jdir_l):
+        if anc.exists():
+            os.chmod(anc, 0o700)
+    (jdir_l / "2026-12-26.state.json").write_text(json.dumps({
+        "schema_version": 1, "state": "succeeded", "job": "r10-loc-leg", "window_key": "2026-12-26",
+        "legacy_v1": True, "executor_host": "mac", "host": "mac", "exit_code": 0,
+    }), encoding="utf-8")
+    os.chmod(jdir_l / "2026-12-26.state.json", 0o600)
+    jp_l = jdir_l / "2026-12-26.journal.json"
+    jp_l.write_text(json.dumps({
+        "schema_version": 1, "job": "r10-loc-leg", "window_key": "2026-12-26", "command_digest": dig_loc,
+        "unresolved": {"att-old": {"attempt_id": "att-old", "target_host": "vps-hub", "initiator_host": "mac", "started_at": mod._utc_now_iso(now - 30), "started_epoch": now - 30}},
+    }), encoding="utf-8")
+    os.chmod(jp_l, 0o600)
+
+    loc_ran: list[list[str]] = []
+
+    def fake_loc_exec(argv, **kw):
+        if _is_reader_cmd(argv):
+            return _empty_reader()
+        if _is_writer_cmd(argv):
+            return _bproc(0, _make_bound_writer_ack(argv, "ok"))
+        loc_ran.append(argv)
+        return _bproc(0, b"local-ran")
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_loc_exec)
+    rc_b = mod.main([
+        "--job", "r10-loc-leg", "--window-key", "2026-12-26", "--hosts", "mac",
+        "--allow-overlap-on-ambiguous", "--fleet-overlay", str(fleet),
+        "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc_b == 0 and len(loc_ran) == 1
+    out_b = json.loads(capsys.readouterr().out)
+    assert out_b["status"] == "succeeded" and out_b["command_digest"] == dig_loc and out_b.get("legacy_v1") is not True
+    assert not jp_l.exists()
+    assert json.loads((jdir_l / "2026-12-26.state.json").read_text(encoding="utf-8"))["command_digest"] == dig_loc
+
+    # (c) Direct wrapper strict boolean allow_legacy fail-closed + replica writer explicit allow_legacy=True
+    never_dir = tmp_path / "never_created_dir"
+    never_marker = tmp_path / "never_child.txt"
+    for bad_cfg in (
+        {k: v for k, v in base_wcfg.items() if k != "allow_legacy"},
+        {**base_wcfg, "allow_legacy": "false"},
+    ):
+        bad_cfg = {**bad_cfg, "state_dir": str(never_dir), "argv": [sys.executable, "-c", f"open({str(never_marker)!r}, 'w').write('x')"]}
+        p_bad = subprocess.run([sys.executable, "-c", mod._build_remote_exec_wrapper_script(bad_cfg)], capture_output=True, timeout=15)
+        assert p_bad.returncode == 0
+        s_bad = mod._parse_and_validate_wrapper_sentinel(p_bad.stdout, expected_attempt_id="att-chk")
+        assert s_bad is not None and s_bad["status"] == "corrupt_state"
+        assert s_bad["reason_code"] == "invalid_allow_legacy_config"
+        assert not never_dir.exists() and not never_marker.exists()
+
+    # Replica writer explicitly sets allow_legacy=True, preserves valid daily legacy .state.json (already_succeeded), rejects corrupt (corrupt_existing)
+    rep_root = tmp_path / "rep_leg_root"
+    rep_jdir = rep_root / "rep-leg-job"
+    rep_jdir.mkdir(parents=True, mode=0o700)
+    os.chmod(rep_root, 0o700)
+    os.chmod(rep_jdir, 0o700)
+    rep_st = rep_jdir / "2026-12-26.state.json"
+    rep_st.write_text(json.dumps({
+        "schema_version": 1, "state": "succeeded", "job": "rep-leg-job", "window_key": "2026-12-26",
+        "legacy_v1": True, "executor_host": "vps-hub", "host": "vps-hub", "exit_code": 0,
+    }), encoding="utf-8")
+    os.chmod(rep_st, 0o600)
+    rep_rec = mod._validate_and_sanitize_state_record({
+        "schema_version": 1, "state": "succeeded", "job": "rep-leg-job", "window_key": "2026-12-26",
+        "command_digest": dig_a, "executor_host": "mac", "exit_code": 0, "attempt_id": "att-rep-10",
+    })
+    assert rep_rec is not None
+    w_script = mod._build_remote_writer_script(
+        str(rep_root), "rep-leg-job", "2026-12-26", dig_a, "att-rep-10", {"mac", "vps-hub"},
+        mod._encode_bounded_state_json(rep_rec),
+    )
+    assert '"allow_legacy":true' in base64.b64decode(w_script.split("base64.b64decode('", 1)[1].split("'", 1)[0]).decode("utf-8")
+    p_rep_ok = subprocess.run([sys.executable, "-c", w_script], capture_output=True, timeout=15)
+    ack_ok, _ = mod._parse_writer_ack(p_rep_ok.stdout, expected_attempt_id="att-rep-10", expected_command_digest=dig_a)
+    assert ack_ok == "already_succeeded"
+
+    rep_st.write_text(json.dumps({
+        "schema_version": 1, "state": "succeeded", "job": "rep-leg-job", "window_key": "2026-12-26",
+        "legacy_v1": True, "command_digest": dig_a, "executor_host": "vps-hub", "host": "vps-hub", "exit_code": 0,
+    }), encoding="utf-8")
+    os.chmod(rep_st, 0o600)
+    p_rep_cor = subprocess.run([sys.executable, "-c", w_script], capture_output=True, timeout=15)
+    ack_cor, _ = mod._parse_writer_ack(p_rep_cor.stdout, expected_attempt_id="att-rep-10", expected_command_digest=dig_a)
+    assert ack_cor == "corrupt_existing"
+
+    # (d) Real two-directory-FD test of mod._same_dir_inode (same dir -> True; renamed-and-replaced dir -> False)
+    d_orig = tmp_path / "inode_dir"
+    d_orig.mkdir(mode=0o700)
+    d_moved = tmp_path / "inode_dir_moved"
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd1 = os.open(d_orig, dflags)
+    fd2 = os.open(d_orig, dflags)
+    fd3 = -1
+    try:
+        assert mod._same_dir_inode(fd1, fd2) is True
+        d_orig.rename(d_moved)
+        d_orig.mkdir(mode=0o700)
+        fd3 = os.open(d_orig, dflags)
+        assert mod._same_dir_inode(fd1, fd3) is False
+    finally:
+        os.close(fd1)
+        os.close(fd2)
+        if fd3 >= 0:
+            os.close(fd3)

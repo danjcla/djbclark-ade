@@ -206,6 +206,7 @@ VALID_REASON_CODES: frozenset[str] = frozenset({
     "expired_running_unconfirmed",
     "corrupt_state_file",
     "corrupt_journal_file",
+    "invalid_allow_legacy_config",
     "peer_state_inaccessible",
     "local_state_inaccessible",
     "journal_capacity_full",
@@ -1557,6 +1558,7 @@ def _classify_state_record(
     valid_non_excluded_hosts: set[str],
     queried_peer_host: str | None = None,
     exclude_attempt_id: str | None = None,
+    allow_legacy: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Unified fail-closed classifier for an existing <window-key>.state.json record.
 
@@ -1566,6 +1568,7 @@ def _classify_state_record(
       ("ambiguous", clean_record)  -- including expired unconfirmed running preserving BOTH prior & expired entries!
       ("config_conflict", {"expected_digest", "found_digest", "source_host"})
       ("corrupt_state", {"reason_code": "corrupt_state_file", "source_host"})
+      ("absent", {})  -- excluded attempt or valid legacy_v1 record when allow_legacy=False
     """
     corrupt = ("corrupt_state", {"reason_code": "corrupt_state_file", "source_host": queried_peer_host})
     if not isinstance(data, dict):
@@ -1603,6 +1606,8 @@ def _classify_state_record(
 
     st = clean["state"]
     if st == "succeeded":
+        if legacy_v1 and not allow_legacy:
+            return "absent", {}
         if queried_peer_host is not None and executor != queried_peer_host:
             clean["replicated_from"] = queried_peer_host
         return "succeeded", clean
@@ -1766,6 +1771,7 @@ def _read_state_from_dirfd(
             now_ts=now_ts,
             valid_non_excluded_hosts=valid_non_excluded_hosts,
             exclude_attempt_id=exclude_attempt_id,
+            allow_legacy=allow_legacy,
         )
         return (None, None) if k == "absent" else (k, rec)
 
@@ -1952,6 +1958,7 @@ def _read_local_window_snapshot(
     command_digest: str,
     now_ts: float,
     valid_non_excluded_hosts: set[str],
+    allow_legacy: bool = True,
 ) -> tuple[str | None, dict[str, Any] | None, str | None, dict[str, Any] | None, str | None, dict[str, Any] | None]:
     """Unified journal-aware local readback classifier shared by precheck, initiator-lock contention, and --dry-run.
 
@@ -1964,6 +1971,7 @@ def _read_local_window_snapshot(
     k, rec = _read_state_from_dirfd(
         dirfd, job=job, window_key=window_key, command_digest=command_digest,
         now_ts=now_ts, valid_non_excluded_hosts=valid_non_excluded_hosts,
+        allow_legacy=allow_legacy,
     )
     jk, jrec = _read_journal_from_dirfd(
         dirfd, job=job, window_key=window_key, command_digest=command_digest,
@@ -2100,6 +2108,13 @@ def _publish_state_monotonic_locked(
                 dur_warn = _atomic_write_json_in_dir(dirfd, _state_filename(window_key), clean_new)
                 if dur_warn is None and clear_journal:
                     dur_warn = _journal_clear_all(dirfd, window_key)
+                return "ok", clean_new, dur_warn
+            if (
+                cur_rec.get("legacy_v1") is True
+                and clean_new["state"] == "ambiguous"
+                and clean_new.get("command_digest") == command_digest
+            ):
+                dur_warn = _atomic_write_json_in_dir(dirfd, _state_filename(window_key), clean_new)
                 return "ok", clean_new, dur_warn
             dur_warn: str | None = None
             if confirm_existing_durability and cur_rec.get("legacy_v1") is not True:
@@ -2412,6 +2427,9 @@ _REMOTE_STATE_CLASSIFIER = (
     "    if 'agent_status' in last: obj['agent_status'] = last['agent_status']\n"
     "    return obj\n"
     "def classify_existing(dfd, now, cfg, valid_hosts):\n"
+    "    raw_allow_legacy = cfg.get('allow_legacy')\n"
+    "    if type(raw_allow_legacy) is not bool:\n"
+    "        return 'corrupt_state', {'reason_code': 'invalid_allow_legacy_config'}\n"
     "    max_b = cfg.get('max_marker_bytes') or cfg.get('max_bytes')\n"
     "    if file_exists_dfd(dfd, cfg['state_name']):\n"
     "        st_obj = read_json(dfd, cfg['state_name'], max_b)\n"
@@ -2440,6 +2458,8 @@ _REMOTE_STATE_CLASSIFIER = (
     "            ec = st_obj.get('exit_code')\n"
     "            if type(ec) is not int or ec < 0 or ec > 255:\n"
     "                return 'corrupt_state', {'reason_code': 'corrupt_state_file'}\n"
+    "            if leg and not raw_allow_legacy:\n"
+    "                return None, None\n"
     "            return 'already_succeeded', st_obj\n"
     "        if s == 'ambiguous':\n"
     "            se = valid_ep(st_obj.get('started_epoch'))\n"
@@ -2501,7 +2521,7 @@ _REMOTE_STATE_CLASSIFIER = (
     "                        return 'config_conflict', {'expected_digest': cfg['command_digest'], 'found_digest': lcd}\n"
     "                    if lcd == cfg['command_digest']:\n"
     "                        return 'already_succeeded', {'schema_version': 1, 'state': 'succeeded', 'job': cfg['job'], 'window_key': cfg['window_key'], 'command_digest': cfg['command_digest'], 'executor_host': lh, 'host': lh, 'exit_code': lec}\n"
-    "                elif cfg.get('allow_legacy', True):\n"
+    "                elif raw_allow_legacy:\n"
     "                    return 'already_succeeded', {'schema_version': 1, 'state': 'succeeded', 'job': cfg['job'], 'window_key': cfg['window_key'], 'legacy_v1': True, 'executor_host': lh, 'host': lh, 'exit_code': lec}\n"
     "    return None, None\n"
 )
@@ -2684,6 +2704,7 @@ def _build_remote_writer_script(
             "legacy_done_name": _legacy_done_filename(window_key),
             "lock_name": _exec_lock_filename(window_key),
             "is_daily": _is_daily_window(window_key),
+            "allow_legacy": True,
             "command_digest": command_digest,
             "attempt_id": attempt_id,
             "valid_non_excluded_hosts": sorted(valid_non_excluded_hosts),
@@ -3354,6 +3375,9 @@ def _build_remote_exec_wrapper_script(
         "    obj['attempt_id'] = cfg['attempt_id']\n"
         "    sys.stdout.write('\\n' + SENTINEL + json.dumps(obj, separators=(',', ':')) + '\\n')\n"
         "    sys.stdout.flush()\n"
+        "if type(cfg.get('allow_legacy')) is not bool:\n"
+        "    emit({'status': 'corrupt_state', 'state_record': {'reason_code': 'invalid_allow_legacy_config'}, 'reason_code': 'invalid_allow_legacy_config'})\n"
+        "    sys.exit(0)\n"
         "def utc_iso(ts):\n"
         "    return utc_iso_c(ts)\n"
         "def preview(b):\n"
@@ -4780,6 +4804,7 @@ def main(argv: list[str] | None = None) -> int:
                 job_dirfd, job=args.job, window_key=window_key,
                 command_digest=command_digest, now_ts=check_now,
                 valid_non_excluded_hosts=valid_non_excluded,
+                allow_legacy=precheck_ctx["allow_legacy"],
             )
 
             if eff in ("corrupt_journal", "corrupt_state"):
@@ -4794,7 +4819,11 @@ def main(argv: list[str] | None = None) -> int:
                     "command_digest": command_digest, "status": "config_conflict", "conflict": eff_rec,
                     "candidates": candidates, "skipped": skipped,
                 }
-            if eff == "succeeded" and eff_rec is not None:
+            if eff == "succeeded" and eff_rec is not None and _can_accept_succeeded_record(
+                eff_rec,
+                has_unresolved_evidence=False,
+                allow_legacy=precheck_ctx["allow_legacy"],
+            ):
                 return 0, {**eff_rec, "status": "already_succeeded", "candidates": candidates, "skipped": skipped}
             if eff == "succeeded_with_journal" and eff_rec is not None:
                 # Re-confirm strict durability of pre-existing succeeded state UNDER .exec lock before clearing journal!
@@ -4866,7 +4895,7 @@ def main(argv: list[str] | None = None) -> int:
                 now_ts=check_now,
                 valid_non_excluded_hosts=valid_non_excluded,
                 allow_overlap_on_ambiguous=args.allow_overlap_on_ambiguous,
-                allow_legacy=not local_unresolved,
+                allow_legacy=precheck_ctx["allow_legacy"] and (not local_unresolved),
                 ssh_timeout_s=args.ssh_timeout,
                 meta=peer_meta,
             )
