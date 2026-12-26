@@ -14,6 +14,8 @@ WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-hosted[ \t]+\S")
 MAX_DEPTH = 64
 MAX_NODES = 20_000
 STRING = "tag:yaml.org,2002:str"
+BOOLEAN = "tag:yaml.org,2002:bool"
+JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 
 
 def location(mark):
@@ -137,7 +139,9 @@ def lint(path, yaml):
     validate_tree(workflow)
     budget = iter(range(MAX_NODES))
     for job_key, job in entries(field(workflow, "jobs")):
-        if job_key.tag != STRING:
+        # PyYAML resolves plain YAML 1.1 booleans such as "on" as booleans.
+        boolean_id = job_key.tag == BOOLEAN and JOB_ID.fullmatch(job_key.value)
+        if job_key.tag != STRING and not boolean_id:
             raise ValueError(f"expected a string job key at {location(job_key.start_mark)}")
         matrix = field(field(job, "strategy"), "matrix")
         for key, value in entries(job):

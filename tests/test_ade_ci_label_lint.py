@@ -197,6 +197,10 @@ def test_nested_and_padded_runner_labels(tmp_path, matrix, runner, expected):
     "jobs: {build: {strategy: {matrix: {}, matrix: {os: [ubuntu-latest]}}}}",
     "jobs: { [a, b]: { runs-on: ubuntu-latest } }",
     "jobs: {42: {runs-on: ubuntu-latest}}",
+    "jobs: {null: {runs-on: ubuntu-latest}}",
+    "jobs: {~: {runs-on: ubuntu-latest}}",
+    """jobs: {on: {runs-on: self-hosted}, "on": {runs-on: ubuntu-latest}}""",
+    "jobs: {off: {runs-on: self-hosted}, off: {runs-on: ubuntu-latest}}",
 ])
 def test_invalid_mapping_keys(tmp_path, source):
     result = run("--private", "--json", workflow(tmp_path, source))
@@ -263,3 +267,14 @@ def test_matrix_selectors_match_case_insensitively(tmp_path, matrix, selector):
     result = run("--private", "--json", path)
     assert result.returncode == 1
     assert [violation["label"] for violation in json.loads(result.stdout)["violations"]] == ["ubuntu-24.04"]
+
+
+@pytest.mark.parametrize("job_id", ["on", "off", "yes", "no", "true", "false", "y", "n"])
+@pytest.mark.parametrize(("label", "exit_code"), [("self-hosted", 0), ("ubuntu-latest", 1)])
+def test_unquoted_boolean_like_job_ids(tmp_path, job_id, label, exit_code):
+    path = workflow(tmp_path, f"jobs: {{{job_id}: {{runs-on: {label}}}}}")
+    result = run("--private", "--json", path)
+    assert result.returncode == exit_code
+    report = json.loads(result.stdout)
+    assert report["errors"] == []
+    assert [violation["job"] for violation in report["violations"]] == ([job_id] if exit_code else [])

@@ -265,10 +265,24 @@ lease touch
 heartbeat_pid=$!
 tart run --no-graphics "$vm" </dev/null &
 ip=$(tart ip --wait 120 "$vm")
+ssh_args=(
+  -T -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes
+  -o "UserKnownHostsFile=$CI_GUEST_KNOWN_HOSTS" -o GlobalKnownHostsFile=/dev/null
+  -o HostKeyAlias=ade-ci-ubuntu2404 -o IdentitiesOnly=yes -i "$CI_GUEST_SSH_KEY"
+  "ade-ci@$ip"
+)
+for attempt in {1..12}; do
+  if ssh "${ssh_args[@]}" true </dev/null; then
+    break
+  fi
+  if [[ "$attempt" == 12 ]]; then
+    printf '%s\n' "SSH did not become ready for $vm at $ip" >&2
+    exit 1
+  fi
+  sleep 2
+done
 exec 3<&0
-ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes \
-  -o "UserKnownHostsFile=$CI_GUEST_KNOWN_HOSTS" -o GlobalKnownHostsFile=/dev/null \
-  -o HostKeyAlias=ade-ci-ubuntu2404 -o IdentitiesOnly=yes -i "$CI_GUEST_SSH_KEY" "ade-ci@$ip" \
+ssh "${ssh_args[@]}" \
   'cd /opt/actions-runner && IFS= read -r jit && exec ./run.sh --jitconfig "$jit"' <&3 &
 ssh_pid=$!
 wait "$ssh_pid"
