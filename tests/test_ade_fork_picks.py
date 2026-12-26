@@ -109,7 +109,17 @@ AUDITED = 'audited_base = "v0.21.1"'
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 86
+    assert len(by_id) == len(entries) == 87
+    host_channel_sub_recover = by_id["paseo-host-channel-sub-recover"]
+    assert host_channel_sub_recover["component"] == "paseo"
+    assert host_channel_sub_recover["repo"] == "frdminc/paseo"
+    assert host_channel_sub_recover["pr"] == 52
+    assert host_channel_sub_recover["expected_head"] == "a2183b8b40d769dc94e1564a67f8ec8b53d2d3b8"
+    assert host_channel_sub_recover["targets"] == ["desktop-build-16", "android-build-16"]
+    assert host_channel_sub_recover["status"] == "carried"
+    assert host_channel_sub_recover["upstream"] == "https://github.com/getpaseo/paseo/issues/14689"
+    assert host_channel_sub_recover["trial_required"] is False
+    assert host_channel_sub_recover["order"] == 156
     upstream_backports = {
         "paseo-upstream-invalid-session-mode-drop": ("657e94e8ebcb6fe50040cacfe29050bfad94b9bd", 144, False),
         "paseo-upstream-durable-agent-subscriptions": ("b97d21a7dfac3c1035f13ea607c42ca8d6def5b4", 145, True),
