@@ -978,41 +978,59 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
   component-by-component from a verified anchor using `O_DIRECTORY | O_NOFOLLOW` dirfds (`0700` for newly created dirs,
   UID and `st_mode & 0o022 == 0` verified at every component). Lock files verify `(S_ISREG, st_uid == euid, st_nlink == 1)`
   before `fchmod(0o600)`. Initiator local deduplication holds `.init.<window-key>.lock` and maintains a per-`attempt_id`
-  `unresolved` map (bounded to `<= 16` entries) in `<window-key>.journal.json` written **before** calling SSH; an
-  anchored pre-connect failure removes ONLY that attempt's entry without erasing earlier unresolved attempts, and the
-  journal clears only when a verified matching-digest `succeeded` state is committed (never on `claimed_busy` or a
-  digest-less legacy marker). `.exec.<window-key>.lock` is NEVER held while waiting on remote SSH work. **Every**
-  writer to `<window-key>.state.json` (including same-attempt enrichment) acquires `.exec.<window-key>.lock`,
-  re-reads `<window-key>.state.json`, and applies a monotonic conditional update: never overwriting `succeeded`, never
-  clobbering another attempt's live `running` record, surfacing digest mismatches as `config_conflict`, and never
-  regressing `ambiguous` to unclaimed. Post-rename `os.fsync(dirfd)` errors preserve the visible `succeeded` commit
-  and report `durability_warning: "dir_fsync_failed"` rather than overwriting `succeeded` with `ambiguous`.
-- **Durable ambiguity, expired running, corrupt files, peer reconciliation & lock-protected pruning:** `--timeout` is
-  validated to `1..86340` seconds (exit `2` outside range so `max(timeout + 60, 120) <= 86400s`). All epoch timestamps
-  are bounded to `0..4102444800` (`1970..2100`) before `fromtimestamp` calls. `"running"` records validate clock skew
-  (`started_epoch <= now + 60s`), expire strictly by the attempt's own bounded `ttl_s`, and any **expired** unconfirmed
-  `"running"` record classifies as **`ambiguous`** (`expired_running_unconfirmed`, or restores its embedded full
-  `prior_ambiguous` receipt) — never absent. Any existing corrupt/unreadable `<window-key>.state.json` or
+  `unresolved` map (bounded to `<= 16` entries) in `<window-key>.journal.json` written **before** calling SSH; at
+  capacity (`16` unresolved entries), further dispatch is **refused fail-closed** (`journal_capacity_full`, exit `1`)
+  leaving all 16 entries untouched (never evicting). Pre-dispatch directory `fsync` failures on `<window-key>.journal.json`
+  or initial target `running` records (distinct from benign `EINVAL`/`ENOTSUP`/`EROFS`/`EBADF` on unsupported
+  filesystems) **abort fail-closed before invoking SSH or spawning any child** (`pre_dispatch_durability_failed`,
+  exit `1`). An anchored pre-connect failure removes ONLY that attempt's entry without erasing earlier unresolved
+  attempts, and the journal clears only when a verified matching-digest `succeeded` state commits cleanly and durably
+  locally (never on `claimed_busy`, `corrupt_state`, `dir_fsync_failed`, or a digest-less legacy marker).
+  `.exec.<window-key>.lock` is NEVER held while waiting on remote SSH work. **Every** writer to `<window-key>.state.json`
+  (including same-attempt enrichment) acquires `.exec.<window-key>.lock`, re-reads `<window-key>.state.json`, and
+  applies a monotonic conditional update: never overwriting `succeeded`, never clobbering another attempt's live
+  `running` record, surfacing digest mismatches as `config_conflict`, and never regressing `ambiguous` to unclaimed.
+  Post-rename `os.fsync(dirfd)` errors on `succeeded` commits preserve the visible `succeeded` state and report
+  `durability_warning: "dir_fsync_failed"` (`local_cache_status: "ok_durability_warning"`) rather than overwriting
+  `succeeded` with `ambiguous`.
+- **Durable ambiguity (`unresolved_attempts`), expired running, corrupt files, peer reconciliation & lock-protected pruning:**
+  `--timeout` is validated to `1..86340` seconds (exit `2` outside range so `max(timeout + 60, 120) <= 86400s`). All
+  epoch timestamps are validated with overflow-safe integer bounds (`0..4102444800`, `1970..2100`) before `float()` or
+  `fromtimestamp` calls. `"ambiguous"` records carry a flat bounded `unresolved_attempts` list (`<= 16` entries;
+  override dispatch at capacity is refused fail-closed with `target_unresolved_full`, exit `1`, without evicting).
+  `"running"` records validate clock skew (`started_epoch <= now + 60s`), carry any prior `unresolved_attempts` across
+  override launches, expire strictly by the attempt's own bounded `ttl_s`, and any **expired** unconfirmed `"running"`
+  record classifies as **`ambiguous`** preserving **both** prior `unresolved_attempts` and the expired attempt
+  (`expired_running_unconfirmed`) — never absent. If an override attempt itself becomes ambiguous, both prior and new
+  entries are preserved flat in `unresolved_attempts`; only a confirmed definitive non-ambiguous failure restores the
+  prior `unresolved_attempts` without the failed override. Any existing corrupt/unreadable `<window-key>.state.json` or
   `<window-key>.journal.json` fails closed (`ambiguous_fail_closed`, exit `1`). `"ambiguous"` records and unresolved
   journals have no short TTL expiry; `prune_old_markers()` acquires non-blocking `.exec.<window-key>.lock` per window
   (skipping busy windows) and unlinks ONLY verified old `succeeded` files. When local state is `ambiguous` or an
   unresolved journal exists, precheck queries all reachable peers first: if a peer holds a verified matching-digest
-  `succeeded` record, local state reconciles cleanly to `succeeded` (`status: "reconciled_succeeded"`, exit `0`)
-  without launching another workload; otherwise it fails closed (`ambiguous_fail_closed`, exit `1`) unless
-  `--allow-overlap-on-ambiguous` is set (which preserves the full `prior_ambiguous` receipt inside the override
-  `running` record and restores it intact on non-success failure).
-- **Local fast-path, peer conflict scan, bound writer ack & enforced daily-only legacy recognition:** `command_digest`
-  hashes canonical `(mode, job, cmd, provider, paseo_mode, cwd, repo, prompt, allow_exit)`. A valid local `succeeded`
-  record short-circuits immediately without SSH peer queries; whenever peer scanning runs, precheck scans **all**
-  reachable peers so a `config_conflict` (exit `2`) on any peer is never masked by an earlier peer's `succeeded`.
-  State records distinguish `executor_host` from `replicated_from` and require explicit integer `exit_code` (`0..255`)
-  on `succeeded` records; third-host observers accept a peer's replica whose `executor_host` is a valid non-excluded
-  host in `fleet.toml` (SSH authenticates the peer endpoint; cryptographic / broker-wide authority belongs to Epic
-  `#1954`). Remote replication emits a typed JSON ack (`__ADE_FLEET_WRITER_ACK__:<json>`) bound to exact `attempt_id`
-  and `command_digest` under `.exec.<window-key>.lock`, respects existing daily legacy `.done.json`, and surfaces any
-  peer `config_conflict` explicitly (`replication_conflicts`). Legacy Round 1 `<window-key>.done.json` fallback is
-  enforced in code for **daily** (`YYYY-MM-DD`) windows only when `<window-key>.state.json` is absent (preserving
-  `legacy_v1: true` without fabricating a `command_digest`) and never reconciles an unresolved `.journal.json`.
+  `succeeded` record and local publication commits cleanly and durably, local state reconciles to `succeeded`
+  (`status: "reconciled_succeeded"`, exit `0`) and clears `.journal.json`; if the local `.exec` lock is busy, it keeps
+  `.journal.json` intact and reports `status: "peer_succeeded_local_cache_busy"`; if local state is corrupt, it fails
+  closed (`status: "local_cache_corrupt"`, exit `1`); if local commit raises `dir_fsync_failed`, it reports
+  `local_cache_status: "ok_durability_warning"` without claiming a clean durable closeout.
+- **Local fast-path, peer conflict scan, shared remote classifier, bound writer ack & enforced daily-only legacy recognition:**
+  `command_digest` hashes canonical `(mode, job, cmd, provider, paseo_mode, cwd, repo, prompt, allow_exit)`. A valid
+  local `succeeded` record short-circuits immediately without SSH peer queries (provided no unresolved `.journal.json`
+  blocks a digest-less `legacy_v1` receipt); whenever peer scanning runs, precheck scans **all** reachable peers so a
+  `config_conflict` (exit `2`) on any peer is never masked by an earlier peer's `succeeded`. The remote peer reader
+  distinguishes missing directories (`ENOENT` -> `absent`) from permission/untrusted-path errors (`inaccessible`, which
+  fails closed as `peer_state_inaccessible`). Remote wrapper and remote replica writer share the same state classifier:
+  the replica writer refuses to overwrite any unknown `state`, malformed `ambiguous`, invalid `running`, or corrupt
+  record (`corrupt_existing`). State records distinguish `executor_host` from `replicated_from` and require explicit
+  integer `exit_code` (`0..255`) on `succeeded` records; third-host observers accept a peer's replica whose
+  `executor_host` is a valid non-excluded host in `fleet.toml` (SSH authenticates the peer endpoint; cryptographic /
+  broker-wide authority belongs to Epic `#1954`). Remote replication emits a typed JSON ack
+  (`__ADE_FLEET_WRITER_ACK__:<json>`) bound to exact `attempt_id` and `command_digest` under `.exec.<window-key>.lock`,
+  respects existing daily legacy `.done.json`, and surfaces any peer `config_conflict` explicitly
+  (`replication_conflicts`). Legacy Round 1 `<window-key>.done.json` fallback is enforced in code for **daily**
+  (`YYYY-MM-DD`) windows only when `<window-key>.state.json` is absent (preserving `legacy_v1: true` without
+  fabricating a `command_digest`), and may ONLY short-circuit a clean window with zero unresolved `.journal.json`
+  entries (checked in local precheck, peer precheck, AND remote wrapper `already_succeeded` returns).
 - **Outside-`$HOME` state & hourly DST keys:** passing `--state-dir` outside `$HOME` fails closed (exit `2`) unless
   `--remote-state-dir` is explicitly provided; raw `--remote-state-dir` is validated before path normalization to
   reject empty strings, leading `//`, `.` or `..` segments, control characters, bare `/`, and bare `__HOME__`/`__ADE__`.
@@ -1051,8 +1069,10 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
     `--allow-overlap-on-ambiguous`, `--state-dir`, `--remote-state-dir`, `--fleet-overlay`, `--beacons-file`,
     `--local-beacon`, `--no-notify`, `--dry-run`, `--json`, plus `--provider`, `--paseo-mode`, `--cwd`, `--repo`,
     `--prompt`.
-  - Exit codes: `0` (succeeded, already succeeded, `reconciled_succeeded`, or `--dry-run` with candidates), `1` (all
-    candidates failed or fail-closed `ambiguous_fail_closed`), `2` (CLI, timeout range, overlay, unknown local host,
-    raw path validation, or `config_conflict` digest mismatch error), `3` (no eligible hosts), `4` (`locked_busy` or
-    `in_progress` — active `running` state or initiator/target lock contention without completion).
+  - Exit codes: `0` (succeeded, already succeeded, `reconciled_succeeded`, `peer_succeeded_local_cache_busy`,
+    `peer_succeeded_durability_warning`, or `--dry-run` with candidates), `1` (all candidates failed or fail-closed
+    `ambiguous_fail_closed`, `local_cache_corrupt`, `journal_capacity_full`, `target_unresolved_full`, or
+    `pre_dispatch_durability_failed`), `2` (CLI, timeout range, overlay, unknown local host, raw path validation, or
+    `config_conflict` digest mismatch error), `3` (no eligible hosts), `4` (`locked_busy` or `in_progress` — active
+    `running` state or initiator/target lock contention without completion).
 - **Tests:** `tests/test_ade_fleet_schedule_run.py`.

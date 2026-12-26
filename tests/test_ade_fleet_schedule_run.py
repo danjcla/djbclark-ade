@@ -551,23 +551,24 @@ def test_expired_running_becomes_ambiguous_and_preserves_prior_ambiguous_ids(tmp
     assert k == "ambiguous" and rec["reason_code"] == "expired_running_unconfirmed"
     assert rec["attempt_id"] == "att-crashed" and rec["agent_id"] == UUID_1
 
-    # 2. Target prior_ambiguous -> interrupted replacement (running expired) -> restores ORIGINAL attempt_id & agent_id!
+    # 2. Target unresolved_attempts [A] -> interrupted replacement B (running expired) -> preserves BOTH A & B flat!
     orig_amb = mod._make_ambiguous_state(
         attempt_id="att-orig-1", job="j", window_key="2026-12-26", command_digest=digest,
         initiator_host="mac", executor_host="vps-hub", started_ts=now - 1000.0,
         reason_code="paseo_permission", agent_id=UUID_2, agent_status="permission",
     )
     override_expired = {
-        **expired_run, "attempt_id": "att-override-2", "prior_ambiguous": orig_amb,
+        **expired_run, "attempt_id": "att-override-2", "unresolved_attempts": orig_amb["unresolved_attempts"],
     }
     k2, rec2 = mod._classify_state_record(
         override_expired, job="j", window_key="2026-12-26", command_digest=digest,
         now_ts=now, valid_non_excluded_hosts={"vps-hub", "mac"}, queried_peer_host="vps-hub",
     )
     assert k2 == "ambiguous"
-    assert rec2["attempt_id"] == "att-orig-1"
-    assert rec2["agent_id"] == UUID_2
-    assert rec2["reason_code"] == "paseo_permission"
+    by_id = {u["attempt_id"]: u for u in rec2["unresolved_attempts"]}
+    assert set(by_id.keys()) == {"att-orig-1", "att-override-2"}
+    assert by_id["att-orig-1"]["agent_id"] == UUID_2 and by_id["att-orig-1"]["reason_code"] == "paseo_permission"
+    assert by_id["att-override-2"]["agent_id"] == UUID_1 and by_id["att-override-2"]["reason_code"] == "expired_running_unconfirmed"
 
 
 def test_corrupt_state_and_corrupt_journal_fail_closed(tmp_path: Path, monkeypatch, capsys):
@@ -619,14 +620,18 @@ def test_post_rename_dir_fsync_error_preserves_visible_succeeded(tmp_path: Path,
     monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
 
     real_fsync = os.fsync
+    dir_fsync_calls = {"n": 0}
 
-    def failing_dir_fsync(fd):
+    def failing_post_succeeded_dir_fsync(fd):
         st = os.fstat(fd)
         if stat.S_ISDIR(st.st_mode):
-            raise OSError(errno.EIO, "simulated dir fsync I/O error")
+            dir_fsync_calls["n"] += 1
+            # Let the pre-dispatch running record sync durably (call 1), fail on post-rename succeeded sync (call 2+)
+            if dir_fsync_calls["n"] >= 2:
+                raise OSError(errno.EIO, "simulated post-succeeded dir fsync I/O error")
         return real_fsync(fd)
 
-    monkeypatch.setattr(mod.os, "fsync", failing_dir_fsync)
+    monkeypatch.setattr(mod.os, "fsync", failing_post_succeeded_dir_fsync)
     monkeypatch.setattr(mod, "_run_subprocess_bounded", lambda argv, **kw: _empty_reader() if _is_reader_cmd(argv) else _bproc(0, b"ok"))
     rc = mod.main([
         "--job", "fsync-job", "--window-key", "2026-12-26",
@@ -637,6 +642,7 @@ def test_post_rename_dir_fsync_error_preserves_visible_succeeded(tmp_path: Path,
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "succeeded"
     assert out["durability_warning"] == "dir_fsync_failed"
+    assert out["local_cache_status"] == "ok_durability_warning"
     # Visible state file on disk MUST remain succeeded (NEVER overwritten with ambiguous!)
     saved = json.loads((state / "fsync-job" / "2026-12-26.state.json").read_text())
     assert saved["state"] == "succeeded"
@@ -1308,3 +1314,478 @@ def test_raw_paths_anchored_ssh_rc127_timeout_bounds_sanitization_pgid_locks_and
     tz = ZoneInfo("America/New_York")
     assert mod.compute_window_key("hourly", "America/New_York", now_ts=datetime(2026, 11, 1, 1, 30, tzinfo=tz, fold=0).timestamp()) == "2026-11-01T01-0400"
     assert mod.compute_window_key("hourly", "America/New_York", now_ts=datetime(2026, 11, 1, 1, 30, tzinfo=tz, fold=1).timestamp()) == "2026-11-01T01-0500"
+
+
+# --- 12. Round 6 regressions (HIGH II.1, HIGH II.2, MEDIUM II.3, MEDIUM II.4) ---
+
+
+def test_r6_journal_capacity_full_and_pre_dispatch_durability_gate(tmp_path: Path, monkeypatch, capsys):
+    """Full 16-entry journal refuses 17th dispatch untouched; pre-dispatch dir fsync EIO aborts BEFORE SSH/child."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=False, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+
+    # 1. Full 16-entry journal -> 17th override dispatch refused fail-closed, SSH never called, all 16 intact!
+    digest = mod.compute_command_digest(mode="exec", job="j-cap", raw_cmd=["work"], allow_exit={0})
+    jdir = state / "j-cap"
+    jdir.mkdir(parents=True, mode=0o700)
+    os.chmod(jdir, 0o700)
+    now = time.time()
+    full_unresolved = {
+        f"att-{i:02d}": {
+            "attempt_id": f"att-{i:02d}",
+            "target_host": "vps-hub",
+            "initiator_host": "mac",
+            "started_at": mod._utc_now_iso(now - 200 + i),
+            "started_epoch": now - 200 + i,
+        }
+        for i in range(mod.MAX_JOURNAL_ENTRIES)
+    }
+    jpath = jdir / "2026-12-26.journal.json"
+    jpath.write_text(json.dumps({
+        "schema_version": 1, "job": "j-cap", "window_key": "2026-12-26",
+        "command_digest": digest, "unresolved": full_unresolved,
+    }), encoding="utf-8")
+    os.chmod(jpath, 0o600)
+
+    ssh_exec_calls: list[list[str]] = []
+
+    def fake_cap(argv, **kw):
+        if _is_reader_cmd(argv):
+            return _empty_reader()
+        ssh_exec_calls.append(argv)
+        return _bproc(0, b"")
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_cap)
+    rc_cap = mod.main([
+        "--job", "j-cap", "--window-key", "2026-12-26", "--hosts", "vps-hub",
+        "--allow-overlap-on-ambiguous", "--fleet-overlay", str(fleet),
+        "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "work",
+    ])
+    assert rc_cap == 1
+    out_cap = json.loads(capsys.readouterr().out)
+    assert out_cap["status"] == "journal_capacity_full"
+    assert ssh_exec_calls == []
+    saved_j = json.loads(jpath.read_text(encoding="utf-8"))
+    assert set(saved_j["unresolved"].keys()) == set(full_unresolved.keys())
+
+    # 2. Pre-dispatch journal dir_fsync EIO aborts BEFORE SSH is invoked
+    real_fsync = os.fsync
+
+    def eio_on_dir(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "simulated pre-dispatch EIO")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(mod.os, "fsync", eio_on_dir)
+    rc_jdur = mod.main([
+        "--job", "j-dur-remote", "--window-key", "2026-12-26", "--hosts", "vps-hub",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "work",
+    ])
+    assert rc_jdur == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "pre_dispatch_durability_failed"
+    assert ssh_exec_calls == []
+
+    # 3. Pre-dispatch target running dir_fsync EIO on LOCAL execution aborts BEFORE spawning child
+    child_calls: list[list[str]] = []
+
+    def fake_local_child(argv, **kw):
+        if _is_reader_cmd(argv):
+            return _empty_reader()
+        child_calls.append(argv)
+        return _bproc(0, b"ok")
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_local_child)
+    rc_ldur = mod.main([
+        "--job", "j-dur-local", "--window-key", "2026-12-26", "--hosts", "mac",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "work",
+    ])
+    assert rc_ldur == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "pre_dispatch_durability_failed"
+    assert child_calls == []
+    monkeypatch.setattr(mod.os, "fsync", real_fsync)
+
+    # 4. Pre-dispatch target running dir_fsync EIO inside REAL remote wrapper aborts BEFORE spawning child
+    marker_file = tmp_path / "should-not-run.txt"
+    w_state = tmp_path / "wrap_dur_state"
+    w_state.mkdir(mode=0o700)
+    os.chmod(w_state, 0o700)
+    wcfg = {
+        "state_dir": str(w_state), "job": "wdur", "window_key": "2026-12-26", "is_daily": True,
+        "command_digest": "d" * 64, "attempt_id": "att-wdur-1", "initiator_host": "mac",
+        "target_host": "vps-hub", "mode": "exec", "allow_exit": [0],
+        "allow_overlap_on_ambiguous": False, "valid_non_excluded_hosts": ["vps-hub", "mac"],
+        "argv": [sys.executable, "-c", f"open({str(marker_file)!r}, 'w').write('ran')"],
+        "exec_path_list": ["/usr/bin"], "timeout_s": 5, "grace_s": 1, "claim_ttl_s": 120,
+        "max_capture_bytes": 65536, "max_marker_bytes": 65536,
+        "state_name": "2026-12-26.state.json", "legacy_done_name": "2026-12-26.done.json",
+        "lock_name": ".exec.2026-12-26.lock",
+    }
+    wscript = mod._build_remote_exec_wrapper_script(wcfg)
+    inject_prefix = (
+        "import os as _os, stat as _st, errno as _er\n"
+        "_orig_fsync = _os.fsync\n"
+        "def _fail_dir_fsync(fd):\n"
+        "    if _st.S_ISDIR(_os.fstat(fd).st_mode): raise OSError(_er.EIO, 'eio')\n"
+        "    return _orig_fsync(fd)\n"
+        "_os.fsync = _fail_dir_fsync\n"
+    )
+    proc_w = subprocess.run([sys.executable, "-c", inject_prefix + wscript], capture_output=True, timeout=15)
+    assert proc_w.returncode == 0
+    sent_w = mod._parse_and_validate_wrapper_sentinel(proc_w.stdout, expected_attempt_id="att-wdur-1")
+    assert sent_w is not None and sent_w["status"] == "pre_dispatch_durability_failed"
+    assert not marker_file.exists()
+
+
+def test_r6_flat_unresolved_attempts_preserves_both_a_and_b_and_capacity(tmp_path: Path, monkeypatch, capsys):
+    """Flat unresolved_attempts preserves BOTH A (with UUID) and B across ambiguity, expiry, C restore, and caps at 16."""
+    w_state = tmp_path / "u_state"
+    w_state.mkdir(mode=0o700)
+    os.chmod(w_state, 0o700)
+    digest = "b" * 64
+
+    # 1. Real target wrapper: Paseo A becomes ambiguous (permission + UUID_1) -> override B ALSO becomes ambiguous (running + UUID_2)
+    target_fleet = _write_fleet(tmp_path, bigmac=False, mac=True, vps=True)
+    env_t = dict(os.environ)
+    env_t["ADE_FLEET_LOCAL_HOST"] = "vps-hub"
+
+    def run_wrapper(attempt_id: str, argv: list[str], *, mode: str = "paseo-agent", allow_overlap: bool = False):
+        cfg = {
+            "state_dir": str(w_state), "job": "u-job", "window_key": "2026-12-26", "is_daily": True,
+            "command_digest": digest, "attempt_id": attempt_id, "initiator_host": "mac",
+            "target_host": "vps-hub", "mode": mode, "allow_exit": [0],
+            "allow_overlap_on_ambiguous": allow_overlap, "valid_non_excluded_hosts": ["vps-hub", "mac"],
+            "argv": argv, "exec_path_list": ["/usr/bin"], "timeout_s": 5, "grace_s": 1, "claim_ttl_s": 120,
+            "max_capture_bytes": 65536, "max_marker_bytes": 65536,
+            "state_name": "2026-12-26.state.json", "legacy_done_name": "2026-12-26.done.json",
+            "lock_name": ".exec.2026-12-26.lock",
+        }
+        sc = mod._build_remote_exec_wrapper_script(cfg, _target_policy_path=str(target_fleet))
+        p = subprocess.run([sys.executable, "-c", sc], env=env_t, capture_output=True, timeout=15)
+        assert p.returncode == 0
+        return mod._parse_and_validate_wrapper_sentinel(
+            p.stdout, expected_attempt_id=attempt_id, job="u-job", window_key="2026-12-26",
+            command_digest=digest, valid_non_excluded_hosts={"vps-hub", "mac"}, queried_peer_host="vps-hub",
+        )
+
+    sa = run_wrapper("att-A", [sys.executable, "-c", f"import json; print(json.dumps({{'data': {{'agentId': {UUID_1!r}, 'status': 'permission'}}}}))"])
+    assert sa is not None and sa["ambiguous"] is True and sa["agent_id"] == UUID_1
+
+    sb = run_wrapper("att-B", [sys.executable, "-c", f"import json; print(json.dumps({{'data': {{'agentId': {UUID_2!r}, 'status': 'running'}}}}))"], allow_overlap=True)
+    assert sb is not None and sb["ambiguous"] is True and sb["agent_id"] == UUID_2
+
+    saved_ab = json.loads((w_state / "u-job" / "2026-12-26.state.json").read_text(encoding="utf-8"))
+    assert saved_ab["state"] == "ambiguous" and "prior_ambiguous" not in saved_ab
+    by_id = {u["attempt_id"]: u for u in saved_ab["unresolved_attempts"]}
+    assert set(by_id.keys()) == {"att-A", "att-B"}
+    assert by_id["att-A"]["agent_id"] == UUID_1 and by_id["att-A"]["reason_code"] == "paseo_permission"
+    assert by_id["att-B"]["agent_id"] == UUID_2 and by_id["att-B"]["reason_code"] == "paseo_running"
+
+    # Override C fails definitively (status=error) -> restores BOTH A and B without C!
+    sc_fail = run_wrapper("att-C", [sys.executable, "-c", "import json, sys; print(json.dumps({'data': {'status': 'error'}})); sys.exit(1)"], allow_overlap=True)
+    assert sc_fail is not None and sc_fail["ambiguous"] is False and sc_fail["reason_code"] == "paseo_error"
+    saved_restored = json.loads((w_state / "u-job" / "2026-12-26.state.json").read_text(encoding="utf-8"))
+    assert [u["attempt_id"] for u in saved_restored["unresolved_attempts"]] == ["att-A", "att-B"]
+
+    # 2. Simulate interrupted/expired override running D on top of [A, B] -> next default run sees [A, B, D] preserved!
+    now = time.time()
+    (w_state / "u-job" / "2026-12-26.state.json").write_text(json.dumps({
+        "schema_version": 1, "state": "running", "job": "u-job", "window_key": "2026-12-26",
+        "command_digest": digest, "attempt_id": "att-D", "executor_host": "vps-hub", "host": "vps-hub",
+        "initiator_host": "mac", "started_epoch": now - 400.0, "ttl_s": 120.0,
+        "expires_epoch": now - 280.0, "unresolved_attempts": saved_restored["unresolved_attempts"],
+    }), encoding="utf-8")
+    os.chmod(w_state / "u-job" / "2026-12-26.state.json", 0o600)
+    sd_check = run_wrapper("att-E", [sys.executable, "-c", "print('nope')"], mode="exec", allow_overlap=False)
+    assert sd_check is not None and sd_check["status"] == "ambiguous_existing"
+    assert [u["attempt_id"] for u in sd_check["state_record"]["unresolved_attempts"]] == ["att-A", "att-B", "att-D"]
+
+    # 3. Capacity-16 refusal on BOTH real remote wrapper and local execution
+    cap16_entries = [
+        {
+            "attempt_id": f"u-{i:02d}", "executor_host": "vps-hub", "initiator_host": "mac",
+            "started_epoch": now - 300 + i, "started_at": mod._utc_now_iso(now - 300 + i),
+            "reason_code": "timeout_paseo",
+        }
+        for i in range(mod.MAX_UNRESOLVED_TARGET_ATTEMPTS)
+    ]
+    cap16_amb = mod._make_ambiguous_from_unresolved(
+        job="u-job", window_key="2026-12-26", command_digest=digest, unresolved_attempts=cap16_entries,
+    )
+    (w_state / "u-job" / "2026-12-26.state.json").write_text(json.dumps(cap16_amb), encoding="utf-8")
+    os.chmod(w_state / "u-job" / "2026-12-26.state.json", 0o600)
+    marker17 = tmp_path / "cap17.txt"
+    s17 = run_wrapper("att-17", [sys.executable, "-c", f"open({str(marker17)!r}, 'w').write('x')"], mode="exec", allow_overlap=True)
+    assert s17 is not None and s17["status"] == "target_unresolved_full"
+    assert not marker17.exists()
+    assert len(json.loads((w_state / "u-job" / "2026-12-26.state.json").read_text())["unresolved_attempts"]) == 16
+
+    # Local execution path: A unresolved -> override B ambiguous -> BOTH preserved; capacity 16 -> refused!
+    loc_root = tmp_path / "loc"
+    loc_root.mkdir(mode=0o700)
+    os.chmod(loc_root, 0o700)
+    state = _setup_home(loc_root, monkeypatch)
+    fleet_l = _write_fleet(loc_root, bigmac=False, mac=True, vps=False)
+    bf, lb = _write_beacons(loc_root, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+    monkeypatch.setattr(mod, "_target_policy_overlay_path", lambda: fleet_l)
+    calls = {"n": 0}
+
+    def fake_paseo_amb(argv, **kw):
+        if _is_reader_cmd(argv):
+            return _empty_reader()
+        calls["n"] += 1
+        uid = UUID_1 if calls["n"] == 1 else UUID_2
+        return _bproc(0, json.dumps({"data": {"agentId": uid, "status": "permission"}}).encode("utf-8"))
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_paseo_amb)
+    base_args = [
+        "--job", "loc-u", "--mode", "paseo-agent", "--provider", "codex", "--paseo-mode", "bypass",
+        "--prompt", "hi", "--window-key", "2026-12-26", "--fleet-overlay", str(fleet_l),
+        "--beacons-file", str(bf), "--local-beacon", str(lb), "--state-dir", str(state),
+        "--no-notify", "--json",
+    ]
+    assert mod.main(base_args) == 1
+    capsys.readouterr()
+    assert mod.main([*base_args, "--allow-overlap-on-ambiguous"]) == 1
+    capsys.readouterr()
+    loc_saved = json.loads((state / "loc-u" / "2026-12-26.state.json").read_text(encoding="utf-8"))
+    assert {u["agent_id"] for u in loc_saved["unresolved_attempts"]} == {UUID_1, UUID_2}
+
+    # Local capacity-16 refusal
+    loc_digest = loc_saved["command_digest"]
+    loc_cap16 = mod._make_ambiguous_from_unresolved(
+        job="loc-u", window_key="2026-12-26", command_digest=loc_digest,
+        unresolved_attempts=[{**e, "executor_host": "mac"} for e in cap16_entries],
+    )
+    (state / "loc-u" / "2026-12-26.state.json").write_text(json.dumps(loc_cap16), encoding="utf-8")
+    os.chmod(state / "loc-u" / "2026-12-26.state.json", 0o600)
+    calls_before = calls["n"]
+    rc_l17 = mod.main([*base_args, "--allow-overlap-on-ambiguous"])
+    assert rc_l17 == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "target_unresolved_full"
+    assert calls["n"] == calls_before
+
+
+def test_r6_remote_writer_classifier_matrix_overflow_and_reader_inaccessible(tmp_path: Path, monkeypatch):
+    """Remote writer shares classifier (refuses unknown state, bad ambiguous, bad running, 400-digit int epoch); reader distinguishes ENOENT vs inaccessible."""
+    # 1. Overflow-safe local helpers on 400-digit integer
+    huge = 10**400
+    assert mod._valid_epoch(huge) is None
+    assert mod._valid_ttl(huge) is None
+    assert mod._safe_float(huge) is None
+
+    # 2. Real remote writer matrix: refuses to overwrite ANY malformed/unknown state (ack=corrupt_existing)
+    rstate = tmp_path / "rw_state"
+    jdir = rstate / "mat-job"
+    jdir.mkdir(parents=True, mode=0o700)
+    os.chmod(rstate, 0o700)
+    os.chmod(jdir, 0o700)
+    digest = "c" * 64
+    now = time.time()
+    good_replica = mod._validate_and_sanitize_state_record({
+        "schema_version": 1, "state": "succeeded", "job": "mat-job", "window_key": "2026-12-26",
+        "command_digest": digest, "executor_host": "mac", "exit_code": 0, "attempt_id": "att-rep-1",
+    })
+    assert good_replica is not None
+    payload_bytes = mod._encode_bounded_state_json(good_replica)
+    writer_script = mod._build_remote_writer_script(
+        str(rstate), "mat-job", "2026-12-26", digest, "att-rep-1", {"mac", "vps-hub"}, payload_bytes,
+    )
+
+    bad_records = [
+        # Unknown state string
+        {"schema_version": 1, "state": "mystery", "job": "mat-job", "window_key": "2026-12-26", "command_digest": digest, "executor_host": "vps-hub"},
+        # Malformed ambiguous missing started_epoch
+        {"schema_version": 1, "state": "ambiguous", "job": "mat-job", "window_key": "2026-12-26", "command_digest": digest, "executor_host": "vps-hub", "attempt_id": "a1"},
+        # Invalid running missing/bad attempt_id
+        {"schema_version": 1, "state": "running", "job": "mat-job", "window_key": "2026-12-26", "command_digest": digest, "executor_host": "vps-hub", "attempt_id": "bad id!", "started_epoch": now, "ttl_s": 120, "expires_epoch": now + 120},
+        # 400-digit integer epoch (must not raise OverflowError!)
+        {"schema_version": 1, "state": "ambiguous", "job": "mat-job", "window_key": "2026-12-26", "command_digest": digest, "executor_host": "vps-hub", "attempt_id": "a2", "started_epoch": huge},
+    ]
+    st_file = jdir / "2026-12-26.state.json"
+    for bad in bad_records:
+        raw_before = json.dumps(bad)
+        st_file.write_text(raw_before, encoding="utf-8")
+        os.chmod(st_file, 0o600)
+        p = subprocess.run([sys.executable, "-c", writer_script], capture_output=True, timeout=15)
+        assert p.returncode == 0
+        ack, _ = mod._parse_writer_ack(p.stdout, expected_attempt_id="att-rep-1", expected_command_digest=digest)
+        assert ack == "corrupt_existing"
+        assert st_file.read_text(encoding="utf-8") == raw_before
+
+    # 3. Real remote reader distinguishes ENOENT (absent) vs inaccessible (symlink/untrusted/chmod 000)
+    absent_script = mod._build_remote_reader_script(str(rstate), "no-such-job", "2026-12-26")
+    p_abs = subprocess.run([sys.executable, "-c", absent_script], capture_output=True, timeout=10)
+    assert p_abs.returncode == 0 and json.loads(p_abs.stdout.decode())["status"] == "absent"
+
+    sym_dir = rstate / "sym-job"
+    sym_dir.symlink_to(jdir)
+    inacc_script = mod._build_remote_reader_script(str(rstate), "sym-job", "2026-12-26")
+    p_inacc = subprocess.run([sys.executable, "-c", inacc_script], capture_output=True, timeout=10)
+    assert p_inacc.returncode == 0 and json.loads(p_inacc.stdout.decode())["status"] == "inaccessible"
+
+    # check_peer_state maps reader status='inaccessible' to fail-closed corrupt_state (peer_state_inaccessible)
+    hosts = {
+        "mac": {"name": "mac", "eligible_workers": True, "home": str(tmp_path)},
+        "vps-hub": {"name": "vps-hub", "eligible_workers": True, "home": str(tmp_path), "ssh_alias": "vps-hub"},
+    }
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", lambda argv, **kw: _bproc(0, p_inacc.stdout))
+    pk, prec = mod.check_peer_state(
+        hosts, "mac", str(rstate), "sym-job", "2026-12-26",
+        command_digest=digest, now_ts=now, valid_non_excluded_hosts={"mac", "vps-hub"},
+    )
+    assert pk == "corrupt_state" and prec is not None and prec["reason_code"] == "peer_state_inaccessible"
+
+
+def test_r6_legacy_journal_blocks_local_and_wrapper_and_reconciliation_cache_races(tmp_path: Path, monkeypatch, capsys):
+    """Legacy .done.json cannot short-circuit a live journal locally OR via wrapper; busy/corrupt/fsync cache races stay honest."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=False, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+    now = time.time()
+
+    def write_live_journal(jdir: Path, job: str, digest: str):
+        jdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(jdir, 0o700)
+        jp = jdir / "2026-12-26.journal.json"
+        jp.write_text(json.dumps({
+            "schema_version": 1, "job": job, "window_key": "2026-12-26", "command_digest": digest,
+            "unresolved": {"att-prior": {"attempt_id": "att-prior", "target_host": "vps-hub", "initiator_host": "mac", "started_at": mod._utc_now_iso(now - 60), "started_epoch": now - 60}},
+        }), encoding="utf-8")
+        os.chmod(jp, 0o600)
+        return jp
+
+    # (a) Local digest-less legacy .done.json WITH live .journal.json MUST NOT short-circuit to 0!
+    dig_a = mod.compute_command_digest(mode="exec", job="leg-loc", raw_cmd=["true"], allow_exit={0})
+    jdir_a = state / "leg-loc"
+    jp_a = write_live_journal(jdir_a, "leg-loc", dig_a)
+    (jdir_a / "2026-12-26.done.json").write_text(json.dumps({
+        "schema_version": 1, "status": "succeeded", "job": "leg-loc",
+        "window_key": "2026-12-26", "host": "mac", "exit_code": 0,
+    }), encoding="utf-8")
+    os.chmod(jdir_a / "2026-12-26.done.json", 0o600)
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", lambda argv, **kw: _empty_reader())
+    rc_a = mod.main([
+        "--job", "leg-loc", "--window-key", "2026-12-26", "--fleet-overlay", str(fleet),
+        "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc_a == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "ambiguous_fail_closed"
+    assert jp_a.exists()
+
+    # (b) Remote wrapper returning legacy_v1 already_succeeded WITH live .journal.json MUST NOT short-circuit to 0!
+    dig_b = mod.compute_command_digest(mode="exec", job="leg-wrap", raw_cmd=["true"], allow_exit={0})
+    jdir_b = state / "leg-wrap"
+    jp_b = write_live_journal(jdir_b, "leg-wrap", dig_b)
+
+    def fake_wrap_legacy(argv, **kw):
+        if _is_reader_cmd(argv):
+            return _empty_reader()
+        cfg = _extract_embedded_cfg(argv)
+        return _bproc(0, _make_wrapper_sentinel({
+            "version": 1, "attempt_id": cfg["attempt_id"], "status": "already_succeeded",
+            "state_record": {
+                "schema_version": 1, "state": "succeeded", "job": "leg-wrap",
+                "window_key": "2026-12-26", "legacy_v1": True, "executor_host": "vps-hub", "exit_code": 0,
+            },
+        }))
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_wrap_legacy)
+    rc_b = mod.main([
+        "--job", "leg-wrap", "--window-key", "2026-12-26", "--hosts", "vps-hub",
+        "--allow-overlap-on-ambiguous", "--fleet-overlay", str(fleet),
+        "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc_b == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "ambiguous_fail_closed"
+    assert jp_b.exists()
+
+    # (c) Peer reconciliation when local .exec lock is busy -> peer_succeeded_local_cache_busy + preserves journal!
+    dig_c = mod.compute_command_digest(mode="exec", job="rec-busy", raw_cmd=["true"], allow_exit={0})
+    jdir_c = state / "rec-busy"
+    jp_c = write_live_journal(jdir_c, "rec-busy", dig_c)
+    peer_ok = {
+        "schema_version": 1, "state": "succeeded", "job": "rec-busy", "window_key": "2026-12-26",
+        "command_digest": dig_c, "executor_host": "vps-hub", "exit_code": 0, "attempt_id": "att-peer-1",
+    }
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", lambda argv, **kw: _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": peer_ok, "legacy_done": None}).encode("utf-8")))
+    dfd_c = os.open(jdir_c, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    lfd_c = mod._open_and_verify_lock_fd(dfd_c, ".exec.2026-12-26.lock")
+    fcntl.flock(lfd_c, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        rc_c = mod.main([
+            "--job", "rec-busy", "--window-key", "2026-12-26", "--fleet-overlay", str(fleet),
+            "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+        ])
+        assert rc_c == 0
+        out_c = json.loads(capsys.readouterr().out)
+        assert out_c["status"] == "peer_succeeded_local_cache_busy"
+        assert out_c["local_cache_status"] == "skipped_busy"
+        assert jp_c.exists()
+    finally:
+        fcntl.flock(lfd_c, fcntl.LOCK_UN)
+        os.close(lfd_c)
+        os.close(dfd_c)
+
+    # (d) Corrupt local cache racing during peer reconciliation AND normal closeout -> local_cache_corrupt (exit 1, preserves journal)!
+    orig_pub = mod._publish_state_monotonic_locked
+    monkeypatch.setattr(mod, "_publish_state_monotonic_locked", lambda *a, **kw: ("corrupt_state", {"reason_code": "corrupt_state_file"}, None))
+    rc_d1 = mod.main([
+        "--job", "rec-busy", "--window-key", "2026-12-26", "--fleet-overlay", str(fleet),
+        "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc_d1 == 1
+    out_d1 = json.loads(capsys.readouterr().out)
+    assert out_d1["status"] == "local_cache_corrupt" and out_d1["local_cache_status"] == "corrupt"
+    assert jp_c.exists()
+
+    # Normal remote closeout racing with corrupt local cache -> local_cache_corrupt (exit 1), NOT ok!
+    def fake_remote_ok(argv, **kw):
+        if _is_reader_cmd(argv):
+            return _empty_reader()
+        if _is_writer_cmd(argv):
+            return _bproc(0, _make_bound_writer_ack(argv, "ok"))
+        cfg = _extract_embedded_cfg(argv)
+        return _bproc(0, _make_wrapper_sentinel({
+            "version": 1, "attempt_id": cfg["attempt_id"], "status": "executed",
+            "child_rc": 0, "signaled": False, "timed_out": False, "terminated": True,
+            "done_written": True, "ambiguous": False, "reason_code": "ok",
+            "agent_id": None, "agent_status": None, "diag_preview": "", "durability_warning": None,
+        }))
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_remote_ok)
+    rc_d2 = mod.main([
+        "--job", "close-corrupt", "--window-key", "2026-12-26", "--hosts", "vps-hub",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc_d2 == 1
+    out_d2 = json.loads(capsys.readouterr().out)
+    assert out_d2["status"] == "local_cache_corrupt" and out_d2["local_cache_status"] == "corrupt"
+    assert (state / "close-corrupt" / "2026-12-26.journal.json").exists()
+
+    # (e) Peer reconciliation with local dir_fsync_failed -> ok_durability_warning, NOT clean reconciled_succeeded, keeps journal!
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", lambda argv, **kw: _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": peer_ok, "legacy_done": None}).encode("utf-8")))
+    monkeypatch.setattr(mod, "_publish_state_monotonic_locked", lambda *a, **kw: ("ok", peer_ok, "dir_fsync_failed"))
+    rc_e = mod.main([
+        "--job", "rec-busy", "--window-key", "2026-12-26", "--fleet-overlay", str(fleet),
+        "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc_e == 0
+    out_e = json.loads(capsys.readouterr().out)
+    assert out_e["status"] == "peer_succeeded_durability_warning"
+    assert out_e["local_cache_status"] == "ok_durability_warning"
+    assert out_e["durability_warning"] == "dir_fsync_failed"
+    assert jp_c.exists()
+    monkeypatch.setattr(mod, "_publish_state_monotonic_locked", orig_pub)
