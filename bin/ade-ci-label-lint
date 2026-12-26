@@ -7,36 +7,108 @@ from pathlib import Path
 import re
 import sys
 
-HOSTED = re.compile(r"(?:ubuntu-(?:latest|24\.04|22\.04|20\.04)|(?:macos|windows)-[\w.-]+)", re.I)
-MATRIX = re.compile(r"""\$\{\{\s*matrix(?:\.([\w.-]+)|\[['"]([\w.-]+)['"]\])\s*\}\}""")
+HOSTED = re.compile(r"(?:ubuntu|macos|windows)-[\w.-]+", re.I)
+SELECTOR = r"""\.([\w-]+)|\[\s*(?:'([^']+)'|"([^"]+)")\s*\]"""
+MATRIX = re.compile(r"\$\{\{\s*matrix((?:" + SELECTOR + r")+?)\s*\}\}")
 WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-hosted[ \t]+\S")
+MAX_DEPTH = 64
+MAX_NODES = 20_000
+STRING = "tag:yaml.org,2002:str"
+
+
+def location(mark):
+    return f"line {mark.line + 1}, column {mark.column + 1}"
+
+
+def compose(source, yaml):
+    class BoundedLoader(yaml.SafeLoader):
+        depth = 0
+        count = 0
+
+        def compose_node(self, parent, index):
+            self.depth += 1
+            self.count += 1
+            if self.depth > MAX_DEPTH or self.count > MAX_NODES:
+                raise ValueError(f"YAML structure exceeds node/depth limit at {location(self.peek_event().start_mark)}")
+            try:
+                return super().compose_node(parent, index)
+            finally:
+                self.depth -= 1
+
+    return yaml.compose(source, Loader=BoundedLoader)
+
+
+def validate_tree(root):
+    # Count visits rather than identities so repeated aliases consume the budget.
+    pending = [(root, 1)] if root is not None else []
+    count = 0
+    while pending:
+        node, depth = pending.pop()
+        count += 1
+        if depth > MAX_DEPTH or count > MAX_NODES:
+            raise ValueError(f"YAML alias expansion exceeds node/depth limit at {location(node.start_mark)}")
+        if node.id == "sequence":
+            pending.extend((child, depth + 1) for child in node.value)
+        if node.id == "mapping":
+            keys = set()
+            for key, value in node.value:
+                if key.id != "scalar" or key.tag.endswith(":merge"):
+                    raise ValueError(f"unsupported YAML mapping key at {location(key.start_mark)}")
+                if key.value in keys:
+                    raise ValueError(f"duplicate YAML mapping key at {location(key.start_mark)}")
+                keys.add(key.value)
+                pending.extend(((key, depth + 1), (value, depth + 1)))
 
 
 def entries(node):
     return node.value if node and node.id == "mapping" else ()
 
 
+def pair(node, name):
+    return next(((key, value) for key, value in entries(node) if key.value == name), (None, None))
+
+
 def field(node, name):
-    return next((value for key, value in entries(node) if key.id == "scalar" and key.value == name), None)
+    return pair(node, name)[1]
 
 
 def items(node):
     return node.value if node and node.id == "sequence" else ()
 
 
-def candidates(node, matrix):
+def scalars(node):
+    if node is None:
+        return
     if node.id == "sequence":
-        return [label for item in node.value if item.id == "scalar" for label in candidates(item, matrix)]
-    if node.id != "scalar":
-        return []
-    match = MATRIX.fullmatch(node.value)
+        for child in node.value:
+            yield from scalars(child)
+    elif node.id == "scalar":
+        yield node
+
+
+def matrix_values(node, path, budget):
+    if next(budget, None) is None:
+        raise ValueError("matrix runner lookup exceeds traversal limit")
+    if node is None:
+        return
+    if node.id == "sequence":
+        for child in items(node):
+            yield from matrix_values(child, path, budget)
+    elif path:
+        yield from matrix_values(field(node, path[0]), path[1:], budget)
+    elif node.id == "scalar":
+        yield node
+
+
+def candidates(runner, matrix, budget):
+    match = MATRIX.fullmatch(runner.value.strip())
     if not match:
-        return [node]
-    axis = match.group(1) or match.group(2)
-    return [
-        *items(field(matrix, axis)),
-        *(value for row in items(field(matrix, "include")) if (value := field(row, axis)) is not None),
-    ]
+        yield runner
+        return
+    path = tuple(next(part for part in key if part) for key in re.findall(SELECTOR, match[1]))
+    yield from matrix_values(matrix, path, budget)
+    for row in items(field(matrix, "include")):
+        yield from matrix_values(row, path, budget)
 
 
 def waived(node, lines, *, key=False):
@@ -56,35 +128,55 @@ def waived(node, lines, *, key=False):
 def lint(path, yaml):
     source = path.read_text(encoding="utf-8")
     lines = source.splitlines()
-    workflow = yaml.compose(source, Loader=yaml.SafeLoader)
+    workflow = compose(source, yaml)
+    validate_tree(workflow)
+    budget = iter(range(MAX_NODES))
     for job_key, job in entries(field(workflow, "jobs")):
+        if job_key.tag != STRING:
+            raise ValueError(f"expected a string job key at {location(job_key.start_mark)}")
         matrix = field(field(job, "strategy"), "matrix")
         for key, value in entries(job):
             if key.id != "scalar" or key.value != "runs-on" or waived(key, lines, key=True) or waived(value, lines):
                 continue
-            labels = field(value, "labels") if value.id == "mapping" else value
-            if labels is None or waived(labels, lines):
+            labels_key, labels = pair(value, "labels") if value.id == "mapping" else (None, value)
+            if labels is None or (labels_key and waived(labels_key, lines, key=True)) or waived(labels, lines):
                 continue
-            for runner in items(labels) if labels.id == "sequence" else [labels]:
+            for runner in scalars(labels):
                 if waived(runner, lines):
                     continue
-                for candidate in candidates(runner, matrix):
-                    if candidate.id == "scalar" and HOSTED.fullmatch(candidate.value) and not waived(candidate, lines):
+                for candidate in candidates(runner, matrix, budget):
+                    label = candidate.value.strip()
+                    if HOSTED.fullmatch(label) and not waived(candidate, lines):
                         yield {
                             "path": str(path),
                             "line": runner.start_mark.line + 1,
                             "job": job_key.value,
-                            "label": candidate.value,
+                            "label": label,
                         }
+
+
+def reject_symlink(path):
+    if path.is_symlink():
+        raise ValueError(f"{path}: symlinks are unsupported for workflow inputs")
 
 
 def workflow_paths(paths):
     for path in paths:
+        path = path.absolute()
+        for component in (*reversed(path.parents), path):
+            reject_symlink(component)
         if path.is_dir():
-            workflows = path / ".github" / "workflows"
+            github = path / ".github"
+            workflows = github / "workflows"
+            reject_symlink(github)
+            reject_symlink(workflows)
             if workflows.is_dir():
-                yield from sorted(file for file in workflows.iterdir()
-                                  if file.suffix in {".yml", ".yaml"} and file.is_file())
+                for file in sorted(workflows.iterdir()):
+                    reject_symlink(file)
+                    if file.suffix in {".yml", ".yaml"} and file.is_file():
+                        if not file.resolve().is_relative_to(path.resolve()):
+                            raise ValueError(f"{file}: workflow is outside the repository")
+                        yield file
         elif path.is_file() and path.suffix in {".yml", ".yaml"}:
             yield path
         else:
@@ -114,7 +206,15 @@ def main():
             for path in paths:
                 try:
                     violations.extend(lint(path, yaml))
-                except (OSError, ValueError, RecursionError, yaml.YAMLError) as exc:
+                except yaml.YAMLError as exc:
+                    mark = getattr(exc, "problem_mark", None)
+                    where = f" at {location(mark)}" if mark is not None else ""
+                    errors.append(f"{path}: invalid YAML ({type(exc).__name__}){where}")
+                except UnicodeError:
+                    errors.append(f"{path}: invalid UTF-8")
+                except RecursionError:
+                    errors.append(f"{path}: YAML nesting exceeds parser limit")
+                except (OSError, ValueError) as exc:
                     errors.append(f"{path}: {exc}")
     if args.json:
         print(json.dumps({"violations": violations, "errors": errors}))

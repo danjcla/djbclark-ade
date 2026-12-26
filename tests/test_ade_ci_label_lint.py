@@ -23,6 +23,8 @@ def workflow(tmp_path, source, name="ci.yml"):
 
 @pytest.mark.parametrize("label", [
     "ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04", "ubuntu-20.04",
+    "ubuntu-slim", "ubuntu-24.04-arm", "ubuntu-22.04-arm", "ubuntu-26.04",
+    "ubuntu-26.04-arm", "ubuntu-latest-8-cores",
     "macos-26", "macos-latest", "windows-2025", "windows-latest",
 ])
 def test_hosted_labels(tmp_path, label):
@@ -57,7 +59,7 @@ def test_sequences_mapping_matrix_and_non_job_text(tmp_path):
                   - os: macos-26
             runs-on: "${{ matrix['os'] }}"
           step:
-            runs-on: ubuntu-slim
+            runs-on: self-hosted
             steps:
               - run: |
                   runs-on: ubuntu-latest
@@ -84,7 +86,7 @@ def test_overrides_and_allowed_labels(tmp_path):
               - windows-latest # ade-ci-label-lint: allow-hosted migration
               - self-hosted
           allowed:
-            runs-on: [self-hosted, blacksmith-2vcpu-ubuntu-2404, warp-ubuntu, ubuntu-slim]
+            runs-on: [self-hosted, blacksmith-2vcpu-ubuntu-2404, warp-ubuntu]
           called:
             uses: owner/repo/.github/workflows/test.yml@main
         """)
@@ -117,3 +119,108 @@ def test_bad_input_and_no_workflows(tmp_path):
     report = json.loads(result.stdout)
     assert report["violations"] == []
     assert str(path) in report["errors"][0]
+
+
+@pytest.mark.parametrize("target_exists", [True, False])
+@pytest.mark.parametrize("kind", ["file", "workflows", "github"])
+def test_symlinks_are_rejected(tmp_path, target_exists, kind):
+    repo = tmp_path / "repo"
+    target = tmp_path / "outside"
+    if kind == "file":
+        link = repo / ".github" / "workflows" / "escape.yml"
+        if target_exists:
+            target.write_text("outside-content: [secret", encoding="utf-8")
+    else:
+        link = repo / ".github"
+        if kind == "workflows":
+            link /= "workflows"
+        if target_exists:
+            directory = target / "workflows" if kind == "github" else target
+            directory.mkdir(parents=True)
+            (directory / "escape.yml").write_text("outside-content: [secret", encoding="utf-8")
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target, target_is_directory=kind != "file")
+    for path in (repo, repo / ".github" / "workflows" / "escape.yml"):
+        result = run("--private", "--json", path)
+        assert result.returncode == 2
+        assert "symlink" in json.loads(result.stdout)["errors"][0]
+        assert "outside-content" not in result.stdout
+
+
+@pytest.mark.parametrize("format_args", [[], ["--json"]])
+def test_yaml_diagnostic_does_not_expose_source(tmp_path, format_args):
+    path = workflow(tmp_path, "TOP_SECRET_KEY: [unclosed_token_12345")
+    result = run("--private", *format_args, path)
+    assert result.returncode == 2
+    diagnostic = json.loads(result.stdout)["errors"][0] if format_args else result.stderr
+    assert str(path) in diagnostic
+    assert "invalid YAML (ParserError) at line 1, column" in diagnostic
+    assert "TOP_SECRET_KEY" not in diagnostic
+    assert "unclosed_token_12345" not in diagnostic
+
+
+@pytest.mark.parametrize("source", [
+    "jobs: " + "[" * 100 + "null" + "]" * 100,
+    "cycle: &cycle [*cycle]\njobs: {}",
+    "base: &n0 [self-hosted]\n" + "".join(
+        f"node{i}: &n{i} [*n{i-1}, *n{i-1}, *n{i-1}, *n{i-1}]\n" for i in range(1, 10)
+    ) + "jobs: {}",
+])
+def test_yaml_bounds(tmp_path, source):
+    result = run("--private", "--json", workflow(tmp_path, source))
+    assert result.returncode == 2
+    assert "node/depth limit" in json.loads(result.stdout)["errors"][0]
+
+
+@pytest.mark.parametrize(("matrix", "runner", "expected"), [
+    ("{os: [[self-hosted, linux], [ubuntu-24.04]]}", "${{ matrix.os }}", "ubuntu-24.04"),
+    ("{include: [{os: [self-hosted, ubuntu-24.04]}]}", "${{ matrix.os }}", "ubuntu-24.04"),
+    ("{os: [ubuntu-24.04]}", "' ${{ matrix.os }} '", "ubuntu-24.04"),
+    ("{os: [ubuntu-24.04]}", '"${{ matrix[ \'os\' ] }}"', "ubuntu-24.04"),
+    ("{include: [{runner: {os: macos-26}}]}", "${{ matrix.runner.os }}", "macos-26"),
+    ("{runner: [{os: [windows-latest]}]}", """'${{ matrix.runner[ "os" ] }}'""", "windows-latest"),
+    ("{runner: {os: [ubuntu-24.04]}}", "${{ matrix.runner.os }}", "ubuntu-24.04"),
+    ("{}", "[self-hosted, [linux, [ubuntu-24.04]]]", "ubuntu-24.04"),
+    ("{}", "|\n      ubuntu-latest", "ubuntu-latest"),
+    ("{}", ">\n      ubuntu-latest", "ubuntu-latest"),
+])
+def test_nested_and_padded_runner_labels(tmp_path, matrix, runner, expected):
+    path = workflow(tmp_path, f"jobs:\n  build:\n    strategy:\n      matrix: {matrix}\n    runs-on: {runner}\n")
+    result = run("--private", "--json", path)
+    assert result.returncode == 1
+    assert [violation["label"] for violation in json.loads(result.stdout)["violations"]] == [expected]
+
+
+@pytest.mark.parametrize("source", [
+    "jobs: {}\njobs: {build: {runs-on: ubuntu-latest}}",
+    "jobs: {build: {runs-on: {labels: self-hosted, labels: ubuntu-latest}}}",
+    "jobs: {build: {strategy: {matrix: {}, matrix: {os: [ubuntu-latest]}}}}",
+    "jobs: { [a, b]: { runs-on: ubuntu-latest } }",
+    "jobs: {42: {runs-on: ubuntu-latest}}",
+])
+def test_invalid_mapping_keys(tmp_path, source):
+    result = run("--private", "--json", workflow(tmp_path, source))
+    assert result.returncode == 2
+    assert "key at line" in json.loads(result.stdout)["errors"][0]
+    assert not result.stderr
+
+
+def test_mapping_labels_header_waiver(tmp_path):
+    path = workflow(tmp_path, """
+        jobs:
+          build:
+            runs-on:
+              group: private-group
+              labels: # ade-ci-label-lint: allow-hosted migration
+                - ubuntu-latest
+        """)
+    assert run("--private", path).returncode == 0
+
+
+def test_repeated_matrix_lookup_is_bounded(tmp_path):
+    labels = "\n".join("      - ${{ matrix.os }}" for _ in range(150))
+    items = ", ".join(["self-hosted"] * 150)
+    path = workflow(tmp_path, f"jobs:\n  build:\n    strategy:\n      matrix: {{os: [{items}]}}\n    runs-on:\n{labels}\n")
+    result = run("--private", "--json", path)
+    assert result.returncode == 2
+    assert "matrix runner lookup exceeds traversal limit" in json.loads(result.stdout)["errors"][0]

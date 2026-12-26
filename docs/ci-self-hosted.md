@@ -47,7 +47,8 @@ jobs:
       labels: [self-hosted, linux, x64, vps-hub]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      # Replace the placeholder with the reviewed upstream checkout commit SHA.
+      - uses: actions/checkout@0000000000000000000000000000000000000000
         with:
           persist-credentials: false
 ```
@@ -60,12 +61,12 @@ runner and network. Review workflows individually before enrollment.
 
 ## vps-hub — two rootless Podman slots
 
-Host snapshot on Dec 26: NixOS x86_64, 8 vCPU, 23 GiB RAM (~7.9 GiB free),
-4 GiB swap, Podman available, and Gradle cache on tailnet TCP 5071. Start with
-1.5 CPUs and 2.5 GiB per job. Two instances cap nominal runner consumption at
-3 CPUs and 5 GiB, leaving headroom for the cache and agents. Tune only after
-observing queueing, cgroup pressure and Gradle cache latency with both slots
-busy.
+Host snapshot on 2026-12-26: NixOS x86_64, 8 vCPU, 23 GiB RAM,
+about 5 GiB available with all 4 GiB swap in use, and Gradle cache on tailnet
+TCP 5071. Admit one slot initially at one CPU and 1536 MiB, with no swap.
+Enable the second only after verifying memory pressure, cache latency and
+agent responsiveness. Two slots are the ceiling and cap CI at two CPUs and
+3 GiB combined.
 
 First build an Ubuntu 24.04 x64 image with a reviewed GitHub Actions runner
 release unpacked in `/opt/actions-runner`, runner OS dependencies and Git.
@@ -75,64 +76,106 @@ Set the image USER to an unprivileged user who owns the runner directory.
 Include only tools needed by the migrated jobs. Container actions and services
 require separate runtime support, so use the bridge for such jobs until proven.
 
-Merge the following NixOS template into the staged host configuration. Set
-`uid` and both subordinate ranges after checking allocations. Migrate one
-slot at a time. This module declares exactly two manually started units.
+Merge the following NixOS module into the staged configuration. Replace
+the four UID/GID placeholders with unused host IDs after checking allocations.
+UID 992 already belongs to `acme` and GID 992 to `sudo-secretspec` on
+`vps-hub`. Check subordinate ranges independently. Each slot has a separate
+rootless store, home and runtime directory. The two units are manually
+started after admission.
 
 ```nix
-{ pkgs, ... }:
+{ lib, pkgs, ... }:
 let
-  uid = 992;
-  subId = 240000;
-  slot = number: {
-    description = "Ephemeral private CI runner slot ${number}";
-    after = [ "network-online.target" ];
-    wants = [ "network-online.target" ];
-    serviceConfig = {
-      User = "ade-ci-runner";
-      Group = "ade-ci-runner";
-      RuntimeDirectory = "ade-ci-slot-${number}";
-      Environment = "XDG_RUNTIME_DIR=/run/ade-ci-slot-${number}";
-      LoadCredential = "runner.jit:/run/ade-ci-control/slot-${number}.jit";
-      CPUQuota = "150%";
-      MemoryMax = "2560M";
-      MemorySwapMax = "0";
-      TasksMax = 512;
-      Delegate = true;
-      Restart = "no";
-      RuntimeMaxSec = "40min";
-      TimeoutStopSec = "30s";
-      ExecStart = pkgs.writeShellScript "ade-ci-slot-${number}" ''
-        set -eu
-        exec ${pkgs.podman}/bin/podman run --rm --pull=never \
-          --name ade-ci-slot-${number} --cgroups=disabled \
-          --network=pasta --cap-drop=ALL --security-opt=no-new-privileges \
-          --entrypoint=/bin/bash -i localhost/ade-actions-ubuntu-2404:validated \
-          -ec 'cd /opt/actions-runner; IFS= read -r jit; exec ./run.sh --jitconfig "$jit"' \
-          < "$CREDENTIALS_DIRECTORY/runner.jit"
-      '';
-      ExecStopPost = "-${pkgs.podman}/bin/podman rm -f --ignore ade-ci-slot-${number}";
-    };
-    path = [ pkgs.shadow pkgs.passt ];
-  };
-in {
-  virtualisation.podman.enable = true;
-  users.groups.ade-ci-runner = {};
-  users.users.ade-ci-runner = {
+  slot1Uid = throw "Set an unused UID for ade-ci-slot-1";
+  slot1Gid = throw "Set an unused GID for ade-ci-slot-1";
+  slot2Uid = throw "Set an unused UID for ade-ci-slot-2";
+  slot2Gid = throw "Set an unused GID for ade-ci-slot-2";
+  allowGradleCache = false;
+  podman = "${pkgs.podman}/bin/podman --cgroup-manager=cgroupfs";
+  slotUser = name: uid: subId: {
     isSystemUser = true;
     inherit uid;
-    group = "ade-ci-runner";
-    home = "/var/lib/ade-ci-runner";
+    group = name;
+    home = "/var/lib/${name}";
     createHome = true;
     subUidRanges = [{ startUid = subId; count = 65536; }];
     subGidRanges = [{ startGid = subId; count = 65536; }];
+  };
+  slot = number:
+    let name = "ade-ci-slot-${number}"; in {
+      description = "Ephemeral private CI runner slot ${number}";
+      after = [ "network-online.target" "nftables.service" ];
+      wants = [ "network-online.target" ];
+      requires = [ "nftables.service" ];
+      path = [ "/run/wrappers" pkgs.passt ];
+      serviceConfig = {
+        User = name;
+        Group = name;
+        RuntimeDirectory = name;
+        Environment = "XDG_RUNTIME_DIR=/run/${name}";
+        LoadCredential = "runner.jit:/run/ade-ci-control/slot-${number}.jit";
+        CPUQuota = "100%";
+        MemoryMax = "1536M";
+        MemorySwapMax = "0";
+        TasksMax = 512;
+        Restart = "no";
+        RuntimeMaxSec = "40min";
+        TimeoutStopSec = "30s";
+        ExecStart = pkgs.writeShellScript name ''
+          set -eu
+          exec ${podman} run --rm --pull=never \
+            --name ${name} --cgroups=disabled \
+            --network=pasta --cap-drop=ALL --security-opt=no-new-privileges \
+            --entrypoint=/bin/bash -i localhost/ade-actions-ubuntu-2404:validated \
+            -ec 'cd /opt/actions-runner; IFS= read -r jit; exec ./run.sh --jitconfig "$jit"' \
+            < "$CREDENTIALS_DIRECTORY/runner.jit"
+        '';
+        ExecStopPost = "-${podman} rm -f --ignore ${name}";
+      };
+    };
+in {
+  virtualisation.podman.enable = true;
+  users.groups = {
+    ade-ci-slot-1.gid = slot1Gid;
+    ade-ci-slot-2.gid = slot2Gid;
+  };
+  users.users = {
+    ade-ci-slot-1 = slotUser "ade-ci-slot-1" slot1Uid 240000;
+    ade-ci-slot-2 = slotUser "ade-ci-slot-2" slot2Uid 305536;
   };
   systemd.services = {
     ade-ci-slot-1 = slot "1";
     ade-ci-slot-2 = slot "2";
   };
+  networking.nftables = {
+    enable = true;
+    tables.ade_ci_egress = {
+      family = "inet";
+      content = ''
+        chain output {
+          type filter hook output priority filter; policy accept;
+          meta skuid { ${toString slot1Uid}, ${toString slot2Uid} } jump runner
+        }
+        chain runner {
+          ${lib.optionalString allowGradleCache "ip daddr 100.82.208.87 tcp dport 5071 accept"}
+          oifname "lo" reject
+          fib daddr type local reject
+          ip daddr { 127.0.0.0/8, 100.64.0.0/10 } reject
+          ip6 daddr { ::1, fd7a:115c:a1e0::/48 } reject
+        }
+      '';
+    };
+  };
 }
 ```
+
+The systemd `path` option appends `/bin` to `/run/wrappers`, adding the
+setuid `newuidmap` and `newgidmap` wrappers to PATH. Podman uses the system service's cgroup because `--cgroups=disabled`
+prevents it from creating a separate container cgroup. Selecting the
+`cgroupfs` manager avoids the user-systemd D-Bus and linger dependency.
+Confirm the unit budget covers the runtime, container and `pasta` processes.
+Verify that each slot's `pasta` socket uses its assigned host UID and that DNS
+can resolve through an approved resolver outside the blocked destinations.
 
 An operator-controlled registration controller generates one fresh JIT config
 per slot using the org `generate-jitconfig` endpoint with the group ID,
@@ -148,7 +191,9 @@ host before enabling any replenishment.
 
 Publish no ports, mount no host sockets, home directories or caches, and
 deny container access to host and tailnet services by default. Allow TCP 5071
-only if a workflow explicitly needs an approved cache route. Before pilot
+only if a workflow explicitly needs an approved cache route. The optional
+rule opens exactly `100.82.208.87:5071/tcp` for the two slot UIDs. It
+precedes the local and tailnet rejects because the cache is on this host. Before pilot
 approval, verify the runner cannot bind or interfere with 5071 and benchmark
 the service under two representative jobs. Keep the systemd budget even when
 using the cache.
@@ -175,51 +220,72 @@ controller script is a template for an approved headless admission command
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
+: "${CI_GUEST_KNOWN_HOSTS:?Set the provisioned known-hosts file path}"
+: "${CI_GUEST_SSH_KEY:?Set the dedicated SSH identity path}"
 vm="ade-ci-$(uuidgen)"
-tart clone ade-ci-ubuntu2404 "$vm"
+owner="${PASEO_AGENT_ID:-local}-$$"
+controller_pid=$$
+cloned=no
+heartbeat_pid=
+ssh_pid=
+lease() { ade-vm-reaper lease "$1" --backend tart --name "$vm" --owner "$owner"; }
 cleanup() {
-  tart stop "$vm" || true
-  tart delete "$vm"
+  if [[ -n "$heartbeat_pid" ]]; then kill "$heartbeat_pid" 2>/dev/null || true; fi
+  if [[ -n "$ssh_pid" ]]; then kill "$ssh_pid" 2>/dev/null || true; fi
+  if [[ "$cloned" == yes ]]; then
+    tart stop "$vm" || true
+    tart delete "$vm" || return 1
+  fi
+  for attempt in 1 2 3; do
+    lease release && return 0
+    [[ "$attempt" == 3 ]] || sleep 2
+  done
+  return 1
 }
+lease acquire
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+TART_NO_AUTO_PRUNE=1 tart clone ade-ci-ubuntu2404 "$vm"
+cloned=yes
+tart set "$vm" --cpu 2 --memory 3072
+lease touch
+(
+  while sleep 60; do
+    lease touch || { kill -TERM "$controller_pid"; exit 1; }
+  done
+) &
+heartbeat_pid=$!
 tart run --no-graphics "$vm" </dev/null &
 ip=$(tart ip --wait 120 "$vm")
-ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes "ade-ci@$ip" \
-  'cd /opt/actions-runner && IFS= read -r jit && exec ./run.sh --jitconfig "$jit"'
+exec 3<&0
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o "UserKnownHostsFile=$CI_GUEST_KNOWN_HOSTS" -o GlobalKnownHostsFile=/dev/null \
+  -o HostKeyAlias=ade-ci-ubuntu2404 -o IdentitiesOnly=yes -i "$CI_GUEST_SSH_KEY" "ade-ci@$ip" \
+  'cd /opt/actions-runner && IFS= read -r jit && exec ./run.sh --jitconfig "$jit"' <&3 &
+ssh_pid=$!
+wait "$ssh_pid"
+ssh_pid=
 ```
 
 The Tart clone uses APFS copy-on-write. Use an ephemeral guest network and
-an isolated known-hosts file populated by the provisioning controller.
-Provide external diagnostics and a controller timeout that runs cleanup.
-Confirm the clone has been deleted before admitting another slot.
+provision the known-hosts entry `ade-ci-ubuntu2404` from the reviewed base
+image's host key. Keep the dedicated SSH private key with the controller.
+Remove any default image logins, disable password auth, and supply external
+diagnostics and a controller timeout that runs cleanup. Confirm clone deletion
+before admitting another slot.
 
-Kiri path: use the dedicated Ubuntu guest or container path documented in
-[VM and container operations](../skills/vm-and-containers/SKILL.md). The Kiri
-Docker context puts each disposable Ubuntu runner container inside the VM.
-Rosetta can supply amd64 userspace where the pilot proves it compatible.
-Use an image preloaded in the CI Kiri context and the same reviewed
-runner image contract as Podman. Run the entire script through admitted
-`bgrun`, with the one-time JIT payload on stdin.
+For a lightweight Linux runner use Apple's `container run` with a disposable
+Ubuntu 24.04 arm64 image, one-time JIT payload and no mounts or published
+ports. Require approved egress and verify isolation from host and tailnet
+services before registering the runner. Use the [Apple container
+skill](../apple-container/SKILL.md) for admission, lease and cleanup. If both
+runtimes must coexist, start Apple `container` before Tart (`bridge100` then
+`bridge101`). Starting Apple `container` with a Tart guest up can tear down
+Tart's `bridge100`.
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-name="ade-ci-$(uuidgen)"
-cleanup() { docker --context kiri rm -f "$name" >/dev/null 2>&1 || true; }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-docker --context kiri run --rm --pull=never --name "$name" \
-  --platform linux/arm64 --cpus=2 --memory=3g --cap-drop=ALL \
-  --security-opt=no-new-privileges --entrypoint=/bin/bash -i \
-  ade-actions-ubuntu-2404:validated \
-  -ec 'cd /opt/actions-runner; IFS= read -r jit; exec ./run.sh --jitconfig "$jit"'
-```
-
-Verify the dedicated Kiri context and disable host loopback relay before
-admission. Prefer the Tart clone when a disposable whole guest is required.
+Keep CI off the shared Kiri daemon on `bigmac`. Host loopback relay is a
+daemon-start setting, and restarting it mid-session can interrupt peers.
 Keep permanent macOS runners deferred. If a private macOS job appears,
 coordinate Blacksmith with Skydive, use WarpBuild, or admit an on-demand Tart
 guest.
@@ -254,8 +320,9 @@ trusted-event and fork restrictions apply.
    environment, then require a review check running
    `bin/ade-ci-label-lint --private /path/to/private-checkout` for changes to
    workflow YAML. Use explicit workflow files for narrow reviews. The lint
-   checks literal labels, lists, and direct `matrix.os` or
-   `matrix['os']` selectors with literal axes and include values. Review
+   rejects GitHub-hosted Ubuntu, macOS and Windows label families, including
+   `ubuntu-slim`, ARM and larger variants. It checks nested label lists and
+   direct dotted or quoted-index matrix paths in literal axes and includes. Review
    computed expressions, excluded matrix combinations, reusable workflow
    callers/callees and the actual GitHub runner-group settings separately.
    A same-line `# ade-ci-label-lint: allow-hosted <reason>` on a runner value

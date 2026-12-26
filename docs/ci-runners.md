@@ -47,7 +47,7 @@ The earlier **2026-11-13** snapshot (which promoted jobs `> 10 min` and `>= 1.5x
 
 ## A. Labels (WarpBuild's own mapping, `mcp__warpbuild__suggest_runner_labels`)
 
-Use the corresponding `warp-*` label for private organization CI and for eligible public jobs during a GitHub-hosted runner outage or capacity failure.
+Use these `warp-*` labels when selecting the WarpBuild alternative for private CI or the opt-in fallback for eligible public jobs during a hosted outage or capacity failure.
 
 | GitHub-hosted | WarpBuild |
 |---|---|
