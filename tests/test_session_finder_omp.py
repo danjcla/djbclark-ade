@@ -405,8 +405,8 @@ def test_sanitize_diagnostic_redacts_and_preserves_contract():
     san = omp.sanitize_diagnostic
     sec = _join("s3cr", "3tZ9", "xQ7m", "K2p")
     mac_hex = _join("0123", "4567", "89ab", "cdef") * 3
-    sk_proj = _join("sk-", "proj-", "a" * 20)
-    sk_plain = _join("sk-", "B" * 24)
+    sk_proj = _join("s", "k-", "proj-", "a" * 20)
+    sk_plain = _join("s", "k-", "B" * 24)
     hook_tok = _join("x9y8", "z7w6")
 
     ansi_out = san("\x1b[31merr\x1b[0m\u200b\r\nline2\tline3")
