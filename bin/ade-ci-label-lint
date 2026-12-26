@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Check private GitHub Actions workflows for standard GitHub-hosted runners."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+
+HOSTED = re.compile(r"(?:ubuntu-(?:latest|24\.04|22\.04|20\.04)|(?:macos|windows)-[\w.-]+)", re.I)
+MATRIX = re.compile(r"""\$\{\{\s*matrix(?:\.([\w.-]+)|\[['"]([\w.-]+)['"]\])\s*\}\}""")
+WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-hosted[ \t]+\S")
+
+
+def entries(node):
+    return node.value if node and node.id == "mapping" else ()
+
+
+def field(node, name):
+    return next((value for key, value in entries(node) if key.id == "scalar" and key.value == name), None)
+
+
+def items(node):
+    return node.value if node and node.id == "sequence" else ()
+
+
+def candidates(node, matrix):
+    if node.id == "sequence":
+        return [label for item in node.value if item.id == "scalar" for label in candidates(item, matrix)]
+    if node.id != "scalar":
+        return []
+    match = MATRIX.fullmatch(node.value)
+    if not match:
+        return [node]
+    axis = match.group(1) or match.group(2)
+    return [
+        *items(field(matrix, axis)),
+        *(value for row in items(field(matrix, "include")) if (value := field(row, axis)) is not None),
+    ]
+
+
+def waived(node, lines, *, key=False):
+    if node.id == "scalar" and node.style in ("|", ">"):
+        # A block scalar can carry a comment on its header, outside its content.
+        suffix = lines[node.start_mark.line][node.start_mark.column + 1:]
+        return bool(re.match(r"[1-9+-]*" + WAIVER.pattern, suffix))
+    end = node.end_mark
+    if end.column == 0 or end.line >= len(lines):
+        return False
+    suffix = lines[end.line][end.column:]
+    if key:
+        suffix = suffix.removeprefix(":")
+    return bool(WAIVER.match(suffix))
+
+
+def lint(path, yaml):
+    source = path.read_text(encoding="utf-8")
+    lines = source.splitlines()
+    workflow = yaml.compose(source, Loader=yaml.SafeLoader)
+    for job_key, job in entries(field(workflow, "jobs")):
+        matrix = field(field(job, "strategy"), "matrix")
+        for key, value in entries(job):
+            if key.id != "scalar" or key.value != "runs-on" or waived(key, lines, key=True) or waived(value, lines):
+                continue
+            labels = field(value, "labels") if value.id == "mapping" else value
+            if labels is None or waived(labels, lines):
+                continue
+            for runner in items(labels) if labels.id == "sequence" else [labels]:
+                if waived(runner, lines):
+                    continue
+                for candidate in candidates(runner, matrix):
+                    if candidate.id == "scalar" and HOSTED.fullmatch(candidate.value) and not waived(candidate, lines):
+                        yield {
+                            "path": str(path),
+                            "line": runner.start_mark.line + 1,
+                            "job": job_key.value,
+                            "label": candidate.value,
+                        }
+
+
+def workflow_paths(paths):
+    for path in paths:
+        if path.is_dir():
+            workflows = path / ".github" / "workflows"
+            if workflows.is_dir():
+                yield from sorted(file for file in workflows.iterdir()
+                                  if file.suffix in {".yml", ".yaml"} and file.is_file())
+        elif path.is_file() and path.suffix in {".yml", ".yaml"}:
+            yield path
+        else:
+            raise ValueError(f"{path}: expected a repository directory or YAML workflow file")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--private", action="store_true", help="enforce the private-repository label policy")
+    parser.add_argument("--allow-hosted", action="store_true", help="override the private-repository label policy for this run")
+    parser.add_argument("--json", action="store_true", help="emit a JSON result")
+    parser.add_argument("paths", nargs="+", type=Path, help="repository roots or explicit workflow files")
+    args = parser.parse_args()
+    violations = []
+    errors = []
+    try:
+        paths = list(dict.fromkeys(path.resolve() for path in workflow_paths(args.paths)))
+    except (OSError, ValueError) as exc:
+        paths = []
+        errors.append(str(exc))
+    if args.private and not args.allow_hosted and paths:
+        try:
+            import yaml
+        except ImportError:
+            errors.append("PyYAML is required. Run with a Python environment that already provides PyYAML.")
+        else:
+            for path in paths:
+                try:
+                    violations.extend(lint(path, yaml))
+                except (OSError, ValueError, RecursionError, yaml.YAMLError) as exc:
+                    errors.append(f"{path}: {exc}")
+    if args.json:
+        print(json.dumps({"violations": violations, "errors": errors}))
+    else:
+        for item in violations:
+            print(f"{item['path']}:{item['line']}: job {item['job']}: GitHub-hosted runner {item['label']!r}")
+        for error in errors:
+            print(error, file=sys.stderr)
+        if not violations and not errors:
+            print("No private workflow runner-label violations.")
+    return 2 if errors else int(bool(violations))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
