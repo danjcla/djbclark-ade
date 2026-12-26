@@ -964,46 +964,55 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
   anchor-to-leaf `O_DIRECTORY | O_NOFOLLOW` dirfd traversal (`O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, current UID,
   no `0o022` write bits, `<= 512 KiB`, unique host names and unique **effective SSH destinations** across explicit
   `ssh_alias` and implicit host names, strict boolean fields, validated absolute `exec_path`), plus optional advisory
-  beacons (`fleet_beacons.json`, `beacon.json`) read through verified parent directories. Local host identity resolves
-  against `fleet.toml` host names and `ssh_alias` values (case-insensitive / short-name match); if the local host is
-  not in `fleet.toml`, the runner fails closed (exit `2`) rather than treating itself as a remote SSH target. In
-  `--mode paseo-agent`, any host with `eligible_workers = false` is **hard-refused** at initiator selection
-  (`zero_agent_hold`, even with `--ignore-eligibility`) **and** re-verified on the **physical execution host itself**
-  against that host's own authoritative `~/.config/djbclark-ade/fleet.toml` (never caller `--fleet-overlay`, using
-  target-local identity rather than initiator-supplied target name; fails closed with `target_host_mismatch` or
-  `target_zero_agent_hold`). This guarantee applies specifically to the runner's `--mode paseo-agent` launch path.
-- **Single publication protocol, separate initiator journal & locks:** state directories are walked/created
+  beacons (`fleet_beacons.json`, `beacon.json`) read through verified parent directories. Target host identity uses
+  `socket.gethostname()` unless operator-configured `ADE_FLEET_LOCAL_HOST`, `ADE_FLEET_HOST_NAME`, or `LW_HOST_NAME`
+  service environment variables are set, matched against `fleet.toml` host names and `ssh_alias` values (case-insensitive /
+  short-name match); if the local host is not in `fleet.toml`, the runner fails closed (exit `2`) rather than treating
+  itself as a remote SSH target. In `--mode paseo-agent`, any host with `eligible_workers = false` is **hard-refused**
+  at initiator selection (`zero_agent_hold`, even with `--ignore-eligibility`) **and** revalidated **inside
+  `.exec.<window-key>.lock` immediately before spawning** on the physical execution host against its own fixed
+  `~/.config/djbclark-ade/fleet.toml` using full canonical schema validation (never caller `--fleet-overlay` and no
+  runtime target-overlay env override; fails closed with `target_host_mismatch` or `target_zero_agent_hold`). This
+  guarantee applies specifically to the runner's `--mode paseo-agent` launch path.
+- **Single publication protocol, per-attempt initiator journal & locks:** state directories are walked/created
   component-by-component from a verified anchor using `O_DIRECTORY | O_NOFOLLOW` dirfds (`0700` for newly created dirs,
   UID and `st_mode & 0o022 == 0` verified at every component). Lock files verify `(S_ISREG, st_uid == euid, st_nlink == 1)`
-  before `fchmod(0o600)`. Initiator local deduplication holds `.init.<window-key>.lock` and writes a separate
-  pre-dispatch remote journal (`<window-key>.journal.json`) **before** calling SSH (cleared only on anchored
-  pre-connect failure or verified terminal resolution); `.exec.<window-key>.lock` is NEVER held while waiting on
-  remote SSH work. **Every** writer to `<window-key>.state.json` (local execution, initiator cache/reconciliation,
-  remote wrapper, and remote replica writer) acquires `.exec.<window-key>.lock`, re-reads `<window-key>.state.json`,
-  and applies a monotonic conditional update: never overwriting `succeeded`, never clobbering another attempt's live
-  `running` record, surfacing digest mismatches as `config_conflict`, and never regressing `ambiguous` to unclaimed
-  (only promoting `ambiguous` -> `succeeded` on verified same-digest completion).
-- **Durable ambiguity, peer reconciliation, bounded timeout & safe pruning:** `--timeout` is validated to `1..86340`
-  seconds (exit `2` outside range so `max(timeout + 60, 120) <= 86400s`). `"running"` records validate clock skew
-  (`started_epoch <= now + 60s`) and expire strictly by the attempt's own bounded `ttl_s`. `"ambiguous"` records and
-  unresolved `"dispatched"` journals have **no short TTL expiry** and are **never auto-pruned** (retention pruning only
-  removes old `succeeded` records). When local state is `ambiguous` or an unresolved prior `"dispatched"` journal
-  exists, precheck queries all reachable peers first: if a peer holds a valid `succeeded` record for matching `(job,
-  window_key, command_digest)`, local state reconciles cleanly to `succeeded` (`status: "reconciled_succeeded"`,
-  exit `0`) without launching another workload; otherwise it fails closed (`ambiguous_fail_closed`, exit `1`) unless
-  `--allow-overlap-on-ambiguous` is set (and even under `--allow-overlap-on-ambiguous`, a prior `ambiguous` record is
-  restored on non-success failure rather than unlinked before a replacement commits `succeeded`).
-- **Peer conflict scan, typed writer ack, replicas & legacy daily recognition:** `command_digest` hashes canonical
-  `(mode, job, cmd, provider, paseo_mode, cwd, repo, prompt, allow_exit)`. Precheck scans **all** reachable peers so
-  a `config_conflict` (exit `2`) on any peer is never masked by an earlier peer's `succeeded`. State records
-  distinguish `executor_host` from `replicated_from`; third-host observers accept a peer's replica whose
-  `executor_host` is a valid non-excluded host in `fleet.toml` (SSH authenticates the peer endpoint; cryptographic /
-  broker-wide authority belongs to Epic `#1954`). Remote replication emits a typed JSON ack
-  (`__ADE_FLEET_WRITER_ACK__:<json>`) under `.exec.<window-key>.lock` and surfaces any peer `config_conflict`
-  explicitly (`replication_conflicts`). When `<window-key>.state.json` is absent, readers keep read-only recognition
-  of compatible prior Round 1 **daily** `<window-key>.done.json` receipts (preserving `legacy_v1: true` without
-  fabricating a `command_digest`); this fallback is for prior daily receipts only, not safe concurrent mixed-version
-  timers or legacy offset-less hourly keys.
+  before `fchmod(0o600)`. Initiator local deduplication holds `.init.<window-key>.lock` and maintains a per-`attempt_id`
+  `unresolved` map (bounded to `<= 16` entries) in `<window-key>.journal.json` written **before** calling SSH; an
+  anchored pre-connect failure removes ONLY that attempt's entry without erasing earlier unresolved attempts, and the
+  journal clears only when a verified matching-digest `succeeded` state is committed (never on `claimed_busy` or a
+  digest-less legacy marker). `.exec.<window-key>.lock` is NEVER held while waiting on remote SSH work. **Every**
+  writer to `<window-key>.state.json` (including same-attempt enrichment) acquires `.exec.<window-key>.lock`,
+  re-reads `<window-key>.state.json`, and applies a monotonic conditional update: never overwriting `succeeded`, never
+  clobbering another attempt's live `running` record, surfacing digest mismatches as `config_conflict`, and never
+  regressing `ambiguous` to unclaimed. Post-rename `os.fsync(dirfd)` errors preserve the visible `succeeded` commit
+  and report `durability_warning: "dir_fsync_failed"` rather than overwriting `succeeded` with `ambiguous`.
+- **Durable ambiguity, expired running, corrupt files, peer reconciliation & lock-protected pruning:** `--timeout` is
+  validated to `1..86340` seconds (exit `2` outside range so `max(timeout + 60, 120) <= 86400s`). All epoch timestamps
+  are bounded to `0..4102444800` (`1970..2100`) before `fromtimestamp` calls. `"running"` records validate clock skew
+  (`started_epoch <= now + 60s`), expire strictly by the attempt's own bounded `ttl_s`, and any **expired** unconfirmed
+  `"running"` record classifies as **`ambiguous`** (`expired_running_unconfirmed`, or restores its embedded full
+  `prior_ambiguous` receipt) — never absent. Any existing corrupt/unreadable `<window-key>.state.json` or
+  `<window-key>.journal.json` fails closed (`ambiguous_fail_closed`, exit `1`). `"ambiguous"` records and unresolved
+  journals have no short TTL expiry; `prune_old_markers()` acquires non-blocking `.exec.<window-key>.lock` per window
+  (skipping busy windows) and unlinks ONLY verified old `succeeded` files. When local state is `ambiguous` or an
+  unresolved journal exists, precheck queries all reachable peers first: if a peer holds a verified matching-digest
+  `succeeded` record, local state reconciles cleanly to `succeeded` (`status: "reconciled_succeeded"`, exit `0`)
+  without launching another workload; otherwise it fails closed (`ambiguous_fail_closed`, exit `1`) unless
+  `--allow-overlap-on-ambiguous` is set (which preserves the full `prior_ambiguous` receipt inside the override
+  `running` record and restores it intact on non-success failure).
+- **Local fast-path, peer conflict scan, bound writer ack & enforced daily-only legacy recognition:** `command_digest`
+  hashes canonical `(mode, job, cmd, provider, paseo_mode, cwd, repo, prompt, allow_exit)`. A valid local `succeeded`
+  record short-circuits immediately without SSH peer queries; whenever peer scanning runs, precheck scans **all**
+  reachable peers so a `config_conflict` (exit `2`) on any peer is never masked by an earlier peer's `succeeded`.
+  State records distinguish `executor_host` from `replicated_from` and require explicit integer `exit_code` (`0..255`)
+  on `succeeded` records; third-host observers accept a peer's replica whose `executor_host` is a valid non-excluded
+  host in `fleet.toml` (SSH authenticates the peer endpoint; cryptographic / broker-wide authority belongs to Epic
+  `#1954`). Remote replication emits a typed JSON ack (`__ADE_FLEET_WRITER_ACK__:<json>`) bound to exact `attempt_id`
+  and `command_digest` under `.exec.<window-key>.lock`, respects existing daily legacy `.done.json`, and surfaces any
+  peer `config_conflict` explicitly (`replication_conflicts`). Legacy Round 1 `<window-key>.done.json` fallback is
+  enforced in code for **daily** (`YYYY-MM-DD`) windows only when `<window-key>.state.json` is absent (preserving
+  `legacy_v1: true` without fabricating a `command_digest`) and never reconciles an unresolved `.journal.json`.
 - **Outside-`$HOME` state & hourly DST keys:** passing `--state-dir` outside `$HOME` fails closed (exit `2`) unless
   `--remote-state-dir` is explicitly provided; raw `--remote-state-dir` is validated before path normalization to
   reject empty strings, leading `//`, `.` or `..` segments, control characters, bare `/`, and bare `__HOME__`/`__ADE__`.
@@ -1012,8 +1021,9 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
 - **Modes, foreground process-group contract, compact remote framing & secret hygiene:**
   - `--mode exec -- <argv...>` expands `__HOME__`/`__ADE__` per target host, strips empty, relative, control-char,
     and dot-traversal entries from inherited `PATH` while preserving existing absolute ADE shim order and appending
-    validated `exec_path`, and treats `--allow-exit` (default `0`; e.g. `0,1` for findings jobs) as success. Timeout
-    reaping (`SIGTERM` -> 5 s -> `SIGKILL`) supervises **attached foreground process groups** (`start_new_session=True`),
+    validated `exec_path`, and treats `--allow-exit` (default `0`; e.g. `0,1` for findings jobs) as success. POSIX
+    signal-killed exits (`signaled: true`, normalized `128 + sig`) **never** match `--allow-exit`. Timeout reaping
+    (`SIGTERM` -> 5 s -> `SIGKILL`) supervises **attached foreground process groups** (`start_new_session=True`),
     not self-daemonizing detached processes; foreground exec jobs must wait for their own child processes before
     exiting. Remote SSH relies on the remote login shell finding `python3` (with validated `exec_path` appended).
   - `--mode paseo-agent` requires `--provider`, explicit `--paseo-mode`, and `--prompt` (optional `--cwd` default
@@ -1023,13 +1033,16 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
     patterns only on explicit `status == "error"`, and fails closed as ambiguous on `timeout`/`permission`/`running`/`created`,
     unknown status, or unstructured CLI output. It verifies Paseo turn completion and records `agent_id`, but does not
     verify semantic task correctness or auto-archive agents.
-  - Remote SSH runs through a framed stdlib Python wrapper emitting a compact `<= 4 KiB` typed sentinel
-    (`__ADE_FLEET_WRAPPER_RESULT__:<json>`) with all required fields strictly present and type-checked (normalizing
-    POSIX negative signal exit codes `-128..-1` to `128 + sig` with `signaled: true`, rejecting contradictory flags,
-    and validating nested state records). The initiator requires outer SSH `rc == 0`, no timeout, exact `attempt_id`,
-    and `done_written is True` before accepting success. Only line-anchored OpenSSH pre-auth/pre-connect diagnostics on
-    exit `255` with empty stdout classify as safe pre-start `ssh_preconnect_255`; all other nonzero SSH exits (including
-    `rc 127`) fail closed as `ssh_transport_ambiguous`.
+  - Remote SSH runs through a framed stdlib Python wrapper emitting a typed sentinel
+    (`__ADE_FLEET_WRAPPER_RESULT__:<json>`): the `4 KiB` frame cap applies to `executed` and `wrapper_error` frames
+    (without embedding raw 256 KiB base64 child streams), while nested-state replies (`already_succeeded`,
+    `ambiguous_existing`, `claimed_busy`, `config_conflict`) use the `64 KiB` `MAX_MARKER_BYTES` cap. All required
+    fields, negative-outcome consistency (`terminated=false` or unresolved Paseo status requires `ambiguous=true`),
+    and nested records are strictly validated; rejected frames preserve unresolved journal entries. The initiator
+    requires outer SSH `rc == 0`, no timeout, exact `attempt_id`, and `done_written is True` before accepting success.
+    Only line-anchored OpenSSH pre-auth/pre-connect diagnostics on exit `255` with empty stdout classify as safe
+    pre-start `ssh_preconnect_255`; all other nonzero SSH exits (including `rc 127`) fail closed as
+    `ssh_transport_ambiguous`.
   - All stored/peer records pass strict typed sanitization (`ISO_UTC_RE`, `HOST_NAME_RE`, `UUID_RE`, closed
     `VALID_REASON_CODES`); `hermes-ping` alerts emit only validated job, window, host, and closed reason codes.
 - **Flags & exit codes:**
