@@ -224,3 +224,42 @@ def test_repeated_matrix_lookup_is_bounded(tmp_path):
     result = run("--private", "--json", path)
     assert result.returncode == 2
     assert "matrix runner lookup exceeds traversal limit" in json.loads(result.stdout)["errors"][0]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_symlinked_ancestor_above_repo_is_allowed(tmp_path, explicit):
+    repo = tmp_path / "private" / "repo"
+    path = workflow(repo, "jobs: {build: {runs-on: ubuntu-latest}}")
+    alias = tmp_path / "host-alias"
+    alias.symlink_to(repo.parent, target_is_directory=True)
+    argument = alias / repo.name
+    if explicit:
+        argument /= path.relative_to(repo)
+    result = run("--private", "--json", argument)
+    assert result.returncode == 1
+    assert [violation["label"] for violation in json.loads(result.stdout)["violations"]] == ["ubuntu-latest"]
+
+
+def test_explicit_parent_traversal_through_workflow_symlink_is_rejected(tmp_path):
+    repo = tmp_path / "repo"
+    workflow(repo, "jobs: {}")
+    outside = tmp_path / "outside" / "child"
+    outside.mkdir(parents=True)
+    (outside.parent / "escape.yml").write_text("jobs: {}", encoding="utf-8")
+    alias = repo / ".github" / "workflows" / "alias"
+    alias.symlink_to(outside, target_is_directory=True)
+    result = run("--private", "--json", alias / ".." / "escape.yml")
+    assert result.returncode == 2
+    assert "symlink" in json.loads(result.stdout)["errors"][0]
+
+
+@pytest.mark.parametrize(("matrix", "selector"), [
+    ("{OS: [ubuntu-24.04]}", "matrix.os"),
+    ("{OS: [ubuntu-24.04]}", "MATRIX.os"),
+    ("{include: [{Runner: {OS: ubuntu-24.04}}]}", "MaTrIx.runner.os"),
+])
+def test_matrix_selectors_match_case_insensitively(tmp_path, matrix, selector):
+    path = workflow(tmp_path, f"jobs:\n  build:\n    strategy:\n      matrix: {matrix}\n    runs-on: ${{{{ {selector} }}}}\n")
+    result = run("--private", "--json", path)
+    assert result.returncode == 1
+    assert [violation["label"] for violation in json.loads(result.stdout)["violations"]] == ["ubuntu-24.04"]

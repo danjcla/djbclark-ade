@@ -72,6 +72,10 @@ First build an Ubuntu 24.04 x64 image with a reviewed GitHub Actions runner
 release unpacked in `/opt/actions-runner`, runner OS dependencies and Git.
 Build it elsewhere, verify the upstream runner archive checksum and stage
 the immutable image in the dedicated rootless storage under the tag below.
+For each slot, preload as its dedicated user with the same
+`XDG_RUNTIME_DIR=/run/ade-ci-slot-N` and Podman `--cgroup-manager=cgroupfs`
+used by the service. Provision the runtime directory with the slot's ownership
+before preloading so the store records the matching runroot.
 Set the image USER to an unprivileged user who owns the runner directory.
 Include only tools needed by the migrated jobs. Container actions and services
 require separate runtime support, so use the bridge for such jobs until proven.
@@ -160,8 +164,8 @@ in {
           ${lib.optionalString allowGradleCache "ip daddr 100.82.208.87 tcp dport 5071 accept"}
           oifname "lo" reject
           fib daddr type local reject
-          ip daddr { 127.0.0.0/8, 100.64.0.0/10 } reject
-          ip6 daddr { ::1, fd7a:115c:a1e0::/48 } reject
+          ip daddr { 127.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16 } reject
+          ip6 daddr { ::1, fd7a:115c:a1e0::/48, fe80::/10 } reject
         }
       '';
     };
@@ -176,6 +180,9 @@ prevents it from creating a separate container cgroup. Selecting the
 Confirm the unit budget covers the runtime, container and `pasta` processes.
 Verify that each slot's `pasta` socket uses its assigned host UID and that DNS
 can resolve through an approved resolver outside the blocked destinations.
+The review found that vps-hub uses the local stub at `127.0.0.53`. In the
+pilot, verify Podman's `--dns` with an approved reachable resolver and test
+the nftables rules alongside Podman and Tailscale.
 
 An operator-controlled registration controller generates one fresh JIT config
 per slot using the org `generate-jitconfig` endpoint with the group ID,
@@ -279,7 +286,7 @@ For a lightweight Linux runner use Apple's `container run` with a disposable
 Ubuntu 24.04 arm64 image, one-time JIT payload and no mounts or published
 ports. Require approved egress and verify isolation from host and tailnet
 services before registering the runner. Use the [Apple container
-skill](../apple-container/SKILL.md) for admission, lease and cleanup. If both
+skill](../skills/apple-container/SKILL.md) for admission, lease and cleanup. If both
 runtimes must coexist, start Apple `container` before Tart (`bridge100` then
 `bridge101`). Starting Apple `container` with a Tart guest up can tear down
 Tart's `bridge100`.

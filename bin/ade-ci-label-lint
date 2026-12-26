@@ -9,7 +9,7 @@ import sys
 
 HOSTED = re.compile(r"(?:ubuntu|macos|windows)-[\w.-]+", re.I)
 SELECTOR = r"""\.([\w-]+)|\[\s*(?:'([^']+)'|"([^"]+)")\s*\]"""
-MATRIX = re.compile(r"\$\{\{\s*matrix((?:" + SELECTOR + r")+?)\s*\}\}")
+MATRIX = re.compile(r"\$\{\{\s*(?i:matrix)((?:" + SELECTOR + r")+?)\s*\}\}")
 WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-hosted[ \t]+\S")
 MAX_DEPTH = 64
 MAX_NODES = 20_000
@@ -86,6 +86,11 @@ def scalars(node):
         yield node
 
 
+def matrix_field(node, name):
+    name = name.lower()
+    return next((value for key, value in entries(node) if key.value.lower() == name), None)
+
+
 def matrix_values(node, path, budget):
     if next(budget, None) is None:
         raise ValueError("matrix runner lookup exceeds traversal limit")
@@ -95,7 +100,7 @@ def matrix_values(node, path, budget):
         for child in items(node):
             yield from matrix_values(child, path, budget)
     elif path:
-        yield from matrix_values(field(node, path[0]), path[1:], budget)
+        yield from matrix_values(matrix_field(node, path[0]), path[1:], budget)
     elif node.id == "scalar":
         yield node
 
@@ -107,7 +112,7 @@ def candidates(runner, matrix, budget):
         return
     path = tuple(next(part for part in key if part) for key in re.findall(SELECTOR, match[1]))
     yield from matrix_values(matrix, path, budget)
-    for row in items(field(matrix, "include")):
+    for row in items(matrix_field(matrix, "include")):
         yield from matrix_values(row, path, budget)
 
 
@@ -163,10 +168,10 @@ def reject_symlink(path):
 def workflow_paths(paths):
     for path in paths:
         path = path.absolute()
-        for component in (*reversed(path.parents), path):
-            reject_symlink(component)
-        if path.is_dir():
-            github = path / ".github"
+        is_yaml = path.suffix in {".yml", ".yaml"}
+        if not (is_yaml and path.is_symlink()) and path.is_dir():
+            root = path.resolve()
+            github = root / ".github"
             workflows = github / "workflows"
             reject_symlink(github)
             reject_symlink(workflows)
@@ -174,10 +179,21 @@ def workflow_paths(paths):
                 for file in sorted(workflows.iterdir()):
                     reject_symlink(file)
                     if file.suffix in {".yml", ".yaml"} and file.is_file():
-                        if not file.resolve().is_relative_to(path.resolve()):
+                        if not file.resolve().is_relative_to(root):
                             raise ValueError(f"{file}: workflow is outside the repository")
                         yield file
-        elif path.is_file() and path.suffix in {".yml", ".yaml"}:
+            continue
+        # Check lexical components below .github before resolving any '..'.
+        root = None
+        for parent in reversed(path.parents):
+            if root is None and parent.name == ".github":
+                root = parent.parent.resolve()
+            if root is not None:
+                reject_symlink(parent)
+        reject_symlink(path)
+        if is_yaml and path.is_file():
+            if root is not None and not path.resolve().is_relative_to(root):
+                raise ValueError(f"{path}: workflow is outside the repository")
             yield path
         else:
             raise ValueError(f"{path}: expected a repository directory or YAML workflow file")
