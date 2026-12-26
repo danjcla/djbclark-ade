@@ -1262,7 +1262,7 @@ def archive_coord(tmp_path, monkeypatch):
     monkeypatch.setattr(ara.ade_coord, "call", call)
     db = sqlite3.connect(tmp_path / "coord.sqlite")
     db.executescript(
-        "PRAGMA user_version=1; CREATE TABLE intake(role,id,stage,record); CREATE TABLE outbox(role,id,stage);"
+        "PRAGMA user_version=1; CREATE TABLE intake(role,id,stage,record); CREATE TABLE outbox(role,id,intent,stage);"
     )
     receipt = {"revision": 8, "record": {"generation": "g", "role_id": "ops", "message_id": "complete",
                                         "stage": "processed", "disposition": "processed"}}
@@ -1278,7 +1278,7 @@ def test_archive_coord_requires_durable_processed_and_clean_state(tmp_path, arch
     _, state, db, receipt = archive_coord
     with db:
         db.execute("INSERT INTO intake VALUES ('ops','complete','ADE-inbox-recorded','{}')")
-        db.execute("INSERT INTO outbox VALUES ('ops','complete','broker-accepted')")
+        db.execute("INSERT INTO outbox VALUES ('ops','complete',?,'broker-accepted')", (json.dumps({"payload": {"sender": SELF_ID}}),))
     assert ara.coordination_archive_reason(SELF_ID) == "NATS durable processed receipt missing"
     with db:
         db.execute("INSERT INTO intake VALUES ('ops','complete','processed',?)", (json.dumps(receipt),))
@@ -1333,3 +1333,43 @@ def test_corrupt_enrollment_keeps_archive_request_pending(tmp_path):
     assert out["results"][0]["reason"] == "NATS archive state unavailable or corrupt"
     assert json.loads(path.read_text())["status"] == "pending"
     assert not any(call[1:3] == ["agent", "archive"] for call in fake.calls)
+
+
+def test_archive_voluntarily_retired_owner_without_worker_assignment(archive_coord):
+    cfg, state, db, _ = archive_coord
+    cfg["aliases"][SELF_ID] = "ops"
+    cfg["assignments"].clear()
+    owner = {"agent": SELF_ID, "server": "server", "host": "host"}
+    state["role"] = {"state": "retired", "owner": owner, "ownership_epoch": 1,
+                     "bindings": [], "voluntary_retirement": True, "retirement": {
+                         "kind": "voluntary", "prior_owner": owner, "prior_epoch": 1, "prior_revision": 9,
+                         "operations_reconciled": True, "abandoned_inbox_count": 0,
+                     }}
+    assert ara.coordination_archive_reason(SELF_ID) is None
+    with db:
+        db.execute("INSERT INTO outbox VALUES ('ops','complete',?,'local-buffered')", (json.dumps({"payload": {"sender": SELF_ID}}),))
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS local-buffered outbox"
+
+
+def test_archive_voluntarily_retired_owner_blocks_outgoing_outbox_to_other_role(archive_coord):
+    cfg, state, db, _ = archive_coord
+    cfg["aliases"][SELF_ID] = "ops"
+    cfg["assignments"].clear()
+    owner = {"agent": SELF_ID, "server": "server", "host": "host"}
+    state["role"] = {"state": "retired", "owner": owner, "ownership_epoch": 1,
+                     "bindings": [], "voluntary_retirement": True, "retirement": {
+                         "kind": "voluntary", "prior_owner": owner, "prior_epoch": 1, "prior_revision": 9,
+                         "operations_reconciled": True, "abandoned_inbox_count": 0,
+                     }}
+    with db:
+        db.execute(
+            "INSERT INTO outbox VALUES ('other_role','outgoing',?,'local-buffered')",
+            (json.dumps({"payload": {"sender": SELF_ID}}),),
+        )
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS local-buffered outbox"
+    with db:
+        db.execute("UPDATE outbox SET stage='broker-accepted' WHERE role='other_role' AND id='outgoing'")
+    assert ara.coordination_archive_reason(SELF_ID) is None
+    with db:
+        db.execute("INSERT INTO outbox VALUES ('other_role','corrupt','{','local-buffered')")
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS archive state unavailable or corrupt"
