@@ -2078,19 +2078,19 @@ def test_fleet_unavailable_box_is_visible_without_preventing_local_preview(monke
     assert sweep.pending()
 
 
-def test_remote_queue_uses_registered_endpoint_and_never_falls_back(monkeypatch):
-    endpoint = "wss://remote.example.test:7263"
-    env = {"PASEO_AGENT_ID": CALLER}
-    client = tell.RemoteIdleClient("remote-daemon", endpoint, env)
-    calls = []
-    def fail_ambiguous(argv, **kwargs):
-        calls.append((argv, kwargs["env"]))
-        raise tell.subprocess.TimeoutExpired(argv, kwargs["timeout"])
-    monkeypatch.setattr(tell.subprocess, "run", fail_ambiguous)
-    assert tell.queue_message(client, REMOTE, "sweep prompt", env) == "send outcome unknown (timeout)"
-    assert calls == [(["paseo", "send", "--server", "remote-daemon", "--no-wait", "--json", "--behavior", "queue",
-                       REMOTE, "--prompt", "sweep prompt"], env)]
+def test_remote_queue_ambiguous_failure_is_not_retried_and_never_falls_back(monkeypatch):
+    attempts = []
 
+    def websocket():
+        attempts.append("connect")
+        raise TimeoutError
+
+    monkeypatch.setattr(tell, "PaseoClient", lambda **kw: SimpleNamespace(websocket=websocket))
+    monkeypatch.setattr(tell.subprocess, "run", lambda *a, **kw: pytest.fail("CLI fallback"))
+    env = {"PASEO_AGENT_ID": CALLER}
+    client = tell.RemoteIdleClient("remote-daemon", "wss://remote.example.test:7263", env)
+    assert tell.queue_message(client, REMOTE, "sweep prompt", env) == "send outcome unknown (unconfirmed response)"
+    assert attempts == ["connect"]
 
 
 def test_remote_endpoint_reassignment_fails_closed_before_inventory_and_before_send(monkeypatch):
@@ -3339,3 +3339,116 @@ def test_transfer_plan_manifest_documents_native_provider_limits(monkeypatch, tm
     limits = manifest["native_transfer_limits"]
     assert limits["native_providers"] == ["claude", "codex"]
     assert "cross_host_handoff_required" in limits["note"]
+
+
+def test_remote_queue_uses_the_registered_route_not_the_cli(monkeypatch):
+    calls = []
+
+    class Remote:
+        server_info = {"serverId": "remote-daemon"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def send_agent_message(self, target, prompt, **kwargs):
+            calls.append((target, prompt, kwargs))
+            return {"deliveryStatus": "queued"}
+
+    class Root(Remote):
+        server_info = {"serverId": "local-daemon"}
+
+        def routed(self, server):
+            assert server == "remote-daemon"
+            return Remote()
+
+    monkeypatch.setattr(tell, "PaseoClient", lambda **kw: SimpleNamespace(websocket=Root))
+    monkeypatch.setattr(tell.subprocess, "run", lambda *a, **kw: pytest.fail("`paseo send` has no --server option"))
+    client = tell.RemoteIdleClient("remote-daemon", "wss://remote.example.test", {})
+    assert tell.queue_message(client, WORKER, "message", {"PASEO_AGENT_ID": CALLER}) == "queued"
+    target, prompt, kwargs = calls[0]
+    assert (target, prompt, kwargs["sender"], kwargs["sender_server"]) == (WORKER, "message", CALLER, "local-daemon")
+    assert "requires a local agent sender" in tell.queue_message(client, WORKER, "message", {})
+    assert len(calls) == 1
+
+
+def idle_session(monkeypatch, client, *flags):
+    sends = []
+
+    def send(_client, target, prompt, _env):
+        sends.append(target)
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", send)
+    session = monitor(client, command=("idle", "--delay", "0", "--no-quota-switch", *flags, "note"))
+    session.refresh()
+    session.deliver()
+    return session, sends
+
+
+@pytest.mark.parametrize(("flags", "workspace", "sent"), [
+    ((), WORKSPACE, []),
+    (("--include-collected",), WORKSPACE, [LEAD]),
+    (("--include-collected",), "wks_archived000000000", []),
+])
+def test_idle_collected_agents_are_sent_only_with_the_flag_and_a_live_workspace(monkeypatch, flags, workspace, sent):
+    client = Daemon(row(CALLER), row(LEAD, "closed", workspaceId=workspace))
+    assert idle_session(monkeypatch, client, *flags)[1] == sent
+
+
+def test_idle_max_running_holds_the_rest_until_a_slot_frees(monkeypatch):
+    client = Daemon(row(CALLER), row(LEAD, "idle"), row(SECOND, "idle"))
+    session, sends = idle_session(monkeypatch, client, "--max-running", "1")
+    assert sends == [LEAD]
+    client.agents[LEAD]["status"] = "running"
+    session.clock.now += tell.SEND_SETTLE_SECONDS + 1
+    session.refresh()
+    session.deliver()
+    assert sends == [LEAD]
+    assert SECOND in session.pending()
+    client.agents[LEAD]["status"] = "idle"
+    session.refresh()
+    session.deliver()
+    assert sends == [LEAD, SECOND]
+
+
+def test_idle_max_running_rejects_negative_value():
+    with pytest.raises(SystemExit) as exc:
+        tell.parse_args(["idle", "--max-running", "-1", "note"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(("status", "found"), [("idle", True), ("closed", True), ("idle", False)])
+def test_registered_server_guard_reads_over_the_route_when_the_cli_has_no_server_option(monkeypatch, status, found):
+    guard = tell.ade_send_guard
+    import ade_paseo_fleet
+
+    class Fleet:
+        def __init__(self, client):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def inspect(self, ident, server):
+            assert server == "remote-daemon"
+            if not found:
+                raise LookupError(ident)
+            return {"Id": ident, "Archived": False, "Status": status, "Labels": {}, "ServerId": server}
+
+    def no_server_option(*_args):
+        raise guard._LegacyPaseo
+
+    monkeypatch.setattr(guard, "_registered_inspect", no_server_option)
+    monkeypatch.setattr(guard.paseo_client, "PaseoClient", lambda **kw: None)
+    monkeypatch.setattr(ade_paseo_fleet, "Fleet", Fleet)
+    monkeypatch.setattr(guard, "_resolve_host_and_server", lambda *a, **kw: ("remote", "remote-daemon"))
+    decision = guard._guard_remote(
+        REMOTE, remote_host=None, remote_server="remote-daemon", paseo="paseo", env={}, allow=False,
+        sender=CALLER, log_path=None, source="tell-all-local", fleet_leads=[])
+    assert (decision.action, decision.target) == (guard.PASS if found else guard.REFUSE, REMOTE)

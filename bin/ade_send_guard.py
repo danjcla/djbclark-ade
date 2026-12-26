@@ -1021,6 +1021,22 @@ def _registered_inspect(paseo, server: str, ident: str, env) -> dict | None:
     raise OSError("native registered Paseo inspection failed or returned different identity")
 
 
+def _routed_record(paseo, server: str, ident: str, env) -> dict | None:
+    """One exact registered-server record for a send decision. A CLI without `--server` cannot name the server, and a
+    direct `--host` read needs that daemon's password, so read over the local daemon's authenticated registered link."""
+    try:
+        return _registered_inspect(paseo, server, ident, env)
+    except _LegacyPaseo:
+        pass
+    from ade_paseo_fleet import Fleet
+
+    with Fleet(paseo_client.PaseoClient(env=env, timeout=10)) as fleet:
+        try:
+            return fleet.inspect(ident, server)
+        except LookupError:
+            return None
+
+
 def _inspect_remote(paseo, server: str, ident: str, env, endpoints=None, *,
                     legacy_cli: threading.Event | None = None) -> tuple[dict | None, str | None, bool]:
     """Prefer authenticated registered routing. Fall back only when the CLI lacks the option."""
@@ -1269,7 +1285,7 @@ def _guard_remote(
     remote_inspect = paseo_inspect(paseo, env=env, remote_host=remote_host)
     try:
         if remote_server:
-            record = _registered_inspect(cli_paseo or paseo, remote_server, target, env)
+            record = _routed_record(cli_paseo or paseo, remote_server, target, env)
         else:
             record = _record(remote_inspect, target)
     except Exception as exc:  # noqa: BLE001 - fail closed for remote daemon sends
@@ -1453,7 +1469,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             if enrolled_fence is not None:
                 return _verify_fleet_redirect(enrolled_fence, paseo=paseo, env=env, home=eff_home, cli_paseo=cli_paseo)
             try:
-                record = (_registered_inspect(cli_paseo or paseo, remote_server, enrolled, env) if remote_server
+                record = (_routed_record(cli_paseo or paseo, remote_server, enrolled, env) if remote_server
                           else paseo_inspect(paseo, env=env, remote_host=remote_host)(enrolled))
             except LookupError:
                 record = None  # the role's owner is not on this Paseo (another host, or gone): its state cannot be read here

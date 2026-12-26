@@ -49,6 +49,8 @@ from paseo_identity import PaseoIdentityAmbiguousError, resolve_paseo_agent_id
 LATEST = "latest.json"
 STATE_ENV = "ADE_TELL_ALL_LOCAL_STATE"
 IDLE_DELAY_SECONDS = 10.0
+# A send takes a moment to show as running; until then it still occupies a --max-running slot.
+SEND_SETTLE_SECONDS = 60.0
 QUOTA_READ_LOCK = Lock()
 DANN_HOSTS = {"dann", "techno-euphora"}
 PLAN_COMMAND = re.compile(r"^[/\$](loose|steps)(?=\s|$)", re.IGNORECASE)
@@ -773,13 +775,11 @@ def send_environment(caller):
 
 def queue_message(client, target, prompt, env):
     if isinstance(client, RemoteIdleClient):
-        route = ["send", "--server", client.server]
-    else:
-        daemon_target = client.target
-        host = daemon_target.socket_path if daemon_target.kind == "unix" else daemon_target.host_header
-        route = ["--host", host, "send"]
+        return client.queue_prompt(target, prompt, env)
+    daemon_target = client.target
+    host = daemon_target.socket_path if daemon_target.kind == "unix" else daemon_target.host_header
     try:
-        argv = ["paseo", *route, "--no-wait", "--json", "--behavior", "queue", target, "--prompt", prompt]
+        argv = ["paseo", "--host", host, "send", "--no-wait", "--json", "--behavior", "queue", target, "--prompt", prompt]
         result = subprocess.run(
             argv,
             capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -851,6 +851,23 @@ class RemoteIdleClient:
                 if attempt:
                     raise DaemonError("registered host verification timed out after two attempts") from None
                 time.sleep(0.25)
+
+    def queue_prompt(self, target, prompt, env):
+        """Queue one prompt on this box over the registered route, once, with the caller as sender."""
+        sender = (env.get("PASEO_AGENT_ID") or "").strip()
+        if not agent_id(sender):
+            return "this Paseo version requires a local agent sender for queue delivery"
+        try:
+            with PaseoClient(env=self.env, timeout=10).websocket() as root:
+                with root.routed(self.server) as remote:
+                    if remote.server_info.get("serverId") != self.server:
+                        return "send could not start"
+                    receipt = remote.send_agent_message(
+                        target, prompt, sender=sender, sender_server=root.server_info.get("serverId"),
+                        message_id=str(uuid.uuid4()))
+        except (DaemonError, OSError, TimeoutError):
+            return "send outcome unknown (unconfirmed response)"
+        return receipt.get("deliveryStatus") or "sent"
 
     def list_agents(self, **_kwargs):
         with self.connect() as remote:
@@ -2213,6 +2230,7 @@ class Monitor:
         self.skipped_latch_rows = 0
         self.unknown_latch_rows = 0
         self.switched_deliveries = {}
+        self.sent_at = {}
         self._host_quota = None
         self._quota_read_at = None
 
@@ -2521,6 +2539,23 @@ class Monitor:
         )
         self.seed_deliveries(deliveries)
 
+    def collected(self, ident):
+        """True for an agent Paseo unloaded after an idle hour: unarchived, workspace live, resumes on a prompt."""
+        if not getattr(self.args, "include_collected", False):
+            return False
+        row = self.snapshot.agents.get(ident)
+        return (row is not None and self.snapshot.status(ident) == "closed"
+                and row.get("workspaceId") in self.snapshot.windows)
+
+    def in_flight(self):
+        """This sweep's unacknowledged sends on this box that are still occupying it."""
+        now = self.clock()
+        return sum(
+            1 for delivery in self.deliveries
+            if delivery.status not in {"acknowledged", "quota-cap"}
+            and (self.snapshot.status(delivery.target) in ACTIVE
+                 or now - self.sent_at.get(delivery.message_id, float("-inf")) < SEND_SETTLE_SECONDS))
+
     def record_skip(self, ident, reason, *, status_override=None, row=None):
         if row is not None:
             desc = dict(self.snapshot.describe(ident, row=row))
@@ -2610,7 +2645,8 @@ class Monitor:
                         for ident in delivery.covered:
                             if ident != caller and (not scoped or ident in scope):
                                 self.required.add(ident)
-                closed = {ident for ident in scope if ident != caller and self.snapshot.status(ident) == "closed"}
+                closed = {ident for ident in scope if ident != caller and self.snapshot.status(ident) == "closed"
+                          and not self.collected(ident)}
                 if closed and self.quota_enabled():
                     quota = self.host_quota()
                     latches = (self.host_latches() if any(
@@ -2625,7 +2661,7 @@ class Monitor:
                         continue
                     row = self.snapshot.agents[ident]
                     status = self.snapshot.status(ident)
-                    if status != "idle":
+                    if status != "idle" and not self.collected(ident):
                         self.record_skip(ident, f"status={status}")
                         continue
                     if self.snapshot.permissions.get(ident) or row.get("pendingPermissions"):
@@ -2838,19 +2874,23 @@ class Monitor:
                 continue
 
             status = self.snapshot.status(target)
-            if status not in allowed_statuses or self.snapshot.permissions.get(target):
+            collected = idle_only and self.collected(target)
+            if (status not in allowed_statuses and not collected) or self.snapshot.permissions.get(target):
                 reason = "pending_permissions before send" if self.snapshot.permissions.get(target) else f"became {status} before send"
                 if idle_only:
                     self._skip_waiting(target, waiting, reason)
                 else:
                     self.blocked[target] = "waiting for an idle or running target with no pending permissions"
                 continue
+            max_running = getattr(self.args, "max_running", 0)
+            if max_running and self.in_flight() >= max_running:
+                break  # the rest stay pending; a later poll sends them as slots free up
             if sent_in_pass > 0 and delay > 0:
                 self.sleep(delay)
             if self.remote:
                 self.client.verify_server()
             info, fail_reason, fresh_status = self._final_eligibility_check(
-                target, non_worker, allow_running=not idle_only,
+                target, non_worker, allow_running=not idle_only, allow_closed=collected,
             )
             if info is None:
                 if idle_only:
@@ -2862,11 +2902,13 @@ class Monitor:
             if self.quota_enabled():
                 before = sweep_model(info)
                 original_pool = quota_pool(info.get("provider", ""), before)[2]
-                ready, replacement = self.quota_prepare(target, info)
+                ready, replacement = self.quota_prepare(
+                    target, info, require_quiescent=True if collected else None, allow_closed_state=collected)
                 if not ready:
                     self._skip_waiting(target, waiting, self.quota_checks[target]["reason"])
                     continue
-                info, fail_reason, fresh_status = self._final_eligibility_check(target, non_worker)
+                info, fail_reason, fresh_status = self._final_eligibility_check(
+                    target, non_worker, allow_closed=collected)
                 sent_model = replacement or before
                 # Re-read after the inspect RPC. A parallel monitor can latch this pool while it is in flight.
                 if (info is None or sweep_model(info) != sent_model
@@ -2887,6 +2929,7 @@ class Monitor:
             sent_after = max(time.time(), agent_updated_epoch(info))
             status = queue_message(self.client, target, prompt, self.env)
             self.deliveries.append(Delivery(target, waiting | {target}, message_id, status, plan_mode_status))
+            self.sent_at[message_id] = self.clock()
             if self.quota_enabled() and provider_value == "pi" and status in {"queued", "sent", "completed"}:
                 excluded = frozenset({original_pool}) if replacement else frozenset()
                 self.switched_deliveries[message_id] = QuotaDelivery(sweep_model(info), sent_after, excluded)
@@ -3249,6 +3292,13 @@ def non_negative(value):
     return number
 
 
+def non_negative_int(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return number
+
+
 def reports(value):
     number = int(value)
     if number <= 0:
@@ -3301,6 +3351,12 @@ def parse_args(argv):
                                  help="include eligible idle workers (the default)")
             workers.add_argument("--non-worker", action="store_true", help="exclude dispatched workers")
             command.add_argument("--local-only", action="store_true", help="skip connected boxes for this idle sweep")
+            command.add_argument("--include-collected", action="store_true",
+                                 help="also send to unarchived agents Paseo unloaded after an idle hour "
+                                      "(status closed, workspace live); the send resumes them")
+            command.add_argument("--max-running", type=non_negative_int, default=0,
+                                 help="hold further sends on a box while this many of the sweep's sends are "
+                                      "still running there (default: no limit)")
             command.add_argument("--codex-plan-mode", action="store_true",
                                  help="offer leading /loose or /steps to Codex's Plan Mode plugin")
             command.add_argument("--delay", type=non_negative, default=IDLE_DELAY_SECONDS,
