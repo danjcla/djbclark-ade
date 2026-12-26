@@ -1,0 +1,892 @@
+#!/usr/bin/env python3
+"""ade-fleet-schedule-run: single-winner multi-box failover runner for scheduled ADE jobs.
+
+Runs a job once per time window across eligible hosts from ~/.config/djbclark-ade/fleet.toml,
+failing over across hosts on error, SSH failure, timeout, or (for --mode paseo-agent) quota
+exhaustion. Checks local and reachable peer completion markers before running so staggered
+standby timers exit 0 immediately once another box has succeeded for the same window.
+
+Standalone stdlib-only Python 3.11+ (runs from either bin/ or ~/.local/bin/).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import errno
+import fcntl
+import json
+import math
+import os
+import re
+import shlex
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+SCHEMA_VERSION = 1
+JOB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+WINDOW_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}\Z")
+MAX_MARKER_BYTES = 64 * 1024
+DEFAULT_RETENTION_DAYS = 30
+DEFAULT_BEACON_STALE_S = 90.0
+DEFAULT_BEACON_FUTURE_SKEW_S = 10.0
+DEFAULT_STATE_SUBPATH = ".local/state/djbclark-ade/fleet-schedule"
+DEFAULT_EXEC_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+QUOTA_ERROR_PATTERNS = (
+    "hit your weekly limit",
+    "out of usage credits",
+    "credit balance is too low",
+    "insufficient_quota",
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _safe_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else None
+    if isinstance(val, str):
+        try:
+            f = float(val.strip())
+            return f if math.isfinite(f) else None
+        except ValueError:
+            return None
+    return None
+
+
+def local_host_name() -> str:
+    env = (
+        os.environ.get("ADE_FLEET_LOCAL_HOST")
+        or os.environ.get("ADE_FLEET_HOST_NAME")
+        or os.environ.get("LW_HOST_NAME")
+    )
+    if env and env.strip():
+        return env.strip()
+    return socket.gethostname().split(".", 1)[0].lower()
+
+
+def _load_json_safe(path: Path, max_bytes: int = 512 * 1024) -> dict[str, Any] | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(raw) > max_bytes:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def load_fleet_overlay(path: Path) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Load fleet overlay TOML -> (default_interactive, {host_name: host_dict})."""
+    with open(path, "rb") as fh:
+        data = tomllib.load(fh)
+    fleet = data.get("fleet") if isinstance(data, dict) else None
+    if not isinstance(fleet, dict):
+        raise ValueError(f"{path}: missing [fleet] table")
+    default_interactive = str(fleet.get("default_interactive") or "")
+    raw_hosts = fleet.get("host")
+    if not isinstance(raw_hosts, list):
+        raise ValueError(f"{path}: missing [[fleet.host]] entries")
+    hosts: dict[str, dict[str, Any]] = {}
+    for entry in raw_hosts:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if isinstance(name, str) and name.strip():
+            hosts[name.strip()] = dict(entry)
+    return default_interactive, hosts
+
+
+def is_excluded(hcfg: dict[str, Any]) -> bool:
+    return not (
+        bool(hcfg.get("eligible_workers", False))
+        or bool(hcfg.get("eligible_builds", False))
+        or bool(hcfg.get("interactive_candidate", False))
+    )
+
+
+def load_beacons(
+    beacons_file: Path,
+    local_beacon: Path,
+) -> dict[str, dict[str, Any]]:
+    beacons: dict[str, dict[str, Any]] = {}
+    raw_b = _load_json_safe(beacons_file)
+    if isinstance(raw_b, dict):
+        bmap = raw_b.get("beacons") if isinstance(raw_b.get("beacons"), dict) else raw_b
+        if isinstance(bmap, dict):
+            for hname, entry in bmap.items():
+                if not isinstance(entry, dict):
+                    continue
+                inner = entry.get("beacon") if isinstance(entry.get("beacon"), dict) else entry
+                if isinstance(inner, dict):
+                    beacons[str(hname)] = inner
+    loc_b = _load_json_safe(local_beacon)
+    if isinstance(loc_b, dict) and isinstance(loc_b.get("host"), str):
+        h = loc_b["host"]
+        prev = beacons.get(h)
+        loc_ts = _safe_float(loc_b.get("ts_epoch")) or 0.0
+        prev_ts = (_safe_float(prev.get("ts_epoch")) or 0.0) if isinstance(prev, dict) else 0.0
+        if prev is None or loc_ts >= prev_ts:
+            beacons[h] = loc_b
+    return beacons
+
+
+def beacon_admit_ok(
+    beacon: dict[str, Any] | None,
+    now_ts: float,
+    stale_s: float = DEFAULT_BEACON_STALE_S,
+    skew_s: float = DEFAULT_BEACON_FUTURE_SKEW_S,
+) -> bool | None:
+    """Return True if fresh and admit_workers_ok, False if fresh and refusing, None if missing/stale."""
+    if not isinstance(beacon, dict):
+        return None
+    ts = _safe_float(beacon.get("ts_epoch"))
+    if ts is None:
+        return None
+    age = now_ts - ts
+    if age < -skew_s or age > stale_s:
+        return None
+    val = beacon.get("admit_workers_ok")
+    if isinstance(val, bool):
+        return val
+    return None
+
+
+def resolve_host_home(host: str, hcfg: dict[str, Any], local_host: str) -> str:
+    if host == local_host:
+        return str(Path.home())
+    roots = hcfg.get("repo_roots")
+    if isinstance(roots, list) and roots:
+        first = roots[0]
+        if isinstance(first, str) and first.startswith("/"):
+            return str(Path(first).parent)
+    os_name = str(hcfg.get("os") or "").lower()
+    user = os.environ.get("USER") or Path.home().name
+    if os_name == "macos":
+        return f"/Users/{user}"
+    return f"/home/{user}"
+
+
+def expand_tokens(text: str, home: str) -> str:
+    ade = f"{home}/src/djbclark-ade"
+    return text.replace("__ADE__", ade).replace("__HOME__", home)
+
+
+def compute_window_key(period: str, tz_name: str, now_ts: float | None = None) -> str:
+    tz = ZoneInfo(tz_name)
+    now = datetime.fromtimestamp(time.time() if now_ts is None else now_ts, tz=tz)
+    if period == "daily":
+        return now.strftime("%Y-%m-%d")
+    if period == "hourly":
+        return now.strftime("%Y-%m-%dT%H")
+    if period.startswith("slot:"):
+        secs_str = period.split(":", 1)[1]
+        try:
+            secs = int(secs_str)
+        except ValueError as exc:
+            raise ValueError(f"invalid slot period {period!r}: expected slot:<positive int>") from exc
+        if secs <= 0:
+            raise ValueError(f"invalid slot period {period!r}: seconds must be > 0")
+        epoch = int(time.time() if now_ts is None else now_ts)
+        bucket = (epoch // secs) * secs
+        return f"slot-{secs}-{bucket}"
+    raise ValueError(f"unsupported --period {period!r}: expected daily, hourly, or slot:<seconds>")
+
+
+def parse_allow_exit(raw: str) -> set[int]:
+    out: set[int] = set()
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        code = int(tok)
+        if code < 0 or code > 255:
+            raise ValueError(f"exit code out of range: {code}")
+        out.add(code)
+    if not out:
+        raise ValueError("--allow-exit must list at least one integer exit code")
+    return out
+
+
+def select_candidates(
+    hosts: dict[str, dict[str, Any]],
+    default_interactive: str,
+    beacons: dict[str, dict[str, Any]],
+    *,
+    requested_hosts: list[str] | None,
+    strict_order: bool,
+    ignore_eligibility: bool,
+    now_ts: float,
+) -> tuple[list[str], dict[str, str]]:
+    """Return (ordered_candidate_hosts, skipped_reasons)."""
+    skipped: dict[str, str] = {}
+    if requested_hosts is not None:
+        pool = []
+        seen: set[str] = set()
+        for h in requested_hosts:
+            if h in seen:
+                continue
+            seen.add(h)
+            if h not in hosts:
+                skipped[h] = "unknown_host"
+                continue
+            pool.append(h)
+    else:
+        pool = sorted(hosts.keys())
+
+    eligible: list[str] = []
+    for h in pool:
+        hcfg = hosts[h]
+        if is_excluded(hcfg):
+            skipped[h] = "excluded"
+            continue
+        if not ignore_eligibility and not bool(hcfg.get("eligible_workers", False)):
+            skipped[h] = "not_eligible_workers"
+            continue
+        eligible.append(h)
+
+    if requested_hosts is not None and strict_order:
+        return eligible, skipped
+
+    if requested_hosts is not None:
+        pos = {h: idx for idx, h in enumerate(requested_hosts)}
+
+        def key_req(h: str) -> tuple[int, int]:
+            admit = beacon_admit_ok(beacons.get(h), now_ts)
+            admit_rank = 0 if admit is True else (1 if admit is None else 2)
+            return (admit_rank, pos[h])
+
+        return sorted(eligible, key=key_req), skipped
+
+    def key_default(h: str) -> tuple[int, int, str]:
+        hcfg = hosts[h]
+        admit = beacon_admit_ok(beacons.get(h), now_ts)
+        admit_rank = 0 if admit is True else (1 if admit is None else 2)
+        if not bool(hcfg.get("interactive_candidate", False)):
+            role_rank = 0
+        elif h != default_interactive:
+            role_rank = 1
+        else:
+            role_rank = 2
+        return (admit_rank, role_rank, h)
+
+    return sorted(eligible, key=key_default), skipped
+
+
+def _marker_path(state_dir: Path, job: str, window_key: str) -> Path:
+    return state_dir / job / f"{window_key}.done.json"
+
+
+def _remote_marker_path(remote_home: str, job: str, window_key: str, state_dir: Path) -> str:
+    local_home = str(Path.home())
+    try:
+        rel = state_dir.resolve().relative_to(Path(local_home).resolve()).as_posix()
+    except ValueError:
+        rel = DEFAULT_STATE_SUBPATH
+    return f"{remote_home}/{rel}/{job}/{window_key}.done.json"
+
+
+def read_done_marker(state_dir: Path, job: str, window_key: str) -> dict[str, Any] | None:
+    data = _load_json_safe(_marker_path(state_dir, job, window_key), max_bytes=MAX_MARKER_BYTES)
+    if (
+        isinstance(data, dict)
+        and data.get("status") == "succeeded"
+        and data.get("job") == job
+        and data.get("window_key") == window_key
+    ):
+        return data
+    return None
+
+
+def _ssh_base_argv(ssh_alias: str, connect_timeout: int) -> list[str]:
+    return [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={connect_timeout}",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        ssh_alias,
+    ]
+
+
+def check_peer_done_markers(
+    hosts: dict[str, dict[str, Any]],
+    local_host: str,
+    state_dir: Path,
+    job: str,
+    window_key: str,
+) -> dict[str, Any] | None:
+    for h in sorted(hosts.keys()):
+        if h == local_host:
+            continue
+        hcfg = hosts[h]
+        if is_excluded(hcfg):
+            continue
+        ssh_alias = str(hcfg.get("ssh_alias") or h)
+        rhome = resolve_host_home(h, hcfg, local_host)
+        rpath = _remote_marker_path(rhome, job, window_key, state_dir)
+        argv = [*_ssh_base_argv(ssh_alias, 4), "--", "cat", rpath]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=8, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode != 0 or not proc.stdout.strip():
+            continue
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            continue
+        if (
+            isinstance(data, dict)
+            and data.get("status") == "succeeded"
+            and data.get("job") == job
+            and data.get("window_key") == window_key
+        ):
+            return data
+    return None
+
+
+def replicate_done_marker(
+    hosts: dict[str, dict[str, Any]],
+    local_host: str,
+    state_dir: Path,
+    job: str,
+    window_key: str,
+    marker: dict[str, Any],
+) -> dict[str, str]:
+    results: dict[str, str] = {}
+    payload_bytes = (json.dumps(marker, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    payload_b64 = base64.b64encode(payload_bytes).decode("ascii")
+    for h in sorted(hosts.keys()):
+        if h == local_host:
+            continue
+        hcfg = hosts[h]
+        if is_excluded(hcfg):
+            continue
+        ssh_alias = str(hcfg.get("ssh_alias") or h)
+        rhome = resolve_host_home(h, hcfg, local_host)
+        rpath = _remote_marker_path(rhome, job, window_key, state_dir)
+        writer = (
+            "import base64, os, tempfile; "
+            f"p={rpath!r}; "
+            "os.makedirs(os.path.dirname(p), exist_ok=True); "
+            f"raw=base64.b64decode({payload_b64!r}); "
+            "fd,t=tempfile.mkstemp(dir=os.path.dirname(p), prefix='.done.'); "
+            "os.chmod(t, 0o600); "
+            "f=os.fdopen(fd, 'wb'); f.write(raw); f.flush(); os.fsync(f.fileno()); f.close(); "
+            "os.replace(t, p); os.chmod(p, 0o600)"
+        )
+        remote_cmd = f"python3 -c {shlex.quote(writer)}"
+        argv = [*_ssh_base_argv(ssh_alias, 5), "--", remote_cmd]
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=12, check=False)
+            results[h] = "ok" if proc.returncode == 0 else f"rc={proc.returncode}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            results[h] = f"error:{type(exc).__name__}"
+    return results
+
+
+def prune_old_markers(state_dir: Path, job: str, retention_days: int = DEFAULT_RETENTION_DAYS) -> None:
+    job_dir = state_dir / job
+    if not job_dir.is_dir():
+        return
+    cutoff = time.time() - retention_days * 86400
+    for child in job_dir.glob("*.done.json"):
+        try:
+            if child.is_symlink() or not child.is_file():
+                continue
+            if child.stat().st_mtime < cutoff:
+                child.unlink()
+        except OSError:
+            continue
+
+
+def _snippet(text: str, limit: int = 220) -> str:
+    compact = " ".join((text or "").split())
+    return compact[:limit]
+
+
+def _has_quota_error(stdout: str, stderr: str) -> str | None:
+    combined = f"{stdout}\n{stderr}".lower()
+    for pat in QUOTA_ERROR_PATTERNS:
+        if pat in combined:
+            return pat
+    return None
+
+
+def _build_host_command(
+    args: argparse.Namespace,
+    raw_cmd: list[str],
+    home: str,
+    window_key: str,
+) -> list[str]:
+    if args.mode == "exec":
+        return [expand_tokens(tok, home) for tok in raw_cmd]
+    cwd = expand_tokens(args.cwd or "__ADE__", home)
+    prompt = expand_tokens(args.prompt, home)
+    return [
+        "paseo",
+        "run",
+        "--provider",
+        args.provider,
+        "--mode",
+        args.paseo_mode,
+        "--cwd",
+        cwd,
+        "--label",
+        f"ade.fleet_schedule={args.job}",
+        "--label",
+        f"ade.window_key={window_key}",
+        prompt,
+    ]
+
+
+def execute_on_host(
+    host: str,
+    hcfg: dict[str, Any],
+    local_host: str,
+    argv: list[str],
+    *,
+    mode: str,
+    allow_exit: set[int],
+    timeout_s: int,
+    ssh_timeout_s: int,
+) -> dict[str, Any]:
+    started = _utc_now_iso()
+    exec_path = str(hcfg.get("exec_path") or DEFAULT_EXEC_PATH)
+    if host == local_host:
+        env = dict(os.environ)
+        cur_path = env.get("PATH", "")
+        env["PATH"] = f"{exec_path}:{cur_path}" if cur_path else exec_path
+        run_argv = argv
+        run_env: dict[str, str] | None = env
+    else:
+        ssh_alias = str(hcfg.get("ssh_alias") or host)
+        remote_cmd = f"env PATH={shlex.quote(exec_path)} {shlex.join(argv)}"
+        run_argv = [*_ssh_base_argv(ssh_alias, ssh_timeout_s), "--", remote_cmd]
+        run_env = None
+
+    try:
+        proc = subprocess.run(
+            run_argv,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        rc = proc.returncode
+        out_snip = _snippet(proc.stdout)
+        err_snip = _snippet(proc.stderr)
+        quota_hit = _has_quota_error(proc.stdout, proc.stderr) if mode == "paseo-agent" else None
+        if quota_hit is not None:
+            return {
+                "host": host,
+                "ok": False,
+                "rc": rc,
+                "reason": f"quota_error:{quota_hit}",
+                "started_at": started,
+                "finished_at": _utc_now_iso(),
+                "stdout": out_snip,
+                "stderr": err_snip,
+            }
+        if rc in allow_exit:
+            return {
+                "host": host,
+                "ok": True,
+                "rc": rc,
+                "reason": "ok",
+                "started_at": started,
+                "finished_at": _utc_now_iso(),
+                "stdout": out_snip,
+                "stderr": err_snip,
+            }
+        return {
+            "host": host,
+            "ok": False,
+            "rc": rc,
+            "reason": f"exit_{rc}",
+            "started_at": started,
+            "finished_at": _utc_now_iso(),
+            "stdout": out_snip,
+            "stderr": err_snip,
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "host": host,
+            "ok": False,
+            "rc": None,
+            "reason": f"timeout_{timeout_s}s",
+            "started_at": started,
+            "finished_at": _utc_now_iso(),
+            "stdout": "",
+            "stderr": "",
+        }
+    except OSError as exc:
+        return {
+            "host": host,
+            "ok": False,
+            "rc": None,
+            "reason": f"oserror:{exc.strerror or type(exc).__name__}",
+            "started_at": started,
+            "finished_at": _utc_now_iso(),
+            "stdout": "",
+            "stderr": "",
+        }
+
+
+def send_failure_ping(job: str, window_key: str, attempts: list[dict[str, Any]], reason: str) -> int:
+    ping = os.environ.get("ADE_FLEET_SCHEDULE_PING") or str(Path.home() / ".local/bin/hermes-ping")
+    detail = ", ".join(f"{a['host']}={a['reason']}" for a in attempts) or reason
+    msg = f"djbclark-ade: fleet-schedule {job} ({window_key}) failed on all boxes: {detail}"
+    try:
+        proc = subprocess.run([ping, msg], capture_output=True, text=True, timeout=60, check=False)
+        return proc.returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"ade-fleet-schedule-run: ping failed: {exc}", file=sys.stderr)
+        return 1
+
+
+@contextlib.contextmanager
+def _job_lock(state_dir: Path, job: str):
+    job_dir = state_dir / job
+    job_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = job_dir / ".run.lock"
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    locked = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
+                yield False
+                return
+            raise
+        yield True
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _emit(result: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        status = result.get("status")
+        job = result.get("job")
+        wkey = result.get("window_key")
+        host = result.get("host") or "-"
+        print(f"ade-fleet-schedule-run: job={job} window={wkey} status={status} host={host}")
+        for att in result.get("attempts") or []:
+            print(f"  attempt {att['host']}: {att['reason']} (rc={att.get('rc')})")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ade-fleet-schedule-run",
+        description="Single-winner multi-box failover runner for scheduled ADE jobs.",
+    )
+    p.add_argument("--job", required=True, help="Logical job name ([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+    p.add_argument("--mode", choices=("exec", "paseo-agent"), default="exec")
+    p.add_argument("--period", default="daily", help="daily | hourly | slot:<seconds>")
+    p.add_argument("--tz", default="America/New_York", help="IANA timezone for window key")
+    p.add_argument("--window-key", default=None, help="Explicit window key override")
+    p.add_argument("--hosts", default=None, help="Comma-separated preferred host names")
+    p.add_argument("--strict-order", action="store_true", help="Keep --hosts order even when beacons differ")
+    p.add_argument("--allow-exit", default="0", help="Comma-separated exit codes treated as success")
+    p.add_argument("--timeout", type=int, default=300, help="Per-host timeout in seconds")
+    p.add_argument("--ssh-timeout", type=int, default=8, help="SSH ConnectTimeout in seconds")
+    p.add_argument(
+        "--ignore-eligibility",
+        action="store_true",
+        help="Include hosts with eligible_workers=false (excluded hosts are still skipped)",
+    )
+    p.add_argument(
+        "--state-dir",
+        default=str(Path.home() / DEFAULT_STATE_SUBPATH),
+        help="Directory for per-job completion markers",
+    )
+    p.add_argument(
+        "--fleet-overlay",
+        default=os.environ.get("ADE_FLEET_OVERLAY") or str(Path.home() / ".config/djbclark-ade/fleet.toml"),
+        help="Path to fleet.toml overlay",
+    )
+    p.add_argument(
+        "--beacons-file",
+        default=str(Path.home() / ".local/state/ade-coord/fleet_beacons.json"),
+        help="Path to cached fleet_beacons.json",
+    )
+    p.add_argument(
+        "--local-beacon",
+        default=str(Path.home() / ".local/state/load-watch/beacon.json"),
+        help="Path to local load-watch beacon.json",
+    )
+    p.add_argument("--no-notify", action="store_true", help="Do not send hermes-ping if all hosts fail")
+    p.add_argument("--dry-run", action="store_true", help="Plan only; run nothing, write nothing, ping nothing")
+    p.add_argument("--json", action="store_true", help="Emit JSON summary on stdout")
+    # paseo-agent mode flags
+    p.add_argument("--provider", default=None, help="Paseo provider/model for --mode paseo-agent")
+    p.add_argument("--paseo-mode", default=None, help="Required explicit Paseo --mode for --mode paseo-agent")
+    p.add_argument("--cwd", default="__ADE__", help="Working directory for --mode paseo-agent")
+    p.add_argument("--prompt", default=None, help="Prompt text for --mode paseo-agent")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="-- <argv...> for --mode exec")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not JOB_NAME_RE.fullmatch(args.job):
+        print(f"ade-fleet-schedule-run: invalid --job {args.job!r}", file=sys.stderr)
+        return 2
+    if args.timeout <= 0 or args.ssh_timeout <= 0:
+        print("ade-fleet-schedule-run: --timeout and --ssh-timeout must be > 0", file=sys.stderr)
+        return 2
+
+    try:
+        allow_exit = parse_allow_exit(args.allow_exit)
+    except ValueError as exc:
+        print(f"ade-fleet-schedule-run: invalid --allow-exit: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        window_key = args.window_key if args.window_key is not None else compute_window_key(args.period, args.tz)
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        print(f"ade-fleet-schedule-run: {exc}", file=sys.stderr)
+        return 2
+    if not WINDOW_KEY_RE.fullmatch(window_key):
+        print(f"ade-fleet-schedule-run: invalid --window-key {window_key!r}", file=sys.stderr)
+        return 2
+
+    raw_cmd = list(args.command)
+    if raw_cmd and raw_cmd[0] == "--":
+        raw_cmd = raw_cmd[1:]
+    if args.mode == "exec":
+        if not raw_cmd:
+            print("ade-fleet-schedule-run: --mode exec requires -- <argv...>", file=sys.stderr)
+            return 2
+    else:
+        if not args.paseo_mode or not args.paseo_mode.strip():
+            print("ade-fleet-schedule-run: --mode paseo-agent requires explicit --paseo-mode", file=sys.stderr)
+            return 2
+        if not args.provider or not args.provider.strip():
+            print("ade-fleet-schedule-run: --mode paseo-agent requires --provider", file=sys.stderr)
+            return 2
+        if not args.prompt or not args.prompt.strip():
+            print("ade-fleet-schedule-run: --mode paseo-agent requires --prompt", file=sys.stderr)
+            return 2
+
+    overlay_path = Path(args.fleet_overlay).expanduser()
+    try:
+        default_interactive, hosts = load_fleet_overlay(overlay_path)
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        print(f"ade-fleet-schedule-run: failed to load {overlay_path}: {exc}", file=sys.stderr)
+        return 2
+
+    requested_hosts = None
+    if args.hosts is not None:
+        requested_hosts = [h.strip() for h in args.hosts.split(",") if h.strip()]
+        if not requested_hosts:
+            print("ade-fleet-schedule-run: --hosts must not be empty", file=sys.stderr)
+            return 2
+
+    beacons = load_beacons(Path(args.beacons_file).expanduser(), Path(args.local_beacon).expanduser())
+    now_ts = time.time()
+    candidates, skipped = select_candidates(
+        hosts,
+        default_interactive,
+        beacons,
+        requested_hosts=requested_hosts,
+        strict_order=args.strict_order,
+        ignore_eligibility=args.ignore_eligibility,
+        now_ts=now_ts,
+    )
+    local_host = local_host_name()
+    state_dir = Path(args.state_dir).expanduser()
+
+    if args.dry_run:
+        local_marker = read_done_marker(state_dir, args.job, window_key)
+        result = {
+            "schema_version": SCHEMA_VERSION,
+            "job": args.job,
+            "mode": args.mode,
+            "window_key": window_key,
+            "status": "already_succeeded" if local_marker else "dry_run",
+            "host": local_marker.get("host") if local_marker else None,
+            "local_host": local_host,
+            "candidates": candidates,
+            "skipped": skipped,
+            "attempts": [],
+        }
+        _emit(result, args.json)
+        return 0 if (local_marker or candidates) else 3
+
+    with _job_lock(state_dir, args.job) as got_lock:
+        if not got_lock:
+            result = {
+                "schema_version": SCHEMA_VERSION,
+                "job": args.job,
+                "window_key": window_key,
+                "status": "locked_skip",
+                "host": None,
+                "candidates": candidates,
+                "skipped": skipped,
+                "attempts": [],
+            }
+            _emit(result, args.json)
+            return 0
+
+        local_marker = read_done_marker(state_dir, args.job, window_key)
+        if local_marker is not None:
+            result = {
+                **local_marker,
+                "status": "already_succeeded",
+                "candidates": candidates,
+                "skipped": skipped,
+            }
+            _emit(result, args.json)
+            return 0
+
+        peer_marker = check_peer_done_markers(hosts, local_host, state_dir, args.job, window_key)
+        if peer_marker is not None:
+            _atomic_write_json(_marker_path(state_dir, args.job, window_key), peer_marker)
+            result = {
+                **peer_marker,
+                "status": "already_succeeded_peer",
+                "candidates": candidates,
+                "skipped": skipped,
+            }
+            _emit(result, args.json)
+            return 0
+
+        if not candidates:
+            if not args.no_notify:
+                send_failure_ping(args.job, window_key, [], "no eligible hosts")
+            result = {
+                "schema_version": SCHEMA_VERSION,
+                "job": args.job,
+                "window_key": window_key,
+                "status": "no_eligible_hosts",
+                "host": None,
+                "candidates": [],
+                "skipped": skipped,
+                "attempts": [],
+            }
+            _emit(result, args.json)
+            return 3
+
+        started_all = _utc_now_iso()
+        attempts: list[dict[str, Any]] = []
+        for host in candidates:
+            hcfg = hosts[host]
+            home = resolve_host_home(host, hcfg, local_host)
+            host_argv = _build_host_command(args, raw_cmd, home, window_key)
+            attempt = execute_on_host(
+                host,
+                hcfg,
+                local_host,
+                host_argv,
+                mode=args.mode,
+                allow_exit=allow_exit,
+                timeout_s=args.timeout,
+                ssh_timeout_s=args.ssh_timeout,
+            )
+            attempts.append(attempt)
+            if attempt["ok"]:
+                marker = {
+                    "schema_version": SCHEMA_VERSION,
+                    "job": args.job,
+                    "window_key": window_key,
+                    "status": "succeeded",
+                    "host": host,
+                    "exit_code": attempt["rc"],
+                    "started_at": started_all,
+                    "finished_at": attempt["finished_at"],
+                    "attempts": attempts,
+                }
+                _atomic_write_json(_marker_path(state_dir, args.job, window_key), marker)
+                replication = replicate_done_marker(hosts, local_host, state_dir, args.job, window_key, marker)
+                prune_old_markers(state_dir, args.job)
+                result = {
+                    **marker,
+                    "candidates": candidates,
+                    "skipped": skipped,
+                    "replication": replication,
+                }
+                _emit(result, args.json)
+                return 0
+
+        if not args.no_notify:
+            send_failure_ping(args.job, window_key, attempts, "all candidates failed")
+        result = {
+            "schema_version": SCHEMA_VERSION,
+            "job": args.job,
+            "window_key": window_key,
+            "status": "all_failed",
+            "host": None,
+            "candidates": candidates,
+            "skipped": skipped,
+            "attempts": attempts,
+        }
+        _emit(result, args.json)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

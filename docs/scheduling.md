@@ -944,3 +944,26 @@ already has `XDG_RUNTIME_DIR` is left alone.
 **Not covered.** A unit another writer creates between the `show` query and the exclusive create (the create re-checks
 under the writer lock and defers), and a writer outside ADE that enables a unit after the files are created.
 Tests: `tests/test_ade_sched_systemd_admission.py` (a fake `systemctl` backed by marker files).
+
+## Fleet-wide single-winner failover (`bin/ade-fleet-schedule-run`, 2026-12-26)
+
+Fleet-wide jobs that should run once per time window across the fleet instead of duplicating on every host
+(for example `context-budget`, `routing-recalibrate`, `paseo-upstream-pending`, `pr-policy`, and `harden-check`)
+can run through [`bin/ade-fleet-schedule-run`](../bin/ade-fleet-schedule-run) (standalone stdlib-only Python 3.11+,
+also installable at `~/.local/bin/ade-fleet-schedule-run`).
+
+- **Host selection:** reads `~/.config/djbclark-ade/fleet.toml` (skipping excluded hosts and, unless
+  `--ignore-eligibility` is set, hosts with `eligible_workers = false`) plus optional local/cached beacons
+  (`fleet_beacons.json`, `beacon.json`). Default order prefers fresh `admit_workers_ok = true` hosts, then
+  headless hosts (`interactive_candidate = false`, e.g. `vps-hub`) before non-default interactive (`mac`) before
+  `default_interactive` (`bigmac`).
+- **Staggered idempotency:** before executing, checks local `<state-dir>/<job>/<window-key>.done.json` and
+  reachable peer markers over bounded SSH (`ConnectTimeout=4`). Staggered standby timers (e.g. `vps-hub 03:50`,
+  `mac 03:55`, `bigmac 04:00` for `context-budget`) exit `0` immediately once any box has succeeded for the window.
+- **Modes & failover:** `--mode exec -- <argv...>` expands `__HOME__`/`__ADE__` per target host and treats
+  `--allow-exit` (default `0`; e.g. `0,1` for findings jobs) as success. `--mode paseo-agent` requires explicit
+  `--paseo-mode` and also fails over on quota/credit exhaustion text (`hit your weekly limit`,
+  `out of usage credits`, `credit balance is too low`, `insufficient_quota`). On success, writes the `0600`
+  marker atomically and best-effort replicates it to non-excluded peers (pruning markers older than 30 days).
+  If all eligible hosts fail (exit `1`) or none are eligible (exit `3`), sends one `hermes-ping` unless `--no-notify`.
+- **Tests:** `tests/test_ade_fleet_schedule_run.py`.
