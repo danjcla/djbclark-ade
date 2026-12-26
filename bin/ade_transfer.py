@@ -1860,6 +1860,7 @@ def copy_safe_tree(
     dry_run: bool = False,
     allow_nonempty_dest: bool = False,
     prune_extra: bool = False,
+    claim_empty_dest: Optional[Callable[[Path], None]] = None,
     git_bin: str = "git",
     allowed_abs_roots: Sequence[Path] = (),
     home: Optional[Path] = None,
@@ -1881,15 +1882,6 @@ def copy_safe_tree(
     src = Path(validate_abs_path(str(src_root), "src_root"))
     dst = Path(validate_abs_path(str(dest_root), "dest_root"))
 
-    # L7: Require destination root to be absent or an empty directory unless explicitly opted in.
-    if not allow_nonempty_dest:
-        dest_check = _inspect_local_dest_empty_or_absent(dst, label="destination root")
-        if not dest_check["empty"]:
-            raise TransferError(
-                f"destination root is non-empty ({dest_check['entry_count']} entries): {dst}; "
-                "refusing to copy over stale files (pass --allow-nonempty-dest to override)"
-            )
-
     expected_symlinks: Mapping[str, str] = classified.get("included_symlinks") or {}
     src_root_fd, _ = _open_or_create_dir_fd_from_root(
         src,
@@ -1907,6 +1899,15 @@ def copy_safe_tree(
             label="destination root",
             exc_cls=TransferError,
         )
+        if not allow_nonempty_dest:
+            entry_count = len(os.listdir(dst_root_fd))
+            if entry_count:
+                raise TransferError(
+                    f"destination root is non-empty ({entry_count} entries): {dst}; "
+                    "refusing to copy over stale files (pass --allow-nonempty-dest to override)"
+                )
+            if claim_empty_dest is not None:
+                claim_empty_dest(dst)
         if prune_extra:
             pruned = _prune_extra_dest_entries(
                 dst_root_fd,
@@ -2511,7 +2512,7 @@ def read_git_tracked_state(repo_path: Path, *, git_bin: str = "git", timeout_s: 
     ls_sha = _sha256_bytes(b"\x00".join(tracked_entries))
 
     st_proc = subprocess.run(
-        [git_bin, "-C", path_str, "status", "--porcelain=v1", "-z", "-uno"],
+        [git_bin, "--no-optional-locks", "-C", path_str, "status", "--porcelain=v1", "-z", "-uno"],
         capture_output=True,
         check=False,
         timeout=timeout_s,
@@ -2527,7 +2528,7 @@ def read_git_tracked_state(repo_path: Path, *, git_bin: str = "git", timeout_s: 
     ][:10]
 
     diff_head_proc = subprocess.run(
-        [git_bin, "-C", path_str, "diff", "HEAD", "--binary"],
+        [git_bin, "--no-optional-locks", "-C", path_str, "diff", "HEAD", "--binary"],
         capture_output=True,
         check=False,
         timeout=timeout_s,
@@ -2537,7 +2538,7 @@ def read_git_tracked_state(repo_path: Path, *, git_bin: str = "git", timeout_s: 
         raise TransferError(f"git diff HEAD failed for {path_str}: {detail}")
 
     diff_cached_proc = subprocess.run(
-        [git_bin, "-C", path_str, "diff", "--cached", "--binary"],
+        [git_bin, "--no-optional-locks", "-C", path_str, "diff", "--cached", "--binary"],
         capture_output=True,
         check=False,
         timeout=timeout_s,
@@ -2635,7 +2636,7 @@ def compute_workspace_fingerprint(
         _refs, refs_sha = read_git_refs(safe_path, git_bin=git_bin, timeout_s=timeout_s)
         tracked_files = _git_ls_files_in_repo(safe_path, git_bin=git_bin, timeout_s=timeout_s)
         st_proc = subprocess.run(
-            [git_bin, "-C", str(safe_path), "status", "--porcelain=v1", "-z"],
+            [git_bin, "--no-optional-locks", "-C", str(safe_path), "status", "--porcelain=v1", "-z"],
             capture_output=True,
             check=False,
             timeout=timeout_s,
@@ -2644,7 +2645,7 @@ def compute_workspace_fingerprint(
             detail = _sanitize_error_snippet((st_proc.stderr or st_proc.stdout).decode("utf-8", errors="replace"))
             raise TransferError(f"git status failed for {safe_path}: {detail}")
         diff_proc = subprocess.run(
-            [git_bin, "-C", str(safe_path), "diff", "HEAD", "--binary"],
+            [git_bin, "--no-optional-locks", "-C", str(safe_path), "diff", "HEAD", "--binary"],
             capture_output=True,
             check=False,
             timeout=timeout_s,
@@ -2653,7 +2654,7 @@ def compute_workspace_fingerprint(
             detail = _sanitize_error_snippet((diff_proc.stderr or diff_proc.stdout).decode("utf-8", errors="replace"))
             raise TransferError(f"git diff HEAD failed for {safe_path}: {detail}")
         cached_proc = subprocess.run(
-            [git_bin, "-C", str(safe_path), "diff", "--cached", "--binary"],
+            [git_bin, "--no-optional-locks", "-C", str(safe_path), "diff", "--cached", "--binary"],
             capture_output=True,
             check=False,
             timeout=timeout_s,
@@ -4214,7 +4215,7 @@ class TransferController:
             ls_sha = _sha256_bytes(b"\x00".join(tracked_entries))
 
             sproc = self.dest_transport.run(
-                [git_bin, "-C", safe_path, "status", "--porcelain=v1", "-z", "-uno"],
+                [git_bin, "--no-optional-locks", "-C", safe_path, "status", "--porcelain=v1", "-z", "-uno"],
                 operation=f"git status --porcelain ({name})",
                 env=self.cfg.env,
             )
@@ -4225,7 +4226,7 @@ class TransferController:
             porcelain_preview = [item for item in (sproc.stdout or "").split("\x00") if item][:10]
 
             dhproc = self.dest_transport.run(
-                [git_bin, "-C", safe_path, "diff", "HEAD", "--binary"],
+                [git_bin, "--no-optional-locks", "-C", safe_path, "diff", "HEAD", "--binary"],
                 operation=f"git diff HEAD ({name})",
                 env=self.cfg.env,
             )
@@ -4235,7 +4236,7 @@ class TransferController:
             diff_head_bytes = (dhproc.stdout or "").encode("utf-8", errors="surrogateescape")
 
             dcproc = self.dest_transport.run(
-                [git_bin, "-C", safe_path, "diff", "--cached", "--binary"],
+                [git_bin, "--no-optional-locks", "-C", safe_path, "diff", "--cached", "--binary"],
                 operation=f"git diff --cached ({name})",
                 env=self.cfg.env,
             )
@@ -4327,8 +4328,10 @@ class TransferController:
         self,
         workspace_mappings: Sequence[Mapping[str, str]],
         classified_by_label: Mapping[str, Mapping[str, Any]],
+        *,
+        after_rewrites: bool,
     ) -> Dict[str, Any]:
-        """MED #2(b)/(c): Verify content parity of copied untracked & gitignored non-cache files across hosts."""
+        """Verify copied bytes before rewrites and rewritten symlinks after them."""
         path_mappings = _ordered_path_mappings(
             workspace_mappings,
             source_root=self.cfg.source_root,
@@ -4347,8 +4350,11 @@ class TransferController:
                 for rel in sorted(classified["included"])
                 if (not is_git or (not _is_git_metadata_path(rel) and rel not in tracked))
             ]
+            if after_rewrites:
+                symlinks = classified.get("included_symlinks") or {}
+                extra_rel_paths = [rel for rel in extra_rel_paths if rel in symlinks]
             checked_counts[label] = len(extra_rel_paths)
-            if self.cfg.sync_mode == "local" and not self.cfg.allow_nonempty_dest:
+            if after_rewrites and self.cfg.sync_mode == "local" and not self.cfg.allow_nonempty_dest:
                 unexpected_dest = find_unexpected_dest_entries(
                     dst_ws,
                     classified["included"],
@@ -4404,7 +4410,9 @@ class TransferController:
                         )
                 elif s_item.get("kind") == "symlink":
                     src_target = str(s_item.get("target") or "")
-                    expected_target = _replace_prefix_mappings(src_target, path_mappings) if os.path.isabs(src_target) else None
+                    expected_target = None
+                    if after_rewrites and os.path.isabs(src_target):
+                        expected_target = _replace_prefix_mappings(src_target, path_mappings)
                     exp = expected_target if expected_target is not None else src_target
                     if d_item.get("kind") != "symlink" or d_item.get("target") != exp:
                         raise TransferError(
@@ -4511,6 +4519,7 @@ class TransferController:
             not dry_run
             and prior_status in (STAGE_STATUS_FAILED, STAGE_STATUS_IN_PROGRESS)
             and prior_artifacts.get("owned_dest_transfer_id") == self.cfg.transfer_id
+            and prior_artifacts.get("owned_dest_sync_mode", "rsync") == self.cfg.sync_mode
         ):
             raw_owned = prior_artifacts.get("owned_dest_cwds")
             if isinstance(raw_owned, list):
@@ -4539,21 +4548,27 @@ class TransferController:
                     ),
                 }
 
-        # LOW #3: Persist Stage 3 in_progress + owned_dest_cwds BEFORE mutating any destination_cwd so a
-        # mid-Stage-3 failure or crash can cleanly --resume into its own partial destination.
-        owned_dest_cwds: List[str] = []
-        if not dry_run:
-            if not self.cfg.allow_nonempty_dest:
-                owned_dest_cwds = sorted({*resumable_owned_cwds, *(ws["destination_cwd"] for ws in workspace_mappings)})
-            else:
-                owned_dest_cwds = sorted(resumable_owned_cwds)
-            stage_entry["status"] = STAGE_STATUS_IN_PROGRESS
-            in_prog_arts = dict(prior_artifacts)
-            if owned_dest_cwds:
-                in_prog_arts["owned_dest_transfer_id"] = self.cfg.transfer_id
-                in_prog_arts["owned_dest_cwds"] = owned_dest_cwds
+        # Legacy local receipts claimed paths before the final emptiness check.
+        # Only the per-workspace claims below can authorize local resume pruning.
+        owned_dest_cwds = set(resumable_owned_cwds)
+        in_prog_arts = dict(prior_artifacts)
+
+        def _persist_dest_ownership() -> None:
+            in_prog_arts["owned_dest_transfer_id"] = self.cfg.transfer_id
+            in_prog_arts["owned_dest_sync_mode"] = self.cfg.sync_mode
+            in_prog_arts["owned_dest_cwds"] = sorted(owned_dest_cwds)
             stage_entry["artifacts"] = in_prog_arts
             self._persist()
+
+        def _claim_local_dest(dst: Path) -> None:
+            owned_dest_cwds.add(str(dst))
+            _persist_dest_ownership()
+
+        if not dry_run:
+            stage_entry["status"] = STAGE_STATUS_IN_PROGRESS
+            if self.cfg.sync_mode == "rsync" and not self.cfg.allow_nonempty_dest:
+                owned_dest_cwds.update(ws["destination_cwd"] for ws in workspace_mappings)
+            _persist_dest_ownership()
 
         def _record_ws_exclusions(ws: Mapping[str, str], classified: Mapping[str, Any]) -> None:
             src_ws = Path(ws["source_cwd"])
@@ -4631,7 +4646,6 @@ class TransferController:
                         err = _sanitize_error_snippet(proc.stderr or proc.stdout)
                         raise TransferError(f"rsync failed for {ws['label']} (exit {proc.returncode}): {err}")
                     total_copied += len(classified["included"])
-            ptr_report, hook_report, sym_report = self._run_dest_rewrites(workspace_mappings, dry_run=dry_run)
         else:
             for ws in workspace_mappings:
                 src_ws = Path(ws["source_cwd"])
@@ -4644,6 +4658,7 @@ class TransferController:
                     dry_run=dry_run,
                     allow_nonempty_dest=(self.cfg.allow_nonempty_dest or is_resumed_owned),
                     prune_extra=(self.cfg.allow_nonempty_dest or is_resumed_owned),
+                    claim_empty_dest=_claim_local_dest,
                     git_bin=self.cfg.tools.git_bin,
                     allowed_abs_roots=allowed_roots,
                 )
@@ -4656,11 +4671,15 @@ class TransferController:
                     {"path": f"{ws['label']}/{item['path']}", "pattern": item["pattern"]}
                     for item in res.get("excluded_secret", [])
                 )
-            ptr_report, hook_report, sym_report = self._run_dest_rewrites(workspace_mappings, dry_run=dry_run)
 
         src_repos, dst_repos = self._collect_repo_pairs(workspace_mappings)
         head_report: Dict[str, Any] = {"ok": True, "repos": {}}
         extras_parity_report: Dict[str, Any] = {"ok": True, "checked_files_by_workspace": {}}
+        if not dry_run:
+            extras_parity_report = self._verify_copied_extras_parity(
+                workspace_mappings, classified_by_label, after_rewrites=False,
+            )
+        ptr_report, hook_report, sym_report = self._run_dest_rewrites(workspace_mappings, dry_run=dry_run)
         if not dry_run:
             if src_repos:
                 head_report = verify_head_parity(
@@ -4671,7 +4690,9 @@ class TransferController:
                     dest_tracked_reader=self._make_dest_tracked_reader(),
                     check_tracked=True,
                 )
-            extras_parity_report = self._verify_copied_extras_parity(workspace_mappings, classified_by_label)
+            self._verify_copied_extras_parity(
+                workspace_mappings, classified_by_label, after_rewrites=True,
+            )
 
         # MED #2(a) + H3: Recompute source workspace fingerprints AFTER copy & parity, fail closed if modified during copy!
         source_workspace_fingerprints: Dict[str, Dict[str, Any]] = {}
@@ -4720,7 +4741,8 @@ class TransferController:
         }
         if owned_dest_cwds:
             artifacts["owned_dest_transfer_id"] = self.cfg.transfer_id
-            artifacts["owned_dest_cwds"] = owned_dest_cwds
+            artifacts["owned_dest_sync_mode"] = self.cfg.sync_mode
+            artifacts["owned_dest_cwds"] = sorted(owned_dest_cwds)
         return summary, artifacts
 
     # -- Stage 4: stage_transcripts_import ---------------------------------

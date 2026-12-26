@@ -4394,6 +4394,8 @@ def test_plan_threads_dest_parity_report_into_the_planner(tmp_path: Path) -> Non
     for cmd in planner_cmds:
         assert "--dest-parity-report" in cmd
         assert str(parity_file) in cmd
+
+
 def test_low3_local_resume_prunes_stale_dest_entries_without_following_symlinks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4554,3 +4556,76 @@ def test_low3_stage3_local_parity_refuses_unexpected_destination_only_extra_file
 
 
 
+
+
+@pytest.mark.parametrize("scenario", ["nested-pointer", "nested-index", "failed-recheck"])
+def test_bugbot_stage3_copy_parity_and_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    src_root = tmp_path / "source"
+    dst_root = tmp_path / "destination"
+    state_dir = tmp_path / "state"
+    src_claude = tmp_path / "src-claude"
+    repos = _make_git_repo_with_worktree(src_root)
+    _seed_claude_transcript(src_claude, repos["main"])
+    tools = _make_fake_tools(
+        tmp_path, src_root=src_root, dst_root=dst_root,
+        call_log=tmp_path / "calls.jsonl", state_cfg_path=tmp_path / "fake-cfg.json",
+    )
+    tid = "xfer-bugbot"
+    base = _base_cli_args(
+        state_dir=state_dir, src_root=src_root, dst_root=dst_root,
+        src_claude=src_claude, dst_claude=tmp_path / "dst-claude",
+        tools=tools, transfer_id=tid,
+    )
+    dest_main = dst_root / "demo-repo-wks_main"
+    if scenario == "nested-pointer":
+        nested = repos["main"] / "nested"
+        nested.mkdir()
+        (nested / ".git").write_text(f"gitdir: {repos['main']}/.git\n", encoding="utf-8")
+    elif scenario == "nested-index":
+        nested = repos["main"] / "nested"
+        subprocess.run(["git", "init", str(nested)], check=True, capture_output=True)
+        (nested / "tracked").write_text("nested contents\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(nested), "add", "tracked"], check=True)
+        subprocess.run(
+            ["git", "-C", str(nested), "-c", "user.name=Test",
+             "-c", "user.email=test@example.invalid", "commit", "-m", "nested"],
+            check=True, capture_output=True,
+        )
+        head = subprocess.check_output(["git", "-C", str(nested), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(
+            ["git", "-C", str(repos["main"]), "update-index", "--add", "--cacheinfo",
+             f"160000,{head},nested"], check=True,
+        )
+        index_before = (nested / ".git/index").read_bytes()
+        monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "1")
+    else:
+        original_copy = ade_transfer.copy_safe_tree
+        foreign_file = dest_main / "unrelated.txt"
+
+        def populate_before_copy(src, dst, *args, **kwargs):
+            if dst == dest_main:
+                dest_main.mkdir(parents=True, exist_ok=True)
+                foreign_file.write_text("must survive\n", encoding="utf-8")
+            return original_copy(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(ade_transfer, "copy_safe_tree", populate_before_copy)
+        assert ade_transfer.main(["run", "--apply", *base]) == ade_transfer.EXIT_ERROR
+        assert foreign_file.exists()
+        monkeypatch.setattr(ade_transfer, "copy_safe_tree", original_copy)
+        rc = ade_transfer.main(["run", "--apply", "--resume", tid, *base])
+        assert foreign_file.exists(), "resume pruned a workspace it never copied"
+        assert foreign_file.read_text(encoding="utf-8") == "must survive\n"
+        assert rc == ade_transfer.EXIT_ERROR
+        return
+
+    rc = ade_transfer.main(["run", "--apply", *base])
+    stage = ade_transfer.load_ledger(ade_transfer.ledger_path_for(state_dir, tid))["stages"]["sync_repo_worktrees"]
+    assert stage["status"] == ade_transfer.STAGE_STATUS_DONE, stage.get("error")
+    assert rc == ade_transfer.EXIT_OK
+    if scenario == "nested-pointer":
+        assert (dest_main / "nested/.git").read_text(encoding="utf-8") == f"gitdir: {dest_main}/.git\n"
+    else:
+        assert (nested / ".git/index").read_bytes() == index_before
+        assert (dest_main / "nested/.git/index").read_bytes() == index_before
