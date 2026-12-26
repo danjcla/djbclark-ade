@@ -91,10 +91,20 @@ binding. While voluntarily draining, the role admits no new report
 publication. The local admission lock serializes the transition with
 coordinated jobs and wakes, and `LocalState.enqueue` checks local
 `admission-*.json` markers under the SQLite write transaction (serialized with
-`outbox status`) so new outbox entries targeting a voluntarily draining or
-retired role, or outgoing from its retiring owner, fail closed with `STALE`
-(and corrupt or symlink markers fail closed with `UNKNOWN`). Identical retries
-of an already-recorded outbox intent remain allowed.
+`outbox status`) using explicit `voluntary_retirement: true` and
+`role_retired: true` booleans (never `attempt_id`) scoped to the current
+generation (`value.generation` must match, so stale markers from an older
+generation do not block after rollover; corrupt or symlink markers still fail
+closed with `UNKNOWN`). New outbox entries targeting a voluntarily draining or
+retired role (`voluntary_retirement: true` or `role_retired: true`) fail closed
+with `STALE`. Outgoing `payload.sender` entries from a voluntarily retiring
+owner are fenced only while `state === "draining"`; once voluntary retirement
+commits (`state === "retired"`), incoming reports to the retired role remain
+blocked while a still-running owner (such as a sub-lead holding an active
+assignment to a parent role) may still enqueue outgoing completion reports to
+other active roles, and `bin/ade_request_archive.py` catches any unflushed
+outgoing rows before archive. Identical retries of an already-recorded outbox
+intent remain allowed.
 
 The command checks for broker bindings, local claim bindings and claim markers,
 unresolved tracked jobs, shared operations and wakes, unresolved broker initial

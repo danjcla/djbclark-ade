@@ -624,14 +624,24 @@ def voluntary_retire(request, *, cfg=None, native_call=native, protocol=call):
             if not isinstance(msg_id, str) or not msg_id:
                 raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
             receipt = protocol("receipt status", {"role_id": role, "message_id": msg_id, "stage": "processed"}, cfg=cfg)
-            if not (isinstance(receipt, dict) and isinstance(receipt.get("record"), dict)):
+            rec = receipt.get("record") if isinstance(receipt, dict) else None
+            if (not isinstance(rec, dict)
+                    or rec.get("generation") != cfg["generation"]
+                    or rec.get("role_id") != role
+                    or rec.get("message_id") != msg_id
+                    or rec.get("stage") != "processed"
+                    or not rec.get("disposition")
+                    or rec.get("disposition") == "rejected"):
                 raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
             rep = protocol("report status", {"role_id": role, "message_id": msg_id}, cfg=cfg)
-            if not (isinstance(rep, dict) and isinstance(rep.get("record"), dict)):
-                raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
-            report_obj = rep["record"].get("report")
+            rep_rec = rep.get("record") if isinstance(rep, dict) else None
+            report_obj = rep_rec.get("report") if isinstance(rep_rec, dict) else None
             payload = report_obj.get("payload") if isinstance(report_obj, dict) else None
-            if isinstance(payload, dict) and "sender" in payload and payload["sender"] != worker_id:
+            if (not isinstance(report_obj, dict)
+                    or report_obj.get("role_id") != role
+                    or report_obj.get("message_id") != msg_id
+                    or not isinstance(payload, dict)
+                    or payload.get("sender") != worker_id):
                 raise CoordinationError("UNRESOLVED_ASSIGNMENTS_BLOCK_RETIRE")
         outbox = protocol("outbox status", {}, cfg=cfg)
         if not isinstance(outbox, list):
@@ -661,7 +671,7 @@ def voluntary_retire(request, *, cfg=None, native_call=native, protocol=call):
         if (prior["state"] == "retired" and prior.get("voluntary_retirement") is True
                 and proof.get("kind") == "voluntary" and proof.get("prior_owner") == owner
                 and proof.get("prior_epoch") == prior["ownership_epoch"]):
-            mark_admission(root, role, prior, "retired", "voluntary-retire", role_retired=True)
+            mark_admission(root, role, prior, "retired", "voluntary-retire", role_retired=True, voluntary_retirement=True)
             return current
         if prior.get("controlled_pilot") is True:
             raise CoordinationError("NON_PILOT_REQUIRED")
@@ -677,7 +687,7 @@ def voluntary_retire(request, *, cfg=None, native_call=native, protocol=call):
             raise CoordinationError("HANDOFF_AUTHORITY_CHANGED")
         if record["state"] != "draining" or record.get("voluntary_retirement") is not True:
             raise CoordinationError("VOLUNTARY_DRAIN_REQUIRED")
-        mark_admission(root, role, record, "draining", "voluntary-retire")
+        mark_admission(root, role, record, "draining", "voluntary-retire", voluntary_retirement=True)
         empty(record)
         retired = protocol("role retire", {
             "snapshot": current, "priorOwner": owner, "priorEpoch": record["ownership_epoch"], "caller_owner": owner,
@@ -686,7 +696,7 @@ def voluntary_retire(request, *, cfg=None, native_call=native, protocol=call):
                 "prior_revision": current["revision"], "operations_reconciled": True,
             },
         }, cfg=cfg, _retirement_proof=True)
-        mark_admission(root, role, record, "retired", "voluntary-retire", role_retired=True)
+        mark_admission(root, role, record, "retired", "voluntary-retire", role_retired=True, voluntary_retirement=True)
         return retired
 
 
