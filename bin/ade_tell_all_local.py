@@ -57,7 +57,16 @@ PLAN_COMMAND = re.compile(r"^[/\$](loose|steps)(?=\s|$)", re.IGNORECASE)
 ACTIVE = {"running", "starting", "initializing"}
 PROVEN_INACTIVE = {"idle", "closed", "error"}
 KNOWN_STATUSES = ACTIVE | PROVEN_INACTIVE
+UNKNOWN_STATUS = "unknown"
 LIVE = {"idle", *ACTIVE}
+
+
+def _normalize_status(value):
+    if isinstance(value, str):
+        cleaned = clean(value, 40)
+        if cleaned in KNOWN_STATUSES:
+            return cleaned
+    return UNKNOWN_STATUS
 ANSI = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])|\x9b[0-?]*[ -/]*[@-~]")
 PROVIDERS = {
     "agy", "amp", "antigravity", "claude", "codex", "cursor-agent", "gemini",
@@ -111,10 +120,11 @@ def local_workspaces(client, server):
     windows = {}
     for row in client.list_workspaces(include_background=True):
         wid = row.get("workspaceId") or row.get("id")
+        ws_status = row.get("status")
         if (isinstance(wid, str) and local_row(row, server)
                 and not row.get("archivedAt") and not row.get("archivingAt")
                 and row.get("archived") is not True
-                and row.get("status") not in {"archived", "archiving"}):
+                and (ws_status is None or (isinstance(ws_status, str) and ws_status not in {"archived", "archiving"}))):
             isolation = row.get("isolation")
             kind = row.get("workspaceKind") or row.get("kind")
             if isolation is None and kind in {"directory", "local_checkout", "worktree"}:
@@ -168,11 +178,15 @@ def is_ambiguous_delivery_status(status):
 
 
 def is_resumable_delivery_status(status):
-    return status in RESUMABLE_DELIVERY_STATUSES or is_ambiguous_delivery_status(status)
+    return isinstance(status, str) and (
+        status in RESUMABLE_DELIVERY_STATUSES or is_ambiguous_delivery_status(status)
+    )
 
 
 def is_in_flight_status(status):
-    return status in {"queued", "sent", "completed"} or is_ambiguous_delivery_status(status)
+    return isinstance(status, str) and (
+        status in {"queued", "sent", "completed"} or is_ambiguous_delivery_status(status)
+    )
 
 
 def resume_max_age_seconds(args):
@@ -230,6 +244,7 @@ class Snapshot:
             if not isinstance(raw_row, dict):
                 continue
             row = dict(raw_row)
+            row["status"] = _normalize_status(row.get("status"))
             ident = agent_id(row.get("id"))
             if ident and local_row(row, server) and row.get("archivedAt") is None:
                 if is_herald_summarizer(row):
@@ -254,13 +269,17 @@ class Snapshot:
         return status if isinstance(status, str) and status in KNOWN_STATUSES else None
 
     def status(self, ident):
-        return self.agents.get(ident, {}).get("status", "unavailable")
+        if ident not in self.agents:
+            return "unavailable"
+        raw = self.agents[ident].get("status")
+        return raw if isinstance(raw, str) else UNKNOWN_STATUS
 
     def describe(self, ident, *, row=None):
         if row is None:
             row = self.agents.get(ident, {})
         workspace = clean(row.get("workspaceId")) or "?"
-        status = row.get("status", "unavailable") if row else self.status(ident)
+        raw_status = row.get("status", "unavailable") if row else self.status(ident)
+        status = raw_status if isinstance(raw_status, str) else UNKNOWN_STATUS
         return {
             "id": ident, "short_id": ident[:7], "workspace_id": workspace,
             "window": clean(self.windows.get(workspace, {}).get("name")) or "?",
@@ -704,6 +723,9 @@ class DeferredFallback:
     require_live_workspace: bool = False
     workspace_id: str | None = None
     switched_model: str | None = None
+    pending_switch_model: str | None = None
+    expected_cwd: str | None = None
+    expected_labels: dict | None = None
 
 
 def _parse_epoch_seconds(
@@ -749,12 +771,14 @@ def _parse_epoch_seconds(
     return None
 
 
-def _serialize_delivery(delivery):
+def _serialize_delivery(delivery, *, default_sender=""):
+    sender = delivery.ack_sender or default_sender
     return {
         "target": delivery.target,
         "covered": sorted(delivery.covered),
         "message_id": delivery.message_id,
         "status": delivery.status,
+        **({"ack_sender": sender} if sender else {}),
         **({"plan_mode": delivery.plan_mode} if delivery.plan_mode else {}),
         **({"sent_at": round(delivery.sent_at, 3)} if delivery.sent_at is not None else {}),
     }
@@ -775,6 +799,12 @@ def _serialize_deferred_fallback(fb):
         data["workspace_id"] = fb.workspace_id
     if fb.switched_model is not None:
         data["switched_model"] = fb.switched_model
+    if fb.pending_switch_model is not None:
+        data["pending_switch_model"] = fb.pending_switch_model
+    if fb.expected_cwd is not None:
+        data["expected_cwd"] = fb.expected_cwd
+    if fb.expected_labels is not None:
+        data["expected_labels"] = dict(fb.expected_labels)
     return data
 
 
@@ -878,9 +908,9 @@ def load_resume_state(
     if saved_caller is not None:
         if not isinstance(saved_caller, str) or (saved_caller != "" and not agent_id(saved_caller)):
             return empty
-        ack_sender = agent_id(saved_caller) or "operator"
+        report_ack_sender = agent_id(saved_caller) or "operator"
     else:
-        ack_sender = ""
+        report_ack_sender = ""
     raw_deliveries = saved.get("deliveries")
     if not isinstance(raw_deliveries, list):
         return empty
@@ -909,6 +939,18 @@ def load_resume_state(
         covered = {agent_id(item) for item in raw_covered if isinstance(item, str)} - {""}
         if len(covered) != len(raw_covered):
             continue
+        raw_entry_sender = entry.get("ack_sender")
+        if "ack_sender" in entry and raw_entry_sender is not None:
+            if not isinstance(raw_entry_sender, str):
+                continue
+            if raw_entry_sender == "operator":
+                entry_ack_sender = "operator"
+            else:
+                entry_ack_sender = agent_id(raw_entry_sender)
+                if not entry_ack_sender:
+                    continue
+        else:
+            entry_ack_sender = report_ack_sender
         plan_mode = clean(entry.get("plan_mode"), 40) if isinstance(entry.get("plan_mode"), str) else ""
         parsed_sent_at = _parse_epoch_seconds(
             entry.get("sent_at"),
@@ -929,7 +971,7 @@ def load_resume_state(
                 continue
             seen.add(key)
             by_server[box_server].append(
-                Delivery(target, covered, msg_id, status, plan_mode, ack_sender, sent_at=parsed_sent_at)
+                Delivery(target, covered, msg_id, status, plan_mode, entry_ack_sender, sent_at=parsed_sent_at)
             )
         else:
             key = (target, msg_id)
@@ -937,7 +979,7 @@ def load_resume_state(
                 continue
             seen.add(key)
             by_server[None].append(
-                Delivery(target, covered, msg_id, status, plan_mode, ack_sender, sent_at=parsed_sent_at)
+                Delivery(target, covered, msg_id, status, plan_mode, entry_ack_sender, sent_at=parsed_sent_at)
             )
     fallbacks_by_server = defaultdict(list)
     seen_fallbacks = set()
@@ -957,6 +999,9 @@ def load_resume_state(
             require_live_workspace = entry.get("require_live_workspace", False)
             workspace_id = entry.get("workspace_id")
             switched_model = entry.get("switched_model")
+            pending_switch_model = entry.get("pending_switch_model")
+            expected_cwd = entry.get("expected_cwd")
+            raw_labels = entry.get("expected_labels")
             if (not target
                     or not isinstance(raw_covered, list) or not raw_covered
                     or not isinstance(failed_service, str) or not failed_service.strip()
@@ -966,8 +1011,14 @@ def load_resume_state(
                     or not isinstance(failed_model, str)
                     or not isinstance(require_live_workspace, bool)
                     or (workspace_id is not None and (not isinstance(workspace_id, str) or not workspace_id))
-                    or (switched_model is not None and (not isinstance(switched_model, str) or not switched_model))):
+                    or (switched_model is not None and (not isinstance(switched_model, str) or not switched_model))
+                    or (pending_switch_model is not None
+                        and (not isinstance(pending_switch_model, str) or not pending_switch_model))
+                    or (expected_cwd is not None and not isinstance(expected_cwd, str))
+                    or (raw_labels is not None
+                        and (not isinstance(raw_labels, dict) or not all(isinstance(k, str) for k in raw_labels)))):
                 continue
+            expected_labels = dict(raw_labels) if raw_labels is not None else None
             covered = {agent_id(item) for item in raw_covered if isinstance(item, str)} - {""}
             if len(covered) != len(raw_covered):
                 continue
@@ -991,6 +1042,9 @@ def load_resume_state(
                 require_live_workspace=require_live_workspace,
                 workspace_id=workspace_id,
                 switched_model=switched_model,
+                pending_switch_model=pending_switch_model,
+                expected_cwd=expected_cwd,
+                expected_labels=expected_labels,
             )
             if fleet:
                 box_server = entry.get("server_id")
@@ -2599,7 +2653,7 @@ class Monitor:
 
     def quota_prepare(self, target, info, *, dry_run=False, failed=None, excluded=frozenset(),
                       require_quiescent=None, allow_error_state=False, allow_closed_state=False,
-                      require_live_workspace=False, expected_workspace=None):
+                      require_live_workspace=False, expected_workspace=None, expected_updated_at=None):
         labels = _row_labels(info)
         cwd = info.get("cwd")
         repo = self.sweep_repo(cwd, labels)
@@ -2676,6 +2730,8 @@ class Monitor:
         if (fresh is None or fresh.get("provider") != provider or sweep_model(fresh) != model
                 or fresh.get("cwd") != cwd or _row_labels(fresh) != labels
                 or fresh.get("workspaceId") != info.get("workspaceId")
+                or (expected_updated_at is not None and expected_updated_at > 0
+                    and agent_updated_epoch(fresh) != expected_updated_at)
                 or current_latches is None):
             check["outcome"] = "eligibility changed before switch"
             if (fresh is None and self._last_check_transient) or current_latches is None:
@@ -2696,21 +2752,34 @@ class Monitor:
         self.quota_switches.append(event)
         quiescent = require_quiescent if require_quiescent is not None else bool(failed)
         set_flags = ("--require-quiescent",) if quiescent else ("--require-idle",)
+        readback_error = False
         try:
             result = self.model_command("set", target, replacement, *set_flags)
             readback = self.model_command("get", target, "--json")
-            view = json.loads(readback.stdout) if readback.returncode == 0 else {}
-            event["readback_ok"] = (isinstance(view, dict) and view.get("id") == target
-                                    and view.get("provider") == "pi" and view.get("model") == replacement
-                                    and view.get("archived") is False)
-            if result.returncode == 0 and event["readback_ok"]:
-                return True, replacement
-            if result.returncode == 0 and readback.returncode != 0:
-                check["transient"] = True
+            if readback.returncode != 0:
+                readback_error = True
+            else:
+                try:
+                    view = json.loads(readback.stdout)
+                except ValueError:
+                    readback_error = True
+                    view = None
+                if not isinstance(view, dict):
+                    readback_error = True
+                else:
+                    event["readback_ok"] = (view.get("id") == target
+                                            and view.get("provider") == "pi"
+                                            and view.get("model") == replacement
+                                            and view.get("archived") is False)
+                    if result.returncode == 0 and event["readback_ok"]:
+                        return True, replacement
         except (DaemonError, OSError, subprocess.SubprocessError):
+            readback_error = True
+        if readback_error:
             check["transient"] = True
-        except ValueError:
-            pass
+            check["pending_replacement"] = replacement
+            check["outcome"] = "switch outcome unresolved; readback unavailable"
+            return False, None
         check["outcome"] = "switch failed or readback did not match"
         return False, None
 
@@ -2756,6 +2825,8 @@ class Monitor:
             failed_updated_at=agent_updated_epoch(info),
             require_live_workspace=record.require_live_workspace,
             workspace_id=record.workspace_id,
+            expected_cwd=info.get("cwd") if isinstance(info.get("cwd"), str) else None,
+            expected_labels=dict(_row_labels(info)),
         )
 
     def inspect_closed_quota(self, target, row, quota, latches):
@@ -3160,17 +3231,21 @@ class Monitor:
             if (decision.action != ade_send_guard.PASS or decision.target != target
                     or decision.resumed or guard_unverified):
                 reason_lower = guard_reason.lower()
-                if (decision.action != ade_send_guard.PASS
+                if (decision.action != ade_send_guard.REDIRECT
+                        and decision.target == target
+                        and not getattr(decision, "final", False)
                         and not getattr(decision, "replaced_by", None)
                         and not decision.resumed
                         and any(token in reason_lower for token in (
                             "unavailable", "unreachable", "timed out", "timeout",
-                            "could not inspect", "not guarded", "state not checked here",
+                            "could not inspect", "inspect failed", "cannot verify",
+                            "not guarded", "state not checked here",
                         ))):
                     self._last_check_transient = True
                 return None, guard_reason or "send guard did not pass", None
             info = self.client.inspect_agent(target, cli_shape=False)
-            fresh_status = info.get("status")
+            raw_fresh_status = info.get("status")
+            fresh_status = raw_fresh_status if isinstance(raw_fresh_status, str) else UNKNOWN_STATUS
             reason = broadcast_exclusion_reason(target, info, self.assignments, non_worker)
             if reason:
                 return None, reason, fresh_status
@@ -3279,19 +3354,62 @@ class Monitor:
                     "provider changed before fallback"
                 )
                 continue
+            if fb.expected_cwd is not None and info.get("cwd") != fb.expected_cwd:
+                self.deferred_fallbacks.pop(target, None)
+                self.quota_checks.setdefault(target, {"id": target})["outcome"] = (
+                    "workload cwd changed before fallback"
+                )
+                continue
+            if fb.expected_labels is not None and _row_labels(info) != fb.expected_labels:
+                self.deferred_fallbacks.pop(target, None)
+                self.quota_checks.setdefault(target, {"id": target})["outcome"] = (
+                    "workload labels changed before fallback"
+                )
+                continue
             current_model = sweep_model(info)
             current_updated = agent_updated_epoch(info)
-            if fb.switched_model is not None and current_model == fb.switched_model:
+            if fb.switched_model is not None:
+                if current_model != fb.switched_model:
+                    self.deferred_fallbacks.pop(target, None)
+                    self.quota_checks.setdefault(target, {"id": target})["outcome"] = (
+                        "model changed before fallback send"
+                    )
+                    continue
                 latches = self.host_latches()
                 if latches is None:
                     continue
                 service, _, key = quota_pool("pi", fb.switched_model)
+                if (service in latches or key in latches
+                        or service == fb.failed_service
+                        or service in fb.excluded or key in fb.excluded):
+                    self.deferred_fallbacks.pop(target, None)
+                    self.quota_checks.setdefault(target, {"id": target})["outcome"] = (
+                        "replacement pool latched before fallback send"
+                    )
+                    continue
+                replacement = fb.switched_model
+                fresh = info
+            elif fb.pending_switch_model is not None and current_model == fb.pending_switch_model:
+                service, _, key = quota_pool("pi", fb.pending_switch_model)
+                if (fb.pending_switch_model == fb.failed_model
+                        or service == fb.failed_service
+                        or service in fb.excluded or key in fb.excluded):
+                    self.deferred_fallbacks.pop(target, None)
+                    self.quota_checks.setdefault(target, {"id": target})["outcome"] = (
+                        "replacement pool excluded before fallback send"
+                    )
+                    continue
+                latches = self.host_latches()
+                if latches is None:
+                    continue
                 if service in latches or key in latches:
                     self.deferred_fallbacks.pop(target, None)
                     self.quota_checks.setdefault(target, {"id": target})["outcome"] = (
                         "replacement pool latched before fallback send"
                     )
                     continue
+                fb.switched_model = fb.pending_switch_model
+                fb.pending_switch_model = None
                 replacement = fb.switched_model
                 fresh = info
             else:
@@ -3302,19 +3420,29 @@ class Monitor:
                         "model or error state changed before fallback"
                     )
                     continue
+                fb.pending_switch_model = None
+                if fb.expected_cwd is None and isinstance(info.get("cwd"), str):
+                    fb.expected_cwd = info.get("cwd")
+                if fb.expected_labels is None:
+                    fb.expected_labels = dict(_row_labels(info))
                 ready, replacement = self.quota_prepare(
                     target, info, failed=fb.failed_service, excluded=fb.excluded,
                     allow_error_state=True,
                     require_live_workspace=fb.require_live_workspace,
                     expected_workspace=fb.workspace_id,
+                    expected_updated_at=fb.failed_updated_at,
                 )
                 check = self.quota_checks.setdefault(target, {"id": target})
                 check["fleet_latch_published"] = fb.fleet_latch_published
                 if not ready or not replacement:
+                    pending_replacement = check.get("pending_replacement")
+                    if isinstance(pending_replacement, str) and pending_replacement:
+                        fb.pending_switch_model = pending_replacement
                     if not check.get("transient"):
                         self.deferred_fallbacks.pop(target, None)
                     continue
                 fb.switched_model = replacement
+                fb.pending_switch_model = None
                 fresh, post_reason, _ = self._final_eligibility_check(
                     target, self.args.non_worker, allow_error=True,
                     require_live_workspace=fb.require_live_workspace,
@@ -3325,9 +3453,12 @@ class Monitor:
                         self.deferred_fallbacks.pop(target, None)
                         check["outcome"] = post_reason or "eligibility changed before fallback send"
                     continue
-                if sweep_model(fresh) != replacement:
+                if (fresh.get("provider") != "pi"
+                        or sweep_model(fresh) != replacement
+                        or (fb.expected_cwd is not None and fresh.get("cwd") != fb.expected_cwd)
+                        or (fb.expected_labels is not None and _row_labels(fresh) != fb.expected_labels)):
                     self.deferred_fallbacks.pop(target, None)
-                    check["outcome"] = "model changed before fallback send"
+                    check["outcome"] = "model or workload changed before fallback send"
                     continue
                 latches = self.host_latches()
                 if latches is None:
@@ -3343,7 +3474,7 @@ class Monitor:
             prompt = self.prompt(fb.covered, message_id)
             sent_after = max(time.time(), agent_updated_epoch(fresh))
             status = queue_message(self.client, target, prompt, self.env)
-            delivery = Delivery(target, set(fb.covered), message_id, status)
+            delivery = Delivery(target, set(fb.covered), message_id, status, ack_sender=self.caller or "operator")
             self.deliveries.append(delivery)
             self._record_admission(delivery)
             if status in {"queued", "sent", "completed"}:
@@ -3457,7 +3588,10 @@ class Monitor:
             prompt = self.prompt(waiting, message_id, plan_mode=plan_mode_status == "plugin-requested")
             sent_after = max(time.time(), agent_updated_epoch(info))
             status = queue_message(self.client, target, prompt, self.env)
-            delivery = Delivery(target, waiting | {target}, message_id, status, plan_mode_status)
+            delivery = Delivery(
+                target, waiting | {target}, message_id, status, plan_mode_status,
+                ack_sender=self.caller or "operator",
+            )
             self.deliveries.append(delivery)
             self._record_admission(delivery)
             if self.quota_enabled() and provider_value == "pi" and status in {"queued", "sent", "completed"}:
@@ -3529,7 +3663,10 @@ class Monitor:
             ],
             "acknowledged": sorted(acknowledged),
             "pending": sorted(pending),
-            "deliveries": [_serialize_delivery(delivery) for delivery in self.deliveries],
+            "deliveries": [
+                _serialize_delivery(delivery, default_sender=self.caller or "operator")
+                for delivery in self.deliveries
+            ],
         }
         if self.deferred_fallbacks:
             payload["deferred_fallbacks"] = [
@@ -3810,7 +3947,9 @@ class FleetIdleSweep:
                 ack_ids = sorted(ack_set)
                 pend_ids = sorted(pend_set)
                 for delivery in monitor.deliveries:
-                    combined["deliveries"].append(_serialize_delivery(delivery) | scope)
+                    combined["deliveries"].append(
+                        _serialize_delivery(delivery, default_sender=monitor.caller or "operator") | scope
+                    )
                 for fb in monitor.deferred_fallbacks.values():
                     combined.setdefault("deferred_fallbacks", []).append(
                         _serialize_deferred_fallback(fb) | scope

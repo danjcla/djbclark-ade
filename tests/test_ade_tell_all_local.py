@@ -4160,3 +4160,486 @@ def test_uncertain_coverage_held_across_ownership_change(monkeypatch):
     session.deliver()
     assert session.deliveries[0].status == "acknowledged"
     assert WORKER not in session.pending()
+
+
+@pytest.mark.parametrize("fail_mode", ["rc1", "oserror", "bad_json"])
+@pytest.mark.parametrize("resume_after", [False, True])
+def test_deferred_fallback_unresolved_set_readback_persists_and_recovers(
+    quota_sweep, tmp_path, monkeypatch, fail_mode, resume_after,
+):
+    now = 1_798_300_000.0
+    monkeypatch.setattr(tell.time, "time", lambda: now)
+    session, client, _, events = quota_sweep
+    updated = "2026-12-26T12:00:00+00:00"
+    cwd = "/tmp/work-repo"
+    labels = {"ade.repo": "repo"}
+    client.agents[LEAD].update(
+        status="error", provider="pi", model=OPENAI, updatedAt=updated,
+        workspaceId=WORKSPACE, cwd=cwd, labels=dict(labels),
+    )
+    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    fb_updated = tell.agent_updated_epoch(client.agents[LEAD])
+    orig_model_cmd = session.model_command
+
+    def set_ok_get_fail(action, target, *args):
+        if action == "set":
+            events.append(("set", target, *args))
+            client.agents[target]["model"] = args[0]
+            return SimpleNamespace(returncode=0)
+        events.append(("get", target))
+        if fail_mode == "oserror":
+            raise OSError("daemon readback reset")
+        if fail_mode == "bad_json":
+            return SimpleNamespace(returncode=0, stdout="{not-json")
+        return SimpleNamespace(returncode=1, stdout="")
+
+    monkeypatch.setattr(session, "model_command", set_ok_get_fail)
+    session.refresh()
+    session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
+        LEAD, {LEAD}, "codex", frozenset(), True,
+        failed_model=OPENAI, failed_updated_at=fb_updated,
+        require_live_workspace=True, workspace_id=WORKSPACE,
+        expected_cwd=cwd, expected_labels=dict(labels),
+    )
+    session.deliver()
+    assert client.agents[LEAD]["model"] == CURSOR
+    assert [e[0] for e in events] == ["set", "get"]
+    assert LEAD in session.deferred_fallbacks
+    assert session.deferred_fallbacks[LEAD].pending_switch_model == CURSOR
+    assert session.quota_checks[LEAD]["outcome"] == "switch outcome unresolved; readback unavailable"
+
+    if resume_after:
+        dir_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            tell.write_report(tmp_path, dir_fd, session.report("progress", 1, 0))
+            resumed = monitor(client, command=("idle", "--delay", "0", "--resume", "$loose"))
+            monkeypatch.setattr(resumed, "model_command", orig_model_cmd)
+            resumed.seed_from_latest(dir_fd)
+            assert resumed.deferred_fallbacks[LEAD].pending_switch_model == CURSOR
+            assert resumed.deferred_fallbacks[LEAD].expected_cwd == cwd
+            assert resumed.deferred_fallbacks[LEAD].expected_labels == labels
+            resumed.refresh()
+            resumed.deliver()
+            assert LEAD not in resumed.deferred_fallbacks
+            assert [e[0] for e in events] == ["set", "get", "send"]
+        finally:
+            os.close(dir_fd)
+    else:
+        monkeypatch.setattr(session, "model_command", orig_model_cmd)
+        session.refresh()
+        session.deliver()
+        assert LEAD not in session.deferred_fallbacks
+        assert [e[0] for e in events] == ["set", "get", "send"]
+
+
+@pytest.mark.parametrize("tamper", ["unrelated_model", "cwd", "labels"])
+def test_deferred_fallback_pending_switch_refuses_unrelated_model_or_workload(quota_sweep, tamper):
+    session, client, _, events = quota_sweep
+    updated = "2026-12-26T12:00:00+00:00"
+    cwd = "/tmp/work-repo"
+    labels = {"ade.repo": "repo"}
+    client.agents[LEAD].update(
+        status="error", provider="pi", model=CURSOR, updatedAt=updated,
+        workspaceId=WORKSPACE, cwd=cwd, labels=dict(labels),
+    )
+    session.refresh()
+    session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
+        LEAD, {LEAD}, "codex", frozenset(), True,
+        failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
+        require_live_workspace=True, workspace_id=WORKSPACE,
+        pending_switch_model=CURSOR, expected_cwd=cwd, expected_labels=dict(labels),
+    )
+    if tamper == "unrelated_model":
+        client.agents[LEAD]["model"] = ANTHROPIC
+    elif tamper == "cwd":
+        client.agents[LEAD]["cwd"] = "/tmp/other-repo"
+    else:
+        client.agents[LEAD]["labels"] = {"ade.repo": "other"}
+    session.deliver()
+    assert events == []
+    assert LEAD not in session.deferred_fallbacks
+
+
+def test_quota_prepare_aborts_if_updated_at_changes_mid_prepare(quota_sweep, monkeypatch):
+    session, client, _, events = quota_sweep
+    client.agents[LEAD].update(status="error", updatedAt="2026-12-26T12:00:00+00:00")
+    orig_updated = tell.agent_updated_epoch(client.agents[LEAD])
+    orig_models = client.list_models
+
+    def new_error_during_models(provider):
+        client.agents[LEAD]["updatedAt"] = "2026-12-26T12:02:00+00:00"
+        return orig_models(provider)
+
+    monkeypatch.setattr(client, "list_models", new_error_during_models)
+    assert session.quota_prepare(
+        LEAD, dict(client.agents[LEAD]), allow_error_state=True, expected_updated_at=orig_updated,
+    ) == (False, None)
+    assert session.quota_checks[LEAD]["outcome"] == "eligibility changed before switch"
+    assert events == []
+
+
+@pytest.mark.parametrize("already_switched", [False, True])
+@pytest.mark.parametrize("exc_cls", [tell.DaemonError, OSError])
+def test_deferred_fallback_real_guard_remote_transient_refusal_retries(
+    quota_sweep, monkeypatch, already_switched, exc_cls,
+):
+    import ade_paseo_fleet
+
+    session, client, _, events = quota_sweep
+    guard = tell.ade_send_guard
+    session.remote = True
+    session.server = "remote-daemon"
+    monkeypatch.setattr(client, "verify_server", lambda: None, raising=False)
+    monkeypatch.setattr(client, "local_latch_records", lambda: {}, raising=False)
+    updated = "2026-12-26T12:00:00+00:00"
+    start_model = CURSOR if already_switched else OPENAI
+    client.agents[LEAD].update(
+        status="error", provider="pi", model=start_model, updatedAt=updated,
+        workspaceId=WORKSPACE, serverId="remote-daemon", labels={},
+    )
+    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    state = {"fail": True}
+
+    class Fleet:
+        def __init__(self, _c):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, ident, server):
+            if state["fail"]:
+                raise exc_cls("remote socket reset")
+            return {"id": ident, "serverId": server, "status": "error", "archivedAt": None, "labels": {}}
+
+    monkeypatch.setattr(guard, "_registered_inspect", lambda *_a: (_ for _ in ()).throw(guard._LegacyPaseo()))
+    monkeypatch.setattr(guard.paseo_client, "PaseoClient", lambda **kw: None)
+    monkeypatch.setattr(ade_paseo_fleet, "Fleet", Fleet)
+    monkeypatch.setattr(guard, "_resolve_host_and_server", lambda *a, **kw: ("vps-hub", "remote-daemon"))
+    monkeypatch.setattr(
+        guard, "guard",
+        lambda target, env=None, source="", remote_server=None, **_kw: guard._guard_remote(
+            target, remote_host=None, remote_server=remote_server, paseo="paseo", env=env or {},
+            allow=False, sender=CALLER, log_path=None, source=source, fleet_leads=[],
+        ),
+    )
+    session.refresh()
+    session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
+        LEAD, {LEAD}, "codex", frozenset(), True,
+        failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
+        switched_model=CURSOR if already_switched else None,
+    )
+    session.deliver()
+    assert LEAD in session.deferred_fallbacks
+    assert events == []
+    state["fail"] = False
+    session.deliver()
+    assert LEAD not in session.deferred_fallbacks
+    assert events[-1] == ("send", LEAD)
+
+
+@pytest.mark.parametrize("bad_case", ["archived", "bad_id", "bad_server", "not_found"])
+def test_deferred_fallback_real_guard_remote_definitive_refusal_drops(quota_sweep, monkeypatch, bad_case):
+    import ade_paseo_fleet
+
+    session, client, _, events = quota_sweep
+    guard = tell.ade_send_guard
+    session.remote = True
+    session.server = "remote-daemon"
+    monkeypatch.setattr(client, "verify_server", lambda: None, raising=False)
+    client.agents[LEAD].update(
+        status="error", provider="pi", model=OPENAI, updatedAt="2026-12-26T12:00:00+00:00",
+        workspaceId=WORKSPACE, serverId="remote-daemon", labels={},
+    )
+
+    class Fleet:
+        def __init__(self, _c):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, ident, server):
+            if bad_case == "not_found":
+                raise LookupError(ident)
+            if bad_case == "archived":
+                return {"id": ident, "serverId": server, "status": "error",
+                        "archivedAt": "2026-12-26T12:00:00Z", "labels": {}}
+            if bad_case == "bad_id":
+                return {"id": OTHER, "serverId": server, "status": "error", "archivedAt": None, "labels": {}}
+            return {"id": ident, "serverId": "other-daemon", "status": "error", "archivedAt": None, "labels": {}}
+
+    monkeypatch.setattr(guard, "_registered_inspect", lambda *_a: (_ for _ in ()).throw(guard._LegacyPaseo()))
+    monkeypatch.setattr(guard.paseo_client, "PaseoClient", lambda **kw: None)
+    monkeypatch.setattr(ade_paseo_fleet, "Fleet", Fleet)
+    monkeypatch.setattr(guard, "_resolve_host_and_server", lambda *a, **kw: ("vps-hub", "remote-daemon"))
+    monkeypatch.setattr(
+        guard, "guard",
+        lambda target, env=None, source="", remote_server=None, **_kw: guard._guard_remote(
+            target, remote_host=None, remote_server=remote_server, paseo="paseo", env=env or {},
+            allow=False, sender=CALLER, log_path=None, source=source, fleet_leads=[],
+        ),
+    )
+    session.refresh()
+    session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
+        LEAD, {LEAD}, "codex", frozenset(), True,
+        failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
+    )
+    session.deliver()
+    assert LEAD not in session.deferred_fallbacks
+    assert events == []
+
+
+def test_per_delivery_ack_sender_survives_offline_and_local_rewrites(tmp_path, monkeypatch):
+    caller_a, caller_b, caller_c = ident(101), ident(102), ident(103)
+    now = 1_798_300_000.0
+    monkeypatch.setattr(tell.time, "time", lambda: now)
+    monkeypatch.setattr(tell, "local_host_name", lambda: "mac")
+    local = Daemon(row(caller_a), row(LEAD, "idle"))
+    remote_rows = [row(REMOTE, "idle", serverId="remote-daemon")]
+    remote_timelines = {}
+    sends = []
+
+    class Routed:
+        def fetch_agents(self, **_kw):
+            return [dict(a) for a in remote_rows]
+
+        def fetch_workspaces(self, **_kw):
+            return [{"workspaceId": WORKSPACE, "serverId": "remote-daemon", "name": "Remote"}]
+
+        def list_pending_permissions(self):
+            return []
+
+        def fetch_agent(self, agent):
+            return dict(next(a for a in remote_rows if a["id"] == agent))
+
+        def iter_agent_timeline_pages(self, agent, **_kw):
+            yield remote_timelines.get(agent, []), None, None
+
+    @tell.contextmanager
+    def connect(_client):
+        yield Routed()
+
+    def fake_send(client, target, prompt, _env):
+        sends.append((target, prompt.splitlines()[-1]))
+        if client is local:
+            local.timeline[target] = [{"type": "assistant_message", "text": prompt.splitlines()[-1]}]
+            return "queued"
+        return "send outcome unknown (unconfirmed response)"
+
+    monkeypatch.setattr(tell.RemoteIdleClient, "connect", connect)
+    monkeypatch.setattr(tell.RemoteIdleClient, "verify_server", lambda _c: None)
+    monkeypatch.setattr(tell, "queue_message", fake_send)
+
+    online_hosts = [{
+        "label": "vps-hub", "serverId": "remote-daemon", "enabled": True,
+        "status": "online", "targetDescription": "wss://remote.example.test:7263",
+    }]
+    offline_hosts = [{
+        "label": "vps-hub", "serverId": "remote-daemon", "enabled": True,
+        "status": "offline", "targetDescription": "wss://remote.example.test:7263",
+    }]
+
+    def make_local(caller, *extra):
+        args = tell.parse_args(["idle", "--delay", "0", "--no-quota-switch", *extra, "note"])
+        return tell.Monitor(args, local, caller, clock=Clock(), sleep=Clock().sleep)
+
+    dir_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Fleet Session 1 (caller_a) sends ambiguous remote delivery.
+        monkeypatch.setattr(tell, "connected_idle_hosts", lambda _env: online_hosts)
+        sweep1 = tell.FleetIdleSweep(make_local(caller_a))
+        sweep1.refresh()
+        sweep1.deliver()
+        sweep1.deliver()
+        orig_msg = [d for d in sweep1.monitors["remote-daemon"][1].deliveries if d.target == REMOTE][0].message_id
+        rep1 = sweep1.report("progress", 1, 0)
+        assert any(d["message_id"] == orig_msg and d["ack_sender"] == caller_a for d in rep1["deliveries"])
+        tell.write_report(tmp_path, dir_fd, rep1)
+        sends.clear()
+
+        # Fleet Session 2 (caller_b) resumes while remote-daemon is offline and rewrites latest.json.
+        monkeypatch.setattr(tell, "connected_idle_hosts", lambda _env: offline_hosts)
+        sweep2 = tell.FleetIdleSweep(make_local(caller_b, "--resume"))
+        sweep2.seed_from_latest(dir_fd)
+        sweep2.refresh()
+        sweep2.deliver()
+        rep2 = sweep2.report("progress", 2, 0)
+        assert rep2["caller"] == caller_b
+        assert any(d["message_id"] == orig_msg and d["ack_sender"] == caller_a for d in rep2["deliveries"])
+        tell.write_report(tmp_path, dir_fd, rep2)
+        assert sends == []
+
+        # Fleet Session 3 (caller_c) resumes when online; only caller_a's ACK reconciles.
+        monkeypatch.setattr(tell, "connected_idle_hosts", lambda _env: online_hosts)
+        sweep3 = tell.FleetIdleSweep(make_local(caller_c, "--resume"))
+        sweep3.seed_from_latest(dir_fd)
+        sweep3.refresh()
+        remote_timelines[REMOTE] = [
+            {"type": "assistant_message", "text": f"ack {caller_b} {orig_msg}"},
+            {"type": "assistant_message", "text": f"ack {caller_c} {orig_msg}"},
+        ]
+        sweep3.deliver()
+        assert sends == []
+        assert sweep3.pending() is True
+        remote_timelines[REMOTE].append({"type": "assistant_message", "text": f"ack {caller_a} {orig_msg}"})
+        sweep3.deliver()
+        assert sends == []
+        assert sweep3.pending() is False
+
+        # Local rewrite with distinct callers (caller_a -> caller_b -> caller_c).
+        tell.write_report(tmp_path, dir_fd, {
+            "mode": "idle", "server_id": "local-daemon", "caller": caller_a, "written_at": int(now - 5),
+            "message_sha256": tell.message_digest("note"),
+            "deliveries": [
+                {"target": LEAD, "covered": [LEAD], "message_id": "loc-1",
+                 "status": "send outcome unknown (timeout)", "ack_sender": caller_a},
+            ],
+        })
+        loc_b = make_local(caller_b, "--resume")
+        loc_b.seed_from_latest(dir_fd)
+        loc_b.refresh()
+        tell.write_report(tmp_path, dir_fd, loc_b.report("progress", 1, 0))
+        loc_c = make_local(caller_c, "--resume")
+        loc_c.seed_from_latest(dir_fd)
+        loc_c.refresh()
+        local.timeline[LEAD] = [
+            {"type": "assistant_message", "text": f"ack {caller_b} loc-1"},
+            {"type": "assistant_message", "text": f"ack {caller_c} loc-1"},
+        ]
+        loc_c.deliver()
+        assert LEAD in loc_c.pending()
+        local.timeline[LEAD].append({"type": "assistant_message", "text": f"ack {caller_a} loc-1"})
+        loc_c.deliver()
+        assert LEAD not in loc_c.pending()
+
+        # Legacy entry inherits report caller; malformed ack_sender is rejected.
+        tell.write_report(tmp_path, dir_fd, {
+            "mode": "idle", "server_id": "local-daemon", "caller": caller_a, "written_at": int(now - 5),
+            "message_sha256": tell.message_digest("note"),
+            "deliveries": [
+                {"target": LEAD, "covered": [LEAD], "message_id": "legacy", "status": "queued"},
+                {"target": SECOND, "covered": [SECOND], "message_id": "bad1", "status": "queued", "ack_sender": 123},
+                {"target": WORKER, "covered": [WORKER], "message_id": "bad2", "status": "queued", "ack_sender": "nope"},
+            ],
+        })
+        loaded = tell.load_resume_deliveries(
+            dir_fd, mode="idle", server="local-daemon", message_sha256=tell.message_digest("note"), now=now,
+        )
+        assert [(d.message_id, d.ack_sender) for d in loaded] == [("legacy", caller_a)]
+    finally:
+        os.close(dir_fd)
+
+
+def test_malformed_unhashable_inventory_status_does_not_crash_fleet_sweep(monkeypatch):
+    bad_list = ident(201)
+    bad_dict = ident(202)
+    monkeypatch.setattr(tell, "local_host_name", lambda: "mac")
+    monkeypatch.setattr(tell, "connected_idle_hosts", lambda _env: [
+        {"label": "vps-hub", "serverId": "remote-daemon", "enabled": True,
+         "status": "online", "targetDescription": "wss://remote.example.test:7263"},
+    ])
+    local = Daemon(row(CALLER), row(LEAD, "idle"), row(bad_list, []), row(bad_dict, {}))
+    remote_rows = [row(REMOTE, "idle", serverId="remote-daemon"), row(ident(203), [], serverId="remote-daemon")]
+    sent = []
+
+    class Routed:
+        def fetch_agents(self, **_kw):
+            return [dict(a) for a in remote_rows]
+
+        def fetch_workspaces(self, **_kw):
+            return [{"workspaceId": WORKSPACE, "serverId": "remote-daemon", "name": "Remote"},
+                    {"workspaceId": "wks_bad", "serverId": "remote-daemon", "status": []}]
+
+        def list_pending_permissions(self):
+            return []
+
+        def fetch_agent(self, agent):
+            return dict(next(a for a in remote_rows if a["id"] == agent))
+
+        def iter_agent_timeline_pages(self, _agent, **_kw):
+            yield [], None, None
+
+    @tell.contextmanager
+    def connect(_client):
+        yield Routed()
+
+    monkeypatch.setattr(tell.RemoteIdleClient, "connect", connect)
+    monkeypatch.setattr(tell.RemoteIdleClient, "verify_server", lambda _c: None)
+    monkeypatch.setattr(tell, "queue_message", lambda _c, t, _p, _e: sent.append(t) or "queued")
+    sweep = tell.FleetIdleSweep(monitor(local, command=("idle", "--delay", "0", "--max-running", "1", "--no-quota-switch", "note")))
+    sweep.refresh()
+    sweep.deliver()
+    rep = sweep.report("progress", 1, 0)
+    assert set(sent) == {LEAD, REMOTE}
+    skipped = {s["agent"]["id"]: s["agent"]["status"] for s in rep["skipped"]}
+    assert skipped[bad_list] == "unknown"
+    assert skipped[bad_dict] == "unknown"
+    assert skipped[ident(203)] == "unknown"
+    # Admitted target later appearing with unhashable status stays reserved until inspect proves inactive.
+    local_mon = sweep.monitors["local-daemon"][1]
+    local.agents[LEAD]["status"] = []
+    local_mon.clock.now += tell.SEND_SETTLE_SECONDS + 1
+    local_mon.refresh()
+    assert local_mon.in_flight(refresh_settled=False) == 1
+    local.agents[LEAD]["status"] = "idle"
+    assert local_mon.in_flight(refresh_settled=True) == 0
+
+
+@pytest.mark.parametrize("fleet", [False, True])
+@pytest.mark.parametrize("raw_status", ["[]", "{}", "123", "true"])
+def test_resume_skips_non_string_and_unhashable_delivery_status(tmp_path, fleet, raw_status):
+    now = 1_798_300_000.0
+    scope = '"scope": "fleet",' if fleet else '"server_id": "local-daemon",'
+    box = '"server_id": "local-daemon",' if fleet else ""
+    raw = (
+        f'{{"mode": "idle", {scope} "caller": "{CALLER}", "written_at": {int(now - 5)}, '
+        f'"message_sha256": "{tell.message_digest("note")}", '
+        f'"deliveries": [{{{box} "target": "{LEAD}", "covered": ["{LEAD}"], '
+        f'"message_id": "m-bad-status", "status": {raw_status}}}]}}'
+    )
+    (tmp_path / tell.LATEST).write_text(raw, encoding="utf-8")
+    dir_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        dels, _ = tell.load_resume_state(
+            dir_fd, mode="idle", server="local-daemon",
+            message_sha256=tell.message_digest("note"), fleet=fleet, now=now,
+        )[:2]
+        assert dels == ({} if fleet else [])
+    finally:
+        os.close(dir_fd)
+
+
+@pytest.mark.parametrize("fleet", [False, True])
+@pytest.mark.parametrize("raw_updated_at", [
+    "true", "false", "1" + "0" * 400, "-" + "1" + "0" * 400,
+    "1798300120", "-1", "NaN", "Infinity", "-Infinity",
+])
+def test_resume_skips_malformed_and_oversized_failed_updated_at(tmp_path, fleet, raw_updated_at):
+    now = 1_798_300_000.0
+    scope = '"scope": "fleet",' if fleet else '"server_id": "local-daemon",'
+    box = '"server_id": "local-daemon",' if fleet else ""
+    raw = (
+        f'{{"mode": "idle", {scope} "caller": "{CALLER}", "written_at": {int(now - 5)}, '
+        f'"message_sha256": "{tell.message_digest("/loose")}", "deliveries": [], '
+        f'"deferred_fallbacks": [{{{box} "target": "{LEAD}", "covered": ["{LEAD}"], '
+        f'"failed_service": "openrouter", "excluded": [], "fleet_latch_published": true, '
+        f'"failed_model": "openrouter/m1", "failed_updated_at": {raw_updated_at}, '
+        f'"require_live_workspace": false}}]}}'
+    )
+    (tmp_path / tell.LATEST).write_text(raw, encoding="utf-8")
+    dir_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _, fbs = tell.load_resume_state(
+            dir_fd, mode="idle", server="local-daemon",
+            message_sha256=tell.message_digest("/loose"), fleet=fleet, now=now,
+        )[:2]
+        assert fbs == ({} if fleet else [])
+    finally:
+        os.close(dir_fd)

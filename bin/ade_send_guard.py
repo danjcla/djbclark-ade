@@ -1002,6 +1002,10 @@ class _LegacyPaseo(RuntimeError):
     """This CLI does not recognize the native registered-host option."""
 
 
+class _RoutedRecordInvalid(ValueError):
+    """Authoritative routed record failed identity or field validation (definitive, not transient)."""
+
+
 def _registered_inspect(paseo, server: str, ident: str, env) -> dict | None:
     if not SERVER_ID_RE.fullmatch(server) or not succ.UUID_RE.fullmatch(ident):
         raise ValueError("registered Paseo inspection requires an exact server and agent ID")
@@ -1015,9 +1019,11 @@ def _registered_inspect(paseo, server: str, ident: str, env) -> dict | None:
             error = response.get("error")
             if isinstance(error, dict) and error.get("code") == "AGENT_NOT_FOUND":
                 return None
-        elif (response.get("ServerId") == server and response.get("Id") == ident
-              and isinstance(response.get("Labels"), dict)):
-            return response
+        else:
+            if (response.get("ServerId") == server and response.get("Id") == ident
+                    and isinstance(response.get("Labels"), dict)):
+                return response
+            raise _RoutedRecordInvalid("native registered Paseo inspection returned mismatched identity or labels")
     raise OSError("native registered Paseo inspection failed or returned different identity")
 
 
@@ -1036,27 +1042,27 @@ def _routed_record(paseo, server: str, ident: str, env) -> dict | None:
         except LookupError:
             return None
     if not isinstance(row, dict) or row.get("id") != ident or row.get("serverId") != server:
-        raise OSError("routed Paseo agent record failed identity verification")
+        raise _RoutedRecordInvalid("routed Paseo agent record failed identity verification")
     has_archived_at = "archivedAt" in row
     has_archived_bool = isinstance(row.get("archived"), bool)
     if "archived" in row and not has_archived_bool:
-        raise OSError("routed Paseo agent record has invalid archived field")
+        raise _RoutedRecordInvalid("routed Paseo agent record has invalid archived field")
     if has_archived_at:
         archived_at = row["archivedAt"]
         if archived_at is not None and not (isinstance(archived_at, str) and archived_at.strip()):
-            raise OSError("routed Paseo agent record has invalid archivedAt field")
+            raise _RoutedRecordInvalid("routed Paseo agent record has invalid archivedAt field")
         archived_from_at = archived_at is not None
         if has_archived_bool and row["archived"] != archived_from_at:
-            raise OSError("routed Paseo agent record has conflicting archive fields")
+            raise _RoutedRecordInvalid("routed Paseo agent record has conflicting archive fields")
         archived = archived_from_at
     elif has_archived_bool:
         archived_at = None
         archived = row["archived"]
     else:
-        raise OSError("routed Paseo agent record is missing authoritative archive state")
+        raise _RoutedRecordInvalid("routed Paseo agent record is missing authoritative archive state")
     raw_labels = row.get("labels")
     if not isinstance(raw_labels, dict):
-        raise OSError("routed Paseo agent record is missing authoritative Labels")
+        raise _RoutedRecordInvalid("routed Paseo agent record is missing authoritative Labels")
     return {
         **paseo_client.snapshot_to_inspect_dict(row),
         "Id": ident,
@@ -1319,16 +1325,25 @@ def _guard_remote(
             record = _routed_record(cli_paseo or paseo, remote_server, target, env)
         else:
             record = _record(remote_inspect, target)
+    except _RoutedRecordInvalid as exc:
+        return Decision(
+            REFUSE,
+            target,
+            f"remote daemon {where!r} record validation failed ({exc}); "
+            "refusing send fail-closed (ls-02)",
+            final=True,
+        )
     except Exception as exc:  # noqa: BLE001 - fail closed for remote daemon sends
         return Decision(
             REFUSE,
             target,
-            f"remote daemon {where!r} inspect failed ({type(exc).__name__}); "
+            f"remote daemon {where!r} unavailable: inspect failed ({type(exc).__name__}); "
             "cannot verify Archived state (ls-02 fail-closed)",
+            final=False,
         )
     if record is None or not isinstance(record.get("Id"), str):
         if remote_server:
-            return Decision(REFUSE, target, f"exact agent not found on registered server {remote_server}")
+            return Decision(REFUSE, target, f"exact agent not found on registered server {remote_server}", final=True)
         return Decision(PASS, target, f"unknown to remote paseo {remote_host!r}: not guarded")
     ident = record["Id"]
     if ident != target:
@@ -1348,6 +1363,7 @@ def _guard_remote(
             REFUSE,
             target,
             f"{ident} on registered server {remote_server} is archived or unreadable",
+            final=True,
             server_id=resolved_sid,
             host=resolved_host,
         )
@@ -1392,6 +1408,7 @@ def _guard_remote(
             target,
             f"{ident} on remote {remote_host!r} is archived: a send would un-archive and run it (ls-02). "
             f"Resuming requires ownership proof or operator override ({ALLOW_ENV}={ident})",
+            final=True,
             server_id=resolved_sid,
             host=resolved_host,
         )
