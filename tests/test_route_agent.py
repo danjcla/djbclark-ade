@@ -3128,7 +3128,7 @@ class TestApplySubstrate(unittest.TestCase):
          "remaining": 55.0, "monthly": 55.0}]
 
     @staticmethod
-    def _helper(agents: Any, *, list_rc: int = 0, set_rc: int = 0, set_out: str = "ok"):
+    def _helper(agents: Any, *, list_rc: int = 0, set_rc: int = 0, set_out: str = "ok", set_err: str = ""):
         calls: list[list[str]] = []
 
         def run(argv, **kw):
@@ -3137,7 +3137,7 @@ class TestApplySubstrate(unittest.TestCase):
                 return subprocess.CompletedProcess(
                     argv, list_rc, stdout=agents if isinstance(agents, str) else json.dumps(agents),
                     stderr="boom")
-            return subprocess.CompletedProcess(argv, set_rc, stdout=set_out, stderr="")
+            return subprocess.CompletedProcess(argv, set_rc, stdout=set_out, stderr=set_err)
         return run, calls
 
     AGENTS: ClassVar[list[dict[str, str]]] = [
@@ -3167,9 +3167,33 @@ class TestApplySubstrate(unittest.TestCase):
         self.assertIn("no such agent", msg)
 
     def test_set_failure_passes_the_helpers_exit_code_through(self):
-        for code in (1, 3, 4):
+        for code in (1, 3, 4, 8):
             rc, _, _ = self._apply("ab1", set_rc=code, set_out="")
             self.assertEqual(rc, code)
+
+    def test_unresolved_set_exit_8_does_not_collide_with_cross_provider_and_preserves_stderr(self):
+        rc, msg, _ = self._apply(
+            "ab1",
+            set_rc=8,
+            set_out="agent ab1 provider=opencode status=idle model=x",
+            set_err="post-mutation readback unavailable: socket reset",
+        )
+        self.assertEqual(rc, r.SUBSTRATE_EXIT_SET_UNRESOLVED)
+        self.assertNotEqual(rc, r.SUBSTRATE_EXIT_CROSS_PROVIDER)
+        self.assertIn("post-mutation readback unavailable", msg)
+        self.assertIn("agent ab1", msg)
+        self.assertNotIn("NEW session", msg)
+
+    def test_within_provider_helper_exit_5_is_remapped_away_from_cross_provider(self):
+        rc, msg, _ = self._apply(
+            "ab1",
+            set_rc=5,
+            set_out="agent ab1 provider=opencode status=idle model=x",
+            set_err="unresolved post-mutation error",
+        )
+        self.assertEqual(rc, r.SUBSTRATE_EXIT_SET_UNRESOLVED)
+        self.assertNotEqual(rc, r.SUBSTRATE_EXIT_CROSS_PROVIDER)
+        self.assertIn("unresolved post-mutation error", msg)
 
     def test_empty_or_ambiguous_prefix_is_refused_without_a_set(self):
         agents = [{"id": "ab1-x", "provider": "opencode", "model": "m"},

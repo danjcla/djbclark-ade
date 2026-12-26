@@ -5530,12 +5530,13 @@ def substrate_chain(quota: dict[str, Any] | None = None,
     return chain
 
 
-# `route_agent.py substrate` exit codes beyond 0; 1 and 3-4 pass paseo-set-model's own through.
+# `route_agent.py substrate` exit codes beyond 0; 1, 3-4, and 8 pass paseo-set-model's own through.
 SUBSTRATE_EXIT_BAD_AGENT = 2          # --apply AGENT empty or ambiguous
 SUBSTRATE_EXIT_NO_AGENT = 3           # --apply AGENT matches nothing
 SUBSTRATE_EXIT_CROSS_PROVIDER = 5     # needs a NEW session on the primary's provider
 SUBSTRATE_EXIT_NONE_USABLE = 6        # every substrate disabled or exhausted
 SUBSTRATE_EXIT_CANNOT_LIST = 7        # paseo-set-model list failed or unreadable
+SUBSTRATE_EXIT_SET_UNRESOLVED = 8     # set may have mutated the agent; post-mutation readback unavailable
 
 
 def apply_substrate(agent: str, chain: list[dict[str, Any]]) -> tuple[int, str]:
@@ -5586,9 +5587,16 @@ def apply_substrate(agent: str, chain: list[dict[str, Any]]) -> tuple[int, str]:
                               capture_output=True, text=True, check=False)
     except OSError as e:
         return SUBSTRATE_EXIT_CANNOT_LIST, f"cannot run paseo-set-model: {e}"
-    return (proc.returncode,
-            proc.stdout.strip() or proc.stderr.strip()
-            or f"set rc={proc.returncode} ({primary['model']})")
+    stdout = proc.stdout.strip()
+    stderr = proc.stderr.strip()
+    if proc.returncode == 0:
+        return 0, stdout or stderr or f"set rc=0 ({primary['model']})"
+    rc = SUBSTRATE_EXIT_SET_UNRESOLVED if proc.returncode == SUBSTRATE_EXIT_CROSS_PROVIDER else proc.returncode
+    if stderr and stdout:
+        msg = f"{stderr} ({stdout})"
+    else:
+        msg = stderr or stdout or f"set rc={rc} ({primary['model']})"
+    return rc, msg
 
 
 # Dispatch state root (same default as acp-dispatch). Overridable for tests.
@@ -6749,7 +6757,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="apply the primary to this Paseo agent (within-provider only). "
                     "Exit codes: 0 ok; 1 paseo-set-model failed; 2 empty or ambiguous AGENT; "
                     "3 no such agent; 4 model not applied; 5 cross-provider (start a new session); "
-                    "6 no usable substrate (also without --apply); 7 cannot list agents")
+                    "6 no usable substrate (also without --apply); 7 cannot list agents; "
+                    "8 switch may have mutated the agent but readback failed (unresolved)")
     pol = sub.add_parser("policy", help="print the effective routing policy")
     pol.add_argument("--md", action="store_true",
                      help="markdown tables (services × kinds, gates, caps)")

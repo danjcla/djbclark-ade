@@ -176,6 +176,7 @@ class Decision:
     proof: str = ""  # with resumed == "owner": the evidence (`label:ade.lead=<id>` or `parent:<id>`)
     target_server_id: str | None = None  # Phase 2D: cross-host successor server_id for `--host` rewrite
     final: bool = False  # on a `refuse`: permanent (an archived agent no handoff replaced), not a transient fail-closed deferral
+    transient: bool = False  # on a `refuse`: genuine transient daemon/authority/unverifiable outage, safe to retry
     target_endpoint: str | None = None  # verified legacy CLI endpoint
     target_via_registry: bool = False  # use native --server routing to the verified target_server_id
     server_id: str | None = None  # resolved registered-host route, never an address inferred from the caller text
@@ -251,7 +252,13 @@ def guard_registered(target, fleet, *, state_dir=None, home=None, env=None, flee
     if fleet_leads is None:
         leads, leads_err = _read_fleet_leads(env, home=home)
         if leads_err is not None:
-            return Decision(REFUSE, target, f"fleet lead authority unavailable ({leads_err}); refusing send fail-closed")
+            return Decision(
+                REFUSE,
+                target,
+                f"fleet lead authority unavailable ({leads_err}); refusing send fail-closed",
+                final=False,
+                transient=True,
+            )
     else:
         leads = fleet_leads
     fenced = _registered_fence(target, fleet, env=env, home=home, leads=leads)
@@ -871,7 +878,13 @@ def _check_fleet_lead_fence(
     if fleet_leads is None:
         leads, leads_err = _read_fleet_leads(env, home=home)
         if leads_err is not None:
-            return Decision(REFUSE, target, f"fleet lead authority unavailable ({leads_err}); refusing send fail-closed")
+            return Decision(
+                REFUSE,
+                target,
+                f"fleet lead authority unavailable ({leads_err}); refusing send fail-closed",
+                final=False,
+                transient=True,
+            )
     else:
         leads = fleet_leads
     if not leads:
@@ -1036,13 +1049,14 @@ def _routed_record(paseo, server: str, ident: str, env) -> dict | None:
         pass
     from ade_paseo_fleet import AmbiguousAgentError, Fleet, IdentityMismatchError
 
-    with Fleet(paseo_client.PaseoClient(env=env, timeout=10)) as fleet:
-        try:
-            row = fleet.get(ident, server)
-        except LookupError:
-            return None
-        except (IdentityMismatchError, AmbiguousAgentError) as exc:
-            raise _RoutedRecordInvalid(str(exc)) from exc
+    try:
+        with Fleet(paseo_client.PaseoClient(env=env, timeout=10)) as fleet:
+            try:
+                row = fleet.get(ident, server)
+            except LookupError:
+                return None
+    except (IdentityMismatchError, AmbiguousAgentError) as exc:
+        raise _RoutedRecordInvalid(str(exc)) from exc
     if not isinstance(row, dict) or row.get("id") != ident or row.get("serverId") != server:
         raise _RoutedRecordInvalid("routed Paseo agent record failed identity verification")
     has_archived_at = "archivedAt" in row
@@ -1342,6 +1356,7 @@ def _guard_remote(
             f"remote daemon {where!r} unavailable: inspect failed ({type(exc).__name__}); "
             "cannot verify Archived state (ls-02 fail-closed)",
             final=False,
+            transient=True,
         )
     if record is None or not isinstance(record.get("Id"), str):
         if remote_server:
@@ -1466,7 +1481,13 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
     if fleet_leads is None:
         leads, leads_err = _read_fleet_leads(env, home=eff_home)
         if leads_err is not None:
-            return Decision(REFUSE, target, f"fleet lead authority unavailable ({leads_err}); refusing send fail-closed")
+            return Decision(
+                REFUSE,
+                target,
+                f"fleet lead authority unavailable ({leads_err}); refusing send fail-closed",
+                final=False,
+                transient=True,
+            )
     else:
         leads = fleet_leads
     lead_dec = _check_fleet_lead_fence(target, env=env, home=eff_home, fleet_leads=leads)
@@ -1591,6 +1612,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
                     target,
                     f"enrolled owner {enrolled} archive state is unverifiable: refusing send fail-closed",
                     final=False,
+                    transient=True,
                     server_id=enrolled_sid,
                     host=enrolled_host,
                 )
@@ -1604,7 +1626,13 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
     except Exception as exc:  # noqa: BLE001 - fails closed: any enrollment lookup failure refuses the send, with no local fallback
         # A configured enrollment or role read error must never become legacy pass.
         code = f" ({exc})" if type(exc).__name__ == "CoordinationError" and re.fullmatch(r"[A-Z][A-Z_]+", str(exc)) else ""
-        return Decision(REFUSE, target, "enrolled authority unavailable; no local fallback" + code + _dead_lead_note(target, paseo, env, kw))
+        return Decision(
+            REFUSE,
+            target,
+            "enrolled authority unavailable; no local fallback" + code + _dead_lead_note(target, paseo, env, kw),
+            final=False,
+            transient=True,
+        )
     sender = (env.get(SENDER_ENV) or "").strip()
     if remote_host is not None or remote_server is not None:
         return _guard_remote(

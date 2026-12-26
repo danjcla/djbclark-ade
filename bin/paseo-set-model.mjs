@@ -334,7 +334,7 @@ async function work() {
     await client.setAgentModel(a.id, model);
   } catch (e) {
     console.error(`post-mutation/set unresolved: setAgentModel failed (${e?.message ?? e})`);
-    return 5;
+    return 8;
   }
   let after;
   try {
@@ -342,11 +342,11 @@ async function work() {
     after = refreshed?.agent;
   } catch (e) {
     console.error(`post-mutation readback unavailable: ${e?.message ?? e}`);
-    return 5;
+    return 8;
   }
   if (!after) {
     console.error("post-mutation readback unavailable: fetchAgent returned no agent");
-    return 5;
+    return 8;
   }
   const now = modelOf(after);
   console.log(`set: ${before} -> ${now}`);

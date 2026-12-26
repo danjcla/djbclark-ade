@@ -244,6 +244,8 @@ class TestLauncher(unittest.TestCase):
         self.assertIn("PASEO_SET_MODEL_CLI_DIST", r.stdout)
         self.assertIn("PASEO_PASSWORD", r.stdout)
         self.assertIn("PASEO_HOST", r.stdout)
+        self.assertIn("8 set was attempted", r.stdout)
+        self.assertIn("unresolved", r.stdout)
 
     def test_the_helpers_exit_status_is_the_launchers(self):
         for rc in (3, 4, 1):
@@ -923,10 +925,10 @@ class TestNodeHalf(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("daemon unreachable", r.stderr)
 
-    def test_post_mutation_readback_failure_exits_5(self):
+    def test_post_mutation_readback_failure_exits_8(self):
         (self.daemon / "fail-second-fetch").write_text("")
         r = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5")
-        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertEqual(r.returncode, 8, r.stderr)
         self.assertIn("post-mutation readback unavailable", r.stderr)
         self.assertEqual(self.model_of("aaaaaaa"), "claude-sonnet-5-5")
 

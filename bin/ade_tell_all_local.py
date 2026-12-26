@@ -3260,11 +3260,14 @@ class Monitor:
                         and not getattr(decision, "final", False)
                         and not getattr(decision, "replaced_by", None)
                         and not decision.resumed
-                        and any(token in reason_lower for token in (
-                            "unavailable", "unreachable", "timed out", "timeout",
-                            "could not inspect", "inspect failed", "cannot verify",
-                            "not guarded", "state not checked here",
-                        ))):
+                        and (
+                            getattr(decision, "transient", False)
+                            or any(token in reason_lower for token in (
+                                "unavailable", "unreachable", "timed out", "timeout",
+                                "could not inspect", "inspect failed", "cannot verify",
+                                "unverifiable", "not guarded", "state not checked here",
+                            ))
+                        )):
                     self._last_check_transient = True
                 return None, guard_reason or "send guard did not pass", None
             info = self.client.inspect_agent(target, cli_shape=False)

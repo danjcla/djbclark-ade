@@ -4649,7 +4649,7 @@ def test_resume_skips_malformed_and_oversized_failed_updated_at(tmp_path, fleet,
 
 
 @pytest.mark.parametrize(("set_rc", "set_stderr"), [
-    (5, "post-mutation readback unavailable: socket reset"),
+    (8, "post-mutation readback unavailable: socket reset"),
     (1, "error: socket closed after write"),
 ])
 def test_quota_prepare_unresolved_set_exit_followed_by_valid_get_recovers(
@@ -4768,7 +4768,7 @@ def test_quota_prepare_genuine_policy_refusal_pops_fallback(quota_sweep, monkeyp
     assert events == [("set", LEAD)]
 
 
-def _make_fake_fleet_client(server, peer_server_id, fetch_fn):
+def _make_fake_fleet_client(server, peer_server_id, fetch_fn, *, dir_self_id="local-daemon"):
     class FakePeer:
         server_info = {"serverId": peer_server_id}
 
@@ -4786,7 +4786,7 @@ def _make_fake_fleet_client(server, peer_server_id, fetch_fn):
 
         def host_directory(self):
             return {
-                "self": {"serverId": "local-daemon"},
+                "self": {"serverId": dir_self_id},
                 "hosts": [{"serverId": server, "enabled": True, "status": "online", "label": "vps-hub"}],
             }
 
@@ -4797,7 +4797,7 @@ def _make_fake_fleet_client(server, peer_server_id, fetch_fn):
     return SimpleNamespace(websocket=lambda: FakeRoot())
 
 
-@pytest.mark.parametrize("case", ["wrong_peer", "wrong_agent", "transport_error"])
+@pytest.mark.parametrize("case", ["wrong_dir_self", "wrong_peer", "wrong_agent", "transport_error"])
 def test_guard_remote_real_fleet_identity_mismatch_is_final_vs_transport_transient(
     quota_sweep, monkeypatch, case,
 ):
@@ -4822,12 +4822,13 @@ def test_guard_remote_real_fleet_identity_mismatch_is_final_vs_transport_transie
         return {"id": agent, "status": "error", "archivedAt": None, "labels": {}}
 
     peer_sid = "wrong-daemon" if case == "wrong_peer" else "remote-daemon"
+    dir_self = "wrong-self" if case == "wrong_dir_self" else "local-daemon"
     monkeypatch.setattr(guard, "_registered_inspect", lambda *_a: (_ for _ in ()).throw(guard._LegacyPaseo()))
     monkeypatch.setattr(guard, "_read_fleet_leads", lambda *_a, **_k: ([], None))
     monkeypatch.setattr(guard, "_resolve_host_and_server", lambda *a, **kw: ("vps-hub", "remote-daemon"))
     monkeypatch.setattr(
         guard.paseo_client, "PaseoClient",
-        lambda **kw: _make_fake_fleet_client("remote-daemon", peer_sid, fetch),
+        lambda **kw: _make_fake_fleet_client("remote-daemon", peer_sid, fetch, dir_self_id=dir_self),
     )
     monkeypatch.setattr(guard, "guard", _REAL_GUARD)
 
@@ -4854,7 +4855,7 @@ def test_guard_remote_real_fleet_identity_mismatch_is_final_vs_transport_transie
 
 
 @pytest.mark.parametrize("case", [
-    "archived_enrolled", "wrong_peer", "wrong_agent", "missing_labels",
+    "archived_enrolled", "wrong_dir_self", "wrong_peer", "wrong_agent", "missing_labels",
     "authority_outage", "transport_outage",
 ])
 def test_guard_enrolled_owner_final_vs_transient_through_public_guard(quota_sweep, monkeypatch, case):
@@ -4886,13 +4887,14 @@ def test_guard_enrolled_owner_final_vs_transient_through_public_guard(quota_swee
         return {"id": agent, "status": "error", "archivedAt": None, "labels": {}}
 
     peer_sid = "wrong-daemon" if case == "wrong_peer" else "remote-daemon"
+    dir_self = "wrong-self" if case == "wrong_dir_self" else "local-daemon"
     monkeypatch.setattr(guard, "_coord", lambda: FakeCoord())
     monkeypatch.setattr(guard, "_registered_inspect", lambda *_a: (_ for _ in ()).throw(guard._LegacyPaseo()))
     monkeypatch.setattr(guard, "_read_fleet_leads", lambda *_a, **_k: ([], None))
     monkeypatch.setattr(guard, "_resolve_host_and_server", lambda *a, **kw: ("vps-hub", "remote-daemon"))
     monkeypatch.setattr(
         guard.paseo_client, "PaseoClient",
-        lambda **kw: _make_fake_fleet_client("remote-daemon", peer_sid, fetch),
+        lambda **kw: _make_fake_fleet_client("remote-daemon", peer_sid, fetch, dir_self_id=dir_self),
     )
     monkeypatch.setattr(guard, "guard", _REAL_GUARD)
 
@@ -4910,6 +4912,71 @@ def test_guard_enrolled_owner_final_vs_transient_through_public_guard(quota_swee
     )
     session.deliver()
     assert (LEAD in session.deferred_fallbacks) is is_transient
+    assert events == []
+
+
+def test_local_enrolled_owner_unverifiable_archive_state_is_transient_vs_archived_final(quota_sweep, monkeypatch):
+    session, client, _, events = quota_sweep
+    guard = tell.ade_send_guard
+    client.agents[LEAD].update(
+        status="error", provider="pi", model=OPENAI, updatedAt="2026-12-26T12:00:00+00:00",
+        workspaceId=WORKSPACE, labels={},
+    )
+    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+
+    class FakeCoord:
+        def message_owner_address(self, _target):
+            return {"agent": LEAD, "server": "local-daemon"}
+
+        def message_owner(self, _target):
+            return LEAD
+
+    inspected = {"Archived": None}
+    monkeypatch.setattr(guard, "_coord", lambda: FakeCoord())
+    monkeypatch.setattr(guard, "_local_server_id", lambda *_a, **_k: "local-daemon")
+    monkeypatch.setattr(guard, "_read_fleet_leads", lambda *_a, **_k: ([], None))
+    monkeypatch.setattr(guard, "_resolve_host_and_server", lambda *a, **kw: ("mac", "local-daemon"))
+    monkeypatch.setattr(
+        guard, "paseo_inspect",
+        lambda *_a, **_kw: lambda ident: {"Id": ident, "Archived": inspected["Archived"], "Labels": {}},
+    )
+    monkeypatch.setattr(guard, "guard", _REAL_GUARD)
+
+    # Unverifiable local archive state stays transient and recovers cleanly.
+    d_unverif = guard.guard(LEAD, env={}, source="tell-all-local")
+    assert d_unverif.action == guard.REFUSE
+    assert d_unverif.final is False
+    assert d_unverif.transient is True
+    assert "unverifiable" in d_unverif.reason.lower()
+
+    session.refresh()
+    session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
+        LEAD, {LEAD}, "codex", frozenset(), True,
+        failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
+    )
+    session.deliver()
+    assert LEAD in session.deferred_fallbacks
+    assert events == []
+
+    inspected["Archived"] = False
+    session.deliver()
+    assert LEAD not in session.deferred_fallbacks
+    assert events[-1] == ("send", LEAD)
+
+    # Confirmed archived local enrolled owner is final=True / transient=False and drops cleanly.
+    inspected["Archived"] = True
+    d_arch = guard.guard(LEAD, env={}, source="tell-all-local")
+    assert d_arch.action == guard.REFUSE
+    assert d_arch.final is True
+    assert d_arch.transient is False
+
+    session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
+        LEAD, {LEAD}, "codex", frozenset(), True,
+        failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
+    )
+    events.clear()
+    session.deliver()
+    assert LEAD not in session.deferred_fallbacks
     assert events == []
 
 
