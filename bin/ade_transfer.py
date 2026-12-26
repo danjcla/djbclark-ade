@@ -859,6 +859,25 @@ def _validate_uuid_mapping(raw: Any, label: str) -> None:
         validate_uuid(str(v), f"{label} value")
 
 
+def _validate_owned_dest_transport(raw: Any, label: str) -> str:
+    if not isinstance(raw, str) or not raw or _has_control_chars(raw):
+        raise TransferValidationError(f"{label} must be a non-empty string without control characters")
+    if raw == "local":
+        return raw
+    if raw.startswith("ssh:"):
+        target = raw[len("ssh:"):]
+        validate_host_or_server(target, f"{label} ssh target")
+        return raw
+    if raw.startswith("dest_cmd:"):
+        cmd = raw[len("dest_cmd:"):]
+        if not cmd or _has_control_chars(cmd) or cmd.strip() != cmd:
+            raise TransferValidationError(f"invalid {label} dest_cmd target: {raw!r}")
+        return raw
+    raise TransferValidationError(
+        f"{label} must be 'local', 'ssh:<target>', or 'dest_cmd:<cmd>', got {raw!r}"
+    )
+
+
 def validate_ledger(data: Mapping[str, Any]) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise TransferValidationError("ledger must be a JSON object")
@@ -905,6 +924,8 @@ def validate_ledger(data: Mapping[str, Any]) -> Dict[str, Any]:
                     raise TransferValidationError(
                         f"ledger {name}.owned_dest_sync_mode must be 'local' or 'rsync', got {arts['owned_dest_sync_mode']!r}"
                     )
+            if "owned_dest_transport" in arts and arts["owned_dest_transport"] is not None:
+                _validate_owned_dest_transport(arts["owned_dest_transport"], f"ledger {name}.owned_dest_transport")
             if "owned_dest_cwds" in arts and arts["owned_dest_cwds"] is not None:
                 if not isinstance(arts["owned_dest_cwds"], list) or not all(
                     isinstance(p, str) and p for p in arts["owned_dest_cwds"]
@@ -3449,6 +3470,20 @@ class DestinationTransport:
     def is_configured(self) -> bool:
         return self.kind != "none"
 
+    @property
+    def ownership_identity(self) -> Optional[str]:
+        if self.kind == "local":
+            return "local"
+        if self.kind == "ssh":
+            if not self.dest_ssh:
+                return None
+            return f"ssh:{validate_host_or_server(self.dest_ssh, '--dest-ssh')}"
+        if self.kind == "dest_cmd":
+            if not self.dest_cmd or _has_control_chars(self.dest_cmd) or self.dest_cmd.strip() != self.dest_cmd:
+                return None
+            return f"dest_cmd:{self.dest_cmd}"
+        return None
+
     def resolve_tool(self, tool_name: str) -> str:
         ade_tools = {
             "ade-host-parity": self.tools.ade_host_parity,
@@ -4688,7 +4723,9 @@ class TransferController:
         prior_status = stage_entry.get("status")
         prior_artifacts = stage_entry.get("artifacts") if isinstance(stage_entry.get("artifacts"), dict) else {}
         requires_local_dir_id = self.cfg.sync_mode == "local" or self.dest_transport.kind == "local"
+        current_dest_transport = self.dest_transport.ownership_identity
         prior_sync_mode = prior_artifacts.get("owned_dest_sync_mode")
+        prior_transport = prior_artifacts.get("owned_dest_transport")
         resumable_owned_cwds: set[str] = set()
         resumable_owned_dir_ids: Dict[str, Tuple[int, int]] = {}
         if (
@@ -4697,6 +4734,9 @@ class TransferController:
             and prior_artifacts.get("owned_dest_transfer_id") == self.cfg.transfer_id
             and prior_sync_mode in ("local", "rsync")
             and prior_sync_mode == self.cfg.sync_mode
+            and current_dest_transport is not None
+            and isinstance(prior_transport, str)
+            and prior_transport == current_dest_transport
         ):
             raw_owned = prior_artifacts.get("owned_dest_cwds")
             raw_dir_ids = prior_artifacts.get("owned_dest_dir_ids")
@@ -4744,28 +4784,36 @@ class TransferController:
                     ),
                 }
 
-        # Untyped legacy receipts and mismatched sync modes are never carried forward.
+        # Untyped legacy receipts and mismatched sync modes or transports are never carried forward.
         # Local destinations require per-workspace (st_dev, st_ino) claims captured after the empty check.
+        owned_keys = (
+            "owned_dest_transfer_id",
+            "owned_dest_sync_mode",
+            "owned_dest_transport",
+            "owned_dest_cwds",
+            "owned_dest_dir_ids",
+        )
         owned_dest_cwds = set(resumable_owned_cwds)
         owned_dest_dir_ids: Dict[str, Dict[str, int]] = {
             p: {"st_dev": dev, "st_ino": ino}
             for p, (dev, ino) in resumable_owned_dir_ids.items()
         }
         in_prog_arts = dict(prior_artifacts)
-        for k in ("owned_dest_transfer_id", "owned_dest_sync_mode", "owned_dest_cwds", "owned_dest_dir_ids"):
+        for k in owned_keys:
             in_prog_arts.pop(k, None)
 
         def _persist_dest_ownership() -> None:
-            if owned_dest_cwds:
+            if owned_dest_cwds and current_dest_transport is not None:
                 in_prog_arts["owned_dest_transfer_id"] = self.cfg.transfer_id
                 in_prog_arts["owned_dest_sync_mode"] = self.cfg.sync_mode
+                in_prog_arts["owned_dest_transport"] = current_dest_transport
                 in_prog_arts["owned_dest_cwds"] = sorted(owned_dest_cwds)
                 if owned_dest_dir_ids:
                     in_prog_arts["owned_dest_dir_ids"] = dict(sorted(owned_dest_dir_ids.items()))
                 else:
                     in_prog_arts.pop("owned_dest_dir_ids", None)
             else:
-                for k in ("owned_dest_transfer_id", "owned_dest_sync_mode", "owned_dest_cwds", "owned_dest_dir_ids"):
+                for k in owned_keys:
                     in_prog_arts.pop(k, None)
             stage_entry["artifacts"] = in_prog_arts
             self._persist()
@@ -4990,9 +5038,10 @@ class TransferController:
             "extras_parity": extras_parity_report,
             "source_workspace_fingerprints": source_workspace_fingerprints,
         }
-        if owned_dest_cwds:
+        if owned_dest_cwds and current_dest_transport is not None:
             artifacts["owned_dest_transfer_id"] = self.cfg.transfer_id
             artifacts["owned_dest_sync_mode"] = self.cfg.sync_mode
+            artifacts["owned_dest_transport"] = current_dest_transport
             artifacts["owned_dest_cwds"] = sorted(owned_dest_cwds)
             if owned_dest_dir_ids:
                 artifacts["owned_dest_dir_ids"] = dict(sorted(owned_dest_dir_ids.items()))
