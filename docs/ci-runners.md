@@ -1,6 +1,39 @@
-# CI runners: GitHub-hosted for public repos and WarpBuild for private repos
+# CI runners for public and private repositories
 
-**Update 2026-12-14.** Treat the `forgejo.mit.edu/djbclark/*` namespace as lost. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public. Recovery recreates those repositories from local checkout history in private `frdminc` repositories, subject to a clean history scan and name availability. GitHub Actions CI for private organization repositories uses WarpBuild. Public repositories default to free GitHub-hosted runners. The public fallback policy below still applies. This is a runner decision for future CI changes. Review imported workflows before enabling them and track Forgejo registry and Hyades deployment recovery separately.
+**Policy as of 2026-12-26.**
+
+| Scope | Runner policy |
+|---|---|
+| Private `frdminc` Linux x64 | Use ephemeral self-hosted capacity on `vps-hub` and `bigmac` where architecture matches. Bridge and overflow with Blacksmith `blacksmith-2vcpu-ubuntu-2404`. |
+| Private macOS if needed | Use Blacksmith via Skydive, WarpBuild, or an admitted on-demand Tart guest. Defer a permanent macOS runner. |
+| Public `frdminc` | Keep free GitHub-hosted Linux and macOS and [fork-CI offload](fork-ci-offload.md). Use paid capacity only as an opt-in fallback when the hosted pool stalls or fails. Public fork PRs never run on self-hosted capacity. |
+| Personal private `djbclark/*` | Use repo-level self-hosted registration or transfer into `frdminc` for organization runner groups and org-only Blacksmith/WarpBuild access. |
+
+Move all five private `frdminc` repositories with workflows off GitHub-hosted
+CI immediately, using the bridge during staging. The Dec 20–26 inventory was
+five of 26 private repos, all Linux x64. The org's $12 monthly GitHub Actions
+allowance was exhausted, and the metered cap is $0. Owned self-hosted jobs
+avoid GitHub-hosted compute charges and the one-minute billing floor. See the
+[staged setup and enforcement](ci-self-hosted.md) for the private allowlist,
+reviewed exceptions, lint, Skydive handoff and Jan 1 quota review.
+
+[Blacksmith](https://www.blacksmith.sh/pricing) lists 3,000 recurring free
+2-vCPU Linux minutes per month, then $0.004/min for x64. Budget $0.08/min for
+macOS M4 per the Dec 26 planning snapshot and confirm the selected SKU before
+use. At the observed 19,791 public billed minutes in six days, the same billed
+volume on Blacksmith would cost about $400/month gross at that Linux rate,
+versus $0 on free GitHub-hosted. This projects the observed minute mix at a
+single rate. Actual runtime, runner classes and discounts change paid spend.
+Keep `techno-euphora` below the bridge allowance with path filters,
+cancel-in-progress concurrency and early self-hosted cutover.
+
+[WarpBuild](https://www.warpbuild.com/pricing) remains an alternative
+(Dec 26 planning figures: $10 one-time credit, Linux $0.004–$0.008/min,
+macOS $0.08/min). [Ubicloud](https://www.ubicloud.com/pricing) is another
+alternative with a $2.50 recurring monthly credit in the planning snapshot.
+Confirm credits and SKU prices at enrollment.
+
+**Update 2026-12-14.** Treat the `forgejo.mit.edu/djbclark/*` namespace as lost. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public. Recovery recreates those repositories from local checkout history in private `frdminc` repositories, subject to a clean history scan and name availability. Apply the current private-runner policy to recovered repositories. Review imported workflows before enabling them and track Forgejo registry and Hyades deployment recovery separately.
 
 **Update 2026-11-25 (public runner policy, operator ruling via Paseo fork build 3 lead `afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62)`):** *"Let's change the rules to only use warpbuild if github isn't available or is failing. As I recall the speedup was not that substantial?"*
 
@@ -14,7 +47,7 @@ The earlier **2026-11-13** snapshot (which promoted jobs `> 10 min` and `>= 1.5x
 
 ## A. Labels (WarpBuild's own mapping, `mcp__warpbuild__suggest_runner_labels`)
 
-Use the corresponding `warp-*` label for private organization CI and for eligible public jobs during a GitHub-hosted runner outage or capacity failure.
+Use these `warp-*` labels when selecting the WarpBuild alternative for private CI or the opt-in fallback for eligible public jobs during a hosted outage or capacity failure.
 
 | GitHub-hosted | WarpBuild |
 |---|---|

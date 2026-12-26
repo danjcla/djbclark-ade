@@ -2,7 +2,7 @@
 name: ci-resources
 description: >-
   Pick and operate CI runners on this machine and remotely: GitHub Actions,
-  WarpBuild for private CI and public fallback, and how to confirm that a job
+  self-hosted and Blacksmith for private Linux CI, WarpBuild for fallback, and how to confirm that a job
   executed. For local VMs and containers (Kiri,
   Apple container, Tart, Orchard, Try Omarchy, or remote Hyades podman), route to
   vm-and-containers; for load/slot admission rules themselves, use watch.
@@ -18,13 +18,21 @@ Heavy builds and full test suites run on CI first (`load-watch ci decide <dir> r
 
 | Need | Pick | Why & reference |
 | --- | --- | --- |
-| macOS arm64 CI (bottle, desktop) | Private org repo: WarpBuild `warp-macos-26-arm64-6x`. Public repo: GitHub `macos-26`, with WarpBuild fallback on outage or 3 vCPU/7 GB OOM | Use versioned labels and verify the runner started |
-| Linux x64 CI (general) | Private org repo: WarpBuild `warp-ubuntu-2404-x64-4x`. Public repo: GitHub `ubuntu-latest`, with WarpBuild fallback on runner failure | Free public runner by default |
-| MIT / SIPB container builds and `*.sipb.cloud` deploys | Private recovered repos: plan builds on WarpBuild and verify registry and deployment access separately | `forgejo.mit.edu/djbclark/*` is treated as lost as of 2026-12-14. Recovery uses local history and private `frdminc` repositories. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public |
+| macOS arm64 CI (bottle, desktop) | Private org repo: Blacksmith via Skydive, WarpBuild, or on-demand Tart. Public repo: GitHub `macos-26`, with WarpBuild fallback on outage or 3 vCPU/7 GB OOM | Use versioned labels and verify the runner started |
+| Linux x64 CI (general) | Private org repo: ephemeral self-hosted on `vps-hub` and eligible `bigmac` guests, with `blacksmith-2vcpu-ubuntu-2404` as bridge and overflow. WarpBuild is an alternative. Public repo: GitHub `ubuntu-latest`, with WarpBuild fallback on runner failure | Free public runner by default |
+| MIT / SIPB container builds and `*.sipb.cloud` deploys | Private recovered repos: follow the private Linux runner policy and verify registry and deployment access separately | `forgejo.mit.edu/djbclark/*` is treated as lost as of 2026-12-14. Recovery uses local history and private `frdminc` repositories. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public |
 | Local Linux Docker, Compose, `buildx`, `Forge`, k3s, `kiri machine` | [`../kiri/SKILL.md`](../kiri/SKILL.md) (`kiri`, default `docker` context on `bigmac`) | Fast shared microVM (~2.5 ms start; keeps `8180`/`4432` off Caddy `80`/`443`) |
 | Offline root Linux gate (`~/src/cfengine-all`), per-container VM isolation | [`../apple-container/SKILL.md`](../apple-container/SKILL.md) (`container --network none`) | Hardware microVM per container; `bgrun` wraps with `bgrun-container-guard` |
 | macOS VMs (`state1-vm`) or full kernel/systemd Linux VMs | [`../tart/SKILL.md`](../tart/SKILL.md) (`tart` + loopback TLS Orchard) | Apple Silicon has no nested virt for CI macOS VMs |
 | GUI Arch/Omarchy Linux desktop, or opportunistic local `linux/aarch64` + `systemd` + `pacman` checks (when already up) | [`../try-omarchy/SKILL.md`](../try-omarchy/SKILL.md) (`Try Omarchy.app`, probe with `bin/ade-try-omarchy-status`) | VirGL GPU acceleration; probe read-only and never auto-launch unasked; trusted code only |
+
+Follow the [staged private runner runbook](../../docs/ci-self-hosted.md) for
+runner group enrollment and run `bin/ade-ci-label-lint --private <checkout>`
+with PyYAML before approving private workflow changes. Public repositories
+stay on free GitHub-hosted runners and may opt into fork-CI offload and hosted
+capacity fallback. Public fork PRs never execute on self-hosted runners.
+Personal private repositories use repo-level registration unless transferred
+to an organization. Defer a permanent macOS runner.
 
 Use WarpBuild only for read-only jobs without secrets or protected environments. Estimate direct workflow spend against the USD 10/month organization target and set job timeouts, concurrency and runner-group access before enabling jobs. The automated fallback dispatcher applies the USD 2/job and USD 10/month caps in [`config/ci-capacity.toml`](../../config/ci-capacity.toml), along with its approval checks.
 
