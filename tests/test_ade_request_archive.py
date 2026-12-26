@@ -1051,12 +1051,12 @@ def test_low2_write_atomic_json_wraps_oserror_closes_fd_and_sweep_continues(
     def boom_fchmod(fd: int, mode: int) -> None:
         raise PermissionError("fchmod denied")
 
-    monkeypatch.setattr(os, "fchmod", boom_fchmod)
-    monkeypatch.setattr(os, "close", track_close)
-    with pytest.raises(ara.ArchiveRequestError, match="fchmod denied"):
-        ara.write_atomic_json(tmp_path / "x.json", {"a": 1})
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fchmod", boom_fchmod)
+        patch.setattr(os, "close", track_close)
+        with pytest.raises(ara.ArchiveRequestError, match="fchmod denied"):
+            ara.write_atomic_json(tmp_path / "x.json", {"a": 1})
     assert len(closed_fds) == 1
-    monkeypatch.undo()
 
     # 2. Per-record write failure inside sweep() records error and continues to next record
     id_a = "11111111-1111-1111-1111-111111111131"
@@ -1241,8 +1241,7 @@ def archive_coord(tmp_path, monkeypatch):
     cfg = {"state_dir": str(tmp_path), "generation": "g", "roles": {"ops": {}},
            "aliases": {}, "assignments": {SELF_ID: assignment}, "claims": {}}
     role = {"state": "active", "owner": {"agent": LEAD_NEW}, "ownership_epoch": 2}
-    state = {"operations": [], "role": role, "offline": False}
-    report = {"role_id": "ops", "message_id": "complete", "payload": {"sender": SELF_ID}}
+    state = {"operations": [], "role": role, "offline": False, "rounds": ["complete"]}
 
     def call(command, request, *, cfg):
         if state["offline"]:
@@ -1251,13 +1250,19 @@ def archive_coord(tmp_path, monkeypatch):
             return None
         if command == "shared-operation list":
             return state["operations"]
+        if command == "assignment rounds":
+            assert set(request) == {"worker_id"}
+            if request["worker_id"] != SELF_ID:
+                return []
+            return [{"record": {"recipient_role": "ops", "message_id": message_id}}
+                    for message_id in state["rounds"]]
         if command == "report status":
-            assert request == {"role_id": "ops", "message_id": "complete"}
-            return {"record": {"report": report}}
+            assert request["role_id"] == "ops"
+            return {"record": {"report": {**request, "payload": {"sender": SELF_ID}}}}
         raise AssertionError(command)
 
     monkeypatch.setattr(ara, "coordination_config", lambda: cfg)
-    monkeypatch.setattr(ara.ade_coord, "config", lambda **_: cfg)
+    monkeypatch.setattr(ara.ade_coord, "config", lambda **_: {"assignments": {}})
     monkeypatch.setattr(ara.ade_coord, "snapshot", lambda *_, **__: {"record": state["role"]})
     monkeypatch.setattr(ara.ade_coord, "call", call)
     db = sqlite3.connect(tmp_path / "coord.sqlite")
@@ -1305,6 +1310,48 @@ def test_archive_coord_requires_durable_processed_and_clean_state(tmp_path, arch
     assert ara.coordination_archive_reason(SELF_ID) == "NATS archive state unavailable or corrupt"
 
 
+@pytest.mark.parametrize(("rounds", "processed", "expected"), [
+    (["complete", "next"], ["complete", "next"], None),
+    (["complete", "next"], ["complete"], "NATS durable processed receipt missing"),
+    (["complete", "next", "last"], ["complete", "last"], "NATS durable processed receipt missing"),
+    ([], ["complete"], "NATS current assignment round cannot be verified"),
+    (["complete", ""], ["complete"], "NATS current assignment round cannot be verified"),
+])
+def test_archive_coord_requires_exact_receipts_for_all_broker_rounds(archive_coord, rounds, processed, expected):
+    _, state, db, receipt = archive_coord
+    state["rounds"] = rounds
+    with db:
+        for message_id in processed:
+            exact = {**receipt, "record": {**receipt["record"], "message_id": message_id}}
+            db.execute("INSERT INTO intake VALUES ('ops',?,'processed',?)", (message_id, json.dumps(exact)))
+    assert ara.coordination_archive_reason(SELF_ID) == expected
+
+
+def test_archive_coord_refuses_round_added_during_receipt_check(archive_coord, monkeypatch):
+    _, state, db, receipt = archive_coord
+    with db:
+        db.execute("INSERT INTO intake VALUES ('ops','complete','processed',?)", (json.dumps(receipt),))
+    original = ara._processed_report
+
+    def processed(*args):
+        result = original(*args)
+        state["rounds"].append("next")
+        return result
+
+    monkeypatch.setattr(ara, "_processed_report", processed)
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS current assignment round cannot be verified"
+
+
+def test_archive_coord_keeps_explicit_static_assignment_receipt_check(archive_coord, monkeypatch):
+    cfg, state, db, receipt = archive_coord
+    monkeypatch.setattr(ara.ade_coord, "config", lambda **_: {"assignments": cfg["assignments"]})
+    state["rounds"] = []
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS durable processed receipt missing"
+    with db:
+        db.execute("INSERT INTO intake VALUES ('ops','complete','processed',?)", (json.dumps(receipt),))
+    assert ara.coordination_archive_reason(SELF_ID) is None
+
+
 def test_archive_coord_requires_role_transition_and_checks_cascades(archive_coord):
     cfg, state, db, receipt = archive_coord
     cfg["aliases"][SELF_ID] = "ops"
@@ -1339,6 +1386,7 @@ def test_archive_voluntarily_retired_owner_without_worker_assignment(archive_coo
     cfg, state, db, _ = archive_coord
     cfg["aliases"][SELF_ID] = "ops"
     cfg["assignments"].clear()
+    state["rounds"] = []
     owner = {"agent": SELF_ID, "server": "server", "host": "host"}
     state["role"] = {"state": "retired", "owner": owner, "ownership_epoch": 1,
                      "bindings": [], "voluntary_retirement": True, "retirement": {
@@ -1355,6 +1403,7 @@ def test_archive_voluntarily_retired_owner_blocks_outgoing_outbox_to_other_role(
     cfg, state, db, _ = archive_coord
     cfg["aliases"][SELF_ID] = "ops"
     cfg["assignments"].clear()
+    state["rounds"] = []
     owner = {"agent": SELF_ID, "server": "server", "host": "host"}
     state["role"] = {"state": "retired", "owner": owner, "ownership_epoch": 1,
                      "bindings": [], "voluntary_retirement": True, "retirement": {

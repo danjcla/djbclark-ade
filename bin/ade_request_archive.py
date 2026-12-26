@@ -335,26 +335,37 @@ def _coordinated_agent_reason(agent, cfg):
         owners = (policy.get("owner"), (policy.get("runtime") or {}).get("owner"))
         if any(owner and owner.get("agent") == agent for owner in owners):
             aliases.add(role)
-    assignment = cfg["assignments"].get(agent)
-    # A projection can omit retired or revoked bindings. Query the broker before trusting
-    # a negative cache lookup, including historic assignments on currently known roles.
+    # The local projection omits dynamic rounds and may omit revoked enrollments.
     if not aliases:
         alias = ade_coord.call("alias get", {"agent_id": agent, "include_revoked": True}, cfg=cfg)
         if alias is not None:
             aliases.add(alias["record"]["role_id"])
-    if assignment is None:
-        for role in cfg["roles"]:
-            bound = ade_coord.call("assignment get", {"role_id": role, "worker_id": agent,
-                                                     "include_revoked": True}, cfg=cfg)
-            if bound is not None:
-                assignment = bound["record"]
-                break
-    if not aliases and assignment is None:
+    round_query = {"worker_id": agent}
+    rounds = ade_coord.call("assignment rounds", round_query, cfg=cfg)
+    if not isinstance(rounds, list):
+        return "NATS current assignment round cannot be verified"
+    exact = set()
+    for entry in rounds:
+        rec = entry["record"]
+        role, msg = rec["recipient_role"], rec["message_id"]
+        if not role or not msg or (role, msg) in exact:
+            return "NATS current assignment round cannot be verified"
+        exact.add((role, msg))
+    static_assignment = static["assignments"].get(agent)
+    if static_assignment:
+        # Explicit static enrollments can exist without a broker binding.
+        role, msg = static_assignment["recipient_role"], static_assignment.get("message_id")
+        if not msg:
+            return "NATS current assignment round cannot be verified"
+        exact.add((role, msg))
+    assignment = cfg["assignments"].get(agent)
+    assignment_roles = {role for role, _ in exact}
+    if assignment and assignment["recipient_role"] not in assignment_roles:
+        return "NATS current assignment round cannot be verified"
+    if not aliases and not exact:
         return None
 
-    roles = set(aliases)
-    if assignment is not None:
-        roles.add(assignment["recipient_role"])
+    roles = aliases | assignment_roles
     voluntary_owner = bool(aliases)
     for role in sorted(roles):
         current = ade_coord.snapshot(role, cfg=cfg, active=False)
@@ -392,19 +403,14 @@ def _coordinated_agent_reason(agent, cfg):
             payload = intent_obj.get("payload")
             if isinstance(payload, dict) and payload.get("sender") == agent:
                 return "NATS local-buffered outbox"
-        if assignment is None:
-            if voluntary_owner:
-                return None
-            # Other role transitions do not establish owner-only voluntary retirement.
+        if not exact and not voluntary_owner:
             return "NATS role has no exact completion receipt binding"
-        # Dynamic enrollments support newer rounds that are not enumerated by assignment get
-        # or the local registry. An older processed receipt cannot authorize the current round.
-        exact = static["assignments"].get(agent)
-        if not exact or exact.get("message_id") != assignment.get("message_id"):
-            return "NATS current assignment round cannot be verified"
-        role, msg = exact["recipient_role"], exact["message_id"]
-        if not _processed_report(cfg, db, agent, role, msg):
-            return "NATS durable processed receipt missing"
+        for role, msg in sorted(exact):
+            if not _processed_report(cfg, db, agent, role, msg):
+                return "NATS durable processed receipt missing"
+    # Catch a round published while the local receipts and reports were checked.
+    if ade_coord.call("assignment rounds", round_query, cfg=cfg) != rounds:
+        return "NATS current assignment round cannot be verified"
     return None
 
 def write_atomic_json(path: Path, payload: dict[str, Any], mode: int = 0o600) -> None:
