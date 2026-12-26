@@ -311,7 +311,7 @@ async function work() {
   const a = got.agent;
   const idleOnly = flags.includes("--require-idle");
   if (idleOnly || flags.includes("--require-quiescent")) {
-    const eligible = a.status === "idle" || (!idleOnly && a.status === "error");
+    const eligible = a.status === "idle" || (!idleOnly && (a.status === "error" || a.status === "closed"));
     if (a.archivedAt || !eligible || !Array.isArray(a.pendingPermissions) || a.pendingPermissions.length) {
       console.error("model switch refused: agent is no longer quiescent or has a pending card");
       return 1;
