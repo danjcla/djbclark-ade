@@ -952,18 +952,61 @@ Fleet-wide jobs that should run once per time window across the fleet instead of
 can run through [`bin/ade-fleet-schedule-run`](../bin/ade-fleet-schedule-run) (standalone stdlib-only Python 3.11+,
 also installable at `~/.local/bin/ade-fleet-schedule-run`).
 
-- **Host selection:** reads `~/.config/djbclark-ade/fleet.toml` (skipping excluded hosts and, unless
-  `--ignore-eligibility` is set, hosts with `eligible_workers = false`) plus optional local/cached beacons
-  (`fleet_beacons.json`, `beacon.json`). Default order prefers fresh `admit_workers_ok = true` hosts, then
-  headless hosts (`interactive_candidate = false`, e.g. `vps-hub`) before non-default interactive (`mac`) before
-  `default_interactive` (`bigmac`).
-- **Staggered idempotency:** before executing, checks local `<state-dir>/<job>/<window-key>.done.json` and
-  reachable peer markers over bounded SSH (`ConnectTimeout=4`). Staggered standby timers (e.g. `vps-hub 03:50`,
-  `mac 03:55`, `bigmac 04:00` for `context-budget`) exit `0` immediately once any box has succeeded for the window.
-- **Modes & failover:** `--mode exec -- <argv...>` expands `__HOME__`/`__ADE__` per target host and treats
-  `--allow-exit` (default `0`; e.g. `0,1` for findings jobs) as success. `--mode paseo-agent` requires explicit
-  `--paseo-mode` and also fails over on quota/credit exhaustion text (`hit your weekly limit`,
-  `out of usage credits`, `credit balance is too low`, `insufficient_quota`). On success, writes the `0600`
-  marker atomically and best-effort replicates it to non-excluded peers (pruning markers older than 30 days).
-  If all eligible hosts fail (exit `1`) or none are eligible (exit `3`), sends one `hermes-ping` unless `--no-notify`.
+- **Host selection & hard zero-agent hold:** safely loads `~/.config/djbclark-ade/fleet.toml` (enforcing
+  `O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`, current-UID ownership, no `0o022` write bits, `<= 512 KiB`, strict boolean
+  fields, unique host names, validated `ssh_alias` and absolute `exec_path`), plus optional local/cached beacons
+  (`fleet_beacons.json`, `beacon.json`) discovered only via trusted absolute paths. Default order prefers fresh
+  `admit_workers_ok = true` hosts, then headless hosts (`interactive_candidate = false`, e.g. `vps-hub`) before
+  non-default interactive (`mac`) before `default_interactive` (`bigmac`). Local host identity resolves against
+  `fleet.toml` host names and `ssh_alias` values (case-insensitive / short-name match). In `--mode paseo-agent`,
+  any host with `eligible_workers = false` is **hard-refused** (`zero_agent_hold`) even if `--ignore-eligibility` is
+  passed so a zero-agent hold can never be bypassed.
+- **Target-side per-window claims & re-checks:** state directories are created `0700` and verified (`O_DIRECTORY |
+  O_NOFOLLOW`, UID, no `0o022` write bits). Locking is per `(job, window_key)` (`<window-key>.lock`), and both local
+  and remote execution acquire an atomic target-side `<window-key>.claim.json` (`schema_version`, `attempt_id`,
+  `initiator_host`, `target_host`, `command_digest`, `pid`, `started_at`, `expires_at`) before launching the workload
+  and commit `<window-key>.done.json` (`0600`, `fchmod` before `os.replace`, directory `fsync`) before releasing the
+  claim. Before **each** candidate attempt, the runner re-checks local and reachable peer `.done.json` and active
+  `.claim.json` markers via a bounded, `shlex.quote`-wrapped Python reader (`<= 64 KiB`, `O_NOFOLLOW | O_NONBLOCK`,
+  UID/mode checks) with `--` placed before `ssh_alias`. Hourly window keys include the UTC offset
+  (`YYYY-MM-DDTHH±HHMM`, e.g. `2026-11-01T01-0400` vs `2026-11-01T01-0500`) so DST fall-back hours never collide.
+- **Directional SSH topology & Epic `#1954`:** `vps-hub` does not hold SSH keys to `mac` or `bigmac`. In the
+  current SSH topology, `vps-hub` executes locally and commits its local marker, while `mac`/`bigmac` standby timers
+  read `vps-hub` markers and claims over working Mac->Hub SSH. If `vps-hub` itself fails, `vps-hub` cannot SSH to a
+  Mac; the staggered Mac standby timer provides failover coverage once `vps-hub` has no active claim or done marker.
+  True broker-wide NATS CAS scheduler ownership without directional SSH is tracked in Epic `#1954`.
+- **Peer trust boundary & outside-`$HOME` state:** SSH authenticates transport to the peer endpoint; peer
+  `.done.json` and `.claim.json` records are accepted only when `schema_version == 1`, `command_digest` (SHA-256 of
+  canonical mode/job/command/provider/prompt/allow-exit) matches, and `host == queried_peer_host` (or `target_host ==
+  queried_peer_host` for claims), preventing a peer from suppressing a different command or forging another host's
+  completion. Passing `--state-dir` outside `$HOME` fails closed (exit `2`) unless `--remote-state-dir` is explicitly
+  supplied; the runner never silently substitutes the default remote path.
+- **Modes, timeout process-group kill & transport separation:**
+  - `--mode exec -- <argv...>` expands `__HOME__`/`__ADE__` per target host, preserves existing `PATH` ordering
+    (appending validated `exec_path` entries so ADE shims are never shadowed), and treats `--allow-exit` (default `0`;
+    e.g. `0,1` for findings jobs) as success.
+  - `--mode paseo-agent` requires `--provider`, explicit `--paseo-mode`, and `--prompt` (optional `--cwd` default
+    `__ADE__` and `--repo` for `ade.repo`), invokes `paseo run --json ... --label ade.box=OTHER --label ade.repo=<repo>
+    -- <prompt>`, captures `agent_id` and structured `status`, treats only `rc in allow_exit` with `status ==
+    "completed"` as success, checks quota-error patterns only on failed/errored runs (never overriding a completed
+    exit 0), and treats `timeout`/`permission`/`running`/`created` or unstructured output as ambiguous.
+  - Both local and remote workloads run in their own session (`start_new_session=True`) with bounded byte capture
+    (`<= 256 KiB`, `errors="replace"` decoding for diagnostics) and `SIGTERM` -> 5 s -> `SIGKILL` process-group
+    termination on timeout. Remote SSH runs through a framed stdlib Python wrapper (`__ADE_FLEET_WRAPPER_RESULT__:`)
+    so SSH transport exit `255` is strictly separated from workload exit `255` (even when `--allow-exit` includes
+    `255`). Ambiguous or unconfirmed terminations fail closed (stop failover, exit `1`, `status:
+    "ambiguous_fail_closed"`) unless `--allow-overlap-on-ambiguous` (for idempotent read-only checks) is explicitly
+    passed.
+  - Persisted and replicated `.done.json` markers strip raw child `stdout`/`stderr` (emitting bounded snippets only in
+    local CLI output), prune markers older than 30 days, and send one `hermes-ping` on failure unless `--no-notify`.
+- **Flags & exit codes:**
+  - Key flags: `--job`, `--mode`, `--period (daily|hourly|slot:<seconds>)`, `--tz`, `--window-key`, `--hosts`,
+    `--strict-order`, `--allow-exit`, `--timeout`, `--ssh-timeout`, `--ignore-eligibility`,
+    `--allow-overlap-on-ambiguous`, `--state-dir`, `--remote-state-dir`, `--fleet-overlay`, `--beacons-file`,
+    `--local-beacon`, `--no-notify`, `--dry-run`, `--json`, plus `--provider`, `--paseo-mode`, `--cwd`, `--repo`,
+    `--prompt`.
+  - Exit codes: `0` (succeeded, already succeeded locally or on a verified peer, or `--dry-run` with candidates),
+    `1` (all candidates failed or fail-closed on ambiguous termination), `2` (CLI, overlay, or path validation error),
+    `3` (no eligible hosts), `4` (`locked_busy` or `in_progress` — active local/peer claim or per-window lock
+    contention without a verified completion marker).
 - **Tests:** `tests/test_ade_fleet_schedule_run.py`.
