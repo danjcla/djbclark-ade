@@ -14,6 +14,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 import ade_tell_all_local as tell  # noqa: E402
 
+_REAL_GUARD = tell.ade_send_guard.guard
+
 
 def ident(number):
     return str(uuid.UUID(int=number))
@@ -4527,6 +4529,7 @@ def test_per_delivery_ack_sender_survives_offline_and_local_rewrites(tmp_path, m
                 {"target": LEAD, "covered": [LEAD], "message_id": "legacy", "status": "queued"},
                 {"target": SECOND, "covered": [SECOND], "message_id": "bad1", "status": "queued", "ack_sender": 123},
                 {"target": WORKER, "covered": [WORKER], "message_id": "bad2", "status": "queued", "ack_sender": "nope"},
+                {"target": OTHER, "covered": [OTHER], "message_id": "bad3", "status": "queued", "ack_sender": None},
             ],
         })
         loaded = tell.load_resume_deliveries(
@@ -4643,3 +4646,283 @@ def test_resume_skips_malformed_and_oversized_failed_updated_at(tmp_path, fleet,
         assert fbs == ({} if fleet else [])
     finally:
         os.close(dir_fd)
+
+
+@pytest.mark.parametrize(("set_rc", "set_stderr"), [
+    (5, "post-mutation readback unavailable: socket reset"),
+    (1, "error: socket closed after write"),
+])
+def test_quota_prepare_unresolved_set_exit_followed_by_valid_get_recovers(
+    quota_sweep, monkeypatch, set_rc, set_stderr,
+):
+    session, client, _, events = quota_sweep
+    updated = "2026-12-26T12:00:00+00:00"
+    cwd = "/tmp/work-repo"
+    labels = {"ade.repo": "repo"}
+    client.agents[LEAD].update(
+        status="error", provider="pi", model=OPENAI, updatedAt=updated,
+        workspaceId=WORKSPACE, cwd=cwd, labels=dict(labels),
+    )
+    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    orig_model_cmd = session.model_command
+
+    def unresolved_set(action, target, *args):
+        if action == "set":
+            events.append(("set", target, *args))
+            client.agents[target]["model"] = args[0]
+            return SimpleNamespace(returncode=set_rc, stdout="", stderr=set_stderr)
+        return orig_model_cmd(action, target, *args)
+
+    monkeypatch.setattr(session, "model_command", unresolved_set)
+    session.refresh()
+    session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
+        LEAD, {LEAD}, "codex", frozenset(), True,
+        failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
+        require_live_workspace=True, workspace_id=WORKSPACE,
+        expected_cwd=cwd, expected_labels=dict(labels),
+    )
+    session.deliver()
+    assert LEAD in session.deferred_fallbacks
+    assert session.deferred_fallbacks[LEAD].pending_switch_model == CURSOR
+    assert session.quota_checks[LEAD]["transient"] is True
+    assert session.quota_checks[LEAD]["pending_replacement"] == CURSOR
+    assert [e[0] for e in events] == ["set", "get"]
+    # Next poll verifies model/workload/workspace/latch and sends without re-calling set.
+    monkeypatch.setattr(session, "model_command", orig_model_cmd)
+    session.refresh()
+    session.deliver()
+    assert LEAD not in session.deferred_fallbacks
+    assert [e[0] for e in events] == ["set", "get", "send"]
+
+
+@pytest.mark.parametrize("bad_view", [
+    {},
+    {"id": LEAD},
+    {"id": LEAD, "provider": "pi", "model": CURSOR},
+])
+def test_quota_prepare_incomplete_get_object_is_unverifiable_and_recovers(quota_sweep, monkeypatch, bad_view):
+    session, client, _, events = quota_sweep
+    updated = "2026-12-26T12:00:00+00:00"
+    cwd = "/tmp/work-repo"
+    labels = {"ade.repo": "repo"}
+    client.agents[LEAD].update(
+        status="error", provider="pi", model=OPENAI, updatedAt=updated,
+        workspaceId=WORKSPACE, cwd=cwd, labels=dict(labels),
+    )
+    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    orig_model_cmd = session.model_command
+
+    def incomplete_get(action, target, *args):
+        if action == "get":
+            events.append(("get", target))
+            return SimpleNamespace(returncode=0, stdout=json.dumps(bad_view), stderr="")
+        return orig_model_cmd(action, target, *args)
+
+    monkeypatch.setattr(session, "model_command", incomplete_get)
+    session.refresh()
+    session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
+        LEAD, {LEAD}, "codex", frozenset(), True,
+        failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
+        require_live_workspace=True, workspace_id=WORKSPACE,
+        expected_cwd=cwd, expected_labels=dict(labels),
+    )
+    session.deliver()
+    assert LEAD in session.deferred_fallbacks
+    assert session.deferred_fallbacks[LEAD].pending_switch_model == CURSOR
+    assert session.quota_checks[LEAD]["outcome"] == "switch outcome unresolved; readback unavailable"
+    assert [e[0] for e in events] == ["set", "get"]
+    monkeypatch.setattr(session, "model_command", orig_model_cmd)
+    session.refresh()
+    session.deliver()
+    assert LEAD not in session.deferred_fallbacks
+    assert [e[0] for e in events] == ["set", "get", "send"]
+
+
+@pytest.mark.parametrize(("rc", "stderr"), [
+    (1, "model switch refused: agent is no longer quiescent or has a pending card"),
+    (1, "refusing codex/gpt-5: agent runs on provider pi, setModel is per provider"),
+    (3, "no agent"),
+])
+def test_quota_prepare_genuine_policy_refusal_pops_fallback(quota_sweep, monkeypatch, rc, stderr):
+    session, client, _, events = quota_sweep
+    client.agents[LEAD].update(
+        status="error", provider="pi", model=OPENAI, updatedAt="2026-12-26T12:00:00+00:00",
+        workspaceId=WORKSPACE,
+    )
+    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+
+    def refuse_set(action, target, *args):
+        events.append((action, target))
+        return SimpleNamespace(returncode=rc, stdout="", stderr=stderr)
+
+    monkeypatch.setattr(session, "model_command", refuse_set)
+    session.refresh()
+    session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
+        LEAD, {LEAD}, "codex", frozenset(), True,
+        failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
+    )
+    session.deliver()
+    assert LEAD not in session.deferred_fallbacks
+    assert session.quota_checks[LEAD]["outcome"] == "switch refused before mutation"
+    assert "pending_replacement" not in session.quota_checks[LEAD]
+    assert events == [("set", LEAD)]
+
+
+def _make_fake_fleet_client(server, peer_server_id, fetch_fn):
+    class FakePeer:
+        server_info = {"serverId": peer_server_id}
+
+        def fetch_agent(self, agent):
+            return fetch_fn(agent)
+
+    class FakeRoot:
+        server_info = {"serverId": "local-daemon"}
+
+        def connect(self):
+            pass
+
+        def close(self):
+            pass
+
+        def host_directory(self):
+            return {
+                "self": {"serverId": "local-daemon"},
+                "hosts": [{"serverId": server, "enabled": True, "status": "online", "label": "vps-hub"}],
+            }
+
+        @tell.contextmanager
+        def routed(self, _srv):
+            yield FakePeer()
+
+    return SimpleNamespace(websocket=lambda: FakeRoot())
+
+
+@pytest.mark.parametrize("case", ["wrong_peer", "wrong_agent", "transport_error"])
+def test_guard_remote_real_fleet_identity_mismatch_is_final_vs_transport_transient(
+    quota_sweep, monkeypatch, case,
+):
+    session, client, _, events = quota_sweep
+    guard = tell.ade_send_guard
+    session.remote = True
+    session.server = "remote-daemon"
+    monkeypatch.setattr(client, "verify_server", lambda: None, raising=False)
+    monkeypatch.setattr(client, "local_latch_records", lambda: {}, raising=False)
+    client.agents[LEAD].update(
+        status="error", provider="pi", model=OPENAI, updatedAt="2026-12-26T12:00:00+00:00",
+        workspaceId=WORKSPACE, serverId="remote-daemon", labels={},
+    )
+    client.list_models = lambda provider: [{"id": name} for name in (CURSOR, OPENAI)]
+    state = {"fail": True}
+
+    def fetch(agent):
+        if case == "wrong_agent":
+            return {"id": OTHER, "status": "error", "archivedAt": None, "labels": {}}
+        if case == "transport_error" and state["fail"]:
+            raise tell.DaemonError("routed socket dropped")
+        return {"id": agent, "status": "error", "archivedAt": None, "labels": {}}
+
+    peer_sid = "wrong-daemon" if case == "wrong_peer" else "remote-daemon"
+    monkeypatch.setattr(guard, "_registered_inspect", lambda *_a: (_ for _ in ()).throw(guard._LegacyPaseo()))
+    monkeypatch.setattr(guard, "_read_fleet_leads", lambda *_a, **_k: ([], None))
+    monkeypatch.setattr(guard, "_resolve_host_and_server", lambda *a, **kw: ("vps-hub", "remote-daemon"))
+    monkeypatch.setattr(
+        guard.paseo_client, "PaseoClient",
+        lambda **kw: _make_fake_fleet_client("remote-daemon", peer_sid, fetch),
+    )
+    monkeypatch.setattr(guard, "guard", _REAL_GUARD)
+
+    decision = guard.guard(LEAD, env={}, source="tell-all-local", remote_server="remote-daemon")
+    assert decision.action == guard.REFUSE
+    assert decision.final is (case != "transport_error")
+
+    session.refresh()
+    session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
+        LEAD, {LEAD}, "codex", frozenset(), True,
+        failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
+    )
+    session.deliver()
+    if case == "transport_error":
+        assert LEAD in session.deferred_fallbacks
+        assert events == []
+        state["fail"] = False
+        session.deliver()
+        assert LEAD not in session.deferred_fallbacks
+        assert events[-1] == ("send", LEAD)
+    else:
+        assert LEAD not in session.deferred_fallbacks
+        assert events == []
+
+
+@pytest.mark.parametrize("case", [
+    "archived_enrolled", "wrong_peer", "wrong_agent", "missing_labels",
+    "authority_outage", "transport_outage",
+])
+def test_guard_enrolled_owner_final_vs_transient_through_public_guard(quota_sweep, monkeypatch, case):
+    session, client, _, events = quota_sweep
+    guard = tell.ade_send_guard
+    session.remote = True
+    session.server = "remote-daemon"
+    monkeypatch.setattr(client, "verify_server", lambda: None, raising=False)
+    client.agents[LEAD].update(
+        status="error", provider="pi", model=OPENAI, updatedAt="2026-12-26T12:00:00+00:00",
+        workspaceId=WORKSPACE, serverId="remote-daemon", labels={},
+    )
+
+    class FakeCoord:
+        def message_owner_address(self, _target):
+            if case == "authority_outage":
+                raise tell.ade_coord.CoordinationError("COORD_DOWN")
+            return {"agent": LEAD, "server": "remote-daemon"}
+
+    def fetch(agent):
+        if case == "archived_enrolled":
+            return {"id": agent, "status": "error", "archivedAt": "2026-12-26T12:00:00Z", "labels": {}}
+        if case == "wrong_agent":
+            return {"id": OTHER, "status": "error", "archivedAt": None, "labels": {}}
+        if case == "missing_labels":
+            return {"id": agent, "status": "error", "archivedAt": None}
+        if case == "transport_outage":
+            raise tell.DaemonError("timeout")
+        return {"id": agent, "status": "error", "archivedAt": None, "labels": {}}
+
+    peer_sid = "wrong-daemon" if case == "wrong_peer" else "remote-daemon"
+    monkeypatch.setattr(guard, "_coord", lambda: FakeCoord())
+    monkeypatch.setattr(guard, "_registered_inspect", lambda *_a: (_ for _ in ()).throw(guard._LegacyPaseo()))
+    monkeypatch.setattr(guard, "_read_fleet_leads", lambda *_a, **_k: ([], None))
+    monkeypatch.setattr(guard, "_resolve_host_and_server", lambda *a, **kw: ("vps-hub", "remote-daemon"))
+    monkeypatch.setattr(
+        guard.paseo_client, "PaseoClient",
+        lambda **kw: _make_fake_fleet_client("remote-daemon", peer_sid, fetch),
+    )
+    monkeypatch.setattr(guard, "guard", _REAL_GUARD)
+
+    decision = guard.guard(LEAD, env={}, source="tell-all-local", remote_server="remote-daemon")
+    assert decision.action == guard.REFUSE
+    is_transient = case in {"authority_outage", "transport_outage"}
+    assert decision.final is (not is_transient)
+    if case == "archived_enrolled":
+        assert "unavailable" not in decision.reason.lower()
+
+    session.refresh()
+    session.deferred_fallbacks[LEAD] = tell.DeferredFallback(
+        LEAD, {LEAD}, "codex", frozenset(), True,
+        failed_model=OPENAI, failed_updated_at=tell.agent_updated_epoch(client.agents[LEAD]),
+    )
+    session.deliver()
+    assert (LEAD in session.deferred_fallbacks) is is_transient
+    assert events == []
+
+
+@pytest.mark.parametrize("bad_status", [" idle ", "idle\n", "\x1b[32midle\x1b[0m", "IDLE", ""])
+def test_malformed_string_statuses_stay_unknown_and_keep_cap1_slot_reserved(monkeypatch, bad_status):
+    client = Daemon(row(CALLER), row(LEAD, "idle"), row(SECOND, "idle"))
+    session, sends = idle_session(monkeypatch, client, "--max-running", "1")
+    assert sends == [LEAD]
+    client.agents[LEAD]["status"] = bad_status
+    session.clock.now += tell.SEND_SETTLE_SECONDS + 1
+    session.refresh()
+    assert session.snapshot.status(LEAD) == tell.UNKNOWN_STATUS
+    assert session.in_flight(refresh_settled=False) == 1
+    assert session.in_flight(refresh_settled=True) == 1
+    client.agents[LEAD]["status"] = "idle"
+    assert session.in_flight(refresh_settled=True) == 0

@@ -1034,13 +1034,15 @@ def _routed_record(paseo, server: str, ident: str, env) -> dict | None:
         return _registered_inspect(paseo, server, ident, env)
     except _LegacyPaseo:
         pass
-    from ade_paseo_fleet import Fleet
+    from ade_paseo_fleet import AmbiguousAgentError, Fleet, IdentityMismatchError
 
     with Fleet(paseo_client.PaseoClient(env=env, timeout=10)) as fleet:
         try:
             row = fleet.get(ident, server)
         except LookupError:
             return None
+        except (IdentityMismatchError, AmbiguousAgentError) as exc:
+            raise _RoutedRecordInvalid(str(exc)) from exc
     if not isinstance(row, dict) or row.get("id") != ident or row.get("serverId") != server:
         raise _RoutedRecordInvalid("routed Paseo agent record failed identity verification")
     has_archived_at = "archivedAt" in row
@@ -1502,6 +1504,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
                             REFUSE,
                             target,
                             f"broker owner is on another registered host{where}; {REGISTERED_SEND_HINT}",
+                            final=True,
                             server_id=owner["server"],
                             host=owner_host,
                         )
@@ -1511,7 +1514,7 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
             # The broker's owner string becomes a `paseo send` argv element (and an inspect argument): never an option-shaped or
             # otherwise garbled value (adversary review of PR 1331 round 2, D). Not echoed: it is untrusted text.
             return Decision(REFUSE, target, "enrolled owner id is malformed (not a full agent id): nothing was sent; "
-                            "the coordination record needs the operator")
+                            "the coordination record needs the operator", final=True)
         if enrolled is not None:
             enrolled_fence = _check_fleet_lead_fence(enrolled, env=env, home=eff_home, fleet_leads=leads)
             if enrolled_fence is not None:
@@ -1521,16 +1524,23 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
                           else paseo_inspect(paseo, env=env, remote_host=remote_host)(enrolled))
             except LookupError:
                 record = None  # the role's owner is not on this Paseo (another host, or gone): its state cannot be read here
+            except _RoutedRecordInvalid as exc:
+                return Decision(
+                    REFUSE,
+                    target,
+                    f"enrolled owner {enrolled} record validation failed ({exc}); refusing send fail-closed (ls-02)",
+                    final=True,
+                )
             if record is None:
                 if remote_server:
-                    return Decision(REFUSE, target, f"enrolled owner is unknown on registered server {remote_server}")
+                    return Decision(REFUSE, target, f"enrolled owner is unknown on registered server {remote_server}", final=True)
                 # The authority itself was read: the owner is authoritative. A closed or remote lead is a resting state, not an
                 # authority failure (2026-12-05: every send to an alias of a vps-hub lead refused as "authority unavailable").
                 return Decision(REDIRECT if enrolled != target else PASS, enrolled,
                                 "authoritative stable role owner (not known to this Paseo: another host or gone; state not checked here)")
             labels = record.get("Labels")
             if isinstance(labels, dict) and "ade.transferred_to" in labels:
-                return Decision(REFUSE, target, "enrolled role owner has transfer retirement evidence; reconcile authority")
+                return Decision(REFUSE, target, "enrolled role owner has transfer retirement evidence; reconcile authority", final=True)
             rec_sid = (
                 remote_server
                 or (owner["server"] if isinstance(owner, dict) and isinstance(owner.get("server"), str) else None)
@@ -1570,11 +1580,20 @@ def guard(target: str, paseo: str = "paseo", env=None, log_path: Path | None = N
                         )
                     return Decision(REFUSE, target, f"enrolled owner {enrolled} is archived and a completed or acknowledged handoff "
                                     "replaced it (or its succession ledger cannot be read): it is never resumed; send to its successor",
-                                    server_id=enrolled_sid, host=enrolled_host)
-                return Decision(REFUSE, target, f"enrolled owner {enrolled} is archived or unavailable: a send would un-archive and "
-                                "run it. Send to its live owner; resuming another agent's archived one needs the operator's explicit "
-                                f"instruction ({ALLOW_ENV}=<its full id>, for that one send)" + _dead_lead_note(enrolled, paseo, env, kw),
-                                server_id=enrolled_sid, host=enrolled_host)
+                                    final=True, server_id=enrolled_sid, host=enrolled_host)
+                if record.get("Archived") is True or remote_server:
+                    return Decision(REFUSE, target, f"enrolled owner {enrolled} is archived: a send would un-archive and "
+                                    "run it. Send to its live owner; resuming another agent's archived one needs the operator's explicit "
+                                    f"instruction ({ALLOW_ENV}=<its full id>, for that one send)" + _dead_lead_note(enrolled, paseo, env, kw),
+                                    final=True, server_id=enrolled_sid, host=enrolled_host)
+                return Decision(
+                    REFUSE,
+                    target,
+                    f"enrolled owner {enrolled} archive state is unverifiable: refusing send fail-closed",
+                    final=False,
+                    server_id=enrolled_sid,
+                    host=enrolled_host,
+                )
             return Decision(
                 REDIRECT if enrolled != target else PASS,
                 enrolled,

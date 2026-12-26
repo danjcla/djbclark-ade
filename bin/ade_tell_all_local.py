@@ -62,11 +62,7 @@ LIVE = {"idle", *ACTIVE}
 
 
 def _normalize_status(value):
-    if isinstance(value, str):
-        cleaned = clean(value, 40)
-        if cleaned in KNOWN_STATUSES:
-            return cleaned
-    return UNKNOWN_STATUS
+    return value if isinstance(value, str) and value in KNOWN_STATUSES else UNKNOWN_STATUS
 ANSI = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])|\x9b[0-?]*[ -/]*[@-~]")
 PROVIDERS = {
     "agy", "amp", "antigravity", "claude", "codex", "cursor-agent", "gemini",
@@ -940,7 +936,7 @@ def load_resume_state(
         if len(covered) != len(raw_covered):
             continue
         raw_entry_sender = entry.get("ack_sender")
-        if "ack_sender" in entry and raw_entry_sender is not None:
+        if "ack_sender" in entry:
             if not isinstance(raw_entry_sender, str):
                 continue
             if raw_entry_sender == "operator":
@@ -2752,33 +2748,61 @@ class Monitor:
         self.quota_switches.append(event)
         quiescent = require_quiescent if require_quiescent is not None else bool(failed)
         set_flags = ("--require-quiescent",) if quiescent else ("--require-idle",)
-        readback_error = False
+        readback_unverifiable = False
+        set_unresolved = False
         try:
             result = self.model_command("set", target, replacement, *set_flags)
+            stderr_lower = (getattr(result, "stderr", None) or "").lower()
+            definite_refusal = (
+                result.returncode in {2, 3}
+                or (
+                    result.returncode == 1
+                    and ("model switch refused:" in stderr_lower or "refusing " in stderr_lower)
+                )
+            )
+            if definite_refusal:
+                check["outcome"] = "switch refused before mutation"
+                return False, None
+            set_unresolved = result.returncode not in {0, 4}
             readback = self.model_command("get", target, "--json")
             if readback.returncode != 0:
-                readback_error = True
+                readback_unverifiable = True
             else:
                 try:
                     view = json.loads(readback.stdout)
                 except ValueError:
-                    readback_error = True
+                    readback_unverifiable = True
                     view = None
-                if not isinstance(view, dict):
-                    readback_error = True
+                complete_view = (
+                    isinstance(view, dict)
+                    and isinstance(view.get("id"), str) and bool(view["id"])
+                    and isinstance(view.get("provider"), str) and bool(view["provider"])
+                    and isinstance(view.get("model"), str) and bool(view["model"])
+                    and isinstance(view.get("archived"), bool)
+                )
+                if not complete_view:
+                    readback_unverifiable = True
                 else:
-                    event["readback_ok"] = (view.get("id") == target
-                                            and view.get("provider") == "pi"
-                                            and view.get("model") == replacement
-                                            and view.get("archived") is False)
+                    event["readback_ok"] = (
+                        view["id"] == target
+                        and view["provider"] == "pi"
+                        and view["model"] == replacement
+                        and view["archived"] is False
+                    )
                     if result.returncode == 0 and event["readback_ok"]:
                         return True, replacement
+                    if result.returncode == 4 and event["readback_ok"]:
+                        set_unresolved = True
         except (DaemonError, OSError, subprocess.SubprocessError):
-            readback_error = True
-        if readback_error:
+            readback_unverifiable = True
+        if readback_unverifiable or set_unresolved:
             check["transient"] = True
             check["pending_replacement"] = replacement
-            check["outcome"] = "switch outcome unresolved; readback unavailable"
+            check["outcome"] = (
+                "switch outcome unresolved; readback unavailable"
+                if readback_unverifiable
+                else "switch outcome unresolved; post-mutation verification pending"
+            )
             return False, None
         check["outcome"] = "switch failed or readback did not match"
         return False, None
@@ -3245,7 +3269,11 @@ class Monitor:
                 return None, guard_reason or "send guard did not pass", None
             info = self.client.inspect_agent(target, cli_shape=False)
             raw_fresh_status = info.get("status")
-            fresh_status = raw_fresh_status if isinstance(raw_fresh_status, str) else UNKNOWN_STATUS
+            fresh_status = (
+                raw_fresh_status
+                if isinstance(raw_fresh_status, str) and raw_fresh_status in KNOWN_STATUSES
+                else UNKNOWN_STATUS
+            )
             reason = broadcast_exclusion_reason(target, info, self.assignments, non_worker)
             if reason:
                 return None, reason, fresh_status
