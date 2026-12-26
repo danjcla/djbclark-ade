@@ -17,7 +17,6 @@ visibility: selected
 allows_public_repositories: false
 repositories:
   - frdminc/techno-euphora
-  - frdminc/hyades-bench
   - frdminc/ci-image-plektra-ghcr-staging
   - frdminc/peer-link
   - frdminc/site-private-dann

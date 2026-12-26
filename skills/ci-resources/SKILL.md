@@ -4,13 +4,13 @@ description: >-
   Pick and operate CI runners on this machine and remotely: GitHub Actions,
   self-hosted and Blacksmith for private Linux CI, WarpBuild for fallback, and how to confirm that a job
   executed. For local VMs and containers (Kiri,
-  Apple container, Tart, Orchard, Try Omarchy, or remote Hyades podman), route to
+  Apple container, Tart, Orchard, or Try Omarchy), route to
   vm-and-containers; for load/slot admission rules themselves, use watch.
 ---
 
 # Pick and verify a CI runner
 
-Canonical source: `skills/ci-resources/SKILL.md` (linked globally by `bin/skill-everywhere`). For choosing or operating local VMs and containers (**Kiri**, **Apple `container`**, **Tart/Orchard**, **Try Omarchy**, and **remote `hyades-podman`**), load [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) and the runtime-specific skill below.
+Canonical source: `skills/ci-resources/SKILL.md` (linked globally by `bin/skill-everywhere`). For choosing or operating local VMs and containers (**Kiri**, **Apple `container`**, **Tart/Orchard**, and **Try Omarchy**), load [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) and the runtime-specific skill below.
 
 ## Pick first (CI-first rule)
 

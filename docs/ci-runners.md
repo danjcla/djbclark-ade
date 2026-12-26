@@ -33,7 +33,9 @@ macOS $0.08/min). [Ubicloud](https://www.ubicloud.com/pricing) is another
 alternative with a $2.50 recurring monthly credit in the planning snapshot.
 Confirm credits and SKU prices at enrollment.
 
-**Update 2026-12-14.** Treat the `forgejo.mit.edu/djbclark/*` namespace as lost. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public. Recovery recreates those repositories from local checkout history in private `frdminc` repositories, subject to a clean history scan and name availability. Apply the current private-runner policy to recovered repositories. Review imported workflows before enabling them and track Forgejo registry and Hyades deployment recovery separately.
+**Update 2026-12-14.** Treat the `forgejo.mit.edu/djbclark/*` namespace as lost. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public. Recovery recreates those repositories from local checkout history in private `frdminc` repositories, subject to a clean history scan and name availability. Apply the current private-runner policy to recovered repositories. Review imported workflows before enabling them. The recovery plan tracked Forgejo registry recovery and Hyades deployment recovery as separate efforts.
+
+**Update 2026-12-26.** Hyades deployment recovery was retired. Firecrawl and SearXNG are moving to `bigmac` Kiri/Docker, `hyades-podman` was retired, and `frdminc/hyades-bench` was archived.
 
 **Update 2026-11-25 (public runner policy, operator ruling via Paseo fork build 3 lead `afd98dd (afd98ddc-8604-4b0e-ac1b-13f7b58e6c62)`):** *"Let's change the rules to only use warpbuild if github isn't available or is failing. As I recall the speedup was not that substantial?"*
 
