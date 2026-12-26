@@ -673,6 +673,16 @@ class TestNodeHalf(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertEqual(self.model_of("aaaaaaa"), "claude-opus-5-5")
 
+    def test_require_quiescent_switches_closed_and_error_agents(self):
+        for status in ("closed", "error"):
+            target = dict(AGENTS[0], status=status, pendingPermissions=[])
+            (self.daemon / "agents.json").write_text(json.dumps([target]))
+            refused = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5", "--require-idle")
+            self.assertEqual(refused.returncode, 1, refused.stderr)
+            switched = self.run_cli("set", "aaaaaaa", "claude-sonnet-5-5", "--require-quiescent")
+            self.assertEqual(switched.returncode, 0, switched.stderr)
+            self.assertEqual(self.model_of("aaaaaaa"), "claude-sonnet-5-5")
+
     def test_model_switch_requires_an_explicit_empty_pending_card_list(self):
         target = dict(AGENTS[0], status="idle")
         for value in (None, [{"id": "elicitation:test"}], []):
