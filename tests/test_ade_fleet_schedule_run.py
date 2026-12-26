@@ -379,3 +379,15 @@ def test_dry_run_writes_no_marker_and_pings_nothing(tmp_path: Path, monkeypatch)
     assert rc == 3
     assert calls == []
     assert not state.exists()
+
+
+def test_discover_coord_beacons_file_from_enrollment(tmp_path: Path, monkeypatch):
+    coord_state = tmp_path / "pilots" / "hub"
+    coord_state.mkdir(parents=True)
+    cfg = coord_state / "config.json"
+    cfg.write_text(json.dumps({"state_dir": str(coord_state)}), encoding="utf-8")
+    marker = tmp_path / "enrollment.json"
+    marker.write_text(json.dumps({"config": str(cfg)}), encoding="utf-8")
+    monkeypatch.delenv("ADE_COORD_CONFIG", raising=False)
+    monkeypatch.setenv("ADE_COORD_ENROLLMENT_MARKER", str(marker))
+    assert mod._discover_coord_beacons_file() == coord_state / "fleet_beacons.json"

@@ -152,6 +152,26 @@ def is_excluded(hcfg: dict[str, Any]) -> bool:
     )
 
 
+def _discover_coord_beacons_file() -> Path:
+    cfg_env = os.environ.get("ADE_COORD_CONFIG", "").strip()
+    cfg_path: Path | None = Path(cfg_env).expanduser() if cfg_env else None
+    if cfg_path is None:
+        marker_env = os.environ.get("ADE_COORD_ENROLLMENT_MARKER", "").strip()
+        marker = (
+            Path(marker_env).expanduser()
+            if marker_env
+            else (Path.home() / ".local/state/ade-coord/enrollment.json")
+        )
+        mdata = _load_json_safe(marker)
+        if isinstance(mdata, dict) and isinstance(mdata.get("config"), str) and mdata["config"]:
+            cfg_path = Path(mdata["config"]).expanduser()
+    if cfg_path is not None:
+        cdata = _load_json_safe(cfg_path)
+        if isinstance(cdata, dict) and isinstance(cdata.get("state_dir"), str) and cdata["state_dir"]:
+            return Path(cdata["state_dir"]).expanduser() / "fleet_beacons.json"
+    return Path.home() / ".local/state/ade-coord/fleet_beacons.json"
+
+
 def load_beacons(
     beacons_file: Path,
     local_beacon: Path,
@@ -668,8 +688,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--beacons-file",
-        default=str(Path.home() / ".local/state/ade-coord/fleet_beacons.json"),
-        help="Path to cached fleet_beacons.json",
+        default=None,
+        help="Path to cached fleet_beacons.json (default: discovered via ade-coord enrollment.json)",
     )
     p.add_argument(
         "--local-beacon",
@@ -746,7 +766,12 @@ def main(argv: list[str] | None = None) -> int:
             print("ade-fleet-schedule-run: --hosts must not be empty", file=sys.stderr)
             return 2
 
-    beacons = load_beacons(Path(args.beacons_file).expanduser(), Path(args.local_beacon).expanduser())
+    beacons_path = (
+        Path(args.beacons_file).expanduser()
+        if args.beacons_file
+        else _discover_coord_beacons_file()
+    )
+    beacons = load_beacons(beacons_path, Path(args.local_beacon).expanduser())
     now_ts = time.time()
     candidates, skipped = select_candidates(
         hosts,
