@@ -1032,9 +1032,40 @@ def _routed_record(paseo, server: str, ident: str, env) -> dict | None:
 
     with Fleet(paseo_client.PaseoClient(env=env, timeout=10)) as fleet:
         try:
-            return fleet.inspect(ident, server)
+            row = fleet.get(ident, server)
         except LookupError:
             return None
+    if not isinstance(row, dict) or row.get("id") != ident or row.get("serverId") != server:
+        raise OSError("routed Paseo agent record failed identity verification")
+    has_archived_at = "archivedAt" in row
+    has_archived_bool = isinstance(row.get("archived"), bool)
+    if "archived" in row and not has_archived_bool:
+        raise OSError("routed Paseo agent record has invalid archived field")
+    if has_archived_at:
+        archived_at = row["archivedAt"]
+        if archived_at is not None and not (isinstance(archived_at, str) and archived_at.strip()):
+            raise OSError("routed Paseo agent record has invalid archivedAt field")
+        archived_from_at = archived_at is not None
+        if has_archived_bool and row["archived"] != archived_from_at:
+            raise OSError("routed Paseo agent record has conflicting archive fields")
+        archived = archived_from_at
+    elif has_archived_bool:
+        archived_at = None
+        archived = row["archived"]
+    else:
+        raise OSError("routed Paseo agent record is missing authoritative archive state")
+    raw_labels = row.get("labels")
+    if not isinstance(raw_labels, dict):
+        raise OSError("routed Paseo agent record is missing authoritative Labels")
+    return {
+        **paseo_client.snapshot_to_inspect_dict(row),
+        "Id": ident,
+        "ServerId": server,
+        "Archived": archived,
+        "ArchivedAt": archived_at,
+        "WorkspaceId": row.get("workspaceId"),
+        "Labels": dict(raw_labels),
+    }
 
 
 def _inspect_remote(paseo, server: str, ident: str, env, endpoints=None, *,

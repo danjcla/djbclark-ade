@@ -3420,10 +3420,229 @@ def test_idle_max_running_rejects_negative_value():
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize(("status", "found"), [("idle", True), ("closed", True), ("idle", False)])
-def test_registered_server_guard_reads_over_the_route_when_the_cli_has_no_server_option(monkeypatch, status, found):
+def test_idle_max_running_refreshes_settled_target_in_single_pass(monkeypatch):
+    third = "00000000-0000-4000-8000-000000000099"
+    client = Daemon(row(CALLER), row(LEAD, "idle"), row(SECOND, "idle"), row(third, "idle"))
+    sends = []
+
+    def send(_client, target, _prompt, _env):
+        sends.append(target)
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", send)
+    session = monitor(client, command=("idle", "--delay", "35", "--max-running", "2", "--no-quota-switch", "note"))
+    session.clock.on_tick = lambda now: (
+        client.agents[LEAD].__setitem__("status", "running") if now >= 35 else None
+    )
+    session.refresh()
+    session.deliver()
+    # Targets sorted by UUID: LEAD (..002), SECOND (..006), third (..099).
+    # At t=0 LEAD sent; at t=35 LEAD became running and SECOND sent; at t=70 LEAD settling expired
+    # so in_flight(refresh_settled=True) inspects LEAD live, sees running, and holds third.
+    assert sends == [LEAD, SECOND]
+    assert third in session.pending()
+
+    # Fail closed when live post-settle inspect raises DaemonError.
+    def broken_inspect(_agent, *, cli_shape=True):
+        raise tell.DaemonError("offline")
+
+    session.admitted_at[session.deliveries[0].message_id] = -tell.SEND_SETTLE_SECONDS
+    session._fresh_status.clear()
+    session.snapshot_at = session.admitted_at[session.deliveries[0].message_id]
+    monkeypatch.setattr(client, "inspect_agent", broken_inspect)
+    assert session.in_flight(refresh_settled=True) == 2
+
+
+def test_quota_fallback_respects_max_running_and_reserves_settling_slot(monkeypatch):
+    third = "00000000-0000-4000-8000-000000000099"
+    client = Daemon(
+        row(CALLER),
+        row(LEAD, "error", provider="pi", model="openrouter/m1", updatedAt="2026-12-26T12:00:00+00:00"),
+        row(SECOND, "idle", provider="claude"),
+        row(third, "idle", provider="claude"),
+    )
+    sends = []
+
+    def send(_client, target, _prompt, _env):
+        sends.append(target)
+        return "queued"
+
+    monkeypatch.setattr(tell, "queue_message", send)
+    monkeypatch.setattr(tell.pi_defaults, "latch_from_snapshot",
+                        lambda *a, **kw: {"outcome": "latched", "service": "openrouter", "fleet_published": True})
+    session = monitor(client, command=("idle", "--delay", "0", "--max-running", "1", "/loose"))
+    def fake_quota_prepare(target, info, **kw):
+        session.quota_checks[target] = {}
+        return True, "cline/m2"
+
+    monkeypatch.setattr(session, "quota_prepare", fake_quota_prepare)
+    monkeypatch.setattr(session, "replacement_unlatched", lambda model: True)
+    session.refresh()
+    # Pretend LEAD already had a queued switched delivery and SECOND holds the 1 running slot.
+    prior_id = "prior-switched-msg"
+    session.deliveries.append(tell.Delivery(LEAD, {LEAD}, prior_id, "queued", sent_at=1000.0))
+    session.switched_deliveries[prior_id] = tell.QuotaDelivery("openrouter/m1", 0.0, frozenset())
+    session.deliveries.append(tell.Delivery(SECOND, {SECOND}, "active-msg", "queued"))
+    session.admitted_at["active-msg"] = session.clock()
+    client.agents[LEAD]["model"] = "openrouter/m1"
+    session.deliver()
+    # Fallback was queued into deferred_fallbacks but blocked by SECOND's active slot.
+    assert sends == []
+    assert LEAD in session.deferred_fallbacks
+    # Once SECOND finishes and settles, fallback sends and occupies the slot, holding third.
+    session.deliveries[-1].status = "acknowledged"
+    client.agents[LEAD]["model"] = "cline/m2"
+    session.refresh()
+    session.deliver()
+    assert sends == [LEAD]
+    assert LEAD not in session.deferred_fallbacks
+    assert third in session.pending()
+    assert session.in_flight() == 1
+
+
+def test_resume_preserves_and_conservatively_seeds_settling_slot(tmp_path, monkeypatch):
+    import os
+    now = 1_798_300_000.0
+    monkeypatch.setattr(tell.time, "time", lambda: now)
+    dir_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # Local resume with explicit recent sent_at keeps settling slot.
+        tell.write_report(tmp_path, dir_fd, {
+            "mode": "idle", "server_id": "local-daemon", "caller": CALLER, "written_at": now - 5,
+            "message_sha256": tell.message_digest("note"),
+            "deliveries": [
+                {"target": LEAD, "covered": [LEAD], "message_id": "m-explicit", "status": "queued", "sent_at": now - 20},
+                {"target": SECOND, "covered": [SECOND], "message_id": "m-legacy", "status": "queued"},
+            ],
+        })
+        client = Daemon(row(CALLER), row(LEAD, "idle"), row(SECOND, "idle"))
+        session = monitor(client, command=("idle", "--delay", "0", "--max-running", "2", "--no-quota-switch", "note"))
+        session.seed_from_latest(dir_fd)
+        session.refresh()
+        assert session.in_flight() == 2
+        # After 45s (total 65s since m-explicit), m-explicit settled idle releases, m-legacy stays reserved.
+        session.clock.now += 45
+        session.refresh()
+        assert session.in_flight() == 1
+
+        # Fleet resume preserves sent_at and conservative legacy reservation per server.
+        tell.write_report(tmp_path, dir_fd, {
+            "mode": "idle", "scope": "fleet", "caller": CALLER, "written_at": now - 5,
+            "message_sha256": tell.message_digest("note"),
+            "deliveries": [
+                {"server_id": "local-daemon", "target": LEAD, "covered": [LEAD], "message_id": "f-1",
+                 "status": "queued", "sent_at": now - 10},
+                {"server_id": "local-daemon", "target": SECOND, "covered": [SECOND], "message_id": "f-legacy",
+                 "status": "queued"},
+            ],
+        })
+        fleet_res = tell.load_resume_deliveries(
+            dir_fd, mode="idle", message_sha256=tell.message_digest("note"), fleet=True, now=now,
+        )
+        assert [d.message_id for d in fleet_res["local-daemon"]] == ["f-1", "f-legacy"]
+        assert fleet_res["local-daemon"][0].sent_at == now - 10
+        assert fleet_res["local-daemon"][1].sent_at == now
+    finally:
+        os.close(dir_fd)
+
+
+def test_resume_restores_ambiguous_remote_send_and_does_not_double_send(tmp_path, monkeypatch):
+    import os
+    now = 1_798_300_000.0
+    monkeypatch.setattr(tell.time, "time", lambda: now)
+    dir_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        tell.write_report(tmp_path, dir_fd, {
+            "mode": "idle", "scope": "fleet", "caller": CALLER, "written_at": now - 5,
+            "message_sha256": tell.message_digest("note"),
+            "deliveries": [
+                {"server_id": "remote-daemon", "target": REMOTE, "covered": [REMOTE],
+                 "message_id": "ambig-1", "status": "send outcome unknown (unconfirmed response)",
+                 "sent_at": now - 15},
+            ],
+        })
+        sends = []
+        monkeypatch.setattr(tell, "queue_message", lambda *a: sends.append(a) or "queued")
+        client = Daemon(row(CALLER), row(REMOTE, "idle", serverId="remote-daemon"))
+        monkeypatch.setattr(client, "verify_server", lambda: None, raising=False)
+        session = tell.Monitor(
+            tell.parse_args(["idle", "--delay", "0", "--no-quota-switch", "--resume", "note"]),
+            client, CALLER, clock=Clock(), sleep=Clock().sleep, server="remote-daemon",
+        )
+        resumed = tell.load_resume_deliveries(
+            dir_fd, mode="idle", message_sha256=tell.message_digest("note"), fleet=True, now=now,
+        )
+        session.seed_deliveries(resumed["remote-daemon"], now=now)
+        session.refresh()
+        session.deliver()
+        assert sends == []
+        assert REMOTE in session.pending()
+        assert session.deliveries[0].message_id == "ambig-1"
+        # Transition to acknowledged when the original ACK appears.
+        client.timeline[REMOTE] = [{
+            "type": "assistant_message",
+            "text": f"done\nack {CALLER} ambig-1",
+        }]
+        session.deliver()
+        assert session.deliveries[0].status == "acknowledged"
+        assert REMOTE not in session.pending()
+    finally:
+        os.close(dir_fd)
+
+
+@pytest.mark.parametrize("ws_update", [
+    {"archivedAt": "2026-12-26T12:00:00Z"},
+    {"archivingAt": "2026-12-26T12:00:00Z"},
+    {"archived": True},
+    None,
+])
+def test_include_collected_rechecks_workspace_before_quota_and_send(monkeypatch, ws_update):
+    client = Daemon(row(CALLER), row(LEAD, "closed", workspaceId=WORKSPACE))
+    sends = []
+    quota_calls = []
+    monkeypatch.setattr(tell, "queue_message", lambda *a: sends.append(a) or "queued")
+    session = monitor(client, command=("idle", "--delay", "0", "--include-collected", "/loose"))
+    monkeypatch.setattr(session, "quota_prepare", lambda *a, **kw: quota_calls.append(a) or (True, None))
+    session.refresh()
+    # Workspace archives or disappears after refresh() and before deliver().
+    if ws_update is None:
+        monkeypatch.setattr(client, "list_workspaces", lambda *, include_background: [])
+    else:
+        monkeypatch.setattr(
+            client, "list_workspaces",
+            lambda *, include_background: [{"workspaceId": WORKSPACE, "serverId": "local-daemon", **ws_update}],
+        )
+    session.deliver()
+    assert quota_calls == []
+    assert sends == []
+    assert LEAD in session.skipped
+
+
+@pytest.mark.parametrize(("status", "found", "raw_row", "cli_exc", "expected"), [
+    ("idle", True, {"id": REMOTE, "serverId": "remote-daemon", "status": "idle", "archivedAt": None, "labels": {}},
+     "legacy", "pass"),
+    ("closed", True, {"id": REMOTE, "serverId": "remote-daemon", "status": "closed", "archivedAt": None, "labels": {}},
+     "legacy", "pass"),
+    ("idle", False, None, "legacy", "refuse"),
+    ("idle", True, {"id": REMOTE, "serverId": "remote-daemon", "status": "idle",
+                    "archivedAt": "2026-12-26T00:00:00Z", "labels": {}}, "legacy", "refuse"),
+    ("idle", True, {"id": REMOTE, "serverId": "remote-daemon", "status": "idle", "labels": {}}, "legacy", "refuse"),
+    ("idle", True, {"id": REMOTE, "serverId": "remote-daemon", "status": "idle",
+                    "archivedAt": None, "archived": True, "labels": {}}, "legacy", "refuse"),
+    ("idle", True, {"id": REMOTE, "serverId": "remote-daemon", "status": "idle", "archivedAt": None},
+     "legacy", "refuse"),
+    ("idle", True, {"id": "00000000-0000-4000-8000-000000009999", "serverId": "remote-daemon",
+                    "status": "idle", "archivedAt": None, "labels": {}}, "legacy", "refuse"),
+    ("idle", True, {"id": REMOTE, "serverId": "other-daemon", "status": "idle", "archivedAt": None, "labels": {}},
+     "legacy", "refuse"),
+    ("idle", True, {"id": REMOTE, "serverId": "remote-daemon", "status": "idle", "archivedAt": None, "labels": {}},
+     "oserror", "refuse"),
+])
+def test_registered_server_guard_routed_record_fails_closed(monkeypatch, status, found, raw_row, cli_exc, expected):
     guard = tell.ade_send_guard
     import ade_paseo_fleet
+
+    fleet_calls = []
 
     class Fleet:
         def __init__(self, client):
@@ -3435,20 +3654,23 @@ def test_registered_server_guard_reads_over_the_route_when_the_cli_has_no_server
         def __exit__(self, *exc):
             return False
 
-        def inspect(self, ident, server):
+        def get(self, ident, server):
+            fleet_calls.append((ident, server))
             assert server == "remote-daemon"
             if not found:
                 raise LookupError(ident)
-            return {"Id": ident, "Archived": False, "Status": status, "Labels": {}, "ServerId": server}
+            return raw_row
 
-    def no_server_option(*_args):
-        raise guard._LegacyPaseo
+    def fail_cli(*_args):
+        raise guard._LegacyPaseo if cli_exc == "legacy" else OSError("auth failed")
 
-    monkeypatch.setattr(guard, "_registered_inspect", no_server_option)
+    monkeypatch.setattr(guard, "_registered_inspect", fail_cli)
     monkeypatch.setattr(guard.paseo_client, "PaseoClient", lambda **kw: None)
     monkeypatch.setattr(ade_paseo_fleet, "Fleet", Fleet)
     monkeypatch.setattr(guard, "_resolve_host_and_server", lambda *a, **kw: ("remote", "remote-daemon"))
     decision = guard._guard_remote(
         REMOTE, remote_host=None, remote_server="remote-daemon", paseo="paseo", env={}, allow=False,
         sender=CALLER, log_path=None, source="tell-all-local", fleet_leads=[])
-    assert (decision.action, decision.target) == (guard.PASS if found else guard.REFUSE, REMOTE)
+    assert (decision.action, decision.target) == (guard.PASS if expected == "pass" else guard.REFUSE, REMOTE)
+    if cli_exc == "oserror":
+        assert fleet_calls == []
