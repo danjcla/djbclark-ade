@@ -1789,21 +1789,18 @@ def _read_state_from_dirfd(
     return None, None
 
 
-def _read_journal_from_dirfd(
-    dirfd: int,
+def _classify_journal_data(
+    raw: Any,
     *,
     job: str,
     window_key: str,
     command_digest: str,
     now_ts: float,
     valid_non_excluded_hosts: set[str],
-) -> tuple[str | None, dict[str, Any] | None]:
-    """Read per-attempt unresolved journal; existing corrupt/unreadable journal fails closed."""
-    jname = _journal_filename(window_key)
-    if not _file_exists_in_dirfd(dirfd, jname):
-        return None, None
-    raw = _load_json_from_dirfd(dirfd, jname, max_bytes=MAX_MARKER_BYTES)
-    corrupt = ("corrupt_journal", {"reason_code": "corrupt_journal_file"})
+    queried_peer_host: str | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Shared fail-closed journal validator used by BOTH local dirfd reads and remote peer reader."""
+    corrupt = ("corrupt_journal", {"reason_code": "corrupt_journal_file", "source_host": queried_peer_host})
     if not isinstance(raw, dict):
         return corrupt
     if not _is_strict_int(raw.get("schema_version")) or raw.get("schema_version") != SCHEMA_VERSION:
@@ -1814,7 +1811,11 @@ def _read_journal_from_dirfd(
     if not _is_valid_digest(cd):
         return corrupt
     if cd != command_digest:
-        return "config_conflict", {"expected_digest": command_digest, "found_digest": cd, "source_host": None}
+        return "config_conflict", {
+            "expected_digest": command_digest,
+            "found_digest": cd,
+            "source_host": queried_peer_host,
+        }
 
     raw_map = raw.get("unresolved")
     if not isinstance(raw_map, dict) or not raw_map or len(raw_map) > MAX_JOURNAL_ENTRIES:
@@ -1848,6 +1849,31 @@ def _read_journal_from_dirfd(
         "command_digest": command_digest,
         "unresolved": clean_map,
     }
+
+
+def _read_journal_from_dirfd(
+    dirfd: int,
+    *,
+    job: str,
+    window_key: str,
+    command_digest: str,
+    now_ts: float,
+    valid_non_excluded_hosts: set[str],
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Read per-attempt unresolved journal; existing corrupt/unreadable journal fails closed."""
+    jname = _journal_filename(window_key)
+    if not _file_exists_in_dirfd(dirfd, jname):
+        return None, None
+    raw = _load_json_from_dirfd(dirfd, jname, max_bytes=MAX_MARKER_BYTES)
+    return _classify_journal_data(
+        raw,
+        job=job,
+        window_key=window_key,
+        command_digest=command_digest,
+        now_ts=now_ts,
+        valid_non_excluded_hosts=valid_non_excluded_hosts,
+        queried_peer_host=None,
+    )
 
 
 def _journal_add_attempt(
@@ -2524,6 +2550,47 @@ _REMOTE_STATE_CLASSIFIER = (
     "                elif raw_allow_legacy:\n"
     "                    return 'already_succeeded', {'schema_version': 1, 'state': 'succeeded', 'job': cfg['job'], 'window_key': cfg['window_key'], 'legacy_v1': True, 'executor_host': lh, 'host': lh, 'exit_code': lec}\n"
     "    return None, None\n"
+    "def classify_journal(dfd, now, cfg, valid_hosts):\n"
+    "    max_b = cfg.get('max_marker_bytes') or cfg.get('max_bytes')\n"
+    "    jname = cfg.get('journal_name') or (cfg['window_key'] + '.journal.json')\n"
+    "    max_j = cfg.get('max_journal_entries') or MAX_UNRESOLVED\n"
+    "    if not file_exists_dfd(dfd, jname):\n"
+    "        return None, None\n"
+    "    jobj = read_json(dfd, jname, max_b)\n"
+    "    corrupt = ('corrupt_journal', {'reason_code': 'corrupt_journal_file'})\n"
+    "    if not isinstance(jobj, dict) or type(jobj.get('schema_version')) is not int or jobj.get('schema_version') != 1:\n"
+    "        return corrupt\n"
+    "    if jobj.get('job') != cfg['job'] or jobj.get('window_key') != cfg['window_key']:\n"
+    "        return corrupt\n"
+    "    cd = jobj.get('command_digest')\n"
+    "    if not isinstance(cd, str) or not DIGEST_RE.fullmatch(cd):\n"
+    "        return corrupt\n"
+    "    if cd != cfg['command_digest']:\n"
+    "        return 'config_conflict', {'expected_digest': cfg['command_digest'], 'found_digest': cd}\n"
+    "    rmap = jobj.get('unresolved')\n"
+    "    if not isinstance(rmap, dict) or not rmap or len(rmap) > max_j:\n"
+    "        return corrupt\n"
+    "    entries = []\n"
+    "    for ak, ent in rmap.items():\n"
+    "        if not isinstance(ak, str) or not ATTEMPT_RE.fullmatch(ak) or not isinstance(ent, dict):\n"
+    "            return corrupt\n"
+    "        if ent.get('attempt_id') != ak:\n"
+    "            return corrupt\n"
+    "        th = ent.get('target_host')\n"
+    "        se = valid_ep(ent.get('started_epoch'))\n"
+    "        if not isinstance(th, str) or th not in valid_hosts or se is None or se > now + MAX_SKEW:\n"
+    "            return corrupt\n"
+    "        ih = ent.get('initiator_host')\n"
+    "        item = {'attempt_id': ak, 'executor_host': th, 'started_epoch': se, 'started_at': ent['started_at'] if isinstance(ent.get('started_at'), str) else utc_iso_c(se), 'reason_code': 'unresolved_dispatch_journal'}\n"
+    "        if isinstance(ih, str) and HOST_RE_C.fullmatch(ih):\n"
+    "            item['initiator_host'] = ih\n"
+    "        entries.append(item)\n"
+    "    cur_aid = cfg.get('attempt_id')\n"
+    "    rem = [e for e in entries if e['attempt_id'] != cur_aid]\n"
+    "    if not rem:\n"
+    "        return None, None\n"
+    "    rem.sort(key=lambda e: (e['started_epoch'], e['attempt_id']))\n"
+    "    return 'dispatched', make_amb_state(cfg, rem, now)\n"
 )
 
 
@@ -2535,6 +2602,7 @@ def _build_remote_reader_script(remote_state_dir: str, job: str, window_key: str
             "window_key": window_key,
             "state_name": _state_filename(window_key),
             "legacy_done_name": _legacy_done_filename(window_key),
+            "journal_name": _journal_filename(window_key),
             "is_daily": _is_daily_window(window_key),
             "max_bytes": MAX_MARKER_BYTES,
         },
@@ -2548,16 +2616,18 @@ def _build_remote_reader_script(remote_state_dir: str, job: str, window_key: str
         + "try:\n"
         "    dfd = open_job_dir(cfg['state_dir'], cfg['job'], create=False)\n"
         "except FileNotFoundError:\n"
-        "    print(json.dumps({'status': 'absent', 'state_exists': False, 'state': None, 'legacy_done': None}))\n"
+        "    print(json.dumps({'status': 'absent', 'state_exists': False, 'state': None, 'legacy_done': None, 'journal_exists': False, 'journal': None}))\n"
         "    sys.exit(0)\n"
         "except (PermissionError, OSError):\n"
-        "    print(json.dumps({'status': 'inaccessible', 'state_exists': False, 'state': None, 'legacy_done': None}))\n"
+        "    print(json.dumps({'status': 'inaccessible', 'state_exists': False, 'state': None, 'legacy_done': None, 'journal_exists': False, 'journal': None}))\n"
         "    sys.exit(0)\n"
         "try:\n"
         "    exists = file_exists_dfd(dfd, cfg['state_name'])\n"
         "    st_obj = read_json(dfd, cfg['state_name'], cfg['max_bytes']) if exists else None\n"
         "    leg_obj = None if (exists or not cfg['is_daily']) else read_json(dfd, cfg['legacy_done_name'], cfg['max_bytes'])\n"
-        "    print(json.dumps({'status': 'ok', 'state_exists': exists, 'state': st_obj, 'legacy_done': leg_obj}))\n"
+        "    jexists = file_exists_dfd(dfd, cfg['journal_name'])\n"
+        "    j_obj = read_json(dfd, cfg['journal_name'], cfg['max_bytes']) if jexists else None\n"
+        "    print(json.dumps({'status': 'ok', 'state_exists': exists, 'state': st_obj, 'legacy_done': leg_obj, 'journal_exists': jexists, 'journal': j_obj}))\n"
         "finally:\n"
         "    os.close(dfd)\n"
     )
@@ -2612,7 +2682,7 @@ def check_peer_state(
         if proc["rc"] != 0 or proc["timed_out"]:
             continue
         raw_out = proc["stdout_bytes"]
-        if len(raw_out) > MAX_MARKER_BYTES + 4096:
+        if len(raw_out) > 2 * MAX_MARKER_BYTES + 8192:
             continue
         try:
             payload = json.loads(raw_out.decode("utf-8"))
@@ -2623,6 +2693,8 @@ def check_peer_state(
 
         kind: str | None = None
         rec: dict[str, Any] | None = None
+        jkind: str | None = None
+        jrec: dict[str, Any] | None = None
         reader_status = payload.get("status")
         if reader_status == "inaccessible" or (reader_status is not None and reader_status not in ("ok", "absent")):
             kind, rec = "corrupt_state", {"reason_code": "peer_state_inaccessible", "source_host": h}
@@ -2651,22 +2723,86 @@ def check_peer_state(
                     queried_peer_host=h,
                 )
 
+            journal_exists = payload.get("journal_exists") is True or payload.get("journal") is not None
+            if journal_exists:
+                if payload.get("journal") is None:
+                    jkind, jrec = "corrupt_journal", {"reason_code": "corrupt_journal_file", "source_host": h}
+                else:
+                    jkind, jrec = _classify_journal_data(
+                        payload["journal"],
+                        job=job,
+                        window_key=window_key,
+                        command_digest=command_digest,
+                        now_ts=now_ts,
+                        valid_non_excluded_hosts=valid_non_excluded_hosts,
+                        queried_peer_host=h,
+                    )
+
+        if jkind == "config_conflict" and jrec is not None and conflict_rec is None:
+            conflict_rec = jrec
+        elif jkind == "corrupt_journal" and jrec is not None and corrupt_rec is None:
+            corrupt_rec = jrec
+
         if kind == "config_conflict" and rec is not None and conflict_rec is None:
             conflict_rec = rec
         elif kind == "corrupt_state" and rec is not None and corrupt_rec is None:
             corrupt_rec = rec
-        elif kind == "succeeded" and rec is not None:
-            if rec.get("legacy_v1") is True:
-                if allow_legacy and legacy_succeeded_rec is None:
-                    legacy_succeeded_rec = rec
-            elif verified_succeeded_rec is None:
-                verified_succeeded_rec = rec
-        elif kind == "ambiguous" and rec is not None:
-            any_peer_ambiguous = True
-            if not allow_overlap_on_ambiguous and ambiguous_rec is None:
-                ambiguous_rec = rec
-        elif kind == "running" and rec is not None and running_rec is None:
-            running_rec = rec
+
+        if jkind == "dispatched" and jrec is not None:
+            if kind == "succeeded" and rec is not None and rec.get("legacy_v1") is not True:
+                if verified_succeeded_rec is None:
+                    verified_succeeded_rec = rec
+            else:
+                any_peer_ambiguous = True
+                if kind == "running" and rec is not None:
+                    if running_rec is None:
+                        running_rec = rec
+                elif kind == "ambiguous" and rec is not None:
+                    if not allow_overlap_on_ambiguous and ambiguous_rec is None:
+                        ambiguous_rec = rec
+                elif kind is None or (kind == "succeeded" and rec is not None and rec.get("legacy_v1") is True):
+                    if not allow_overlap_on_ambiguous and ambiguous_rec is None:
+                        ordered_entries = sorted(
+                            jrec["unresolved"].values(),
+                            key=lambda e: (e["started_epoch"], e["attempt_id"]),
+                        )
+                        oldest = ordered_entries[0]
+                        u_entries = [
+                            {
+                                "attempt_id": e["attempt_id"],
+                                "executor_host": e["target_host"],
+                                "initiator_host": e.get("initiator_host") or h,
+                                "started_epoch": e["started_epoch"],
+                                "started_at": e["started_at"],
+                                "reason_code": "unresolved_dispatch_journal",
+                            }
+                            for e in ordered_entries
+                        ]
+                        ambiguous_rec = _make_ambiguous_state(
+                            attempt_id=oldest["attempt_id"],
+                            job=job,
+                            window_key=window_key,
+                            command_digest=command_digest,
+                            initiator_host=oldest.get("initiator_host") or h,
+                            executor_host=oldest["target_host"],
+                            started_ts=oldest["started_epoch"],
+                            reason_code="unresolved_dispatch_journal",
+                            replicated_from=h if oldest["target_host"] != h else None,
+                            unresolved_attempts=u_entries,
+                        )
+        else:
+            if kind == "succeeded" and rec is not None:
+                if rec.get("legacy_v1") is True:
+                    if allow_legacy and legacy_succeeded_rec is None:
+                        legacy_succeeded_rec = rec
+                elif verified_succeeded_rec is None:
+                    verified_succeeded_rec = rec
+            elif kind == "ambiguous" and rec is not None:
+                any_peer_ambiguous = True
+                if not allow_overlap_on_ambiguous and ambiguous_rec is None:
+                    ambiguous_rec = rec
+            elif kind == "running" and rec is not None and running_rec is None:
+                running_rec = rec
 
     if meta is not None:
         meta["any_peer_ambiguous"] = any_peer_ambiguous
@@ -3538,15 +3674,56 @@ def _build_remote_exec_wrapper_script(
         "    except OSError as exc:\n"
         "        if exc.errno in (errno.EACCES, errno.EAGAIN):\n"
         "            k, r = classify_existing(dfd, now, cfg, VALID_HOSTS)\n"
-        "            if k in ('already_succeeded', 'config_conflict', 'ambiguous_existing', 'corrupt_state'):\n"
-        "                emit({'status': k, 'state_record': r, 'reason_code': k})\n"
+        "            jk, jr = classify_journal(dfd, now, cfg, VALID_HOSTS)\n"
+        "            if jk == 'corrupt_journal':\n"
+        "                emit({'status': 'corrupt_state', 'state_record': jr, 'reason_code': 'corrupt_journal_file'})\n"
+        "            elif k == 'corrupt_state':\n"
+        "                rc_c = (r.get('reason_code') if isinstance(r, dict) else None) or 'corrupt_state_file'\n"
+        "                emit({'status': 'corrupt_state', 'state_record': r, 'reason_code': rc_c})\n"
+        "            elif k == 'config_conflict':\n"
+        "                emit({'status': 'config_conflict', 'state_record': r, 'reason_code': 'config_conflict'})\n"
+        "            elif jk == 'config_conflict':\n"
+        "                emit({'status': 'config_conflict', 'state_record': jr, 'reason_code': 'config_conflict'})\n"
+        "            elif k == 'already_succeeded':\n"
+        "                if jk == 'dispatched' and isinstance(r, dict) and r.get('legacy_v1') is True:\n"
+        "                    emit({'status': 'claimed_busy', 'state_record': jr, 'reason_code': 'claimed_busy'})\n"
+        "                else:\n"
+        "                    emit({'status': 'already_succeeded', 'state_record': r, 'reason_code': 'already_succeeded'})\n"
+        "            elif k == 'ambiguous_existing':\n"
+        "                emit({'status': 'ambiguous_existing', 'state_record': r, 'reason_code': 'ambiguous_existing'})\n"
         "            else:\n"
         "                emit({'status': 'claimed_busy', 'state_record': r, 'reason_code': 'claimed_busy'})\n"
         "            sys.exit(0)\n"
         "        raise\n"
         "    k, r = classify_existing(dfd, now, cfg, VALID_HOSTS)\n"
+        "    jk, jr = classify_journal(dfd, now, cfg, VALID_HOSTS)\n"
+        "    if jk == 'corrupt_journal':\n"
+        "        emit({'status': 'corrupt_state', 'state_record': jr, 'reason_code': 'corrupt_journal_file'}); sys.exit(0)\n"
+        "    if k == 'corrupt_state':\n"
+        "        rc_c = (r.get('reason_code') if isinstance(r, dict) else None) or 'corrupt_state_file'\n"
+        "        emit({'status': 'corrupt_state', 'state_record': r, 'reason_code': rc_c}); sys.exit(0)\n"
+        "    if k == 'config_conflict':\n"
+        "        emit({'status': 'config_conflict', 'state_record': r, 'reason_code': 'config_conflict'}); sys.exit(0)\n"
+        "    if jk == 'config_conflict':\n"
+        "        emit({'status': 'config_conflict', 'state_record': jr, 'reason_code': 'config_conflict'}); sys.exit(0)\n"
         "    prior_unresolved = []\n"
-        "    if k == 'ambiguous_existing' and cfg['allow_overlap_on_ambiguous']:\n"
+        "    if jk == 'dispatched':\n"
+        "        if k == 'already_succeeded' and isinstance(r, dict) and r.get('legacy_v1') is not True:\n"
+        "            emit({'status': 'already_succeeded', 'state_record': r, 'reason_code': 'already_succeeded'}); sys.exit(0)\n"
+        "        if k == 'claimed_busy':\n"
+        "            emit({'status': 'claimed_busy', 'state_record': r, 'reason_code': 'claimed_busy'}); sys.exit(0)\n"
+        "        if k == 'ambiguous_existing':\n"
+        "            if cfg['allow_overlap_on_ambiguous']:\n"
+        "                prior_unresolved = list(r.get('unresolved_attempts') or [])\n"
+        "                if len(prior_unresolved) >= MAX_UNRESOLVED:\n"
+        "                    emit({'status': 'target_unresolved_full', 'reason_code': 'target_unresolved_full'}); sys.exit(0)\n"
+        "            else:\n"
+        "                emit({'status': 'ambiguous_existing', 'state_record': r, 'reason_code': 'ambiguous_existing'}); sys.exit(0)\n"
+        "        else:\n"
+        "            # k is None or legacy_v1 already_succeeded: suppress legacy_v1; block unless allow_overlap_on_ambiguous\n"
+        "            if not cfg['allow_overlap_on_ambiguous']:\n"
+        "                emit({'status': 'ambiguous_existing', 'state_record': jr, 'reason_code': 'unresolved_dispatch_journal'}); sys.exit(0)\n"
+        "    elif k == 'ambiguous_existing' and cfg['allow_overlap_on_ambiguous']:\n"
         "        prior_unresolved = list(r.get('unresolved_attempts') or [])\n"
         "        if len(prior_unresolved) >= MAX_UNRESOLVED:\n"
         "            emit({'status': 'target_unresolved_full', 'reason_code': 'target_unresolved_full'}); sys.exit(0)\n"
@@ -4173,6 +4350,8 @@ def execute_on_host(
         "max_marker_bytes": MAX_MARKER_BYTES,
         "state_name": _state_filename(window_key),
         "legacy_done_name": _legacy_done_filename(window_key),
+        "journal_name": _journal_filename(window_key),
+        "max_journal_entries": MAX_JOURNAL_ENTRIES,
         "lock_name": _exec_lock_filename(window_key),
     }
     wrapper_script = _build_remote_exec_wrapper_script(wrapper_cfg)
@@ -4288,12 +4467,20 @@ def execute_on_host(
                 "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
             }
         if wstatus in ("config_conflict", "corrupt_state"):
+            sr_w = sentinel.get("state_record")
+            if wstatus == "corrupt_state":
+                raw_rc = sentinel.get("reason_code")
+                if not (isinstance(raw_rc, str) and raw_rc in VALID_REASON_CODES):
+                    raw_rc = sr_w.get("reason_code") if isinstance(sr_w, dict) else None
+                rc_str = _validate_reason_code(raw_rc, fallback="corrupt_state_file")
+            else:
+                rc_str = "config_conflict"
             return {
                 "host": host, "attempt_id": attempt_id, "ok": False,
-                "short_circuit": wstatus, "state_record": sentinel.get("state_record"),
+                "short_circuit": wstatus, "state_record": sr_w,
                 "ambiguous": wstatus == "corrupt_state", "rc": None,
-                "reason_code": "corrupt_state_file" if wstatus == "corrupt_state" else "config_conflict",
-                "reason": "corrupt_state_file" if wstatus == "corrupt_state" else "config_conflict",
+                "reason_code": rc_str,
+                "reason": rc_str,
                 "started_at": started, "started_epoch": started_ts, "finished_at": _utc_now_iso(),
                 "timed_out": False, "terminated": True, "stdout": "", "stderr": "",
             }
@@ -4406,7 +4593,13 @@ def _emit(result: dict[str, Any], as_json: bool) -> None:
         job = result.get("job")
         wkey = result.get("window_key")
         host = result.get("host") or result.get("executor_host") or "-"
-        print(f"ade-fleet-schedule-run: job={job} window={wkey} status={status} host={host}")
+        reason = result.get("reason_code")
+        if not (isinstance(reason, str) and reason):
+            sr = result.get("state_record")
+            if isinstance(sr, dict) and isinstance(sr.get("reason_code"), str) and sr["reason_code"]:
+                reason = sr["reason_code"]
+        reason_suffix = f" reason={reason}" if (isinstance(reason, str) and reason) else ""
+        print(f"ade-fleet-schedule-run: job={job} window={wkey} status={status} host={host}{reason_suffix}")
         for att in result.get("attempts") or []:
             print(f"  attempt {att['host']}: {att.get('reason_code') or att.get('reason')} (rc={att.get('rc')})")
 
@@ -4808,11 +5001,15 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             if eff in ("corrupt_journal", "corrupt_state"):
-                return 1, {
+                rc_eff = eff_rec.get("reason_code") if isinstance(eff_rec, dict) else None
+                out_c: dict[str, Any] = {
                     "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
                     "command_digest": command_digest, "status": "ambiguous_fail_closed",
                     "state_record": eff_rec, "candidates": candidates, "skipped": skipped,
                 }
+                if isinstance(rc_eff, str) and rc_eff in VALID_REASON_CODES:
+                    out_c["reason_code"] = rc_eff
+                return 1, out_c
             if eff == "config_conflict" and eff_rec is not None:
                 return 2, {
                     "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
@@ -4917,11 +5114,15 @@ def main(argv: list[str] | None = None) -> int:
                         prec, was_unresolved=local_unresolved, clean_status="already_succeeded_peer",
                     )
             if pk == "corrupt_state":
-                return 1, {
+                rc_p = prec.get("reason_code") if isinstance(prec, dict) else None
+                out_p: dict[str, Any] = {
                     "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
                     "command_digest": command_digest, "status": "ambiguous_fail_closed",
                     "state_record": prec, "candidates": candidates, "skipped": skipped,
                 }
+                if isinstance(rc_p, str) and rc_p in VALID_REASON_CODES:
+                    out_p["reason_code"] = rc_p
+                return 1, out_p
             if pk == "running" and prec is not None:
                 return 4, {
                     "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
@@ -5082,12 +5283,18 @@ def main(argv: list[str] | None = None) -> int:
                         command_digest=command_digest, new_record=rec,
                         valid_non_excluded_hosts=valid_non_excluded,
                     )
-                _emit({
+                rc_sc_val = attempt.get("reason_code")
+                if not (isinstance(rc_sc_val, str) and rc_sc_val in VALID_REASON_CODES):
+                    rc_sc_val = rec.get("reason_code") if isinstance(rec, dict) else None
+                out_sc: dict[str, Any] = {
                     "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
                     "command_digest": command_digest, "status": "ambiguous_fail_closed",
                     "host": host, "state_record": rec,
                     "candidates": candidates, "skipped": skipped, "attempts": attempts,
-                }, args.json)
+                }
+                if isinstance(rc_sc_val, str) and rc_sc_val in VALID_REASON_CODES:
+                    out_sc["reason_code"] = rc_sc_val
+                _emit(out_sc, args.json)
                 return 1
             if sc == "claimed_busy":
                 _emit({

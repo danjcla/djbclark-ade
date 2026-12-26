@@ -2936,3 +2936,329 @@ def test_r10_cached_legacy_state_json_blocked_in_remote_wrapper_local_target_and
         os.close(fd2)
         if fd3 >= 0:
             os.close(fd3)
+
+
+# --- 17. Round 11 regressions (MEDIUM II.1 peer/wrapper journal, LOW II.2 reason preservation, monotonic rescan, ambiguous-over-legacy) ---
+
+
+def test_r11_peer_and_wrapper_journal_suppress_legacy_v1_and_surface_uncertainty(tmp_path: Path, monkeypatch, capsys):
+    """Remote peer reader & remote execution wrapper both inspect bounded journal on receipt host, suppressing legacy_v1 and surfacing uncertainty/corruption/conflict."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=False, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+    now = time.time()
+
+    b_root = tmp_path / "peer_b_r11"
+    b_root.mkdir(mode=0o700)
+    os.chmod(b_root, 0o700)
+
+    def seed_b(job: str, dig: str, *, state_obj: dict | None = None, done_obj: dict | None = None, journal_raw: str | dict | None = None) -> Path:
+        jdir = b_root / job
+        jdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(jdir, 0o700)
+        for fn in ("2026-12-26.state.json", "2026-12-26.done.json", "2026-12-26.journal.json"):
+            p = jdir / fn
+            if p.exists():
+                p.unlink()
+        if state_obj is not None:
+            p = jdir / "2026-12-26.state.json"
+            p.write_text(json.dumps(state_obj), encoding="utf-8")
+            os.chmod(p, 0o600)
+        if done_obj is not None:
+            p = jdir / "2026-12-26.done.json"
+            p.write_text(json.dumps(done_obj), encoding="utf-8")
+            os.chmod(p, 0o600)
+        if journal_raw is not None:
+            p = jdir / "2026-12-26.journal.json"
+            p.write_text(journal_raw if isinstance(journal_raw, str) else json.dumps(journal_raw), encoding="utf-8")
+            os.chmod(p, 0o600)
+        return jdir
+
+    def mk_journal(job: str, dig: str, aid: str = "att-peer-b-1") -> dict:
+        return {
+            "schema_version": 1, "job": job, "window_key": "2026-12-26", "command_digest": dig,
+            "unresolved": {
+                aid: {
+                    "attempt_id": aid, "target_host": "mac", "initiator_host": "vps-hub",
+                    "started_at": mod._utc_now_iso(now - 45), "started_epoch": now - 45,
+                },
+            },
+        }
+
+    # --- (a) Peer discovery using REAL generated _build_remote_reader_script against B's filesystem ---
+    def run_real_peer_discovery(job: str, *, extra_args: list[str] | None = None):
+        exec_calls: list[list[str]] = []
+
+        def fake_sub(argv, **kw):
+            if _is_reader_cmd(argv):
+                if "vps-hub" in argv:
+                    rscript = mod._build_remote_reader_script(str(b_root), job, "2026-12-26")
+                    p = subprocess.run([sys.executable, "-c", rscript], capture_output=True, timeout=10)
+                    return _bproc(p.returncode, p.stdout, p.stderr)
+                return _empty_reader()
+            if _is_writer_cmd(argv):
+                return _bproc(0, _make_bound_writer_ack(argv, "ok"))
+            exec_calls.append(argv)
+            return _bproc(0, b"fresh-mac-ok")
+
+        monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_sub)
+        rc = mod.main([
+            "--job", job, "--window-key", "2026-12-26", "--hosts", "mac",
+            *(extra_args or []),
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+        ])
+        return rc, json.loads(capsys.readouterr().out), exec_calls
+
+    for job_n, kw_seed in [
+        ("r11-p-done", lambda d: {"done_obj": {"schema_version": 1, "status": "succeeded", "job": "r11-p-done", "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0}}),
+        ("r11-p-state", lambda d: {"state_obj": {"schema_version": 1, "state": "succeeded", "job": "r11-p-state", "window_key": "2026-12-26", "legacy_v1": True, "executor_host": "vps-hub", "host": "vps-hub", "exit_code": 0}}),
+    ]:
+        dig = mod.compute_command_digest(mode="exec", job=job_n, raw_cmd=["true"], allow_exit={0})
+        seed_b(job_n, dig, journal_raw=mk_journal(job_n, dig), **kw_seed(dig))
+        # Default fails closed exit 1, zero launch, zero legacy cached locally
+        rc_def, out_def, calls_def = run_real_peer_discovery(job_n)
+        assert rc_def == 1 and calls_def == [] and out_def["status"] == "ambiguous_fail_closed"
+        assert out_def["state_record"]["reason_code"] == "unresolved_dispatch_journal"
+        # Clean local state file before override check (precheck published B's ambiguous record locally)
+        loc_st = state / job_n / "2026-12-26.state.json"
+        if loc_st.exists():
+            assert json.loads(loc_st.read_text(encoding="utf-8"))["state"] == "ambiguous"
+            loc_st.unlink()
+        # With --allow-overlap-on-ambiguous: suppresses legacy_v1 and executes fresh!
+        rc_ov, out_ov, calls_ov = run_real_peer_discovery(job_n, extra_args=["--allow-overlap-on-ambiguous"])
+        assert rc_ov == 0 and len(calls_ov) == 1
+        assert out_ov["status"] == "succeeded" and out_ov.get("legacy_v1") is not True and out_ov["command_digest"] == dig
+
+    # Peer B journal + digest-verified succeeded -> reconciles cleanly exit 0!
+    dig_v = mod.compute_command_digest(mode="exec", job="r11-p-ver", raw_cmd=["true"], allow_exit={0})
+    seed_b(
+        "r11-p-ver", dig_v,
+        state_obj={"schema_version": 1, "state": "succeeded", "job": "r11-p-ver", "window_key": "2026-12-26", "command_digest": dig_v, "executor_host": "vps-hub", "host": "vps-hub", "exit_code": 0, "attempt_id": "att-v"},
+        journal_raw=mk_journal("r11-p-ver", dig_v),
+    )
+    rc_v, out_v, calls_v = run_real_peer_discovery("r11-p-ver")
+    assert rc_v == 0 and calls_v == [] and out_v["status"] == "already_succeeded_peer"
+
+    # Peer B corrupt journal + daily legacy -> fails closed corrupt_journal_file exit 1!
+    dig_cj = mod.compute_command_digest(mode="exec", job="r11-p-corj", raw_cmd=["true"], allow_exit={0})
+    seed_b(
+        "r11-p-corj", dig_cj,
+        done_obj={"schema_version": 1, "status": "succeeded", "job": "r11-p-corj", "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0},
+        journal_raw="{corrupt",
+    )
+    rc_cj, out_cj, calls_cj = run_real_peer_discovery("r11-p-corj")
+    assert rc_cj == 1 and calls_cj == [] and out_cj["status"] == "ambiguous_fail_closed"
+    assert out_cj["reason_code"] == "corrupt_journal_file"
+
+    # Peer B mismatched-digest journal + daily legacy -> config_conflict exit 2!
+    dig_cf = mod.compute_command_digest(mode="exec", job="r11-p-conf", raw_cmd=["true"], allow_exit={0})
+    seed_b(
+        "r11-p-conf", dig_cf,
+        done_obj={"schema_version": 1, "status": "succeeded", "job": "r11-p-conf", "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0},
+        journal_raw=mk_journal("r11-p-conf", "9" * 64),
+    )
+    rc_cf, out_cf, calls_cf = run_real_peer_discovery("r11-p-conf")
+    assert rc_cf == 2 and calls_cf == [] and out_cf["status"] == "config_conflict"
+
+    # --- (b) Late REAL generated remote wrapper on B (peer discovery returns empty; wrapper sees B's journal + receipt) ---
+    def run_late_real_wrapper(job: str, cmd_argv: list[str], *, extra_args: list[str] | None = None):
+        def fake_late(argv, **kw):
+            if _is_reader_cmd(argv):
+                return _empty_reader()
+            if _is_writer_cmd(argv):
+                return _bproc(0, _make_bound_writer_ack(argv, "ok"))
+            cfg = _extract_embedded_cfg(argv)
+            cfg["state_dir"] = str(b_root)
+            p = subprocess.run([sys.executable, "-c", mod._build_remote_exec_wrapper_script(cfg)], capture_output=True, timeout=15)
+            return _bproc(p.returncode, p.stdout, p.stderr)
+
+        monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_late)
+        rc = mod.main([
+            "--job", job, "--window-key", "2026-12-26", "--hosts", "vps-hub", "--strict-order",
+            *(extra_args or []),
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--json", "--", *cmd_argv,
+        ])
+        return rc, json.loads(capsys.readouterr().out)
+
+    for job_w, kw_seed in [
+        ("r11-w-done", lambda: {"done_obj": {"schema_version": 1, "status": "succeeded", "job": "r11-w-done", "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0}}),
+        ("r11-w-state", lambda: {"state_obj": {"schema_version": 1, "state": "succeeded", "job": "r11-w-state", "window_key": "2026-12-26", "legacy_v1": True, "executor_host": "vps-hub", "host": "vps-hub", "exit_code": 0}}),
+    ]:
+        mk = tmp_path / f"{job_w}.ran"
+        cmd_w = [sys.executable, "-c", f"open({str(mk)!r}, 'w').write('ok')"]
+        dig_w = mod.compute_command_digest(mode="exec", job=job_w, raw_cmd=cmd_w, allow_exit={0})
+        b_jdir = seed_b(job_w, dig_w, journal_raw=mk_journal(job_w, dig_w, aid="att-b-other"), **kw_seed())
+        rc_w1, out_w1 = run_late_real_wrapper(job_w, cmd_w)
+        assert rc_w1 == 1 and not mk.exists() and out_w1["status"] == "ambiguous_fail_closed"
+        assert (b_jdir / "2026-12-26.journal.json").exists()
+        # With --allow-overlap-on-ambiguous: executes fresh on B, commits digest-verified succeeded, preserves B's journal!
+        rc_w2, out_w2 = run_late_real_wrapper(job_w, cmd_w, extra_args=["--allow-overlap-on-ambiguous"])
+        assert rc_w2 == 0 and mk.exists()
+        assert out_w2["status"] == "succeeded" and out_w2.get("legacy_v1") is not True and out_w2["command_digest"] == dig_w
+        assert (b_jdir / "2026-12-26.journal.json").exists()
+
+    # Late wrapper: corrupt journal -> corrupt_journal_file exit 1
+    dig_wc = mod.compute_command_digest(mode="exec", job="r11-w-corj", raw_cmd=["true"], allow_exit={0})
+    seed_b("r11-w-corj", dig_wc, done_obj={"schema_version": 1, "status": "succeeded", "job": "r11-w-corj", "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0}, journal_raw="not-json")
+    rc_wc, out_wc = run_late_real_wrapper("r11-w-corj", ["true"])
+    assert rc_wc == 1 and out_wc["status"] == "ambiguous_fail_closed" and out_wc["reason_code"] == "corrupt_journal_file"
+
+    # Late wrapper: mismatched-digest journal -> config_conflict exit 2
+    dig_wcf = mod.compute_command_digest(mode="exec", job="r11-w-conf", raw_cmd=["true"], allow_exit={0})
+    seed_b("r11-w-conf", dig_wcf, done_obj={"schema_version": 1, "status": "succeeded", "job": "r11-w-conf", "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0}, journal_raw=mk_journal("r11-w-conf", "8" * 64))
+    rc_wcf, out_wcf = run_late_real_wrapper("r11-w-conf", ["true"])
+    assert rc_wcf == 2 and out_wcf["status"] == "config_conflict"
+
+    # Late wrapper: journal + digest-verified succeeded -> already_succeeded_peer exit 0!
+    dig_wv = mod.compute_command_digest(mode="exec", job="r11-w-ver", raw_cmd=["true"], allow_exit={0})
+    seed_b(
+        "r11-w-ver", dig_wv,
+        state_obj={"schema_version": 1, "state": "succeeded", "job": "r11-w-ver", "window_key": "2026-12-26", "command_digest": dig_wv, "executor_host": "vps-hub", "host": "vps-hub", "exit_code": 0, "attempt_id": "att-wv"},
+        journal_raw=mk_journal("r11-w-ver", dig_wv),
+    )
+    rc_wv, out_wv = run_late_real_wrapper("r11-w-ver", ["true"])
+    assert rc_wv == 0 and out_wv["status"] == "already_succeeded_peer"
+
+    # Replica writer still preserves valid daily legacy .state.json separately even when .journal.json exists!
+    dig_rep = mod.compute_command_digest(mode="exec", job="r11-rep-sep", raw_cmd=["true"], allow_exit={0})
+    seed_b(
+        "r11-rep-sep", dig_rep,
+        state_obj={"schema_version": 1, "state": "succeeded", "job": "r11-rep-sep", "window_key": "2026-12-26", "legacy_v1": True, "executor_host": "vps-hub", "host": "vps-hub", "exit_code": 0},
+        journal_raw=mk_journal("r11-rep-sep", dig_rep),
+    )
+    rep_rec = mod._validate_and_sanitize_state_record({
+        "schema_version": 1, "state": "succeeded", "job": "r11-rep-sep", "window_key": "2026-12-26",
+        "command_digest": dig_rep, "executor_host": "mac", "exit_code": 0, "attempt_id": "att-rep-11",
+    })
+    assert rep_rec is not None
+    ws = mod._build_remote_writer_script(
+        str(b_root), "r11-rep-sep", "2026-12-26", dig_rep, "att-rep-11", {"mac", "vps-hub"},
+        mod._encode_bounded_state_json(rep_rec),
+    )
+    p_rw = subprocess.run([sys.executable, "-c", ws], capture_output=True, timeout=15)
+    ack_rw, _ = mod._parse_writer_ack(p_rw.stdout, expected_attempt_id="att-rep-11", expected_command_digest=dig_rep)
+    assert ack_rw == "already_succeeded"
+
+
+def test_r11_strict_policy_reason_preserved_and_rescan_disappearance_and_ambiguous_over_legacy(tmp_path: Path, monkeypatch, capsys):
+    """Allowlisted remote corrupt_state reasons surface in JSON & text output; allow_legacy stays False when peer ambiguity disappears; ambiguous supersedes legacy_v1 without clearing journal."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=True, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+    now = time.time()
+
+    # (a) JSON & normal text output preserve invalid_allow_legacy_config and corrupt_journal_file; unknown reason falls back to corrupt_state_file
+    for remote_rc, expected_rc in [
+        ("invalid_allow_legacy_config", "invalid_allow_legacy_config"),
+        ("corrupt_journal_file", "corrupt_journal_file"),
+        ("totally_unlisted_reason", "corrupt_state_file"),
+    ]:
+        def fake_corrupt(argv, _r=remote_rc, **kw):
+            if _is_reader_cmd(argv):
+                return _empty_reader()
+            cfg = _extract_embedded_cfg(argv)
+            return _bproc(0, _make_wrapper_sentinel({
+                "version": 1, "attempt_id": cfg["attempt_id"], "status": "corrupt_state",
+                "state_record": {"reason_code": _r}, "reason_code": _r,
+            }))
+
+        monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_corrupt)
+        # JSON mode
+        rc_j = mod.main([
+            "--job", f"rc-j-{remote_rc[:8]}", "--window-key", "2026-12-26", "--hosts", "vps-hub",
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+        ])
+        assert rc_j == 1
+        out_j = json.loads(capsys.readouterr().out)
+        assert out_j["reason_code"] == expected_rc
+
+        # Normal text mode
+        rc_t = mod.main([
+            "--job", f"rc-t-{remote_rc[:8]}", "--window-key", "2026-12-26", "--hosts", "vps-hub",
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--", "true",
+        ])
+        assert rc_t == 1
+        txt = capsys.readouterr().out
+        assert f"reason={expected_rc}" in txt
+
+    # (b) Monotonic allow_legacy=False when Peer A's ambiguity DISAPPEARS on Candidate 2's rescan while Peer B still holds legacy_v1!
+    dig_m = mod.compute_command_digest(mode="exec", job="r11-disappear", raw_cmd=["true"], allow_exit={0})
+    amb_bm = {
+        "schema_version": 1, "state": "ambiguous", "job": "r11-disappear", "window_key": "2026-12-26",
+        "command_digest": dig_m, "executor_host": "bigmac", "attempt_id": "att-bm-dis",
+        "started_epoch": now - 60.0, "reason_code": "timeout_paseo",
+    }
+    leg_vh = {
+        "schema_version": 1, "status": "succeeded", "job": "r11-disappear",
+        "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0,
+    }
+    bigmac_reads = {"n": 0}
+    cand2_runs: list[list[str]] = []
+
+    def fake_disappear(argv, **kw):
+        if _is_reader_cmd(argv):
+            if "bigmac" in argv:
+                bigmac_reads["n"] += 1
+                if bigmac_reads["n"] == 1:
+                    return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bm, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
+                # On Candidate 2's rescan, bigmac's ambiguity has disappeared!
+                return _empty_reader()
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": leg_vh, "journal_exists": False, "journal": None}).encode("utf-8"))
+        if _is_writer_cmd(argv):
+            return _bproc(0, _make_bound_writer_ack(argv, "ok"))
+        if "vps-hub" in argv:
+            return _bproc(255, b"", b"ssh: connect to host vps-hub port 22: Connection refused\n")
+        cand2_runs.append(argv)
+        return _bproc(0, b"mac-fresh-ok")
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_disappear)
+    rc_dis = mod.main([
+        "--job", "r11-disappear", "--window-key", "2026-12-26",
+        "--hosts", "vps-hub,mac", "--strict-order", "--allow-overlap-on-ambiguous",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc_dis == 0 and bigmac_reads["n"] >= 2 and len(cand2_runs) == 1
+    out_dis = json.loads(capsys.readouterr().out)
+    assert out_dis["status"] == "succeeded" and out_dis.get("legacy_v1") is not True and out_dis["command_digest"] == dig_m
+
+    # (c) Direct _publish_state_monotonic_locked() overwriting cached legacy_v1: true .state.json with matching-digest ambiguous, leaving .journal.json untouched!
+    dig_pub = mod.compute_command_digest(mode="exec", job="r11-amb-over-leg", raw_cmd=["true"], allow_exit={0})
+    pdir = state / "r11-amb-over-leg"
+    pdir.mkdir(parents=True, mode=0o700)
+    for anc in (state.parent.parent.parent, state.parent.parent, state.parent, state, pdir):
+        if anc.exists():
+            os.chmod(anc, 0o700)
+    (pdir / "2026-12-26.state.json").write_text(json.dumps({
+        "schema_version": 1, "state": "succeeded", "job": "r11-amb-over-leg", "window_key": "2026-12-26",
+        "legacy_v1": True, "executor_host": "mac", "host": "mac", "exit_code": 0,
+    }), encoding="utf-8")
+    os.chmod(pdir / "2026-12-26.state.json", 0o600)
+    jp_p = pdir / "2026-12-26.journal.json"
+    jp_p.write_text(json.dumps({
+        "schema_version": 1, "job": "r11-amb-over-leg", "window_key": "2026-12-26", "command_digest": dig_pub,
+        "unresolved": {"att-x": {"attempt_id": "att-x", "target_host": "vps-hub", "initiator_host": "mac", "started_at": mod._utc_now_iso(now - 20), "started_epoch": now - 20}},
+    }), encoding="utf-8")
+    os.chmod(jp_p, 0o600)
+
+    amb_new = mod._make_ambiguous_state(
+        attempt_id="att-x", job="r11-amb-over-leg", window_key="2026-12-26", command_digest=dig_pub,
+        initiator_host="mac", executor_host="vps-hub", started_ts=now - 15.0, reason_code="timeout_paseo",
+    )
+    dfd = os.open(pdir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        pub_out, pub_rec, _ = mod._publish_state_monotonic_locked(
+            dfd, job="r11-amb-over-leg", window_key="2026-12-26", command_digest=dig_pub,
+            new_record=amb_new, valid_non_excluded_hosts={"mac", "vps-hub"}, clear_journal=True,
+        )
+        assert pub_out == "ok" and pub_rec is not None and pub_rec["state"] == "ambiguous"
+        assert json.loads((pdir / "2026-12-26.state.json").read_text(encoding="utf-8"))["state"] == "ambiguous"
+        assert jp_p.exists()  # Journal MUST remain untouched when upgrading legacy_v1 -> ambiguous!
+    finally:
+        os.close(dfd)
