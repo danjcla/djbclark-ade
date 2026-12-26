@@ -900,6 +900,11 @@ def validate_ledger(data: Mapping[str, Any]) -> Dict[str, Any]:
                     validate_uuid(str(k), f"{name}.source_agent_settings key")
             if "owned_dest_transfer_id" in arts and arts["owned_dest_transfer_id"] is not None:
                 validate_transfer_id(str(arts["owned_dest_transfer_id"]))
+            if "owned_dest_sync_mode" in arts and arts["owned_dest_sync_mode"] is not None:
+                if arts["owned_dest_sync_mode"] not in ("local", "rsync"):
+                    raise TransferValidationError(
+                        f"ledger {name}.owned_dest_sync_mode must be 'local' or 'rsync', got {arts['owned_dest_sync_mode']!r}"
+                    )
             if "owned_dest_cwds" in arts and arts["owned_dest_cwds"] is not None:
                 if not isinstance(arts["owned_dest_cwds"], list) or not all(
                     isinstance(p, str) and p for p in arts["owned_dest_cwds"]
@@ -907,6 +912,18 @@ def validate_ledger(data: Mapping[str, Any]) -> Dict[str, Any]:
                     raise TransferValidationError(f"ledger {name}.owned_dest_cwds must be a list of paths")
                 for p in arts["owned_dest_cwds"]:
                     validate_abs_path(p, f"{name}.owned_dest_cwds entry")
+            if "owned_dest_dir_ids" in arts and arts["owned_dest_dir_ids"] is not None:
+                raw_dir_ids = arts["owned_dest_dir_ids"]
+                if not isinstance(raw_dir_ids, dict):
+                    raise TransferValidationError(f"ledger {name}.owned_dest_dir_ids must be a JSON object")
+                for p, ident in raw_dir_ids.items():
+                    if not isinstance(p, str) or not p:
+                        raise TransferValidationError(f"ledger {name}.owned_dest_dir_ids key must be a path")
+                    validate_abs_path(p, f"{name}.owned_dest_dir_ids key")
+                    if _parse_dest_dir_id(ident) is None:
+                        raise TransferValidationError(
+                            f"ledger {name}.owned_dest_dir_ids[{p!r}] must contain non-negative integer st_dev and st_ino"
+                        )
     return dict(data)
 
 
@@ -1852,6 +1869,50 @@ def find_unexpected_dest_entries(
     return sorted(unexpected)
 
 
+def _parse_dest_dir_id(raw: Any) -> Optional[Tuple[int, int]]:
+    """Return ``(st_dev, st_ino)`` if ``raw`` holds valid non-bool non-negative integer identity fields."""
+    if not isinstance(raw, Mapping):
+        return None
+    dev = raw.get("st_dev")
+    ino = raw.get("st_ino")
+    if isinstance(dev, bool) or not isinstance(dev, int) or dev < 0:
+        return None
+    if isinstance(ino, bool) or not isinstance(ino, int) or ino < 0:
+        return None
+    return (dev, ino)
+
+
+def _open_and_verify_owned_local_dest_fd(
+    dst: Path,
+    expected_dir_id: Tuple[int, int],
+    *,
+    label: str,
+) -> int:
+    """Open an existing local destination without following symlinks and verify its ``(st_dev, st_ino)``."""
+    fd, _ = _open_or_create_dir_fd_from_root(
+        dst,
+        create=False,
+        label=label,
+        exc_cls=TransferError,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise TransferError(f"{label} is not a directory: {dst}")
+        actual_dir_id = (int(st.st_dev), int(st.st_ino))
+        if actual_dir_id != expected_dir_id:
+            raise TransferError(
+                f"{label} directory identity mismatch for {dst}: "
+                f"expected (st_dev={expected_dir_id[0]}, st_ino={expected_dir_id[1]}), "
+                f"got (st_dev={actual_dir_id[0]}, st_ino={actual_dir_id[1]}); "
+                "refusing to prune or overwrite a replacement directory"
+            )
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def copy_safe_tree(
     src_root: Path,
     dest_root: Path,
@@ -1860,7 +1921,8 @@ def copy_safe_tree(
     dry_run: bool = False,
     allow_nonempty_dest: bool = False,
     prune_extra: bool = False,
-    claim_empty_dest: Optional[Callable[[Path], None]] = None,
+    claim_empty_dest: Optional[Callable[[Path, Tuple[int, int]], None]] = None,
+    expected_dest_dir_id: Optional[Tuple[int, int]] = None,
     git_bin: str = "git",
     allowed_abs_roots: Sequence[Path] = (),
     home: Optional[Path] = None,
@@ -1892,23 +1954,37 @@ def copy_safe_tree(
     dst_root_fd = -1
     pruned = 0
     try:
-        dst_root_fd, _ = _open_or_create_dir_fd_from_root(
-            dst,
-            mode=0o755,
-            create=True,
-            label="destination root",
-            exc_cls=TransferError,
-        )
-        if not allow_nonempty_dest:
-            entry_count = len(os.listdir(dst_root_fd))
-            if entry_count:
-                raise TransferError(
-                    f"destination root is non-empty ({entry_count} entries): {dst}; "
-                    "refusing to copy over stale files (pass --allow-nonempty-dest to override)"
-                )
-            if claim_empty_dest is not None:
-                claim_empty_dest(dst)
-        if prune_extra:
+        if not allow_nonempty_dest and expected_dest_dir_id is not None:
+            dst_root_fd = _open_and_verify_owned_local_dest_fd(
+                dst,
+                expected_dest_dir_id,
+                label="destination root",
+            )
+            can_prune = prune_extra
+        else:
+            dst_root_fd, _ = _open_or_create_dir_fd_from_root(
+                dst,
+                mode=0o755,
+                create=True,
+                label="destination root",
+                exc_cls=TransferError,
+            )
+            if not allow_nonempty_dest:
+                entry_count = len(os.listdir(dst_root_fd))
+                if entry_count:
+                    raise TransferError(
+                        f"destination root is non-empty ({entry_count} entries): {dst}; "
+                        "refusing to copy over stale files (pass --allow-nonempty-dest to override)"
+                    )
+                dst_st = os.fstat(dst_root_fd)
+                if not stat.S_ISDIR(dst_st.st_mode):
+                    raise TransferError(f"destination root is not a directory: {dst}")
+                if claim_empty_dest is not None:
+                    claim_empty_dest(dst, (int(dst_st.st_dev), int(dst_st.st_ino)))
+                can_prune = False
+            else:
+                can_prune = prune_extra
+        if can_prune:
             pruned = _prune_extra_dest_entries(
                 dst_root_fd,
                 dst,
@@ -2093,6 +2169,124 @@ def _ensure_within(target: Path, boundary: Path, label: str) -> None:
         raise TransferValidationError(f"{label} escapes target root {boundary}: {target}") from exc
 
 
+def _rewrite_dot_git_pointer_bytes(
+    raw_bytes: bytes,
+    mappings: Sequence[Tuple[str, str]],
+) -> Optional[Tuple[bytes, str, str]]:
+    """Deterministically rewrite a ``.git`` ``gitdir:`` pointer file payload if matched."""
+    raw = raw_bytes.decode("utf-8")
+    lines = raw.splitlines(keepends=True)
+    if not lines or not lines[0].startswith("gitdir:"):
+        return None
+    raw_target = lines[0][len("gitdir:"):].strip()
+    if not os.path.isabs(raw_target):
+        return None
+    if ".." in Path(raw_target).parts:
+        raise TransferValidationError(f"path traversal in .git gitdir pointer: {raw_target!r}")
+    replaced = _replace_prefix_mappings(raw_target, mappings)
+    if replaced is None or replaced == raw_target:
+        return None
+    ending = "\n" if lines[0].endswith("\n") else ""
+    new_text = f"gitdir: {replaced}{ending}" + "".join(lines[1:])
+    return new_text.encode("utf-8"), raw_target, replaced
+
+
+def _rewrite_worktree_pointer_bytes(
+    raw_bytes: bytes,
+    mappings: Sequence[Tuple[str, str]],
+) -> Optional[Tuple[bytes, str, str]]:
+    """Deterministically rewrite a ``.git/worktrees/*/gitdir|commondir`` payload if matched."""
+    raw = raw_bytes.decode("utf-8")
+    stripped = raw.strip()
+    if not os.path.isabs(stripped):
+        return None
+    if ".." in Path(stripped).parts:
+        raise TransferValidationError(f"path traversal in worktree pointer: {stripped!r}")
+    replaced = _replace_prefix_mappings(stripped, mappings)
+    if replaced is None or replaced == stripped:
+        return None
+    new_text = replaced + ("\n" if raw.endswith("\n") else "")
+    return new_text.encode("utf-8"), stripped, replaced
+
+
+def _rewrite_hook_shebang_bytes(
+    raw_bytes: bytes,
+    mappings: Sequence[Tuple[str, str]],
+) -> Optional[Tuple[bytes, str, str]]:
+    """Deterministically rewrite a bash or mapped-prefix hook shebang line if matched."""
+    if b"\x00" in raw_bytes or not raw_bytes.startswith(b"#!"):
+        return None
+    newline_idx = raw_bytes.find(b"\n")
+    first_bytes = raw_bytes if newline_idx == -1 else raw_bytes[:newline_idx]
+    rest_bytes = b"" if newline_idx == -1 else raw_bytes[newline_idx:]
+    try:
+        first_line = first_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    shebang_body = first_line[2:].strip()
+    tokens = shebang_body.split(None, 1)
+    if not tokens:
+        return None
+    interp = tokens[0]
+    trailing = (" " + tokens[1]) if len(tokens) > 1 else ""
+    new_first: Optional[str] = None
+    if interp in _BASH_SHEBANG_TARGETS:
+        new_first = f"#!/usr/bin/env bash{trailing}"
+    else:
+        replaced = _replace_prefix_mappings(interp, mappings)
+        if replaced is not None and replaced != interp:
+            new_first = f"#!{replaced}{trailing}"
+    if new_first is None or new_first == first_line:
+        return None
+    return new_first.encode("utf-8") + rest_bytes, first_line, new_first
+
+
+def _expected_rewritten_extra_file_bytes(
+    src_root: Path,
+    rel: str,
+    path_mappings: Sequence[Tuple[str, str]],
+) -> Optional[bytes]:
+    """Return expected rewritten bytes ONLY for exact rewrite-eligible nested metadata files."""
+    norm = SyncPolicy._norm_rel(rel)
+    parts = Path(norm).parts
+    if not norm or not parts or any(p in ("", ".", "..") for p in parts):
+        return None
+    if parts[-1] == ".git":
+        max_bytes = 1024 * 1024
+        rewriter: Callable[[bytes, Sequence[Tuple[str, str]]], Optional[Tuple[bytes, str, str]]] = _rewrite_dot_git_pointer_bytes
+    elif len(parts) >= 4 and parts[-4] == ".git" and parts[-3] == "worktrees" and parts[-1] in ("gitdir", "commondir"):
+        max_bytes = 1024 * 1024
+        rewriter = _rewrite_worktree_pointer_bytes
+    elif len(parts) >= 3 and parts[-3] == ".git" and parts[-2] == "hooks" and not parts[-1].endswith(".sample"):
+        max_bytes = 4 * 1024 * 1024
+        rewriter = _rewrite_hook_shebang_bytes
+    else:
+        return None
+
+    safe_root = Path(validate_abs_path(str(src_root), "src_root"))
+    root_fd, _ = _open_or_create_dir_fd_from_root(safe_root, create=False, label="src_root", exc_cls=TransferError)
+    try:
+        parent_fd = _open_subdir_fd_readonly(root_fd, parts[:-1], safe_root, exc_cls=TransferError)
+        try:
+            raw_bytes, _ = _read_regular_file_in_dir_fd(
+                parent_fd,
+                parts[-1],
+                max_bytes=max_bytes,
+                display=str(safe_root / norm),
+                exc_cls=TransferError,
+            )
+        finally:
+            os.close(parent_fd)
+    finally:
+        os.close(root_fd)
+
+    try:
+        rewritten = rewriter(raw_bytes, path_mappings)
+    except (UnicodeDecodeError, TransferValidationError):
+        return None
+    return rewritten[0] if rewritten is not None else None
+
+
 def rewrite_git_pointers(
     dest_root: Path,
     old_root: str,
@@ -2138,15 +2332,14 @@ def rewrite_git_pointers(
                                     raise TransferValidationError(f"path traversal in .git gitdir pointer: {dot_git}")
                             else:
                                 _ensure_within(current_dir / raw_target, root, ".git relative gitdir")
-                            replaced = _replace_prefix_mappings(raw_target, mappings)
-                            if replaced is not None and replaced != raw_target:
-                                ending = "\n" if lines[0].endswith("\n") else ""
-                                new_text = f"gitdir: {replaced}{ending}" + "".join(lines[1:])
+                            ptr_res = _rewrite_dot_git_pointer_bytes(raw_bytes, mappings)
+                            if ptr_res is not None:
+                                new_bytes, before, after = ptr_res
                                 if not dry_run:
                                     _atomic_write_bytes_in_dir_fd(
                                         cur_fd,
                                         ".git",
-                                        new_text.encode("utf-8"),
+                                        new_bytes,
                                         mode=mode,
                                         display=str(dot_git),
                                         refuse_existing_symlink=True,
@@ -2155,8 +2348,8 @@ def rewrite_git_pointers(
                                 rewritten.append({
                                     "file": str(dot_git),
                                     "kind": "dot_git",
-                                    "before": raw_target,
-                                    "after": replaced,
+                                    "before": before,
+                                    "after": after,
                                 })
                             else:
                                 unchanged += 1
@@ -2199,27 +2392,25 @@ def rewrite_git_pointers(
                                             if os.path.isabs(stripped):
                                                 if ".." in Path(stripped).parts:
                                                     raise TransferValidationError(f"path traversal in {ptr}: {stripped!r}")
-                                                replaced = _replace_prefix_mappings(stripped, mappings)
-                                                if replaced is not None and replaced != stripped:
-                                                    new_text = replaced + ("\n" if raw.endswith("\n") else "")
-                                                    if not dry_run:
-                                                        _atomic_write_bytes_in_dir_fd(
-                                                            entry_fd,
-                                                            fname,
-                                                            new_text.encode("utf-8"),
-                                                            mode=mode,
-                                                            display=str(ptr),
-                                                            refuse_existing_symlink=True,
-                                                            exc_cls=TransferValidationError,
-                                                        )
-                                                    rewritten.append({
-                                                        "file": str(ptr),
-                                                        "kind": f"worktree_{fname}",
-                                                        "before": stripped,
-                                                        "after": replaced,
-                                                    })
-                                                else:
-                                                    unchanged += 1
+                                            wt_res = _rewrite_worktree_pointer_bytes(raw_bytes, mappings)
+                                            if wt_res is not None:
+                                                new_bytes, before, after = wt_res
+                                                if not dry_run:
+                                                    _atomic_write_bytes_in_dir_fd(
+                                                        entry_fd,
+                                                        fname,
+                                                        new_bytes,
+                                                        mode=mode,
+                                                        display=str(ptr),
+                                                        refuse_existing_symlink=True,
+                                                        exc_cls=TransferValidationError,
+                                                    )
+                                                rewritten.append({
+                                                    "file": str(ptr),
+                                                    "kind": f"worktree_{fname}",
+                                                    "before": before,
+                                                    "after": after,
+                                                })
                                             else:
                                                 unchanged += 1
                                     finally:
@@ -2282,32 +2473,14 @@ def rewrite_hook_shebangs(
                         if b"\x00" in raw_bytes or not raw_bytes.startswith(b"#!"):
                             continue
                         scanned += 1
-                        newline_idx = raw_bytes.find(b"\n")
-                        first_bytes = raw_bytes if newline_idx == -1 else raw_bytes[:newline_idx]
-                        rest_bytes = b"" if newline_idx == -1 else raw_bytes[newline_idx:]
-                        try:
-                            first_line = first_bytes.decode("utf-8")
-                        except UnicodeDecodeError:
-                            continue
-                        shebang_body = first_line[2:].strip()
-                        tokens = shebang_body.split(None, 1)
-                        if not tokens:
-                            continue
-                        interp = tokens[0]
-                        trailing = (" " + tokens[1]) if len(tokens) > 1 else ""
-                        new_first: Optional[str] = None
-                        if interp in _BASH_SHEBANG_TARGETS:
-                            new_first = f"#!/usr/bin/env bash{trailing}"
-                        else:
-                            replaced = _replace_prefix_mappings(interp, mappings)
-                            if replaced is not None and replaced != interp:
-                                new_first = f"#!{replaced}{trailing}"
-                        if new_first is not None and new_first != first_line:
+                        hook_res = _rewrite_hook_shebang_bytes(raw_bytes, mappings)
+                        if hook_res is not None:
+                            new_bytes, before, after = hook_res
                             if not dry_run:
                                 _atomic_write_bytes_in_dir_fd(
                                     hooks_fd,
                                     hook.name,
-                                    new_first.encode("utf-8") + rest_bytes,
+                                    new_bytes,
                                     mode=mode,
                                     display=str(hook),
                                     refuse_existing_symlink=True,
@@ -2315,8 +2488,8 @@ def rewrite_hook_shebangs(
                                 )
                             rewritten.append({
                                 "file": str(hook),
-                                "before": first_line,
-                                "after": new_first,
+                                "before": before,
+                                "after": after,
                             })
                 finally:
                     os.close(hooks_fd)
@@ -4328,10 +4501,8 @@ class TransferController:
         self,
         workspace_mappings: Sequence[Mapping[str, str]],
         classified_by_label: Mapping[str, Mapping[str, Any]],
-        *,
-        after_rewrites: bool,
     ) -> Dict[str, Any]:
-        """Verify copied bytes before rewrites and rewritten symlinks after them."""
+        """Verify byte parity (accounting only for deterministic metadata rewrites) and rewritten symlinks."""
         path_mappings = _ordered_path_mappings(
             workspace_mappings,
             source_root=self.cfg.source_root,
@@ -4350,11 +4521,8 @@ class TransferController:
                 for rel in sorted(classified["included"])
                 if (not is_git or (not _is_git_metadata_path(rel) and rel not in tracked))
             ]
-            if after_rewrites:
-                symlinks = classified.get("included_symlinks") or {}
-                extra_rel_paths = [rel for rel in extra_rel_paths if rel in symlinks]
             checked_counts[label] = len(extra_rel_paths)
-            if after_rewrites and self.cfg.sync_mode == "local" and not self.cfg.allow_nonempty_dest:
+            if self.cfg.sync_mode == "local" and not self.cfg.allow_nonempty_dest:
                 unexpected_dest = find_unexpected_dest_entries(
                     dst_ws,
                     classified["included"],
@@ -4398,21 +4566,26 @@ class TransferController:
                 s_item = src_hashes.get(rel) or {}
                 d_item = dst_hashes.get(rel) or {}
                 if s_item.get("kind") == "file":
+                    rewritten_bytes = _expected_rewritten_extra_file_bytes(src_ws, rel, path_mappings)
+                    if rewritten_bytes is not None:
+                        exp_size = len(rewritten_bytes)
+                        exp_sha = _sha256_bytes(rewritten_bytes)
+                    else:
+                        exp_size = s_item.get("size")
+                        exp_sha = s_item.get("sha256")
                     if (
                         d_item.get("kind") != "file"
-                        or d_item.get("size") != s_item.get("size")
-                        or d_item.get("sha256") != s_item.get("sha256")
+                        or d_item.get("size") != exp_size
+                        or d_item.get("sha256") != exp_sha
                     ):
                         raise TransferError(
                             f"copied file content parity mismatch for {label}/{rel}: "
-                            f"source={s_item.get('size')}B/{str(s_item.get('sha256'))[:12]} vs "
+                            f"expected={exp_size}B/{str(exp_sha)[:12]} vs "
                             f"dest={d_item.get('kind')}/{d_item.get('size')}B/{str(d_item.get('sha256'))[:12]}"
                         )
                 elif s_item.get("kind") == "symlink":
                     src_target = str(s_item.get("target") or "")
-                    expected_target = None
-                    if after_rewrites and os.path.isabs(src_target):
-                        expected_target = _replace_prefix_mappings(src_target, path_mappings)
+                    expected_target = _replace_prefix_mappings(src_target, path_mappings) if os.path.isabs(src_target) else None
                     exp = expected_target if expected_target is not None else src_target
                     if d_item.get("kind") != "symlink" or d_item.get("target") != exp:
                         raise TransferError(
@@ -4514,18 +4687,31 @@ class TransferController:
         stage_entry = self.ledger["stages"]["sync_repo_worktrees"]
         prior_status = stage_entry.get("status")
         prior_artifacts = stage_entry.get("artifacts") if isinstance(stage_entry.get("artifacts"), dict) else {}
+        requires_local_dir_id = self.cfg.sync_mode == "local" or self.dest_transport.kind == "local"
+        prior_sync_mode = prior_artifacts.get("owned_dest_sync_mode")
         resumable_owned_cwds: set[str] = set()
+        resumable_owned_dir_ids: Dict[str, Tuple[int, int]] = {}
         if (
             not dry_run
             and prior_status in (STAGE_STATUS_FAILED, STAGE_STATUS_IN_PROGRESS)
             and prior_artifacts.get("owned_dest_transfer_id") == self.cfg.transfer_id
-            and prior_artifacts.get("owned_dest_sync_mode", "rsync") == self.cfg.sync_mode
+            and prior_sync_mode in ("local", "rsync")
+            and prior_sync_mode == self.cfg.sync_mode
         ):
             raw_owned = prior_artifacts.get("owned_dest_cwds")
+            raw_dir_ids = prior_artifacts.get("owned_dest_dir_ids")
             if isinstance(raw_owned, list):
                 for raw_p in raw_owned:
                     if isinstance(raw_p, str) and raw_p:
-                        resumable_owned_cwds.add(validate_abs_path(raw_p, "owned_dest_cwd"))
+                        norm_p = validate_abs_path(raw_p, "owned_dest_cwd")
+                        if requires_local_dir_id:
+                            if not isinstance(raw_dir_ids, dict):
+                                continue
+                            parsed_id = _parse_dest_dir_id(raw_dir_ids.get(norm_p))
+                            if parsed_id is None:
+                                continue
+                            resumable_owned_dir_ids[norm_p] = parsed_id
+                        resumable_owned_cwds.add(norm_p)
 
         # L7: Require every unowned destination_cwd to be absent or empty before copying/rsyncing (unless opted in).
         if not dry_run:
@@ -4533,6 +4719,16 @@ class TransferController:
                 workspace_mappings,
                 skip_paths=frozenset(resumable_owned_cwds),
             )
+            if not self.cfg.allow_nonempty_dest and requires_local_dir_id and resumable_owned_dir_ids:
+                for ws in workspace_mappings:
+                    expected_id = resumable_owned_dir_ids.get(ws["destination_cwd"])
+                    if expected_id is not None:
+                        fd = _open_and_verify_owned_local_dest_fd(
+                            Path(ws["destination_cwd"]),
+                            expected_id,
+                            label=f"destination workspace {ws['label']}",
+                        )
+                        os.close(fd)
 
         # MED #2(a): Compute source workspace fingerprints BEFORE copying so edits during copy fail closed!
         pre_copy_fingerprints: Dict[str, Dict[str, Any]] = {}
@@ -4548,26 +4744,40 @@ class TransferController:
                     ),
                 }
 
-        # Legacy local receipts claimed paths before the final emptiness check.
-        # Only the per-workspace claims below can authorize local resume pruning.
+        # Untyped legacy receipts and mismatched sync modes are never carried forward.
+        # Local destinations require per-workspace (st_dev, st_ino) claims captured after the empty check.
         owned_dest_cwds = set(resumable_owned_cwds)
+        owned_dest_dir_ids: Dict[str, Dict[str, int]] = {
+            p: {"st_dev": dev, "st_ino": ino}
+            for p, (dev, ino) in resumable_owned_dir_ids.items()
+        }
         in_prog_arts = dict(prior_artifacts)
+        for k in ("owned_dest_transfer_id", "owned_dest_sync_mode", "owned_dest_cwds", "owned_dest_dir_ids"):
+            in_prog_arts.pop(k, None)
 
         def _persist_dest_ownership() -> None:
-            in_prog_arts["owned_dest_transfer_id"] = self.cfg.transfer_id
-            in_prog_arts["owned_dest_sync_mode"] = self.cfg.sync_mode
-            in_prog_arts["owned_dest_cwds"] = sorted(owned_dest_cwds)
+            if owned_dest_cwds:
+                in_prog_arts["owned_dest_transfer_id"] = self.cfg.transfer_id
+                in_prog_arts["owned_dest_sync_mode"] = self.cfg.sync_mode
+                in_prog_arts["owned_dest_cwds"] = sorted(owned_dest_cwds)
+                if owned_dest_dir_ids:
+                    in_prog_arts["owned_dest_dir_ids"] = dict(sorted(owned_dest_dir_ids.items()))
+                else:
+                    in_prog_arts.pop("owned_dest_dir_ids", None)
+            else:
+                for k in ("owned_dest_transfer_id", "owned_dest_sync_mode", "owned_dest_cwds", "owned_dest_dir_ids"):
+                    in_prog_arts.pop(k, None)
             stage_entry["artifacts"] = in_prog_arts
             self._persist()
 
-        def _claim_local_dest(dst: Path) -> None:
-            owned_dest_cwds.add(str(dst))
+        def _claim_local_dest(dst: Path, dir_id: Tuple[int, int]) -> None:
+            dst_str = str(dst)
+            owned_dest_cwds.add(dst_str)
+            owned_dest_dir_ids[dst_str] = {"st_dev": int(dir_id[0]), "st_ino": int(dir_id[1])}
             _persist_dest_ownership()
 
         if not dry_run:
             stage_entry["status"] = STAGE_STATUS_IN_PROGRESS
-            if self.cfg.sync_mode == "rsync" and not self.cfg.allow_nonempty_dest:
-                owned_dest_cwds.update(ws["destination_cwd"] for ws in workspace_mappings)
             _persist_dest_ownership()
 
         def _record_ws_exclusions(ws: Mapping[str, str], classified: Mapping[str, Any]) -> None:
@@ -4590,6 +4800,20 @@ class TransferController:
             }
 
         if self.cfg.sync_mode == "rsync":
+            classified_list: List[Tuple[Mapping[str, str], Dict[str, Any]]] = []
+            for ws in workspace_mappings:
+                src_ws = Path(ws["source_cwd"])
+                classified = filter_sync_tree(
+                    src_ws,
+                    self.policy,
+                    git_bin=self.cfg.tools.git_bin,
+                    allowed_abs_roots=allowed_roots,
+                )
+                if classified["refused"]:
+                    reasons = "; ".join(f"{r['path']}: {r['reason']}" for r in classified["refused"][:5])
+                    raise TransferError(f"sync refused unsafe paths in {ws['label']}: {reasons}")
+                classified_list.append((ws, classified))
+
             if not dry_run and self.dest_transport.kind == "ssh":
                 mkdir_argv = ["mkdir", "-p", *(ws["destination_cwd"] for ws in workspace_mappings)]
                 mproc = self.dest_transport.run(
@@ -4601,18 +4825,9 @@ class TransferController:
                     err = _sanitize_error_snippet(mproc.stderr or mproc.stdout)
                     raise TransferError(f"failed to prepare destination directories (exit {mproc.returncode}): {err}")
 
-            for ws in workspace_mappings:
+            for ws, classified in classified_list:
                 src_ws = Path(ws["source_cwd"])
                 dst_ws = Path(ws["destination_cwd"])
-                classified = filter_sync_tree(
-                    src_ws,
-                    self.policy,
-                    git_bin=self.cfg.tools.git_bin,
-                    allowed_abs_roots=allowed_roots,
-                )
-                if classified["refused"]:
-                    reasons = "; ".join(f"{r['path']}: {r['reason']}" for r in classified["refused"][:5])
-                    raise TransferError(f"sync refused unsafe paths in {ws['label']}: {reasons}")
                 classified_by_label[ws["label"]] = classified
                 _record_ws_exclusions(ws, classified)
                 excluded_cache.extend(f"{ws['label']}/{p}" for p in classified["excluded_cache"])
@@ -4622,12 +4837,47 @@ class TransferController:
                 )
                 if self.dest_transport.kind == "local":
                     if not dry_run:
-                        fd, _ = _open_or_create_dir_fd_from_root(dst_ws, mode=0o755, create=True, label="destination workspace")
-                        os.close(fd)
+                        expected_id = (
+                            resumable_owned_dir_ids.get(ws["destination_cwd"])
+                            if not self.cfg.allow_nonempty_dest
+                            else None
+                        )
+                        if self.cfg.allow_nonempty_dest:
+                            fd, _ = _open_or_create_dir_fd_from_root(dst_ws, mode=0o755, create=True, label="destination workspace")
+                            os.close(fd)
+                        elif expected_id is not None:
+                            fd = _open_and_verify_owned_local_dest_fd(
+                                dst_ws,
+                                expected_id,
+                                label=f"destination workspace {ws['label']}",
+                            )
+                            os.close(fd)
+                        else:
+                            fd, _ = _open_or_create_dir_fd_from_root(dst_ws, mode=0o755, create=True, label="destination workspace")
+                            try:
+                                entry_count = len(os.listdir(fd))
+                                if entry_count:
+                                    raise TransferError(
+                                        f"destination workspace {ws['label']!r} ({dst_ws}) is non-empty "
+                                        f"({entry_count} entries); refusing to sync over stale files "
+                                        "(pass --allow-nonempty-dest to override)"
+                                    )
+                                dst_st = os.fstat(fd)
+                                if not stat.S_ISDIR(dst_st.st_mode):
+                                    raise TransferError(f"destination workspace {ws['label']!r} is not a directory: {dst_ws}")
+                                _claim_local_dest(dst_ws, (int(dst_st.st_dev), int(dst_st.st_ino)))
+                            finally:
+                                os.close(fd)
                     dest_spec = f"{str(dst_ws).rstrip('/')}/"
                 elif self.dest_transport.kind == "ssh":
+                    if not dry_run and not self.cfg.allow_nonempty_dest:
+                        owned_dest_cwds.add(ws["destination_cwd"])
+                        _persist_dest_ownership()
                     dest_spec = f"{self.dest_transport.dest_ssh}:{str(dst_ws).rstrip('/')}/"
                 else:
+                    if not dry_run and not self.cfg.allow_nonempty_dest:
+                        owned_dest_cwds.add(ws["destination_cwd"])
+                        _persist_dest_ownership()
                     dest_spec = f"{self.cfg.dest_host}:{str(dst_ws).rstrip('/')}/"
                 rsync_argv = build_rsync_args(
                     src_ws,
@@ -4650,15 +4900,20 @@ class TransferController:
             for ws in workspace_mappings:
                 src_ws = Path(ws["source_cwd"])
                 dst_ws = Path(ws["destination_cwd"])
-                is_resumed_owned = ws["destination_cwd"] in resumable_owned_cwds
+                expected_dir_id = (
+                    resumable_owned_dir_ids.get(ws["destination_cwd"])
+                    if not self.cfg.allow_nonempty_dest
+                    else None
+                )
                 res = copy_safe_tree(
                     src_ws,
                     dst_ws,
                     self.policy,
                     dry_run=dry_run,
-                    allow_nonempty_dest=(self.cfg.allow_nonempty_dest or is_resumed_owned),
-                    prune_extra=(self.cfg.allow_nonempty_dest or is_resumed_owned),
+                    allow_nonempty_dest=self.cfg.allow_nonempty_dest,
+                    prune_extra=(self.cfg.allow_nonempty_dest or expected_dir_id is not None),
                     claim_empty_dest=_claim_local_dest,
+                    expected_dest_dir_id=expected_dir_id,
                     git_bin=self.cfg.tools.git_bin,
                     allowed_abs_roots=allowed_roots,
                 )
@@ -4675,10 +4930,6 @@ class TransferController:
         src_repos, dst_repos = self._collect_repo_pairs(workspace_mappings)
         head_report: Dict[str, Any] = {"ok": True, "repos": {}}
         extras_parity_report: Dict[str, Any] = {"ok": True, "checked_files_by_workspace": {}}
-        if not dry_run:
-            extras_parity_report = self._verify_copied_extras_parity(
-                workspace_mappings, classified_by_label, after_rewrites=False,
-            )
         ptr_report, hook_report, sym_report = self._run_dest_rewrites(workspace_mappings, dry_run=dry_run)
         if not dry_run:
             if src_repos:
@@ -4690,8 +4941,8 @@ class TransferController:
                     dest_tracked_reader=self._make_dest_tracked_reader(),
                     check_tracked=True,
                 )
-            self._verify_copied_extras_parity(
-                workspace_mappings, classified_by_label, after_rewrites=True,
+            extras_parity_report = self._verify_copied_extras_parity(
+                workspace_mappings, classified_by_label,
             )
 
         # MED #2(a) + H3: Recompute source workspace fingerprints AFTER copy & parity, fail closed if modified during copy!
@@ -4743,6 +4994,8 @@ class TransferController:
             artifacts["owned_dest_transfer_id"] = self.cfg.transfer_id
             artifacts["owned_dest_sync_mode"] = self.cfg.sync_mode
             artifacts["owned_dest_cwds"] = sorted(owned_dest_cwds)
+            if owned_dest_dir_ids:
+                artifacts["owned_dest_dir_ids"] = dict(sorted(owned_dest_dir_ids.items()))
         return summary, artifacts
 
     # -- Stage 4: stage_transcripts_import ---------------------------------

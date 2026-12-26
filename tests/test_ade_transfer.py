@@ -4629,3 +4629,300 @@ def test_bugbot_stage3_copy_parity_and_ownership(
     else:
         assert (nested / ".git/index").read_bytes() == index_before
         assert (dest_main / "nested/.git/index").read_bytes() == index_before
+
+
+def test_adv_r2_legacy_receipt_and_sync_mode_change_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #1875 Round 2 adversary #1: untyped legacy receipts and sync-mode changes on resume
+    must NOT bypass the empty-destination check or authorize rsync --delete / local pruning."""
+    orig_rewrites = ade_transfer.TransferController._run_dest_rewrites
+
+    def _fail_after_copy(
+        self: ade_transfer.TransferController,
+        workspace_mappings: Sequence[Mapping[str, str]],
+        *,
+        dry_run: bool = False,
+    ):
+        if not dry_run:
+            raise ade_transfer.TransferError("injected Stage 3 rewrite failure")
+        return orig_rewrites(self, workspace_mappings, dry_run=dry_run)
+
+    # Sub-case A: untyped legacy receipt (no owned_dest_sync_mode, no owned_dest_dir_ids)
+    sub_a = tmp_path / "legacy_receipt"
+    sub_a.mkdir()
+    src_a, dst_a, state_a = sub_a / "src-root", sub_a / "dst-root", sub_a / "state"
+    sc_a, dc_a = sub_a / "src-claude", sub_a / "dst-claude"
+    repos_a = _make_git_repo_with_worktree(src_a)
+    _seed_claude_transcript(sc_a, repos_a["main"])
+    tools_a = _make_fake_tools(
+        sub_a, src_root=src_a, dst_root=dst_a,
+        call_log=sub_a / "calls.jsonl", state_cfg_path=sub_a / "fake-cfg.json",
+    )
+    tid_a = "xfer-adv-r2-legacy"
+    base_a = _base_cli_args(
+        state_dir=state_a, src_root=src_a, dst_root=dst_a,
+        src_claude=sc_a, dst_claude=dc_a, tools=tools_a,
+        transfer_id=tid_a, include_dest_cmd=False,
+    )
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _fail_after_copy)
+    assert ade_transfer.main(["run", "--apply", "--local-dest", *base_a]) == ade_transfer.EXIT_ERROR
+    dest_main_a = dst_a / "demo-repo-wks_main"
+    keep_a = dest_main_a / "keep.txt"
+    keep_a.write_text("must survive\n", encoding="utf-8")
+
+    lp_a = ade_transfer.ledger_path_for(state_a, tid_a)
+    led_a = ade_transfer.load_ledger(lp_a)
+    arts_a = led_a["stages"]["sync_repo_worktrees"]["artifacts"]
+    arts_a.pop("owned_dest_sync_mode", None)
+    arts_a.pop("owned_dest_dir_ids", None)
+    arts_a["owned_dest_transfer_id"] = tid_a
+    assert str(dest_main_a) in (arts_a.get("owned_dest_cwds") or [])
+    ade_transfer.save_ledger(lp_a, led_a)
+
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", orig_rewrites)
+    rc_legacy_rsync = ade_transfer.main(["run", "--apply", "--local-dest", "--sync-mode", "rsync", "--resume", tid_a, *base_a])
+    assert keep_a.exists() and keep_a.read_text(encoding="utf-8") == "must survive\n", "legacy receipt authorized rsync --delete"
+    assert rc_legacy_rsync == ade_transfer.EXIT_ERROR
+
+    rc_legacy_local = ade_transfer.main(["run", "--apply", "--local-dest", "--resume", tid_a, *base_a])
+    assert keep_a.exists() and keep_a.read_text(encoding="utf-8") == "must survive\n", "legacy receipt authorized local prune"
+    assert rc_legacy_local == ade_transfer.EXIT_ERROR
+
+    # Sub-case B: typed local -> rsync mode change on resume
+    sub_b = tmp_path / "local_to_rsync"
+    sub_b.mkdir()
+    src_b, dst_b, state_b = sub_b / "src-root", sub_b / "dst-root", sub_b / "state"
+    sc_b, dc_b = sub_b / "src-claude", sub_b / "dst-claude"
+    repos_b = _make_git_repo_with_worktree(src_b)
+    _seed_claude_transcript(sc_b, repos_b["main"])
+    tools_b = _make_fake_tools(
+        sub_b, src_root=src_b, dst_root=dst_b,
+        call_log=sub_b / "calls.jsonl", state_cfg_path=sub_b / "fake-cfg.json",
+    )
+    tid_b = "xfer-adv-r2-l2r"
+    base_b = _base_cli_args(
+        state_dir=state_b, src_root=src_b, dst_root=dst_b,
+        src_claude=sc_b, dst_claude=dc_b, tools=tools_b,
+        transfer_id=tid_b, include_dest_cmd=False,
+    )
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _fail_after_copy)
+    assert ade_transfer.main(["run", "--apply", "--local-dest", *base_b]) == ade_transfer.EXIT_ERROR
+    keep_b = dst_b / "demo-repo-wks_main" / "keep.txt"
+    keep_b.write_text("must survive\n", encoding="utf-8")
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", orig_rewrites)
+    rc_b = ade_transfer.main(["run", "--apply", "--local-dest", "--sync-mode", "rsync", "--resume", tid_b, *base_b])
+    assert keep_b.exists() and keep_b.read_text(encoding="utf-8") == "must survive\n", "local->rsync mode change deleted file"
+    assert rc_b == ade_transfer.EXIT_ERROR
+
+    # Sub-case C: typed rsync -> local mode change on resume
+    sub_c = tmp_path / "rsync_to_local"
+    sub_c.mkdir()
+    src_c, dst_c, state_c = sub_c / "src-root", sub_c / "dst-root", sub_c / "state"
+    sc_c, dc_c = sub_c / "src-claude", sub_c / "dst-claude"
+    repos_c = _make_git_repo_with_worktree(src_c)
+    _seed_claude_transcript(sc_c, repos_c["main"])
+    tools_c = _make_fake_tools(
+        sub_c, src_root=src_c, dst_root=dst_c,
+        call_log=sub_c / "calls.jsonl", state_cfg_path=sub_c / "fake-cfg.json",
+    )
+    tid_c = "xfer-adv-r2-r2l"
+    base_c = _base_cli_args(
+        state_dir=state_c, src_root=src_c, dst_root=dst_c,
+        src_claude=sc_c, dst_claude=dc_c, tools=tools_c,
+        transfer_id=tid_c, include_dest_cmd=False,
+    )
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _fail_after_copy)
+    assert ade_transfer.main(["run", "--apply", "--local-dest", "--sync-mode", "rsync", *base_c]) == ade_transfer.EXIT_ERROR
+    keep_c = dst_c / "demo-repo-wks_main" / "keep.txt"
+    keep_c.write_text("must survive\n", encoding="utf-8")
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", orig_rewrites)
+    rc_c = ade_transfer.main(["run", "--apply", "--local-dest", "--resume", tid_c, *base_c])
+    assert keep_c.exists() and keep_c.read_text(encoding="utf-8") == "must survive\n", "rsync->local mode change deleted file"
+    assert rc_c == ade_transfer.EXIT_ERROR
+
+
+def test_adv_r2_local_resume_refuses_replacement_dir_and_missing_dir_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #1875 Round 2 adversary #2: local resume ownership must be bound to the exact open
+    directory identity (st_dev, st_ino) and fail closed on replacement directory or missing identity."""
+    orig_rewrites = ade_transfer.TransferController._run_dest_rewrites
+
+    def _fail_after_copy(
+        self: ade_transfer.TransferController,
+        workspace_mappings: Sequence[Mapping[str, str]],
+        *,
+        dry_run: bool = False,
+    ):
+        if not dry_run:
+            raise ade_transfer.TransferError("injected Stage 3 rewrite failure")
+        return orig_rewrites(self, workspace_mappings, dry_run=dry_run)
+
+    # Sub-case A: replacement ordinary directory in local mode
+    sub_a = tmp_path / "replace_local"
+    sub_a.mkdir()
+    src_a, dst_a, state_a = sub_a / "src-root", sub_a / "dst-root", sub_a / "state"
+    sc_a, dc_a = sub_a / "src-claude", sub_a / "dst-claude"
+    repos_a = _make_git_repo_with_worktree(src_a)
+    _seed_claude_transcript(sc_a, repos_a["main"])
+    tools_a = _make_fake_tools(
+        sub_a, src_root=src_a, dst_root=dst_a,
+        call_log=sub_a / "calls.jsonl", state_cfg_path=sub_a / "fake-cfg.json",
+    )
+    tid_a = "xfer-adv-r2-rep-local"
+    base_a = _base_cli_args(
+        state_dir=state_a, src_root=src_a, dst_root=dst_a,
+        src_claude=sc_a, dst_claude=dc_a, tools=tools_a,
+        transfer_id=tid_a, include_dest_cmd=False,
+    )
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _fail_after_copy)
+    assert ade_transfer.main(["run", "--apply", "--local-dest", *base_a]) == ade_transfer.EXIT_ERROR
+    dest_main_a = dst_a / "demo-repo-wks_main"
+    dest_main_a.rename(sub_a / "old-dest-main")
+    dest_main_a.mkdir()
+    rep_a = dest_main_a / "replacement.txt"
+    rep_a.write_text("must survive\n", encoding="utf-8")
+
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", orig_rewrites)
+    rc_a = ade_transfer.main(["run", "--apply", "--local-dest", "--resume", tid_a, *base_a])
+    assert rep_a.exists() and rep_a.read_text(encoding="utf-8") == "must survive\n", "local resume pruned replacement directory"
+    assert rc_a == ade_transfer.EXIT_ERROR
+    led_a = ade_transfer.load_ledger(ade_transfer.ledger_path_for(state_a, tid_a))
+    assert "identity" in (led_a["stages"]["sync_repo_worktrees"].get("error") or "").lower()
+    assert isinstance(led_a["stages"]["sync_repo_worktrees"]["artifacts"].get("owned_dest_dir_ids"), dict)
+
+    # Sub-case B: missing owned_dest_dir_ids in ledger (local mode)
+    sub_b = tmp_path / "missing_dir_id"
+    sub_b.mkdir()
+    src_b, dst_b, state_b = sub_b / "src-root", sub_b / "dst-root", sub_b / "state"
+    sc_b, dc_b = sub_b / "src-claude", sub_b / "dst-claude"
+    repos_b = _make_git_repo_with_worktree(src_b)
+    _seed_claude_transcript(sc_b, repos_b["main"])
+    tools_b = _make_fake_tools(
+        sub_b, src_root=src_b, dst_root=dst_b,
+        call_log=sub_b / "calls.jsonl", state_cfg_path=sub_b / "fake-cfg.json",
+    )
+    tid_b = "xfer-adv-r2-nodirid"
+    base_b = _base_cli_args(
+        state_dir=state_b, src_root=src_b, dst_root=dst_b,
+        src_claude=sc_b, dst_claude=dc_b, tools=tools_b,
+        transfer_id=tid_b, include_dest_cmd=False,
+    )
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _fail_after_copy)
+    assert ade_transfer.main(["run", "--apply", "--local-dest", *base_b]) == ade_transfer.EXIT_ERROR
+    keep_b = dst_b / "demo-repo-wks_main" / "keep.txt"
+    keep_b.write_text("must survive\n", encoding="utf-8")
+    lp_b = ade_transfer.ledger_path_for(state_b, tid_b)
+    led_b = ade_transfer.load_ledger(lp_b)
+    led_b["stages"]["sync_repo_worktrees"]["artifacts"].pop("owned_dest_dir_ids", None)
+    ade_transfer.save_ledger(lp_b, led_b)
+
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", orig_rewrites)
+    rc_b = ade_transfer.main(["run", "--apply", "--local-dest", "--resume", tid_b, *base_b])
+    assert keep_b.exists() and keep_b.read_text(encoding="utf-8") == "must survive\n", "missing owned_dest_dir_ids authorized prune"
+    assert rc_b == ade_transfer.EXIT_ERROR
+
+    # Sub-case C: replacement ordinary directory in --local-dest --sync-mode rsync
+    sub_c = tmp_path / "replace_rsync"
+    sub_c.mkdir()
+    src_c, dst_c, state_c = sub_c / "src-root", sub_c / "dst-root", sub_c / "state"
+    sc_c, dc_c = sub_c / "src-claude", sub_c / "dst-claude"
+    repos_c = _make_git_repo_with_worktree(src_c)
+    _seed_claude_transcript(sc_c, repos_c["main"])
+    tools_c = _make_fake_tools(
+        sub_c, src_root=src_c, dst_root=dst_c,
+        call_log=sub_c / "calls.jsonl", state_cfg_path=sub_c / "fake-cfg.json",
+    )
+    tid_c = "xfer-adv-r2-rep-rsync"
+    base_c = _base_cli_args(
+        state_dir=state_c, src_root=src_c, dst_root=dst_c,
+        src_claude=sc_c, dst_claude=dc_c, tools=tools_c,
+        transfer_id=tid_c, include_dest_cmd=False,
+    )
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _fail_after_copy)
+    assert ade_transfer.main(["run", "--apply", "--local-dest", "--sync-mode", "rsync", *base_c]) == ade_transfer.EXIT_ERROR
+    dest_main_c = dst_c / "demo-repo-wks_main"
+    dest_main_c.rename(sub_c / "old-dest-main")
+    dest_main_c.mkdir()
+    rep_c = dest_main_c / "replacement.txt"
+    rep_c.write_text("must survive\n", encoding="utf-8")
+
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", orig_rewrites)
+    rc_c = ade_transfer.main(["run", "--apply", "--local-dest", "--sync-mode", "rsync", "--resume", tid_c, *base_c])
+    assert rep_c.exists() and rep_c.read_text(encoding="utf-8") == "must survive\n", "rsync resume deleted from replacement directory"
+    assert rc_c == ade_transfer.EXIT_ERROR
+
+
+def test_adv_r2_post_rewrite_extras_parity_catches_regular_file_and_bad_pointer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #1875 Round 2 adversary #3: post-rewrite extras parity must verify regular files AND
+    expected rewritten .git pointer contents, not drop regular files from verification."""
+    orig_rewrites = ade_transfer.TransferController._run_dest_rewrites
+
+    def _setup(name: str):
+        sub = tmp_path / name
+        sub.mkdir()
+        src_root, dst_root, state_dir = sub / "src-root", sub / "dst-root", sub / "state"
+        src_claude, dst_claude = sub / "src-claude", sub / "dst-claude"
+        repos = _make_git_repo_with_worktree(src_root)
+        (repos["main"] / "notes.txt").write_text("original notes\n", encoding="utf-8")
+        nested = repos["main"] / "nested"
+        nested.mkdir()
+        (nested / ".git").write_text(f"gitdir: {repos['main']}/.git\n", encoding="utf-8")
+        _seed_claude_transcript(src_claude, repos["main"])
+        tools = _make_fake_tools(
+            sub, src_root=src_root, dst_root=dst_root,
+            call_log=sub / "calls.jsonl", state_cfg_path=sub / "fake-cfg.json",
+        )
+        tid = f"xfer-adv-r2-{name}"
+        base = _base_cli_args(
+            state_dir=state_dir, src_root=src_root, dst_root=dst_root,
+            src_claude=src_claude, dst_claude=dst_claude, tools=tools,
+            transfer_id=tid,
+        )
+        return state_dir, dst_root / "demo-repo-wks_main", tools, tid, base
+
+    # Sub-case A: modified untracked regular file at rewrite completion
+    state_a, dest_main_a, tools_a, tid_a, base_a = _setup("tamper_notes")
+
+    def _tamper_notes(self: ade_transfer.TransferController, workspace_mappings: Sequence[Mapping[str, str]], *, dry_run: bool = False):
+        res = orig_rewrites(self, workspace_mappings, dry_run=dry_run)
+        if not dry_run:
+            (dest_main_a / "notes.txt").write_text("tampered notes\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _tamper_notes)
+    rc_a = ade_transfer.main(["run", "--apply", *base_a])
+    assert rc_a == ade_transfer.EXIT_ERROR, "Stage 3 accepted tampered notes.txt after rewrite completion"
+    st3_a = ade_transfer.load_ledger(ade_transfer.ledger_path_for(state_a, tid_a))["stages"]["sync_repo_worktrees"]
+    assert st3_a["status"] == ade_transfer.STAGE_STATUS_FAILED
+    assert "notes.txt" in (st3_a.get("error") or "")
+    assert "parity mismatch" in (st3_a.get("error") or "").lower()
+    assert not tools_a["retire_marker"].exists()
+
+    # Sub-case B: corrupted nested .git pointer at rewrite completion
+    state_b, dest_main_b, tools_b, tid_b, base_b = _setup("bad_ptr")
+
+    def _corrupt_pointer(self: ade_transfer.TransferController, workspace_mappings: Sequence[Mapping[str, str]], *, dry_run: bool = False):
+        res = orig_rewrites(self, workspace_mappings, dry_run=dry_run)
+        if not dry_run:
+            (dest_main_b / "nested" / ".git").write_text("gitdir: /wrong/target/.git\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", _corrupt_pointer)
+    rc_b = ade_transfer.main(["run", "--apply", *base_b])
+    assert rc_b == ade_transfer.EXIT_ERROR, "Stage 3 accepted corrupted nested/.git pointer after rewrite completion"
+    st3_b = ade_transfer.load_ledger(ade_transfer.ledger_path_for(state_b, tid_b))["stages"]["sync_repo_worktrees"]
+    assert st3_b["status"] == ade_transfer.STAGE_STATUS_FAILED
+    assert "nested/.git" in (st3_b.get("error") or "")
+    assert "parity mismatch" in (st3_b.get("error") or "").lower()
+    assert not tools_b["retire_marker"].exists()
+
+    # Sub-case C: positive control
+    _state_c, dest_main_c, _tools_c, _tid_c, base_c = _setup("pos_ctrl")
+    monkeypatch.setattr(ade_transfer.TransferController, "_run_dest_rewrites", orig_rewrites)
+    assert ade_transfer.main(["run", "--apply", *base_c]) == ade_transfer.EXIT_OK
+    assert (dest_main_c / "notes.txt").read_text(encoding="utf-8") == "original notes\n"
+    assert (dest_main_c / "nested" / ".git").read_text(encoding="utf-8") == f"gitdir: {dest_main_c}/.git\n"
