@@ -9,11 +9,14 @@
 | Public `frdminc` | Keep free GitHub-hosted Linux and macOS and [fork-CI offload](fork-ci-offload.md). Use paid capacity only as an opt-in fallback when the hosted pool stalls or fails. Public fork PRs never run on self-hosted capacity. |
 | Personal private `djbclark/*` | Use repo-level self-hosted registration or transfer into `frdminc` for organization runner groups and org-only Blacksmith/WarpBuild access. |
 
-Move all five private `frdminc` repositories with workflows off GitHub-hosted
-CI immediately, using the bridge during staging. The Dec 20–26 inventory was
-five of 26 private repos, all Linux x64. The org's $12 monthly GitHub Actions
-allowance was exhausted, and the metered cap is $0. Owned self-hosted jobs
-avoid GitHub-hosted compute charges and the one-minute billing floor. See the
+Move the four active private `frdminc` repositories off GitHub-hosted CI
+immediately, using the bridge during staging: `techno-euphora`,
+`ci-image-plektra-ghcr-staging`, `peer-link`, and `site-private-dann`. The
+Dec 20–26 inventory counted workflows in five of 26 private repos, all
+Linux x64, before `frdminc/hyades-bench` was archived on 2026-12-26. The org's
+$12 monthly GitHub Actions allowance was exhausted, and the metered cap is $0.
+Owned self-hosted jobs avoid GitHub-hosted compute charges and the one-minute
+billing floor. See the
 [staged setup and enforcement](ci-self-hosted.md) for the private allowlist,
 reviewed exceptions, lint, Skydive handoff and Jan 1 quota review.
 

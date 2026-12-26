@@ -323,7 +323,7 @@ trusted-event and fork restrictions apply.
 ## Enforcement and cutover
 
 1. **Bridge now.** Coordinate with Skydive to enable Blacksmith only for the
-   five selected private repos, verify `blacksmith-2vcpu-ubuntu-2404`, and
+   four selected private repos, verify `blacksmith-2vcpu-ubuntu-2404`, and
    change workflows in those repos through separate reviewed PRs. Verify
    the first completed run in every repository. Keep the prior workflow
    revisions for rollback to an approved private runner.
