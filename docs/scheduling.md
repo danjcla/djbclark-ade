@@ -976,28 +976,32 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
   guarantee applies specifically to the runner's `--mode paseo-agent` launch path.
 - **Single publication protocol, per-attempt initiator journal & locks:** state directories are walked/created
   component-by-component from a verified anchor using `O_DIRECTORY | O_NOFOLLOW` dirfds (`0700` for newly created dirs,
-  UID and `st_mode & 0o022 == 0` verified at every component); every newly created ancestor or job directory component
-  is immediately synced in its parent `dirfd` via strict `os.fsync(parent_fd)` before advancing. Lock files verify
-  `(S_ISREG, st_uid == euid, st_nlink == 1)` before `fchmod(0o600)`. Initiator local deduplication holds
-  `.init.<window-key>.lock` and maintains a per-`attempt_id` `unresolved` map (bounded to `<= 16` entries) in
-  `<window-key>.journal.json` written **before** calling SSH; at capacity (`16` unresolved entries), further dispatch
-  is **refused fail-closed** (`journal_capacity_full`, exit `1`) leaving all 16 entries untouched (never evicting).
-  Strict pre-dispatch `fsync` covers newly created ancestor/job directories, `<window-key>.journal.json`, and initial
-  target `running` records (both local and remote wrapper): ONLY `EINVAL`/`ENOTSUP`/`EOPNOTSUPP` (filesystems that do
-  not support directory `fsync`) are treated as unsupported-filesystem non-errors, while `EIO`, `EBADF`, `EROFS`, or
-  any other `OSError` **abort fail-closed before invoking SSH or spawning any child**
-  (`pre_dispatch_durability_failed`, exit `1`). An anchored pre-connect failure removes ONLY that attempt's entry
-  without erasing earlier unresolved attempts, and the journal clears only after a verified matching-digest `succeeded`
-  state has confirmed strict file + directory durability under `.exec.<window-key>.lock` (including on subsequent runs
-  against a pre-existing `succeeded` record; persistent `fsync` errors preserve both visible `succeeded` and
-  `.journal.json` and report `local_succeeded_durability_warning` / `peer_succeeded_durability_warning`, never clearing
-  the journal or reporting clean `already_succeeded`). `.exec.<window-key>.lock` is NEVER held while waiting on remote
-  SSH work. **Every** writer to `<window-key>.state.json` (including same-attempt enrichment) acquires
-  `.exec.<window-key>.lock`, re-reads `<window-key>.state.json`, and applies a monotonic conditional update: never
-  overwriting `succeeded`, never clobbering another attempt's live `running` record, surfacing digest mismatches as
-  `config_conflict`, and never regressing `ambiguous` to unclaimed. Post-rename `os.fsync(dirfd)` errors on `succeeded`
-  commits preserve the visible `succeeded` state and report `durability_warning: "dir_fsync_failed"`
-  (`local_cache_status: "ok_durability_warning"`) rather than overwriting `succeeded` with `ambiguous`.
+  UID and `st_mode & 0o022 == 0` verified at every component); on every `create=True` walk, **every** walked ancestor
+  component below the trust anchor (even when already visible from an interrupted creator) plus the final leaf `dirfd`
+  is synced via strict `os.fsync(dirfd)` before returning. Lock files verify `(S_ISREG, st_uid == euid, st_nlink == 1)`
+  before `fchmod(0o600)`. Initiator local deduplication holds `.init.<window-key>.lock` and maintains a per-`attempt_id`
+  `unresolved` map (bounded to `<= 16` entries) in `<window-key>.journal.json` written **before** calling SSH; at
+  capacity (`16` unresolved entries), further dispatch is **refused fail-closed** (`journal_capacity_full`, exit `1`)
+  leaving all 16 entries untouched (never evicting). Strict pre-dispatch `fsync` covers every walked ancestor/job
+  directory, `<window-key>.journal.json`, and initial target `running` records (both local and remote wrapper): ONLY
+  `EINVAL`/`ENOTSUP`/`EOPNOTSUPP` (filesystems that do not support directory `fsync`) are treated as
+  unsupported-filesystem non-errors, while `EIO`, `EBADF`, `EROFS`, or any other `OSError` **abort fail-closed before
+  invoking SSH or spawning any child** (`pre_dispatch_durability_failed`, exit `1`). An anchored pre-connect failure
+  removes ONLY that attempt's entry without erasing earlier unresolved attempts, and the journal is retired inside the
+  **same `.exec.<window-key>.lock` critical section** (with `.init` already held in `.init -> .exec` order) only after
+  publishing or re-confirming strict file + directory durability of a matching-digest `succeeded` record (and
+  `prune_old_markers()` skips any window that still has a `<window-key>.journal.json` file). Pre-unlink durability
+  failures preserve BOTH the visible `succeeded` record and `.journal.json` and report
+  `local_succeeded_durability_warning` / `peer_succeeded_durability_warning` (never clearing the journal or reporting
+  clean `already_succeeded`); a post-unlink directory `fsync` failure occurs only after `succeeded` durability is
+  already confirmed and reports the same durability warning because journal unlink durability is uncertain across a
+  crash. `.exec.<window-key>.lock` is NEVER held while waiting on remote SSH work. **Every** writer to
+  `<window-key>.state.json` (including same-attempt enrichment) acquires `.exec.<window-key>.lock`, re-reads
+  `<window-key>.state.json`, and applies a monotonic conditional update: never overwriting `succeeded`, never
+  clobbering another attempt's live `running` record, surfacing digest mismatches as `config_conflict`, and never
+  regressing `ambiguous` to unclaimed. Post-rename `os.fsync(dirfd)` errors on `succeeded` commits preserve the visible
+  `succeeded` state and report `durability_warning: "dir_fsync_failed"` (`local_cache_status: "ok_durability_warning"`)
+  rather than overwriting `succeeded` with `ambiguous`.
 - **Durable ambiguity (`unresolved_attempts`), expired running, corrupt files, peer reconciliation & lock-protected pruning:**
   `--timeout` is validated to `1..86340` seconds (exit `2` outside range so `max(timeout + 60, 120) <= 86400s`). All
   epoch timestamps are validated with overflow-safe integer bounds (`0..4102444800`, `1970..2100`) before `float()` or
@@ -1020,15 +1024,16 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
   `local_cache_status: "ok_durability_warning"` without claiming a clean durable closeout.
 - **Local fast-path, unified readback, peer precedence, shared remote classifier & enforced daily-only legacy recognition:**
   `command_digest` hashes canonical `(mode, job, cmd, provider, paseo_mode, cwd, repo, prompt, allow_exit)`. Normal
-  precheck, initiator-lock contention, and `--dry-run` all share ONE journal-aware readback classifier: corrupt
-  `.journal.json` or `.state.json` ALWAYS fails closed (exit `1`) ahead of any `succeeded` shortcut, and a digest-less
-  `legacy_v1` `.done.json` never short-circuits when a corrupt or unresolved journal exists (`--dry-run` surfaces
-  `unresolved_journal` with exit `1`, contention returns `locked_busy` exit `4`). A clean local `succeeded` record
-  short-circuits immediately without SSH peer queries; whenever peer scanning runs, precheck scans **all** reachable
-  peers using strict non-masking precedence:
+  precheck, initiator-lock contention, and `--dry-run` all share ONE journal-aware readback classifier: `--dry-run`
+  distinguishes genuine `ENOENT` (absent) from untrusted/inaccessible local directories (`local_state_inaccessible`,
+  fail-closed exit `1`), corrupt `.journal.json` or `.state.json` ALWAYS fails closed (exit `1`) ahead of any
+  `succeeded` shortcut, and a digest-less `legacy_v1` `.done.json` never short-circuits when a corrupt or unresolved
+  journal exists (`--dry-run` surfaces `unresolved_journal` with exit `1`, contention returns `locked_busy` exit `4`).
+  A clean local `succeeded` record short-circuits immediately without SSH peer queries; whenever peer scanning runs,
+  precheck scans **all** reachable peers using strict non-masking precedence:
   `config_conflict` > `inaccessible` / `corrupt_state` > digest-verified `succeeded` > `ambiguous` > `running` >
   `legacy_v1` `succeeded` (with `legacy_v1` honored ONLY when zero unresolved local journal exists AND no peer reported
-  conflict, inaccessible/corrupt, ambiguous, or running). The remote peer reader distinguishes missing directories
+  conflict, inaccessible/corrupt, ambiguous — tracked independently of `--allow-overlap-on-ambiguous` — or running). The remote peer reader distinguishes missing directories
   (`ENOENT` -> `absent`) from permission/untrusted-path errors (`inaccessible`, which fails closed as
   `peer_state_inaccessible`). Remote wrapper and remote replica writer share the same state classifier: the replica
   writer refuses to overwrite any unknown `state`, malformed `ambiguous`, invalid `running`, or corrupt record
@@ -1082,9 +1087,9 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
     `--prompt`.
   - Exit codes: `0` (succeeded, already succeeded, `reconciled_succeeded`, `peer_succeeded_local_cache_busy`,
     `peer_succeeded_durability_warning`, `local_succeeded_durability_warning`, or `--dry-run` with candidates), `1` (all
-    candidates failed or fail-closed `ambiguous_fail_closed`, `unresolved_journal`, `local_cache_corrupt`,
-    `journal_capacity_full`, `target_unresolved_full`, or `pre_dispatch_durability_failed`), `2` (CLI, timeout range,
-    overlay, unknown local host, raw path validation, or `config_conflict` digest mismatch error), `3` (no eligible
-    hosts), `4` (`locked_busy` or `in_progress` — active `running` state or initiator/target lock contention without
-    completion).
+    candidates failed or fail-closed `ambiguous_fail_closed`, `unresolved_journal`, `local_state_inaccessible`,
+    `local_cache_corrupt`, `journal_capacity_full`, `target_unresolved_full`, or `pre_dispatch_durability_failed`),
+    `2` (CLI, timeout range, overlay, unknown local host, raw path validation, or `config_conflict` digest mismatch
+    error), `3` (no eligible hosts), `4` (`locked_busy` or `in_progress` — active `running` state or initiator/target
+    lock contention without completion).
 - **Tests:** `tests/test_ade_fleet_schedule_run.py`.

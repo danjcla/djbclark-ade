@@ -207,6 +207,7 @@ VALID_REASON_CODES: frozenset[str] = frozenset({
     "corrupt_state_file",
     "corrupt_journal_file",
     "peer_state_inaccessible",
+    "local_state_inaccessible",
     "journal_capacity_full",
     "target_unresolved_full",
     "pre_dispatch_durability_failed",
@@ -497,8 +498,13 @@ def _open_trusted_dir_chain(
     *,
     create: bool,
     owner_from_depth: int | None = None,
+    strict_fsync: bool = True,
 ) -> int:
-    """Walk from verified root anchor to target step-by-step using O_DIRECTORY|O_NOFOLLOW dirfds."""
+    """Walk from verified root anchor to target step-by-step using O_DIRECTORY|O_NOFOLLOW dirfds.
+
+    When create=True and strict_fsync=True (the default), strictly fsyncs EVERY walked ancestor parent
+    below the trust anchor (even when already visible from an interrupted creator) plus the final leaf dirfd.
+    """
     if not target.is_absolute():
         target = Path(os.path.abspath(str(target)))
     if ".." in target.parts:
@@ -510,13 +516,17 @@ def _open_trusted_dir_chain(
         raise ValueError(f"{target}: refusing bare root '/' as state directory")
 
     home = _normalize_darwin_root_prefix(Path.home().resolve())
+    under_home = False
     try:
         target.relative_to(home)
         home_depth = len([p for p in home.parts[1:] if p and p != "."])
         strict_start = home_depth - 1
+        under_home = True
     except ValueError:
+        home_depth = 0
         strict_start = owner_from_depth if owner_from_depth is not None else (len(parts) - 1)
 
+    uid = os.geteuid()
     dflags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
@@ -548,13 +558,23 @@ def _open_trusted_dir_chain(
 
             try:
                 _verify_component_dir_fd(nxt_fd, cur_path, require_owner=require_owner)
-                if created_new and _fsync_dirfd(cur_fd) is not None:
-                    raise PreDispatchDurabilityError("pre_dispatch_durability_failed")
+                if create and strict_fsync:
+                    # Confirm directory-entry durability for EVERY walked component below the trust anchor
+                    # (even when already visible from an interrupted creator!), not only when created_new is True.
+                    if under_home:
+                        need_parent_sync = created_new or idx >= home_depth
+                    else:
+                        parent_owned = os.fstat(cur_fd).st_uid == uid
+                        need_parent_sync = created_new or idx >= strict_start or parent_owned
+                    if need_parent_sync and _fsync_dirfd(cur_fd) is not None:
+                        raise PreDispatchDurabilityError("pre_dispatch_durability_failed")
             except BaseException:
                 os.close(nxt_fd)
                 raise
             os.close(cur_fd)
             cur_fd = nxt_fd
+        if create and strict_fsync and _fsync_dirfd(cur_fd) is not None:
+            raise PreDispatchDurabilityError("pre_dispatch_durability_failed")
         return cur_fd
     except BaseException:
         os.close(cur_fd)
@@ -562,21 +582,38 @@ def _open_trusted_dir_chain(
 
 
 @contextlib.contextmanager
-def _open_trusted_job_dir(state_dir: Path, job: str, *, create: bool):
+def _open_trusted_job_dir(
+    state_dir: Path,
+    job: str,
+    *,
+    create: bool,
+    strict_absent: bool = False,
+    strict_fsync: bool = True,
+):
     if not state_dir.is_absolute():
         state_dir = Path(os.path.abspath(str(state_dir)))
     norm_state = _normalize_darwin_root_prefix(state_dir)
     state_parts = [p for p in norm_state.parts[1:] if p and p != "."]
     if not state_parts:
-        if create:
+        if create or strict_absent:
             raise ValueError(f"{state_dir}: refusing bare root '/' as state directory")
         yield None
         return
     owner_depth = len(state_parts) - 1
     try:
-        dfd = _open_trusted_dir_chain(state_dir / job, create=create, owner_from_depth=owner_depth)
-    except (FileNotFoundError, PermissionError, OSError):
+        dfd = _open_trusted_dir_chain(
+            state_dir / job,
+            create=create,
+            owner_from_depth=owner_depth,
+            strict_fsync=strict_fsync,
+        )
+    except FileNotFoundError:
         if create:
+            raise
+        yield None
+        return
+    except (PermissionError, OSError):
+        if create or strict_absent:
             raise
         yield None
         return
@@ -2001,16 +2038,13 @@ def _publish_state_monotonic_locked(
     allow_overlap_on_ambiguous: bool = False,
     enrich_same_attempt: bool = False,
     confirm_existing_durability: bool = False,
+    clear_journal: bool = False,
 ) -> tuple[str, dict[str, Any] | None, str | None]:
     """Single monotonic publication protocol for <window-key>.state.json under .exec.<window-key>.lock.
 
-    Returns (outcome, effective_record, durability_warning):
-      ("ok", written_record, dur_warn)
-      ("already_succeeded", existing_succeeded_record, None)
-      ("config_conflict", conflict_dict, None)
-      ("corrupt_state", corrupt_dict, None)
-      ("claimed_busy", existing_running_record_or_None, None)
-      ("ambiguous_existing", existing_ambiguous_record, None)
+    When clear_journal=True (with .init.<window-key>.lock already held by the caller in .init -> .exec order),
+    retires <window-key>.journal.json inside the SAME .exec lock critical section immediately after confirming
+    durable matching-digest succeeded state, preventing any pruner interleaving between lock release and unlink.
     """
     clean_new = _validate_and_sanitize_state_record(new_record)
     if clean_new is None:
@@ -2041,6 +2075,8 @@ def _publish_state_monotonic_locked(
                 and cur_rec.get("attempt_id") == clean_new.get("attempt_id")
             ):
                 dur_warn = _atomic_write_json_in_dir(dirfd, _state_filename(window_key), clean_new)
+                if dur_warn is None and clear_journal and clean_new.get("legacy_v1") is not True:
+                    dur_warn = _journal_clear_all(dirfd, window_key)
                 return "ok", clean_new, dur_warn
             if (
                 cur_rec.get("legacy_v1") is True
@@ -2049,11 +2085,15 @@ def _publish_state_monotonic_locked(
                 and clean_new.get("command_digest") == command_digest
             ):
                 dur_warn = _atomic_write_json_in_dir(dirfd, _state_filename(window_key), clean_new)
+                if dur_warn is None and clear_journal:
+                    dur_warn = _journal_clear_all(dirfd, window_key)
                 return "ok", clean_new, dur_warn
+            dur_warn: str | None = None
             if confirm_existing_durability and cur_rec.get("legacy_v1") is not True:
                 dur_warn = _confirm_state_durability_locked(dirfd, window_key)
-                return "already_succeeded", cur_rec, dur_warn
-            return "already_succeeded", cur_rec, None
+            if dur_warn is None and clear_journal and cur_rec.get("legacy_v1") is not True:
+                dur_warn = _journal_clear_all(dirfd, window_key)
+            return "already_succeeded", cur_rec, dur_warn
         if cur_kind == "running" and cur_rec is not None:
             if cur_rec.get("attempt_id") != clean_new.get("attempt_id"):
                 return "claimed_busy", cur_rec, None
@@ -2077,6 +2117,8 @@ def _publish_state_monotonic_locked(
                 return "ambiguous_existing", cur_rec, None
 
         dur_warn = _atomic_write_json_in_dir(dirfd, _state_filename(window_key), clean_new)
+        if dur_warn is None and clear_journal and clean_new["state"] == "succeeded" and clean_new.get("legacy_v1") is not True:
+            dur_warn = _journal_clear_all(dirfd, window_key)
         return "ok", clean_new, dur_warn
 
 
@@ -2134,7 +2176,8 @@ _REMOTE_TRUST_HELPERS = (
     "        raise PermissionError(target)\n"
     "    home = norm_darwin(os.path.realpath(os.path.expanduser('~')))\n"
     "    hparts = [x for x in home.split('/') if x and x != '.']\n"
-    "    if parts[:len(hparts)] == hparts and hparts:\n"
+    "    under_home = bool(hparts and parts[:len(hparts)] == hparts)\n"
+    "    if under_home:\n"
     "        strict_start = len(hparts) - 1\n"
     "    else:\n"
     "        strict_start = owner_from_depth if owner_from_depth is not None else (len(parts) - 1)\n"
@@ -2169,14 +2212,22 @@ _REMOTE_TRUST_HELPERS = (
     "                        os.close(nxt); raise PermissionError(part)\n"
     "                else:\n"
     "                    os.close(nxt); raise PermissionError(part)\n"
-    "            if created_new:\n"
-    "                try:\n"
-    "                    os.fsync(cur)\n"
-    "                except OSError as exc:\n"
-    "                    if exc.errno not in UNSUP_FSYNC:\n"
-    "                        os.close(nxt); raise PreDurErr('pre_dispatch_durability_failed')\n"
+    "            if create:\n"
+    "                need_sync = (created_new or idx >= len(hparts)) if under_home else (created_new or idx >= strict_start or os.fstat(cur).st_uid == uid)\n"
+    "                if need_sync:\n"
+    "                    try:\n"
+    "                        os.fsync(cur)\n"
+    "                    except OSError as exc:\n"
+    "                        if exc.errno not in UNSUP_FSYNC:\n"
+    "                            os.close(nxt); raise PreDurErr('pre_dispatch_durability_failed')\n"
     "            os.close(cur)\n"
     "            cur = nxt\n"
+    "        if create:\n"
+    "            try:\n"
+    "                os.fsync(cur)\n"
+    "            except OSError as exc:\n"
+    "                if exc.errno not in UNSUP_FSYNC:\n"
+    "                    raise PreDurErr('pre_dispatch_durability_failed')\n"
     "        return cur\n"
     "    except BaseException:\n"
     "        os.close(cur)\n"
@@ -2503,6 +2554,7 @@ def check_peer_state(
     corrupt_rec: dict[str, Any] | None = None
     verified_succeeded_rec: dict[str, Any] | None = None
     ambiguous_rec: dict[str, Any] | None = None
+    any_peer_ambiguous = False
     running_rec: dict[str, Any] | None = None
     legacy_succeeded_rec: dict[str, Any] | None = None
 
@@ -2575,8 +2627,10 @@ def check_peer_state(
                     legacy_succeeded_rec = rec
             elif verified_succeeded_rec is None:
                 verified_succeeded_rec = rec
-        elif kind == "ambiguous" and rec is not None and not allow_overlap_on_ambiguous and ambiguous_rec is None:
-            ambiguous_rec = rec
+        elif kind == "ambiguous" and rec is not None:
+            any_peer_ambiguous = True
+            if not allow_overlap_on_ambiguous and ambiguous_rec is None:
+                ambiguous_rec = rec
         elif kind == "running" and rec is not None and running_rec is None:
             running_rec = rec
 
@@ -2590,7 +2644,7 @@ def check_peer_state(
         return "ambiguous", ambiguous_rec
     if running_rec is not None:
         return "running", running_rec
-    if allow_legacy and legacy_succeeded_rec is not None:
+    if allow_legacy and not any_peer_ambiguous and legacy_succeeded_rec is not None:
         return "succeeded", legacy_succeeded_rec
     return None, None
 
@@ -2781,6 +2835,9 @@ def prune_old_markers(state_dir: Path, job: str, retention_days: int = DEFAULT_R
             try:
                 with _lock_in_dirfd(dirfd, _exec_lock_filename(wkey)) as got_lock:
                     if not got_lock:
+                        continue
+                    # Never prune a window that still has a pending/unresolved journal file
+                    if _file_exists_in_dirfd(dirfd, _journal_filename(wkey)):
                         continue
                     st = os.lstat(name, dir_fd=dirfd)
                     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
@@ -3908,8 +3965,11 @@ def execute_on_host(
                 now_ts=started_ts, ttl_s=claim_ttl_s, unresolved_attempts=prior_unresolved,
             )
             try:
+                # Confirm every walked ancestor + leaf directory durability before writing target running record
+                with _open_trusted_job_dir(state_dir, job, create=True, strict_fsync=True):
+                    pass
                 run_dw = _atomic_write_json_in_dir(dfd, state_name, running_rec)
-            except (OSError, ValueError):
+            except (PreDispatchDurabilityError, OSError, ValueError):
                 run_dw = "dir_fsync_failed"
             if run_dw is not None:
                 _cleanup_or_restore_running_state(
@@ -4007,9 +4067,11 @@ def execute_on_host(
                 )
             return result
 
-    # Remote execution: append to per-attempt unresolved journal durably BEFORE calling SSH
+    # Remote execution: confirm ancestor + leaf dir durability AND append unresolved journal durably BEFORE calling SSH
     if local_dirfd is not None:
         try:
+            with _open_trusted_job_dir(state_dir, job, create=True, strict_fsync=True):
+                pass
             _journal_add_attempt(
                 local_dirfd,
                 attempt_id=attempt_id,
@@ -4284,7 +4346,7 @@ def send_failure_ping(job: str, window_key: str, attempts: list[dict[str, Any]],
 
 @contextlib.contextmanager
 def _initiator_lock(state_dir: Path, job: str, window_key: str):
-    with _open_trusted_job_dir(state_dir, job, create=True) as dirfd:
+    with _open_trusted_job_dir(state_dir, job, create=True, strict_fsync=False) as dirfd:
         assert dirfd is not None
         with _lock_in_dirfd(dirfd, _init_lock_filename(window_key)) as got_lock:
             yield got_lock, dirfd
@@ -4483,13 +4545,24 @@ def main(argv: list[str] | None = None) -> int:
         eff_kind: str | None = None
         eff_rec: dict[str, Any] | None = None
         jrec_dry: dict[str, Any] | None = None
-        with _open_trusted_job_dir(state_dir, args.job, create=False) as dry_fd:
-            if dry_fd is not None:
-                _, _, _, jrec_dry, eff_kind, eff_rec = _read_local_window_snapshot(
-                    dry_fd, job=args.job, window_key=window_key,
-                    command_digest=command_digest, now_ts=now_ts,
-                    valid_non_excluded_hosts=valid_non_excluded,
-                )
+        try:
+            with _open_trusted_job_dir(state_dir, args.job, create=False, strict_absent=True) as dry_fd:
+                if dry_fd is not None:
+                    _, _, _, jrec_dry, eff_kind, eff_rec = _read_local_window_snapshot(
+                        dry_fd, job=args.job, window_key=window_key,
+                        command_digest=command_digest, now_ts=now_ts,
+                        valid_non_excluded_hosts=valid_non_excluded,
+                    )
+        except (PermissionError, NotADirectoryError, ValueError, OSError):
+            _emit({
+                "schema_version": SCHEMA_VERSION, "job": args.job, "mode": args.mode,
+                "window_key": window_key, "command_digest": command_digest,
+                "status": "local_state_inaccessible",
+                "reason_code": "local_state_inaccessible",
+                "local_host": local_host,
+                "candidates": candidates, "skipped": skipped, "attempts": [],
+            }, args.json)
+            return 1
         if eff_kind == "config_conflict":
             _emit({
                 "schema_version": SCHEMA_VERSION, "job": args.job, "mode": args.mode,
@@ -4540,7 +4613,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if (eff_kind == "succeeded" or candidates) else 3
 
     try:
-        with _open_trusted_job_dir(state_dir, args.job, create=True) as _check_fd:
+        with _open_trusted_job_dir(state_dir, args.job, create=True, strict_fsync=False) as _check_fd:
             assert _check_fd is not None
     except PreDispatchDurabilityError:
         _emit({
@@ -4625,13 +4698,14 @@ def main(argv: list[str] | None = None) -> int:
             clean_status: str,
             attempts_so_far: list[dict[str, Any]] | None = None,
         ) -> tuple[int, dict[str, Any]]:
-            """Centralized local-cache publication for peer reconciliation and remote wrapper short-circuits."""
+            """Centralized local-cache publication + atomic in-lock journal retirement for peer/wrapper short-circuits."""
             extra_att = {"attempts": attempts_so_far} if attempts_so_far is not None else {}
             pub_out, pub_rec, pub_dw = _publish_state_monotonic_locked(
                 job_dirfd, job=args.job, window_key=window_key,
                 command_digest=command_digest, new_record=rec,
                 valid_non_excluded_hosts=valid_non_excluded,
                 confirm_existing_durability=was_unresolved,
+                clear_journal=(rec.get("legacy_v1") is not True),
             )
             if pub_out == "config_conflict":
                 return 2, {
@@ -4661,23 +4735,12 @@ def main(argv: list[str] | None = None) -> int:
                 }
             final_rec = pub_rec if isinstance(pub_rec, dict) else rec
             if pub_dw is not None:
-                # Preserve journal honesty when local cache dir fsync warned; never claim clean reconciled_succeeded
+                # Preserve journal honesty when local cache or post-unlink dir fsync warned; never claim clean reconciled_succeeded
                 st_warn = "peer_succeeded_durability_warning" if was_unresolved else clean_status
                 return 0, {
                     **final_rec, "status": st_warn,
                     "local_cache_status": "ok_durability_warning",
                     "durability_warning": pub_dw,
-                    "candidates": candidates, "skipped": skipped, **extra_att,
-                }
-            clr_dw: str | None = None
-            if rec.get("legacy_v1") is not True:
-                clr_dw = _journal_clear_all(job_dirfd, window_key)
-            if clr_dw is not None:
-                st_warn = "peer_succeeded_durability_warning" if was_unresolved else clean_status
-                return 0, {
-                    **final_rec, "status": st_warn,
-                    "local_cache_status": "ok_durability_warning",
-                    "durability_warning": clr_dw,
                     "candidates": candidates, "skipped": skipped, **extra_att,
                 }
             st_ok = "reconciled_succeeded" if was_unresolved else clean_status
@@ -5001,6 +5064,7 @@ def main(argv: list[str] | None = None) -> int:
                         valid_non_excluded_hosts=valid_non_excluded,
                         enrich_same_attempt=(host == local_host),
                         confirm_existing_durability=True,
+                        clear_journal=True,
                     )
                     if pub_dw:
                         dur_warn = pub_dw
@@ -5027,12 +5091,6 @@ def main(argv: list[str] | None = None) -> int:
                     elif pub_out in ("ok", "already_succeeded"):
                         if pub_dw is not None:
                             local_cache_status = "ok_durability_warning"
-                            # Preserve remote journal honesty if local cache dir fsync warned
-                        else:
-                            clr_dw = _journal_clear_all(job_dirfd, window_key)
-                            if clr_dw is not None:
-                                dur_warn = clr_dw
-                                local_cache_status = "ok_durability_warning"
                     else:
                         _emit({
                             "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
