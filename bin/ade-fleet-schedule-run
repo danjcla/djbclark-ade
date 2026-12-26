@@ -2648,6 +2648,37 @@ READER_ENVELOPE_KEYS = frozenset({"status", "state_exists", "state", "legacy_don
 READER_ENVELOPE_STATUSES = frozenset({"ok", "absent", "inaccessible", "corrupt_envelope"})
 
 
+def _loads_json_no_duplicate_keys(text: str) -> tuple[Any, set[str], bool]:
+    """Decode JSON while detecting duplicate keys in any object.
+
+    Returns (decoded, top_level_duplicate_keys, has_nested_duplicate_keys).
+    """
+    dup_records: list[tuple[dict[str, Any], set[str]]] = []
+
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        dups: set[str] = set()
+        for k, v in pairs:
+            if k in out:
+                dups.add(k)
+            out[k] = v
+        if dups:
+            dup_records.append((out, dups))
+        return out
+
+    decoded = json.loads(text, object_pairs_hook=_pairs_hook)
+    if not dup_records:
+        return decoded, set(), False
+    top_dups: set[str] = set()
+    has_nested = False
+    for obj, ks in dup_records:
+        if isinstance(decoded, dict) and obj is decoded:
+            top_dups.update(ks)
+        else:
+            has_nested = True
+    return decoded, top_dups, has_nested
+
+
 def check_peer_state(
     hosts: dict[str, dict[str, Any]],
     local_host: str,
@@ -2702,10 +2733,19 @@ def check_peer_state(
                 corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
             continue
         try:
-            payload = json.loads(raw_out.decode("utf-8"))
+            payload, top_dups, has_nested_dups = _loads_json_no_duplicate_keys(raw_out.decode("utf-8"))
         except (UnicodeDecodeError, ValueError, RecursionError):
             if corrupt_rec is None:
                 corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
+            continue
+        if top_dups or has_nested_dups:
+            rc_dup = (
+                "corrupt_journal_file"
+                if (top_dups and top_dups <= {"journal", "journal_exists"} and not has_nested_dups)
+                else "corrupt_state_file"
+            )
+            if corrupt_rec is None:
+                corrupt_rec = {"reason_code": rc_dup, "source_host": h}
             continue
         if not isinstance(payload, dict):
             if corrupt_rec is None:
@@ -2740,33 +2780,29 @@ def check_peer_state(
         jrec: dict[str, Any] | None = None
 
         if reader_status == "absent":
-            if (
-                raw_state_exists is not False
-                or raw_state is not None
-                or raw_legacy_done is not None
-                or raw_journal_exists is not False
-                or raw_journal is not None
-            ):
-                rc_abs = "corrupt_journal_file" if (raw_journal_exists is True or raw_journal is not None) else "corrupt_state_file"
+            state_bad = raw_state_exists is not False or raw_state is not None or raw_legacy_done is not None
+            journal_bad = raw_journal_exists is not False or raw_journal is not None
+            if state_bad or journal_bad:
+                rc_abs = "corrupt_journal_file" if (journal_bad and not state_bad) else "corrupt_state_file"
                 if corrupt_rec is None:
                     corrupt_rec = {"reason_code": rc_abs, "source_host": h}
             continue
         if reader_status == "inaccessible":
-            if (
-                raw_state_exists is not False
-                or raw_state is not None
-                or raw_legacy_done is not None
-                or raw_journal_exists is not False
-                or raw_journal is not None
-            ):
+            state_bad = raw_state_exists is not False or raw_state is not None or raw_legacy_done is not None
+            journal_bad = raw_journal_exists is not False or raw_journal is not None
+            if state_bad or journal_bad:
+                rc_inacc = "corrupt_journal_file" if (journal_bad and not state_bad) else "corrupt_state_file"
                 if corrupt_rec is None:
-                    corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
+                    corrupt_rec = {"reason_code": rc_inacc, "source_host": h}
                 continue
             kind, rec = "corrupt_state", {"reason_code": "peer_state_inaccessible", "source_host": h}
         elif reader_status == "corrupt_envelope":
-            if raw_state is not None or raw_legacy_done is not None or raw_journal is not None:
+            state_bad = raw_state is not None or raw_legacy_done is not None
+            journal_bad = raw_journal is not None
+            if state_bad or journal_bad:
+                rc_ce = "corrupt_journal_file" if (journal_bad and not state_bad) else "corrupt_state_file"
                 if corrupt_rec is None:
-                    corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
+                    corrupt_rec = {"reason_code": rc_ce, "source_host": h}
                 continue
             rc_env = "corrupt_journal_file" if raw_journal_exists is True else "corrupt_state_file"
             if corrupt_rec is None:
@@ -2800,14 +2836,17 @@ def check_peer_state(
                         queried_peer_host=h,
                     )
             elif raw_legacy_done is not None:
-                kind, rec = _classify_legacy_done_marker(
-                    raw_legacy_done,
-                    job=job,
-                    window_key=window_key,
-                    command_digest=command_digest,
-                    valid_non_excluded_hosts=valid_non_excluded_hosts,
-                    queried_peer_host=h,
-                )
+                if not isinstance(raw_legacy_done, dict):
+                    kind, rec = "corrupt_state", {"reason_code": "corrupt_state_file", "source_host": h}
+                else:
+                    kind, rec = _classify_legacy_done_marker(
+                        raw_legacy_done,
+                        job=job,
+                        window_key=window_key,
+                        command_digest=command_digest,
+                        valid_non_excluded_hosts=valid_non_excluded_hosts,
+                        queried_peer_host=h,
+                    )
 
             if raw_journal_exists:
                 if raw_journal is None:

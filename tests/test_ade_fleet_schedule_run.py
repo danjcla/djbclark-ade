@@ -3780,3 +3780,121 @@ def test_r13_claimed_busy_lease_crossing_in_transit_stays_exit_4_and_retires_cur
         ) is None
 
 
+def test_r14_reader_wire_non_dict_legacy_duplicate_keys_and_journal_only_reason(tmp_path: Path, monkeypatch, capsys):
+    """Peer wire reader rejects non-dict daily legacy_done & duplicate JSON keys over both legacy and verified peers, and reports corrupt_journal_file for journal-only envelope contradictions."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=True, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+
+    def run_raw_peer_b(job_name: str, peer_b_bytes: bytes, *, peer_c_verified: bool) -> tuple[int, dict]:
+        dig = mod.compute_command_digest(mode="exec", job=job_name, raw_cmd=["true"], allow_exit={0})
+        if peer_c_verified:
+            peer_c_env = {
+                "status": "ok", "state_exists": True, "legacy_done": None,
+                "state": {
+                    "schema_version": 1, "state": "succeeded", "job": job_name, "window_key": "2026-12-26",
+                    "command_digest": dig, "executor_host": "vps-hub", "exit_code": 0, "attempt_id": "att-c-14",
+                },
+                "journal_exists": False, "journal": None,
+            }
+        else:
+            peer_c_env = {
+                "status": "ok", "state_exists": False, "state": None,
+                "legacy_done": {
+                    "schema_version": 1, "status": "succeeded", "job": job_name,
+                    "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0,
+                },
+                "journal_exists": False, "journal": None,
+            }
+
+        def fake_sub(argv, **kw):
+            if _is_reader_cmd(argv):
+                if _ssh_target_alias(argv) == "bigmac":
+                    return _bproc(0, peer_b_bytes)
+                return _bproc(0, json.dumps(peer_c_env).encode("utf-8"))
+            raise AssertionError(f"unexpected workload exec: {argv}")
+
+        monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_sub)
+        rc = mod.main([
+            "--job", job_name, "--window-key", "2026-12-26", "--hosts", "vps-hub,mac",
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+        ])
+        out = json.loads(capsys.readouterr().out)
+        return rc, out
+
+    # (a) Non-dict daily legacy_done ([], "bad", 1, True) fails closed over BOTH peer C legacy_v1 AND peer C verified succeeded
+    non_dict_legacies = [("list", []), ("str", "bad"), ("int", 1), ("bool", True)]
+    for peer_c_verified, mode_tag in ((False, "leg"), (True, "ver")):
+        for tag, bad_leg in non_dict_legacies:
+            jname = f"r14-nd-{mode_tag}-{tag}"
+            raw_b = json.dumps({
+                "status": "ok", "state_exists": False, "state": None,
+                "legacy_done": bad_leg, "journal_exists": False, "journal": None,
+            }).encode("utf-8")
+            rc, out = run_raw_peer_b(jname, raw_b, peer_c_verified=peer_c_verified)
+            assert rc == 1
+            assert out["status"] == "ambiguous_fail_closed"
+            assert out["reason_code"] == "corrupt_state_file"
+            assert out["state_record"]["source_host"] == "bigmac"
+            assert not (state / jname / "2026-12-26.state.json").exists()
+
+    # (b) Duplicate JSON wire keys (top-level journal_exists -> corrupt_journal_file; top-level state_exists & nested duplicate -> corrupt_state_file)
+    dup_cases = [
+        (
+            "dupj",
+            b'{"status":"ok","state_exists":false,"state":null,"legacy_done":null,"journal_exists":true,"journal_exists":false,"journal":null}',
+            "corrupt_journal_file",
+        ),
+        (
+            "dups",
+            b'{"status":"ok","state_exists":true,"state_exists":false,"state":null,"legacy_done":null,"journal_exists":false,"journal":null}',
+            "corrupt_state_file",
+        ),
+        (
+            "dupnest",
+            b'{"status":"ok","state_exists":true,"state":{"journal":1,"journal":2},"legacy_done":null,"journal_exists":false,"journal":null}',
+            "corrupt_state_file",
+        ),
+    ]
+    for peer_c_verified, mode_tag in ((False, "leg"), (True, "ver")):
+        for tag, raw_b, exp_rc in dup_cases:
+            jname = f"r14-{mode_tag}-{tag}"
+            rc, out = run_raw_peer_b(jname, raw_b, peer_c_verified=peer_c_verified)
+            assert rc == 1
+            assert out["status"] == "ambiguous_fail_closed"
+            assert out["reason_code"] == exp_rc
+            assert out["state_record"]["source_host"] == "bigmac"
+            assert not (state / jname / "2026-12-26.state.json").exists()
+
+    # (c) Journal-only contradictions on absent, inaccessible, and corrupt_envelope -> corrupt_journal_file; combined state+journal -> corrupt_state_file
+    _, hosts = mod.load_fleet_overlay(fleet)
+    dig_c = "b" * 64
+    contradiction_cases = [
+        ("absent_jonly", {"status": "absent", "state_exists": False, "state": None, "legacy_done": None, "journal_exists": True, "journal": None}, "corrupt_journal_file"),
+        ("inacc_jonly", {"status": "inaccessible", "state_exists": False, "state": None, "legacy_done": None, "journal_exists": False, "journal": {"x": 1}}, "corrupt_journal_file"),
+        ("cenv_jonly", {"status": "corrupt_envelope", "state_exists": False, "state": None, "legacy_done": None, "journal_exists": False, "journal": {"x": 1}}, "corrupt_journal_file"),
+        ("absent_both", {"status": "absent", "state_exists": True, "state": None, "legacy_done": None, "journal_exists": True, "journal": None}, "corrupt_state_file"),
+        ("inacc_both", {"status": "inaccessible", "state_exists": True, "state": None, "legacy_done": None, "journal_exists": True, "journal": None}, "corrupt_state_file"),
+        ("cenv_both", {"status": "corrupt_envelope", "state_exists": False, "state": {"x": 1}, "legacy_done": None, "journal_exists": False, "journal": {"y": 2}}, "corrupt_state_file"),
+    ]
+    for _tag, env_b, exp_rc in contradiction_cases:
+        def fake_peer_chk(argv, _eb=env_b, **kw):
+            if _ssh_target_alias(argv) == "bigmac":
+                return _bproc(0, json.dumps(_eb).encode("utf-8"))
+            return _empty_reader()
+
+        monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_peer_chk)
+        pk, prec = mod.check_peer_state(
+            hosts, "mac", "__HOME__/.local/state/djbclark-ade/fleet-schedules",
+            "r14-chk", "2026-12-26", command_digest=dig_c, now_ts=time.time(),
+            valid_non_excluded_hosts={"mac", "bigmac", "vps-hub"},
+        )
+        assert pk == "corrupt_state"
+        assert prec is not None
+        assert prec["reason_code"] == exp_rc
+        assert prec["source_host"] == "bigmac"
+
+
+
