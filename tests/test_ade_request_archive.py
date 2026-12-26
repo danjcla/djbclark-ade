@@ -1333,3 +1333,19 @@ def test_corrupt_enrollment_keeps_archive_request_pending(tmp_path):
     assert out["results"][0]["reason"] == "NATS archive state unavailable or corrupt"
     assert json.loads(path.read_text())["status"] == "pending"
     assert not any(call[1:3] == ["agent", "archive"] for call in fake.calls)
+
+
+def test_archive_voluntarily_retired_owner_without_worker_assignment(archive_coord):
+    cfg, state, db, _ = archive_coord
+    cfg["aliases"][SELF_ID] = "ops"
+    cfg["assignments"].clear()
+    owner = {"agent": SELF_ID, "server": "server", "host": "host"}
+    state["role"] = {"state": "retired", "owner": owner, "ownership_epoch": 1,
+                     "bindings": [], "voluntary_retirement": True, "retirement": {
+                         "kind": "voluntary", "prior_owner": owner, "prior_epoch": 1, "prior_revision": 9,
+                         "operations_reconciled": True, "abandoned_inbox_count": 0,
+                     }}
+    assert ara.coordination_archive_reason(SELF_ID) is None
+    with db:
+        db.execute("INSERT INTO outbox VALUES ('ops','complete','local-buffered')")
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS local-buffered outbox"

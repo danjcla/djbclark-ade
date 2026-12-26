@@ -60,6 +60,50 @@ local overrides do not grant broker authority. Native generic sends cannot route
 to a foreign daemon merely from an agent ID; they refuse when its live local
 owner cannot be inspected. Durable cross-host completion uses NATS instead.
 
+## Voluntary retirement of an empty role
+
+From the current owner's Paseo session, inspect the inbox for pending reports,
+finish any outstanding work, then run:
+
+```sh
+bin/ade-coord role voluntary-retire <<'JSON'
+{"role_id":"site_fiefd"}
+JSON
+```
+
+The command uses the session's `PASEO_AGENT_ID`, the enrolled host and server,
+and the broker's current generation and owner epoch. It verifies the local
+daemon and the live agent by ID. The session environment is the identity
+boundary for same-user ADE commands. There is no request field to choose a
+different caller, abandon reports or supply evidence.
+
+The broker first moves the role from active to draining only if its inbox is
+empty. The stream sequence guards the scan against concurrent publication.
+While voluntarily draining, the role admits no new report publication. The
+local admission lock serializes the transition with coordinated jobs and wakes.
+The command checks for broker bindings, local claim bindings and claim markers,
+unresolved tracked jobs, shared operations and wakes, and unflushed outbox
+entries before and after the drain. The broker checks the inbox again before
+retiring and binds the proof to the draining revision, owner and epoch. If a
+check fails after draining, resolve the reported blocker and retry from the
+same owner session. An identical retry after a committed retirement returns
+the existing record.
+
+A voluntary proof records an empty resource scope and settled coordination
+work. The owner session can still be running. The proof makes no claim that
+the provider or unrelated processes have exited. The ordinary archive sweep
+still checks native lifecycle and claim safety, plus any exact worker
+completion receipt required by an assignment. A role-only owner can use the
+voluntary proof without a worker assignment. This command applies to non-pilot
+roles. Use the same protocol build for report producers before retiring roles
+that they can send to, so all producers honor the inbox fence.
+
+Kubernetes client-go warns that lease-guarded work must finish before
+release-on-cancel. etcd's election resignation conditions deletion on the
+leader key's creation revision. The voluntary path applies both patterns by
+draining admission before release and using the broker revision as the
+retirement precondition. [Kubernetes client-go leader election](https://pkg.go.dev/k8s.io/client-go/tools/leaderelection) · [etcd election implementation](https://github.com/etcd-io/etcd/blob/main/client/v3/concurrency/election.go)
+
 ## JSON driver and completion
 
 `bin/ade-coord GROUP COMMAND` reads a JSON request on stdin and emits one JSON

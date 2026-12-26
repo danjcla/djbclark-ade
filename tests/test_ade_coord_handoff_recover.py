@@ -42,6 +42,8 @@ class _FakeProtocol:
         if command == "role transition":
             self.rev += 1
             self.role_record["state"] = args["state"]
+            if args.get("voluntary_retirement"):
+                self.role_record["voluntary_retirement"] = True
             if args["state"] == "quiescent":
                 self.role_record["quiescence"] = args["quiescence"]
                 self.role_record["quiescent_revision"] = self.rev
@@ -778,3 +780,59 @@ class HandoffRecoverTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_voluntary_retirement_is_owner_bound_and_retryable(tmp_path, monkeypatch):
+    import pytest
+    import ade_request_archive as archive
+
+    owner = {"agent": "owner", "host": "host", "server": "server"}
+    record = {"role_id": "site", "generation": "g", "owner": owner,
+              "ownership_epoch": 1, "state": "active", "bindings": [],
+              "controlled_pilot": False}
+    cfg = {"generation": "g", "state_dir": str(tmp_path),
+           "identity": {"host": "host", "server": "server"},
+           "roles": {"site": {}}, "claims": {}}
+    broker = _FakeProtocol(role_record=record)
+    outbox = []
+    late_operation = {"record": {"state": "UNKNOWN"}}
+
+    def protocol(command, args, **kwargs):
+        if command == "outbox status":
+            return outbox
+        result = broker(command, args, **kwargs)
+        if command == "role transition":
+            broker.ops = [late_operation]
+        return result
+
+    def native(command, *_):
+        return {"daemonVersion": "1", "serverId": "server"} if command == "daemon-status" else {
+            "Id": "owner", "Archived": False, "Status": "running",
+        }
+
+    monkeypatch.setattr(handoff_mod, "local_role_claims", lambda *_, **__: [])
+    request = {"role_id": "site"}
+    monkeypatch.setenv("PASEO_AGENT_ID", "another")
+    with pytest.raises(coord.CoordinationError, match="CURRENT_OWNER_REQUIRED"):
+        handoff_mod.voluntary_retire(request, cfg=cfg, protocol=protocol, native_call=native)
+    assert broker.role_record["state"] == "active"
+
+    monkeypatch.setenv("PASEO_AGENT_ID", "owner")
+    outbox.append({"role": "site", "stage": "local-buffered", "intent": '{"payload":{}}'})
+    with pytest.raises(coord.CoordinationError, match="OUTBOX_NOT_FLUSHED"):
+        handoff_mod.voluntary_retire(request, cfg=cfg, protocol=protocol, native_call=native)
+    assert broker.role_record["state"] == "active"
+    outbox.clear()
+
+    with pytest.raises(coord.CoordinationError, match="SHARED_OPERATION_UNKNOWN"):
+        handoff_mod.voluntary_retire(request, cfg=cfg, protocol=protocol, native_call=native)
+    assert broker.role_record["state"] == "draining"
+    assert not any(command == "role retire" for command, *_ in broker.calls)
+    broker.ops.clear()
+    result = handoff_mod.voluntary_retire(request, cfg=cfg, protocol=protocol, native_call=native)
+    assert result == handoff_mod.voluntary_retire(request, cfg=cfg, protocol=protocol, native_call=native)
+    assert archive._role_transition_proven(result["record"], "owner")
+    assert result["record"]["retirement"]["kind"] == "voluntary"
+    assert "processes_stopped" not in result["record"]["retirement"]
+    assert "jobs_stopped" not in result["record"]["retirement"]
+    assert sum(command == "role retire" for command, *_ in broker.calls) == 1
