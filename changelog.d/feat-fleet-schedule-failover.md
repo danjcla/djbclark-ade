@@ -1,2 +1,2 @@
 ### Added
-- Added `bin/ade-fleet-schedule-run`, a standalone multi-box failover runner for scheduled ADE jobs with target-side per-window claims, process-group timeout termination, SSH transport-vs-exit separation, structured `paseo-agent` status validation, hard zero-agent hold enforcement, and bounded peer marker verification (#1955).
+- Added `bin/ade-fleet-schedule-run`, a standalone best-effort multi-box failover and staggered-dedup runner for idempotent scheduled ADE jobs with single-file atomic per-window state, separate initiator/target locks, anchor-to-leaf trusted dirfd checks, compact framed SSH execution, foreground process-group timeout reaping, target-side zero-agent hold enforcement, and typed reason codes (#1955).
