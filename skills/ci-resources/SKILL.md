@@ -4,13 +4,13 @@ description: >-
   Pick and operate CI runners on this machine and remotely: GitHub Actions,
   self-hosted and Blacksmith for private Linux CI, WarpBuild for fallback, and how to confirm that a job
   executed. For local VMs and containers (Kiri,
-  Apple container, Tart, Orchard, Try Omarchy, or remote Hyades podman), route to
+  Apple container, Tart, Orchard, or Try Omarchy), route to
   vm-and-containers; for load/slot admission rules themselves, use watch.
 ---
 
 # Pick and verify a CI runner
 
-Canonical source: `skills/ci-resources/SKILL.md` (linked globally by `bin/skill-everywhere`). For choosing or operating local VMs and containers (**Kiri**, **Apple `container`**, **Tart/Orchard**, **Try Omarchy**, and **remote `hyades-podman`**), load [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) and the runtime-specific skill below.
+Canonical source: `skills/ci-resources/SKILL.md` (linked globally by `bin/skill-everywhere`). For choosing or operating local VMs and containers (**Kiri**, **Apple `container`**, **Tart/Orchard**, and **Try Omarchy**), load [`../vm-and-containers/SKILL.md`](../vm-and-containers/SKILL.md) and the runtime-specific skill below.
 
 ## Pick first (CI-first rule)
 
@@ -20,7 +20,7 @@ Heavy builds and full test suites run on CI first (`load-watch ci decide <dir> r
 | --- | --- | --- |
 | macOS arm64 CI (bottle, desktop) | Private org repo: Blacksmith via Skydive, WarpBuild, or on-demand Tart. Public repo: GitHub `macos-26`, with WarpBuild fallback on outage or 3 vCPU/7 GB OOM | Use versioned labels and verify the runner started |
 | Linux x64 CI (general) | Private org repo: ephemeral self-hosted on `vps-hub` and eligible `bigmac` guests, with `blacksmith-2vcpu-ubuntu-2404` as bridge and overflow. WarpBuild is an alternative. Public repo: GitHub `ubuntu-latest`, with WarpBuild fallback on runner failure | Free public runner by default |
-| MIT / SIPB container builds and `*.sipb.cloud` deploys | Private recovered repos: follow the private Linux runner policy and verify registry and deployment access separately | `forgejo.mit.edu/djbclark/*` is treated as lost as of 2026-12-14. Recovery uses local history and private `frdminc` repositories. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public |
+| MIT / SIPB container builds | Recovered private repos follow the private Linux runner policy. Verify registry access separately. | `forgejo.mit.edu/djbclark/*` is treated as lost as of 2026-12-14. Recovery uses local history and private `frdminc` repositories. The `SIPB/*` upstreams on `forgejo.mit.edu` remain public. On 2026-12-26, Hyades `*.sipb.cloud` deployment recovery and `hyades-podman` were retired, and `frdminc/hyades-bench` was archived. |
 | Local Linux Docker, Compose, `buildx`, `Forge`, k3s, `kiri machine` | [`../kiri/SKILL.md`](../kiri/SKILL.md) (`kiri`, default `docker` context on `bigmac`) | Fast shared microVM (~2.5 ms start; keeps `8180`/`4432` off Caddy `80`/`443`) |
 | Offline root Linux gate (`~/src/cfengine-all`), per-container VM isolation | [`../apple-container/SKILL.md`](../apple-container/SKILL.md) (`container --network none`) | Hardware microVM per container; `bgrun` wraps with `bgrun-container-guard` |
 | macOS VMs (`state1-vm`) or full kernel/systemd Linux VMs | [`../tart/SKILL.md`](../tart/SKILL.md) (`tart` + loopback TLS Orchard) | Apple Silicon has no nested virt for CI macOS VMs |
