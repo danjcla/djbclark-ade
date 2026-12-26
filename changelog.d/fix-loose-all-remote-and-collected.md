@@ -1,6 +1,6 @@
 ### Fixed
 
-- Routed remote `ade-tell-all-local` queued delivery and `ade_send_guard` registered-server inspection through the local daemon's authenticated registered link when the CLI lacks `--server` (#1959)
+- Routed remote `ade-tell-all-local` queued delivery always over the local daemon's authenticated registered Paseo link, and added a validated `Fleet.get` registered-route fallback in `ade_send_guard` only when the Paseo CLI lacks `--server` (#1959)
 
 ### Added
 
