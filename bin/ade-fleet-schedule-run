@@ -2644,6 +2644,10 @@ def _build_remote_reader_script(remote_state_dir: str, job: str, window_key: str
     )
 
 
+READER_ENVELOPE_KEYS = frozenset({"status", "state_exists", "state", "legacy_done", "journal_exists", "journal"})
+READER_ENVELOPE_STATUSES = frozenset({"ok", "absent", "inaccessible", "corrupt_envelope"})
+
+
 def check_peer_state(
     hosts: dict[str, dict[str, Any]],
     local_host: str,
@@ -2707,27 +2711,87 @@ def check_peer_state(
             if corrupt_rec is None:
                 corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
             continue
+        if set(payload.keys()) != READER_ENVELOPE_KEYS:
+            if corrupt_rec is None:
+                corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
+            continue
+        reader_status = payload["status"]
+        raw_state_exists = payload["state_exists"]
+        raw_journal_exists = payload["journal_exists"]
+        raw_state = payload["state"]
+        raw_legacy_done = payload["legacy_done"]
+        raw_journal = payload["journal"]
+        if not isinstance(reader_status, str) or reader_status not in READER_ENVELOPE_STATUSES:
+            if corrupt_rec is None:
+                corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
+            continue
+        if type(raw_state_exists) is not bool:
+            if corrupt_rec is None:
+                corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
+            continue
+        if type(raw_journal_exists) is not bool:
+            if corrupt_rec is None:
+                corrupt_rec = {"reason_code": "corrupt_journal_file", "source_host": h}
+            continue
 
         kind: str | None = None
         rec: dict[str, Any] | None = None
         jkind: str | None = None
         jrec: dict[str, Any] | None = None
-        reader_status = payload.get("status")
-        if reader_status == "corrupt_envelope":
-            rc_env = "corrupt_journal_file" if payload.get("journal_exists") is True else "corrupt_state_file"
+
+        if reader_status == "absent":
+            if (
+                raw_state_exists is not False
+                or raw_state is not None
+                or raw_legacy_done is not None
+                or raw_journal_exists is not False
+                or raw_journal is not None
+            ):
+                rc_abs = "corrupt_journal_file" if (raw_journal_exists is True or raw_journal is not None) else "corrupt_state_file"
+                if corrupt_rec is None:
+                    corrupt_rec = {"reason_code": rc_abs, "source_host": h}
+            continue
+        if reader_status == "inaccessible":
+            if (
+                raw_state_exists is not False
+                or raw_state is not None
+                or raw_legacy_done is not None
+                or raw_journal_exists is not False
+                or raw_journal is not None
+            ):
+                if corrupt_rec is None:
+                    corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
+                continue
+            kind, rec = "corrupt_state", {"reason_code": "peer_state_inaccessible", "source_host": h}
+        elif reader_status == "corrupt_envelope":
+            if raw_state is not None or raw_legacy_done is not None or raw_journal is not None:
+                if corrupt_rec is None:
+                    corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
+                continue
+            rc_env = "corrupt_journal_file" if raw_journal_exists is True else "corrupt_state_file"
             if corrupt_rec is None:
                 corrupt_rec = {"reason_code": rc_env, "source_host": h}
             continue
-        if reader_status == "inaccessible" or (reader_status is not None and reader_status not in ("ok", "absent")):
-            kind, rec = "corrupt_state", {"reason_code": "peer_state_inaccessible", "source_host": h}
         else:
-            state_exists = payload.get("state_exists") is True or payload.get("state") is not None
-            if state_exists:
-                if payload.get("state") is None:
+            if (
+                (not raw_state_exists and raw_state is not None)
+                or (raw_state_exists and raw_legacy_done is not None)
+                or (not _is_daily_window(window_key) and raw_legacy_done is not None)
+            ):
+                if corrupt_rec is None:
+                    corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
+                continue
+            if not raw_journal_exists and raw_journal is not None:
+                if corrupt_rec is None:
+                    corrupt_rec = {"reason_code": "corrupt_journal_file", "source_host": h}
+                continue
+
+            if raw_state_exists:
+                if raw_state is None:
                     kind, rec = "corrupt_state", {"reason_code": "corrupt_state_file", "source_host": h}
                 else:
                     kind, rec = _classify_state_record(
-                        payload["state"],
+                        raw_state,
                         job=job,
                         window_key=window_key,
                         command_digest=command_digest,
@@ -2735,9 +2799,9 @@ def check_peer_state(
                         valid_non_excluded_hosts=valid_non_excluded_hosts,
                         queried_peer_host=h,
                     )
-            elif payload.get("legacy_done") is not None and _is_daily_window(window_key):
+            elif raw_legacy_done is not None:
                 kind, rec = _classify_legacy_done_marker(
-                    payload["legacy_done"],
+                    raw_legacy_done,
                     job=job,
                     window_key=window_key,
                     command_digest=command_digest,
@@ -2745,13 +2809,12 @@ def check_peer_state(
                     queried_peer_host=h,
                 )
 
-            journal_exists = payload.get("journal_exists") is True or payload.get("journal") is not None
-            if journal_exists:
-                if payload.get("journal") is None:
+            if raw_journal_exists:
+                if raw_journal is None:
                     jkind, jrec = "corrupt_journal", {"reason_code": "corrupt_journal_file", "source_host": h}
                 else:
                     jkind, jrec = _classify_journal_data(
-                        payload["journal"],
+                        raw_journal,
                         job=job,
                         window_key=window_key,
                         command_digest=command_digest,
@@ -3714,7 +3777,7 @@ def _build_remote_exec_wrapper_script(
         "            elif k == 'ambiguous_existing':\n"
         "                emit({'status': 'ambiguous_existing', 'state_record': r, 'reason_code': 'ambiguous_existing'})\n"
         "            else:\n"
-        "                emit({'status': 'claimed_busy', 'state_record': r if k == 'claimed_busy' else None, 'reason_code': 'claimed_busy'})\n"
+        "                emit({'status': 'claimed_busy', 'state_record': None, 'reason_code': 'claimed_busy'})\n"
         "            sys.exit(0)\n"
         "        raise\n"
         "    k, r = classify_existing(dfd, now, cfg, VALID_HOSTS)\n"
@@ -3733,7 +3796,7 @@ def _build_remote_exec_wrapper_script(
         "        if k == 'already_succeeded' and isinstance(r, dict) and r.get('legacy_v1') is not True:\n"
         "            emit({'status': 'already_succeeded', 'state_record': r, 'reason_code': 'already_succeeded'}); sys.exit(0)\n"
         "        if k == 'claimed_busy':\n"
-        "            emit({'status': 'claimed_busy', 'state_record': r, 'reason_code': 'claimed_busy'}); sys.exit(0)\n"
+        "            emit({'status': 'claimed_busy', 'state_record': None, 'reason_code': 'claimed_busy'}); sys.exit(0)\n"
         "        if k == 'ambiguous_existing':\n"
         "            if cfg['allow_overlap_on_ambiguous']:\n"
         "                prior_unresolved = list(r.get('unresolved_attempts') or [])\n"
@@ -3750,7 +3813,7 @@ def _build_remote_exec_wrapper_script(
         "        if len(prior_unresolved) >= MAX_UNRESOLVED:\n"
         "            emit({'status': 'target_unresolved_full', 'reason_code': 'target_unresolved_full'}); sys.exit(0)\n"
         "    elif k is not None:\n"
-        "        emit({'status': k, 'state_record': r, 'reason_code': k}); sys.exit(0)\n"
+        "        emit({'status': k, 'state_record': None if k == 'claimed_busy' else r, 'reason_code': k}); sys.exit(0)\n"
         "    # Revalidate target hold INSIDE .exec lock immediately before writing running / spawning child\n"
         "    if cfg['mode'] == 'paseo-agent':\n"
         "        hold_reason = check_target_hold(cfg['target_host'])\n"
@@ -4019,6 +4082,30 @@ def _parse_and_validate_wrapper_sentinel(
             return obj
         if not isinstance(sr, dict):
             return None
+        if status == "claimed_busy":
+            clean = _validate_and_sanitize_state_record(sr)
+            if clean is None or clean.get("state") != "running":
+                return None
+            if job and window_key and command_digest and valid_non_excluded_hosts is not None:
+                if (
+                    clean.get("job") != job
+                    or clean.get("window_key") != window_key
+                    or clean.get("command_digest") != command_digest
+                ):
+                    return None
+                executor = clean["executor_host"]
+                if executor not in valid_non_excluded_hosts:
+                    return None
+                if queried_peer_host is not None and executor != queried_peer_host:
+                    return None
+                now_chk = time.time()
+                if clean["started_epoch"] > now_chk + MAX_CLOCK_SKEW_S:
+                    return None
+                for ue in clean.get("unresolved_attempts") or []:
+                    if ue["executor_host"] not in valid_non_excluded_hosts or ue["started_epoch"] > now_chk + MAX_CLOCK_SKEW_S:
+                        return None
+            obj["state_record"] = clean
+            return obj
         if job and window_key and command_digest and valid_non_excluded_hosts is not None:
             k, clean = _classify_state_record(
                 sr,
@@ -4029,7 +4116,7 @@ def _parse_and_validate_wrapper_sentinel(
                 valid_non_excluded_hosts=valid_non_excluded_hosts,
                 queried_peer_host=queried_peer_host,
             )
-            expected_kind = {"already_succeeded": "succeeded", "ambiguous_existing": "ambiguous", "claimed_busy": "running"}[status]
+            expected_kind = {"already_succeeded": "succeeded", "ambiguous_existing": "ambiguous"}[status]
             if k != expected_kind:
                 return None
             obj["state_record"] = clean

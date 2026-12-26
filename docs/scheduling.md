@@ -1051,9 +1051,11 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
   The remote peer reader distinguishes missing directories (`ENOENT` -> `absent`) from permission/untrusted-path errors
   (`inaccessible`, which fails closed as `peer_state_inaccessible`), serializes compact UTF-8 JSON bounded to
   `<= 2 * MAX_MARKER_BYTES + 4096` bytes, and emits a typed `corrupt_envelope` on decode/recursion/size errors;
-  `check_peer_state()` treats any zero-exit oversized, undecodable, non-object, or `corrupt_envelope` peer response as
-  fail-closed peer corruption (retaining unreachable handling only for genuine nonzero or timed-out SSH transport
-  failures). Remote wrapper and remote replica writer share the
+  `check_peer_state()` enforces the exact closed 6-key reader envelope (`status`, `state_exists`, `state`,
+  `legacy_done`, `journal_exists`, `journal` with strict boolean presence flags and consistent status/field
+  combinations) and treats any zero-exit oversized, undecodable, non-object, schema-violating, or `corrupt_envelope`
+  peer response as fail-closed peer corruption (retaining unreachable handling only for genuine nonzero or timed-out
+  SSH transport failures). Remote wrapper and remote replica writer share the
   same state classifier: the replica writer refuses to overwrite any unknown `state`, malformed `ambiguous`, invalid
   `running`, or corrupt record (`corrupt_existing`). State records distinguish `executor_host` from `replicated_from`
   and require explicit integer `exit_code` (`0..255`) on `succeeded` records; third-host observers accept a peer's

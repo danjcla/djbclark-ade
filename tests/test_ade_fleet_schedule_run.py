@@ -193,7 +193,10 @@ def _ssh_target_alias(argv: list[str]) -> str:
 
 
 def _empty_reader() -> dict:
-    return _bproc(0, json.dumps({"state_exists": False, "state": None, "legacy_done": None}).encode("utf-8"))
+    return _bproc(0, json.dumps({
+        "status": "ok", "state_exists": False, "state": None,
+        "legacy_done": None, "journal_exists": False, "journal": None,
+    }).encode("utf-8"))
 
 
 # --- 1. Host selection, ordering, beacons, dry-run ---
@@ -326,7 +329,7 @@ def test_transport_255_vs_workload_255_and_recheck_before_second_candidate(tmp_p
                     "window_key": "2026-12-26", "command_digest": digest,
                     "executor_host": "vps-hub", "exit_code": 0,
                 }
-                return _bproc(0, json.dumps({"state_exists": True, "state": done, "legacy_done": None}).encode("utf-8"))
+                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": done, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
             return _empty_reader()
         if _is_wrapper_cmd(argv):
             return _bproc(255, b"", b"ssh: connect to host vps-hub port 22: Connection refused")
@@ -724,7 +727,7 @@ def test_peer_reconciliation_and_direct_allow_overlap_on_ambiguous(tmp_path: Pat
                 "window_key": "2026-12-26", "command_digest": digest,
                 "executor_host": "vps-hub", "exit_code": 0,
             }
-            return _bproc(0, json.dumps({"state_exists": True, "state": succ, "legacy_done": None}).encode("utf-8"))
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": succ, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
         return _empty_reader()
 
     monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_reconcile)
@@ -780,7 +783,7 @@ def test_third_host_replica_accepted_and_excluded_executor_rejected(tmp_path: Pa
 
     def fake_rep(argv, **kwargs):
         if _is_reader_cmd(argv) and _ssh_target_alias(argv) == "bigmac":
-            return _bproc(0, json.dumps({"state_exists": True, "state": valid_replica, "legacy_done": None}).encode("utf-8"))
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": valid_replica, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
         if _is_reader_cmd(argv):
             return _bproc(255, b"", b"ssh: connect to host vps-hub port 22: Connection refused")
         ran.append(argv)
@@ -879,7 +882,7 @@ def test_daily_only_legacy_done_and_never_reconciles_journal(tmp_path: Path, mon
 
     daily_leg = {"schema_version": 1, "status": "succeeded", "job": "leg-job", "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0}
     monkeypatch.setattr(mod, "_run_subprocess_bounded", lambda argv, **kw: (
-        _bproc(0, json.dumps({"state_exists": False, "state": None, "legacy_done": daily_leg}).encode("utf-8"))
+        _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": daily_leg, "journal_exists": False, "journal": None}).encode("utf-8"))
         if _is_reader_cmd(argv) else _bproc(0)
     ))
     rc = mod.main([
@@ -910,9 +913,9 @@ def test_full_peer_conflict_scan_and_bound_writer_ack_and_legacy_respect(tmp_pat
 
     def fake_scan(argv, **kwargs):
         if _is_reader_cmd(argv) and _ssh_target_alias(argv) == "bigmac":
-            return _bproc(0, json.dumps({"state_exists": True, "state": bigmac_succ, "legacy_done": None}).encode("utf-8"))
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": bigmac_succ, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
         if _is_reader_cmd(argv) and _ssh_target_alias(argv) == "vps-hub":
-            return _bproc(0, json.dumps({"state_exists": True, "state": vps_conflict, "legacy_done": None}).encode("utf-8"))
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": vps_conflict, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
         return _empty_reader()
 
     monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_scan)
@@ -1724,7 +1727,7 @@ def test_r6_legacy_journal_blocks_local_and_wrapper_and_reconciliation_cache_rac
         "schema_version": 1, "state": "succeeded", "job": "rec-busy", "window_key": "2026-12-26",
         "command_digest": dig_c, "executor_host": "vps-hub", "exit_code": 0, "attempt_id": "att-peer-1",
     }
-    monkeypatch.setattr(mod, "_run_subprocess_bounded", lambda argv, **kw: _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": peer_ok, "legacy_done": None}).encode("utf-8")))
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", lambda argv, **kw: _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": peer_ok, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8")))
     dfd_c = os.open(jdir_c, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     lfd_c = mod._open_and_verify_lock_fd(dfd_c, ".exec.2026-12-26.lock")
     fcntl.flock(lfd_c, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1783,7 +1786,7 @@ def test_r6_legacy_journal_blocks_local_and_wrapper_and_reconciliation_cache_rac
     assert (state / "close-corrupt" / "2026-12-26.journal.json").exists()
 
     # (e) Peer reconciliation with local dir_fsync_failed -> ok_durability_warning, NOT clean reconciled_succeeded, keeps journal!
-    monkeypatch.setattr(mod, "_run_subprocess_bounded", lambda argv, **kw: _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": peer_ok, "legacy_done": None}).encode("utf-8")))
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", lambda argv, **kw: _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": peer_ok, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8")))
     monkeypatch.setattr(mod, "_publish_state_monotonic_locked", lambda *a, **kw: ("ok", peer_ok, "dir_fsync_failed"))
     rc_e = mod.main([
         "--job", "rec-busy", "--window-key", "2026-12-26", "--fleet-overlay", str(fleet),
@@ -1918,7 +1921,7 @@ def test_r7_two_invocation_durability_reconfirmation_before_journal_clear(tmp_pa
     }
     monkeypatch.setattr(
         mod, "_run_subprocess_bounded",
-        lambda argv, **kw: _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": peer_ok, "legacy_done": None}).encode("utf-8")),
+        lambda argv, **kw: _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": peer_ok, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8")),
     )
 
     real_fsync = os.fsync
@@ -1994,6 +1997,7 @@ def test_r7_peer_precedence_inaccessible_and_running_never_masked_by_legacy_v1(t
                 return _bproc(0, json.dumps({
                     "status": "ok", "state_exists": False, "state": None,
                     "legacy_done": {"schema_version": 1, "status": "succeeded", "job": "prec-run", "window_key": "2026-12-26", "host": "bigmac", "exit_code": 0},
+                    "journal_exists": False, "journal": None,
                 }).encode("utf-8"))
             return _bproc(0, json.dumps({
                 "status": "ok", "state_exists": True, "legacy_done": None,
@@ -2002,6 +2006,7 @@ def test_r7_peer_precedence_inaccessible_and_running_never_masked_by_legacy_v1(t
                     "command_digest": dig1, "attempt_id": "att-live", "executor_host": "vps-hub",
                     "started_epoch": now - 10.0, "ttl_s": 120.0, "expires_epoch": now + 110.0,
                 },
+                "journal_exists": False, "journal": None,
             }).encode("utf-8"))
         launches.append(argv)
         return _bproc(0, b"ok")
@@ -2026,8 +2031,9 @@ def test_r7_peer_precedence_inaccessible_and_running_never_masked_by_legacy_v1(t
                     return _bproc(0, json.dumps({
                         "status": "ok", "state_exists": False, "state": None,
                         "legacy_done": {"schema_version": 1, "status": "succeeded", "job": job_name, "window_key": "2026-12-26", "host": "bigmac", "exit_code": 0},
+                        "journal_exists": False, "journal": None,
                     }).encode("utf-8"))
-                return _bproc(0, json.dumps({"status": "inaccessible", "state_exists": False, "state": None, "legacy_done": None}).encode("utf-8"))
+                return _bproc(0, json.dumps({"status": "inaccessible", "state_exists": False, "state": None, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
             launches.append(argv)
             return _bproc(0, b"ok")
         return _fn
@@ -2279,7 +2285,7 @@ def test_r8_atomic_in_lock_journal_retirement_and_pruner_skips_pending_journal(t
     }
     monkeypatch.setattr(
         mod, "_run_subprocess_bounded",
-        lambda argv, **kw: _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": peer_ok, "legacy_done": None}).encode("utf-8")),
+        lambda argv, **kw: _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": peer_ok, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8")),
     )
     lock_held_at_unlink = {"held": False}
     orig_clear = mod._journal_clear_all
@@ -2336,8 +2342,8 @@ def test_r8_peer_ambiguity_blocks_legacy_v1_even_under_allow_overlap(tmp_path: P
     def fake_peers(argv, **kw):
         if _is_reader_cmd(argv):
             if "bigmac" in argv:
-                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_rec, "legacy_done": None}).encode("utf-8"))
-            return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": leg_done}).encode("utf-8"))
+                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_rec, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": leg_done, "journal_exists": False, "journal": None}).encode("utf-8"))
         if _is_writer_cmd(argv):
             return _bproc(0, _make_bound_writer_ack(argv, "ok"))
         exec_calls.append(argv)
@@ -2572,8 +2578,8 @@ def test_r9_peer_ambiguity_propagates_allow_legacy_false_to_wrapper_and_acceptan
     def fake_real_b_wrapper(argv, **kw):
         if _is_reader_cmd(argv):
             if "bigmac" in argv:
-                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac, "legacy_done": None}).encode("utf-8"))
-            return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": leg_b}).encode("utf-8"))
+                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": leg_b, "journal_exists": False, "journal": None}).encode("utf-8"))
         if _is_writer_cmd(argv):
             return _bproc(0, _make_bound_writer_ack(argv, "ok"))
         cfg = _extract_embedded_cfg(argv)
@@ -2606,8 +2612,8 @@ def test_r9_peer_ambiguity_propagates_allow_legacy_false_to_wrapper_and_acceptan
     def fake_mock_legacy_frame(argv, **kw):
         if _is_reader_cmd(argv):
             if "bigmac" in argv:
-                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac_b, "legacy_done": None}).encode("utf-8"))
-            return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": leg_b_mock}).encode("utf-8"))
+                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac_b, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": leg_b_mock, "journal_exists": False, "journal": None}).encode("utf-8"))
         cfg = _extract_embedded_cfg(argv)
         return _bproc(0, _make_wrapper_sentinel({
             "version": 1, "attempt_id": cfg["attempt_id"], "status": "already_succeeded",
@@ -2663,7 +2669,7 @@ def test_r10_local_legacy_receipt_between_candidates_cannot_bypass_peer_ambiguit
         def fake_sub(argv, **kw):
             if _is_reader_cmd(argv):
                 if "bigmac" in argv:
-                    return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac, "legacy_done": None}).encode("utf-8"))
+                    return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
                 return _empty_reader()
             if _is_writer_cmd(argv):
                 return _bproc(0, _make_bound_writer_ack(argv, "ok"))
@@ -2772,8 +2778,8 @@ def test_r10_cached_legacy_state_json_blocked_in_remote_wrapper_local_target_and
     def fake_real_wrap_cached(argv, **kw):
         if _is_reader_cmd(argv):
             if "bigmac" in argv:
-                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac, "legacy_done": None}).encode("utf-8"))
-            return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": cached_leg_b, "legacy_done": None}).encode("utf-8"))
+                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": cached_leg_b, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"))
         if _is_writer_cmd(argv):
             return _bproc(0, _make_bound_writer_ack(argv, "ok"))
         cfg = _extract_embedded_cfg(argv)
@@ -3553,4 +3559,224 @@ def test_r12_deeply_nested_journal_and_malformed_reader_envelope_fail_closed_ove
     assert rc_c == 0
     out_c = json.loads(capsys.readouterr().out)
     assert out_c["status"] == "already_succeeded_peer"
+
+
+def test_r13_malformed_reader_json_objects_fail_closed_over_legacy_and_verified_success(tmp_path: Path, monkeypatch, capsys):
+    """Malformed zero-exit JSON objects fail closed over both peer legacy_v1 and digest-verified succeeded; valid absent stays clean."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=True, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+
+    def run_pair(job_name: str, peer_b_obj: dict, *, peer_c_verified: bool) -> tuple[int, dict]:
+        dig = mod.compute_command_digest(mode="exec", job=job_name, raw_cmd=["true"], allow_exit={0})
+        if peer_c_verified:
+            peer_c_env = {
+                "status": "ok", "state_exists": True, "legacy_done": None,
+                "state": {
+                    "schema_version": 1, "state": "succeeded", "job": job_name, "window_key": "2026-12-26",
+                    "command_digest": dig, "executor_host": "vps-hub", "exit_code": 0, "attempt_id": "att-c-ver",
+                },
+                "journal_exists": False, "journal": None,
+            }
+        else:
+            peer_c_env = {
+                "status": "ok", "state_exists": False, "state": None,
+                "legacy_done": {
+                    "schema_version": 1, "status": "succeeded", "job": job_name,
+                    "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0,
+                },
+                "journal_exists": False, "journal": None,
+            }
+
+        def fake_sub(argv, **kw):
+            if _is_reader_cmd(argv):
+                if _ssh_target_alias(argv) == "bigmac":
+                    return _bproc(0, json.dumps(peer_b_obj).encode("utf-8"))
+                return _bproc(0, json.dumps(peer_c_env).encode("utf-8"))
+            raise AssertionError(f"unexpected workload exec: {argv}")
+
+        monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_sub)
+        rc = mod.main([
+            "--job", job_name, "--window-key", "2026-12-26", "--hosts", "vps-hub,mac",
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+        ])
+        out = json.loads(capsys.readouterr().out)
+        return rc, out
+
+    sample_dig = "c" * 64
+    sample_succ = {
+        "schema_version": 1, "state": "succeeded", "job": "x", "window_key": "2026-12-26",
+        "command_digest": sample_dig, "executor_host": "bigmac", "exit_code": 0,
+    }
+    sample_leg = {
+        "schema_version": 1, "status": "succeeded", "job": "x", "window_key": "2026-12-26",
+        "host": "bigmac", "exit_code": 0,
+    }
+    bad_objects = [
+        ("empty", {}, "corrupt_state_file"),
+        ("nullst", {"status": None, "state_exists": False, "state": None, "legacy_done": None, "journal_exists": False, "journal": None}, "corrupt_state_file"),
+        ("nost", {"state_exists": False, "state": None, "legacy_done": None, "journal_exists": False, "journal": None}, "corrupt_state_file"),
+        ("badjbool", {"status": "ok", "state_exists": False, "state": None, "legacy_done": None, "journal_exists": "false", "journal": None}, "corrupt_journal_file"),
+        ("badsbool", {"status": "ok", "state_exists": 0, "state": None, "legacy_done": None, "journal_exists": False, "journal": None}, "corrupt_state_file"),
+        ("absleg", {"status": "absent", "state_exists": False, "state": None, "legacy_done": sample_leg, "journal_exists": False, "journal": None}, "corrupt_state_file"),
+        ("absst", {"status": "absent", "state_exists": True, "state": sample_succ, "legacy_done": None, "journal_exists": False, "journal": None}, "corrupt_state_file"),
+        ("okfnon", {"status": "ok", "state_exists": False, "state": sample_succ, "legacy_done": None, "journal_exists": False, "journal": None}, "corrupt_state_file"),
+        ("okjfnon", {"status": "ok", "state_exists": False, "state": None, "legacy_done": None, "journal_exists": False, "journal": {"x": 1}}, "corrupt_journal_file"),
+        ("extrakey", {"status": "ok", "state_exists": False, "state": None, "legacy_done": None, "journal_exists": False, "journal": None, "extra": 1}, "corrupt_state_file"),
+        ("envnon", {"status": "corrupt_envelope", "state_exists": False, "state": sample_succ, "legacy_done": None, "journal_exists": False, "journal": None}, "corrupt_state_file"),
+    ]
+    for peer_c_verified, mode_tag in ((False, "leg"), (True, "ver")):
+        for tag, obj_b, exp_rc in bad_objects:
+            jname = f"r13-{mode_tag}-{tag}"
+            rc, out = run_pair(jname, obj_b, peer_c_verified=peer_c_verified)
+            assert rc == 1, f"{jname} must fail closed"
+            assert out["status"] == "ambiguous_fail_closed"
+            assert out["reason_code"] == exp_rc
+            assert not (state / jname / "2026-12-26.state.json").exists()
+
+    # Positive control: valid closed "absent" envelope on peer B allows peer C legacy_v1 AND verified succeeded!
+    valid_absent = {
+        "status": "absent", "state_exists": False, "state": None,
+        "legacy_done": None, "journal_exists": False, "journal": None,
+    }
+    for peer_c_verified, mode_tag in ((False, "okleg"), (True, "okver")):
+        rc_ok, out_ok = run_pair(f"r13-abs-{mode_tag}", valid_absent, peer_c_verified=peer_c_verified)
+        assert rc_ok == 0 and out_ok["status"] == "already_succeeded_peer"
+
+
+def test_r13_claimed_busy_lease_crossing_in_transit_stays_exit_4_and_retires_current_attempt(tmp_path: Path, monkeypatch, capsys):
+    """claimed_busy stays exit 4 even when running lease crosses expiry in transit, retiring only the current dispatch attempt."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=True, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+    real_time = time.time
+    now = real_time()
+
+    b_root = Path(os.environ["HOME"]) / "r13-target-state"
+    b_root.mkdir(mode=0o700)
+
+    # (a) Real generated wrapper under held .exec lock (and unheld lock with live running) whose lease expires before initiator parsing
+    for overlap_flag, hold_lock, suffix in ((False, True, "held-def"), (True, True, "held-ovl"), (False, False, "live-def")):
+        job_n = f"r13-busy-{suffix}"
+        dig_n = mod.compute_command_digest(mode="exec", job=job_n, raw_cmd=["true"], allow_exit={0})
+        jdir_b = b_root / job_n
+        jdir_b.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(jdir_b, 0o700)
+        # Running receipt valid RIGHT NOW (expires in 15s), will be expired after initiator clock advances +30s post-wrapper!
+        run_rec = {
+            "schema_version": 1, "state": "running", "job": job_n, "window_key": "2026-12-26",
+            "command_digest": dig_n, "attempt_id": "att-active-peer", "executor_host": "vps-hub",
+            "initiator_host": "vps-hub", "started_at": mod._utc_now_iso(now - 105.0),
+            "started_epoch": now - 105.0, "ttl_s": 120.0, "expires_epoch": now + 15.0,
+            "expires_at": mod._utc_now_iso(now + 15.0),
+        }
+        sf_b = jdir_b / "2026-12-26.state.json"
+        sf_b.write_text(json.dumps(run_rec), encoding="utf-8")
+        os.chmod(sf_b, 0o600)
+
+        init_jpath = state / job_n / "2026-12-26.journal.json"
+        if overlap_flag:
+            init_jpath.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for anc in (state.parent.parent.parent, state.parent.parent, state.parent, state, init_jpath.parent):
+                if anc.exists():
+                    os.chmod(anc, 0o700)
+            init_jpath.write_text(json.dumps({
+                "schema_version": 1, "job": job_n, "window_key": "2026-12-26", "command_digest": dig_n,
+                "unresolved": {
+                    "att-old-init": {
+                        "attempt_id": "att-old-init", "target_host": "bigmac", "initiator_host": "mac",
+                        "started_at": mod._utc_now_iso(now - 200), "started_epoch": now - 200,
+                    },
+                },
+            }), encoding="utf-8")
+            os.chmod(init_jpath, 0o600)
+
+        clock_offset = {"dt": 0.0}
+        monkeypatch.setattr(mod.time, "time", lambda _o=clock_offset: real_time() + _o["dt"])
+        fallback_ran: list[list[str]] = []
+
+        lfd_b = -1
+        if hold_lock:
+            lfd_b = os.open(jdir_b / ".exec.2026-12-26.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(lfd_b, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            def fake_transit(argv, _off=clock_offset, _fb=fallback_ran, **kw):
+                if _is_reader_cmd(argv):
+                    return _empty_reader()
+                if _is_wrapper_cmd(argv):
+                    cfg = _extract_embedded_cfg(argv)
+                    cfg["state_dir"] = str(b_root)
+                    p = subprocess.run([sys.executable, "-c", mod._build_remote_exec_wrapper_script(cfg)], capture_output=True, timeout=15)
+                    # Simulate lease crossing expiry in transit BEFORE initiator parses sentinel!
+                    _off["dt"] = 30.0
+                    return _bproc(p.returncode, p.stdout, p.stderr)
+                _fb.append(argv)
+                return _bproc(0, b"fallback-should-not-run")
+
+            monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_transit)
+            cli = [
+                "--job", job_n, "--window-key", "2026-12-26", "--hosts", "vps-hub,mac", "--strict-order",
+                "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+                "--state-dir", str(state), "--no-notify", "--json",
+            ]
+            if overlap_flag:
+                cli.append("--allow-overlap-on-ambiguous")
+            cli.extend(["--", "true"])
+            rc = mod.main(cli)
+            assert rc == 4
+            out = json.loads(capsys.readouterr().out)
+            assert out["status"] == "in_progress"
+            assert out["state_record"] is None
+            assert fallback_ran == []
+            if overlap_flag:
+                assert set(json.loads(init_jpath.read_text(encoding="utf-8"))["unresolved"].keys()) == {"att-old-init"}
+            else:
+                assert not init_jpath.exists()
+        finally:
+            monkeypatch.setattr(mod.time, "time", real_time)
+            if lfd_b >= 0:
+                fcntl.flock(lfd_b, fcntl.LOCK_UN)
+                os.close(lfd_b)
+
+    # (b) Direct defense-in-depth production parser check: mocked claimed_busy carrying a just-expired running snapshot
+    dig_p = "d" * 64
+    expired_running = {
+        "schema_version": 1, "state": "running", "job": "parse-busy", "window_key": "2026-12-26",
+        "command_digest": dig_p, "attempt_id": "att-exp-in-transit", "executor_host": "vps-hub",
+        "initiator_host": "vps-hub", "started_at": mod._utc_now_iso(now - 125.0),
+        "started_epoch": now - 125.0, "ttl_s": 120.0, "expires_epoch": now - 5.0,
+        "expires_at": mod._utc_now_iso(now - 5.0),
+    }
+    ok_frame = _make_wrapper_sentinel({
+        "version": 1, "attempt_id": "att-caller", "status": "claimed_busy",
+        "state_record": expired_running, "reason_code": "claimed_busy",
+    })
+    parsed_ok = mod._parse_and_validate_wrapper_sentinel(
+        ok_frame, expected_attempt_id="att-caller", job="parse-busy", window_key="2026-12-26",
+        command_digest=dig_p, valid_non_excluded_hosts={"mac", "vps-hub"}, queried_peer_host="vps-hub",
+    )
+    assert parsed_ok is not None and parsed_ok["status"] == "claimed_busy"
+    assert parsed_ok["state_record"]["attempt_id"] == "att-exp-in-transit"
+
+    # Invalid snapshots MUST still be rejected by _parse_and_validate_wrapper_sentinel
+    bad_snapshots = [
+        {**expired_running, "command_digest": "e" * 64},  # wrong digest
+        {**expired_running, "state": "ambiguous", "reason_code": "timeout_exec"},  # wrong state
+        {**expired_running, "executor_host": "dann", "host": "dann"},  # excluded host
+        {**expired_running, "executor_host": "mac", "host": "mac"},  # wrong queried_peer_host
+        {**expired_running, "started_epoch": now + 300.0},  # future clock skew
+    ]
+    for bad_sr in bad_snapshots:
+        bad_frame = _make_wrapper_sentinel({
+            "version": 1, "attempt_id": "att-caller", "status": "claimed_busy",
+            "state_record": bad_sr, "reason_code": "claimed_busy",
+        })
+        assert mod._parse_and_validate_wrapper_sentinel(
+            bad_frame, expected_attempt_id="att-caller", job="parse-busy", window_key="2026-12-26",
+            command_digest=dig_p, valid_non_excluded_hosts={"mac", "vps-hub"}, queried_peer_host="vps-hub",
+        ) is None
+
 
