@@ -599,14 +599,27 @@ id = "pi-goal-pace-continuations"
 component = "pi-goal"
 repo = "frdminc/pi-goal"
 branch = "pace-continuations"
-expected_head = "8bc51994b411ae1216b1f33980b3cb13317f3f1e"
+expected_head = "451f7382ba20e7abdd184b37e0cf15e3234ebc92"
 intent = "pace pi-goal continuations with min interval, idle exponential backoff, and max idle self-pause (cost-driver fix)"
 target = "pigoal-build-1"
 status = "carried"
 upstream = "https://github.com/Michaelliv/pi-goal/pull/19"
 trial_required = false
 order = 97
-notes = "operator-prioritized 2026-12-01 cost-driver fix (Issue #1157, investigated & patched by Dann 11 52a19010); upstream PR https://github.com/Michaelliv/pi-goal/pull/19 (branch pace-continuations @ 8bc51994b411ae1216b1f33980b3cb13317f3f1e, 32 tests passing); live-patched in ~/.pi/agent/npm/node_modules/pi-goal/.pi/extensions/pi-goal/continuation-pacing.ts; protected by config/forks.toml + 20-pi-extensions pacing guard"
+notes = "operator-prioritized 2026-12-01 cost-driver fix (Issue #1157, investigated & patched by Dann 11 52a19010); upstream PR https://github.com/Michaelliv/pi-goal/pull/19 (branch pace-continuations @ 8bc51994b411ae1216b1f33980b3cb13317f3f1e, 32 tests passing); live-patched in ~/.pi/agent/npm/node_modules/pi-goal/.pi/extensions/pi-goal/continuation-pacing.ts; protected by config/forks.toml + 20-pi-extensions pacing guard | 2026-12-26: refreshed expected_head to 451f7382ba20e7abdd184b37e0cf15e3234ebc92 (persists idle pause before notifying Pi, Refs Michaelliv/pi-goal#20, 33 tests passing; reported by pi-goal-lead 24086bf6)."
+
+[[pick]]
+id = "pi-goal-continuation-cap-and-quiet"
+component = "pi-goal"
+repo = "frdminc/pi-goal"
+branch = "feat/continuation-cap-and-quiet"
+expected_head = "64193b385e97ff588aa815264f056d940d91e6d1"
+intent = "cap pi-goal total continuations (PI_GOAL_MAX_CONTINUATIONS default 60) and default to quiet continuations (PI_GOAL_VERBOSE_CONTINUATIONS)"
+target = "pigoal-build-1"
+status = "carried"
+trial_required = false
+order = 98
+notes = "2026-12-26: stacked on frdminc/pi-goal:pace-continuations @ 451f7382ba20e7abdd184b37e0cf15e3234ebc92 so upstream PR https://github.com/Michaelliv/pi-goal/pull/19 stays focused; tracks the live-only Dec 1 patches (continuationCount reset on pause/session_start, idle /goal resume ctx persistence, 37/37 tests passing, zero diff against live ~/.pi/agent/npm/node_modules/pi-goal/.pi/extensions/pi-goal/; reported by pi-goal-lead 24086bf6); separate entry so dropping pi-goal-pace-continuations after PR #19 merges does not drop these patches."
 
 [[pick]]
 id = "desktop-disable-app-updates"

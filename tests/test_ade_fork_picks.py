@@ -109,7 +109,7 @@ AUDITED = 'audited_base = "v0.21.1"'
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == 85
+    assert len(by_id) == 86
     upstream_backports = {
         "paseo-upstream-invalid-session-mode-drop": ("657e94e8ebcb6fe50040cacfe29050bfad94b9bd", 144, False),
         "paseo-upstream-durable-agent-subscriptions": ("b97d21a7dfac3c1035f13ea607c42ca8d6def5b4", 145, True),
@@ -184,11 +184,20 @@ def test_shipped_registry_is_valid():
     assert pi_goal_pace["component"] == "pi-goal"
     assert pi_goal_pace["repo"] == "frdminc/pi-goal"
     assert pi_goal_pace["branch"] == "pace-continuations"
-    assert pi_goal_pace["expected_head"] == "8bc51994b411ae1216b1f33980b3cb13317f3f1e"
+    assert pi_goal_pace["expected_head"] == "451f7382ba20e7abdd184b37e0cf15e3234ebc92"
     assert pi_goal_pace["targets"] == ["pigoal-build-1"]
     assert pi_goal_pace["status"] == "carried"
     assert pi_goal_pace["upstream"] == "https://github.com/Michaelliv/pi-goal/pull/19"
     assert pi_goal_pace["trial_required"] is False
+    pi_goal_cap = by_id["pi-goal-continuation-cap-and-quiet"]
+    assert pi_goal_cap["component"] == "pi-goal"
+    assert pi_goal_cap["repo"] == "frdminc/pi-goal"
+    assert pi_goal_cap["branch"] == "feat/continuation-cap-and-quiet"
+    assert pi_goal_cap["expected_head"] == "64193b385e97ff588aa815264f056d940d91e6d1"
+    assert pi_goal_cap["targets"] == ["pigoal-build-1"]
+    assert pi_goal_cap["status"] == "carried"
+    assert pi_goal_cap["order"] == 98
+    assert pi_goal_cap["trial_required"] is False
     pr_radar_gitlink = by_id["pr-radar-gitlink-casefold"]
     assert pr_radar_gitlink["component"] == "pr-radar"
     assert pr_radar_gitlink["repo"] == "frdminc/paseo-plugins-omercnet"
