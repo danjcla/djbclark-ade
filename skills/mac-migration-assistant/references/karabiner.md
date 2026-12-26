@@ -4,7 +4,7 @@
 
 1. Record the version, installation method, profiles, and remaps needed for login or navigation. Test a built-in or wired keyboard and pointer with Karabiner quit, including the normal login prompt. Re-enable Karabiner if preparation stops here.
 2. Back up the entire `~/.config/karabiner` directory to an independently reachable private backup. Verify `karabiner.json`, custom rule assets, and any referenced scripts. Preserve any symlink targets. If you move the config, Karabiner documents linking the **directory** rather than linking only `karabiner.json`, so file changes are detected.
-3. With approval, use Karabiner’s built-in uninstaller before the live transfer or before taking its source snapshot. Keep the verified config backup and confirm basic input afterward. If you are using an existing backup from before removal, plan for a stale installation on the destination.
+3. Before running Karabiner’s built-in uninstaller ahead of the live transfer or source snapshot, pass the complete safety gate: confirm an independent built-in or wired keyboard and pointer work without remaps (including at the login prompt), confirm local admin and recovery access, verify the `~/.config/karabiner` backup, and get explicit operator approval before uninstalling or rebooting. After reboot, restrict any manual root cleanup strictly to files verified as belonging to the removed installation. If you are using an existing backup from before removal, plan for a stale installation on the destination.
 
 ## After the transfer
 
