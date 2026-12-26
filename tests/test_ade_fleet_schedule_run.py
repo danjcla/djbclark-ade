@@ -2182,12 +2182,12 @@ def test_r8_persistent_ancestor_eio_blocks_both_run1_and_run2_local_and_wrapper(
         "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
         "--state-dir", str(nested_state), "--no-notify", "--json", "--", "work",
     ]
-    # Run 1 creates nested-r8/sub/state/retry-anc, hits EIO on HOME parent_fd, exits 1 with zero SSH
+    # Run 1 creates nested-r8/sub/state/retry-anc, hits EIO on HOME parent_fd, exits 1 with zero workload SSH dispatch
     assert mod.main(args) == 1 and ran == []
     assert json.loads(capsys.readouterr().out)["status"] == "pre_dispatch_durability_failed"
     assert (nested_state / "retry-anc").is_dir()
 
-    # Run 2 opens the NOW-VISIBLE directory hierarchy, STILL hits EIO on HOME parent_fd, exits 1 with zero SSH!
+    # Run 2 opens the NOW-VISIBLE directory hierarchy, STILL hits EIO on HOME parent_fd, exits 1 with zero workload SSH dispatch!
     assert mod.main(args) == 1 and ran == []
     assert json.loads(capsys.readouterr().out)["status"] == "pre_dispatch_durability_failed"
     monkeypatch.setattr(mod.os, "fsync", real_fsync)
@@ -2418,3 +2418,223 @@ def test_r8_dry_run_distinguishes_enoent_from_inaccessible_or_untrusted_local_di
     rc_perm, out_perm = run_dry("dry-perm")
     assert rc_perm == 1 and out_perm["status"] == "local_state_inaccessible"
     monkeypatch.setattr(mod, "_open_trusted_dir_chain", orig_chain)
+
+
+# --- 15. Round 9 regressions (HIGH II.1, MEDIUM II.2, LOW II.3) ---
+
+
+def test_r9_outside_home_root_owned_parent_fsync_retry_and_same_inode_check(tmp_path: Path, monkeypatch, capsys):
+    """Outside-HOME path under root-owned sticky /tmp syncs /tmp on BOTH Run 1 and Run 2 (local & remote wrapper); inode mismatch fails closed."""
+    _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=False, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+
+    tmp_real = Path(os.path.realpath("/tmp"))
+    tmp_st = tmp_real.stat()
+    assert tmp_st.st_uid == 0 and (tmp_st.st_mode & stat.S_ISVTX)
+    tmp_key = (tmp_st.st_dev, tmp_st.st_ino)
+
+    uniq = mod.secrets.token_hex(6)
+    loc_outside_base = tmp_real / f"ade-r9-loc-{uniq}"
+    loc_outside_state = loc_outside_base / "state"
+    wrap_outside_base = tmp_real / f"ade-r9-wrap-{uniq}"
+    wrap_outside_state = wrap_outside_base / "state"
+
+    real_fsync = os.fsync
+    ran: list[list[str]] = []
+
+    def fail_only_root_tmp(fd):
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) == tmp_key:
+            raise OSError(errno.EIO, "persistent root-owned sticky /tmp EIO")
+        return real_fsync(fd)
+
+    try:
+        # 1. Local outside-HOME path under root-owned sticky /tmp across TWO invocations (zero workload SSH dispatch!)
+        monkeypatch.setattr(mod.os, "fsync", fail_only_root_tmp)
+        monkeypatch.setattr(
+            mod, "_run_subprocess_bounded",
+            lambda argv, **kw: _empty_reader() if _is_reader_cmd(argv) else (ran.append(argv) or _bproc(0, b"ok")),
+        )
+        loc_args = [
+            "--job", "r9-loc", "--window-key", "2026-12-26", "--hosts", "vps-hub",
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(loc_outside_state), "--remote-state-dir", str(loc_outside_state),
+            "--no-notify", "--json", "--", "work",
+        ]
+        assert mod.main(loc_args) == 1 and ran == []
+        assert json.loads(capsys.readouterr().out)["status"] == "pre_dispatch_durability_failed"
+        assert loc_outside_base.is_dir()
+
+        # Run 2 opens now-visible ade-r9-loc-<uniq> directly below root-owned /tmp -> STILL fails closed on /tmp EIO!
+        assert mod.main(loc_args) == 1 and ran == []
+        assert json.loads(capsys.readouterr().out)["status"] == "pre_dispatch_durability_failed"
+        monkeypatch.setattr(mod.os, "fsync", real_fsync)
+
+        # 2. Real generated remote wrapper outside-HOME under root-owned sticky /tmp across TWO invocations
+        marker = tmp_path / "r9-wrap-child.txt"
+
+        def run_wrap_outside(attempt_id: str):
+            wcfg = {
+                "state_dir": str(wrap_outside_state), "job": "r9-wrap", "window_key": "2026-12-26", "is_daily": True,
+                "command_digest": "a" * 64, "attempt_id": attempt_id, "initiator_host": "mac",
+                "target_host": "vps-hub", "mode": "exec", "allow_exit": [0],
+                "allow_overlap_on_ambiguous": False, "allow_legacy": True,
+                "valid_non_excluded_hosts": ["vps-hub", "mac"],
+                "argv": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+                "exec_path_list": ["/usr/bin"], "timeout_s": 5, "grace_s": 1, "claim_ttl_s": 120,
+                "max_capture_bytes": 65536, "max_marker_bytes": 65536,
+                "state_name": "2026-12-26.state.json", "legacy_done_name": "2026-12-26.done.json",
+                "lock_name": ".exec.2026-12-26.lock",
+            }
+            wscript = mod._build_remote_exec_wrapper_script(wcfg)
+            inject = (
+                "import os as _os, errno as _er\n"
+                f"_TMP_KEY = ({tmp_key[0]!r}, {tmp_key[1]!r})\n"
+                "_orig_fsync = _os.fsync\n"
+                "def _fail_tmp(fd):\n"
+                "    st = _os.fstat(fd)\n"
+                "    if (st.st_dev, st.st_ino) == _TMP_KEY: raise OSError(_er.EIO, 'tmp eio')\n"
+                "    return _orig_fsync(fd)\n"
+                "_os.fsync = _fail_tmp\n"
+            )
+            p = subprocess.run([sys.executable, "-c", inject + wscript], capture_output=True, timeout=15)
+            assert p.returncode == 0
+            return mod._parse_and_validate_wrapper_sentinel(p.stdout, expected_attempt_id=attempt_id)
+
+        sw1 = run_wrap_outside("att-rw1")
+        assert sw1 is not None and sw1["status"] == "pre_dispatch_durability_failed"
+        assert wrap_outside_base.is_dir() and not marker.exists()
+
+        sw2 = run_wrap_outside("att-rw2")
+        assert sw2 is not None and sw2["status"] == "pre_dispatch_durability_failed"
+        assert not marker.exists()
+
+        # 3. Same-inode verification on BOTH local target running write AND remote journal write
+        orig_same = mod._same_dir_inode
+        monkeypatch.setattr(mod, "_same_dir_inode", lambda a, b: False)
+        home_state = Path(os.environ["HOME"]) / ".local" / "state" / "djbclark-ade" / "fleet-schedule"
+        for target_host in ("mac", "vps-hub"):
+            rc_ino = mod.main([
+                "--job", f"ino-{target_host}", "--window-key", "2026-12-26", "--hosts", target_host,
+                "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+                "--state-dir", str(home_state), "--no-notify", "--json", "--", "work",
+            ])
+            assert rc_ino == 1 and ran == []
+            assert json.loads(capsys.readouterr().out)["status"] == "pre_dispatch_durability_failed"
+        monkeypatch.setattr(mod, "_same_dir_inode", orig_same)
+    finally:
+        for base in (loc_outside_base, wrap_outside_base):
+            if base.exists():
+                for root, dirs, files in os.walk(base, topdown=False):
+                    for fn in files:
+                        os.unlink(Path(root) / fn)
+                    for dn in dirs:
+                        os.rmdir(Path(root) / dn)
+                os.rmdir(base)
+
+
+def test_r9_peer_ambiguity_propagates_allow_legacy_false_to_wrapper_and_acceptance(tmp_path: Path, monkeypatch, capsys):
+    """Clean local + peer A ambiguous + peer B legacy_v1 + --allow-overlap-on-ambiguous + B first: wrapper ignores legacy_v1 & initiator rejects mocked legacy_v1."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=True, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+    now = time.time()
+
+    # Case A: REAL generated wrapper running on candidate B (vps-hub) holding a daily legacy_v1 .done.json
+    b_state_root = tmp_path / "peer_b_state"
+    b_job_dir = b_state_root / "prop-leg"
+    b_job_dir.mkdir(parents=True, mode=0o700)
+    os.chmod(b_state_root, 0o700)
+    os.chmod(b_job_dir, 0o700)
+    (b_job_dir / "2026-12-26.done.json").write_text(json.dumps({
+        "schema_version": 1, "status": "succeeded", "job": "prop-leg",
+        "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0,
+    }), encoding="utf-8")
+    os.chmod(b_job_dir / "2026-12-26.done.json", 0o600)
+
+    marker_b = tmp_path / "b-fresh-ran.txt"
+    cmd_b = [sys.executable, "-c", f"open({str(marker_b)!r}, 'w').write('fresh')"]
+    dig_a = mod.compute_command_digest(mode="exec", job="prop-leg", raw_cmd=cmd_b, allow_exit={0})
+    amb_bigmac = {
+        "schema_version": 1, "state": "ambiguous", "job": "prop-leg", "window_key": "2026-12-26",
+        "command_digest": dig_a, "executor_host": "bigmac", "attempt_id": "att-bigmac-amb",
+        "started_epoch": now - 60.0, "reason_code": "timeout_paseo",
+    }
+    leg_b = {
+        "schema_version": 1, "status": "succeeded", "job": "prop-leg",
+        "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0,
+    }
+    observed_allow_legacy: list[bool] = []
+
+    def fake_real_b_wrapper(argv, **kw):
+        if _is_reader_cmd(argv):
+            if "bigmac" in argv:
+                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac, "legacy_done": None}).encode("utf-8"))
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": leg_b}).encode("utf-8"))
+        if _is_writer_cmd(argv):
+            return _bproc(0, _make_bound_writer_ack(argv, "ok"))
+        cfg = _extract_embedded_cfg(argv)
+        observed_allow_legacy.append(cfg["allow_legacy"])
+        cfg["state_dir"] = str(b_state_root)
+        real_script = mod._build_remote_exec_wrapper_script(cfg)
+        p = subprocess.run([sys.executable, "-c", real_script], capture_output=True, timeout=15)
+        return _bproc(p.returncode, p.stdout, p.stderr)
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_real_b_wrapper)
+    rc_a = mod.main([
+        "--job", "prop-leg", "--window-key", "2026-12-26", "--hosts", "vps-hub", "--strict-order",
+        "--allow-overlap-on-ambiguous", "--fleet-overlay", str(fleet),
+        "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", *cmd_b,
+    ])
+    assert rc_a == 0
+    assert observed_allow_legacy == [False]
+    assert marker_b.exists()  # Wrapper ignored legacy_v1 and executed the fresh idempotent attempt!
+    out_a = json.loads(capsys.readouterr().out)
+    assert out_a["status"] == "succeeded" and out_a.get("legacy_v1") is not True
+    assert out_a["command_digest"] == dig_a
+
+    # Case B: Mocked/older wrapper on B still returns legacy_v1 already_succeeded -> initiator MUST reject & NOT cache it,
+    # and a subsequent default invocation (no --allow-overlap-on-ambiguous) MUST still see peer A's ambiguity!
+    dig_b = mod.compute_command_digest(mode="exec", job="prop-leg-mock", raw_cmd=["true"], allow_exit={0})
+    amb_bigmac_b = {**amb_bigmac, "job": "prop-leg-mock", "command_digest": dig_b}
+    leg_b_mock = {**leg_b, "job": "prop-leg-mock"}
+
+    def fake_mock_legacy_frame(argv, **kw):
+        if _is_reader_cmd(argv):
+            if "bigmac" in argv:
+                return _bproc(0, json.dumps({"status": "ok", "state_exists": True, "state": amb_bigmac_b, "legacy_done": None}).encode("utf-8"))
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": leg_b_mock}).encode("utf-8"))
+        cfg = _extract_embedded_cfg(argv)
+        return _bproc(0, _make_wrapper_sentinel({
+            "version": 1, "attempt_id": cfg["attempt_id"], "status": "already_succeeded",
+            "state_record": {
+                "schema_version": 1, "state": "succeeded", "job": "prop-leg-mock",
+                "window_key": "2026-12-26", "legacy_v1": True, "executor_host": "vps-hub", "exit_code": 0,
+            },
+        }))
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_mock_legacy_frame)
+    rc_b1 = mod.main([
+        "--job", "prop-leg-mock", "--window-key", "2026-12-26", "--hosts", "vps-hub", "--strict-order",
+        "--allow-overlap-on-ambiguous", "--fleet-overlay", str(fleet),
+        "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc_b1 == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "ambiguous_fail_closed"
+    assert not (state / "prop-leg-mock" / "2026-12-26.state.json").exists()
+
+    # Subsequent default invocation (NO --allow-overlap-on-ambiguous) MUST still fail closed on peer A's ambiguity!
+    rc_b2 = mod.main([
+        "--job", "prop-leg-mock", "--window-key", "2026-12-26", "--hosts", "vps-hub", "--strict-order",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc_b2 == 1
+    out_b2 = json.loads(capsys.readouterr().out)
+    assert out_b2["status"] == "ambiguous_fail_closed"
+    assert out_b2["state_record"]["executor_host"] == "bigmac"

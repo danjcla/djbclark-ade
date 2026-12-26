@@ -976,17 +976,20 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
   guarantee applies specifically to the runner's `--mode paseo-agent` launch path.
 - **Single publication protocol, per-attempt initiator journal & locks:** state directories are walked/created
   component-by-component from a verified anchor using `O_DIRECTORY | O_NOFOLLOW` dirfds (`0700` for newly created dirs,
-  UID and `st_mode & 0o022 == 0` verified at every component); on every `create=True` walk, **every** walked ancestor
-  component below the trust anchor (even when already visible from an interrupted creator) plus the final leaf `dirfd`
-  is synced via strict `os.fsync(dirfd)` before returning. Lock files verify `(S_ISREG, st_uid == euid, st_nlink == 1)`
-  before `fchmod(0o600)`. Initiator local deduplication holds `.init.<window-key>.lock` and maintains a per-`attempt_id`
-  `unresolved` map (bounded to `<= 16` entries) in `<window-key>.journal.json` written **before** calling SSH; at
-  capacity (`16` unresolved entries), further dispatch is **refused fail-closed** (`journal_capacity_full`, exit `1`)
-  leaving all 16 entries untouched (never evicting). Strict pre-dispatch `fsync` covers every walked ancestor/job
+  UID and `st_mode & 0o022 == 0` verified at every component); on every `create=True` pre-dispatch walk, **every** walked
+  user-owned component (including the first user-owned directory directly below a root-owned sticky parent like `/tmp`
+  outside `$HOME`, even when already visible from an interrupted creator) syncs its parent `dirfd` via strict
+  `os.fsync(parent_fd)` plus the final leaf `dirfd` before returning, and local admission verifies `(st_dev, st_ino)`
+  matches the write `dirfd`. Lock files verify `(S_ISREG, st_uid == euid, st_nlink == 1)` before `fchmod(0o600)`.
+  Initiator local deduplication holds `.init.<window-key>.lock` and maintains a per-`attempt_id` `unresolved` map
+  (bounded to `<= 16` entries) in `<window-key>.journal.json` written **before** workload SSH dispatch; at capacity
+  (`16` unresolved entries), further dispatch is **refused fail-closed** (`journal_capacity_full`, exit `1`) leaving
+  all 16 entries untouched (never evicting). Strict pre-dispatch `fsync` covers every walked user-owned ancestor/job
   directory, `<window-key>.journal.json`, and initial target `running` records (both local and remote wrapper): ONLY
   `EINVAL`/`ENOTSUP`/`EOPNOTSUPP` (filesystems that do not support directory `fsync`) are treated as
   unsupported-filesystem non-errors, while `EIO`, `EBADF`, `EROFS`, or any other `OSError` **abort fail-closed before
-  invoking SSH or spawning any child** (`pre_dispatch_durability_failed`, exit `1`). An anchored pre-connect failure
+  workload SSH dispatch or child execution** (`pre_dispatch_durability_failed`, exit `1`; read-only peer discovery and
+  reconciliation may run beforehand). An anchored pre-connect failure
   removes ONLY that attempt's entry without erasing earlier unresolved attempts, and the journal is retired inside the
   **same `.exec.<window-key>.lock` critical section** (with `.init` already held in `.init -> .exec` order) only after
   publishing or re-confirming strict file + directory durability of a matching-digest `succeeded` record (and
@@ -1033,7 +1036,9 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
   precheck scans **all** reachable peers using strict non-masking precedence:
   `config_conflict` > `inaccessible` / `corrupt_state` > digest-verified `succeeded` > `ambiguous` > `running` >
   `legacy_v1` `succeeded` (with `legacy_v1` honored ONLY when zero unresolved local journal exists AND no peer reported
-  conflict, inaccessible/corrupt, ambiguous — tracked independently of `--allow-overlap-on-ambiguous` — or running). The remote peer reader distinguishes missing directories
+  conflict, inaccessible/corrupt, ambiguous — tracked independently of `--allow-overlap-on-ambiguous` and propagated
+  as `allow_legacy=false` into candidate execution, the remote wrapper, and wrapper short-circuit acceptance so a
+  target holding a legacy receipt cannot reintroduce or cache it — or running). The remote peer reader distinguishes missing directories
   (`ENOENT` -> `absent`) from permission/untrusted-path errors (`inaccessible`, which fails closed as
   `peer_state_inaccessible`). Remote wrapper and remote replica writer share the same state classifier: the replica
   writer refuses to overwrite any unknown `state`, malformed `ambiguous`, invalid `running`, or corrupt record

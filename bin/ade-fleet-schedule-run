@@ -559,13 +559,14 @@ def _open_trusted_dir_chain(
             try:
                 _verify_component_dir_fd(nxt_fd, cur_path, require_owner=require_owner)
                 if create and strict_fsync:
-                    # Confirm directory-entry durability for EVERY walked component below the trust anchor
-                    # (even when already visible from an interrupted creator!), not only when created_new is True.
+                    # Confirm directory-entry durability for EVERY walked user-owned component (including the first
+                    # user-owned dir directly under a root-owned sticky parent like /tmp outside $HOME!), even when
+                    # already visible from an interrupted creator. Only skip pure root->root system prefixes.
                     if under_home:
                         need_parent_sync = created_new or idx >= home_depth
                     else:
-                        parent_owned = os.fstat(cur_fd).st_uid == uid
-                        need_parent_sync = created_new or idx >= strict_start or parent_owned
+                        child_uid = os.fstat(nxt_fd).st_uid
+                        need_parent_sync = created_new or child_uid == uid or idx >= strict_start
                     if need_parent_sync and _fsync_dirfd(cur_fd) is not None:
                         raise PreDispatchDurabilityError("pre_dispatch_durability_failed")
             except BaseException:
@@ -755,6 +756,13 @@ def _load_json_from_dirfd(dirfd: int, filename: str, max_bytes: int = MAX_MARKER
     except (UnicodeDecodeError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _same_dir_inode(fd_a: int, fd_b: int) -> bool:
+    """Verify two directory FDs refer to the exact same (st_dev, st_ino) inode."""
+    sa = os.fstat(fd_a)
+    sb = os.fstat(fd_b)
+    return sa.st_dev == sb.st_dev and sa.st_ino == sb.st_ino
 
 
 def _fsync_dirfd(dirfd: int) -> str | None:
@@ -1669,6 +1677,7 @@ def _classify_legacy_done_marker(
     command_digest: str,
     valid_non_excluded_hosts: set[str],
     queried_peer_host: str | None = None,
+    allow_legacy: bool = True,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Read-only compatibility for legacy Round 1 DAILY .done.json (only when .state.json is absent)."""
     if not _is_daily_window(window_key):
@@ -1711,6 +1720,8 @@ def _classify_legacy_done_marker(
             "agent_id": data.get("agent_id"),
         }
     else:
+        if not allow_legacy:
+            return None, None
         rec_in = {
             "schema_version": SCHEMA_VERSION,
             "state": "succeeded",
@@ -1740,6 +1751,7 @@ def _read_state_from_dirfd(
     now_ts: float,
     valid_non_excluded_hosts: set[str],
     exclude_attempt_id: str | None = None,
+    allow_legacy: bool = True,
 ) -> tuple[str | None, dict[str, Any] | None]:
     state_name = _state_filename(window_key)
     if _file_exists_in_dirfd(dirfd, state_name):
@@ -1766,6 +1778,7 @@ def _read_state_from_dirfd(
                 window_key=window_key,
                 command_digest=command_digest,
                 valid_non_excluded_hosts=valid_non_excluded_hosts,
+                allow_legacy=allow_legacy,
             )
     return None, None
 
@@ -2213,7 +2226,7 @@ _REMOTE_TRUST_HELPERS = (
     "                else:\n"
     "                    os.close(nxt); raise PermissionError(part)\n"
     "            if create:\n"
-    "                need_sync = (created_new or idx >= len(hparts)) if under_home else (created_new or idx >= strict_start or os.fstat(cur).st_uid == uid)\n"
+    "                need_sync = (created_new or idx >= len(hparts)) if under_home else (created_new or st.st_uid == uid or idx >= strict_start)\n"
     "                if need_sync:\n"
     "                    try:\n"
     "                        os.fsync(cur)\n"
@@ -2488,7 +2501,7 @@ _REMOTE_STATE_CLASSIFIER = (
     "                        return 'config_conflict', {'expected_digest': cfg['command_digest'], 'found_digest': lcd}\n"
     "                    if lcd == cfg['command_digest']:\n"
     "                        return 'already_succeeded', {'schema_version': 1, 'state': 'succeeded', 'job': cfg['job'], 'window_key': cfg['window_key'], 'command_digest': cfg['command_digest'], 'executor_host': lh, 'host': lh, 'exit_code': lec}\n"
-    "                else:\n"
+    "                elif cfg.get('allow_legacy', True):\n"
     "                    return 'already_succeeded', {'schema_version': 1, 'state': 'succeeded', 'job': cfg['job'], 'window_key': cfg['window_key'], 'legacy_v1': True, 'executor_host': lh, 'host': lh, 'exit_code': lec}\n"
     "    return None, None\n"
 )
@@ -2543,6 +2556,7 @@ def check_peer_state(
     allow_overlap_on_ambiguous: bool = False,
     allow_legacy: bool = True,
     ssh_timeout_s: int = 4,
+    meta: dict[str, Any] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Scan ALL reachable non-excluded peers without masking conflicts, inaccessible/corrupt, or live state behind legacy_v1.
 
@@ -2634,6 +2648,8 @@ def check_peer_state(
         elif kind == "running" and rec is not None and running_rec is None:
             running_rec = rec
 
+    if meta is not None:
+        meta["any_peer_ambiguous"] = any_peer_ambiguous
     if conflict_rec is not None:
         return "config_conflict", conflict_rec
     if corrupt_rec is not None:
@@ -3821,6 +3837,7 @@ def execute_on_host(
     remote_state_template: str,
     valid_non_excluded_hosts: set[str],
     allow_overlap_on_ambiguous: bool = False,
+    allow_legacy: bool = True,
     local_dirfd: int | None = None,
 ) -> dict[str, Any]:
     started_ts = time.time()
@@ -3867,6 +3884,7 @@ def execute_on_host(
                 k, rec = _read_state_from_dirfd(
                     dfd, job=job, window_key=window_key, command_digest=command_digest,
                     now_ts=started_ts, valid_non_excluded_hosts=valid_non_excluded_hosts,
+                    allow_legacy=allow_legacy,
                 )
                 if k == "succeeded" and rec is not None:
                     return {
@@ -3898,6 +3916,7 @@ def execute_on_host(
             k, rec = _read_state_from_dirfd(
                 dfd, job=job, window_key=window_key, command_digest=command_digest,
                 now_ts=started_ts, valid_non_excluded_hosts=valid_non_excluded_hosts,
+                allow_legacy=allow_legacy,
             )
             prior_unresolved: list[dict[str, Any]] = []
             if k == "succeeded" and rec is not None:
@@ -3965,9 +3984,10 @@ def execute_on_host(
                 now_ts=started_ts, ttl_s=claim_ttl_s, unresolved_attempts=prior_unresolved,
             )
             try:
-                # Confirm every walked ancestor + leaf directory durability before writing target running record
-                with _open_trusted_job_dir(state_dir, job, create=True, strict_fsync=True):
-                    pass
+                # Confirm every walked ancestor + leaf directory durability AND verify same (st_dev, st_ino) before writing
+                with _open_trusted_job_dir(state_dir, job, create=True, strict_fsync=True) as verified_dfd:
+                    if verified_dfd is None or not _same_dir_inode(verified_dfd, dfd):
+                        raise PreDispatchDurabilityError("pre_dispatch_durability_failed")
                 run_dw = _atomic_write_json_in_dir(dfd, state_name, running_rec)
             except (PreDispatchDurabilityError, OSError, ValueError):
                 run_dw = "dir_fsync_failed"
@@ -4067,11 +4087,12 @@ def execute_on_host(
                 )
             return result
 
-    # Remote execution: confirm ancestor + leaf dir durability AND append unresolved journal durably BEFORE calling SSH
+    # Remote execution: confirm ancestor + leaf dir durability, verify same (st_dev, st_ino), and append journal BEFORE SSH
     if local_dirfd is not None:
         try:
-            with _open_trusted_job_dir(state_dir, job, create=True, strict_fsync=True):
-                pass
+            with _open_trusted_job_dir(state_dir, job, create=True, strict_fsync=True) as verified_dfd:
+                if verified_dfd is None or not _same_dir_inode(verified_dfd, local_dirfd):
+                    raise PreDispatchDurabilityError("pre_dispatch_durability_failed")
             _journal_add_attempt(
                 local_dirfd,
                 attempt_id=attempt_id,
@@ -4117,6 +4138,7 @@ def execute_on_host(
         "mode": mode,
         "allow_exit": sorted(allow_exit),
         "allow_overlap_on_ambiguous": allow_overlap_on_ambiguous,
+        "allow_legacy": allow_legacy,
         "valid_non_excluded_hosts": sorted(valid_non_excluded_hosts),
         "argv": argv,
         "exec_path_list": validated_exec_path,
@@ -4683,13 +4705,16 @@ def main(argv: list[str] | None = None) -> int:
             rec: dict[str, Any] | None,
             *,
             has_unresolved_evidence: bool,
+            allow_legacy: bool = True,
         ) -> bool:
             """Centralized acceptance rule: digest-less legacy_v1 receipts may ONLY short-circuit a clean window."""
             if not isinstance(rec, dict) or rec.get("state") != "succeeded":
                 return False
             if rec.get("legacy_v1") is True:
-                return (not has_unresolved_evidence) and _is_daily_window(window_key)
+                return allow_legacy and (not has_unresolved_evidence) and _is_daily_window(window_key)
             return rec.get("command_digest") == command_digest
+
+        precheck_ctx: dict[str, bool] = {"allow_legacy": True}
 
         def _commit_external_success(
             rec: dict[str, Any],
@@ -4830,6 +4855,7 @@ def main(argv: list[str] | None = None) -> int:
             has_live_journal = jk == "dispatched" and jrec is not None
             local_unresolved = (k == "ambiguous" and rec is not None) or has_live_journal
 
+            peer_meta: dict[str, Any] = {}
             pk, prec = check_peer_state(
                 hosts,
                 local_host,
@@ -4842,7 +4868,10 @@ def main(argv: list[str] | None = None) -> int:
                 allow_overlap_on_ambiguous=args.allow_overlap_on_ambiguous,
                 allow_legacy=not local_unresolved,
                 ssh_timeout_s=args.ssh_timeout,
+                meta=peer_meta,
             )
+            window_allow_legacy = (not local_unresolved) and (not bool(peer_meta.get("any_peer_ambiguous", False)))
+            precheck_ctx["allow_legacy"] = precheck_ctx["allow_legacy"] and window_allow_legacy
             if pk == "config_conflict" and prec is not None:
                 return 2, {
                     "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
@@ -4850,7 +4879,11 @@ def main(argv: list[str] | None = None) -> int:
                     "candidates": candidates, "skipped": skipped,
                 }
             if pk == "succeeded" and prec is not None:
-                if _can_accept_succeeded_record(prec, has_unresolved_evidence=local_unresolved):
+                if _can_accept_succeeded_record(
+                    prec,
+                    has_unresolved_evidence=local_unresolved,
+                    allow_legacy=precheck_ctx["allow_legacy"],
+                ):
                     return _commit_external_success(
                         prec, was_unresolved=local_unresolved, clean_status="already_succeeded_peer",
                     )
@@ -4952,6 +4985,7 @@ def main(argv: list[str] | None = None) -> int:
                 remote_state_template=remote_state_template,
                 valid_non_excluded_hosts=valid_non_excluded,
                 allow_overlap_on_ambiguous=args.allow_overlap_on_ambiguous,
+                allow_legacy=precheck_ctx["allow_legacy"],
                 local_dirfd=job_dirfd,
             )
 
@@ -4986,7 +5020,11 @@ def main(argv: list[str] | None = None) -> int:
                     }, args.json)
                     return 2
                 has_unres = jk_now == "dispatched" and jrec_now is not None
-                if not _can_accept_succeeded_record(rec, has_unresolved_evidence=has_unres):
+                if not _can_accept_succeeded_record(
+                    rec,
+                    has_unresolved_evidence=has_unres,
+                    allow_legacy=precheck_ctx["allow_legacy"],
+                ):
                     _emit({
                         "schema_version": SCHEMA_VERSION, "job": args.job, "window_key": window_key,
                         "command_digest": command_digest, "status": "ambiguous_fail_closed",
