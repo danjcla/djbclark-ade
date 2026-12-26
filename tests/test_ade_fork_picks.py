@@ -194,6 +194,10 @@ def test_shipped_registry_is_valid():
     assert pi_goal_cap["repo"] == "frdminc/pi-goal"
     assert pi_goal_cap["branch"] == "feat/continuation-cap-and-quiet"
     assert pi_goal_cap["expected_head"] == "64193b385e97ff588aa815264f056d940d91e6d1"
+    assert pi_goal_cap["exclude"] == [
+        "8bc51994b411ae1216b1f33980b3cb13317f3f1e",
+        "451f7382ba20e7abdd184b37e0cf15e3234ebc92",
+    ]
     assert pi_goal_cap["targets"] == ["pigoal-build-1"]
     assert pi_goal_cap["status"] == "carried"
     assert pi_goal_cap["order"] == 98
