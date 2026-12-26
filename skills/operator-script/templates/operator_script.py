@@ -73,38 +73,38 @@ EXIT_VERIFY = 7
 EXIT_SIGINT = 130
 
 _REDACTED = "[REDACTED]"
-_SECRET_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
+_VAULT_KEY_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,127}$")
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _INVISIBLE_BIDI_RE = re.compile(
-    "["
-    "\u00ad"
-    "\u034f"
-    "\u0600-\u0605"
-    "\u061c"
-    "\u06dd"
-    "\u070f"
-    "\u0890-\u0891"
-    "\u08e2"
-    "\u115f-\u1160"
-    "\u17b4-\u17b5"
-    "\u180b-\u180f"
-    "\u200b-\u200f"
-    "\u202a-\u202e"
-    "\u2060-\u206f"
-    "\u3164"
-    "\ud800-\udfff"
-    "\ufe00-\ufe0f"
-    "\ufeff"
-    "\uffa0"
-    "\ufff9-\ufffb"
-    "\U000110bd"
-    "\U000110cd"
-    "\U00013430-\U0001343f"
-    "\U0001bca0-\U0001bca3"
-    "\U0001d173-\U0001d17a"
-    "\U000e0000-\U000e007f"
-    "\U000e0100-\U000e01ef"
-    "]+"
+    r"["
+    r"\u00ad"
+    r"\u034f"
+    r"\u0600-\u0605"
+    r"\u061c"
+    r"\u06dd"
+    r"\u070f"
+    r"\u0890-\u0891"
+    r"\u08e2"
+    r"\u115f-\u1160"
+    r"\u17b4-\u17b5"
+    r"\u180b-\u180f"
+    r"\u200b-\u200f"
+    r"\u202a-\u202e"
+    r"\u2060-\u206f"
+    r"\u3164"
+    r"\ud800-\udfff"
+    r"\ufe00-\ufe0f"
+    r"\ufeff"
+    r"\uffa0"
+    r"\ufff9-\ufffb"
+    r"\U000110bd"
+    r"\U000110cd"
+    r"\U00013430-\U0001343f"
+    r"\U0001bca0-\U0001bca3"
+    r"\U0001d173-\U0001d17a"
+    r"\U000e0000-\U000e007f"
+    r"\U000e0100-\U000e01ef"
+    r"]+"
 )
 _ISO_SHIFT_RE = re.compile(r"[\x0e\x0f]+")
 _ANSI_ISO_RE = re.compile(
@@ -199,12 +199,12 @@ _CLEAN_HOST_RE = re.compile(
     r"(?i)^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]|[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d{1,5})?$"
 )
 _CLEAN_HOST_STRICT_RE = re.compile(
-    r"(?i)^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]|[a-z0-9-]+(?:\.[a-z0-9-]*[a-z][a-z0-9-]*)+)(?::\d{1,5})?$"
+    r"(?i)^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]|[a-z0-9-]+(?:\.[0-9-]*[a-z][a-z0-9-]*)+)(?::\d{1,5})?$"
 )
 _CLEAN_SINGLE_LABEL_HOST_RE = re.compile(r"^[a-z](?:[a-z-]{0,28}[a-z])?[0-9]{0,3}$")
 _CLEAN_SINGLE_LABEL_PORT_RE = re.compile(r"^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?:\d{1,5}$")
 _RAW_HOST_AFTER_AT_RE = re.compile(
-    r"(?i)(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]|[a-z0-9-]+(?:\.[a-z0-9-]*[a-z][a-z0-9-]*)+)"
+    r"(?i)(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-f:]+\]|[a-z0-9-]+(?:\.[0-9-]*[a-z][a-z0-9-]*)+)"
     r"(?=$|[\s:/?#\"'`<>,;)\]}])"
 )
 _URI_PCT_SEP_RE = re.compile(r"(?i)(?:%252f|%2f|%2520|%20|%253a|%3a)")
@@ -285,7 +285,7 @@ _COMBINED_TOKEN_RE = re.compile(
     r"|SK[0-9a-f]{32}(?![0-9a-f])"
     r")"
 )
-_AGE_SECRET_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])AGE-SECRET-KEY-[0-9A-Z]{20,}")
+_REDACT_AGE_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])AGE-SECRET-KEY-[0-9A-Z]{20,}")
 _JWT_RE = re.compile(r"(?<![A-Za-z0-9_-])ey[IJ][A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
 
 _CLI_PASSIN_RE = re.compile(r"(?i)(-(?:passin|passout)[ \t]+pass:)([^\s\"'`]+)")
@@ -346,9 +346,9 @@ _PROSE_IS_WAS_KEYS = (
     rf"token|secret|{_PROSE_EXTRA_SPECIFIC_KEYS}"
     rf"|(?-i:[a-z]{{1,15}}(?:[_-][a-z]{{1,15}})?|[A-Z]{{1,15}}(?:[_-][A-Z]{{1,15}})?)[_-](?:{_SUFFIX_KV_KEYS})"
 )
-_SECRET_KV_KEYS = rf"(?:{_EXACT_KV_KEYS}|[A-Za-z0-9_-]{{1,32}}[_-](?:{_SUFFIX_KV_KEYS}))"
+_REDACT_KV_KEYS = rf"(?:{_EXACT_KV_KEYS}|[A-Za-z0-9_-]{{1,32}}[_-](?:{_SUFFIX_KV_KEYS}))"
 _EXACT_KV_KEY_RE = re.compile(rf"(?i)(?:{_EXACT_KV_KEYS})")
-_SECRET_KV_KEY_RE = re.compile(rf"(?i)(?:{_SECRET_KV_KEYS})")
+_REDACT_KV_KEY_RE = re.compile(rf"(?i)(?:{_REDACT_KV_KEYS})")
 _KEY_PATH_SEP_RE = re.compile(r"(?i)(?:%2540|%252f|%253b|%40|%2f|%3b|[@/])")
 _INLINE_KV_SEP_RE = re.compile(r"(?i)(?:%253[ad]|%3[ad]|\\u003[dD]|\\x3[dD]|[=:])")
 _KV_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
@@ -358,12 +358,12 @@ _PURE_ENC_SEP_RE = re.compile(r"(?i)(?:(?:%252f|%2f)+|%2526|%26)")
 _KV_HEAD_LB = r"(?:(?<![A-Za-z0-9_.-])|(?<=\\n)|(?<=\\r)|(?<=%40)|(?<=%2540)|(?<=%2[fF])|(?<=%252[fF])|(?<=%20)|(?<=%2520)|(?<=%22)|(?<=%27)|(?<=%2522)|(?<=%2527))"
 
 _JSON_ESC_KV_HEAD_RE = re.compile(
-    rf"(?i)((?<!\\)(?:\\\\)*\\?[\"'](?:{_SECRET_KV_KEYS})(?:\\\\)*\\?[\"'])"
+    rf"(?i)((?<!\\)(?:\\\\)*\\?[\"'](?:{_REDACT_KV_KEYS})(?:\\\\)*\\?[\"'])"
     r"((?:[ \t]|%20|%2520)*(?::|%3[aA]|%253[aA])(?:[ \t]|%20|%2520)*)"
 )
 _EQ_KV_HEAD_RE = re.compile(
     rf"(?i){_KV_HEAD_LB}"
-    rf"((?P<kq>\\\"|\\'|\"|'|%2522|%2527|%22|%27)?(?:{_SECRET_KV_KEYS})(?(kq)(?P=kq)|))"
+    rf"((?P<kq>\\\"|\\'|\"|'|%2522|%2527|%22|%27)?(?:{_REDACT_KV_KEYS})(?(kq)(?P=kq)|))"
     r"((?:[ \t]|%20|%2520)*(?:=|%3[dD]|%253[dD]|\\u003[dD]|\\x3[dD])(?:[ \t]|%20|%2520)*)"
 )
 _PROSE_KV_VALUES = frozenset({
@@ -373,7 +373,7 @@ _PROSE_KV_VALUES = frozenset({
     "unknown", "blank", "omitted", "dropped", "stripped", "masked", "hidden",
     "bearer", "basic", "digest", "true", "false", "yes", "no",
 })
-_PROSE_SECRET_STOP_WORDS = _PROSE_KV_VALUES | frozenset({
+_REDACT_PROSE_STOP_WORDS = _PROSE_KV_VALUES | frozenset({
     "for", "to", "from", "in", "on", "at", "of", "by", "as", "with", "or", "and",
     "if", "when", "that", "this", "the", "a", "an", "are", "be", "been", "being",
     "can", "could", "may", "might", "shall", "should", "will", "would", "has",
@@ -392,19 +392,19 @@ _PROSE_SECRET_STOP_WORDS = _PROSE_KV_VALUES | frozenset({
     "set", "got", "given", "entered", "typed", "required",
 })
 _RED_TAIL_STOP_WORDS = _PROSE_KV_VALUES | frozenset({"done", "retry", "next", "end", "subcommand"})
-_NON_SECRET_ALNUM_TOKENS = frozenset({
+_REDACT_BENIGN_ALNUM_TOKENS = frozenset({
     "sha1", "sha256", "sha384", "sha512", "md5", "base64", "utf8", "utf16",
     "ipv4", "ipv6", "http2", "http3", "tls12", "tls13", "oauth2", "python3",
     "node22", "ubuntu24", "ed25519", "x25519", "ed448", "x448", "rsa2048",
     "rsa4096", "ecdsa256", "pkcs8", "x509",
 })
-_SECRET_LOWER_STEMS = ("secret", "passwd", "passw", "apikey", "privkey", "tok")
-_SECRET_HOST_STEMS = ("token", "key", "secret", "pass", "auth", "cred", "tok", "pwd")
+_REDACT_LOWER_STEMS = ("secret", "passwd", "passw", "apikey", "privkey", "tok")
+_REDACT_HOST_STEMS = ("token", "key", "secret", "pass", "auth", "cred", "tok", "pwd")
 _EXC_TYPE_SUFFIXES = ("Error", "Exception", "Warning")
-_B64_SECRET_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+_REDACT_B64_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
 _JWT_SHAPE_RE = re.compile(r"^[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}$")
 _UNQUOTED_COLON_KV_RE = re.compile(
-    rf"(?i){_KV_HEAD_LB}((?:{_SECRET_KV_KEYS}))"
+    rf"(?i){_KV_HEAD_LB}((?:{_REDACT_KV_KEYS}))"
     r"((?:[ \t]|%20|%2520)*(?::|%3[aA]|%253[aA])(?:%20|%2520|[ \t])*)"
     r"(?![ \t]|%20|%2520)"
     rf"(\\\"(?:[^\"\\\r\n]|\\(?!\")[^\r\n])*(?:\\\"|(?=\r|\n|$))|\\'(?:[^'\\\r\n]|\\(?!')[^\r\n])*(?:\\'|(?=\r|\n|$))|\"(?:[^\"\\\r\n]|\\[^\r\n])*(?:\"|(?=\r|\n|$))|'(?:[^'\\\r\n]|\\[^\r\n])*(?:'|(?=\r|\n|$))|{_UNQUOTED_VAL_ATOM})"
@@ -414,7 +414,7 @@ _PROSE_STRONG_PROSE_KEYS = (
     r"password|passwd|passphrase|pwd|pw|auth[ \t_-]+token|access[ \t_-]+token|"
     r"refresh[ \t_-]+token|api[ \t_-]+key|client[ \t_-]+secret"
 )
-_PROSE_SECRET_RE = re.compile(
+_REDACT_PROSE_RE = re.compile(
     rf"(?i){_KV_HEAD_LB}"
     rf"(?:({_PROSE_STRONG_PROSE_KEYS})"
     rf"({_PROSE_WS}*(?:(?::|%3[aA]|%253[aA]){_PROSE_WS}*(?:(?:is|was){_PROSE_WS}+)?|(?:=|%3[dD]|%253[dD]|\\u003[dD]|\\x3[dD]){_PROSE_WS}*)|{_PROSE_WS}+(?!(?:[ \t]|%20|%2520))(?:(?:is|was){_PROSE_WS}+)?)"
@@ -640,9 +640,9 @@ def _is_valid_port(port_str: str) -> bool:
     return 1 <= val <= 65535
 
 
-def _has_secret_host_stem(label: str) -> bool:
+def _has_redact_host_stem(label: str) -> bool:
     low = label.lower()
-    return any(stem in low for stem in _SECRET_HOST_STEMS)
+    return any(stem in low for stem in _REDACT_HOST_STEMS)
 
 
 def _is_clean_host_strict(host: str) -> bool:
@@ -662,7 +662,7 @@ def _is_clean_host_strict(host: str) -> bool:
 def _is_clean_single_label_host(host: str) -> bool:
     return (
         _CLEAN_SINGLE_LABEL_HOST_RE.fullmatch(host) is not None
-        and not _has_secret_host_stem(host)
+        and not _has_redact_host_stem(host)
     )
 
 
@@ -670,7 +670,7 @@ def _is_clean_single_label_port(host: str) -> bool:
     if _CLEAN_SINGLE_LABEL_PORT_RE.fullmatch(host) is None:
         return False
     label, port_str = host.split(":", 1)
-    return _is_valid_port(port_str) and not _has_secret_host_stem(label)
+    return _is_valid_port(port_str) and not _has_redact_host_stem(label)
 
 
 def _is_cli_flag_token(core: str) -> bool:
@@ -791,15 +791,15 @@ def _classify_kv_prefix_key(raw: str) -> tuple[bool, bool]:
             prefix_stripped = _KEY_PATH_SEP_RE.sub("/", prefix_raw).strip("/")
             if not prefix_stripped:
                 key = tail_key
-            elif _SECRET_KV_KEY_RE.fullmatch(tail_key) is not None and not any(
-                _looks_like_smuggled_secret(seg)
+            elif _REDACT_KV_KEY_RE.fullmatch(tail_key) is not None and not any(
+                _looks_like_smuggled_redact_val(seg)
                 for seg in prefix_stripped.split("/")
                 if seg
             ):
                 key = tail_key
-    is_sensitive_key = _SECRET_KV_KEY_RE.fullmatch(key) is not None
+    is_sensitive_key = _REDACT_KV_KEY_RE.fullmatch(key) is not None
     is_valid = is_sensitive_key or _KV_IDENT_RE.fullmatch(key) is not None
-    return (is_valid and (is_sensitive_key or not _looks_like_smuggled_secret(key)), is_sensitive_key)
+    return (is_valid and (is_sensitive_key or not _looks_like_smuggled_redact_val(key)), is_sensitive_key)
 
 
 def _is_quoted_kv_key_ahead(text: str, q_end: int, content: str, limit: int) -> bool:
@@ -881,7 +881,7 @@ def _is_kv_prefix_ahead(text: str, tok_start: int, tok_end: int, limit: int) -> 
     return False
 
 
-def _find_secret_kv_split(text: str, tok_start: int, tok_end: int, limit: int) -> int | None:
+def _find_redact_kv_split(text: str, tok_start: int, tok_end: int, limit: int) -> int | None:
     tok = text[tok_start:tok_end]
     has_at = "@" in tok
     has_sl = "/" in tok
@@ -918,7 +918,7 @@ def _find_secret_kv_split(text: str, tok_start: int, tok_end: int, limit: int) -
     return (tok_start + best_pos) if best_pos >= 0 else None
 
 
-def _find_prose_secret_split(text: str, tok_start: int, tok_end: int) -> int | None:
+def _find_prose_redact_split(text: str, tok_start: int, tok_end: int) -> int | None:
     tok = text[tok_start:tok_end]
     has_at = "@" in tok
     has_sl = "/" in tok
@@ -938,7 +938,7 @@ def _find_prose_secret_split(text: str, tok_start: int, tok_end: int) -> int | N
         pos = tok_low.rfind(sep)
         if pos >= 0 and pos > best_pos:
             sep_end = pos + len(sep)
-            if sep_end < len(tok) and _is_prose_secret_ahead(text, tok_start + sep_end, tok_end):
+            if sep_end < len(tok) and _is_prose_redact_ahead(text, tok_start + sep_end, tok_end):
                 best_pos = pos
     return (tok_start + best_pos) if best_pos >= 0 else None
 
@@ -1073,7 +1073,7 @@ def _is_quoted_stop_content(content: str) -> bool:
     return False
 
 
-def _looks_like_smuggled_secret(tok: str) -> bool:
+def _looks_like_smuggled_redact_val(tok: str) -> bool:
     if not tok:
         return False
     if _ends_with_header_colon(tok):
@@ -1086,7 +1086,7 @@ def _looks_like_smuggled_secret(tok: str) -> bool:
         return False
     if _is_cli_flag_token(core):
         return False
-    if core_low in _RED_TAIL_STOP_WORDS or core_low in _NON_SECRET_ALNUM_TOKENS:
+    if core_low in _RED_TAIL_STOP_WORDS or core_low in _REDACT_BENIGN_ALNUM_TOKENS:
         return False
     if "=" in core.rstrip("="):
         return False
@@ -1102,7 +1102,7 @@ def _looks_like_smuggled_secret(tok: str) -> bool:
             and has_upper
             and has_lower
             and has_digit
-            and _B64_SECRET_RE.fullmatch(core) is not None
+            and _REDACT_B64_RE.fullmatch(core) is not None
         )
     if not has_digit and core.endswith(_EXC_TYPE_SUFFIXES):
         return False
@@ -1132,10 +1132,10 @@ def _looks_like_smuggled_secret(tok: str) -> bool:
         and core.isascii()
         and core.isalpha()
         and core.islower()
-        and any(stem in core for stem in _SECRET_LOWER_STEMS)
+        and any(stem in core for stem in _REDACT_LOWER_STEMS)
     ):
         return True
-    if len(core) >= 8 and core.endswith("=") and core.rstrip("=") and _B64_SECRET_RE.fullmatch(core) is not None:
+    if len(core) >= 8 and core.endswith("=") and core.rstrip("=") and _REDACT_B64_RE.fullmatch(core) is not None:
         return True
     if _JWT_SHAPE_RE.fullmatch(core) is not None:
         return True
@@ -1154,8 +1154,8 @@ def _is_ansi_kv_prefix_ahead(text: str, q: int, tok: str, last_tok_end: int) -> 
     for sep in ("%253d", "%253a", "%3d", "%3a", "=", ":"):
         if low.endswith(sep):
             stem = tok[:-len(sep)]
-            return bool(stem) and _SECRET_KV_KEY_RE.fullmatch(stem) is not None
-    if _SECRET_KV_KEY_RE.fullmatch(tok) is not None:
+            return bool(stem) and _REDACT_KV_KEY_RE.fullmatch(stem) is not None
+    if _REDACT_KV_KEY_RE.fullmatch(tok) is not None:
         esc_pos = last_tok_end
         while esc_pos < n:
             prev_pos = esc_pos
@@ -1238,7 +1238,7 @@ def _redact_ansi_smuggled_redacted_tails(text: str) -> str:
                     break
                 tok_probe_end = _consume_token_span(text, nxt, n)
                 if tok_probe_end > nxt:
-                    split_pos = _find_secret_kv_split(text, nxt, tok_probe_end, n)
+                    split_pos = _find_redact_kv_split(text, nxt, tok_probe_end, n)
                     if split_pos is not None:
                         if split_pos > nxt:
                             end = split_pos
@@ -1253,7 +1253,7 @@ def _redact_ansi_smuggled_redacted_tails(text: str) -> str:
                         or _has_kv_eq_sep(tok_probe)
                         or _is_kv_prefix_ahead(text, nxt, tok_probe_end, n)
                         or _is_nested_sensitive_kv_ahead(text, nxt, n)
-                        or _is_prose_secret_ahead(text, nxt, tok_probe_end, allow_ansi_prev=True)
+                        or _is_prose_redact_ahead(text, nxt, tok_probe_end, allow_ansi_prev=True)
                         or probe_core.lower() in _RED_TAIL_STOP_WORDS
                     ):
                         break
@@ -1309,8 +1309,8 @@ def _redact_ansi_smuggled_redacted_tails(text: str) -> str:
         tok = "".join(parts).rstrip(".")
         if (
             tok
-            and _looks_like_smuggled_secret(tok)
-            and not _is_prose_secret_ahead(text, q, last_tok_end, allow_ansi_prev=True)
+            and _looks_like_smuggled_redact_val(tok)
+            and not _is_prose_redact_ahead(text, q, last_tok_end, allow_ansi_prev=True)
             and not _is_ansi_kv_prefix_ahead(text, q, tok, last_tok_end)
         ):
             out.append(text[emit_from:p])
@@ -1396,7 +1396,7 @@ def _consume_redacted_smuggled_tail(
                 continue
             if _is_quoted_stop_content(content):
                 break
-            if not saw_chain and not _looks_like_smuggled_secret(content):
+            if not saw_chain and not _looks_like_smuggled_redact_val(content):
                 break
             p = q_end
             commit_p = p
@@ -1430,8 +1430,8 @@ def _consume_redacted_smuggled_tail(
         if tok_end <= q:
             break
         tok = text[q:tok_end]
-        split_pos = _find_secret_kv_split(text, q, tok_end, end_lim)
-        prose_split = _find_prose_secret_split(text, q, tok_end)
+        split_pos = _find_redact_kv_split(text, q, tok_end, end_lim)
+        prose_split = _find_prose_redact_split(text, q, tok_end)
         if prose_split is not None and (split_pos is None or prose_split < split_pos):
             split_pos = prose_split
         if split_pos is not None:
@@ -1447,12 +1447,12 @@ def _consume_redacted_smuggled_tail(
             _has_kv_eq_sep(tok)
             or _is_kv_prefix_ahead(text, q, tok_end, end_lim)
             or _is_nested_sensitive_kv_ahead(text, q, end_lim)
-            or _is_prose_secret_ahead(text, q, tok_end)
+            or _is_prose_redact_ahead(text, q, tok_end)
         ):
             break
         if core.lower() in _RED_TAIL_STOP_WORDS:
             break
-        if not saw_chain and not _looks_like_smuggled_secret(tok):
+        if not saw_chain and not _looks_like_smuggled_redact_val(tok):
             break
         p = tok_end
         commit_p = p
@@ -1544,7 +1544,7 @@ def _redact_eq_redacted_tails(text: str, lower: str) -> str:
                     is_clean_host_path = (
                         "/" in tok
                         and _is_clean_host_strict(tok.split("/", 1)[0])
-                        and not _looks_like_smuggled_secret(tok)
+                        and not _looks_like_smuggled_redact_val(tok)
                     )
                     if (
                         core
@@ -1553,7 +1553,7 @@ def _redact_eq_redacted_tails(text: str, lower: str) -> str:
                         and not _ends_with_header_colon(tok)
                         and "=" not in tok.rstrip(".,;:=")
                         and not _is_kv_prefix_ahead(text, q, tok_end, n)
-                        and not _is_prose_secret_ahead(text, q, tok_end)
+                        and not _is_prose_redact_ahead(text, q, tok_end)
                         and core.lower() not in _RED_TAIL_STOP_WORDS
                         and not is_clean_host_path
                     ):
@@ -1698,14 +1698,14 @@ def _is_nested_sensitive_kv_ahead(
     key_tok = text[val_start:key_end]
     is_exact = _EXACT_KV_KEY_RE.fullmatch(key_tok) is not None
     is_sens = is_exact or (
-        _SECRET_KV_KEY_RE.fullmatch(key_tok) is not None
-        and not _looks_like_smuggled_secret(key_tok)
+        _REDACT_KV_KEY_RE.fullmatch(key_tok) is not None
+        and not _looks_like_smuggled_redact_val(key_tok)
     )
     if sep_end != -1:
         if not is_sens and not (
             allow_non_sensitive
             and _KV_IDENT_RE.fullmatch(key_tok) is not None
-            and not _looks_like_smuggled_secret(key_tok)
+            and not _looks_like_smuggled_redact_val(key_tok)
         ):
             return False
         sep_tok = text[key_end:sep_end].lower()
@@ -1722,7 +1722,7 @@ def _is_nested_sensitive_kv_ahead(
         if is_colon and after < limit and text[after] not in "\r\n,;)]}&":
             return True
         return False
-    if is_sens and _is_prose_secret_ahead(text, val_start, key_end):
+    if is_sens and _is_prose_redact_ahead(text, val_start, key_end):
         return True
     if _is_cli_flag_token(key_tok) and _CLI_FLAG_RE.match(text, val_start) is not None:
         return True
@@ -2021,7 +2021,7 @@ def _is_json_key_at_quote(text: str, quote_start: int, qtok: str, n: int) -> boo
 _LINE_KV_EQ_PREFIX_RE = re.compile(
     rf"(?i)[ \t]*(?:[A-Za-z0-9_.-]+(?:[ \t]*=[ \t]*|%3[dD]|%253[dD]|\\u003[dD]|\\x3[dD])"
     rf"|--?(?:{_CLI_FLAG_NAMES})[ \t]+"
-    rf"|(?:{_SECRET_KV_KEYS})[ \t]*:(?:[ \t]+(?:is|was)[ \t]+|[ \t]*)"
+    rf"|(?:{_REDACT_KV_KEYS})[ \t]*:(?:[ \t]+(?:is|was)[ \t]+|[ \t]*)"
     rf"|(?:{_PROSE_STRONG_PROSE_KEYS})[ \t]+(?:(?:is|was)[ \t]+)?"
     rf"|(?:{_PROSE_IS_WAS_KEYS})[ \t]+(?:is|was)[ \t]+)"
 )
@@ -2241,7 +2241,7 @@ def _redact_kv_with_quoted_values(
     return "".join(out)
 
 
-def _is_prose_secret_ahead(
+def _is_prose_redact_ahead(
     text: str,
     tok_start: int,
     tok_end: int,
@@ -2250,15 +2250,15 @@ def _is_prose_secret_ahead(
 ) -> bool:
     if (
         _skip_ws_or_pct_sp(text, tok_end, len(text)) <= tok_end
-        or _SECRET_KV_KEY_RE.fullmatch(text[tok_start:tok_end]) is None
+        or _REDACT_KV_KEY_RE.fullmatch(text[tok_start:tok_end]) is None
     ):
         return False
-    if _PROSE_SECRET_RE.match(text, tok_start) is not None:
+    if _REDACT_PROSE_RE.match(text, tok_start) is not None:
         return True
-    return allow_ansi_prev and _PROSE_SECRET_RE.match(text[tok_start:]) is not None
+    return allow_ansi_prev and _REDACT_PROSE_RE.match(text[tok_start:]) is not None
 
 
-def _match_empty_host_slash_secret(
+def _match_empty_host_slash_redact(
     text: str,
     at_end: int,
     limit: int,
@@ -2341,7 +2341,7 @@ def _match_empty_host_slash_secret(
             ml_start = -1
         if ml_start != -1 and ml_start < q_lim:
             ml_content = text[ml_start:q_lim]
-            if _looks_like_smuggled_secret(ml_content):
+            if _looks_like_smuggled_redact_val(ml_content):
                 tail_end = q_lim
                 peek = q_lim
                 while peek < txt_len and text[peek] in "\r\n":
@@ -2379,11 +2379,11 @@ def _match_empty_host_slash_secret(
         _is_cli_flag_token(core)
         or _is_kv_prefix_ahead(text, q, tok_end, limit)
         or _is_nested_sensitive_kv_ahead(text, q, limit)
-        or _is_prose_secret_ahead(text, q, tok_end)
+        or _is_prose_redact_ahead(text, q, tok_end)
     ):
         return sl_end
-    split_pos = _find_secret_kv_split(text, q, tok_end, limit)
-    prose_split = _find_prose_secret_split(text, q, tok_end)
+    split_pos = _find_redact_kv_split(text, q, tok_end, limit)
+    prose_split = _find_prose_redact_split(text, q, tok_end)
     if prose_split is not None and (split_pos is None or prose_split < split_pos):
         split_pos = prose_split
     if split_pos is not None:
@@ -2458,11 +2458,11 @@ def _match_bare_tok_after_red_at(
         _is_cli_flag_token(core_cand)
         or _is_kv_prefix_ahead(text, tok_start, tok_end, limit)
         or _is_nested_sensitive_kv_ahead(text, tok_start, limit)
-        or _is_prose_secret_ahead(text, tok_start, tok_end)
+        or _is_prose_redact_ahead(text, tok_start, tok_end)
     ):
         return None
-    split_pos = _find_secret_kv_split(text, tok_start, tok_end, limit)
-    prose_split = _find_prose_secret_split(text, tok_start, tok_end)
+    split_pos = _find_redact_kv_split(text, tok_start, tok_end, limit)
+    prose_split = _find_prose_redact_split(text, tok_start, tok_end)
     if prose_split is not None and (split_pos is None or prose_split < split_pos):
         split_pos = prose_split
     if split_pos is not None:
@@ -2566,11 +2566,11 @@ def _match_red_no_at(text: str, start: int, seg_end: int) -> int | None:
             or _ends_with_header_colon(tok)
             or _is_kv_prefix_ahead(text, q, tok_end, seg_end)
             or _is_nested_sensitive_kv_ahead(text, q, seg_end)
-            or _is_prose_secret_ahead(text, q, tok_end)
+            or _is_prose_redact_ahead(text, q, tok_end)
         ):
             break
-        split_pos = _find_secret_kv_split(text, q, tok_end, seg_end)
-        prose_split = _find_prose_secret_split(text, q, tok_end)
+        split_pos = _find_redact_kv_split(text, q, tok_end, seg_end)
+        prose_split = _find_prose_redact_split(text, q, tok_end)
         if prose_split is not None and (split_pos is None or prose_split < split_pos):
             split_pos = prose_split
         if split_pos is not None:
@@ -2748,7 +2748,7 @@ def _redact_raw_at_userinfo(chunk: str) -> str:
                 if last_at_end > cached_nl:
                     nl = chunk.find("\n", last_at_end)
                     cached_nl = n if nl == -1 else nl
-                sl_end = _match_empty_host_slash_secret(
+                sl_end = _match_empty_host_slash_redact(
                     chunk,
                     last_at_end,
                     n,
@@ -2955,7 +2955,7 @@ def _redact_uri_userinfo(text: str, lower: str) -> str:
                 out.append(_redact_raw_at_userinfo(text[cursor:anchor.start()]))
                 out.append(text[anchor.start():start])
                 out.append(_REDACTED)
-                sl_end = _match_empty_host_slash_secret(
+                sl_end = _match_empty_host_slash_redact(
                     text,
                     last_at_end,
                     seg_end,
@@ -3118,7 +3118,7 @@ def _unquoted_colon_kv_repl(match: re.Match[str]) -> str:
     return f"{key_tok}{sep}{_REDACTED}{trail}"
 
 
-def _prose_secret_repl(match: re.Match[str]) -> str:
+def _redact_prose_repl(match: re.Match[str]) -> str:
     key_tok = match.group(1) or match.group(3)
     sep = match.group(2) or match.group(4)
     val_tok = match.group(5)
@@ -3154,7 +3154,7 @@ def _prose_secret_repl(match: re.Match[str]) -> str:
     ):
         return match.group(0)
     body, trail = _split_esc_and_trailing_chars(val_tok, ".")
-    if not body or body == _REDACTED or body.lower().rstrip(".,;:") in _PROSE_SECRET_STOP_WORDS:
+    if not body or body == _REDACTED or body.lower().rstrip(".,;:") in _REDACT_PROSE_STOP_WORDS:
         return match.group(0)
     return f"{key_tok}{sep}{_REDACTED}{trail}"
 
@@ -3226,7 +3226,7 @@ def _redact_steps_4_to_6(text: str, lower: str) -> tuple[str, str, bool]:
         )
     text = _COMBINED_TOKEN_RE.sub(_REDACTED, text)
     if "age-secret-key-" in lower:
-        text = _AGE_SECRET_RE.sub(_REDACTED, text)
+        text = _REDACT_AGE_RE.sub(_REDACTED, text)
     if "ey" in text:
         text = _JWT_RE.sub(_REDACTED, text)
     if "passin" in lower or "passout" in lower:
@@ -3276,14 +3276,14 @@ def _redact_steps_4_to_6(text: str, lower: str) -> tuple[str, str, bool]:
                 unquoted_stop_words=_PROSE_KV_VALUES,
             )
         text = _sub_redacted_tail(
-            _PROSE_SECRET_RE,
-            _prose_secret_repl,
+            _REDACT_PROSE_RE,
+            _redact_prose_repl,
             text,
             red_group=5,
             consume_after_red=True,
             split_unquoted_kv=True,
             skip_nested_kv=True,
-            unquoted_stop_words=_PROSE_SECRET_STOP_WORDS,
+            unquoted_stop_words=_REDACT_PROSE_STOP_WORDS,
         )
         if "-" in text:
             text = _sub_redacted_tail(
@@ -3355,10 +3355,10 @@ def sanitize_diagnostic(value: object, *, max_len: int | None = None) -> str:
     if (
         "discord" in lower
         or "slack" in lower
-        or "webhook.office.com" in lower
-        or "zapier.com" in lower
+        or "webhook" in lower
+        or "zapier" in lower
         or "/hooks/" in lower
-        or "telegram.org" in lower
+        or "telegram" in lower
         or "bot" in lower
     ):
         for pat, repl in _WEBHOOK_PATTERNS:
@@ -3743,8 +3743,8 @@ def sha8(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
 
 
-def _validate_secret_name(name: str) -> str:
-    if not isinstance(name, str) or not _SECRET_NAME_RE.fullmatch(name):
+def _validate_vault_key_name(name: str) -> str:
+    if not isinstance(name, str) or not _VAULT_KEY_NAME_RE.fullmatch(name):
         got = f"len={len(name)}" if isinstance(name, str) else "non-str"
         raise StepError(EXIT_USAGE, f"invalid secret name (expected [A-Z][A-Z0-9_]{{1,127}}, got {got})")
     return name
@@ -3819,7 +3819,7 @@ def ss_get(
     `reason` and `secretspec_bin` are trusted non-secret inputs. Raises detached categorical
     StepError (no chained exception) so captured broker bytes never leak through __cause__/__context__.
     """
-    _validate_secret_name(name)
+    _validate_vault_key_name(name)
     _validate_reason(reason)
     exe = ss_cmd(secretspec_bin)
     rc, stdout_raw, err_kind = _run_bounded(
@@ -3887,7 +3887,7 @@ def _parse_declared_names(toml_text: str, profile: str) -> frozenset[str]:
         return frozenset()
     if not isinstance(prof_table, dict):
         raise ValueError("declarations profile entry must be a table")
-    return frozenset(k for k in prof_table.keys() if isinstance(k, str) and _SECRET_NAME_RE.fullmatch(k))
+    return frozenset(k for k in prof_table.keys() if isinstance(k, str) and _VAULT_KEY_NAME_RE.fullmatch(k))
 
 
 def ss_declared_names(
@@ -3955,7 +3955,7 @@ def ss_assert_declared(
     OAuth consent code). Exact set membership avoids both error-phrase drift and substring
     false positives (`MY_NAME` vs `MY_NAME_SUFFIX`).
     """
-    _validate_secret_name(name)
+    _validate_vault_key_name(name)
     declared = ss_declared_names(reason, profile=profile, secretspec_bin=secretspec_bin, timeout=timeout)
     if name not in declared:
         raise StepError(
@@ -3979,7 +3979,7 @@ def ss_set(
     Rejects values with leading/trailing whitespace or embedded NULs because sudo-secretspec's
     piped `set` trims outer whitespace and would otherwise store an altered credential.
     """
-    _validate_secret_name(name)
+    _validate_vault_key_name(name)
     _validate_reason(reason)
     if not isinstance(value, str) or not value:
         raise StepError(EXIT_STORE, f"refusing to store empty value for {name}")

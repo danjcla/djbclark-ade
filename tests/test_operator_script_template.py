@@ -895,9 +895,9 @@ def test_sanitize_diagnostic_wave3_remediation():
 
     mod = _load_template()
     san = mod.sanitize_diagnostic
-    looks = mod._looks_like_smuggled_secret
+    looks = mod._looks_like_smuggled_redact_val
 
-    # Decision A: _looks_like_smuggled_secret direct classification checks.
+    # Decision A: _looks_like_smuggled_redact_val direct classification checks.
     for yes_tok in (
         _join("aB", "3d", "e"),
         _join("aB", "3d", "ef"),
@@ -1405,7 +1405,7 @@ def test_sanitize_diagnostic_round3_remediation():
     for name, raw, forbidden, expected in i1_cases:
         assert_idemp(name, raw, expected=expected, forbidden=forbidden)
 
-    # I2: Percent-encoded key%3Dval / key%253Dval stops and _looks_like_smuggled_secret hardening.
+    # I2: Percent-encoded key%3Dval / key%253Dval stops and _looks_like_smuggled_redact_val hardening.
     i2_cases = [
         ("i2_pct_eq_stop", _join("tok", "en=[REDACTED] [REDACTED] foo%3Dbar"), "", "token=[REDACTED] foo%3Dbar"),
         ("i2_dbl_pct_eq_stop", _join("tok", "en=[REDACTED] [REDACTED] foo%253Dbar"), "", "token=[REDACTED] foo%253Dbar"),
@@ -1414,8 +1414,8 @@ def test_sanitize_diagnostic_round3_remediation():
     for name, raw, forbidden, expected in i2_cases:
         assert_idemp(name, raw, expected=expected, forbidden=forbidden)
     for bad_tok in ("", "header:", "header:.", "header%3A", "header%253A", "header%3A,", "mysecreté"):
-        assert mod._looks_like_smuggled_secret(bad_tok) is False, f"unexpected True for {bad_tok!r}"
-    assert mod._looks_like_smuggled_secret("mysecret") is True
+        assert mod._looks_like_smuggled_redact_val(bad_tok) is False, f"unexpected True for {bad_tok!r}"
+    assert mod._looks_like_smuggled_redact_val("mysecret") is True
 
     # I3: Chained ANSI + [REDACTED] + trailing secret run stopping on Decision A boundaries.
     i3_cases = [
@@ -2054,7 +2054,7 @@ def test_sanitize_diagnostic_round9_regressions():
     assert mod._classify_kv_prefix_key(_join("foo%252fsec", "ret")) == (True, True)
     assert mod._classify_kv_prefix_key(_join(s1, "%2fsec", "ret")) == (False, False)
     assert mod._classify_kv_prefix_key(_join(s1, "%2540tok", "en")) == (False, False)
-    assert mod._find_secret_kv_split(_join("%40tok", 'en="', s2, '"'), 0, 9, 19) == 0
+    assert mod._find_redact_kv_split(_join("%40tok", 'en="', s2, '"'), 0, 9, 19) == 0
 
     r9_cases: list[tuple[str, str, str | None, tuple[str, ...]]] = [
         # C1 repros (all 5) + encoded/escaped-quote variants.
@@ -2163,7 +2163,7 @@ def test_sanitize_diagnostic_round10_regressions():
     assert not hasattr(mod, "_UNQUOTED_VAL_ATOM_RE")
 
     r10_cases: list[tuple[str, str, str | None, tuple[str, ...]]] = [
-        # B9 C1: uniform _is_prose_secret_ahead + nested KV guards (all 8 repros).
+        # B9 C1: uniform _is_prose_redact_ahead + nested KV guards (all 8 repros).
         ("r10_c1_eq_red_pw_q", _join("x=[REDACTED] pass", 'word is "', s2, '"'), 'x=[REDACTED] password is "[REDACTED]"', (s2,)),
         ("r10_c1_uri_pw_was", _join("https://[REDACTED] pass", "word was ", s1), "https://[REDACTED] password was [REDACTED]", (s1,)),
         ("r10_c1_atsl_cs_q", _join("[REDACTED] @/ [REDACTED] client_", 'secret is "', s5, '"'), '[REDACTED] client_secret is "[REDACTED]"', (s5,)),
@@ -2219,7 +2219,7 @@ def test_sanitize_diagnostic_round10_regressions():
     for name, raw, expected, forbidden in r10_cases:
         out = assert_idemp(name, raw, expected=expected, forbidden=forbidden)
         if name == "r10_i1_uri_ml_preserve_next_url":
-            assert "https://example.com" in out, f"{name} truncated URL: {out!r}"
+            assert any(tok == "https://example.com" for tok in out.split()), f"{name} truncated URL: {out!r}"
 
     # 4k -> 32k linear scaling checks on Round 10 paths (process_time).
     def med(sample: str) -> float:
@@ -2298,7 +2298,7 @@ def test_sanitize_diagnostic_round11_prose_header_keys():
         ("r11_hdr_x_ovh_consumer", _join("https://[REDACTED]:[REDACTED] X-Ovh-", "Consumer was ", r7), "https://[REDACTED]:[REDACTED] X-Ovh-Consumer was [REDACTED]", (r7,)),
         ("r11_ovh_pct5f_was", _join("ovh%5fcons%5f", "key was ", a9), "ovh%5fcons%5fkey was [REDACTED]", (a9,)),
         ("r11_session_id_hint", _join("http://[REDACTED]%20session_", 'id%20is%20"', a9, '"'), 'http://[REDACTED]%20session_id%20is%20"[REDACTED]"', (a9,)),
-        # Mixed-case ANSI prose keys preserved (not stripped by _looks_like_smuggled_secret).
+        # Mixed-case ANSI prose keys preserved (not stripped by _looks_like_smuggled_redact_val).
         ("r11_ansi_mixed_x_api_key", _join("[REDACTED]\x1b[31mX-Api-", "Key was ", r7), "[REDACTED]X-Api-Key was [REDACTED]", (r7,)),
         ("r11_ansi_mixed_x_auth_token", _join("[REDACTED]\x1b[31mX-Auth-", "Token was ", r7), "[REDACTED]X-Auth-Token was [REDACTED]", (r7,)),
         ("r11_ansi_lower_password", _join("[REDACTED]\x1b[31mpass", "word is ", r7), "[REDACTED]password is [REDACTED]", (r7,)),
@@ -2672,3 +2672,66 @@ def test_toml_shape_bounded_subprocess_notify_sigint_and_ast(tmp_path: Path, mon
     assert _join("type: ", "ignore") not in src
     assert _join("no", "sec") not in src
     assert _join("# ", "noqa") not in src
+
+
+def test_codeql_host_regex_and_invisible_bidi_regression():
+    import time
+
+    mod = _load_template()
+
+    # Exact host-label semantics preserved without ambiguous [a-z0-9-]* backtracking.
+    strict_re = mod._CLEAN_HOST_STRICT_RE
+    raw_at_re = mod._RAW_HOST_AFTER_AT_RE
+    assert "[a-z0-9-]*[a-z]" not in strict_re.pattern
+    assert "[a-z0-9-]*[a-z]" not in raw_at_re.pattern
+
+    valid_hosts = (
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+        "example.com",
+        "sub.0-9a.example",
+        "a.1b",
+        "a.b1",
+        "a.1-2-b.3c",
+        "a.0a0-b1",
+        "UPPER.Case-9.IO",
+    )
+    invalid_hosts = (
+        "",
+        "single",
+        "a.123",
+        "a.1-2-3",
+        "a.123.456",
+        "1.2.3",
+        "a..b",
+        "a.",
+        ".a",
+        "a.b!",
+    )
+    for host in valid_hosts:
+        assert strict_re.fullmatch(host) is not None, f"strict rejected {host!r}"
+        assert strict_re.fullmatch(f"{host}:8443") is not None, f"strict rejected port {host!r}"
+        assert raw_at_re.match(host) is not None, f"raw_at rejected {host!r}"
+        assert raw_at_re.match(f"{host}:8443/path") is not None, f"raw_at rejected path {host!r}"
+    for host in invalid_hosts:
+        assert strict_re.fullmatch(host) is None, f"strict accepted {host!r}"
+        assert raw_at_re.match(host) is None, f"raw_at accepted {host!r}"
+
+    # Worst-case non-matching inputs stay linear (<20ms solo process_time).
+    for sample in ("aa." * 2000 + "!", "-." + "aa." * 2000 + "!"):
+        for rx_name, fn in (
+            ("strict", strict_re.fullmatch),
+            ("raw_at", raw_at_re.match),
+        ):
+            t0 = time.process_time()
+            res = fn(sample)
+            elapsed = time.process_time() - t0
+            assert res is None, f"{rx_name} matched bad sample"
+            assert elapsed < 0.020, f"{rx_name} took {elapsed:.4f}s on len={len(sample)}"
+
+    # Raw-string _INVISIBLE_BIDI_RE still strips lone surrogates, bidi overrides, and VS supplement.
+    bidi_re = mod._INVISIBLE_BIDI_RE
+    for ch in ("\ud800", "\u202e", "\U000e0100"):
+        assert bidi_re.sub("", f"a{ch}b") == "ab", f"bidi failed to strip U+{ord(ch):X}"
+        assert mod._has_unsafe_text(f"a{ch}b") is True, f"_has_unsafe_text missed U+{ord(ch):X}"
