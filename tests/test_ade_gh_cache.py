@@ -2281,3 +2281,55 @@ def test_round5_yaml_auth_schemes_and_colon():
         assert sig not in p1, f"signature leaked in {sample!r} -> {p1!r}"
         assert p1 == expected, f"{sample!r}: expected {expected!r}, got {p1!r}"
         assert p1 == p2 == p3
+
+
+def test_round9_digest_redos_linear_and_functional():
+    import time
+
+    def _median_elapsed(fn, trials: int = 3) -> float:
+        samples: list[float] = []
+        for _ in range(trials):
+            t0 = time.perf_counter()
+            fn()
+            samples.append(time.perf_counter() - t0)
+        samples.sort()
+        return samples[len(samples) // 2]
+
+    # Exact CodeQL witness (500 repetitions) must complete fast without exponential blowup.
+    witness_500 = "Digest\t[REDACTED]" + "\t\t[REDACTED]" * 500 + "!"
+    t_500 = _median_elapsed(lambda: gh_cache._DIGEST_RE.search(witness_500))
+    assert gh_cache._DIGEST_RE.search(witness_500) is None
+    assert t_500 < 0.5, f"500-rep witness too slow: {t_500:.3f}s"
+
+    # End-to-end sanitize_diagnostic path (with '=' so _DIGEST_RE runs).
+    witness_e2e = witness_500 + " nonce=" + _join("ab", "cd", "12")
+    t_e2e = _median_elapsed(lambda: gh_cache.sanitize_diagnostic(witness_e2e))
+    assert t_e2e < 0.5, f"sanitize_diagnostic witness too slow: {t_e2e:.3f}s"
+
+    # 4k -> 32k linear scaling check (ratio must stay well below quadratic 64x, cap at 16x).
+    witness_4k = "Digest\t[REDACTED]" + "\t\t[REDACTED]" * 4_000 + "!"
+    witness_32k = "Digest\t[REDACTED]" + "\t\t[REDACTED]" * 32_000 + "!"
+    t_4k = _median_elapsed(lambda: gh_cache._DIGEST_RE.search(witness_4k))
+    t_32k = _median_elapsed(lambda: gh_cache._DIGEST_RE.search(witness_32k))
+    assert t_4k < 0.5, f"4k witness too slow: {t_4k:.3f}s"
+    assert t_32k < max(t_4k * 16.0, 0.05), (
+        f"_DIGEST_RE 4k->32k scaling superlinear: 4k={t_4k:.4f}s 32k={t_32k:.4f}s"
+    )
+
+    # Functional Digest redaction and idempotency.
+    nonce = _join("9f", "8e", "7d", "6c")
+    resp = _join("1a", "2b", "3c", "4d")
+    for sample, expected in (
+        (f"Digest [REDACTED], [REDACTED] nonce={nonce}", "Digest [REDACTED]"),
+        (f'Digest [REDACTED], [REDACTED] nonce="{nonce}", response="{resp}"', "Digest [REDACTED]"),
+        (f"Digest\t[REDACTED]\t\t[REDACTED]\t\tnonce={nonce}", "Digest\t[REDACTED]"),
+        (f"Digest [REDACTED] , \t[REDACTED]\t,\tnonce={nonce}", "Digest [REDACTED]"),
+        (f"Digest [REDACTED], [REDACTED], nonce={nonce}, qop=auth", "Digest [REDACTED]"),
+    ):
+        p1 = gh_cache.sanitize_diagnostic(sample)
+        p2 = gh_cache.sanitize_diagnostic(p1)
+        p3 = gh_cache.sanitize_diagnostic(p2)
+        assert nonce not in p1, f"nonce leaked in {sample!r} -> {p1!r}"
+        assert resp not in p1, f"response leaked in {sample!r} -> {p1!r}"
+        assert p1 == expected, f"{sample!r}: expected {expected!r}, got {p1!r}"
+        assert p1 == p2 == p3

@@ -226,7 +226,7 @@ _CURL_SINGLE_U_VAL_RE = re.compile(
 _CURL_REDACTED_TOK_RE = re.compile(r"^\[+REDACTED\]+$")
 
 _DIGEST_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])(Digest)([ \t]+)(?:\[+REDACTED\]+[ \t]*,?[ \t]+)*"
+    r"(?i)(?<![A-Za-z0-9_-])(Digest)([ \t]+)(?:\[+REDACTED\]+(?:[ \t]*,[ \t]+|[ \t]+))*"
     r"(?:[A-Za-z0-9_-]+=(?:\"(?:\\[^\n]|[^\"\\\n])*\"|[^\s,\"';\n\]\)}]+)(?:[ \t]*,[ \t]*|(?=$|[\s\"';\n\]\)}])))+"
 )
 _AWS4_HEAD_RE = re.compile(
