@@ -22,8 +22,9 @@ scutil --get HostName
 id -un; id -u
 ```
 
-- Always target `gui/$(id -u)/...` for `launchctl print`, `bootout`, and `bootstrap` — never hardcode `gui/501`.
-- Verify launchd user `PATH` (`launchctl getenv PATH`) matches the login-shell `PATH`; re-apply through the owning configuration tool and reboot if drifted.
+- Resolve the target account and launchd domain first: use `system` for root LaunchDaemons and `gui/$TARGET_UID` for a logged-in user's LaunchAgents (`TARGET_UID="$(id -u "$TARGET_USER")"`; never hardcode `501`, and never assume `$(id -u)` matches the target user under `sudo` or another account).
+- Distinguish **service targets** from **domain + plist paths**: use `gui/$TARGET_UID/$LABEL` or `system/$LABEL` with `launchctl print` and single-service `bootout`, and pass the domain plus plist path (`launchctl bootstrap "gui/$TARGET_UID" "$PLIST_PATH"` or `launchctl bootout "gui/$TARGET_UID" "$PLIST_PATH"`) when loading or unloading a plist. Never run `launchctl bootout` against a bare `gui/$TARGET_UID` domain target — that tears down the entire login session.
+- Do not treat `launchctl getenv PATH` alone as proof of a job's `PATH`: it reflects only launchd's process-wide environment, not a plist's `EnvironmentVariables` or interactive shell profiles. Inspect the service's effective environment via `launchctl print "$SERVICE_TARGET"` and verify actual binary resolution inside a run in that service context; re-apply through the owning configuration tool and reboot if drifted.
 
 ## 3. System extensions, DriverKit, and input traps
 
@@ -33,22 +34,23 @@ Inspect every registered extension first:
 systemextensionsctl list
 ```
 
-- Confirm stale `[terminated waiting to uninstall on reboot]` entries clear after a reboot.
-- **`[activated waiting for user]` (`nonRemovableOnlyFromUI`):** Approval and removal must happen interactively in System Settings → General → Login Items & Extensions → Driver Extensions (with Touch ID / admin auth), then reboot.
-- **`[activated enabled]` with dead virtual HID keyboard ([pqrs-org/Karabiner-Elements#4587](https://github.com/pqrs-org/Karabiner-Elements/issues/4587)):** A stale DriverKit CDHash mismatch can show `activated enabled` while remapping is dead. Check both the service log and `ioreg`:
+- **`[terminated waiting to uninstall on reboot]`:** Stale terminated entry awaiting a clean reboot.
+- **`[activated waiting for user]`:** Extension awaiting interactive approval in System Settings → General → Login Items & Extensions → Driver Extensions (or Privacy & Security).
+- **`nonRemovableOnlyFromUI`:** A distinct macOS restriction requiring interactive removal in System Settings (with Touch ID / admin auth) followed by a reboot — do not conflate it with `[activated waiting for user]`.
+- **`[activated enabled]` with dead virtual HID keyboard:** Follow the vendor's [installation and permissions](https://karabiner-elements.pqrs.org/docs/getting-started/installation/) and [uninstaller](https://karabiner-elements.pqrs.org/docs/manual/operation/uninstall/) troubleshooting guides (and [karabiner.md](karabiner.md)) first. On affected releases (for example, the DriverKit CDHash mismatch reported in [pqrs-org/Karabiner-Elements#4587](https://github.com/pqrs-org/Karabiner-Elements/issues/4587)), an `[activated enabled]` extension can coexist with an unready virtual keyboard. Verify the failing symptoms rather than relying on CDHash log lines alone: check Karabiner EventViewer, inspect the service log for repeating `"virtual_hid_keyboard is not ready"`, and check `ioreg` for a virtual HID keyboard node (not only `IOUserClientCreator`):
 
 ```sh
 tail -20 /var/log/karabiner/virtual_hid_device_service.log   # want no repeating "virtual_hid_keyboard is not ready"
 ioreg -l | rg -i 'Karabiner'                                # want a virtual HID keyboard node, not only IOUserClientCreator
 ```
 
-  When wedged, deactivate via the vendor manager, reboot, and re-approve:
+  **Safety gate before any deactivation, uninstall, or reboot:** Do not run `deactivate`, uninstall, or reboot as a generic fix. First confirm an independent built-in or wired keyboard and pointer work without remaps (including at the login prompt), confirm local admin and recovery access, verify a backup of `~/.config/karabiner`, and get **explicit operator approval**. Only after those checks — and when vendor troubleshooting plus matching release and symptoms point to a wedged virtual HID extension — run the vendor manager's documented deactivation, reboot, and re-approve:
 
 ```sh
 sudo "/Applications/.Karabiner-VirtualHIDDevice-Manager.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Manager" deactivate
 ```
 
-- On a clean pre-migration uninstall, confirm `systemextensionsctl list` no longer lists the extension after reboot before removing root support and log leftovers (`/Library/Application Support/org.pqrs`, `/var/log/karabiner`).
+- On a clean pre-migration uninstall, pass the same fallback-input check, backup verification, and explicit approval gate before uninstalling and rebooting. Confirm `systemextensionsctl list` no longer lists the extension after reboot before removing root support and log leftovers (`/Library/Application Support/org.pqrs`, `/var/log/karabiner`).
 - Inspect destination hardware IDs and update any device-scoped rules or passthrough profiles pinning the old keyboard or trackpad `ProductID`:
 
 ```sh
@@ -64,20 +66,24 @@ defaults -currentHost read -g | rg -i modifiermapping
 ## 4. VPN, reverse-proxy, cask self-update, and SSH leftovers
 
 - Remove duplicate legacy CLI formulae when using a GUI VPN cask.
-- **Cask self-update trap:** `brew uninstall --cask --zap <cask>` can leave `/Applications/<App>.app` and `/Library/<App>` behind after an in-app self-update. Verify those paths are gone (removing stale root leftovers only with admin approval), then reboot to clear terminated network extensions.
+- **Cask `--zap` and self-update trap:** Do **not** default to `brew uninstall --cask --zap` before verifying backups and ownership — `--zap` can delete user preferences, application data, and shared updaters. First verify a recovery point, inspect ownership and the cask's `zap` stanza (`brew info --cask "$CASK"`), and prefer a standard uninstall or vendor uninstaller; reserve `--zap` strictly for an **explicitly approved full purge** after inspecting its scope. After an in-app self-update outside Homebrew, even an approved uninstall or `--zap` can leave `/Applications/<App>.app` and `/Library/<App>` behind; verify those paths are gone (removing stale root leftovers only with explicit admin approval), then reboot to clear terminated network extensions.
 - **Route snapshot and diff:** Save a Serve/Funnel or reverse-proxy route snapshot before and after identity changes (for example, `tailscale serve status --json`), diff route-by-route, confirm single-owner public endpoints are published by only one host, check that disabled proxies do not collide with live ports, and test TLS and HTTP from both a VPN peer and off-network where public.
 - **Cached hostnames and VPN IPs:** Inspect user LaunchAgents and daemon configs for cached old hostnames or VPN IPs and regenerate them from their owning manager or template. Update remote `authorized_keys` IP filters and host/port registries after an address change.
-- **SSH host keys and `BatchMode`:** Verify the destination has a unique SSH host key (not cloned from the source), update peer `known_hosts`, test non-interactive access across reachable peers, pin an explicit authorized passphrase-free key in `~/.ssh/config` if a GUI SSH agent breaks `BatchMode`, and delete temporary `~/.ssh/*.bak-*` files once verified:
+- **SSH host-key verification:** Verify the destination has its own unique SSH host key (not cloned from the source). Confirm the destination's host-key fingerprint over an out-of-band console or verified channel (for example, `ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub`) **before** editing peer `known_hosts`. Delete temporary `~/.ssh/*.bak-*` backups only after verified access.
+- **SSH client auth and `BatchMode`:** Test non-interactive access with a named variable rather than a bare `<host>` placeholder (which triggers shell redirection):
 
 ```sh
-ssh -o BatchMode=yes -o StrictHostKeyChecking=yes <host> true
+TARGET_HOST="peer.example"
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- "$TARGET_HOST" true
 ```
+
+  If `BatchMode` fails under a GUI SSH agent, inspect `SSH_AUTH_SOCK`, loaded identities (`ssh-add -L`), and `ssh -vvv` first. Do **not** default to an unencrypted private key; if unattended automation genuinely needs non-agent auth, use only an **explicitly approved, narrowly authorized service key** (restricted in `authorized_keys` and pinned per host in `~/.ssh/config`).
 
 ## 5. TCC and privacy verification rule
 
 When an audit tool cannot open the system TCC database, it can emit false `missing` rows for working binaries. Never request manual System Settings clicks on an unreadable-DB audit alone — prove the real consumer instead:
 
-- Check `launchctl print "gui/$(id -u)/<label>"` for recent runs and exit code `0`.
+- Resolve the job's actual domain and service target (`system/$LABEL` for a LaunchDaemon, or `gui/$TARGET_UID/$LABEL` with `TARGET_UID="$(id -u "$TARGET_USER")"` for a LaunchAgent) and check `launchctl print "$SERVICE_TARGET"` for recent runs and exit code `0`.
 - Check the consumer's index or database mtime.
 - Confirm a safe read or lookup returns hits under TCC-protected paths (for example, `~/Library/Mail`, `~/Library/Safari`, `~/Library/Messages`), or verify the consumer's own permission status log.
 - Triage orphan rows from the retired Mac with reviewable audit tooling (always inspect any generated cleanup script before running it). Never copy or hand-edit the system TCC database.
@@ -94,7 +100,7 @@ After migration or bulk updates:
 
 Do not retire or wipe the source Mac until the destination completes a fresh backup and sample restore.
 
-- Check Time Machine (Migration Assistant leaves it unconfigured on the destination) and attached disks:
+- Check Time Machine (Migration Assistant leaves it unconfigured on the destination) and attached disks. Treat Time Machine history inheritance as an explicit Migration Assistant choice: if the source Mac remains in use or keeps writing to that backup history, postpone inheritance or configure a separate destination until the source is ready to retire:
 
 ```sh
 tmutil destinationinfo
