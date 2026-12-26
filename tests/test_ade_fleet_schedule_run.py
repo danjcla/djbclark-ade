@@ -3262,3 +3262,295 @@ def test_r11_strict_policy_reason_preserved_and_rescan_disappearance_and_ambiguo
         assert jp_p.exists()  # Journal MUST remain untouched when upgrading legacy_v1 -> ambiguous!
     finally:
         os.close(dfd)
+
+
+def test_r12_held_lock_legacy_plus_journal_returns_valid_claimed_busy_exit_4(tmp_path: Path, monkeypatch, capsys):
+    """Held target .exec lock with legacy_v1 + unresolved journal emits schema-valid claimed_busy (state_record=None), exits 4, retires new initiator attempt, and preserves older target/initiator journals."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=True, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+    now = time.time()
+
+    b_root = Path(os.environ["HOME"]) / "r12-target-state"
+    b_root.mkdir(mode=0o700)
+
+    def _prep_target(job_name: str, *, cached_legacy_state: bool, dig: str) -> tuple[Path, Path]:
+        jdir = b_root / job_name
+        jdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(jdir, 0o700)
+        if cached_legacy_state:
+            sf = jdir / "2026-12-26.state.json"
+            sf.write_text(json.dumps({
+                "schema_version": 1, "state": "succeeded", "job": job_name, "window_key": "2026-12-26",
+                "legacy_v1": True, "executor_host": "vps-hub", "host": "vps-hub", "exit_code": 0,
+            }), encoding="utf-8")
+            os.chmod(sf, 0o600)
+        else:
+            df = jdir / "2026-12-26.done.json"
+            df.write_text(json.dumps({
+                "schema_version": 1, "status": "succeeded", "job": job_name, "window_key": "2026-12-26",
+                "host": "vps-hub", "exit_code": 0,
+            }), encoding="utf-8")
+            os.chmod(df, 0o600)
+        jf = jdir / "2026-12-26.journal.json"
+        jf.write_text(json.dumps({
+            "schema_version": 1, "job": job_name, "window_key": "2026-12-26", "command_digest": dig,
+            "unresolved": {
+                "att-old-target": {
+                    "attempt_id": "att-old-target", "target_host": "vps-hub", "initiator_host": "vps-hub",
+                    "started_at": mod._utc_now_iso(now - 90), "started_epoch": now - 90,
+                },
+            },
+        }), encoding="utf-8")
+        os.chmod(jf, 0o600)
+        return jdir, jf
+
+    # (a) Direct real generated wrapper + production _parse_and_validate_wrapper_sentinel arguments for both legacy formats
+    for idx, use_cached in enumerate((False, True)):
+        job_d = f"r12-direct-{idx}"
+        dig_d = mod.compute_command_digest(mode="exec", job=job_d, raw_cmd=["true"], allow_exit={0})
+        jdir_d, jf_d = _prep_target(job_d, cached_legacy_state=use_cached, dig=dig_d)
+        lock_path = jdir_d / ".exec.2026-12-26.lock"
+        lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            wcfg = {
+                "state_dir": str(b_root), "job": job_d, "window_key": "2026-12-26",
+                "state_name": "2026-12-26.state.json", "legacy_done_name": "2026-12-26.done.json",
+                "journal_name": "2026-12-26.journal.json", "max_journal_entries": mod.MAX_JOURNAL_ENTRIES,
+                "lock_name": ".exec.2026-12-26.lock", "attempt_id": f"att-new-{idx}",
+                "command_digest": dig_d, "initiator_host": "mac", "target_host": "vps-hub",
+                "mode": "exec", "argv": ["true"], "allow_exit": [0], "timeout_s": 10,
+                "is_daily": True, "allow_legacy": True, "allow_overlap_on_ambiguous": False,
+                "exec_path": "", "max_bytes": mod.MAX_MARKER_BYTES, "valid_non_excluded_hosts": ["mac", "vps-hub"],
+            }
+            script = mod._build_remote_exec_wrapper_script(wcfg)
+            proc = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=15)
+            assert proc.returncode == 0
+            parsed = mod._parse_and_validate_wrapper_sentinel(
+                proc.stdout,
+                expected_attempt_id=f"att-new-{idx}",
+                job=job_d,
+                window_key="2026-12-26",
+                command_digest=dig_d,
+                valid_non_excluded_hosts={"mac", "vps-hub"},
+                queried_peer_host="vps-hub",
+            )
+            assert parsed is not None
+            assert parsed["status"] == "claimed_busy"
+            assert parsed["state_record"] is None
+            assert parsed["reason_code"] == "claimed_busy"
+            assert set(json.loads(jf_d.read_text(encoding="utf-8"))["unresolved"].keys()) == {"att-old-target"}
+        finally:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+            os.close(lfd)
+
+    # (b) End-to-end main(): clean initiator -> race where target has held lock + legacy_v1 + older journal -> exit 4, new attempt retired, target journal intact
+    for overlap_flag, suffix in ((False, "def"), (True, "ovl")):
+        job_m = f"r12-e2e-{suffix}"
+        dig_m = mod.compute_command_digest(mode="exec", job=job_m, raw_cmd=["true"], allow_exit={0})
+        jdir_m, jf_m = _prep_target(job_m, cached_legacy_state=(suffix == "ovl"), dig=dig_m)
+        fallback_ran: list[list[str]] = []
+
+        # When testing overlap mode, also seed an older initiator journal entry to verify ONLY the new dispatch is retired
+        init_jpath = state / job_m / "2026-12-26.journal.json"
+        if overlap_flag:
+            init_jpath.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for anc in (state.parent.parent.parent, state.parent.parent, state.parent, state, init_jpath.parent):
+                if anc.exists():
+                    os.chmod(anc, 0o700)
+            init_jpath.write_text(json.dumps({
+                "schema_version": 1, "job": job_m, "window_key": "2026-12-26", "command_digest": dig_m,
+                "unresolved": {
+                    "att-old-init": {
+                        "attempt_id": "att-old-init", "target_host": "bigmac", "initiator_host": "mac",
+                        "started_at": mod._utc_now_iso(now - 120), "started_epoch": now - 120,
+                    },
+                },
+            }), encoding="utf-8")
+            os.chmod(init_jpath, 0o600)
+
+        lock_m = jdir_m / ".exec.2026-12-26.lock"
+        lfd_m = os.open(lock_m, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lfd_m, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def fake_sub(argv, _j=job_m, _fb=fallback_ran, **kw):
+                if _is_reader_cmd(argv):
+                    return _empty_reader()
+                if _is_wrapper_cmd(argv):
+                    cfg = _extract_embedded_cfg(argv)
+                    cfg["state_dir"] = str(b_root)
+                    script = mod._build_remote_exec_wrapper_script(cfg)
+                    p = subprocess.run([sys.executable, "-c", script], capture_output=True, timeout=15)
+                    return _bproc(p.returncode, p.stdout, p.stderr)
+                _fb.append(argv)
+                return _bproc(0, b"fallback-should-not-run")
+
+            monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_sub)
+            cli = [
+                "--job", job_m, "--window-key", "2026-12-26",
+                "--hosts", "vps-hub,mac", "--strict-order",
+                "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+                "--state-dir", str(state), "--no-notify", "--json",
+            ]
+            if overlap_flag:
+                cli.append("--allow-overlap-on-ambiguous")
+            cli.extend(["--", "true"])
+            rc = mod.main(cli)
+            assert rc == 4
+            out = json.loads(capsys.readouterr().out)
+            assert out["status"] == "in_progress"
+            assert out["state_record"] is None
+            assert fallback_ran == []
+            # Target journal untouched
+            assert set(json.loads(jf_m.read_text(encoding="utf-8"))["unresolved"].keys()) == {"att-old-target"}
+            # Initiator journal: new dispatch attempt retired cleanly; older entry preserved if present
+            if overlap_flag:
+                assert set(json.loads(init_jpath.read_text(encoding="utf-8"))["unresolved"].keys()) == {"att-old-init"}
+            else:
+                assert not init_jpath.exists()
+        finally:
+            fcntl.flock(lfd_m, fcntl.LOCK_UN)
+            os.close(lfd_m)
+
+
+def test_r12_deeply_nested_journal_and_malformed_reader_envelope_fail_closed_over_peer_legacy(tmp_path: Path, monkeypatch, capsys):
+    """Deeply nested (RecursionError) journals and zero-exit malformed/oversized/non-object/corrupt_envelope peer reader responses fail closed over another peer's legacy_v1, while nonzero SSH failure stays unreachable."""
+    state = _setup_home(tmp_path, monkeypatch)
+    fleet = _write_fleet(tmp_path, bigmac=True, mac=True, vps=True)
+    bf, lb = _write_beacons(tmp_path, {})
+    monkeypatch.setenv("ADE_FLEET_LOCAL_HOST", "mac")
+
+    deep_json = ("[" * 5000 + "]" * 5000).encode("utf-8")
+    assert len(deep_json) < mod.MAX_MARKER_BYTES
+
+    # Direct local RecursionError resilience
+    loc_dir = state / "r12-local-deep"
+    loc_dir.mkdir(parents=True, mode=0o700)
+    for anc in (state.parent.parent.parent, state.parent.parent, state.parent, state, loc_dir):
+        if anc.exists():
+            os.chmod(anc, 0o700)
+    deep_file = loc_dir / "2026-12-26.journal.json"
+    deep_file.write_bytes(deep_json)
+    os.chmod(deep_file, 0o600)
+    dfd_loc = os.open(loc_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        assert mod._load_json_from_dirfd(dfd_loc, "2026-12-26.journal.json") is None
+    finally:
+        os.close(dfd_loc)
+    assert mod._load_json_safe(deep_file) is None
+
+    # (a) Real generated peer reader on peer B (bigmac) with deeply nested size-bounded .journal.json vs reachable peer C (vps-hub) offering daily legacy_v1
+    b_root = Path(os.environ["HOME"]) / "r12-peer-b"
+    b_job = b_root / "r12-deep-peer"
+    b_job.mkdir(parents=True, mode=0o700)
+    os.chmod(b_root, 0o700)
+    os.chmod(b_job, 0o700)
+    (b_job / "2026-12-26.journal.json").write_bytes(deep_json)
+    os.chmod(b_job / "2026-12-26.journal.json", 0o600)
+
+    leg_c = {
+        "schema_version": 1, "status": "succeeded", "job": "r12-deep-peer",
+        "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0,
+    }
+
+    def fake_deep_peer(argv, **kw):
+        if _is_reader_cmd(argv):
+            if _ssh_target_alias(argv) == "bigmac":
+                rscript = mod._build_remote_reader_script(str(b_root), "r12-deep-peer", "2026-12-26")
+                p = subprocess.run([sys.executable, "-c", rscript], capture_output=True, timeout=15)
+                assert p.returncode == 0
+                return _bproc(p.returncode, p.stdout, p.stderr)
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": leg_c, "journal_exists": False, "journal": None}).encode("utf-8"))
+        raise AssertionError(f"unexpected workload exec: {argv}")
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_deep_peer)
+    rc_a = mod.main([
+        "--job", "r12-deep-peer", "--window-key", "2026-12-26", "--hosts", "vps-hub,mac",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc_a == 1
+    out_a = json.loads(capsys.readouterr().out)
+    assert out_a["status"] == "ambiguous_fail_closed"
+    assert out_a["reason_code"] == "corrupt_journal_file"
+    assert not (state / "r12-deep-peer" / "2026-12-26.state.json").exists()
+
+    # Also verify real generated reader script emits valid compact UTF-8 without ASCII-escape inflation
+    utf8_job = b_root / "r12-utf8-ok"
+    utf8_job.mkdir(parents=True, mode=0o700)
+    os.chmod(utf8_job, 0o700)
+    pad = "\u00e9" * 20000  # 40 KiB UTF-8 (< 64 KiB), would inflate to 120 KiB under ensure_ascii=True!
+    (utf8_job / "2026-12-26.state.json").write_text(json.dumps({"note": pad}, ensure_ascii=False), encoding="utf-8")
+    os.chmod(utf8_job / "2026-12-26.state.json", 0o600)
+    (utf8_job / "2026-12-26.journal.json").write_text(json.dumps({"note": pad}, ensure_ascii=False), encoding="utf-8")
+    os.chmod(utf8_job / "2026-12-26.journal.json", 0o600)
+    p_u = subprocess.run(
+        [sys.executable, "-c", mod._build_remote_reader_script(str(b_root), "r12-utf8-ok", "2026-12-26")],
+        capture_output=True, timeout=15,
+    )
+    assert p_u.returncode == 0
+    assert len(p_u.stdout) <= 2 * mod.MAX_MARKER_BYTES + 4096
+    assert json.loads(p_u.stdout.decode("utf-8"))["status"] == "ok"
+
+    # (b) Zero-exit malformed, deeply-nested, oversized, non-object, and corrupt_envelope responses from peer B vs peer C legacy_v1
+    cases = [
+        ("badjson", b"not-valid-json{", "corrupt_state_file"),
+        ("deepout", deep_json, "corrupt_state_file"),
+        ("oversize", b" " * (2 * mod.MAX_MARKER_BYTES + 9000), "corrupt_state_file"),
+        ("nonobj", b"[1, 2, 3]\n", "corrupt_state_file"),
+        ("envj", json.dumps({"status": "corrupt_envelope", "state_exists": False, "state": None, "legacy_done": None, "journal_exists": True, "journal": None}).encode("utf-8"), "corrupt_journal_file"),
+        ("envs", json.dumps({"status": "corrupt_envelope", "state_exists": True, "state": None, "legacy_done": None, "journal_exists": False, "journal": None}).encode("utf-8"), "corrupt_state_file"),
+    ]
+    for tag, raw_b, expected_rc in cases:
+        job_b = f"r12-mal-{tag}"
+        leg_cb = {
+            "schema_version": 1, "status": "succeeded", "job": job_b,
+            "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0,
+        }
+
+        def fake_mal(argv, _rb=raw_b, _lc=leg_cb, **kw):
+            if _is_reader_cmd(argv):
+                if _ssh_target_alias(argv) == "bigmac":
+                    return _bproc(0, _rb)
+                return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": _lc, "journal_exists": False, "journal": None}).encode("utf-8"))
+            raise AssertionError(f"unexpected workload exec: {argv}")
+
+        monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_mal)
+        rc_b = mod.main([
+            "--job", job_b, "--window-key", "2026-12-26", "--hosts", "vps-hub,mac",
+            "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+            "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+        ])
+        assert rc_b == 1, f"case {tag} should fail closed"
+        out_b = json.loads(capsys.readouterr().out)
+        assert out_b["status"] == "ambiguous_fail_closed"
+        assert out_b["reason_code"] == expected_rc
+        assert not (state / job_b / "2026-12-26.state.json").exists()
+
+    # (c) Genuine nonzero SSH transport failure on peer B preserves unreachable behavior (does NOT trigger false corruption)
+    job_c = "r12-ssh-down"
+    leg_cc = {
+        "schema_version": 1, "status": "succeeded", "job": job_c,
+        "window_key": "2026-12-26", "host": "vps-hub", "exit_code": 0,
+    }
+
+    def fake_down(argv, **kw):
+        if _is_reader_cmd(argv):
+            if _ssh_target_alias(argv) == "bigmac":
+                return _bproc(255, b"", b"ssh: connect to host bigmac port 22: Connection refused\n")
+            return _bproc(0, json.dumps({"status": "ok", "state_exists": False, "state": None, "legacy_done": leg_cc, "journal_exists": False, "journal": None}).encode("utf-8"))
+        raise AssertionError(f"unexpected workload exec: {argv}")
+
+    monkeypatch.setattr(mod, "_run_subprocess_bounded", fake_down)
+    rc_c = mod.main([
+        "--job", job_c, "--window-key", "2026-12-26", "--hosts", "vps-hub,mac",
+        "--fleet-overlay", str(fleet), "--beacons-file", str(bf), "--local-beacon", str(lb),
+        "--state-dir", str(state), "--no-notify", "--json", "--", "true",
+    ])
+    assert rc_c == 0
+    out_c = json.loads(capsys.readouterr().out)
+    assert out_c["status"] == "already_succeeded_peer"
+

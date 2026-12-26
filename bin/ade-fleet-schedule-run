@@ -715,7 +715,7 @@ def _load_json_safe(path: Path, max_bytes: int = MAX_JSON_BYTES) -> dict[str, An
         return None
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -754,7 +754,7 @@ def _load_json_from_dirfd(dirfd: int, filename: str, max_bytes: int = MAX_MARKER
         return None
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -2315,7 +2315,7 @@ _REMOTE_TRUST_HELPERS = (
     "        return None\n"
     "    try:\n"
     "        obj = json.loads(raw.decode('utf-8'))\n"
-    "    except (UnicodeDecodeError, ValueError):\n"
+    "    except (UnicodeDecodeError, ValueError, RecursionError):\n"
     "        return None\n"
     "    return obj if isinstance(obj, dict) else None\n"
     "def open_lock(dfd, lock_name):\n"
@@ -2621,13 +2621,24 @@ def _build_remote_reader_script(remote_state_dir: str, job: str, window_key: str
         "except (PermissionError, OSError):\n"
         "    print(json.dumps({'status': 'inaccessible', 'state_exists': False, 'state': None, 'legacy_done': None, 'journal_exists': False, 'journal': None}))\n"
         "    sys.exit(0)\n"
+        "exists = False; jexists = False\n"
         "try:\n"
         "    exists = file_exists_dfd(dfd, cfg['state_name'])\n"
         "    st_obj = read_json(dfd, cfg['state_name'], cfg['max_bytes']) if exists else None\n"
         "    leg_obj = None if (exists or not cfg['is_daily']) else read_json(dfd, cfg['legacy_done_name'], cfg['max_bytes'])\n"
         "    jexists = file_exists_dfd(dfd, cfg['journal_name'])\n"
         "    j_obj = read_json(dfd, cfg['journal_name'], cfg['max_bytes']) if jexists else None\n"
-        "    print(json.dumps({'status': 'ok', 'state_exists': exists, 'state': st_obj, 'legacy_done': leg_obj, 'journal_exists': jexists, 'journal': j_obj}))\n"
+        "    env_obj = {'status': 'ok', 'state_exists': exists, 'state': st_obj, 'legacy_done': leg_obj, 'journal_exists': jexists, 'journal': j_obj}\n"
+        "    out_str = json.dumps(env_obj, ensure_ascii=False, separators=(',', ':'))\n"
+        "    out_bytes = (out_str + '\\n').encode('utf-8')\n"
+        "    if len(out_bytes) > 2 * cfg['max_bytes'] + 4096:\n"
+        "        raise ValueError('envelope_too_large')\n"
+        "    sys.stdout.buffer.write(out_bytes)\n"
+        "    sys.stdout.buffer.flush()\n"
+        "except (ValueError, RecursionError, OSError, TypeError):\n"
+        "    fb = json.dumps({'status': 'corrupt_envelope', 'state_exists': exists, 'state': None, 'legacy_done': None, 'journal_exists': jexists, 'journal': None}, separators=(',', ':'))\n"
+        "    sys.stdout.buffer.write((fb + '\\n').encode('utf-8'))\n"
+        "    sys.stdout.buffer.flush()\n"
         "finally:\n"
         "    os.close(dfd)\n"
     )
@@ -2683,12 +2694,18 @@ def check_peer_state(
             continue
         raw_out = proc["stdout_bytes"]
         if len(raw_out) > 2 * MAX_MARKER_BYTES + 8192:
+            if corrupt_rec is None:
+                corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
             continue
         try:
             payload = json.loads(raw_out.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            if corrupt_rec is None:
+                corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
             continue
         if not isinstance(payload, dict):
+            if corrupt_rec is None:
+                corrupt_rec = {"reason_code": "corrupt_state_file", "source_host": h}
             continue
 
         kind: str | None = None
@@ -2696,6 +2713,11 @@ def check_peer_state(
         jkind: str | None = None
         jrec: dict[str, Any] | None = None
         reader_status = payload.get("status")
+        if reader_status == "corrupt_envelope":
+            rc_env = "corrupt_journal_file" if payload.get("journal_exists") is True else "corrupt_state_file"
+            if corrupt_rec is None:
+                corrupt_rec = {"reason_code": rc_env, "source_host": h}
+            continue
         if reader_status == "inaccessible" or (reader_status is not None and reader_status not in ("ok", "absent")):
             kind, rec = "corrupt_state", {"reason_code": "peer_state_inaccessible", "source_host": h}
         else:
@@ -2910,7 +2932,7 @@ def _parse_writer_ack(
                 return None, None
             try:
                 obj = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return None, None
             if (
                 isinstance(obj, dict)
@@ -3057,13 +3079,13 @@ def _parse_paseo_json_output(stdout_text: str) -> tuple[str | None, str | None, 
     obj: Any = None
     try:
         obj = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         idx = text.rfind("{")
         while idx >= 0:
             try:
                 obj = json.loads(text[idx:])
                 break
-            except ValueError:
+            except (ValueError, RecursionError):
                 idx = text.rfind("{", 0, idx)
     if not isinstance(obj, dict):
         return None, None, False
@@ -3644,11 +3666,11 @@ def _build_remote_exec_wrapper_script(
         "    if not txt: return None, None\n"
         "    obj = None\n"
         "    try: obj = json.loads(txt)\n"
-        "    except ValueError:\n"
+        "    except (ValueError, RecursionError):\n"
         "        idx = txt.rfind('{')\n"
         "        while idx >= 0:\n"
         "            try: obj = json.loads(txt[idx:]); break\n"
-        "            except ValueError: idx = txt.rfind('{', 0, idx)\n"
+        "            except (ValueError, RecursionError): idx = txt.rfind('{', 0, idx)\n"
         "    if not isinstance(obj, dict): return None, None\n"
         "    inner = obj.get('data') if isinstance(obj.get('data'), dict) else obj\n"
         "    if not isinstance(inner, dict): return None, None\n"
@@ -3686,13 +3708,13 @@ def _build_remote_exec_wrapper_script(
         "                emit({'status': 'config_conflict', 'state_record': jr, 'reason_code': 'config_conflict'})\n"
         "            elif k == 'already_succeeded':\n"
         "                if jk == 'dispatched' and isinstance(r, dict) and r.get('legacy_v1') is True:\n"
-        "                    emit({'status': 'claimed_busy', 'state_record': jr, 'reason_code': 'claimed_busy'})\n"
+        "                    emit({'status': 'claimed_busy', 'state_record': None, 'reason_code': 'claimed_busy'})\n"
         "                else:\n"
         "                    emit({'status': 'already_succeeded', 'state_record': r, 'reason_code': 'already_succeeded'})\n"
         "            elif k == 'ambiguous_existing':\n"
         "                emit({'status': 'ambiguous_existing', 'state_record': r, 'reason_code': 'ambiguous_existing'})\n"
         "            else:\n"
-        "                emit({'status': 'claimed_busy', 'state_record': r, 'reason_code': 'claimed_busy'})\n"
+        "                emit({'status': 'claimed_busy', 'state_record': r if k == 'claimed_busy' else None, 'reason_code': 'claimed_busy'})\n"
         "            sys.exit(0)\n"
         "        raise\n"
         "    k, r = classify_existing(dfd, now, cfg, VALID_HOSTS)\n"
@@ -3900,7 +3922,7 @@ def _parse_and_validate_wrapper_sentinel(
         return None
     try:
         obj = json.loads(raw_line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(obj, dict):
         return None

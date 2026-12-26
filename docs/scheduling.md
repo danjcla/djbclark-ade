@@ -1041,14 +1041,19 @@ stdlib-only Python 3.11+, also installable at `~/.local/bin/ade-fleet-schedule-r
   rescans, local target admission, remote wrapper admission for **both** cached `legacy_v1: true` `.state.json` and raw
   daily `.done.json` while preserving corrupt fail-closed and genuine digest-matched `succeeded`, and initiator
   acceptance — or running). Both the remote peer reader and the remote execution wrapper inspect bounded trusted
-  `<window-key>.journal.json` on the receipt's host (preserving `corrupt_journal_file` / `config_conflict` and
-  suppressing digest-less `legacy_v1` unless overridden via `--allow-overlap-on-ambiguous` or reconciled by a
-  digest-verified `succeeded` record), while the remote workload wrapper validates `allow_legacy` as a strict boolean
+  `<window-key>.journal.json` on the receipt's host (preserving `corrupt_journal_file` / `config_conflict` and keeping
+  digest-less `legacy_v1` suppressed — `--allow-overlap-on-ambiguous` keeps `legacy_v1` suppressed and authorizes a
+  **fresh idempotent attempt**, never reinstating legacy reuse, while only a matching-digest `succeeded` record
+  reconciles an unresolved journal), while the remote workload wrapper validates `allow_legacy` as a strict boolean
   and fails closed (`corrupt_state` / `invalid_allow_legacy_config`) before creating directories or executing any child
   if missing or non-boolean; the remote replica writer retains its separate `allow_legacy: true` preservation policy
   for valid existing daily legacy receipts (`already_succeeded`) while rejecting corrupt records (`corrupt_existing`).
   The remote peer reader distinguishes missing directories (`ENOENT` -> `absent`) from permission/untrusted-path errors
-  (`inaccessible`, which fails closed as `peer_state_inaccessible`). Remote wrapper and remote replica writer share the
+  (`inaccessible`, which fails closed as `peer_state_inaccessible`), serializes compact UTF-8 JSON bounded to
+  `<= 2 * MAX_MARKER_BYTES + 4096` bytes, and emits a typed `corrupt_envelope` on decode/recursion/size errors;
+  `check_peer_state()` treats any zero-exit oversized, undecodable, non-object, or `corrupt_envelope` peer response as
+  fail-closed peer corruption (retaining unreachable handling only for genuine nonzero or timed-out SSH transport
+  failures). Remote wrapper and remote replica writer share the
   same state classifier: the replica writer refuses to overwrite any unknown `state`, malformed `ambiguous`, invalid
   `running`, or corrupt record (`corrupt_existing`). State records distinguish `executor_host` from `replicated_from`
   and require explicit integer `exit_code` (`0..255`) on `succeeded` records; third-host observers accept a peer's
