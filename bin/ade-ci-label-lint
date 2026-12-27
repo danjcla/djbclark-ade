@@ -10,6 +10,11 @@ import sys
 HOSTED = re.compile(r"(?:ubuntu|macos|windows)-[\w.-]+", re.I)
 SELECTOR = r"""\.([\w-]+)|\[\s*(?:'([^']+)'|"([^"]+)")\s*\]"""
 MATRIX = re.compile(r"\$\{\{\s*(?i:matrix)((?:" + SELECTOR + r")+?)\s*\}\}")
+VAR_DEFAULT = re.compile(
+    r"\$\{\{\s*vars(?:" + SELECTOR +
+    r""")\s*\|\|\s*(?P<quote>['"])(?P<label>[\w.-]+)(?P=quote)\s*\}\}""",
+    re.I,
+)
 WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-hosted[ \t]+\S")
 MAX_DEPTH = 64
 MAX_NODES = 20_000
@@ -155,6 +160,9 @@ def lint(path, yaml):
                     continue
                 for candidate in candidates(runner, matrix, budget):
                     label = candidate.value.strip()
+                    var_default = VAR_DEFAULT.fullmatch(label)
+                    if var_default:
+                        label = var_default["label"]
                     if HOSTED.fullmatch(label) and not waived(candidate, lines):
                         yield {
                             "path": str(path),
