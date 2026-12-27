@@ -452,3 +452,177 @@ def test_static_json_error_messages_do_not_echo_untrusted_input() -> None:
         HOOK._strict_object_pairs_hook([(secret_key, 1), (secret_key, 2)])
     assert str(dup_exc.value) == "duplicate JSON key"
     assert secret_key not in str(dup_exc.value)
+
+
+def test_tilde_expansion_cannot_escape_home(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_mcp = _write_mcp(outside, {"mcpServers": {"graft": {"command": "graft"}}})
+    outside_bytes = outside_mcp.read_bytes()
+
+    fallback = tmp_path / "fallback"
+    fallback.mkdir()
+    fallback_mcp = _write_mcp(fallback, {"mcpServers": {"graft": {"command": "graft"}}})
+    fallback_bytes = fallback_mcp.read_bytes()
+
+    assert str(outside).startswith("/")
+    for escaping in ("~//etc", "~///etc", f"~/{outside}", "~/../outside", "~/sub/../../outside"):
+        out = io.StringIO()
+        rc = HOOK.main(
+            stdin=io.StringIO(json.dumps({"cwd": escaping})),
+            environ={"HOME": str(home), "CLAUDE_PROJECT_DIR": str(fallback)},
+            stdout=out,
+        )
+        assert rc == 0, escaping
+        assert out.getvalue() == "", escaping
+        assert outside_mcp.read_bytes() == outside_bytes, escaping
+        assert fallback_mcp.read_bytes() == fallback_bytes, escaping
+
+    assert HOOK._validate_root_path("~//etc", {"HOME": "/"}) is None
+    assert HOOK._validate_root_path("~/", {"HOME": str(home)}) == os.path.join(str(home), "")
+    assert HOOK._validate_root_path("~/proj", {"HOME": str(home)}) == str(home / "proj")
+    assert HOOK._validate_root_path("~/sub/..", {"HOME": str(home)}) == os.path.join(str(home), "sub/..")
+
+
+def test_concurrent_replacement_retry_converges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _replace_mcp(directory: Path, doc: dict[str, Any], mode: int) -> tuple[int, int]:
+        staging = directory / ".reconcile.tmp"
+        staging.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        os.chmod(staging, mode)
+        target = directory / ".mcp.json"
+        os.replace(staging, target)
+        st = os.stat(target)
+        return st.st_dev, st.st_ino
+
+    # Subcase A: Two concurrent replacements (at pre-replace and initial verify) converge on attempt 3.
+    dir_a = tmp_path / "converge"
+    dir_a.mkdir()
+    path_a = _write_mcp(dir_a, {"mcpServers": {"graft": {"command": "graft", "version": 1}}}, mode=0o644)
+    real_verify = HOOK._verify_target_unchanged
+    verify_calls = {"n": 0}
+
+    def _replace_twice(dir_fd: int, orig_dev: int, orig_ino: int) -> bool:
+        verify_calls["n"] += 1
+        if verify_calls["n"] == 2:
+            _replace_mcp(
+                dir_a,
+                {
+                    "mcpServers": {
+                        "graft": {"command": "graft", "version": 2},
+                        "other": {"command": "other"},
+                    }
+                },
+                mode=0o640,
+            )
+        elif verify_calls["n"] == 3:
+            _replace_mcp(
+                dir_a,
+                {
+                    "mcpServers": {
+                        "graft": {"command": "graft", "version": 3},
+                        "sibling": {"command": "s"},
+                    }
+                },
+                mode=0o600,
+            )
+        return real_verify(dir_fd, orig_dev, orig_ino)
+
+    monkeypatch.setattr(HOOK, "_verify_target_unchanged", _replace_twice)
+    out_a = io.StringIO()
+    assert HOOK.main(stdin=io.StringIO(json.dumps({"cwd": str(dir_a)})), environ={}, stdout=out_a) == 0
+    payload_a = json.loads(out_a.getvalue())
+    assert payload_a["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+    updated_a = json.loads(path_a.read_text(encoding="utf-8"))
+    assert updated_a["mcpServers"]["graft"] == {"command": "graft", "version": 3, "alwaysLoad": True}
+    assert updated_a["mcpServers"]["sibling"] == {"command": "s"}
+    assert "other" not in updated_a["mcpServers"]
+    assert (os.stat(path_a).st_mode & 0o777) == 0o600
+    assert verify_calls["n"] == 5
+    assert list(dir_a.iterdir()) == [path_a]
+
+    # Subcase B: Concurrent replacement already sets alwaysLoad: true -> retry exits cleanly without rewrite.
+    dir_b = tmp_path / "already_true"
+    dir_b.mkdir()
+    _write_mcp(dir_b, {"mcpServers": {"graft": {"command": "graft"}}})
+    replaced_b: dict[str, Any] = {}
+
+    def _replace_with_true(dir_fd: int, orig_dev: int, orig_ino: int) -> bool:
+        if "ino" not in replaced_b:
+            _, ino = _replace_mcp(
+                dir_b,
+                {"mcpServers": {"graft": {"command": "graft", "alwaysLoad": True}}},
+                mode=0o640,
+            )
+            replaced_b["ino"] = ino
+            replaced_b["bytes"] = (dir_b / ".mcp.json").read_bytes()
+        return real_verify(dir_fd, orig_dev, orig_ino)
+
+    monkeypatch.setattr(HOOK, "_verify_target_unchanged", _replace_with_true)
+    out_b = io.StringIO()
+    assert HOOK.main(stdin=io.StringIO(json.dumps({"cwd": str(dir_b)})), environ={}, stdout=out_b) == 0
+    assert out_b.getvalue() == ""
+    assert os.stat(dir_b / ".mcp.json").st_ino == replaced_b["ino"]
+    assert (dir_b / ".mcp.json").read_bytes() == replaced_b["bytes"]
+    assert list(dir_b.iterdir()) == [dir_b / ".mcp.json"]
+
+    # Subcase C: Persistent concurrent replacement stops after _MAX_UPDATE_ATTEMPTS with no leftover temp files.
+    dir_c = tmp_path / "exhausted"
+    dir_c.mkdir()
+    _write_mcp(dir_c, {"mcpServers": {"graft": {"command": "graft", "seq": 0}}})
+    reads_c = {"n": 0}
+    real_read = HOOK._read_mcp_json_at
+
+    def _count_reads(dir_fd: int) -> Any:
+        reads_c["n"] += 1
+        return real_read(dir_fd)
+
+    def _always_replace(dir_fd: int, orig_dev: int, orig_ino: int) -> bool:
+        _replace_mcp(
+            dir_c,
+            {"mcpServers": {"graft": {"command": "graft", "seq": reads_c["n"]}}},
+            mode=0o644,
+        )
+        return real_verify(dir_fd, orig_dev, orig_ino)
+
+    monkeypatch.setattr(HOOK, "_read_mcp_json_at", _count_reads)
+    monkeypatch.setattr(HOOK, "_verify_target_unchanged", _always_replace)
+    out_c = io.StringIO()
+    assert HOOK.main(stdin=io.StringIO(json.dumps({"cwd": str(dir_c)})), environ={}, stdout=out_c) == 0
+    assert out_c.getvalue() == ""
+    assert reads_c["n"] == HOOK._MAX_UPDATE_ATTEMPTS
+    final_c = json.loads((dir_c / ".mcp.json").read_text(encoding="utf-8"))
+    assert "alwaysLoad" not in final_c["mcpServers"]["graft"]
+    assert final_c["mcpServers"]["graft"]["seq"] == HOOK._MAX_UPDATE_ATTEMPTS
+    assert list(dir_c.iterdir()) == [dir_c / ".mcp.json"]
+
+    # Subcase D: Symlink replacement does not trigger a retry.
+    dir_d = tmp_path / "symlink_no_retry"
+    dir_d.mkdir()
+    path_d = _write_mcp(dir_d, {"mcpServers": {"graft": {"command": "graft"}}})
+    victim_d = tmp_path / "victim_d.json"
+    victim_d.write_text("{}", encoding="utf-8")
+    reads_d = {"n": 0}
+
+    def _count_reads_d(dir_fd: int) -> Any:
+        reads_d["n"] += 1
+        return real_read(dir_fd)
+
+    def _swap_symlink(dir_fd: int, orig_dev: int, orig_ino: int) -> bool:
+        path_d.unlink()
+        path_d.symlink_to(victim_d)
+        return real_verify(dir_fd, orig_dev, orig_ino)
+
+    monkeypatch.setattr(HOOK, "_read_mcp_json_at", _count_reads_d)
+    monkeypatch.setattr(HOOK, "_verify_target_unchanged", _swap_symlink)
+    out_d = io.StringIO()
+    assert HOOK.main(stdin=io.StringIO(json.dumps({"cwd": str(dir_d)})), environ={}, stdout=out_d) == 0
+    assert out_d.getvalue() == ""
+    assert reads_d["n"] == 1
+    assert path_d.is_symlink()
+    assert victim_d.read_text(encoding="utf-8") == "{}"
+    assert list(dir_d.iterdir()) == [path_d]

@@ -26,6 +26,7 @@ MAX_MCP_JSON_BYTES = 4 * 1024 * 1024
 MAX_JSON_DEPTH = 32
 DEFAULT_FILE_MODE = 0o600
 _MAX_TMP_ATTEMPTS = 16
+_MAX_UPDATE_ATTEMPTS = 3
 
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -158,7 +159,21 @@ def _validate_root_path(raw: str, environ: Mapping[str, str], *, allow_tilde: bo
             or not os.path.isabs(home)
         ):
             return None
-        path = home if path == "~" else os.path.join(home, path[2:])
+        if path == "~":
+            path = home
+        else:
+            rest = path[2:]
+            if rest.startswith("/") or os.path.isabs(rest):
+                return None
+            norm_home = os.path.normpath(home)
+            candidate = os.path.join(home, rest)
+            norm_candidate = os.path.normpath(candidate)
+            try:
+                if os.path.commonpath([norm_home, norm_candidate]) != norm_home:
+                    return None
+            except ValueError:
+                return None
+            path = candidate
     try:
         os.fsencode(path)
     except (OSError, ValueError, UnicodeEncodeError):
@@ -246,6 +261,15 @@ def _verify_target_unchanged(dir_fd: int, orig_dev: int, orig_ino: int) -> bool:
     return stat.S_ISREG(st.st_mode) and st.st_dev == orig_dev and st.st_ino == orig_ino
 
 
+def _is_regular_file_replaced(dir_fd: int, orig_dev: int, orig_ino: int) -> bool:
+    """Return True only when `.mcp.json` is still a regular file with a new dev/ino."""
+    try:
+        st = os.stat(MCP_FILENAME, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and (st.st_dev != orig_dev or st.st_ino != orig_ino)
+
+
 def _atomic_write_json_at(
     dir_fd: int,
     payload_bytes: bytes,
@@ -325,26 +349,33 @@ def _run(stdin: Any, environ: Mapping[str, str], stdout: TextIO) -> int:
         return 0
 
     try:
-        loaded = _read_mcp_json_at(dir_fd)
-        if loaded is None:
-            return 0
-        doc, orig_dev, orig_ino, orig_mode = loaded
-        servers = doc.get("mcpServers")
-        entry = servers.get("graft") if isinstance(servers, dict) else None
-        if not isinstance(entry, dict) or entry.get("alwaysLoad") is True:
-            return 0
-        entry["alwaysLoad"] = True
-        try:
-            payload_bytes = (json.dumps(doc, indent=2, allow_nan=False) + "\n").encode("utf-8")
-        except (ValueError, TypeError, RecursionError, UnicodeEncodeError):
-            return 0
-        if len(payload_bytes) > MAX_MCP_JSON_BYTES:
-            return 0
-        try:
-            updated = _atomic_write_json_at(dir_fd, payload_bytes, orig_dev, orig_ino, orig_mode)
-        except OSError:
-            return 0
-        if not updated:
+        wrote = False
+        for _ in range(_MAX_UPDATE_ATTEMPTS):
+            loaded = _read_mcp_json_at(dir_fd)
+            if loaded is None:
+                return 0
+            doc, orig_dev, orig_ino, orig_mode = loaded
+            servers = doc.get("mcpServers")
+            entry = servers.get("graft") if isinstance(servers, dict) else None
+            if not isinstance(entry, dict) or entry.get("alwaysLoad") is True:
+                return 0
+            entry["alwaysLoad"] = True
+            try:
+                payload_bytes = (json.dumps(doc, indent=2, allow_nan=False) + "\n").encode("utf-8")
+            except (ValueError, TypeError, RecursionError, UnicodeEncodeError):
+                return 0
+            if len(payload_bytes) > MAX_MCP_JSON_BYTES:
+                return 0
+            try:
+                updated = _atomic_write_json_at(dir_fd, payload_bytes, orig_dev, orig_ino, orig_mode)
+            except OSError:
+                return 0
+            if updated:
+                wrote = True
+                break
+            if not _is_regular_file_replaced(dir_fd, orig_dev, orig_ino):
+                return 0
+        if not wrote:
             return 0
     finally:
         try:
