@@ -378,17 +378,32 @@ trusted-event and fork restrictions apply.
    rejects GitHub-hosted Ubuntu, macOS and Windows label families, including
    `ubuntu-slim`, ARM and larger variants. It checks nested label lists and
    direct dotted or quoted-index matrix paths in literal axes and includes,
-   plus literal defaults in `${{ vars.CI_RUNNER || '…' }}`. Review
+   plus literal defaults in `${{ vars.CI_RUNNER || '…' }}`.
+   By default (both public and private, unless `--allow-npm-token` is passed),
+   it also rejects `secrets.NPM_TOKEN` / `secrets.NODE_AUTH_TOKEN` / `secrets.NPM_*TOKEN*`
+   (never `secrets.GITHUB_TOKEN` for GitHub Packages) and any unwaived real
+   npmjs.org `publish` job placed on a non-GitHub-hosted runner. Review
    computed expressions, excluded matrix combinations, reusable workflow
    callers/callees and the actual GitHub runner-group settings separately.
    A same-line `# ade-ci-label-lint: allow-hosted <reason>` on a runner value
-   or list header records a reviewed exception. Reserve `--allow-hosted`
-   for an explicitly approved whole-scan override. Keep the check itself on
-   an eligible private runner or run from an approved external review job.
-4. **Dec 31 npm audit.** The Dec 26 review of `frdminc/paseo`
-   `npm-release.yml` found `id-token: write` for OIDC and no reference to
-   `paseo-api-2` or `paseo-3-api-key`. The operator should still inspect
-   token expiry and usage directly at npmjs.com before Dec 31.
+   or list header records a reviewed exception (use `npm-trusted-publishing`
+   as the reason for private npmjs.org OIDC publish jobs);
+   `# ade-ci-label-lint: allow-npm-token <reason>` waives an npm policy item.
+   Reserve `--allow-hosted` and `--allow-npm-token` for explicitly approved
+   whole-scan overrides. Keep the check itself on an eligible private runner
+   or run from an approved external review job.
+4. **npm OIDC migration (2026-12-26; bypass-2FA direct-publish tokens auto-expire 2027-02-28).**
+   The Dec 26 inventory of all 203 `frdminc`/`djbclark`/`danjcla` repos found
+   zero GitHub Actions `NPM_TOKEN` secrets and one `djbclark`-maintained npm
+   package (`paseo-plugin-questions-please`, migrating from `sudo-secretspec`
+   `NPM_TOKEN` to `.github/workflows/publish-npm.yml` OIDC on `ubuntu-latest`).
+   `frdminc/paseo` `npm-release.yml` already uses `id-token: write` with no
+   reference to `paseo-api-2` or `paseo-3-api-key`. Once live canary publishing
+   succeeds, set `paseo-plugin-questions-please` Publishing Access to
+   "Require two-factor authentication and disallow tokens", revoke all bridge/old
+   tokens on npmjs.com, and drop `NPM_TOKEN` from `sudo-secretspec` manifests.
+   (Some npm docs still say January for the bypass-2FA token cutoff; the target
+   date is **2027-02-28**.)
 5. **Jan 1 review.** Recheck the GitHub allowance reset and actual
    provider usage with Skydive. Keep GitHub's metered cap at $0, review the
    75/90/100% alerts and verify they track the usable allowance. Compare

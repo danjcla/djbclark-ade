@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Check private GitHub Actions workflows for standard GitHub-hosted runners."""
+"""Check GitHub Actions workflows for private hosted-runner labels and npm token publishing."""
 
 import argparse
 import json
 from pathlib import Path
 import re
 import sys
+from urllib.parse import urlparse
 
 HOSTED = re.compile(r"(?:ubuntu|macos|windows)-[\w.-]+", re.I)
 SELECTOR = r"""\.([\w-]+)|\[\s*(?:'([^']+)'|"([^"]+)")\s*\]"""
@@ -16,6 +17,18 @@ VAR_DEFAULT = re.compile(
     re.I,
 )
 WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-hosted[ \t]+\S")
+NPM_TOKEN_WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-npm-token[ \t]+\S")
+NPM_TOKEN_SECRET = re.compile(
+    r"\$\{\{\s*secrets\.(?:NPM_[A-Z0-9_]*TOKEN[A-Z0-9_]*|NPM_TOKEN|NODE_AUTH_TOKEN)\s*\}\}",
+    re.I,
+)
+NPM_PUBLISH_CMD = re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+publish\b", re.I)
+DRY_RUN_FLAG = re.compile(r"--dry-run\b", re.I)
+STAGE_PUBLISH_CMD = re.compile(r"\bnpm\s+stage\s+publish\b", re.I)
+GITHUB_PACKAGES_HOST = "npm.pkg.github.com"
+NPMJS_HOST = "registry.npmjs.org"
+URL_TOKEN = re.compile(r"https?://[^\s'\"`<>()]+", re.I)
+REGISTRY_FLAG = re.compile(r"--registry(?:\s*=|\s+)([^\s'\"`]+|'[^']+'|\"[^\"]+\")", re.I)
 MAX_DEPTH = 64
 MAX_NODES = 20_000
 STRING = "tag:yaml.org,2002:str"
@@ -123,52 +136,185 @@ def candidates(runner, matrix, budget):
         yield from matrix_values(row, path, budget)
 
 
-def waived(node, lines, *, key=False):
+def waived(node, lines, *, key=False, pattern=WAIVER):
     if node.id == "scalar" and node.style in ("|", ">"):
         # A block scalar can carry a comment on its header, outside its content.
         suffix = lines[node.start_mark.line][node.start_mark.column + 1:]
-        return bool(re.match(r"[1-9+-]*" + WAIVER.pattern, suffix))
+        return bool(re.match(r"[1-9+-]*" + pattern.pattern, suffix))
     end = node.end_mark
     if end.column == 0 or end.line >= len(lines):
         return False
     suffix = lines[end.line][end.column:]
     if key:
         suffix = suffix.removeprefix(":")
-    return bool(WAIVER.match(suffix))
+    return bool(pattern.match(suffix))
 
 
-def lint(path, yaml):
+def _check_secret_mapping(mapping, job_name, lines, path):
+    for key, value in entries(mapping):
+        if waived(key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(value, lines, pattern=NPM_TOKEN_WAIVER):
+            continue
+        if value.id != "scalar":
+            continue
+        for match in NPM_TOKEN_SECRET.finditer(value.value):
+            yield {
+                "path": str(path),
+                "line": value.start_mark.line + 1,
+                "job": job_name,
+                "label": match.group(0),
+                "rule": "npm-token-secret",
+            }
+
+
+def _registry_host(value):
+    text = value.strip().strip("'\"")
+    if not text:
+        return ""
+    parsed = urlparse(text if "://" in text else f"https://{text}")
+    return (parsed.hostname or "").lower()
+
+
+def _command_registry_hosts(cmd):
+    hosts = set()
+    for match in REGISTRY_FLAG.finditer(cmd):
+        host = _registry_host(match.group(1))
+        if host:
+            hosts.add(host)
+    for match in URL_TOKEN.finditer(cmd):
+        host = _registry_host(match.group(0))
+        if host:
+            hosts.add(host)
+    return hosts
+
+
+def _logical_shell_lines(text):
+    buf = ""
+    for raw in text.splitlines():
+        if not buf and raw.lstrip().startswith("#"):
+            yield raw
+            continue
+        rtrimmed = raw.rstrip(" \t")
+        trailing_bs = len(rtrimmed) - len(rtrimmed.rstrip("\\"))
+        if trailing_bs % 2 == 1:
+            buf += rtrimmed[:-1] + " "
+        else:
+            yield buf + raw
+            buf = ""
+    if buf:
+        yield buf
+
+
+def _check_run_secrets(step, job_name, lines, path):
+    run_key, run_node = pair(step, "run")
+    if run_node is None or run_node.id != "scalar":
+        return
+    if waived(run_key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(run_node, lines, pattern=NPM_TOKEN_WAIVER):
+        return
+    base_line = run_node.start_mark.line + (2 if run_node.style in ("|", ">") else 1)
+    for idx, raw_line in enumerate(run_node.value.splitlines()):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if NPM_TOKEN_WAIVER.search(raw_line):
+            continue
+        line_no = min(base_line + idx, len(lines)) if lines else base_line + idx
+        for match in NPM_TOKEN_SECRET.finditer(raw_line):
+            yield {
+                "path": str(path),
+                "line": line_no,
+                "job": job_name,
+                "label": match.group(0),
+                "rule": "npm-token-secret",
+            }
+
+
+def _job_has_npmjs_publish(job, lines):
+    gh_pkg = False
+    for step in items(field(job, "steps")):
+        with_map = field(step, "with")
+        reg_val = field(with_map, "registry-url")
+        if reg_val is not None and reg_val.id == "scalar":
+            gh_pkg = _registry_host(reg_val.value) == GITHUB_PACKAGES_HOST
+        run_key, run_node = pair(step, "run")
+        if run_node is None or run_node.id != "scalar":
+            continue
+        if waived(run_key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(run_node, lines, pattern=NPM_TOKEN_WAIVER):
+            continue
+        for cmd_line in _logical_shell_lines(run_node.value):
+            stripped = cmd_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if not NPM_PUBLISH_CMD.search(cmd_line):
+                continue
+            if DRY_RUN_FLAG.search(cmd_line) or STAGE_PUBLISH_CMD.search(cmd_line):
+                continue
+            if NPM_TOKEN_WAIVER.search(cmd_line):
+                continue
+            hosts = _command_registry_hosts(cmd_line)
+            has_gh_pkg = any(h == GITHUB_PACKAGES_HOST for h in hosts)
+            has_npmjs = any(h == NPMJS_HOST for h in hosts)
+            if (has_gh_pkg and not has_npmjs) or (gh_pkg and not has_npmjs):
+                continue
+            return True
+    return False
+
+
+def lint(path, yaml, *, check_hosted=True, check_npm=True):
     source = path.read_text(encoding="utf-8")
     lines = source.splitlines()
     workflow = compose(source, yaml)
     validate_tree(workflow)
     budget = iter(range(MAX_NODES))
+    if check_npm:
+        yield from _check_secret_mapping(field(workflow, "env"), "<workflow>", lines, path)
     for job_key, job in entries(field(workflow, "jobs")):
         # PyYAML resolves plain YAML 1.1 booleans such as "on" as booleans.
         boolean_id = job_key.tag == BOOLEAN and JOB_ID.fullmatch(job_key.value)
         if job_key.tag != STRING and not boolean_id:
             raise ValueError(f"expected a string job key at {location(job_key.start_mark)}")
+        if check_npm:
+            yield from _check_secret_mapping(field(job, "env"), job_key.value, lines, path)
+            for step in items(field(job, "steps")):
+                yield from _check_secret_mapping(field(step, "env"), job_key.value, lines, path)
+                yield from _check_secret_mapping(field(step, "with"), job_key.value, lines, path)
+                yield from _check_run_secrets(step, job_key.value, lines, path)
+        needs_npm_host = check_npm and _job_has_npmjs_publish(job, lines)
+        if not check_hosted and not needs_npm_host:
+            continue
         matrix = field(field(job, "strategy"), "matrix")
         for key, value in entries(job):
-            if key.id != "scalar" or key.value != "runs-on" or waived(key, lines, key=True) or waived(value, lines):
+            if key.id != "scalar" or key.value != "runs-on":
                 continue
+            hosted_waived = waived(key, lines, key=True) or waived(value, lines)
+            npm_waived = waived(key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(value, lines, pattern=NPM_TOKEN_WAIVER)
             labels_key, labels = pair(value, "labels") if value.id == "mapping" else (None, value)
-            if labels is None or (labels_key and waived(labels_key, lines, key=True)) or waived(labels, lines):
+            if labels is None:
                 continue
+            hosted_waived = hosted_waived or bool(labels_key and waived(labels_key, lines, key=True)) or waived(labels, lines)
+            npm_waived = npm_waived or bool(labels_key and waived(labels_key, lines, key=True, pattern=NPM_TOKEN_WAIVER)) or waived(labels, lines, pattern=NPM_TOKEN_WAIVER)
             for runner in scalars(labels):
-                if waived(runner, lines):
-                    continue
+                r_hosted_waived = hosted_waived or waived(runner, lines)
+                r_npm_waived = npm_waived or waived(runner, lines, pattern=NPM_TOKEN_WAIVER)
                 for candidate in candidates(runner, matrix, budget):
                     label = candidate.value.strip()
                     var_default = VAR_DEFAULT.fullmatch(label)
                     if var_default:
                         label = var_default["label"]
-                    if HOSTED.fullmatch(label) and not waived(candidate, lines):
+                    is_hosted = bool(HOSTED.fullmatch(label))
+                    if check_hosted and is_hosted and not r_hosted_waived and not waived(candidate, lines):
                         yield {
                             "path": str(path),
                             "line": runner.start_mark.line + 1,
                             "job": job_key.value,
                             "label": label,
+                        }
+                    if needs_npm_host and not is_hosted and not r_npm_waived and not waived(candidate, lines, pattern=NPM_TOKEN_WAIVER):
+                        yield {
+                            "path": str(path),
+                            "line": runner.start_mark.line + 1,
+                            "job": job_key.value,
+                            "label": label,
+                            "rule": "npm-publish-non-hosted",
                         }
 
 
@@ -215,6 +361,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--private", action="store_true", help="enforce the private-repository label policy")
     parser.add_argument("--allow-hosted", action="store_true", help="override the private-repository label policy for this run")
+    parser.add_argument("--allow-npm-token", action="store_true", help="override the npm trusted-publishing / token-secret policy for this run")
     parser.add_argument("--json", action="store_true", help="emit a JSON result")
     parser.add_argument("paths", nargs="+", type=Path, help="repository roots or explicit workflow files")
     args = parser.parse_args()
@@ -225,7 +372,9 @@ def main():
     except (OSError, ValueError) as exc:
         paths = []
         errors.append(str(exc))
-    if args.private and not args.allow_hosted and paths:
+    check_hosted = bool(args.private and not args.allow_hosted)
+    check_npm = not args.allow_npm_token
+    if (check_hosted or check_npm) and paths:
         try:
             import yaml
         except ImportError:
@@ -233,7 +382,7 @@ def main():
         else:
             for path in paths:
                 try:
-                    violations.extend(lint(path, yaml))
+                    violations.extend(lint(path, yaml, check_hosted=check_hosted, check_npm=check_npm))
                 except yaml.YAMLError as exc:
                     mark = getattr(exc, "problem_mark", None)
                     where = f" at {location(mark)}" if mark is not None else ""
@@ -248,11 +397,17 @@ def main():
         print(json.dumps({"violations": violations, "errors": errors}))
     else:
         for item in violations:
-            print(f"{item['path']}:{item['line']}: job {item['job']}: GitHub-hosted runner {item['label']!r}")
+            rule = item.get("rule")
+            if rule == "npm-token-secret":
+                print(f"{item['path']}:{item['line']}: job {item['job']}: npm token secret {item['label']!r}")
+            elif rule == "npm-publish-non-hosted":
+                print(f"{item['path']}:{item['line']}: job {item['job']}: npm publish on non-GitHub-hosted runner {item['label']!r}")
+            else:
+                print(f"{item['path']}:{item['line']}: job {item['job']}: GitHub-hosted runner {item['label']!r}")
         for error in errors:
             print(error, file=sys.stderr)
         if not violations and not errors:
-            print("No private workflow runner-label violations.")
+            print("No workflow runner-label or npm publishing policy violations.")
     return 2 if errors else int(bool(violations))
 
 

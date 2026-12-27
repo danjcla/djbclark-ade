@@ -278,8 +278,6 @@ def test_unquoted_boolean_like_job_ids(tmp_path, job_id, label, exit_code):
     report = json.loads(result.stdout)
     assert report["errors"] == []
     assert [violation["job"] for violation in report["violations"]] == ([job_id] if exit_code else [])
-
-
 @pytest.mark.parametrize(("expression", "violation"), [
     ("${{ vars.CI_RUNNER || 'groundbox-2vcpu-ubuntu-2404' }}", None),
     ("${{ vars.CI_RUNNER || 'groundbox-flex-2vcpu' }}", None),
@@ -304,5 +302,245 @@ def test_variable_default(tmp_path, expression, violation):
     assert result.returncode == (1 if violation else 0)
     assert json.loads(result.stdout) == {
         "violations": [{"path": str(path), "line": 3, "job": "build", "label": violation}] if violation else [],
+        "errors": [],
+    }
+
+
+@pytest.mark.parametrize("flags", [[], ["--private"]])
+def test_npm_token_secrets_rejected_public_and_private(tmp_path, flags):
+    path = workflow(tmp_path, """
+        env:
+          WF_TOKEN: ${{ secrets.NPM_API_TOKEN }}
+        jobs:
+          publish:
+            runs-on: ubuntu-latest # ade-ci-label-lint: allow-hosted npm-trusted-publishing
+            env:
+              NODE_AUTH_TOKEN: ${{ secrets.NODE_AUTH_TOKEN }}
+            steps:
+              - env:
+                  NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+                run: npm publish --access public
+        """, "publish-npm.yml")
+    result = run(*flags, "--json", path)
+    assert result.returncode == 1
+    violations = json.loads(result.stdout)["violations"]
+    assert [(v["job"], v["rule"], v["label"]) for v in violations] == [
+        ("<workflow>", "npm-token-secret", "${{ secrets.NPM_API_TOKEN }}"),
+        ("publish", "npm-token-secret", "${{ secrets.NODE_AUTH_TOKEN }}"),
+        ("publish", "npm-token-secret", "${{ secrets.NPM_TOKEN }}"),
+    ]
+    assert run("--allow-npm-token", *flags, path).returncode == 0
+
+
+def test_npm_token_waivers_and_github_packages_allowed(tmp_path):
+    ok_path = workflow(tmp_path, """
+        jobs:
+          gh_pkg:
+            runs-on: ubuntu-latest
+            steps:
+              - uses: actions/setup-node@v6
+                with:
+                  registry-url: https://npm.pkg.github.com
+              - env:
+                  NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                run: npm publish
+          waived:
+            runs-on: ubuntu-latest
+            steps:
+              - env:
+                  NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }} # ade-ci-label-lint: allow-npm-token legacy-fork
+                run: npm publish
+        """, "pkg.yml")
+    assert run(ok_path).returncode == 0
+
+    bad_waiver = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - env:
+                  NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }} # ade-ci-label-lint: allow-npm-token
+                run: npm publish
+        """, "bad.yml")
+    result = run("--json", bad_waiver)
+    assert result.returncode == 1
+    assert [v["rule"] for v in json.loads(result.stdout)["violations"]] == ["npm-token-secret"]
+
+
+@pytest.mark.parametrize("runner", ["self-hosted", "blacksmith-2vcpu-ubuntu-2404", "warp-ubuntu-2404-x64-4x"])
+def test_npm_publish_requires_github_hosted_runner(tmp_path, runner):
+    path = workflow(tmp_path, f"""
+        jobs:
+          publish:
+            runs-on: {runner}
+            steps:
+              - run: npm publish --access public --provenance
+        """, "publish-npm.yml")
+    result = run("--json", path)
+    assert result.returncode == 1
+    assert json.loads(result.stdout) == {
+        "violations": [{"path": str(path), "line": 3, "job": "publish", "label": runner, "rule": "npm-publish-non-hosted"}],
+        "errors": [],
+    }
+    assert run("--allow-npm-token", path).returncode == 0
+
+
+def test_npm_publish_hosted_dry_run_stage_and_gh_pkg_rules(tmp_path):
+    path = workflow(tmp_path, """
+        jobs:
+          oidc_publish:
+            runs-on: ubuntu-latest # ade-ci-label-lint: allow-hosted npm-trusted-publishing
+            permissions:
+              id-token: write
+            steps:
+              - run: npm publish --access public --provenance
+          dry_run:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish --dry-run
+          staged:
+            runs-on: self-hosted
+            steps:
+              - run: npm stage publish
+          gh_pkg_self_hosted:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v6
+                with:
+                  registry-url: https://npm.pkg.github.com
+              - env:
+                  NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                run: npm publish
+        """, "publish.yml")
+    assert run("--private", path).returncode == 0
+
+
+def test_npm_token_secrets_inside_run_scripts(tmp_path):
+    path = workflow(tmp_path, """
+        jobs:
+          single:
+            runs-on: ubuntu-latest
+            steps:
+              - run: echo "//registry.npmjs.org/:_authToken=${{ secrets.NPM_TOKEN }}" >> ~/.npmrc
+          block:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  set -euo pipefail
+                  # ${{ secrets.NPM_TOKEN }}
+                  export NODE_AUTH_TOKEN="${{ secrets.NODE_AUTH_TOKEN }}"
+                  npm publish --access public
+          waived_header:
+            runs-on: ubuntu-latest
+            steps:
+              - run: | # ade-ci-label-lint: allow-npm-token legacy-script
+                  export NPM_TOKEN="${{ secrets.NPM_TOKEN }}"
+          waived_line:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  export NODE_AUTH_TOKEN="${{ secrets.NODE_AUTH_TOKEN }}" # ade-ci-label-lint: allow-npm-token legacy-line
+        """, "run-secrets.yml")
+    result = run("--json", path)
+    assert result.returncode == 1
+    violations = json.loads(result.stdout)["violations"]
+    assert [(v["job"], v["line"], v["rule"], v["label"]) for v in violations] == [
+        ("single", 5, "npm-token-secret", "${{ secrets.NPM_TOKEN }}"),
+        ("block", 12, "npm-token-secret", "${{ secrets.NODE_AUTH_TOKEN }}"),
+    ]
+    assert run("--allow-npm-token", path).returncode == 0
+
+
+def test_npm_publish_backslash_continued_shell_lines(tmp_path):
+    ok_path = workflow(tmp_path, """
+        jobs:
+          dry_run:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  npm publish \\
+                    --access public \\
+                    --dry-run
+        """, "continued-ok.yml")
+    assert run(ok_path).returncode == 0
+
+    bad_path = workflow(tmp_path, """
+        jobs:
+          real_publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  # comment ending with backslash \\
+                  npm publish \\
+                    --access public
+        """, "continued-bad.yml")
+    result = run("--json", bad_path)
+    assert result.returncode == 1
+    assert [(v["job"], v["rule"], v["label"]) for v in json.loads(result.stdout)["violations"]] == [
+        ("real_publish", "npm-publish-non-hosted", "self-hosted"),
+    ]
+
+
+def test_npm_publish_registry_url_hostname_parsing(tmp_path):
+    spoof_path = workflow(tmp_path, """
+        jobs:
+          spoof:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v6
+                with:
+                  registry-url: https://evil.example/?next=https://npm.pkg.github.com
+              - run: npm publish
+        """, "spoof.yml")
+    result = run("--json", spoof_path)
+    assert result.returncode == 1
+    assert [(v["job"], v["rule"], v["label"]) for v in json.loads(result.stdout)["violations"]] == [
+        ("spoof", "npm-publish-non-hosted", "self-hosted"),
+    ]
+
+    gh_flag_ok = workflow(tmp_path, """
+        jobs:
+          gh_pkg:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish --registry https://npm.pkg.github.com
+        """, "gh-flag.yml")
+    assert run(gh_flag_ok).returncode == 0
+
+    override_bad = workflow(tmp_path, """
+        jobs:
+          override:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v6
+                with:
+                  registry-url: https://npm.pkg.github.com
+              - run: npm publish --registry https://registry.npmjs.org
+        """, "override.yml")
+    result = run("--json", override_bad)
+    assert result.returncode == 1
+    assert [(v["job"], v["rule"], v["label"]) for v in json.loads(result.stdout)["violations"]] == [
+        ("override", "npm-publish-non-hosted", "self-hosted"),
+    ]
+
+
+def test_npm_publish_variable_default_non_hosted(tmp_path):
+    path = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: ${{ vars.CI_RUNNER || 'groundbox-2vcpu-ubuntu-2404' }}
+            steps:
+              - run: npm publish --access public --provenance
+        """, "var-default-npm.yml")
+    result = run("--json", path)
+    assert result.returncode == 1
+    assert json.loads(result.stdout) == {
+        "violations": [{
+            "path": str(path),
+            "line": 3,
+            "job": "publish",
+            "label": "groundbox-2vcpu-ubuntu-2404",
+            "rule": "npm-publish-non-hosted",
+        }],
         "errors": [],
     }
