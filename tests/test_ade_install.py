@@ -2370,3 +2370,824 @@ def test_progress_integration_observes_daemon_selected_skill(tmp_path, monkeypat
     assert skill.id == "ade-paseo-progress"
     assert command.id == "paseo-progress"
     assert canonical.read_text() == canonical_text
+
+
+def _aui_join(*parts: str) -> str:
+    return "".join(parts)
+
+
+def test_aui_read_regular_bytes_guards(tmp_path):
+    import os
+
+    reg = tmp_path / "ok.txt"
+    reg.write_bytes(b"hello")
+    assert aui._read_regular_bytes(reg, max_bytes=16, label="test file") == b"hello"
+
+    with pytest.raises(aui.UserInstallError, match="exceeds"):
+        aui._read_regular_bytes(reg, max_bytes=4, label="test file")
+
+    link = tmp_path / "link.txt"
+    link.symlink_to(reg)
+    with pytest.raises(aui.UserInstallError, match="symlink"):
+        aui._read_regular_bytes(link, max_bytes=16, label="test file")
+
+    with pytest.raises(aui.UserInstallError, match="regular file"):
+        aui._read_regular_bytes(tmp_path, max_bytes=16, label="test dir")
+
+    fifo = tmp_path / "pipe"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo)
+        with pytest.raises(aui.UserInstallError, match="regular file"):
+            aui._read_regular_bytes(fifo, max_bytes=16, label="test fifo")
+
+    for bad in ("a\x00b", "a\x1fb", "a\u202eb", "../escape", "-flag", ""):
+        with pytest.raises(aui.UserInstallError):
+            aui._read_regular_bytes(bad, max_bytes=16, label="bad path")
+
+
+def test_aui_atomic_write_and_symlink_guards(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    dest = tmp_path / "sub" / "bin-tool"
+    aui._atomic_write_bytes(dest, b"#!/bin/sh\n", mode=0o4755)
+    assert dest.read_bytes() == b"#!/bin/sh\n"
+    assert stat.S_IMODE(dest.lstat().st_mode) == 0o755
+    assert [p.name for p in dest.parent.iterdir()] == ["bin-tool"]
+
+    real_replace = os.replace
+
+    def fail_replace(*_a, **_k):
+        raise OSError("boom")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="boom"):
+        aui._atomic_write_bytes(dest, b"new", mode=0o600)
+    monkeypatch.setattr(os, "replace", real_replace)
+    assert dest.read_bytes() == b"#!/bin/sh\n"
+    assert [p.name for p in dest.parent.iterdir()] == ["bin-tool"]
+
+    target_a = tmp_path / "a"
+    target_b = tmp_path / "b"
+    target_a.write_bytes(b"a")
+    target_b.write_bytes(b"b")
+    prefix = tmp_path / "prefix"
+    assert aui._atomic_symlink("tool", target_a, prefix) == "linked"
+    assert aui._atomic_symlink("tool", target_a, prefix) == "unchanged"
+    assert aui._atomic_symlink("tool", target_b, prefix) == "linked"
+    assert (prefix / "tool").resolve() == target_b.resolve()
+    assert sorted(p.name for p in prefix.iterdir()) == ["tool"]
+
+    existing_dir = prefix / "dir-entry"
+    existing_dir.mkdir()
+    with pytest.raises(aui.UserInstallError, match="directory"):
+        aui._atomic_symlink("dir-entry", target_a, prefix)
+
+
+def test_aui_home_tilde_and_path_validation():
+    import os
+    from unittest import mock
+
+    with mock.patch.dict(os.environ, {"HOME": ""}):
+        with pytest.raises(aui.UserInstallError, match="HOME"):
+            aui._safe_home()
+        with pytest.raises(aui.UserInstallError, match="HOME"):
+            aui._expand_and_validate_path("~/bin", label="prefix")
+        with pytest.raises(aui.UserInstallError, match="HOME"):
+            aui._expand_and_validate_path("~", label="home")
+
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("HOME", None)
+        with pytest.raises(aui.UserInstallError, match="HOME"):
+            aui._safe_home()
+
+    for bad_home in ("relative/dir", "/bad\x1bdir", "/bad/../dir", "/bad\u202edir"):
+        with mock.patch.dict(os.environ, {"HOME": bad_home}):
+            with pytest.raises(aui.UserInstallError):
+                aui._safe_home()
+    with pytest.raises(aui.UserInstallError):
+        aui._validate_path_str("/bad\x00dir", label="HOME", max_len=aui.MAX_HOME_LEN, require_abs=True)
+
+    with pytest.raises(aui.UserInstallError, match="unexpanded"):
+        aui._expand_and_validate_path("~nonexistent_user_ade_test_999/bin", label="prefix")
+
+    for bad_ver in ("", "../1.0", "1.0/2", "1.0\\2", ".hidden", "1.0\x00", "-1.0"):
+        with pytest.raises(aui.UserInstallError):
+            aui._validate_version(bad_ver, label="version")
+
+    for bad_slug in ("", ".", "..", "a/b", "a..b", "-bad", "bad\x00"):
+        with pytest.raises(aui.UserInstallError):
+            aui._validate_slug(bad_slug, label="slug")
+
+
+def test_aui_strict_json_and_url_guards(monkeypatch):
+    for bad_json in (
+        '{"v": NaN}',
+        '{"v": Infinity}',
+        '{"v": -Infinity}',
+        '{"a": 1, "a": 2}',
+        '{"bad\\u0000": 1}',
+        '{"n": ' + "9" * (aui.MAX_JSON_INT_DIGITS + 1) + "}",
+        "[" * (aui.MAX_JSON_DEPTH + 1) + "]" * (aui.MAX_JSON_DEPTH + 1),
+    ):
+        with pytest.raises(ValueError):
+            aui._load_json_strict(bad_json)
+
+    def boom(*_a, **_k):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(json, "loads", boom)
+    with pytest.raises(ValueError, match="nesting depth"):
+        aui._load_json_strict("{}")
+    monkeypatch.undo()
+
+    monkeypatch.setattr(aui, "_urlopen", lambda *_a, **_k: b'["not-a-dict"]')
+    with pytest.raises(aui.UserInstallError, match="object"):
+        aui._github_latest_tag("owner", "repo")
+
+    monkeypatch.setattr(aui, "_urlopen", lambda *_a, **_k: b'{"tag_name": "../evil"}')
+    with pytest.raises(aui.UserInstallError, match="refusing"):
+        aui._github_latest_tag("owner", "repo")
+
+    with pytest.raises(aui.UserInstallError, match="non-https"):
+        aui._validate_https_url("http://example.com/file")
+
+    handler = aui._HttpsOnlyRedirectHandler()
+    import urllib.request
+
+    req = urllib.request.Request("https://example.com/a")
+    with pytest.raises(aui.UserInstallError, match="non-https"):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://example.com/b")
+    with pytest.raises(aui.UserInstallError, match="non-https"):
+        handler.redirect_request(req, None, 302, "Found", {}, "file:///etc/passwd")
+
+    import io
+
+    with pytest.raises(aui.UserInstallError, match="exceeds"):
+        aui._read_stream_bounded(io.BytesIO(b"abcdef"), max_bytes=4, label="stream")
+
+
+def test_aui_archive_and_installer_guards(monkeypatch, tmp_path):
+    import hashlib
+    import io
+    import stat
+    import tarfile
+
+    def make_tar(entries):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for info, data in entries:
+                tar.addfile(info, io.BytesIO(data) if data is not None else None)
+        return buf.getvalue()
+
+    sym = tarfile.TarInfo(name="pkg/evil")
+    sym.type = tarfile.SYMTYPE
+    sym.linkname = "/etc/passwd"
+    with pytest.raises(aui.UserInstallError, match="unsafe"):
+        aui._extract_tar_gz_root(make_tar([(sym, None)]), tmp_path / "root-sym")
+
+    bad_bs = tarfile.TarInfo(name="pkg\\evil")
+    bad_bs.size = 1
+    with pytest.raises(aui.UserInstallError, match="unsafe"):
+        aui._extract_tar_gz_root(make_tar([(bad_bs, b"x")]), tmp_path / "bad-bs")
+
+    good_mode = tarfile.TarInfo(name="dist-package/tool")
+    good_mode.size = 3
+    good_mode.mode = 0o4777
+    extract_dir = tmp_path / "extract-mode"
+    root_dir = aui._extract_tar_gz_root(make_tar([(good_mode, b"abc")]), extract_dir)
+    assert (root_dir / "tool").read_bytes() == b"abc"
+    assert stat.S_IMODE((root_dir / "tool").lstat().st_mode) == 0o755
+
+    dest_sym = tmp_path / "dest-sym"
+    dest_sym.symlink_to(tmp_path)
+    with pytest.raises(aui.UserInstallError, match="symlink"):
+        aui._extract_tar_gz_root(make_tar([(good_mode, b"abc")]), dest_sym)
+
+    named = tarfile.TarInfo(name="pkg/mybin")
+    named.size = 2
+    named.mode = 0o644
+    bin_dest = tmp_path / "out" / "mybin"
+    aui._extract_named_binary(make_tar([(named, b"ok")]), name="mybin", dest=bin_dest)
+    assert stat.S_IMODE(bin_dest.lstat().st_mode) == 0o755
+
+    # sudo-secretspec rejects symlinked stage_root and sanitizes runner output.
+    monkeypatch.setattr(aui, "host_triplet", lambda: ("linux", "x86_64"))
+    blob, sha_text, _ = _fake_secretspec_media_blobs("0.21.1-sudo.5")
+    prefix = tmp_path / "prefix" / "bin"
+    prefix.mkdir(parents=True)
+    stage_link = prefix.parent / "lib" / "sudo-secretspec" / "0.21.1-sudo.5"
+    stage_link.parent.mkdir(parents=True)
+    stage_link.symlink_to(tmp_path)
+    with pytest.raises(aui.UserInstallError, match="symlink|escapes"):
+        aui.install_sudo_secretspec(
+            prefix=prefix,
+            resolve_tag=lambda _o, _r: "0.21.1-sudo.5",
+            urlopen=lambda u: sha_text if u.endswith(".sha256") else blob,
+        )
+    stage_link.unlink()
+
+    bad_sidecar = (hashlib.sha256(blob).hexdigest() + "  other.tar.gz\n").encode()
+    with pytest.raises(aui.UserInstallError, match="missing entry"):
+        aui.install_sudo_secretspec(
+            prefix=prefix,
+            resolve_tag=lambda _o, _r: "0.21.1-sudo.5",
+            urlopen=lambda u: bad_sidecar if u.endswith(".sha256") else blob,
+        )
+
+    fake_sec = _aui_join("s", "k-", "proj-", "AbCdEfGhIjKlMnOpQrStUv1234")
+    decl = tmp_path / "decl.toml"
+    decl.write_text("[protocols]\n")
+    with pytest.raises(aui.UserInstallError) as exc_info:
+        aui.install_sudo_secretspec(
+            prefix=prefix,
+            declarations=decl,
+            run_install=True,
+            resolve_tag=lambda _o, _r: "0.21.1-sudo.5",
+            urlopen=lambda u: sha_text if u.endswith(".sha256") else blob,
+            runner=lambda a, _c: subprocess.CompletedProcess(a, 1, stdout="", stderr=f"bad {fake_sec}"),
+        )
+    assert fake_sec not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+
+def test_aui_subprocess_bounded_timeout_and_hermes_sanitized(monkeypatch, capsys):
+    import os
+    from unittest import mock
+
+    proc, truncated = aui._run_subprocess_bounded(
+        [sys.executable, "-c", "import sys; print('x'*200); assert sys.stdin.read()==''"],
+        timeout=5.0,
+        max_output_bytes=50,
+    )
+    assert proc.returncode == 0
+    assert truncated is True
+    assert len(proc.stdout) <= 51
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        aui._run_subprocess_bounded(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            timeout=0.2,
+            max_output_bytes=1024,
+        )
+
+    fake_sec = _aui_join("s", "k-", "proj-", "AbCdEfGhIjKlMnOpQrStUv1234")
+    with mock.patch.dict(os.environ, {aui.VENDOR_TRUST_ENV: "1"}):
+        monkeypatch.setattr(aui, "_urlopen", lambda *_a, **_k: b"")
+        with pytest.raises(aui.UserInstallError, match="empty"):
+            aui.install_hermes(dry_run=False)
+
+        monkeypatch.setattr(
+            aui,
+            "_urlopen",
+            lambda *_a, **_k: f"echo {fake_sec}\nexit 3\n".encode(),
+        )
+        with pytest.raises(aui.UserInstallError, match="exited 3"):
+            aui.install_hermes(dry_run=False)
+        captured = capsys.readouterr()
+        assert fake_sec not in captured.err
+        assert "[REDACTED]" in captured.err
+
+
+def test_aui_main_keyboard_interrupt_and_empty_flags(monkeypatch, capsys):
+    def raise_interrupt(*_a, **_k):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(aui, "run_tool", raise_interrupt)
+    assert aui.main(["uv", "--dry-run"]) == 130
+
+    monkeypatch.undo()
+    assert aui.main(["uv", "--dry-run", "--prefix", ""]) == 2
+    assert "invalid prefix" in capsys.readouterr().err
+
+
+def test_aui_sanitize_diagnostic_delegates_to_shared_redactor(monkeypatch):
+    lib_dir = str(REPO / "lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import ade_diag_redact
+
+    assert aui._shared_sanitize_diagnostic is ade_diag_redact.sanitize_diagnostic
+    assert aui.MAX_DIAGNOSTIC_LEN == ade_diag_redact.DEFAULT_MAX_LEN
+
+    calls: list[tuple[object, int | None, bool]] = []
+
+    def _spy(value, *, max_len=None, single_line=True):
+        calls.append((value, max_len, single_line))
+        return "delegated [REDACTED]"
+
+    monkeypatch.setattr(aui, "_shared_sanitize_diagnostic", _spy)
+    assert aui.sanitize_diagnostic("probe", max_len=64) == "delegated [REDACTED]"
+    assert aui.sanitize_diagnostic("probe2") == "delegated [REDACTED]"
+    assert calls == [
+        ("probe", 64, True),
+        ("probe2", aui.MAX_DIAGNOSTIC_LEN, True),
+    ]
+
+
+def test_aui_sanitize_diagnostic_all_secret_classes_and_idempotency():
+    lib_dir = str(REPO / "lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import ade_diag_redact
+
+    red = "[REDACTED]"
+    sec = _aui_join("aa", "aa", "11", "11", "bb", "bb", "22", "22")
+
+    cases = [
+        ("openai_sk", _aui_join("s", "k-", "proj-", "aaaa1111bbbb2222cccc3333"), ["aaaa1111bbbb2222cccc3333"]),
+        ("google_aiza", _aui_join("AI", "za", "aaaa1111bbbb2222cccc3333dddd4444"), ["aaaa1111bbbb2222cccc3333dddd4444"]),
+        ("hf_tok", _aui_join("h", "f_", "aaaa1111bbbb2222cccc3333"), ["aaaa1111bbbb2222cccc3333"]),
+        ("jwt", _aui_join("ey", "JhbGciOiJIUzI1NiJ9.", "eyJzdWIiOiIxMjM0NTY3ODkwIn0.", "aaaa1111bbbb2222cccc3333"), ["eyJzdWIiOiIxMjM0NTY3ODkwIn0"]),
+        ("cookie_hdr", _aui_join("Coo", "kie: sid=", sec, "; theme=dark"), [sec]),
+        ("set_cookie_hdr", _aui_join("Set-Coo", "kie: sid=", sec, "; HttpOnly"), [sec]),
+        ("pem_pgp", _aui_join("-----BE", "GIN PGP PRIVATE ", "KEY BLOCK-----\n", sec, "\n-----E", "ND PGP PRIVATE ", "KEY BLOCK-----"), [sec]),
+        ("ppk_hash_only", _aui_join("Private-", "Hash: ", "0123456789abcdef0123456789abcdef"), ["0123456789abcdef0123456789abcdef"]),
+        ("ppk_headerless_esc", _aui_join('{"k":"Private-', 'Lines: 1\\n', 'AAAABBBBCCCCDDDDEEEEFFFF\\n', 'Private-', 'MAC: deadbeef01234567"}'), ["AAAABBBBCCCCDDDDEEEEFFFF", "deadbeef01234567"]),
+        ("ppk_mac_only_esc", _aui_join('{"k":"AAAA', 'BBBBCCCCDDDDEEEE\\n', 'Private-', 'MAC: deadbeef01234567"}'), ["deadbeef01234567"]),
+        ("http_userinfo", _aui_join("https://alice:", sec, "@example.com/path"), [sec]),
+        ("digest_hdr", _aui_join("Authori", "zation: Di", "gest user", 'name="alice", response="', sec, '"'), [sec]),
+        ("discord_1", _aui_join("https://dis", "cord.com/api/web", "hooks/1/tok_", sec), [sec]),
+        ("discord_22", _aui_join("https://ptb.dis", "cord.com/api/v10/web", "hooks/", "1" * 22, "/tok_", sec), [sec]),
+        ("slack_short", _aui_join("https://hoo", "ks.sla", "ck.com/ser", "vices/T1/B2/", sec), [sec]),
+        ("ovh_consumer_key", _aui_join("OVH_CONSU", "MER_KEY=", sec), [sec]),
+        ("ovh_app_key", _aui_join("OVH_APPLI", "CATION_KEY=", sec), [sec]),
+        ("ovh_app_key_yaml", _aui_join("ovh_appli", "cation_key: ", sec), [sec]),
+        ("ovh_app_key_query", _aui_join("https://example.com?ovh_appli", "cation_key=", sec), [sec]),
+        ("ovh_app_key_eq", _aui_join("OVH_APP_", "KEY=", sec), [sec]),
+        ("ovh_app_key_q", _aui_join("ovh_app_", "key='", sec, "'"), [sec]),
+        ("ovh_app_key_json", _aui_join('{"ovh_app_', 'key":"', sec, '"}'), [sec]),
+        ("telegram_bot", _aui_join("https://api.tele", "gram.org/bot123456789:", "AA", "B" * 33, "/sendMessage"), ["123456789", "B" * 33]),
+        ("telegram_bot_bare", _aui_join("bot123456789:", "AA", "B" * 33), ["123456789", "B" * 33]),
+        ("aws4_sig", _aui_join("Authori", "zation: AWS4-HMAC-SHA256 Credential=AKIA1234/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=", sec), [sec, "AKIA1234"]),
+        ("cli_bearer_dbl_slash_red_red", _aui_join("cu", "rl -H 'Authori", "zation: Bea", "rer //", red, " ", red, " ", sec, "'"), [sec]),
+        ("cli_u_basic", _aui_join("cu", "rl -u alice:", sec, " https://example.invalid/ok"), [sec]),
+        ("cli_user_eq", _aui_join("cu", "rl --user=alice:", sec, " https://example.invalid/ok"), [sec]),
+        ("cli_u_dq", _aui_join("cu", 'rl -u "alice:', sec, '"'), [sec]),
+        ("cli_u_sq", _aui_join("cu", "rl -u 'alice:", sec, "'"), [sec]),
+        ("json_esc_1", _aui_join('{\\"to', 'ken\\":\\"', sec, '\\"}'), [sec]),
+        ("crlf_hdr", _aui_join("Authori", "zation: Bea", "rer ", sec, "\r\nX-Ok: 1"), [sec]),
+        ("red_smug_pct_slash", _aui_join("https://", red, "%2f", sec, "@example.com/p"), [sec]),
+    ]
+    for name, inp, forbidden in cases:
+        once = aui.sanitize_diagnostic(inp, max_len=None)
+        twice = aui.sanitize_diagnostic(once, max_len=None)
+        for bad in forbidden:
+            assert bad not in once, f"{name} leaked {bad!r}: {once!r}"
+        assert twice == once, f"{name} not idempotent: {once!r} != {twice!r}"
+        assert once == ade_diag_redact.sanitize_diagnostic(inp, max_len=None, single_line=True)
+
+    assert aui.sanitize_diagnostic(_aui_join("[Bea", "rer ", red, "]"), max_len=None) == f"[Bearer {red}]"
+
+    dirty = (
+        "\x1b]0;evil\x07\x1bP1;dcs\x1b\\\x1b[31m\x1b(B\x1b$(C\x9b32m\x9dosc\x9c"
+        "\u061c\u200b\u200c\u200d\u200e\u200f\u202e\u2060\u2066\u2069\ufeff"
+        "\ud800\udfff\x00\x07\x7f"
+        "clean"
+    )
+    assert aui.sanitize_diagnostic(dirty, max_len=None) == "clean"
+
+    for safe in (
+        "from huggingface_hub import hf_hub_download; hf_api()",
+        _aui_join("Bea", "rer ", red, " good news arrived"),
+        _aui_join("the to", "ken ", red, " is 42 items"),
+        _aui_join("the to", "ken count is 42 items"),
+        _aui_join("to", "ken_ttl=3600"),
+        "git push -u origin main",
+        "X-Ovh-Timestamp: 1700000000",
+        _aui_join("OVH_APPLI", "CATION_KEY_NAME=keep"),
+        "https://example.com/docs/@alice/guide?page=2",
+        "https://example.com/@alice/guide?page=2",
+        "https://example.com/docs/alice@example.com",
+        "contact alice@example.com for details",
+        "contact: alice@example.com",
+        "alice@example.com/guide",
+        "packages/@scope/pkg",
+        "git@github.com:org/repo.git",
+        _aui_join("key=", "MIIE", "AAAA", "A" * 71),
+        _aui_join("//= ", red, " ok"),
+        _aui_join("Di", "gest ", red, " X-Ok: 1"),
+        _aui_join("Authori", "zation%3A%20Bea", "rer%20", red, "%20X-Ok%3A%201"),
+        _aui_join("cli --to", "ken=", red, " ok"),
+    ):
+        assert aui.sanitize_diagnostic(safe, max_len=None) == safe
+
+    anchored = aui.sanitize_diagnostic(
+        _aui_join(red, " harmless https://", red, "%2f", sec, "@example.com/p"),
+        max_len=None,
+    )
+    assert "harmless" in anchored and sec not in anchored
+    assert aui.sanitize_diagnostic(anchored, max_len=None) == anchored
+
+    cut_red = aui.sanitize_diagnostic("ab " + red + " cd", max_len=8)
+    assert "[R" not in cut_red and cut_red.endswith("...")
+
+
+def test_aui_sanitize_diagnostic_50k_timings_and_linear_scaling():
+    import statistics
+    import time
+
+    def med_time(payload: str) -> float:
+        samples = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            aui.sanitize_diagnostic(payload, max_len=None)
+            samples.append(time.perf_counter() - t0)
+        return statistics.median(samples)
+
+    probes = {
+        "https_slashes": "https://" + "/" * 50000,
+        "slashes_at": "/" * 50000 + "@example.com",
+        "https_slashes_at": "https://" + "/" * 50000 + "@example.com",
+        "plain": "a" * 50000,
+        "lbrackets": "[" * 50000,
+        "ats": "@" * 50000,
+        "dbl_slash": "//" * 25000,
+        "https_ats_sp": "https://@ " * 5000,
+        "https_bare_at": "https://a" * 5555 + "@",
+        "enc2_https": "https%253A%252F%252F" * 2630,
+        "cli_u_100k": _aui_join("cu", "rl -u ") * 12500,
+        "cookie_rep": _aui_join("Coo", "kie: a=1; b=2\r\n") * 2777,
+        "eq_dbl_red": "=//[REDACTED] [REDACTED] " * 2000,
+        "red_smug_sp": _aui_join("to", "ken=[REDACTED] ") + "[REDACTED] " * 4500,
+        "red_slash_at": "[REDACTED]/a/" * 3800 + "@",
+        "iso2022_sp": "\x1b$(" + " " * 50000 + "C",
+        "pub_lines": _aui_join("Public-", "Lines: 1\n") * 3300,
+        "priv_mac": _aui_join("Private-", "MAC: ") * 3800,
+        "surrogate": "\ud800" * 50000,
+        "tok_lbrack": _aui_join("to", "ken=[") * 7142,
+        "qs_rep": "a=1&" * 12500,
+    }
+    slow: list[str] = []
+    for name, payload in probes.items():
+        med = med_time(payload)
+        if med >= 0.60:
+            med = med_time(payload)
+        if med >= 0.60:
+            slow.append(f"{name}={med:.4f}s")
+    assert not slow, f"50k probes exceeded 0.60s: {', '.join(slow)}"
+
+    scaling_probes = [
+        ("https_slashes", "https://", "/", 12500, 50000),
+        ("slashes_at", "", "/", 12500, 50000),
+        ("https_ats_sp", "", "https://@ ", 1250, 5000),
+        ("cookie_rep", "", _aui_join("Coo", "kie: a=1; b=2\r\n"), 694, 2777),
+        ("eq_dbl_red", "", "=//[REDACTED] [REDACTED] ", 500, 2000),
+        ("cli_u", "", _aui_join("cu", "rl -u "), 3125, 12500),
+    ]
+    nonlinear: list[str] = []
+    for name, prefix, unit, n_lo, n_hi in scaling_probes:
+        suffix = "@example.com" if name == "slashes_at" else ""
+        t_lo = med_time(prefix + unit * n_lo + suffix)
+        t_hi = med_time(prefix + unit * n_hi + suffix)
+        ratio = t_hi / max(t_lo, 0.005)
+        if ratio >= 7.5:
+            t_lo = med_time(prefix + unit * n_lo + suffix)
+            t_hi = med_time(prefix + unit * n_hi + suffix)
+            ratio = t_hi / max(t_lo, 0.005)
+        if ratio >= 7.5:
+            nonlinear.append(f"{name}={t_lo:.4f}s->{t_hi:.4f}s({ratio:.2f}x)")
+    assert not nonlinear, f"probes scaled nonlinearly for 4x input: {', '.join(nonlinear)}"
+
+
+def test_aui_sanitize_diagnostic_wave2_redos_fork_guarded():
+    import os
+    import re
+    import select
+    import signal
+    import time
+
+    try:
+        import re._parser as re_parser
+    except ImportError:
+        import sre_parse as re_parser
+
+    def has_nested_q(nodes, under_q=False):
+        hits = []
+        for op, av in nodes:
+            op_name = str(op)
+            if op_name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+                lo, hi, sub = av
+                is_unbounded = hi == re_parser.MAXREPEAT or hi > 1
+                if under_q and is_unbounded and (hi == re_parser.MAXREPEAT or hi > 2):
+                    hits.append((op_name, lo, hi))
+                hits.extend(has_nested_q(sub, under_q=under_q or is_unbounded))
+            elif op_name == "SUBPATTERN":
+                hits.extend(has_nested_q(av[3], under_q=under_q))
+            elif op_name == "BRANCH":
+                for branch in av[1]:
+                    hits.extend(has_nested_q(branch, under_q=under_q))
+        return hits
+
+    import ade_diag_redact
+
+    nested = []
+    for mod_name, mod in (("aui", aui), ("ade_diag_redact", ade_diag_redact)):
+        for attr in sorted(dir(mod)):
+            obj = getattr(mod, attr)
+            if isinstance(obj, re.Pattern) and has_nested_q(re_parser.parse(obj.pattern)):
+                nested.append(f"{mod_name}.{attr}")
+    assert not nested, f"nested quantifiers remain in: {nested}"
+
+    def run_fork_timed(payload: str, *, needle: str, timeout: float = 1.0) -> tuple[float, bool, str]:
+        r_fd, w_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(r_fd)
+            t0 = time.perf_counter()
+            out = aui.sanitize_diagnostic(payload, max_len=None)
+            dt = time.perf_counter() - t0
+            ok = needle not in out
+            os.write(w_fd, f"{dt:.6f}|{int(ok)}|{out[:120]}".encode("utf-8", "replace"))
+            os.close(w_fd)
+            os._exit(0)
+        os.close(w_fd)
+        deadline = time.monotonic() + timeout
+        chunks = []
+        try:
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    raise AssertionError(f"ReDoS timeout ({timeout}s) for payload len={len(payload)}")
+                rd, _, _ = select.select([r_fd], [], [], rem)
+                if rd:
+                    chunk = os.read(r_fd, 4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+        finally:
+            os.close(r_fd)
+        os.waitpid(pid, 0)
+        dt_s, ok_s, excerpt = b"".join(chunks).decode("utf-8", "replace").split("|", 2)
+        return float(dt_s), ok_s == "1", excerpt
+
+    red = "[REDACTED]"
+    sec = _aui_join("aa", "aa", "11", "11", "bb", "bb", "22", "22")
+    # Standalone Digest (without Authorization:/Proxy-Authorization:) is outside
+    # ade_diag_redact's header-scoped contract, so it is checked for ReDoS timing only.
+    redos_cases = [
+        ("aws4_auth_1000", _aui_join("Authori", "zation: AWS4-HMAC-SHA256 ") + "a" * 1000 + "'", True),
+        ("aws4_auth_50k", _aui_join("Authori", "zation: AWS4-HMAC-SHA256 ") + "a" * 50000 + "'", True),
+        ("auth_bearer_red_50", _aui_join("Authori", "zation: Bea", "rer ") + ("//" + red + " ") * 50 + "'", True),
+        (
+            "cli_bearer_dbl_slash_red_red_50",
+            _aui_join("cu", "rl -H 'Authori", "zation: Bea", "rer ") + ("//" + red + " ") * 50 + sec + "'",
+            True,
+        ),
+        (
+            "digest_hdr_50k",
+            _aui_join("Authori", "zation: Di", "gest ") + 'username="alice", ' * 2700 + _aui_join('response="', sec, '"'),
+            True,
+        ),
+        (
+            "proxy_digest_hdr_50k",
+            _aui_join("Proxy-Authori", "zation: Di", "gest ") + 'username="alice", ' * 2700 + _aui_join('response="', sec, '"'),
+            True,
+        ),
+        (
+            "digest_standalone_50k",
+            _aui_join("Di", "gest ") + 'username="alice", ' * 2700 + _aui_join('response="', sec, '"'),
+            False,
+        ),
+    ]
+    if hasattr(os, "fork"):
+        for label, payload, check_absent in redos_cases:
+            dt, ok, excerpt = run_fork_timed(payload, needle=sec)
+            assert dt < 0.30, f"{label} took {dt:.4f}s (expected <0.30s)"
+            if check_absent:
+                assert ok, f"{label} leaked marker in excerpt={excerpt!r}"
+    else:
+        for label, payload, check_absent in redos_cases:
+            out = aui.sanitize_diagnostic(payload, max_len=None)
+            if check_absent:
+                assert sec not in out, f"{label} leaked marker"
+
+
+def test_aui_reap_process_killpg_and_urlopen_closes_http_error(monkeypatch):
+    import os
+    import signal
+    import urllib.error
+    import urllib.request
+
+    calls: list[tuple[str, int, int | None]] = []
+
+    class _FakeProc:
+        def __init__(self, pid: int, rc: int | None):
+            self.pid = pid
+            self._rc = rc
+
+        def poll(self):
+            return self._rc
+
+        def kill(self):
+            calls.append(("kill", self.pid, None))
+
+        def wait(self, timeout=None):
+            calls.append(("wait", self.pid, 0))
+            return self._rc
+
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: calls.append(("killpg", pid, int(sig))))
+
+    own_pgrp = os.getpgrp()
+    child_pid = own_pgrp + 1000
+    if hasattr(os, "killpg"):
+        # Leader already exited (rc=0): killpg must still fire to reap descendants.
+        aui._reap_process(_FakeProc(child_pid, 0), start_new_session=True)
+        assert ("killpg", child_pid, int(signal.SIGKILL)) in calls
+        assert ("wait", child_pid, 0) in calls
+
+        # Own process group (or pid <= 1): killpg must never fire.
+        calls.clear()
+        aui._reap_process(_FakeProc(own_pgrp, 0), start_new_session=True)
+        assert not any(c[0] == "killpg" for c in calls)
+        assert not any(c[0] == "kill" for c in calls)
+
+        calls.clear()
+        aui._reap_process(_FakeProc(own_pgrp, None), start_new_session=True)
+        assert not any(c[0] == "killpg" for c in calls)
+        assert ("kill", own_pgrp, None) in calls
+
+    closed: list[bool] = []
+
+    class _FakeHTTPError(urllib.error.HTTPError):
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    class _FakeOpener:
+        def open(self, _req, timeout=None):
+            raise _FakeHTTPError("https://example.invalid/x", 503, "down", {}, None)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_a, **_k: _FakeOpener())
+    with pytest.raises(aui.UserInstallError, match="HTTP 503"):
+        aui._urlopen("https://example.invalid/x")
+    assert closed == [True]
+
+
+def test_aui_subprocess_interactive_keeps_session_and_stdin_and_stays_bounded(tmp_path):
+    import os
+
+    stdin_path = tmp_path / "stdin.txt"
+    stdin_path.write_text("finite-stdin-payload", encoding="utf-8")
+    code = (
+        "import os,sys; print(os.getpgrp()==%d); print(repr(sys.stdin.read()))"
+        % os.getpgrp()
+    )
+    saved_fd0 = os.dup(0)
+    try:
+        with open(stdin_path, "rb") as stdin_f:
+            os.dup2(stdin_f.fileno(), 0)
+            proc, _ = aui._run_subprocess_bounded(
+                [sys.executable, "-c", code], timeout=5.0, interactive=True
+            )
+            assert proc.returncode == 0
+            assert proc.stdout.splitlines() == ["True", "'finite-stdin-payload'"]
+
+            os.lseek(0, 0, os.SEEK_SET)
+            detached, _ = aui._run_subprocess_bounded(
+                [sys.executable, "-c", code], timeout=5.0, interactive=False
+            )
+            assert detached.returncode == 0
+            assert detached.stdout.splitlines() == ["False", "''"]
+
+            # Still bounded, and reaping never kills our own process group.
+            with pytest.raises(subprocess.TimeoutExpired):
+                aui._run_subprocess_bounded(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    timeout=0.3,
+                    interactive=True,
+                )
+    finally:
+        os.dup2(saved_fd0, 0)
+        os.close(saved_fd0)
+
+
+@pytest.mark.parametrize("tty", [True, False])
+def test_secretspec_run_install_interactive_follows_terminal(monkeypatch, tmp_path, tty):
+    seen = {}
+
+    def fake_bounded(argv, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr=""), False
+
+    monkeypatch.setattr(aui, "_run_subprocess_bounded", fake_bounded)
+    monkeypatch.setattr(aui, "_has_interactive_terminal", lambda: tty)
+    monkeypatch.setattr(aui, "host_triplet", lambda: ("linux", "x86_64"))
+    blob, sha_text, _ = _fake_secretspec_media_blobs("0.21.1-sudo.5")
+    decl = tmp_path / "secretspec.toml"
+    decl.write_text("[protocols]\n")
+    aui.install_sudo_secretspec(
+        prefix=tmp_path / "bin",
+        dry_run=False,
+        declarations=decl,
+        run_install=True,
+        resolve_tag=lambda _o, _r: "0.21.1-sudo.5",
+        urlopen=lambda u: sha_text if u.endswith(".sha256") else blob,
+    )
+    assert seen["interactive"] is tty
+
+
+def test_aui_verify_regular_file_metadata_only_and_0111_paths(monkeypatch, tmp_path):
+    import os
+
+    root = tmp_path / "repo"
+    (root / "bin").mkdir(parents=True)
+    tool = root / "bin" / "exec-only-tool"
+    tool.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    tool.chmod(0o111)
+
+    decl = tmp_path / "root-only-decl.toml"
+    decl.write_text("[protocols]\n", encoding="utf-8")
+    decl.chmod(0o000)
+
+    link = tmp_path / "symlink-tool"
+    link.symlink_to(tool)
+    fifo = tmp_path / "pipe"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo)
+
+    try:
+        prefix = tmp_path / "prefix"
+        res = aui.link_repo_bin("exec-only-tool", root=root, prefix=prefix, dry_run=False)
+        assert res["action"] == "linked"
+        assert (prefix / "exec-only-tool").resolve() == tool.resolve()
+
+        # Verify metadata-only guards still reject symlinks, directories, FIFOs, and oversized files.
+        with pytest.raises(aui.UserInstallError, match="symlink"):
+            aui._verify_regular_file(link, label="tool")
+        with pytest.raises(aui.UserInstallError, match="regular file"):
+            aui._verify_regular_file(tmp_path, label="dir")
+        if hasattr(os, "mkfifo"):
+            with pytest.raises(aui.UserInstallError, match="regular file"):
+                aui._verify_regular_file(fifo, label="fifo")
+        with pytest.raises(aui.UserInstallError, match="not accessible"):
+            aui._verify_regular_file(tmp_path / "missing", label="missing")
+        with pytest.raises(aui.UserInstallError, match="exceeds"):
+            aui._verify_regular_file(tool, max_bytes=4, label="tool")
+
+        # Root-only declarations (unreadable by unprivileged caller) still pass for sudo.
+        monkeypatch.setattr(aui, "host_triplet", lambda: ("linux", "x86_64"))
+        blob, sha_text, _ = _fake_secretspec_media_blobs("0.21.1-sudo.5")
+        seen_argv: list[list[str]] = []
+
+        def fake_runner(argv, _cwd):
+            seen_argv.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        install_res = aui.install_sudo_secretspec(
+            prefix=prefix,
+            dry_run=False,
+            declarations=decl,
+            run_install=True,
+            resolve_tag=lambda _o, _r: "0.21.1-sudo.5",
+            urlopen=lambda u: sha_text if u.endswith(".sha256") else blob,
+            runner=fake_runner,
+        )
+        assert install_res["action"] == "installed"
+        assert seen_argv[0][-1] == str(decl.resolve())
+    finally:
+        tool.chmod(0o644)
+        decl.chmod(0o644)
+
+
+def test_aui_long_230_char_filename_atomic_write_link_and_extract(tmp_path):
+    import hashlib
+    import io
+    import stat
+    import tarfile
+
+    long_name = "a" * 230
+    dest = tmp_path / "write-dir" / long_name
+    aui._atomic_write_bytes(dest, b"#!/bin/sh\necho long\n", mode=0o755)
+    assert dest.read_bytes() == b"#!/bin/sh\necho long\n"
+    assert stat.S_IMODE(dest.lstat().st_mode) == 0o755
+    assert [p.name for p in dest.parent.iterdir()] == [long_name]
+
+    root = tmp_path / "repo"
+    (root / "bin").mkdir(parents=True)
+    src = root / "bin" / long_name
+    src.write_bytes(b"#!/bin/sh\n")
+    src.chmod(0o755)
+    prefix = tmp_path / "prefix"
+    link_res = aui.link_repo_bin(long_name, root=root, prefix=prefix, dry_run=False)
+    assert link_res["action"] == "linked"
+    assert (prefix / long_name).resolve() == src.resolve()
+    assert sorted(p.name for p in prefix.iterdir()) == [long_name]
+
+    # Also verify archive extraction with a 230-char member filename succeeds.
+    pkg_root = "pkg-1.0"
+    payload = b"#!/bin/sh\necho archive\n"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        info = tarfile.TarInfo(name=f"{pkg_root}/{long_name}")
+        info.size = len(payload)
+        info.mode = 0o755
+        tar.addfile(info, io.BytesIO(payload))
+    extract_dir = tmp_path / "extract"
+    top = aui._extract_tar_gz_root(buf.getvalue(), extract_dir)
+    extracted_file = top / long_name
+    assert extracted_file.read_bytes() == payload
+    assert stat.S_IMODE(extracted_file.lstat().st_mode) == 0o755
+    assert hashlib.sha256(extracted_file.read_bytes()).hexdigest() == hashlib.sha256(payload).hexdigest()
