@@ -18,17 +18,39 @@ VAR_DEFAULT = re.compile(
 )
 WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-hosted[ \t]+\S")
 NPM_TOKEN_WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-npm-token[ \t]+\S")
+NPM_TOKEN_NAME = r"(?:NPM_[A-Z0-9_]*TOKEN[A-Z0-9_]*|NPM_TOKEN|NODE_AUTH_TOKEN)"
 NPM_TOKEN_SECRET = re.compile(
-    r"\$\{\{\s*secrets\.(?:NPM_[A-Z0-9_]*TOKEN[A-Z0-9_]*|NPM_TOKEN|NODE_AUTH_TOKEN)\s*\}\}",
+    r"\$\{\{\s*secrets(?:\."
+    + NPM_TOKEN_NAME
+    + r"|\[\s*(?:'"
+    + NPM_TOKEN_NAME
+    + r"'|\""
+    + NPM_TOKEN_NAME
+    + r"\")\s*\])\s*\}\}",
     re.I,
 )
-NPM_PUBLISH_CMD = re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+publish\b", re.I)
-DRY_RUN_FLAG = re.compile(r"--dry-run\b", re.I)
-STAGE_PUBLISH_CMD = re.compile(r"\bnpm\s+stage\s+publish\b", re.I)
 GITHUB_PACKAGES_HOST = "npm.pkg.github.com"
-NPMJS_HOST = "registry.npmjs.org"
-URL_TOKEN = re.compile(r"https?://[^\s'\"`<>()]+", re.I)
-REGISTRY_FLAG = re.compile(r"--registry(?:\s*=|\s+)([^\s'\"`]+|'[^']+'|\"[^\"]+\")", re.I)
+ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+REDIR_TOKEN = re.compile(r"^(?:\d*(?:>>?|<<?|<&|>&|<>|&>>?))")
+SHELL_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "!"})
+WRAPPER_CMDS = frozenset({"command", "exec", "time", "corepack", "sudo", "env"})
+PUBLISH_TOOLS = frozenset({"npm", "pnpm", "yarn", "bun"})
+GLOBAL_VALUE_FLAGS = frozenset({
+    "--prefix",
+    "-c",
+    "-C",
+    "--dir",
+    "--filter",
+    "-f",
+    "-F",
+    "--workspace",
+    "-w",
+    "--userconfig",
+    "--registry",
+    "--cache",
+    "--loglevel",
+    "--cwd",
+})
 MAX_DEPTH = 64
 MAX_NODES = 20_000
 STRING = "tag:yaml.org,2002:str"
@@ -174,17 +196,12 @@ def _registry_host(value):
     return (parsed.hostname or "").lower()
 
 
-def _command_registry_hosts(cmd):
-    hosts = set()
-    for match in REGISTRY_FLAG.finditer(cmd):
-        host = _registry_host(match.group(1))
-        if host:
-            hosts.add(host)
-    for match in URL_TOKEN.finditer(cmd):
-        host = _registry_host(match.group(0))
-        if host:
-            hosts.add(host)
-    return hosts
+def _env_registry_value(mapping):
+    found = None
+    for key, value in entries(mapping):
+        if key.id == "scalar" and key.value.lower() == "npm_config_registry" and value.id == "scalar":
+            found = value.value
+    return found
 
 
 def _logical_shell_lines(text):
@@ -202,6 +219,267 @@ def _logical_shell_lines(text):
             buf = ""
     if buf:
         yield buf
+
+
+def _consume_cmd_subst(line, start):
+    """Consume $(...) starting at '$' and return (text, next_index)."""
+    i = start + 2
+    n = len(line)
+    depth = 1
+    out = ["$("]
+    while i < n and depth > 0:
+        ch = line[i]
+        if ch == "\\":
+            if i + 1 < n:
+                out.append(ch + line[i + 1])
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        elif ch == "'":
+            out.append(ch)
+            i += 1
+            while i < n and line[i] != "'":
+                out.append(line[i])
+                i += 1
+            if i < n:
+                out.append("'")
+                i += 1
+        elif ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n and line[i] != '"':
+                if line[i] == "\\" and i + 1 < n:
+                    out.append(line[i : i + 2])
+                    i += 2
+                else:
+                    out.append(line[i])
+                    i += 1
+            if i < n:
+                out.append('"')
+                i += 1
+        elif ch == "(":
+            depth += 1
+            out.append(ch)
+            i += 1
+        elif ch == ")":
+            depth -= 1
+            out.append(ch)
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), i
+
+
+def _parse_shell_commands(line):
+    """Split a single logical shell line into (tokens, inline_waived) simple commands."""
+    commands = []
+    tokens = []
+    cur = []
+    has_tok = False
+    i = 0
+    n = len(line)
+
+    def flush_tok():
+        nonlocal has_tok
+        if has_tok:
+            tokens.append("".join(cur))
+            cur.clear()
+            has_tok = False
+
+    def flush_cmd(waived=False):
+        flush_tok()
+        if tokens:
+            commands.append((list(tokens), waived))
+            tokens.clear()
+
+    while i < n:
+        ch = line[i]
+        if ch == "$" and i + 1 < n and line[i + 1] == "'":
+            has_tok = True
+            i += 2
+            while i < n and line[i] != "'":
+                if line[i] == "\\" and i + 1 < n:
+                    nxt = line[i + 1]
+                    cur.append("\n" if nxt == "n" else nxt)
+                    i += 2
+                else:
+                    cur.append(line[i])
+                    i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "(":
+            has_tok = True
+            chunk, i = _consume_cmd_subst(line, i)
+            cur.append(chunk)
+            continue
+        if ch == "'":
+            has_tok = True
+            i += 1
+            while i < n and line[i] != "'":
+                cur.append(line[i])
+                i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == '"':
+            has_tok = True
+            i += 1
+            while i < n and line[i] != '"':
+                if line[i] == "\\" and i + 1 < n and line[i + 1] in ('"', "\\", "$", "`"):
+                    cur.append(line[i + 1])
+                    i += 2
+                elif line[i] == "$" and i + 1 < n and line[i + 1] == "(":
+                    chunk, i = _consume_cmd_subst(line, i)
+                    cur.append(chunk)
+                else:
+                    cur.append(line[i])
+                    i += 1
+            if i < n:
+                i += 1
+            continue
+        if ch == "\\":
+            has_tok = True
+            if i + 1 < n:
+                cur.append(line[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "#" and not has_tok:
+            waived = bool(NPM_TOKEN_WAIVER.search(" " + line[i:]))
+            flush_cmd(waived=waived)
+            return commands
+        if ch in (" ", "\t", "\r"):
+            flush_tok()
+            i += 1
+            continue
+        if line[i : i + 3] == "&>>":
+            has_tok = True
+            cur.append("&>>")
+            i += 3
+            continue
+        if line[i : i + 2] in (">&", "<&", "&>"):
+            has_tok = True
+            cur.append(line[i : i + 2])
+            i += 2
+            continue
+        if line[i : i + 2] in ("&&", "||", "|&"):
+            flush_cmd()
+            i += 2
+            continue
+        if ch in (";", "|", "&", "(", ")"):
+            flush_cmd()
+            i += 1
+            continue
+        has_tok = True
+        cur.append(ch)
+        i += 1
+
+    flush_cmd()
+    return commands
+
+
+def _parse_publish_command(tokens):
+    """Return {'flag_registry': ..., 'inline_registry': ...} for a real publish command, else None."""
+    cleaned = [tok for tok in tokens if not REDIR_TOKEN.match(tok)]
+    idx = 0
+    inline_registry = None
+    while idx < len(cleaned):
+        tok = cleaned[idx]
+        assign = ENV_ASSIGN.match(tok)
+        if assign:
+            if assign.group(1).lower() == "npm_config_registry":
+                inline_registry = assign.group(2)
+            idx += 1
+            continue
+        if tok in SHELL_KEYWORDS:
+            idx += 1
+            continue
+        base = Path(tok).name.lower()
+        if base in WRAPPER_CMDS:
+            idx += 1
+            if base == "env":
+                while idx < len(cleaned):
+                    wtok = cleaned[idx]
+                    wassign = ENV_ASSIGN.match(wtok)
+                    if wassign:
+                        if wassign.group(1).lower() == "npm_config_registry":
+                            inline_registry = wassign.group(2)
+                        idx += 1
+                    elif wtok in ("-u", "--unset") and idx + 1 < len(cleaned):
+                        idx += 2
+                    elif wtok.startswith("-"):
+                        idx += 1
+                    else:
+                        break
+            elif base == "sudo":
+                while idx < len(cleaned) and cleaned[idx].startswith("-"):
+                    if cleaned[idx] in ("-u", "-g", "-E", "-C", "-h", "-p") and cleaned[idx] != "-E" and idx + 1 < len(cleaned):
+                        idx += 2
+                    else:
+                        idx += 1
+            elif base == "command":
+                while idx < len(cleaned) and cleaned[idx].startswith("-"):
+                    idx += 1
+            continue
+        break
+
+    if idx >= len(cleaned) or Path(cleaned[idx]).name.lower() not in PUBLISH_TOOLS:
+        return None
+
+    args = cleaned[idx + 1 :]
+    pos = []
+    skip_next = False
+    after_dd = False
+    dry_run = False
+    flag_registry = None
+    for j, arg in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if after_dd:
+            pos.append(arg)
+            continue
+        if arg == "--":
+            after_dd = True
+            continue
+        if arg == "--dry-run":
+            dry_run = True
+            continue
+        if arg == "--no-dry-run":
+            dry_run = False
+            continue
+        if arg.lower().startswith("--dry-run="):
+            val = arg.split("=", 1)[1].strip().lower()
+            dry_run = val in ("true", "1", "yes", "")
+            continue
+        if arg.lower() == "--registry":
+            if j + 1 < len(args):
+                flag_registry = args[j + 1]
+                skip_next = True
+            continue
+        if arg.lower().startswith("--registry="):
+            flag_registry = arg.split("=", 1)[1]
+            continue
+        if arg.startswith("-"):
+            if "=" not in arg and arg in GLOBAL_VALUE_FLAGS and j + 1 < len(args) and not args[j + 1].startswith("-"):
+                skip_next = True
+            continue
+        pos.append(arg)
+
+    if not pos:
+        return None
+    subcmd = pos[0].lower()
+    if subcmd == "stage" and len(pos) > 1 and pos[1].lower() == "publish":
+        return None
+    if subcmd != "publish":
+        return None
+    if dry_run:
+        return None
+    return {"flag_registry": flag_registry, "inline_registry": inline_registry}
 
 
 def _check_run_secrets(step, job_name, lines, path):
@@ -228,34 +506,49 @@ def _check_run_secrets(step, job_name, lines, path):
             }
 
 
-def _job_has_npmjs_publish(job, lines):
+def _job_has_npmjs_publish(job, lines, workflow_env=None):
     gh_pkg = False
+    wf_reg = _env_registry_value(workflow_env)
+    job_reg = _env_registry_value(field(job, "env"))
     for step in items(field(job, "steps")):
         with_map = field(step, "with")
         reg_val = field(with_map, "registry-url")
         if reg_val is not None and reg_val.id == "scalar":
             gh_pkg = _registry_host(reg_val.value) == GITHUB_PACKAGES_HOST
+        step_reg = _env_registry_value(field(step, "env"))
         run_key, run_node = pair(step, "run")
         if run_node is None or run_node.id != "scalar":
             continue
         if waived(run_key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(run_node, lines, pattern=NPM_TOKEN_WAIVER):
             continue
         for cmd_line in _logical_shell_lines(run_node.value):
-            stripped = cmd_line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if not NPM_PUBLISH_CMD.search(cmd_line):
-                continue
-            if DRY_RUN_FLAG.search(cmd_line) or STAGE_PUBLISH_CMD.search(cmd_line):
-                continue
-            if NPM_TOKEN_WAIVER.search(cmd_line):
-                continue
-            hosts = _command_registry_hosts(cmd_line)
-            has_gh_pkg = any(h == GITHUB_PACKAGES_HOST for h in hosts)
-            has_npmjs = any(h == NPMJS_HOST for h in hosts)
-            if (has_gh_pkg and not has_npmjs) or (gh_pkg and not has_npmjs):
-                continue
-            return True
+            for tokens, cmd_waived in _parse_shell_commands(cmd_line):
+                if cmd_waived:
+                    continue
+                parsed = _parse_publish_command(tokens)
+                if parsed is None:
+                    continue
+                override = next(
+                    (
+                        val
+                        for val in (
+                            parsed["flag_registry"],
+                            parsed["inline_registry"],
+                            step_reg,
+                            job_reg,
+                            wf_reg,
+                        )
+                        if val is not None
+                    ),
+                    None,
+                )
+                if override is not None:
+                    if _registry_host(override) == GITHUB_PACKAGES_HOST:
+                        continue
+                    return True
+                if gh_pkg:
+                    continue
+                return True
     return False
 
 
@@ -265,8 +558,9 @@ def lint(path, yaml, *, check_hosted=True, check_npm=True):
     workflow = compose(source, yaml)
     validate_tree(workflow)
     budget = iter(range(MAX_NODES))
+    workflow_env = field(workflow, "env")
     if check_npm:
-        yield from _check_secret_mapping(field(workflow, "env"), "<workflow>", lines, path)
+        yield from _check_secret_mapping(workflow_env, "<workflow>", lines, path)
     for job_key, job in entries(field(workflow, "jobs")):
         # PyYAML resolves plain YAML 1.1 booleans such as "on" as booleans.
         boolean_id = job_key.tag == BOOLEAN and JOB_ID.fullmatch(job_key.value)
@@ -278,7 +572,7 @@ def lint(path, yaml, *, check_hosted=True, check_npm=True):
                 yield from _check_secret_mapping(field(step, "env"), job_key.value, lines, path)
                 yield from _check_secret_mapping(field(step, "with"), job_key.value, lines, path)
                 yield from _check_run_secrets(step, job_key.value, lines, path)
-        needs_npm_host = check_npm and _job_has_npmjs_publish(job, lines)
+        needs_npm_host = check_npm and _job_has_npmjs_publish(job, lines, workflow_env=workflow_env)
         if not check_hosted and not needs_npm_host:
             continue
         matrix = field(field(job, "strategy"), "matrix")

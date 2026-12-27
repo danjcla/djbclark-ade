@@ -544,3 +544,191 @@ def test_npm_publish_variable_default_non_hosted(tmp_path):
         }],
         "errors": [],
     }
+
+
+def test_npm_token_quoted_index_secret_references(tmp_path):
+    path = workflow(tmp_path, """
+        env:
+          WF_TOKEN: ${{ secrets['NPM_TOKEN'] }}
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            env:
+              NODE_AUTH_TOKEN: ${{ secrets["NODE_AUTH_TOKEN"] }}
+            steps:
+              - run: echo "${{ secrets[ 'NPM_API_TOKEN' ] }}"
+              - env:
+                  NPM_TOKEN: ${{ secrets['NPM_TOKEN'] }} # ade-ci-label-lint: allow-npm-token legacy
+                run: echo ok
+        """, "quoted-secrets.yml")
+    result = run("--json", path)
+    assert result.returncode == 1
+    violations = json.loads(result.stdout)["violations"]
+    assert [(v["job"], v["rule"], v["label"]) for v in violations] == [
+        ("<workflow>", "npm-token-secret", "${{ secrets['NPM_TOKEN'] }}"),
+        ("publish", "npm-token-secret", '${{ secrets["NODE_AUTH_TOKEN"] }}'),
+        ("publish", "npm-token-secret", "${{ secrets[ 'NPM_API_TOKEN' ] }}"),
+    ]
+    assert run("--allow-npm-token", path).returncode == 0
+
+
+@pytest.mark.parametrize(("cmd", "expect_rc"), [
+    ("npm publish --dry-run=true", 0),
+    ("npm publish --dry-run=false", 1),
+    ("npm publish --dry-run=0", 1),
+    ("npm publish --dry-run --no-dry-run", 1),
+    ("npm publish --no-dry-run --dry-run", 0),
+])
+def test_npm_publish_dry_run_boolean_values(tmp_path, cmd, expect_rc):
+    path = workflow(tmp_path, f"""
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: {cmd}
+        """, "dry-run-bool.yml")
+    result = run("--json", path)
+    assert result.returncode == expect_rc
+    if expect_rc:
+        assert [(v["job"], v["rule"]) for v in json.loads(result.stdout)["violations"]] == [
+            ("publish", "npm-publish-non-hosted"),
+        ]
+
+
+@pytest.mark.parametrize(("cmd", "expect_rc"), [
+    ("npm publish # --dry-run", 1),
+    ("npm publish # --registry https://npm.pkg.github.com", 1),
+    ("echo 'npm publish'", 0),
+    ('echo "npm publish"', 0),
+    ("echo $'npm publish # not a comment'", 0),
+    ("npm publish --registry $'https://npm.pkg.github.com'", 0),
+    ("npm publish --tag $(echo canary) --dry-run", 0),
+])
+def test_npm_publish_shell_comments_and_quotes(tmp_path, cmd, expect_rc):
+    path = workflow(tmp_path, f"""
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  {cmd}
+        """, "shell-quotes.yml")
+    assert run(path).returncode == expect_rc
+
+
+@pytest.mark.parametrize(("cmd", "expect_rc"), [
+    ("npm publish --dry-run && npm publish --access public", 1),
+    ("npm stage publish; npm publish", 1),
+    ("npm publish --registry https://npm.pkg.github.com && npm publish", 1),
+    ("npm publish --dry-run && npm stage publish", 0),
+    ("npm publish 2>&1 --dry-run", 0),
+    ("npm publish --access public; echo ok # ade-ci-label-lint: allow-npm-token not-publish", 1),
+    ("npm publish --access public # ade-ci-label-lint: allow-npm-token legacy", 0),
+])
+def test_npm_publish_chained_commands(tmp_path, cmd, expect_rc):
+    path = workflow(tmp_path, f"""
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  {cmd}
+        """, "chained.yml")
+    assert run(path).returncode == expect_rc
+
+
+def test_npm_publish_env_registry_precedence(tmp_path):
+    for label, wf_body, expect_rc in [
+        (
+            "step-override-npmjs",
+            """
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - uses: actions/setup-node@v6
+                    with:
+                      registry-url: https://npm.pkg.github.com
+                  - env:
+                      NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+                    run: npm publish
+            """,
+            1,
+        ),
+        (
+            "job-override-lowercase",
+            """
+            jobs:
+              publish:
+                runs-on: self-hosted
+                env:
+                  npm_config_registry: https://registry.npmjs.org
+                steps:
+                  - uses: actions/setup-node@v6
+                    with:
+                      registry-url: https://npm.pkg.github.com
+                  - run: npm publish
+            """,
+            1,
+        ),
+        (
+            "workflow-override-npmjs",
+            """
+            env:
+              NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - uses: actions/setup-node@v6
+                    with:
+                      registry-url: https://npm.pkg.github.com
+                  - run: npm publish
+            """,
+            1,
+        ),
+        (
+            "inline-override-npmjs",
+            """
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - uses: actions/setup-node@v6
+                    with:
+                      registry-url: https://npm.pkg.github.com
+                  - run: NPM_CONFIG_REGISTRY=https://registry.npmjs.org npm publish
+            """,
+            1,
+        ),
+        (
+            "step-env-gh-pkg-no-setup-node",
+            """
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - env:
+                      NPM_CONFIG_REGISTRY: https://npm.pkg.github.com
+                    run: npm publish
+            """,
+            0,
+        ),
+        (
+            "step-gh-pkg-overrides-job-npmjs",
+            """
+            jobs:
+              publish:
+                runs-on: self-hosted
+                env:
+                  NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+                steps:
+                  - env:
+                      NPM_CONFIG_REGISTRY: https://npm.pkg.github.com
+                    run: npm publish
+            """,
+            0,
+        ),
+    ]:
+        path = workflow(tmp_path, wf_body, f"{label}.yml")
+        assert run(path).returncode == expect_rc, label
