@@ -812,6 +812,138 @@ def test_re_review_i5_nested_json_bs_eof_quote_and_osc_c1_st() -> None:
     assert k1 == k2
 
 
+def test_bugbot_quoted_cookie_and_curl_flags() -> None:
+    sec = _join("bugbot", "Sec", "4242")
+    pw = _join("bugbot", "Pw", "9911")
+    curl_h = _join("curl ", "-H")
+    curl_sh = _join("curl ", "-sH")
+    curl_sslh = _join("curl ", "-sSLH")
+    curl_u = _join("curl ", "-u")
+    curl_su = _join("curl ", "-su")
+    curl_sslu = _join("curl ", "-sSLu")
+
+    # 1. Quoted Cookie / Set-Cookie header name with quoted fragment vs full JSON string value.
+    cookie_cases = [
+        (f'{{"Cookie": "a"=1; sid={sec}}}', f'{{"Cookie": {REDACTED}', f'{{"Cookie": {REDACTED}'),
+        (f'{{"Cookie": "none"=1; sid={sec}}}', f'{{"Cookie": {REDACTED}', f'{{"Cookie": {REDACTED}'),
+        (f'{{"Cookie": "none"; sid={sec}, "ok": 1}}', f'{{"Cookie": {REDACTED}', f'{{"Cookie": {REDACTED}'),
+        (f'{{"Cookie": ""=1; sid={sec}}}', f'{{"Cookie": {REDACTED}', f'{{"Cookie": {REDACTED}'),
+        (f'{{"Cookie": "{REDACTED}"=1; sid={sec}}}', f'{{"Cookie": {REDACTED}', f'{{"Cookie": {REDACTED}'),
+        (f'{{"Cookie": "a", sid={sec}}}', f'{{"Cookie": {REDACTED}', f'{{"Cookie": {REDACTED}'),
+        (f'{{"Cookie": "a", "sid={sec}"}}', f'{{"Cookie": {REDACTED}', f'{{"Cookie": {REDACTED}'),
+        (f'{{"Set-Cookie": "a"=1; sid={sec}}}', f'{{"Set-Cookie": {REDACTED}', f'{{"Set-Cookie": {REDACTED}'),
+        (
+            f'{{"Cookie": "a"=1; sid={sec}\nstatus=ok',
+            f'{{"Cookie": "{REDACTED}" status=ok',
+            f'{{"Cookie": {REDACTED}\nstatus=ok',
+        ),
+        (
+            f'{{"Cookie": "none"=1; sid={sec}\nstatus=ok',
+            f'{{"Cookie": "{REDACTED}" status=ok',
+            f'{{"Cookie": {REDACTED}\nstatus=ok',
+        ),
+        (f'Cookie": "a"=1; sid={sec}', f'Cookie": {REDACTED}', f'Cookie": {REDACTED}'),
+        (f'{{"Cookie": "a=1; sid={sec}", "ok": 1}}', f'{{"Cookie": "{REDACTED}", "ok": 1}}', f'{{"Cookie": "{REDACTED}", "ok": 1}}'),
+        (f'{{"Set-Cookie": "sid={sec}; HttpOnly", "ok": 1}}', f'{{"Set-Cookie": "{REDACTED}", "ok": 1}}', f'{{"Set-Cookie": "{REDACTED}", "ok": 1}}'),
+        (f'{{"Cookie": "a=1; sid={sec}"}}', f'{{"Cookie": "{REDACTED}"}}', f'{{"Cookie": "{REDACTED}"}}'),
+        ('{"Cookie": "none", "ok": 1}', '{"Cookie": "none", "ok": 1}', '{"Cookie": "none", "ok": 1}'),
+        (
+            json.dumps({"hdr": json.dumps({"Cookie": f'"none"=1; sid={sec}', "ok": 1})}),
+            json.dumps({"hdr": json.dumps({"Cookie": REDACTED, "ok": 1})}),
+            json.dumps({"hdr": json.dumps({"Cookie": REDACTED, "ok": 1})}),
+        ),
+        (
+            f'{{"hdr": "{{\\"Cookie\\": \\"a\\"=1; sid={sec}}}"}}',
+            f'{{"hdr": "{{\\"Cookie\\": {REDACTED}',
+            f'{{"hdr": "{{\\"Cookie\\": {REDACTED}',
+        ),
+    ]
+    for raw, exp_single, exp_multi in cookie_cases:
+        p1 = sanitize_diagnostic(raw, single_line=True)
+        p2 = sanitize_diagnostic(p1, single_line=True)
+        p3 = sanitize_diagnostic(p2, single_line=True)
+        assert p1 == exp_single, raw
+        assert sec not in p1, raw
+        assert p1 == p2 == p3, raw
+
+        m1 = sanitize_diagnostic(raw, single_line=False)
+        m2 = sanitize_diagnostic(m1, single_line=False)
+        m3 = sanitize_diagnostic(m2, single_line=False)
+        assert m1 == exp_multi, raw
+        assert sec not in m1, raw
+        assert m1 == m2 == m3, raw
+
+    # 2 & 3. Attached unquoted curl -H headers and clustered curl -sH / -su flags.
+    curl_cases = [
+        (f"{curl_h}X-Api-Key:{sec}", f"{curl_h}{REDACTED}", f"{curl_h}{REDACTED}"),
+        (f"{curl_h}X-Api-Key:{sec} --fail", f"{curl_h}{REDACTED} --fail", f"{curl_h}{REDACTED} --fail"),
+        (f"{curl_h}X-Custom:{sec}", f"{curl_h}{REDACTED}", f"{curl_h}{REDACTED}"),
+        (f"{curl_h}X-Api-Key:{sec}\nstatus=ok", f'{curl_h}"{REDACTED}" status=ok', f"{curl_h}{REDACTED}\nstatus=ok"),
+        (f'["curl", "-HX-Api-Key:{sec}"]', f'["curl", "-H{REDACTED}"]', f'["curl", "-H{REDACTED}"]'),
+        (
+            f"{curl_h}Authorization:Bearer {sec}",
+            f"{curl_h}Authorization:Bearer {REDACTED}",
+            f"{curl_h}Authorization:Bearer {REDACTED}",
+        ),
+        (
+            f"{curl_h}Authorization:Bearer {sec}\nstatus=ok",
+            f'{curl_h}"Authorization:Bearer {REDACTED}" status=ok',
+            f"{curl_h}Authorization:Bearer {REDACTED}\nstatus=ok",
+        ),
+        (f'{curl_sh} "X-Custom: {sec}" --fail', f'{curl_sh} "{REDACTED}" --fail', f'{curl_sh} "{REDACTED}" --fail'),
+        (f'{curl_sh}"X-Custom: {sec}" --fail', f'{curl_sh}"{REDACTED}" --fail', f'{curl_sh}"{REDACTED}" --fail'),
+        (f"{curl_sh} X-Custom: {sec} --fail", f"{curl_sh} {REDACTED} --fail", f"{curl_sh} {REDACTED} --fail"),
+        (f"{curl_sh}X-Api-Key:{sec} --fail", f"{curl_sh}{REDACTED} --fail", f"{curl_sh}{REDACTED} --fail"),
+        (f"{curl_sslh}X-Api-Key:{sec}", f"{curl_sslh}{REDACTED}", f"{curl_sslh}{REDACTED}"),
+        (f'["curl", "-sH", "X-Custom: {sec}"]', f'["curl", "-sH", "{REDACTED}"]', f'["curl", "-sH", "{REDACTED}"]'),
+        (
+            f'{curl_sh} "Authorization: Bearer {sec}"',
+            f'{curl_sh} "Authorization: Bearer {REDACTED}"',
+            f'{curl_sh} "Authorization: Bearer {REDACTED}"',
+        ),
+        (f"{curl_sh} X-Custom: {sec}\nstatus=ok", f'{curl_sh} "{REDACTED}" status=ok', f"{curl_sh} {REDACTED}\nstatus=ok"),
+        (f'{curl_u}"alice:{pw}" https://example.invalid', f'{curl_u}"alice:{REDACTED}" https://example.invalid', f'{curl_u}"alice:{REDACTED}" https://example.invalid'),
+        (f'["curl", "-ualice:{pw}"]', f'["curl", "-ualice:{REDACTED}"]', f'["curl", "-ualice:{REDACTED}"]'),
+        (f"{curl_su} alice:{pw} https://example.invalid", f"{curl_su} alice:{REDACTED} https://example.invalid", f"{curl_su} alice:{REDACTED} https://example.invalid"),
+        (f"{curl_su}alice:{pw} https://example.invalid", f"{curl_su}alice:{REDACTED} https://example.invalid", f"{curl_su}alice:{REDACTED} https://example.invalid"),
+        (f'{curl_su}"alice:{pw} space" https://example.invalid', f'{curl_su}"alice:{REDACTED}" https://example.invalid', f'{curl_su}"alice:{REDACTED}" https://example.invalid'),
+        (f"{curl_sslu} alice:{pw}", f"{curl_sslu} alice:{REDACTED}", f"{curl_sslu} alice:{REDACTED}"),
+        (f'["curl", "-su", "alice:{pw}"]', f'["curl", "-su", "alice:{REDACTED}"]', f'["curl", "-su", "alice:{REDACTED}"]'),
+        (f'["curl", "-sualice:{pw}"]', f'["curl", "-sualice:{REDACTED}"]', f'["curl", "-sualice:{REDACTED}"]'),
+        (f"{curl_su} alice https://example.invalid", f"{curl_su} alice https://example.invalid", f"{curl_su} alice https://example.invalid"),
+        ('echo "-sH" is a flag', 'echo "-sH" is a flag', 'echo "-sH" is a flag'),
+        ('echo "-su" is a:b', 'echo "-su" is a:b', 'echo "-su" is a:b'),
+        (r'echo \"-u\" is a:b', r'echo \"-u\" is a:b', r'echo \"-u\" is a:b'),
+        ("curl -sH --verbose", "curl -sH --verbose", "curl -sH --verbose"),
+        ("ls -lH foo bar", "ls -lH foo bar", "ls -lH foo bar"),
+        ("grep -rH pattern file", "grep -rH pattern file", "grep -rH pattern file"),
+        ("cli -quiet:true", "cli -quiet:true", "cli -quiet:true"),
+        (f'"Cookie: \\"none\\"=1; sid={sec}" status=ok', f'"Cookie: {REDACTED}" status=ok', f'"Cookie: {REDACTED}" status=ok'),
+    ]
+    for raw, exp_single, exp_multi in curl_cases:
+        p1 = sanitize_diagnostic(raw, single_line=True)
+        p2 = sanitize_diagnostic(p1, single_line=True)
+        p3 = sanitize_diagnostic(p2, single_line=True)
+        assert p1 == exp_single, raw
+        assert sec not in p1, raw
+        assert pw not in p1, raw
+        assert p1 == p2 == p3, raw
+
+        m1 = sanitize_diagnostic(raw, single_line=False)
+        m2 = sanitize_diagnostic(m1, single_line=False)
+        m3 = sanitize_diagnostic(m2, single_line=False)
+        assert m1 == exp_multi, raw
+        assert sec not in m1, raw
+        assert pw not in m1, raw
+        assert m1 == m2 == m3, raw
+
+    # Repeated -H / -sH / -su without colons stays linear and leaves output stable.
+    repeat_h = "-H" * 10_000
+    assert sanitize_diagnostic(repeat_h, max_len=None, max_bytes=None) == repeat_h
+    repeat_sh = "-sH" * 6_000
+    assert sanitize_diagnostic(repeat_sh, max_len=None, max_bytes=None) == repeat_sh
+
+
 def test_linear_scaling_process_time() -> None:
     unit = _join(
         "\x1b[31m",

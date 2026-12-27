@@ -93,16 +93,21 @@ _ALREADY_REDACTED_HEADER_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(?<![A-Za-z0-9_-])(Bearer)([ \t]+)([A-Za-z0-9._~+/=-]+)", re.IGNORECASE)
 _BASIC_RE = re.compile(r"(?<![A-Za-z0-9_-])(Basic)([ \t]+)([A-Za-z0-9+/=]{8,})", re.IGNORECASE)
+_CURL_SHORT_FLAGS = r"[sSLfkivgGNqI046]"
+_CURL_USER_ATTACHED_FLAGS = r"[sSLfkiv046]"
 _CLI_FLAG_RE = re.compile(
-    r"(?<![A-Za-z0-9-])(?P<flag>--(?:token|api[-_]key|password|secret|auth|oauth2-bearer|bearer|header)|(?-i:-H))"
+    r"(?<![A-Za-z0-9-])(?P<flag>--(?:token|api[-_]key|password|secret|auth|oauth2-bearer|bearer|header)"
+    r"|(?-i:-" + _CURL_SHORT_FLAGS + r"*H))"
     r"(?P<sep>[ \t]*=[ \t]*|[ \t]+|\\?[\"'],[ \t]*(?=\\?[\"']))"
-    r"|(?<![A-Za-z0-9-\"'])(?P<short_h>(?-i:-H))(?=[\"'])",
+    r"|(?P<short_h>(?:(?<![A-Za-z0-9-\"'])(?-i:-" + _CURL_SHORT_FLAGS + r"*H)(?=\\?[\"'])"
+    r"|(?<![A-Za-z0-9-])(?-i:-" + _CURL_SHORT_FLAGS + r"*H)(?=[A-Za-z0-9_][A-Za-z0-9_-]*:)))",
     re.IGNORECASE,
 )
 _CLI_USER_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?P<flag>--user(?:[ \t]*=[ \t]*|[ \t]+|\\?[\"'],[ \t]*(?=\\?[\"']))"
-    r"|(?-i:-u)(?:[ \t]+|\\?[\"'],[ \t]*(?=\\?[\"'])))"
-    r"|(?<![A-Za-z0-9-\"'])(?P<short_u>(?-i:-u))(?![ \t=-])",
+    r"|(?-i:-" + _CURL_SHORT_FLAGS + r"*u)(?:[ \t]+|\\?[\"'],[ \t]*(?=\\?[\"'])))"
+    r"|(?P<short_u>(?:(?<![A-Za-z0-9-\"'])(?-i:-" + _CURL_SHORT_FLAGS + r"*u)(?=\\?[\"'])"
+    r"|(?<![A-Za-z0-9-])(?-i:-" + _CURL_USER_ATTACHED_FLAGS + r"*u)(?![ \t=\"'-])(?!\\[\"'])))",
     re.IGNORECASE,
 )
 _KV_HEAD_RE = re.compile(
@@ -454,19 +459,23 @@ def _kv_repl(_m: re.Match[str], _q: str, val: str) -> str | None:
     return None if _is_placeholder(val) else REDACTED
 
 
+def _is_header_cli_flag(flag: str) -> bool:
+    return flag == "--header" or (not flag.startswith("--") and flag.endswith("h"))
+
+
 def _cli_flag_repl(match: re.Match[str], quote: str, val: str) -> str | None:
     flag = (match.group("flag") or match.group("short_h")).lower()
     sep = match.group("sep") or ""
     if _is_placeholder(val) or (not quote and "=" not in sep and val.startswith("--")):
         return None
-    if flag in ("--header", "-h") and _ALREADY_REDACTED_HEADER_RE.match(val.strip()) is not None:
+    if _is_header_cli_flag(flag) and _ALREADY_REDACTED_HEADER_RE.match(val.strip()) is not None:
         return None
     return REDACTED
 
 
 def _cli_unquoted_end(match: re.Match[str], text: str, start: int) -> int:
     flag = (match.group("flag") or match.group("short_h")).lower()
-    return _scan_unquoted_header(text, start) if flag in ("--header", "-h") else _scan_until(text, start, _UNQUOTED_CLI_STOP)
+    return _scan_unquoted_header(text, start) if _is_header_cli_flag(flag) else _scan_until(text, start, _UNQUOTED_CLI_STOP)
 
 
 def _cli_user_repl(_m: re.Match[str], _q: str, val: str) -> str | None:
@@ -475,11 +484,42 @@ def _cli_user_repl(_m: re.Match[str], _q: str, val: str) -> str | None:
 
 
 def _cli_is_header_flag(match: re.Match[str]) -> bool:
-    return (match.group("flag") or match.group("short_h")).lower() in ("--header", "-h")
+    return _is_header_cli_flag((match.group("flag") or match.group("short_h")).lower())
 
 
 def _cli_allow_wrap_none(_m: re.Match[str], val: str) -> bool:
     return _is_placeholder(val) or _ALREADY_REDACTED_HEADER_RE.match(val.strip()) is not None
+
+
+def _skip_hws(text: str, i: int) -> int:
+    n = len(text)
+    while i < n and text[i] in " \t":
+        i += 1
+    return i
+
+
+def _is_complete_quoted_cookie(text: str, val_end: int, after: int, val: str) -> bool:
+    if val_end == after:
+        return True
+    n = len(text)
+    if val == REDACTED and (after == n or text[after] in " \t\r\n}]"):
+        return True
+    nxt = _skip_hws(text, after)
+    if nxt == n or text[nxt] in "\n}]":
+        return True
+    if text[nxt] != ",":
+        return False
+    k = _skip_hws(text, nxt + 1)
+    if k == n or text[k] in "\n}]":
+        return True
+    if k + 1 < n and text[k : k + 2] in ('\\"', "\\'"):
+        _, kend = _scan_escaped_quoted(text, k + 2, text[k : k + 2])
+    elif text[k] in "\"'":
+        _, kend = _scan_quoted(text, k + 1, text[k])
+    else:
+        return False
+    m = _skip_hws(text, kend)
+    return m < n and text[m] == ":"
 
 
 def _redact_headers(text: str, *, single_line: bool) -> str:
@@ -501,16 +541,27 @@ def _redact_headers(text: str, *, single_line: bool) -> str:
         start, quote, sep = match.end(), match.group("q"), match.group("sep")
         name_l = match.group("name").lower()
         is_auth = name_l in ("authorization", "proxy-authorization")
-        is_quoted_val = sep.lstrip("\\").startswith(("'", '"')) or name_l not in ("cookie", "set-cookie")
+        is_cookie = name_l in ("cookie", "set-cookie")
+        sep_is_quoted = sep.lstrip("\\").startswith(("'", '"'))
+        is_quoted_val = sep_is_quoted or not is_cookie
+        used_outer_quote = False
         if is_quoted_val and start + 1 < len(text) and text[start : start + 2] in ('\\"', "\\'"):
-            val_quote, val_start = text[start : start + 2], start + 2
-            val_end, after = _scan_escaped_quoted(text, val_start, val_quote)
+            cand_quote, cand_start = text[start : start + 2], start + 2
+            cand_end, cand_after = _scan_escaped_quoted(text, cand_start, cand_quote)
         elif is_quoted_val and start < len(text) and text[start] in "\"'":
-            val_quote, val_start = text[start], start + 1
-            val_end, after = _scan_quoted(text, val_start, val_quote)
-        elif quote:
+            cand_quote, cand_start = text[start], start + 1
+            cand_end, cand_after = _scan_quoted(text, cand_start, cand_quote)
+        else:
+            cand_quote = ""
+            cand_start = cand_end = cand_after = start
+        if cand_quote and (
+            not is_cookie or _is_complete_quoted_cookie(text, cand_end, cand_after, text[cand_start:cand_end])
+        ):
+            val_quote, val_start, val_end, after = cand_quote, cand_start, cand_end, cand_after
+        elif quote and not (is_cookie and sep_is_quoted):
             val_quote, val_start = "", start
             val_end, after = _scan_quoted_any(text, val_start, quote)
+            used_outer_quote = True
         else:
             val_quote, val_start = "", start
             val_end = after = _scan_until(text, val_start, frozenset("\n"))
@@ -527,7 +578,10 @@ def _redact_headers(text: str, *, single_line: bool) -> str:
                 continue
         val = text[val_start:val_end]
         wrap_unquoted = (
-            single_line and not val_quote and not quote and _ends_before_newline_content(text, val_end, last_non_ws)
+            single_line
+            and not val_quote
+            and not used_outer_quote
+            and _ends_before_newline_content(text, val_end, last_non_ws)
         )
         if _is_placeholder(val):
             if wrap_unquoted:
@@ -542,7 +596,7 @@ def _redact_headers(text: str, *, single_line: bool) -> str:
                 repl = f'"{REDACTED}"' if wrap_unquoted else REDACTED
         else:
             repl = f'"{REDACTED}"' if wrap_unquoted else REDACTED
-        close_q = val_quote or quote
+        close_q = val_quote or (quote if used_outer_quote else "")
         closing = close_q if (single_line and close_q and val_end == after) else text[val_end:after]
         out.append(text[pos:start] + val_quote + repl + closing)
         pos = after

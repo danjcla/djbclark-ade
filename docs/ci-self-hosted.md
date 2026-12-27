@@ -1,7 +1,45 @@
 # Staged private GitHub Actions runner setup
 
-The 2026-12-26 rollout moves private Linux x64 CI to self-hosted capacity on
-`vps-hub` and `bigmac`. Blacksmith is the immediate bridge and ongoing overflow.
+The 2026-12-27 private Linux x64 policy starts with live, no-card Groundbox
+(3,000 free 2-vCPU minutes/month, half-rate Flex), then live Ubicloud
+(standard 2 vCPU at $0.00125/min), then live Blacksmith (3,000). Ubicloud has
+30 GB free cache per repo, transparent cache enabled and SSH debugging.
+Its $2.50 monthly credit is applied at invoicing and is shared with VMs,
+Managed Postgres, Kubernetes and AI inference. Verify the first invoice with
+usage before treating Ubicloud as free. At the standard rate the credit can
+cover 2,000 minutes, with 1,250 retained as the advertised planning floor.
+
+Reserve ephemeral `vps-hub` and eligible `bigmac` slots for overflow and
+trusted internal jobs. Block when free capacity and owned slots run out.
+Ubicloud's required card is the only approved payment method exception, with
+a $5/year card limit and a $5 console cutoff that checks every five minutes.
+WarpBuild is an emergency or macOS opt-in under $2/job and $10/month caps.
+Public repos stay on free GitHub-hosted CI
+with [fork-CI offload](fork-ci-offload.md) and opt-in fallback for hosted failures.
+
+Set both `groundbox-for-organizations` and `ubicloud-managed-runners` to
+**Only select repositories** and select private repos only. Keep all fork
+PRs on GitHub-hosted, and keep jobs with `secrets.*`, `environment:`, write
+permissions, releases or merge gates on GitHub-hosted or trusted owned runners.
+All third-party runners have the same exclusions.
+
+```yaml
+runs-on: ${{ vars.CI_RUNNER || 'groundbox-2vcpu-ubuntu-2404' }}
+permissions:
+  contents: read
+```
+
+Use `groundbox-flex-2vcpu` for jobs that can wait. Leave
+account-wide **Groundbox first** interception off. The least-privilege app
+has Actions/Contents/Metadata read and organization runner write access
+with no secret access. Keep **Variables: read/write**, **Every feature** and
+Groundbox automatic switching disabled for these repos. `CI_RUNNER` holds a
+full label. Groundbox's `groundbox` and `github` mode values would stall
+jobs with this expression. The switcher's hosted fallback can also fail
+under the $0 Actions budget. Use manual or ADE `CI_RUNNER` updates.
+See the [capacity runbook](ci-runners.md#private-linux-capacity-and-fallback)
+for the router, credit checks and exclusions.
+
 These templates are for an operator-approved pilot. Apply them only after
 reviewing the current plan, capacity, network rules and registration mechanism.
 
@@ -43,7 +81,7 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
     runs-on:
       group: frdminc-self-hosted
-      labels: [self-hosted, linux, x64, vps-hub]
+      labels: [self-hosted, linux, x64, ade-linux-x64, vps-hub]
     timeout-minutes: 30
     steps:
       # Replace the placeholder with the reviewed upstream checkout commit SHA.
@@ -185,7 +223,9 @@ the nftables rules alongside Podman and Tailscale.
 
 An operator-controlled registration controller generates one fresh JIT config
 per slot using the org `generate-jitconfig` endpoint with the group ID,
-unique name, labels `self-hosted,linux,x64,vps-hub`, and work folder `_work`.
+unique name, labels `self-hosted,linux,x64,ade-linux-x64,vps-hub`, and work
+folder `_work`. Register `ade-linux-x64` only on owned Linux x64 overflow
+slots. Keep it off ARM64 `bigmac` runners.
 Supply the encoded value as a newline-terminated root-only file at the
 `LoadCredential` path. Keep registration credentials on the controller.
 Remove the input file after systemd copies it. Replenish only the two named
@@ -307,8 +347,7 @@ Tart's `bridge100`.
 Keep CI off the shared Kiri daemon on `bigmac`. Host loopback relay is a
 daemon-start setting, and restarting it mid-session can interrupt peers.
 Keep permanent macOS runners deferred. If a private macOS job appears,
-coordinate Blacksmith with Skydive, use WarpBuild, or admit an on-demand Tart
-guest.
+admit an on-demand Tart guest or opt in to capped WarpBuild for an eligible job.
 
 ## Personal private repositories
 
@@ -322,27 +361,24 @@ trusted-event and fork restrictions apply.
 
 ## Enforcement and cutover
 
-1. **Bridge now.** Coordinate with Skydive to enable Blacksmith only for the
-   four selected private repos, verify `blacksmith-2vcpu-ubuntu-2404`, and
-   change workflows in those repos through separate reviewed PRs. Verify
-   the first completed run in every repository. Keep the prior workflow
-   revisions for rollback to an approved private runner.
-2. **Pilot self-hosted.** Verify approval and visibility settings and a
+1. **Pilot cloud capacity.** Verify app scope, eligible workflow permissions,
+   runner labels and free balances. Confirm Groundbox runs on the selected
+   private repos. Use Ubicloud standard labels only and verify the invoice credit.
+   Coordinate Blacksmith availability with Skydive.
+2. **Pilot owned overflow.** Verify approval and visibility settings and a
    representative workflow per host. Confirm ephemeral teardown, log
    retention, runner labels, resource limits and Gradle cache telemetry.
-   Move `techno-euphora` first once checks pass. Use path filters and workflow
-   concurrency with `cancel-in-progress: true` to trim redundant runs.
-   Preserve required-check behavior when adding filters (use an always-running
-   check or aggregator if needed). The Dec 20–26 sample was 1,092 jobs,
-   759 billed minutes and 116 actual minutes, about 6,500 billed minutes/mo
-   at that pace. Cut over before consuming Blacksmith's 3,000 free minutes.
+   Use path filters and workflow concurrency with `cancel-in-progress: true`
+   to trim redundant runs. Preserve required-check behavior when adding
+   filters with an always-running check or aggregator if needed.
 3. **Enforce.** Provision Python with PyYAML through the approved CI
    environment, then require a review check running
    `bin/ade-ci-label-lint --private /path/to/private-checkout` for changes to
    workflow YAML. Use explicit workflow files for narrow reviews. The lint
    rejects GitHub-hosted Ubuntu, macOS and Windows label families, including
    `ubuntu-slim`, ARM and larger variants. It checks nested label lists and
-   direct dotted or quoted-index matrix paths in literal axes and includes. Review
+   direct dotted or quoted-index matrix paths in literal axes and includes,
+   plus literal defaults in `${{ vars.CI_RUNNER || '…' }}`. Review
    computed expressions, excluded matrix combinations, reusable workflow
    callers/callees and the actual GitHub runner-group settings separately.
    A same-line `# ade-ci-label-lint: allow-hosted <reason>` on a runner value
@@ -356,7 +392,6 @@ trusted-event and fork restrictions apply.
 5. **Jan 1 review.** Recheck the GitHub allowance reset and actual
    provider usage with Skydive. Keep GitHub's metered cap at $0, review the
    75/90/100% alerts and verify they track the usable allowance. Compare
-   Blacksmith consumption against its recurring allowance and move overflow
-   back to owned capacity where possible. If either host fails its canary,
-   pause its slots and return affected jobs to the approved bridge within
-   budget.
+   each cloud provider's consumption against its free allowance. When a host
+   fails its canary, pause its slots and use the next eligible free option or
+   block.
