@@ -349,11 +349,25 @@ def test_sanitize_diagnostic_integration_and_idempotency():
         assert CT.sanitize_diagnostic(cleaned, single_line=True) == cleaned
 
 
-def test_isolated_symlink_and_idempotent_sys_path(tmp_path: Path):
+def test_isolated_symlink_and_idempotent_sys_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     before_count = sys.path.count(CT._LIB_DIR)
-    assert before_count == 1
-    _load_module("cite_transcript_reload_check")
-    assert sys.path.count(CT._LIB_DIR) == 1
+    assert before_count >= 1
+    try:
+        _load_module("cite_transcript_reload_check")
+        assert sys.path.count(CT._LIB_DIR) == before_count
+    finally:
+        sys.modules.pop("cite_transcript_reload_check", None)
+
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if p != CT._LIB_DIR])
+    assert sys.path.count(CT._LIB_DIR) == 0
+    try:
+        _load_module("cite_transcript_isolated_check_1")
+        assert sys.path.count(CT._LIB_DIR) == 1
+        _load_module("cite_transcript_isolated_check_2")
+        assert sys.path.count(CT._LIB_DIR) == 1
+    finally:
+        sys.modules.pop("cite_transcript_isolated_check_1", None)
+        sys.modules.pop("cite_transcript_isolated_check_2", None)
 
     link_path = tmp_path / "cite_link.py"
     link_path.symlink_to(SCRIPT_PATH)
