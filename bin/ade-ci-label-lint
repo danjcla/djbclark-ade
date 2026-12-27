@@ -30,6 +30,8 @@ NPM_TOKEN_SECRET = re.compile(
     re.I,
 )
 GITHUB_PACKAGES_HOST = "npm.pkg.github.com"
+NPMJS_HOST = "registry.npmjs.org"
+SETUP_NODE_ACTION = re.compile(r"^actions/setup-node@", re.I)
 ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 REDIR_TOKEN = re.compile(r"^(?:\d*(?:>>?|<<?|<&|>&|<>|&>>?))")
 SHELL_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "!"})
@@ -50,6 +52,9 @@ GLOBAL_VALUE_FLAGS = frozenset({
     "--cache",
     "--loglevel",
     "--cwd",
+    "--tag",
+    "--access",
+    "--otp",
 })
 MAX_DEPTH = 64
 MAX_NODES = 20_000
@@ -188,12 +193,25 @@ def _check_secret_mapping(mapping, job_name, lines, path):
             }
 
 
-def _registry_host(value):
+def _classify_registry(value):
     text = value.strip().strip("'\"")
-    if not text:
-        return ""
+    if not text or "${{" in text or "$" in text or any(ch.isspace() for ch in text):
+        return "unresolved"
     parsed = urlparse(text if "://" in text else f"https://{text}")
-    return (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not host
+        or "." not in host
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return "unresolved"
+    if host == NPMJS_HOST or host.endswith("." + NPMJS_HOST):
+        return "npmjs"
+    return "other"
 
 
 def _env_registry_value(mapping):
@@ -204,82 +222,114 @@ def _env_registry_value(mapping):
     return found
 
 
-def _logical_shell_lines(text):
-    buf = ""
-    for raw in text.splitlines():
-        if not buf and raw.lstrip().startswith("#"):
-            yield raw
+def _parse_npmrc(path):
+    default_reg = None
+    scoped = {}
+    if not path.is_file() or path.is_symlink():
+        return default_reg, scoped
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return default_reg, scoped
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
             continue
-        rtrimmed = raw.rstrip(" \t")
-        trailing_bs = len(rtrimmed) - len(rtrimmed.rstrip("\\"))
-        if trailing_bs % 2 == 1:
-            buf += rtrimmed[:-1] + " "
-        else:
-            yield buf + raw
-            buf = ""
-    if buf:
-        yield buf
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if key == "registry":
+            default_reg = val
+        elif key.startswith("@") and key.endswith(":registry"):
+            scoped[key.split(":", 1)[0]] = val
+    return default_reg, scoped
 
 
-def _consume_cmd_subst(line, start):
-    """Consume $(...) starting at '$' and return (text, next_index)."""
-    i = start + 2
-    n = len(line)
-    depth = 1
-    out = ["$("]
-    while i < n and depth > 0:
-        ch = line[i]
-        if ch == "\\":
-            if i + 1 < n:
-                out.append(ch + line[i + 1])
-                i += 2
-            else:
-                out.append(ch)
-                i += 1
-        elif ch == "'":
-            out.append(ch)
-            i += 1
-            while i < n and line[i] != "'":
-                out.append(line[i])
-                i += 1
-            if i < n:
-                out.append("'")
-                i += 1
-        elif ch == '"':
-            out.append(ch)
-            i += 1
-            while i < n and line[i] != '"':
-                if line[i] == "\\" and i + 1 < n:
-                    out.append(line[i : i + 2])
-                    i += 2
-                else:
-                    out.append(line[i])
-                    i += 1
-            if i < n:
-                out.append('"')
-                i += 1
-        elif ch == "(":
-            depth += 1
-            out.append(ch)
-            i += 1
-        elif ch == ")":
-            depth -= 1
-            out.append(ch)
-            i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out), i
+def _repo_npm_config(workflow_path, prefix_dir=None):
+    info = {
+        "manifest_known": False,
+        "package_scope": None,
+        "publish_config_reg": None,
+        "publish_config_scoped": {},
+        "npmrc_default_reg": None,
+        "npmrc_scoped": {},
+    }
+    if workflow_path is None:
+        return info
+    wf = Path(workflow_path)
+    if wf.parent.name != "workflows" or wf.parent.parent.name != ".github":
+        return info
+    repo_root = wf.parent.parent.parent.resolve()
+    if prefix_dir is None:
+        pkg_dir = repo_root
+    else:
+        pstr = prefix_dir.strip()
+        if not pstr or "${{" in pstr or "$" in pstr or Path(pstr).is_absolute():
+            return info
+        candidate = (repo_root / pstr)
+        cur = repo_root
+        for part in Path(pstr).parts:
+            if part == "..":
+                return info
+            cur = cur / part
+            if cur.is_symlink():
+                return info
+        if not candidate.resolve().is_relative_to(repo_root):
+            return info
+        pkg_dir = candidate.resolve()
+
+    default_reg, scoped = _parse_npmrc(repo_root / ".npmrc")
+    if pkg_dir != repo_root:
+        sub_default, sub_scoped = _parse_npmrc(pkg_dir / ".npmrc")
+        if sub_default is not None:
+            default_reg = sub_default
+        scoped.update(sub_scoped)
+    info["npmrc_default_reg"] = default_reg
+    info["npmrc_scoped"] = scoped
+
+    pkg_json = pkg_dir / "package.json"
+    if pkg_json.is_file() and not pkg_json.is_symlink():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return info
+        if isinstance(data, dict):
+            info["manifest_known"] = True
+            name = data.get("name")
+            if isinstance(name, str) and name.startswith("@") and "/" in name:
+                info["package_scope"] = name.split("/", 1)[0].lower()
+            pub_cfg = data.get("publishConfig")
+            if isinstance(pub_cfg, dict):
+                reg = pub_cfg.get("registry")
+                if isinstance(reg, str):
+                    info["publish_config_reg"] = reg
+                for k, v in pub_cfg.items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        kl = k.strip().lower()
+                        if kl.startswith("@") and kl.endswith(":registry"):
+                            info["publish_config_scoped"][kl.split(":", 1)[0]] = v
+    return info
 
 
-def _parse_shell_commands(line):
-    """Split a single logical shell line into (tokens, inline_waived) simple commands."""
+def _scan_shell_script(text):
+    """Single-pass shell scanner preserving quotes/comments/continuations/heredocs per command."""
     commands = []
     tokens = []
     cur = []
     has_tok = False
+    cmd_lines = {}
+    pending_heredocs = []
+    line_idx = 0
     i = 0
-    n = len(line)
+    n = len(text)
+
+    def record(seg, lno=None):
+        if not seg:
+            return
+        key = line_idx if lno is None else lno
+        cmd_lines.setdefault(key, []).append(seg)
 
     def flush_tok():
         nonlocal has_tok
@@ -290,100 +340,339 @@ def _parse_shell_commands(line):
 
     def flush_cmd(waived=False):
         flush_tok()
-        if tokens:
-            commands.append((list(tokens), waived))
+        if tokens or cmd_lines:
+            hits = []
+            for lno, parts in sorted(cmd_lines.items()):
+                joined = "".join(parts)
+                for match in NPM_TOKEN_SECRET.finditer(joined):
+                    hits.append((lno, match.group(0)))
+            commands.append({"tokens": list(tokens), "waived": waived, "secret_hits": hits})
             tokens.clear()
+            cmd_lines.clear()
+        return commands[-1]["secret_hits"] if commands else None
+
+    def consume_heredocs():
+        nonlocal i, line_idx
+        while pending_heredocs and i < n:
+            delim, strip_tabs, target_hits = pending_heredocs.pop(0)
+            while i < n:
+                nl = text.find("\n", i)
+                if nl == -1:
+                    raw_line = text[i:]
+                    next_i = n
+                else:
+                    raw_line = text[i:nl].removesuffix("\r")
+                    next_i = nl + 1
+                cmp_line = raw_line.lstrip("\t") if strip_tabs else raw_line
+                cur_lno = line_idx
+                i = next_i
+                if nl != -1:
+                    line_idx += 1
+                if cmp_line == delim:
+                    break
+                if target_hits is not None:
+                    for match in NPM_TOKEN_SECRET.finditer(raw_line):
+                        target_hits.append((cur_lno, match.group(0)))
+
+    def consume_cmd_subst():
+        nonlocal i, line_idx
+        i += 2
+        depth = 1
+        cur.append("$(")
+        record("$(")
+        while i < n and depth > 0:
+            ch = text[i]
+            if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+                i += 2
+                line_idx += 1
+            elif ch == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+                i += 3
+                line_idx += 1
+            elif ch == "\\":
+                seg = text[i : i + 2]
+                cur.append(seg)
+                record(seg)
+                i += len(seg)
+            elif ch == "'":
+                cur.append(ch)
+                record(ch)
+                i += 1
+                while i < n and text[i] != "'":
+                    c = text[i]
+                    cur.append(c)
+                    if c == "\n":
+                        line_idx += 1
+                    else:
+                        record(c)
+                    i += 1
+                if i < n:
+                    cur.append("'")
+                    record("'")
+                    i += 1
+            elif ch == '"':
+                cur.append(ch)
+                record(ch)
+                i += 1
+                while i < n and text[i] != '"':
+                    if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
+                        i += 2
+                        line_idx += 1
+                    elif text[i] == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+                        i += 3
+                        line_idx += 1
+                    elif text[i] == "\\" and i + 1 < n:
+                        seg = text[i : i + 2]
+                        cur.append(seg)
+                        record(seg)
+                        i += 2
+                    elif text[i] == "\n":
+                        cur.append("\n")
+                        i += 1
+                        line_idx += 1
+                    else:
+                        cur.append(text[i])
+                        record(text[i])
+                        i += 1
+                if i < n:
+                    cur.append('"')
+                    record('"')
+                    i += 1
+            elif ch == "(":
+                depth += 1
+                cur.append(ch)
+                record(ch)
+                i += 1
+            elif ch == ")":
+                depth -= 1
+                cur.append(ch)
+                record(ch)
+                i += 1
+            elif ch == "\n":
+                cur.append("\n")
+                i += 1
+                line_idx += 1
+            else:
+                cur.append(ch)
+                record(ch)
+                i += 1
+
+    def parse_heredoc_delim():
+        nonlocal i
+        strip_tabs = False
+        if i < n and text[i] == "-":
+            strip_tabs = True
+            i += 1
+        while i < n and text[i] in (" ", "\t"):
+            i += 1
+        delim = []
+        while i < n and text[i] not in (" ", "\t", "\r", "\n", ";", "|", "&", ")", "("):
+            ch = text[i]
+            if ch == "'":
+                i += 1
+                while i < n and text[i] != "'":
+                    delim.append(text[i])
+                    i += 1
+                if i < n:
+                    i += 1
+            elif ch == '"':
+                i += 1
+                while i < n and text[i] != '"':
+                    if text[i] == "\\" and i + 1 < n:
+                        delim.append(text[i + 1])
+                        i += 2
+                    else:
+                        delim.append(text[i])
+                        i += 1
+                if i < n:
+                    i += 1
+            elif ch == "\\" and i + 1 < n:
+                delim.append(text[i + 1])
+                i += 2
+            else:
+                delim.append(ch)
+                i += 1
+        return "".join(delim), strip_tabs
+
+    def bind_heredocs_to(target_hits):
+        for idx, (delim, strip_tabs, existing) in enumerate(pending_heredocs):
+            if existing is None:
+                pending_heredocs[idx] = (delim, strip_tabs, target_hits)
 
     while i < n:
-        ch = line[i]
-        if ch == "$" and i + 1 < n and line[i + 1] == "'":
-            has_tok = True
+        ch = text[i]
+        if ch == "\r":
+            i += 1
+            continue
+        if ch == "\n":
+            hits = flush_cmd()
+            bind_heredocs_to(hits)
+            i += 1
+            line_idx += 1
+            if pending_heredocs:
+                consume_heredocs()
+            continue
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+            flush_tok()
             i += 2
-            while i < n and line[i] != "'":
-                if line[i] == "\\" and i + 1 < n:
-                    nxt = line[i + 1]
+            line_idx += 1
+            continue
+        if ch == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+            flush_tok()
+            i += 3
+            line_idx += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            has_tok = True
+            record("$'")
+            i += 2
+            while i < n and text[i] != "'":
+                if text[i] == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    record(text[i : i + 2])
                     cur.append("\n" if nxt == "n" else nxt)
+                    if nxt == "\n":
+                        line_idx += 1
                     i += 2
+                elif text[i] == "\n":
+                    cur.append("\n")
+                    i += 1
+                    line_idx += 1
                 else:
-                    cur.append(line[i])
+                    cur.append(text[i])
+                    record(text[i])
                     i += 1
             if i < n:
+                record("'")
                 i += 1
             continue
-        if ch == "$" and i + 1 < n and line[i + 1] == "(":
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
             has_tok = True
-            chunk, i = _consume_cmd_subst(line, i)
-            cur.append(chunk)
+            consume_cmd_subst()
             continue
         if ch == "'":
             has_tok = True
+            record("'")
             i += 1
-            while i < n and line[i] != "'":
-                cur.append(line[i])
+            while i < n and text[i] != "'":
+                c = text[i]
+                cur.append(c)
+                if c == "\n":
+                    line_idx += 1
+                else:
+                    record(c)
                 i += 1
             if i < n:
+                record("'")
                 i += 1
             continue
         if ch == '"':
             has_tok = True
+            record('"')
             i += 1
-            while i < n and line[i] != '"':
-                if line[i] == "\\" and i + 1 < n and line[i + 1] in ('"', "\\", "$", "`"):
-                    cur.append(line[i + 1])
+            while i < n and text[i] != '"':
+                if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
                     i += 2
-                elif line[i] == "$" and i + 1 < n and line[i + 1] == "(":
-                    chunk, i = _consume_cmd_subst(line, i)
-                    cur.append(chunk)
+                    line_idx += 1
+                elif text[i] == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+                    i += 3
+                    line_idx += 1
+                elif text[i] == "\\" and i + 1 < n and text[i + 1] in ('"', "\\", "$", "`"):
+                    record(text[i : i + 2])
+                    cur.append(text[i + 1])
+                    i += 2
+                elif text[i] == "$" and i + 1 < n and text[i + 1] == "(":
+                    consume_cmd_subst()
+                elif text[i] == "\n":
+                    cur.append("\n")
+                    i += 1
+                    line_idx += 1
                 else:
-                    cur.append(line[i])
+                    cur.append(text[i])
+                    record(text[i])
                     i += 1
             if i < n:
+                record('"')
                 i += 1
             continue
         if ch == "\\":
             has_tok = True
             if i + 1 < n:
-                cur.append(line[i + 1])
+                record(text[i : i + 2])
+                cur.append(text[i + 1])
                 i += 2
             else:
                 i += 1
             continue
         if ch == "#" and not has_tok:
-            waived = bool(NPM_TOKEN_WAIVER.search(" " + line[i:]))
-            flush_cmd(waived=waived)
-            return commands
-        if ch in (" ", "\t", "\r"):
+            nl = text.find("\n", i)
+            if nl == -1:
+                comment_text = text[i:]
+                next_i = n
+            else:
+                comment_text = text[i:nl].removesuffix("\r")
+                next_i = nl + 1
+            waived = bool(NPM_TOKEN_WAIVER.search(" " + comment_text))
+            hits = flush_cmd(waived=waived if tokens else False)
+            bind_heredocs_to(hits)
+            i = next_i
+            if nl != -1:
+                line_idx += 1
+                if pending_heredocs:
+                    consume_heredocs()
+            continue
+        if ch in (" ", "\t"):
             flush_tok()
+            record(ch)
             i += 1
             continue
-        if line[i : i + 3] == "&>>":
+        if text[i : i + 3] == "<<<":
             has_tok = True
-            cur.append("&>>")
+            cur.append("<<<")
+            record("<<<")
             i += 3
             continue
-        if line[i : i + 2] in (">&", "<&", "&>"):
+        if text[i : i + 2] == "<<":
+            flush_tok()
+            i += 2
+            delim, strip_tabs = parse_heredoc_delim()
+            if delim:
+                pending_heredocs.append((delim, strip_tabs, None))
+            continue
+        if text[i : i + 3] == "&>>":
             has_tok = True
-            cur.append(line[i : i + 2])
+            cur.append("&>>")
+            record("&>>")
+            i += 3
+            continue
+        if text[i : i + 2] in (">&", "<&", "&>"):
+            seg = text[i : i + 2]
+            has_tok = True
+            cur.append(seg)
+            record(seg)
             i += 2
             continue
-        if line[i : i + 2] in ("&&", "||", "|&"):
-            flush_cmd()
+        if text[i : i + 2] in ("&&", "||", "|&"):
+            hits = flush_cmd()
+            bind_heredocs_to(hits)
             i += 2
             continue
         if ch in (";", "|", "&", "(", ")"):
-            flush_cmd()
+            hits = flush_cmd()
+            bind_heredocs_to(hits)
             i += 1
             continue
         has_tok = True
         cur.append(ch)
+        record(ch)
         i += 1
 
-    flush_cmd()
+    hits = flush_cmd()
+    bind_heredocs_to(hits)
     return commands
 
 
 def _parse_publish_command(tokens):
-    """Return {'flag_registry': ..., 'inline_registry': ...} for a real publish command, else None."""
+    """Return registry/path info for a real publish command, else None."""
     cleaned = [tok for tok in tokens if not REDIR_TOKEN.match(tok)]
     idx = 0
     inline_registry = None
@@ -436,6 +725,8 @@ def _parse_publish_command(tokens):
     after_dd = False
     dry_run = False
     flag_registry = None
+    prefix_dir = None
+    has_workspace = False
     for j, arg in enumerate(args):
         if skip_next:
             skip_next = False
@@ -446,23 +737,46 @@ def _parse_publish_command(tokens):
         if arg == "--":
             after_dd = True
             continue
-        if arg == "--dry-run":
-            dry_run = True
+        low = arg.lower()
+        if low == "--dry-run":
+            if j + 1 < len(args) and args[j + 1].lower() in ("true", "false"):
+                dry_run = args[j + 1].lower() == "true"
+                skip_next = True
+            else:
+                dry_run = True
             continue
-        if arg == "--no-dry-run":
-            dry_run = False
+        if low == "--no-dry-run":
+            if j + 1 < len(args) and args[j + 1].lower() in ("true", "false"):
+                dry_run = args[j + 1].lower() == "false"
+                skip_next = True
+            else:
+                dry_run = False
             continue
-        if arg.lower().startswith("--dry-run="):
+        if low.startswith("--dry-run="):
+            # Matches npm/nopt semantics: --dry-run=false disables, other values (e.g. =0) enable.
             val = arg.split("=", 1)[1].strip().lower()
-            dry_run = val in ("true", "1", "yes", "")
+            dry_run = val != "false"
             continue
-        if arg.lower() == "--registry":
+        if low == "--registry":
             if j + 1 < len(args):
                 flag_registry = args[j + 1]
                 skip_next = True
             continue
-        if arg.lower().startswith("--registry="):
+        if low.startswith("--registry="):
             flag_registry = arg.split("=", 1)[1]
+            continue
+        if low in ("--prefix", "-c", "--dir", "--cwd"):
+            if j + 1 < len(args):
+                prefix_dir = args[j + 1]
+                skip_next = True
+            continue
+        if low.startswith("--prefix=") or low.startswith("--dir=") or low.startswith("--cwd="):
+            prefix_dir = arg.split("=", 1)[1]
+            continue
+        if low in ("--workspace", "-w") or low.startswith("--workspace="):
+            has_workspace = True
+            if "=" not in low and j + 1 < len(args) and not args[j + 1].startswith("-"):
+                skip_next = True
             continue
         if arg.startswith("-"):
             if "=" not in arg and arg in GLOBAL_VALUE_FLAGS and j + 1 < len(args) and not args[j + 1].startswith("-"):
@@ -479,7 +793,12 @@ def _parse_publish_command(tokens):
         return None
     if dry_run:
         return None
-    return {"flag_registry": flag_registry, "inline_registry": inline_registry}
+    return {
+        "flag_registry": flag_registry,
+        "inline_registry": inline_registry,
+        "prefix_dir": prefix_dir,
+        "has_workspace": has_workspace,
+    }
 
 
 def _check_run_secrets(step, job_name, lines, path):
@@ -489,66 +808,101 @@ def _check_run_secrets(step, job_name, lines, path):
     if waived(run_key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(run_node, lines, pattern=NPM_TOKEN_WAIVER):
         return
     base_line = run_node.start_mark.line + (2 if run_node.style in ("|", ">") else 1)
-    for idx, raw_line in enumerate(run_node.value.splitlines()):
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
+    for cmd in _scan_shell_script(run_node.value):
+        if cmd["waived"]:
             continue
-        if NPM_TOKEN_WAIVER.search(raw_line):
-            continue
-        line_no = min(base_line + idx, len(lines)) if lines else base_line + idx
-        for match in NPM_TOKEN_SECRET.finditer(raw_line):
+        for line_idx, label in cmd["secret_hits"]:
+            line_no = min(base_line + line_idx, len(lines)) if lines else base_line + line_idx
             yield {
                 "path": str(path),
                 "line": line_no,
                 "job": job_name,
-                "label": match.group(0),
+                "label": label,
                 "rule": "npm-token-secret",
             }
 
 
-def _job_has_npmjs_publish(job, lines, workflow_env=None):
-    gh_pkg = False
+def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None):
+    setup_default_reg = None
+    setup_scoped = {}
     wf_reg = _env_registry_value(workflow_env)
     job_reg = _env_registry_value(field(job, "env"))
+    cfg_cache = {}
+
+    def get_repo_cfg(prefix_dir):
+        if prefix_dir not in cfg_cache:
+            cfg_cache[prefix_dir] = _repo_npm_config(workflow_path, prefix_dir=prefix_dir)
+        return cfg_cache[prefix_dir]
+
     for step in items(field(job, "steps")):
-        with_map = field(step, "with")
-        reg_val = field(with_map, "registry-url")
-        if reg_val is not None and reg_val.id == "scalar":
-            gh_pkg = _registry_host(reg_val.value) == GITHUB_PACKAGES_HOST
+        uses_val = field(step, "uses")
+        if uses_val is not None and uses_val.id == "scalar" and SETUP_NODE_ACTION.match(uses_val.value.strip()):
+            with_map = field(step, "with")
+            reg_val = field(with_map, "registry-url")
+            if reg_val is not None and reg_val.id == "scalar":
+                scope_val = field(with_map, "scope")
+                scope_key = None
+                if scope_val is not None and scope_val.id == "scalar" and scope_val.value.strip():
+                    sk = scope_val.value.strip().lower()
+                    scope_key = sk if sk.startswith("@") else f"@{sk}"
+                step_has_if = field(step, "if") is not None
+                reg_class = _classify_registry(reg_val.value)
+                # Conditional setup-node steps may be skipped at runtime, so never grant a new
+                # third-party registry exemption from them; only apply fail-closed overrides.
+                if not step_has_if or reg_class in ("npmjs", "unresolved"):
+                    if scope_key is not None:
+                        setup_scoped[scope_key] = reg_val.value
+                    else:
+                        setup_default_reg = reg_val.value
         step_reg = _env_registry_value(field(step, "env"))
         run_key, run_node = pair(step, "run")
         if run_node is None or run_node.id != "scalar":
             continue
         if waived(run_key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(run_node, lines, pattern=NPM_TOKEN_WAIVER):
             continue
-        for cmd_line in _logical_shell_lines(run_node.value):
-            for tokens, cmd_waived in _parse_shell_commands(cmd_line):
-                if cmd_waived:
-                    continue
-                parsed = _parse_publish_command(tokens)
-                if parsed is None:
-                    continue
-                override = next(
-                    (
-                        val
-                        for val in (
-                            parsed["flag_registry"],
-                            parsed["inline_registry"],
-                            step_reg,
-                            job_reg,
-                            wf_reg,
-                        )
-                        if val is not None
-                    ),
-                    None,
-                )
-                if override is not None:
-                    if _registry_host(override) == GITHUB_PACKAGES_HOST:
-                        continue
-                    return True
-                if gh_pkg:
+        for cmd in _scan_shell_script(run_node.value):
+            if cmd["waived"]:
+                continue
+            parsed = _parse_publish_command(cmd["tokens"])
+            if parsed is None:
+                continue
+            repo_cfg = get_repo_cfg(parsed["prefix_dir"])
+            pkg_scope = None if parsed["has_workspace"] else repo_cfg["package_scope"]
+            manifest_pub_reg = None
+            if not parsed["has_workspace"] and repo_cfg["manifest_known"]:
+                if pkg_scope and pkg_scope in repo_cfg["publish_config_scoped"]:
+                    manifest_pub_reg = repo_cfg["publish_config_scoped"][pkg_scope]
+                elif repo_cfg["publish_config_reg"] is not None:
+                    manifest_pub_reg = repo_cfg["publish_config_reg"]
+            scoped_reg = None
+            if pkg_scope:
+                if pkg_scope in setup_scoped:
+                    scoped_reg = setup_scoped[pkg_scope]
+                elif pkg_scope in repo_cfg["npmrc_scoped"]:
+                    scoped_reg = repo_cfg["npmrc_scoped"][pkg_scope]
+            effective = next(
+                (
+                    val
+                    for val in (
+                        parsed["flag_registry"],
+                        manifest_pub_reg,
+                        scoped_reg,
+                        parsed["inline_registry"],
+                        step_reg,
+                        job_reg,
+                        wf_reg,
+                        setup_default_reg,
+                        repo_cfg["npmrc_default_reg"],
+                    )
+                    if val is not None
+                ),
+                None,
+            )
+            if effective is not None:
+                if _classify_registry(effective) == "other":
                     continue
                 return True
+            return True
     return False
 
 
@@ -572,7 +926,9 @@ def lint(path, yaml, *, check_hosted=True, check_npm=True):
                 yield from _check_secret_mapping(field(step, "env"), job_key.value, lines, path)
                 yield from _check_secret_mapping(field(step, "with"), job_key.value, lines, path)
                 yield from _check_run_secrets(step, job_key.value, lines, path)
-        needs_npm_host = check_npm and _job_has_npmjs_publish(job, lines, workflow_env=workflow_env)
+        needs_npm_host = check_npm and _job_has_npmjs_publish(
+            job, lines, workflow_env=workflow_env, workflow_path=path
+        )
         if not check_hosted and not needs_npm_host:
             continue
         matrix = field(field(job, "strategy"), "matrix")
@@ -581,8 +937,21 @@ def lint(path, yaml, *, check_hosted=True, check_npm=True):
                 continue
             hosted_waived = waived(key, lines, key=True) or waived(value, lines)
             npm_waived = waived(key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(value, lines, pattern=NPM_TOKEN_WAIVER)
+            group_key, group_val = pair(value, "group") if value.id == "mapping" else (None, None)
+            group_npm_waived = npm_waived or bool(group_key and waived(group_key, lines, key=True, pattern=NPM_TOKEN_WAIVER)) or bool(group_val and waived(group_val, lines, pattern=NPM_TOKEN_WAIVER))
             labels_key, labels = pair(value, "labels") if value.id == "mapping" else (None, value)
+            group_name = None
+            if group_val is not None:
+                group_name = group_val.value.strip() if group_val.id == "scalar" else "<mapping>"
             if labels is None:
+                if needs_npm_host and group_val is not None and not group_npm_waived:
+                    yield {
+                        "path": str(path),
+                        "line": group_val.start_mark.line + 1,
+                        "job": job_key.value,
+                        "label": f"group:{group_name}",
+                        "rule": "npm-publish-non-hosted",
+                    }
                 continue
             hosted_waived = hosted_waived or bool(labels_key and waived(labels_key, lines, key=True)) or waived(labels, lines)
             npm_waived = npm_waived or bool(labels_key and waived(labels_key, lines, key=True, pattern=NPM_TOKEN_WAIVER)) or waived(labels, lines, pattern=NPM_TOKEN_WAIVER)
@@ -602,14 +971,23 @@ def lint(path, yaml, *, check_hosted=True, check_npm=True):
                             "job": job_key.value,
                             "label": label,
                         }
-                    if needs_npm_host and not is_hosted and not r_npm_waived and not waived(candidate, lines, pattern=NPM_TOKEN_WAIVER):
-                        yield {
-                            "path": str(path),
-                            "line": runner.start_mark.line + 1,
-                            "job": job_key.value,
-                            "label": label,
-                            "rule": "npm-publish-non-hosted",
-                        }
+                    if needs_npm_host and not r_npm_waived and not waived(candidate, lines, pattern=NPM_TOKEN_WAIVER):
+                        if not is_hosted:
+                            yield {
+                                "path": str(path),
+                                "line": runner.start_mark.line + 1,
+                                "job": job_key.value,
+                                "label": label,
+                                "rule": "npm-publish-non-hosted",
+                            }
+                        elif group_val is not None and not group_npm_waived:
+                            yield {
+                                "path": str(path),
+                                "line": runner.start_mark.line + 1,
+                                "job": job_key.value,
+                                "label": f"group:{group_name}:{label}",
+                                "rule": "npm-publish-non-hosted",
+                            }
 
 
 def reject_symlink(path):

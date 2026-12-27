@@ -575,8 +575,13 @@ def test_npm_token_quoted_index_secret_references(tmp_path):
 @pytest.mark.parametrize(("cmd", "expect_rc"), [
     ("npm publish --dry-run=true", 0),
     ("npm publish --dry-run=false", 1),
-    ("npm publish --dry-run=0", 1),
+    ("npm publish --dry-run false", 1),
+    ("npm --dry-run false publish", 1),
+    ("npm publish --dry-run true", 0),
+    ("npm publish --dry-run=0", 0),
     ("npm publish --dry-run --no-dry-run", 1),
+    ("npm publish --no-dry-run false", 0),
+    ("npm publish --no-dry-run true", 1),
     ("npm publish --no-dry-run --dry-run", 0),
 ])
 def test_npm_publish_dry_run_boolean_values(tmp_path, cmd, expect_rc):
@@ -732,3 +737,298 @@ def test_npm_publish_env_registry_precedence(tmp_path):
     ]:
         path = workflow(tmp_path, wf_body, f"{label}.yml")
         assert run(path).returncode == expect_rc, label
+
+
+def test_npm_publish_runner_group_routing(tmp_path):
+    group_only = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on:
+              group: frdminc-self-hosted
+            steps:
+              - run: npm publish --access public
+        """, "group-only.yml")
+    res = run("--json", group_only)
+    assert res.returncode == 1
+    assert [(v["job"], v["label"], v["rule"]) for v in json.loads(res.stdout)["violations"]] == [
+        ("publish", "group:frdminc-self-hosted", "npm-publish-non-hosted"),
+    ]
+
+    group_only_waived = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on:
+              group: frdminc-self-hosted # ade-ci-label-lint: allow-npm-token reviewed-group
+            steps:
+              - run: npm publish --access public
+        """, "group-only-waived.yml")
+    assert run(group_only_waived).returncode == 0
+
+    group_hosted_label = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on:
+              group: frdminc-self-hosted
+              labels: ubuntu-latest
+            steps:
+              - run: npm publish --access public
+        """, "group-hosted-label.yml")
+    res2 = run("--json", group_hosted_label)
+    assert res2.returncode == 1
+    assert [(v["job"], v["label"], v["rule"]) for v in json.loads(res2.stdout)["violations"]] == [
+        ("publish", "group:frdminc-self-hosted:ubuntu-latest", "npm-publish-non-hosted"),
+    ]
+
+    group_hosted_waived = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on:
+              group: frdminc-self-hosted # ade-ci-label-lint: allow-npm-token reviewed-group
+              labels: ubuntu-latest
+            steps:
+              - run: npm publish --access public
+        """, "group-hosted-waived.yml")
+    assert run(group_hosted_waived).returncode == 0
+
+
+def test_npm_publish_scoped_setup_node_and_registries(tmp_path):
+    unrelated_action = workflow(tmp_path / "u1", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - uses: custom/action@v1
+                with:
+                  registry-url: https://npm.pkg.github.com
+              - run: npm publish
+        """, "unrelated.yml")
+    assert run(unrelated_action).returncode == 1
+
+    conditional_setup = workflow(tmp_path / "u2", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - if: inputs.use_ghcr
+                uses: actions/setup-node@v6
+                with:
+                  registry-url: https://npm.pkg.github.com
+              - run: npm publish
+        """, "conditional.yml")
+    assert run(conditional_setup).returncode == 1
+
+    scoped_unscoped_pkg = workflow(tmp_path / "u3", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v6
+                with:
+                  registry-url: https://npm.pkg.github.com
+                  scope: '@myorg'
+              - run: npm publish
+        """, "scoped-unscoped.yml")
+    (tmp_path / "u3" / "package.json").write_text(json.dumps({"name": "unscoped-pkg"}), encoding="utf-8")
+    assert run(scoped_unscoped_pkg).returncode == 1
+
+    scoped_matching_pkg = workflow(tmp_path / "u4", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v6
+                with:
+                  registry-url: https://npm.pkg.github.com
+                  scope: '@myorg'
+              - run: npm publish
+        """, "scoped-match.yml")
+    (tmp_path / "u4" / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
+    assert run(scoped_matching_pkg).returncode == 0
+
+    third_party_reg = workflow(tmp_path / "u5", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish --registry https://packages.internal.example/npm/
+        """, "third-party.yml")
+    assert run(third_party_reg).returncode == 0
+
+    dynamic_reg = workflow(tmp_path / "u6", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish --registry ${{ vars.NPM_REGISTRY }}
+        """, "dynamic.yml")
+    assert run(dynamic_reg).returncode == 1
+
+    pubcfg_npmjs = workflow(tmp_path / "u7", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v6
+                with:
+                  registry-url: https://npm.pkg.github.com
+              - run: npm publish
+        """, "pubcfg-npmjs.yml")
+    (tmp_path / "u7" / "package.json").write_text(
+        json.dumps({"name": "@myorg/pkg", "publishConfig": {"registry": "https://registry.npmjs.org"}}),
+        encoding="utf-8",
+    )
+    assert run(pubcfg_npmjs).returncode == 1
+
+    pubcfg_other = workflow(tmp_path / "u8", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish
+        """, "pubcfg-other.yml")
+    (tmp_path / "u8" / "package.json").write_text(
+        json.dumps({"name": "@myorg/pkg", "publishConfig": {"registry": "https://npm.pkg.github.com"}}),
+        encoding="utf-8",
+    )
+    assert run(pubcfg_other).returncode == 0
+
+    npmrc_override = workflow(tmp_path / "u9", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v6
+                with:
+                  registry-url: https://npm.pkg.github.com
+              - run: npm publish
+        """, "npmrc-override.yml")
+    (tmp_path / "u9" / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
+    (tmp_path / "u9" / ".npmrc").write_text("@myorg:registry=https://registry.npmjs.org\n", encoding="utf-8")
+    assert run(npmrc_override).returncode == 1
+
+
+def test_npm_run_secret_command_bound_waivers_and_flag_independence(tmp_path):
+    fake_waiver = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  echo 'x # ade-ci-label-lint: allow-npm-token fake' "${{ secrets.NPM_TOKEN }}"
+        """, "fake-waiver.yml")
+    assert run(fake_waiver).returncode == 1
+
+    chained_waiver = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  export A="${{ secrets.NPM_TOKEN }}"; echo ok # ade-ci-label-lint: allow-npm-token only-echo
+        """, "chained-waiver.yml")
+    assert run(chained_waiver).returncode == 1
+
+    exact_waiver = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  export A="${{ secrets.NPM_TOKEN }}" # ade-ci-label-lint: allow-npm-token legacy
+        """, "exact-waiver.yml")
+    assert run(exact_waiver).returncode == 0
+
+    both_rules = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: export A="${{ secrets.NPM_TOKEN }}"
+        """, "both-rules.yml")
+    res_allow_hosted = run("--private", "--allow-hosted", "--json", both_rules)
+    assert res_allow_hosted.returncode == 1
+    assert [v["rule"] for v in json.loads(res_allow_hosted.stdout)["violations"]] == ["npm-token-secret"]
+    res_allow_npm = run("--private", "--allow-npm-token", "--json", both_rules)
+    assert res_allow_npm.returncode == 1
+    assert "rule" not in json.loads(res_allow_npm.stdout)["violations"][0]
+
+
+def test_npm_shell_single_pass_comments_multiline_strings_and_heredocs(tmp_path):
+    comment_backslash = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  echo ok # comment \\
+                  npm publish --access public
+        """, "comment-bs.yml")
+    assert run(comment_backslash).returncode == 1
+
+    multiline_double = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  echo "hello
+                  npm publish --access public
+                  world"
+        """, "multiline-dq.yml")
+    assert run(multiline_double).returncode == 0
+
+    multiline_single = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  echo 'hello
+                  npm publish --access public
+                  world'
+        """, "multiline-sq.yml")
+    assert run(multiline_single).returncode == 0
+
+    heredoc_ok = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  cat <<'EOF'
+                  npm publish --access public
+                  EOF
+        """, "heredoc-ok.yml")
+    assert run(heredoc_ok).returncode == 0
+
+    heredoc_secret = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  cat <<'EOF'
+                  token=${{ secrets.NPM_TOKEN }}
+                  EOF
+        """, "heredoc-secret.yml")
+    res = run("--json", heredoc_secret)
+    assert res.returncode == 1
+    assert [(v["job"], v["line"], v["rule"]) for v in json.loads(res.stdout)["violations"]] == [
+        ("publish", 7, "npm-token-secret"),
+    ]
+
+    multiline_secret = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  echo "hello
+                  ${{ secrets.NPM_TOKEN }}
+                  world"
+        """, "multiline-secret.yml")
+    res2 = run("--json", multiline_secret)
+    assert res2.returncode == 1
+    assert [(v["job"], v["line"], v["rule"]) for v in json.loads(res2.stdout)["violations"]] == [
+        ("publish", 7, "npm-token-secret"),
+    ]

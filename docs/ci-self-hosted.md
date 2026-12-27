@@ -382,7 +382,8 @@ trusted-event and fork restrictions apply.
    By default (both public and private, unless `--allow-npm-token` is passed),
    it also rejects `secrets.NPM_TOKEN` / `secrets.NODE_AUTH_TOKEN` / `secrets.NPM_*TOKEN*`
    (never `secrets.GITHUB_TOKEN` for GitHub Packages) and any unwaived real
-   npmjs.org `publish` job placed on a non-GitHub-hosted runner. Review
+   npmjs.org or unresolved-registry `publish` job placed on a non-GitHub-hosted
+   runner or routed through a named runner `group:`. Review
    computed expressions, excluded matrix combinations, reusable workflow
    callers/callees and the actual GitHub runner-group settings separately.
    A same-line `# ade-ci-label-lint: allow-hosted <reason>` on a runner value
