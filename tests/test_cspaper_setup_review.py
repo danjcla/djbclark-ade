@@ -494,3 +494,51 @@ def test_sanitize_diagnostic_50k_input_is_bounded():
     elapsed = time.perf_counter() - t0
     assert out == _join("Bea", "rer ", "[REDACTED]")
     assert elapsed < 1.0
+
+
+def test_copied_skill_install_runs_standalone_and_with_skill_everywhere_marker(tmp_path: Path):
+    import shutil
+
+    # 1. Completely isolated copy without repo lib/ runs --links without ModuleNotFoundError.
+    iso_skill = tmp_path / "workflows" / "ade-cspaper-review"
+    shutil.copytree(SCRIPT_PATH.parents[1], iso_skill)
+    iso_script = iso_skill / "scripts" / "setup-review.py"
+    proc = subprocess.run(
+        [sys.executable, "-I", str(iso_script), "--links"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "ModuleNotFoundError" not in proc.stderr
+    assert "https://cspaper.org/platform/settings" in proc.stdout
+
+    # 2. Copied install with .skill-everywhere pointing to source skill dir loads shared ade_diag_redact.
+    marked_skill = tmp_path / "workflows" / "ade-cspaper-review-marked"
+    shutil.copytree(SCRIPT_PATH.parents[1], marked_skill)
+    (marked_skill / ".skill-everywhere").write_text(f"source={SCRIPT_PATH.parents[1]}\n", encoding="utf-8")
+    marked_mod = marked_skill / "scripts" / "setup-review.py"
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import importlib.util; "
+                f"sp = importlib.util.spec_from_file_location('sr_m', {str(marked_mod)!r}); "
+                "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
+                "assert m._shared_sanitize_diagnostic is not m._fallback_sanitize_diagnostic; "
+                "assert 'pppp9999' not in m.sanitize_diagnostic('https://alice:pppp9999@example.com'); "
+                "print('SHARED_OK')"
+            ),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert "SHARED_OK" in probe.stdout
