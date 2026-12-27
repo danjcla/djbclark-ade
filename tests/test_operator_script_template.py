@@ -899,3 +899,181 @@ def test_toml_shape_bounded_subprocess_notify_sigint_and_ast(tmp_path: Path, mon
     assert _join("type: ", "ignore") not in src
     assert _join("no", "sec") not in src
     assert _join("# ", "noqa") not in src
+
+
+def test_pr1926_review_regressions(tmp_path: Path, monkeypatch, capsys):
+    import math
+
+    mod = _load_template()
+    san = mod.sanitize_diagnostic
+
+    # 1. High: tilde remainders starting with '/' must not escape HOME via os.path.join.
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(mod.os, "environ", {"HOME": str(fake_home)})
+    for bad_tilde in ("~//etc/passwd", "~///etc/passwd", "~//"):
+        with pytest.raises(mod.StepError) as exc_tilde:
+            mod.validate_path(bad_tilde)
+        assert exc_tilde.value.code == mod.EXIT_USAGE
+    assert mod.validate_path("~/sub/file.txt") == fake_home / "sub" / "file.txt"
+    assert mod.validate_path("~") == fake_home
+
+    # 2. Low: allowed_root resolution failures (symlink loop RuntimeError, PermissionError) stay inside StepError.
+    def _raise_loop(self, strict: bool = False):
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", _raise_loop)
+    for fn in (
+        lambda: mod.validate_path(tmp_path / "f.txt", allowed_root=tmp_path),
+        lambda: mod.read_bounded_bytes(tmp_path / "f.txt", allowed_root=tmp_path),
+        lambda: mod.atomic_write_private(tmp_path / "f.txt", "{}\n", allowed_root=tmp_path),
+    ):
+        with pytest.raises(mod.StepError) as exc_loop:
+            fn()
+        assert exc_loop.value.code == mod.EXIT_USAGE
+        assert exc_loop.value.__cause__ is None
+        assert exc_loop.value.__context__ is None
+    monkeypatch.undo()
+
+    def _raise_perm(self, strict: bool = False):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "resolve", _raise_perm)
+    with pytest.raises(mod.StepError) as exc_perm:
+        mod.validate_path(tmp_path / "f.txt", allowed_root=tmp_path)
+    assert exc_perm.value.code == mod.EXIT_USAGE
+    assert exc_perm.value.__cause__ is None
+    assert exc_perm.value.__context__ is None
+    monkeypatch.undo()
+
+    # 3. P2 / Medium: non-finite floats from JSON exponent overflow (1e400, 1e999) rejected.
+    for overflow_json in ('{"expires_in": 1e400}', '{"x": -1e400}', '{"x": 1e999}', "[1e999]"):
+        with pytest.raises(mod.StepError) as exc_ov:
+            mod.parse_json_strict(overflow_json)
+        assert exc_ov.value.code == mod.EXIT_USAGE
+        assert exc_ov.value.__cause__ is None
+        assert exc_ov.value.__context__ is None
+    ov_file = tmp_path / "ov.json"
+    mod.atomic_write_private(ov_file, '{"expires_in": 1e400}\n', mode=0o600)
+    with pytest.raises(mod.StepError) as exc_ov_file:
+        mod.load_json_private(ov_file)
+    assert exc_ov_file.value.code == mod.EXIT_USAGE
+    with pytest.raises(ValueError):
+        mod._validate_json_shape({"x": math.inf}, max_depth=8, max_nodes=8)
+    assert mod.parse_json_strict('{"ok": 1.5, "tiny": 1e-400, "big": 1e308}') == {"ok": 1.5, "tiny": 0.0, "big": 1e308}
+
+    # 4. Medium: invalid paseo_bin warns and skips notification without aborting successful run.
+    for bad_paseo in ("", "-evil", "~otheruser/bin/paseo", "~//etc/paseo"):
+        assert mod.notify_agent(VALID_UUID, "ok", paseo_bin=bad_paseo) is False
+        out = capsys.readouterr().out
+        assert "warning: invalid paseo CLI path" in out
+    monkeypatch.setattr(mod.os, "environ", {"HOME": "relative/home"})
+    assert mod.notify_agent(VALID_UUID, "ok", paseo_bin="~/bin/paseo") is False
+    monkeypatch.undo()
+    assert mod.main(["--notify-agent", VALID_UUID, "--paseo-bin=-evil"]) == mod.EXIT_OK
+    cli_out = capsys.readouterr().out
+    assert "warning: invalid paseo CLI path" in cli_out
+    assert "VERDICT: operator-script-template: ok (mode=live)" in cli_out
+    assert mod.main(["--notify-agent", VALID_UUID, "--paseo-bin", "~//etc/paseo"]) == mod.EXIT_OK
+    cli_out2 = capsys.readouterr().out
+    assert "warning: invalid paseo CLI path" in cli_out2
+    assert "VERDICT: operator-script-template: ok (mode=live)" in cli_out2
+
+    # 5. Medium: VERDICT sanitizes measurement labels and values (secrets, ANSI, newlines).
+    dirty_measurements = [
+        mod.Measurement(label="note", value=_join("ok\n", "tok", "en", "=", "vvvv1111\x1b[31m")),
+        mod.Measurement(label=_join("api_", "key"), value="vvvv2222"),
+    ]
+    orig_measurement = mod.Measurement
+    monkeypatch.setattr(mod, "Measurement", lambda label, value, warning=None: dirty_measurements[0])
+    monkeypatch.setattr(mod, "report_measurements", lambda _m: None)
+    assert mod.main([]) == mod.EXIT_OK
+    verdict_out = capsys.readouterr().out
+    assert "vvvv1111" not in verdict_out
+    assert "\x1b" not in verdict_out
+    verdict_lines = [ln for ln in verdict_out.splitlines() if ln.startswith("VERDICT:")]
+    assert len(verdict_lines) == 1
+    assert "[REDACTED]" in verdict_lines[0]
+    monkeypatch.setattr(mod, "Measurement", lambda label, value, warning=None: dirty_measurements[1])
+    assert mod.main([]) == mod.EXIT_OK
+    verdict_kv = capsys.readouterr().out
+    assert "vvvv2222" not in verdict_kv
+    assert "api_key=[REDACTED]" in verdict_kv
+    monkeypatch.setattr(mod, "Measurement", orig_measurement)
+    monkeypatch.undo()
+
+    # 6, 7, 8. Medium: secret_key/camelCase keys, extended CLI auth flags, age secret keys, and DER PKCS#8.
+    sample_age = _join("AGE-SECRET-", "KEY-1", "Q" * 30, "P" * 28)
+    sample_age_lower = sample_age.lower()
+    sample_rsa = _join("MIIE", "A" * 40, "B" * 40)
+    sample_ed = _join("MC4", "CAQAw", "B" * 26, "C" * 26)
+    secret_cases = [
+        (_join("secret_", "key", "=", "aaaa1111"), "aaaa1111"),
+        (_join("aws_secret_", "key", "=", "aaaa2222"), "aaaa2222"),
+        (_join("AGE_SECRET_", "KEY", "=", "aaaa3333"), "aaaa3333"),
+        (_join("access", "Key", "=", "aaaa4444"), "aaaa4444"),
+        (_join("secret", "Key", "=", "aaaa5555"), "aaaa5555"),
+        (_join("signing", "Key", "=", "aaaa6666"), "aaaa6666"),
+        (_join("session", "Id", "=", "aaaa7777"), "aaaa7777"),
+        (_join("session", "ID", "=", "aaaa8888"), "aaaa8888"),
+        (_join("private", "Key", "=", "aaaa9999"), "aaaa9999"),
+        (_join("application", "Key", "=", "aaaa1010"), "aaaa1010"),
+        (_join("consumer", "Key", "=", "aaaa1111"), "aaaa1111"),
+        (_join('{"http.extra', 'Header": "Bearer ', 'aaaa1212"}'), "aaaa1212"),
+        (_join("age", "SecretKey", "=", "aaaa1313"), "aaaa1313"),
+        (_join("tool --", "auth-token ", "bbbb1111"), "bbbb1111"),
+        (_join("tool --", "access-token", "=", "bbbb2222"), "bbbb2222"),
+        (_join("tool --", "refresh-token ", '"bbbb 3333"'), "bbbb 3333"),
+        (_join("tool --", "secret-key", "=", "bbbb4444"), "bbbb4444"),
+        (_join("tool --", "client-secret ", "bbbb5555"), "bbbb5555"),
+        (_join("tool --", "access_key ", "bbbb6666"), "bbbb6666"),
+        (_join("tool --", "signing-key", "=", "bbbb7777"), "bbbb7777"),
+        (_join("tool --", "bearer-token ", "bbbb8888"), "bbbb8888"),
+        (_join("tool --", "id-token ", "bbbb9999"), "bbbb9999"),
+        (_join("tool --", "session-token", "=", "bbbb1010"), "bbbb1010"),
+        (_join("tool --", "passphrase ", "bbbb1111"), "bbbb1111"),
+        (_join("tool --", "oauth2_bearer ", "bbbb1212"), "bbbb1212"),
+        (sample_age, "Q" * 30),
+        (sample_age_lower, "q" * 30),
+        (sample_rsa, "A" * 20 + "B" * 20),
+        (sample_ed, "B" * 16 + "C" * 16),
+    ]
+    for raw, forbidden in secret_cases:
+        p1 = san(raw)
+        assert forbidden not in p1 and "[REDACTED]" in p1, f"failed on {raw!r} -> {p1!r}"
+        assert san(p1) == p1, f"not idempotent on {raw!r}: {p1!r} -> {san(p1)!r}"
+    # Benign -file flags remain intact.
+    assert san("tool --access-token-file /x/tok.txt --dry-run") == "tool --access-token-file /x/tok.txt --dry-run"
+    assert san("tool --secret-key-file /x/key.txt --dry-run") == "tool --secret-key-file /x/key.txt --dry-run"
+    # Linear-time check on _CAMEL_BOUNDARY_RE worst-case input and _DER_PK_RE input.
+    assert mod._norm_key("A" * 1000) == "a" * 1000
+    assert san(("MII" + "A" * 20 + " ") * 500).startswith("MII")
+
+    # 9. Medium: max_len cap must not split a secret across _RAW_DIAG_CAP and expose its prefix.
+    pad = "x" * (mod._RAW_DIAG_CAP - 6)
+    boundary_url = pad + _join("https://alice:", "pppp9999", "@example.com/path")
+    out_url_large = san(boundary_url, max_len=70_000)
+    assert "alice" not in out_url_large and "pppp9999" not in out_url_large
+    assert out_url_large.endswith("https://[REDACTED]@example.com/path")
+    assert san(out_url_large, max_len=70_000) == out_url_large
+
+    boundary_tok = pad[:-1] + " " + _join("gh", "p_", "Z" * 20, "9" * 6)
+    out_tok_large = san(boundary_tok, max_len=70_000)
+    assert "ghp_" not in out_tok_large and "Z" * 10 not in out_tok_large and out_tok_large.endswith("[REDACTED]")
+    assert san(out_tok_large, max_len=70_000) == out_tok_large
+
+    out_tok_exact = san(boundary_tok, max_len=mod._RAW_DIAG_CAP)
+    assert "ghp_" not in out_tok_exact and "Z" * 10 not in out_tok_exact and out_tok_exact.endswith("...")
+    assert san(out_tok_exact, max_len=mod._RAW_DIAG_CAP) == out_tok_exact
+
+    out_url_nospace = san(boundary_url, max_len=mod._RAW_DIAG_CAP)
+    assert out_url_nospace == "..." and "alice" not in out_url_nospace and "pppp9999" not in out_url_nospace
+
+    raw_bytes_boundary = (b"x" * (mod._RAW_DIAG_CAP * 4 - 4)) + b" " + _join("gh", "p_", "Y" * 20, "8" * 6).encode()
+    out_bytes = san(raw_bytes_boundary, max_len=mod._RAW_DIAG_CAP)
+    assert "ghp_" not in out_bytes and "Y" * 10 not in out_bytes and out_bytes.endswith("...")
+    assert san(out_bytes, max_len=mod._RAW_DIAG_CAP) == out_bytes
+
+    out_bytes_large = san(raw_bytes_boundary, max_len=mod._RAW_DIAG_CAP + 100)
+    assert "ghp_" not in out_bytes_large and "Y" * 10 not in out_bytes_large
+    assert out_bytes_large.endswith("...") or out_bytes_large.endswith("[REDACTED]")

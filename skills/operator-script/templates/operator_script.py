@@ -106,8 +106,15 @@ _TOKEN_RE = re.compile(
     r"|AIza[0-9A-Za-z_-]{20,}|ya29\.[A-Za-z0-9._-]{20,}|GOCSPX-[A-Za-z0-9_-]{20,}"
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])|xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|ey[IJ][A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*"
-    r"|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|bot[0-9]{6,15}:[A-Za-z0-9_-]{20,})"
+    r"|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|bot[0-9]{6,15}:[A-Za-z0-9_-]{20,}"
+    r"|(?i:AGE-SECRET-KEY-[0-9A-Z]{20,}))"
     r"|(?<![0-9])[0-9]{8,11}:AA[A-Za-z0-9_-]{18,}"
+)
+_DER_PK_RE = re.compile(
+    r"(?<![A-Za-z0-9+/_-])(?:"
+    r"(?:MII|MIG|MIH)[A-Za-z0-9+/_-]{77,}={0,2}"
+    r"|M[C-H][A-Za-z0-9+/_-]CAQ(?:Aw|EE)[A-Za-z0-9+/_-]{52,}={0,2}"
+    r")"
 )
 _WEBHOOK_PATH_RE = re.compile(
     r"(?i)(/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/)[A-Za-z0-9._-]+"
@@ -118,7 +125,11 @@ _HDR_NAME_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]{0,63}:[ \t]*")
 _CLI_HEAD_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:"
     r"(?P<hdr>(?i:--header)|-H)(?:[ \t]*=[ \t]*|[ \t]+(?!=)|(?:\\\"|[\"'])[ \t]*,[ \t]*(?=\\\"|[\"'])|(?<=-H)(?=\\\"|[\"']))"
-    r"|(?P<flg>(?i:--(?:token|api[-_]key|oauth2-bearer|password|secret|auth|bearer)))(?:[ \t]*=[ \t]*|[ \t]+(?!=)|(?:\\\"|[\"'])[ \t]*,[ \t]*(?=\\\"|[\"']))"
+    r"|(?P<flg>(?i:--(?:(?:auth|access|refresh|id|session|bearer|private|csrf|oauth|bot)[-_]token"
+    r"|(?:client|webhook|signing|api|consumer|application)[-_]secret"
+    r"|(?:secret|access|signing|api|consumer|application)[-_]key"
+    r"|oauth2[-_]bearer|session[-_]id|webhook[-_]url"
+    r"|token|apikey|password|passwd|passphrase|secret|auth|bearer)))(?:[ \t]*=[ \t]*|[ \t]+(?!=)|(?:\\\"|[\"'])[ \t]*,[ \t]*(?=\\\"|[\"']))"
     r"|(?P<usr>(?i:--user)|-u)(?:[ \t]*=[ \t]*|[ \t]+(?!=)|(?:\\\"|[\"'])[ \t]*,[ \t]*(?=\\\"|[\"'])|(?<=-u)(?=(?:\\\"|[\"'])?[^\s\"'`,;):]*:))"
     r")"
 )
@@ -131,17 +142,19 @@ _KV_HEAD_RE = re.compile(
 _HEADER_KEYS = frozenset({
     "authorization", "proxy_authorization", "cookie", "set_cookie", "x_api_key", "x_auth_token",
     "x_access_token", "private_token", "x_csrf_token", "x_session_token", "http.extraheader",
+    "http.extra_header",
 })
 _EXACT_SECRET_KEYS = _HEADER_KEYS | frozenset({
-    "password", "passwd", "passphrase", "pwd", "secret", "token", "apikey", "api_key",
-    "access_key", "signing_key", "session_id", "bearer", "webhook_url",
-    "credential", "credentials", "authtoken", "accesstoken", "refreshtoken", "idtoken",
-    "sessiontoken", "clientsecret", "privatekey", "signingsecret", "webhooksecret",
+    "password", "passwd", "passphrase", "pwd", "secret", "secret_key", "secretkey", "token",
+    "apikey", "api_key", "access_key", "accesskey", "signing_key", "signingkey",
+    "session_id", "sessionid", "bearer", "webhook_url", "private_key", "consumer_key",
+    "application_key", "credential", "credentials", "authtoken", "accesstoken", "refreshtoken",
+    "idtoken", "sessiontoken", "clientsecret", "privatekey", "signingsecret", "webhooksecret",
     "consumerkey", "applicationsecret", "applicationkey",
 })
 _SECRET_KEY_SUFFIXES = (
-    "_password", "_passwd", "_passphrase", "_pwd", "_secret", "_token", "_api_key", "_apikey",
-    "_access_key", "_signing_key", "_session_id",
+    "_password", "_passwd", "_passphrase", "_pwd", "_secret", "_secret_key", "_token", "_api_key",
+    "_apikey", "_access_key", "_signing_key", "_session_id",
     "_private_key", "_signing_secret", "_webhook_secret", "_webhook_url", "_consumer_key",
     "_application_secret", "_application_key", "_secret_access_key", "_credential", "_credentials",
 )
@@ -183,8 +196,11 @@ def _is_placeholder(value: str) -> bool:
     return False
 
 
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
 def _norm_key(key: str) -> str:
-    return key.lower().replace("-", "_")
+    return _CAMEL_BOUNDARY_RE.sub("_", key).lower().replace("-", "_")
 
 
 def _redact_pem_blocks(text: str) -> str:
@@ -580,11 +596,30 @@ def _auth_scheme_repl(match: re.Match[str]) -> str:
     return match.group(0) if _is_placeholder(tok) or tok.lower() in _PROSE_AFTER_AUTH else f"{match.group(1)}{match.group(2)}{_REDACTED}"
 
 
-def _truncate_diagnostic(text: str, max_len: int) -> str:
+def _cap_at_ws(text: str, cap: int) -> tuple[str, bool]:
+    if len(text) <= cap:
+        return text, False
+    cut = max(text.rfind(ch, 0, cap) for ch in (" ", "\t", "\r", "\n"))
+    return (text[:cut] if cut != -1 else ""), True
+
+
+def _cap_bytes_at_ws(raw: bytes | bytearray, cap: int) -> tuple[bytes | bytearray, bool]:
+    if len(raw) <= cap:
+        return raw, False
+    cut = max(raw.rfind(ch, 0, cap) for ch in (b" ", b"\t", b"\r", b"\n"))
+    return (raw[:cut] if cut != -1 else b""), True
+
+
+def _truncate_diagnostic(text: str, max_len: int, *, truncated_raw: bool = False) -> str:
     if max_len <= 0:
         return ""
     if len(text) <= max_len:
-        return text
+        if not truncated_raw:
+            return text
+        if max_len < 3:
+            return text[:max_len]
+        if len(text) + 3 <= max_len:
+            return text.rstrip() + "..."
     cut = max_len if max_len < 3 else max_len - 3
     start = text.rfind(_REDACTED, 0, min(len(text), cut + len(_REDACTED) - 1))
     if start != -1 and start < cut < start + len(_REDACTED):
@@ -596,25 +631,32 @@ def sanitize_diagnostic(value: object, *, max_len: int | None = None) -> str:
     """Scrub terminal/Unicode controls and redact common secrets in linear O(N) time."""
     if max_len is not None and (isinstance(max_len, bool) or not isinstance(max_len, int)):
         raise StepError(EXIT_USAGE, "max_len must be an integer or None")
+    if max_len is not None and max_len <= 0:
+        return ""
     if value is None:
         return ""
+    raw_cap = max(_RAW_DIAG_CAP, max_len) if max_len is not None else 0
+    truncated_raw = False
     if isinstance(value, str):
         text = value
     elif isinstance(value, (bytes, bytearray, memoryview)):
         try:
-            raw = value.tobytes() if isinstance(value, memoryview) else value
+            raw: bytes | bytearray = value.tobytes() if isinstance(value, memoryview) else value
         except _STR_ERRORS:
             return "<unprintable>"
-        text = (raw[: _RAW_DIAG_CAP * 4] if max_len is not None else raw).decode("utf-8", errors="replace")
+        if max_len is not None:
+            raw, truncated_raw = _cap_bytes_at_ws(raw, raw_cap * 4)
+        text = raw.decode("utf-8", errors="replace")
     else:
         try:
             text = str(value)
         except _STR_ERRORS:
             return "<unprintable>"
-    if max_len is not None and len(text) > _RAW_DIAG_CAP:
-        text = text[:_RAW_DIAG_CAP]
+    if max_len is not None:
+        text, tr = _cap_at_ws(text, raw_cap)
+        truncated_raw = truncated_raw or tr
     if not text:
-        return ""
+        return _truncate_diagnostic("", max_len, truncated_raw=True) if max_len is not None and truncated_raw else ""
 
     text = _INVISIBLE_BIDI_RE.sub("", text)
     if any(ch in text for ch in _ANSI_START_CHARS):
@@ -628,13 +670,14 @@ def sanitize_diagnostic(value: object, *, max_len: int | None = None) -> str:
     text = _redact_pem_blocks(text)
     text = _redact_ppk_blocks(text)
     text = _TOKEN_RE.sub(_REDACTED, text)
+    text = _DER_PK_RE.sub(_REDACTED, text)
     text = _WEBHOOK_PATH_RE.sub(lambda m: f"{m.group(1) or m.group(2) or m.group(3)}{_REDACTED}", text)
     text = _redact_url_userinfo(text)
     text = _redact_cli_flags(text)
     text = _redact_kv_and_headers(text)
     text = _AUTH_SCHEME_RE.sub(_auth_scheme_repl, text)
     text = _COLLAPSE_WS_RE.sub(" ", text).strip()
-    return _truncate_diagnostic(text, max_len) if max_len is not None else text
+    return _truncate_diagnostic(text, max_len, truncated_raw=truncated_raw) if max_len is not None else text
 
 
 def _has_unsafe_text(value: str) -> bool:
@@ -686,7 +729,10 @@ def validate_path(
         home = os.environ.get("HOME", "")
         if not home or not os.path.isabs(home) or _has_unsafe_text(home) or not os.path.isdir(home):
             raise StepError(EXIT_USAGE, f"invalid {label}: HOME is unset, invalid, or not an existing directory")
-        expanded = home if raw_str == "~" else os.path.join(home, raw_str[2:])
+        rest = raw_str[2:]
+        if rest.startswith("/") or os.path.isabs(rest):
+            raise StepError(EXIT_USAGE, f"invalid {label}: tilde path remainder must be relative")
+        expanded = home if raw_str == "~" else os.path.join(home, rest)
     elif raw_str.startswith("~"):
         raise StepError(EXIT_USAGE, f"invalid {label}: refusing foreign-user tilde expansion")
     else:
@@ -696,8 +742,16 @@ def validate_path(
         raise StepError(EXIT_USAGE, f"invalid {label}: parent traversal ('..') is not allowed")
     if allowed_root is not None:
         root_path = validate_path(allowed_root, label="allowed_root", reject_dotdot=False)
-        resolved_root = root_path.resolve(strict=False)
-        resolved_target = path.resolve(strict=False)
+        resolve_err: str | None = None
+        resolved_root: Path | None = None
+        resolved_target: Path | None = None
+        try:
+            resolved_root = root_path.resolve(strict=False)
+            resolved_target = path.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            resolve_err = type(exc).__name__
+        if resolve_err is not None or resolved_root is None or resolved_target is None:
+            raise StepError(EXIT_USAGE, f"invalid {label}: unable to resolve path ({resolve_err or 'ResolveError'})")
         if not resolved_target.is_relative_to(resolved_root):
             raise StepError(EXIT_USAGE, f"invalid {label}: path escapes allowed root directory")
     return path
@@ -786,6 +840,13 @@ def _reject_json_constant(token: str) -> NoReturn:
     raise ValueError(f"non-standard JSON constant rejected: {token}")
 
 
+def _parse_json_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError("non-finite JSON float rejected")
+    return val
+
+
 def _validate_json_shape(obj: Any, *, max_depth: int, max_nodes: int) -> None:
     stack: list[tuple[Any, int]] = [(obj, 0)]
     nodes = 0
@@ -804,6 +865,8 @@ def _validate_json_shape(obj: Any, *, max_depth: int, max_nodes: int) -> None:
         elif isinstance(current, list):
             for item in current:
                 stack.append((item, depth + 1))
+        elif isinstance(current, float) and not math.isfinite(current):
+            raise ValueError("non-finite JSON float rejected")
 
 
 def parse_json_strict(
@@ -833,7 +896,7 @@ def parse_json_strict(
     err_kind: str | None = None
     parsed: Any = None
     try:
-        parsed = json.loads(raw_text, parse_constant=_reject_json_constant)
+        parsed = json.loads(raw_text, parse_constant=_reject_json_constant, parse_float=_parse_json_float)
         _validate_json_shape(parsed, max_depth=depth_limit, max_nodes=node_limit)
     except (json.JSONDecodeError, ValueError, RecursionError, TypeError) as exc:
         err_kind = type(exc).__name__
@@ -1375,7 +1438,11 @@ def notify_agent(
         say(f"  [dry-run] notify {canonical_id}: {clean_msg}")
         return True
     if paseo_bin is not None:
-        exe = str(validate_path(paseo_bin, label="paseo binary"))
+        try:
+            exe = str(validate_path(paseo_bin, label="paseo binary"))
+        except StepError as exc:
+            say(f"  warning: invalid paseo CLI path ({sanitize_diagnostic(str(exc))}); skipped notification to {canonical_id}")
+            return False
     else:
         exe = shutil.which("paseo") or "/opt/homebrew/bin/paseo"
     if not _is_executable_regular_file(exe):
@@ -1458,7 +1525,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ]
         report_measurements(measurements)
 
-        summary = f"{SCRIPT_NAME}: ok ({', '.join(f'{m.label}={m.value}' for m in measurements)})"
+        summary = sanitize_diagnostic(
+            f"{SCRIPT_NAME}: ok ({', '.join(f'{sanitize_diagnostic(m.label)}={sanitize_diagnostic(m.value)}' for m in measurements)})"
+        )
         notify_agent(args.notify_agent, summary, paseo_bin=args.paseo_bin, dry_run=args.dry_run)
         say(f"VERDICT: {summary}")
         return EXIT_OK
