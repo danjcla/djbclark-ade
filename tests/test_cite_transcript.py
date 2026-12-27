@@ -384,3 +384,83 @@ def test_isolated_symlink_and_idempotent_sys_path(tmp_path: Path, monkeypatch: p
     assert "ade_diag_redact" not in proc.stderr
     assert "ResourceWarning" not in proc.stderr
     assert "cite_transcript.py" in proc.stderr
+
+
+def test_crlf_transcript_recognizes_existing_footnotes_without_duplicating(tmp_path: Path):
+    ev = tmp_path / "ev.jsonl"
+    ev.write_text(
+        json.dumps({"id": "E0001", "claim": "c", "title": "t", "locator": "l", "url": "https://example.com"}) + "\n",
+        encoding="utf-8",
+    )
+    doc = tmp_path / "t.md"
+    initial = "Body [E0001].\n"
+    doc.write_text(initial, encoding="utf-8")
+    with pytest.raises(SystemExit) as exc1:
+        CT.main([str(doc), str(ev)])
+    assert exc1.value.code == 0
+    converted = doc.read_text(encoding="utf-8")
+    assert converted.count("## Citation footnotes") == 1
+
+    # Rewrite with CRLF line endings and rerun: must stay idempotent with exactly one footnote section.
+    doc.write_bytes(converted.replace("\n", "\r\n").encode("utf-8"))
+    with pytest.raises(SystemExit) as exc2:
+        CT.main([str(doc), str(ev)])
+    assert exc2.value.code == 0
+    after = doc.read_text(encoding="utf-8")
+    assert "\r" not in after
+    assert after.count("## Citation footnotes") == 1
+
+
+def test_copied_skill_install_runs_standalone_and_with_skill_everywhere_marker(tmp_path: Path):
+    import shutil
+
+    # 1. Completely isolated copy without repo lib/ or .skill-everywhere marker.
+    iso_skill = tmp_path / "workflows" / "ade-dialogue"
+    shutil.copytree(SCRIPT_PATH.parents[1], iso_skill)
+    ev = tmp_path / "ev.jsonl"
+    ev.write_text(
+        json.dumps({"id": "E0001", "claim": "c", "title": "t", "locator": "l", "url": "https://example.com"}) + "\n",
+        encoding="utf-8",
+    )
+    doc = tmp_path / "doc.md"
+    doc.write_text("Hello [E0001].\n", encoding="utf-8")
+    iso_script = iso_skill / "scripts" / "cite_transcript.py"
+    proc = subprocess.run(
+        [sys.executable, "-I", str(iso_script), str(doc), str(ev)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "ModuleNotFoundError" not in proc.stderr
+    assert "## Citation footnotes" in doc.read_text(encoding="utf-8")
+
+    # 2. Copied install with .skill-everywhere pointing to source skill dir loads shared ade_diag_redact.
+    marked_skill = tmp_path / "workflows" / "ade-dialogue-marked"
+    shutil.copytree(SCRIPT_PATH.parents[1], marked_skill)
+    (marked_skill / ".skill-everywhere").write_text(f"source={SCRIPT_PATH.parents[1]}\n", encoding="utf-8")
+    marked_mod = marked_skill / "scripts" / "cite_transcript.py"
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import importlib.util, sys; "
+                f"sp = importlib.util.spec_from_file_location('ct_m', {str(marked_mod)!r}); "
+                "m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m); "
+                "assert m._shared_sanitize_diagnostic is not m._fallback_sanitize_diagnostic; "
+                "assert 'pppp9999' not in m.sanitize_diagnostic('https://alice:pppp9999@example.com'); "
+                "print('SHARED_OK')"
+            ),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert "SHARED_OK" in probe.stdout

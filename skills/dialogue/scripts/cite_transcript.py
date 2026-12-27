@@ -35,11 +35,71 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+def _candidate_lib_dirs() -> list[str]:
+    dirs: list[str] = [_LIB_DIR]
+    skill_dir = Path(__file__).resolve().parents[1]
+    marker = skill_dir / ".skill-everywhere"
+    try:
+        if marker.is_file() and not marker.is_symlink():
+            first_line = marker.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+            if first_line.startswith("source="):
+                src_raw = first_line[len("source="):].strip()
+                if src_raw:
+                    src_lib = Path(src_raw).resolve().parents[1] / "lib"
+                    dirs.append(str(src_lib))
+    except (OSError, IndexError):
+        pass
+    ade_root = os.environ.get("ADE_ROOT", "").strip()
+    if ade_root and os.path.isabs(ade_root):
+        dirs.append(str(Path(ade_root) / "lib"))
+    return dirs
+
+
+def _fallback_sanitize_diagnostic(
+    text: object,
+    *,
+    max_len: int | None = None,
+    max_bytes: int | None = None,
+    single_line: bool = False,
+) -> str:
+    """Minimal fallback sanitizer when copied outside the repository without lib/ade_diag_redact.py."""
+    s = text.decode("utf-8", errors="replace") if isinstance(text, (bytes, bytearray)) else str(text)
+    s = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", s)
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]", "", s)
+    s = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1[REDACTED]@", s)
+    s = re.sub(r"(?i)(Bearer\s+)[^\s\"']+", r"\1[REDACTED]", s)
+    s = re.sub(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,})", "[REDACTED]", s)
+    s = re.sub(r"(?i)((?:token|secret|password|api[-_]?key)\s*[:=]\s*)[^\s,;\"']+", r"\1[REDACTED]", s)
+    if single_line:
+        s = re.sub(r"\s+", " ", s).strip()
+    if max_len is not None and len(s) > max_len:
+        s = s[: max(0, max_len - 3)] + "..." if max_len >= 3 else s[:max_len]
+    if max_bytes is not None:
+        enc = s.encode("utf-8", errors="replace")
+        if len(enc) > max_bytes:
+            cut = max(0, max_bytes - 3)
+            s = enc[:cut].decode("utf-8", errors="ignore") + "..." if max_bytes >= 3 else enc[:max_bytes].decode("utf-8", errors="ignore")
+    return s
+
+
 _LIB_DIR = str(Path(__file__).resolve().parents[3] / "lib")
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
-from ade_diag_redact import sanitize_diagnostic as _shared_sanitize_diagnostic
+try:
+    from ade_diag_redact import sanitize_diagnostic as _shared_sanitize_diagnostic
+except ImportError:
+    _shared_sanitize_diagnostic = _fallback_sanitize_diagnostic  # type: ignore[assignment]
+    for _cand in _candidate_lib_dirs():
+        if _cand != _LIB_DIR and Path(_cand, "ade_diag_redact.py").is_file():
+            if _cand not in sys.path:
+                sys.path.insert(0, _cand)
+            try:
+                from ade_diag_redact import sanitize_diagnostic as _shared_sanitize_diagnostic
+                break
+            except ImportError:
+                pass
 
 BARE = re.compile(r"\[(E\d{4})\]")
 RUN = re.compile(r"\[E\d{4}\](?:[ \t]*(?:,[ \t]*)?\[E\d{4}\])*")
@@ -150,7 +210,7 @@ def _safe_read_text(path: Path, *, max_bytes: int, label: str) -> str:
     """Read a regular UTF-8 text file strictly and within byte bounds."""
     raw = _safe_read_bytes(path, max_bytes=max_bytes, label=label)
     try:
-        return raw.decode("utf-8", errors="strict")
+        return raw.decode("utf-8", errors="strict").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError as exc:
         raise InputValidationError(f"{label} is not valid UTF-8: {exc}") from exc
 
