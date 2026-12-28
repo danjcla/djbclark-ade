@@ -35,24 +35,20 @@ SETUP_NODE_ACTION = re.compile(r"^actions/setup-node@", re.I)
 ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 SCOPED_ENV_ASSIGN = re.compile(r"^(npm_config_@[^=:\s]+:registry)=(.*)$", re.I | re.S)
 REDIR_TOKEN = re.compile(r"^(?:\d*(?:>>?|<<?|<&|>&|<>|&>>?))")
-SHELL_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!"})
+STANDALONE_REDIR = re.compile(r"^(?:\d*(?:>>?|<<<?|<&|>&|<>|&>>?))$")
+SHELL_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "{"})
+CONTROL_OPEN = frozenset({"if", "for", "while", "until", "case"})
+CONTROL_CLOSE = frozenset({"fi", "done", "esac"})
 WRAPPER_CMDS = frozenset({"command", "exec", "time", "corepack", "sudo", "env"})
+SUDO_VALUE_OPTS = frozenset({
+    "-u", "-g", "-C", "-h", "-p", "-R", "-D", "-U", "-t", "-r",
+    "--user", "--group", "--host", "--prompt", "--close-from", "--chdir", "--role", "--type", "--other-user",
+})
 PUBLISH_TOOLS = frozenset({"npm", "pnpm", "yarn", "bun"})
 GLOBAL_VALUE_FLAGS = frozenset({
-    "--prefix",
     "-c",
-    "-C",
-    "--dir",
-    "--filter",
-    "-f",
-    "-F",
-    "--workspace",
-    "-w",
-    "--userconfig",
-    "--registry",
     "--cache",
     "--loglevel",
-    "--cwd",
     "--tag",
     "--access",
     "--otp",
@@ -194,12 +190,61 @@ def _check_secret_mapping(mapping, job_name, lines, path):
             }
 
 
+def _strip_redirections(tokens):
+    out = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if STANDALONE_REDIR.match(tok):
+            skip_next = True
+            continue
+        if REDIR_TOKEN.match(tok):
+            continue
+        out.append(tok)
+    return out
+
+
+def _resolve_scoped_registry(scope, sources):
+    for mapping in sources:
+        val = mapping.get(scope)
+        if val is not None:
+            return val
+    return None
+
+
+def _find_secret_hits_multiline(lines_with_nos):
+    """Match NPM_TOKEN_SECRET across physical lines while reporting each match's start line."""
+    if not lines_with_nos:
+        return []
+    parts = []
+    starts = []
+    offset = 0
+    for lno, text_line in lines_with_nos:
+        starts.append((offset, lno))
+        parts.append(text_line)
+        offset += len(text_line) + 1
+    full_text = "\n".join(parts)
+    hits = []
+    for match in NPM_TOKEN_SECRET.finditer(full_text):
+        pos = match.start()
+        hit_lno = starts[0][1]
+        for st, lno in starts:
+            if st <= pos:
+                hit_lno = lno
+            else:
+                break
+        hits.append((hit_lno, match.group(0)))
+    return hits
+
+
 def _parse_registry_url(value):
     text = value.strip().strip("'\"")
     if not text or "${{" in text or "$" in text or any(ch.isspace() for ch in text):
         return "unresolved", None
     parsed = urlparse(text if "://" in text else f"https://{text}")
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if (
         parsed.scheme.lower() not in ("http", "https")
         or not host
@@ -222,7 +267,7 @@ def _classify_registry(value):
 def _env_registry_values(mapping):
     default_reg = None
     scoped = {}
-    has_userconfig = False
+    userconfig_val = None
     for key, value in entries(mapping):
         if key.id != "scalar" or value.id != "scalar":
             continue
@@ -234,8 +279,8 @@ def _env_registry_values(mapping):
             if len(scope) > 1:
                 scoped[scope] = value.value
         elif kl == "npm_config_userconfig":
-            has_userconfig = True
-    return default_reg, scoped, has_userconfig
+            userconfig_val = value.value
+    return default_reg, scoped, userconfig_val
 
 
 def _workflow_repo_root(workflow_path):
@@ -247,7 +292,7 @@ def _workflow_repo_root(workflow_path):
     return wf.parent.parent.parent.resolve()
 
 
-def _resolve_in_repo_dir(repo_root, base_dir, rel_str):
+def _resolve_in_repo_path(repo_root, base_dir, rel_str, *, want_dir):
     if repo_root is None or base_dir is None or rel_str is None:
         return None
     pstr = rel_str.strip()
@@ -280,32 +325,140 @@ def _resolve_in_repo_dir(repo_root, base_dir, rel_str):
         resolved = cur.resolve()
     except OSError:
         return None
-    if not resolved.is_relative_to(repo_root) or not resolved.is_dir():
+    if not resolved.is_relative_to(repo_root):
         return None
-    return resolved
+    if want_dir:
+        return resolved if resolved.is_dir() else None
+    return resolved if resolved.is_file() and not resolved.is_symlink() else None
 
 
-def _find_local_prefix(repo_root, eff_cwd):
+def _resolve_in_repo_dir(repo_root, base_dir, rel_str):
+    return _resolve_in_repo_path(repo_root, base_dir, rel_str, want_dir=True)
+
+
+def _resolve_in_repo_file(repo_root, base_dir, rel_str):
+    return _resolve_in_repo_path(repo_root, base_dir, rel_str, want_dir=False)
+
+
+def _workspace_pattern_matches(rel_posix, patterns):
+    """Match a workspace-relative POSIX path against simple npm workspace globs; None if unsupported."""
+    if not isinstance(patterns, list):
+        return None
+    matched = False
+    for raw in patterns:
+        if not isinstance(raw, str):
+            return None
+        pat = raw.strip()
+        if not pat:
+            continue
+        if any(ch in pat for ch in "{}()["):
+            return None
+        neg = pat.startswith("!")
+        if neg:
+            pat = pat[1:]
+        while pat.startswith("./"):
+            pat = pat[2:]
+        pat = pat.rstrip("/")
+        if not pat:
+            continue
+        # Convert glob tokens (** / * / ?) into an anchored regex.
+        parts = []
+        idx = 0
+        plen = len(pat)
+        while idx < plen:
+            if pat.startswith("**/", idx):
+                parts.append("(?:.+/)?")
+                idx += 3
+            elif pat.startswith("**", idx):
+                parts.append(".*")
+                idx += 2
+            elif pat[idx] == "*":
+                parts.append("[^/]*")
+                idx += 1
+            elif pat[idx] == "?":
+                parts.append("[^/]")
+                idx += 1
+            else:
+                parts.append(re.escape(pat[idx]))
+                idx += 1
+        if re.fullmatch("".join(parts), rel_posix):
+            matched = not neg
+    return matched
+
+
+def _find_local_prefix(repo_root, eff_cwd, *, tool="npm", workspaces_disabled=False):
+    """Return (prefix_dir, prefix_unresolved) matching npm/pnpm workspace root config lookup."""
     cur = eff_cwd
+    nearest_prefix = None
     while True:
         pkg_json = cur / "package.json"
         node_mods = cur / "node_modules"
         if (pkg_json.is_file() and not pkg_json.is_symlink()) or (node_mods.is_dir() and not node_mods.is_symlink()):
-            return cur
+            nearest_prefix = cur
+            break
         if cur == repo_root or not cur.parent.is_relative_to(repo_root):
-            return eff_cwd
+            return eff_cwd, False
         cur = cur.parent
+
+    if tool == "pnpm":
+        anc = nearest_prefix.parent
+        while anc.is_relative_to(repo_root):
+            pnpm_ws = anc / "pnpm-workspace.yaml"
+            if pnpm_ws.is_file() and not pnpm_ws.is_symlink():
+                child_rc = nearest_prefix / ".npmrc"
+                root_rc = anc / ".npmrc"
+                if child_rc.is_file() and not child_rc.is_symlink():
+                    return None, True
+                if root_rc.is_file() and not root_rc.is_symlink():
+                    return anc, False
+                return anc, False
+            if anc == repo_root:
+                break
+            anc = anc.parent
+
+    if workspaces_disabled:
+        return nearest_prefix, False
+
+    anc = nearest_prefix.parent
+    while anc.is_relative_to(repo_root):
+        anc_pkg = anc / "package.json"
+        if anc_pkg.is_file() and not anc_pkg.is_symlink():
+            try:
+                data = json.loads(anc_pkg.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError):
+                return None, True
+            if isinstance(data, dict):
+                ws = data.get("workspaces")
+                if ws is not None and ws != [] and ws != {}:
+                    if isinstance(ws, list):
+                        patterns = ws
+                    elif isinstance(ws, dict) and isinstance(ws.get("packages"), list):
+                        patterns = ws["packages"]
+                    else:
+                        return None, True
+                    rel = nearest_prefix.relative_to(anc).as_posix()
+                    res = _workspace_pattern_matches(rel, patterns)
+                    if res is None:
+                        return None, True
+                    if res:
+                        return anc, False
+        if anc == repo_root:
+            break
+        anc = anc.parent
+
+    return nearest_prefix, False
 
 
 def _parse_npmrc(path):
     default_reg = None
     scoped = {}
+    default_scope = None
     if not path.is_file() or path.is_symlink():
-        return default_reg, scoped
+        return default_reg, scoped, default_scope
     try:
         content = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
-        return default_reg, scoped
+        return default_reg, scoped, default_scope
     for raw in content.splitlines():
         line = raw.strip()
         if not line or line.startswith(("#", ";")):
@@ -317,9 +470,12 @@ def _parse_npmrc(path):
         val = val.strip()
         if key == "registry":
             default_reg = val
+        elif key == "scope":
+            sc = val.lower()
+            default_scope = (sc if sc.startswith("@") else f"@{sc}") if sc else None
         elif key.startswith("@") and key.endswith(":registry"):
             scoped[key.split(":", 1)[0]] = val
-    return default_reg, scoped
+    return default_reg, scoped, default_scope
 
 
 def _read_package_manifest(pkg_dir):
@@ -355,7 +511,7 @@ def _read_package_manifest(pkg_dir):
     return info
 
 
-def _scan_shell_script(text):
+def _scan_shell_script(text, *, _depth=0):
     """Single-pass shell scanner preserving quotes/comments/continuations/heredocs per command."""
     commands = []
     tokens = []
@@ -363,6 +519,7 @@ def _scan_shell_script(text):
     has_tok = False
     cmd_lines = {}
     pending_heredocs = []
+    pending_nested = []
     line_idx = 0
     i = 0
     n = len(text)
@@ -387,20 +544,26 @@ def _scan_shell_script(text):
         flush_tok()
         emitted_hits = None
         if tokens or cmd_lines:
-            hits = []
-            for lno, parts in sorted(cmd_lines.items()):
-                joined = "".join(parts)
-                for match in NPM_TOKEN_SECRET.finditer(joined):
-                    hits.append((lno, match.group(0)))
+            hits = _find_secret_hits_multiline([(lno, "".join(parts)) for lno, parts in sorted(cmd_lines.items())])
             commands.append({
                 "tokens": list(tokens),
                 "waived": waived,
                 "secret_hits": hits,
                 "sep_before": cur_sep,
+                "sep_after": next_sep,
             })
             tokens.clear()
             cmd_lines.clear()
             emitted_hits = commands[-1]["secret_hits"]
+            if pending_nested:
+                commands.append({"tokens": [], "waived": False, "secret_hits": [], "subshell": "(", "sep_before": None, "sep_after": None})
+                for ncmd in pending_nested:
+                    entry = dict(ncmd)
+                    entry["secret_hits"] = []
+                    entry["waived"] = bool(ncmd.get("waived") or waived)
+                    commands.append(entry)
+                commands.append({"tokens": [], "waived": False, "secret_hits": [], "subshell": ")", "sep_before": None, "sep_after": None})
+                pending_nested.clear()
         cur_sep = next_sep
         return emitted_hits
 
@@ -478,6 +641,7 @@ def _scan_shell_script(text):
         nonlocal i, line_idx
         while pending_heredocs and i < n:
             delim, strip_tabs, target_hits = pending_heredocs.pop(0)
+            body_lines = []
             while i < n:
                 nl = text.find("\n", i)
                 if nl == -1:
@@ -494,11 +658,14 @@ def _scan_shell_script(text):
                 if cmp_line == delim:
                     break
                 if target_hits is not None:
-                    for match in NPM_TOKEN_SECRET.finditer(raw_line):
-                        target_hits.append((cur_lno, match.group(0)))
+                    body_lines.append((cur_lno, raw_line))
+            if target_hits is not None and body_lines:
+                target_hits.extend(_find_secret_hits_multiline(body_lines))
 
     def consume_cmd_subst():
         nonlocal i, line_idx
+        is_arith = i + 2 < n and text[i + 2] == "("
+        inner_start = i + 2
         i += 2
         depth = 1
         cur.append("$(")
@@ -578,6 +745,55 @@ def _scan_shell_script(text):
                 cur.append(ch)
                 record(ch)
                 i += 1
+        if not is_arith and depth == 0 and _depth < 8:
+            inner = text[inner_start : i - 1]
+            pending_nested.extend(_scan_shell_script(inner, _depth=_depth + 1))
+
+    def consume_backtick(in_double_quotes=False):
+        nonlocal i, line_idx
+        i += 1
+        cur.append("`")
+        record("`")
+        inner_chars = []
+        unescape_chars = ('$', '`', '\\', '"') if in_double_quotes else ('$', '`', '\\')
+        while i < n:
+            bc = text[i]
+            if bc == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    line_idx += 1
+                    continue
+                if nxt == "\r" and i + 2 < n and text[i + 2] == "\n":
+                    i += 3
+                    line_idx += 1
+                    continue
+                seg = text[i : i + 2]
+                cur.append(seg)
+                record(seg)
+                if nxt in unescape_chars:
+                    inner_chars.append(nxt)
+                else:
+                    inner_chars.append(seg)
+                i += 2
+                continue
+            if bc == "`":
+                cur.append("`")
+                record("`")
+                i += 1
+                break
+            if bc == "\n":
+                inner_chars.append("\n")
+                cur.append("\n")
+                i += 1
+                line_idx += 1
+                continue
+            inner_chars.append(bc)
+            cur.append(bc)
+            record(bc)
+            i += 1
+        if _depth < 8:
+            pending_nested.extend(_scan_shell_script("".join(inner_chars), _depth=_depth + 1))
 
     def parse_heredoc_delim():
         nonlocal i
@@ -672,6 +888,10 @@ def _scan_shell_script(text):
             has_tok = True
             consume_cmd_subst()
             continue
+        if ch == "`":
+            has_tok = True
+            consume_backtick(in_double_quotes=False)
+            continue
         if ch == "'":
             has_tok = True
             record("'")
@@ -705,6 +925,8 @@ def _scan_shell_script(text):
                     i += 2
                 elif text[i] == "$" and i + 1 < n and text[i + 1] == "(":
                     consume_cmd_subst()
+                elif text[i] == "`":
+                    consume_backtick(in_double_quotes=True)
                 elif text[i] == "\n":
                     cur.append("\n")
                     i += 1
@@ -756,6 +978,8 @@ def _scan_shell_script(text):
         ):
             continue
         if text[i : i + 3] == "<<<":
+            if has_tok and not "".join(cur).isdigit():
+                flush_tok()
             has_tok = True
             cur.append("<<<")
             record("<<<")
@@ -769,17 +993,29 @@ def _scan_shell_script(text):
                 pending_heredocs.append((delim, strip_tabs, None))
             continue
         if text[i : i + 3] == "&>>":
+            if has_tok and not "".join(cur).isdigit():
+                flush_tok()
             has_tok = True
             cur.append("&>>")
             record("&>>")
             i += 3
             continue
         if text[i : i + 2] in (">&", "<&", "&>"):
+            if has_tok and not "".join(cur).isdigit():
+                flush_tok()
             seg = text[i : i + 2]
             has_tok = True
             cur.append(seg)
             record(seg)
             i += 2
+            continue
+        if ch in (">", "<"):
+            if has_tok and not "".join(cur).isdigit():
+                flush_tok()
+            has_tok = True
+            cur.append(ch)
+            record(ch)
+            i += 1
             continue
         if text[i : i + 2] in ("&&", "||", "|&"):
             op = text[i : i + 2]
@@ -790,7 +1026,7 @@ def _scan_shell_script(text):
         if ch in ("(", ")"):
             hits = flush_cmd(next_sep=ch)
             bind_heredocs_to(hits)
-            commands.append({"tokens": [], "waived": False, "secret_hits": [], "subshell": ch, "sep_before": None})
+            commands.append({"tokens": [], "waived": False, "secret_hits": [], "subshell": ch, "sep_before": None, "sep_after": None})
             i += 1
             continue
         if ch in (";", "|", "&"):
@@ -808,18 +1044,18 @@ def _scan_shell_script(text):
     return commands
 
 
-def _parse_dir_change(tokens, sep_before):
-    """Return ('cd', target) / ('unresolved', None) for cd/pushd/popd, else None."""
-    cleaned = [tok for tok in tokens if not REDIR_TOKEN.match(tok)]
+def _parse_dir_change(tokens, sep_before, sep_after=None, *, in_control_flow=False):
+    """Return ('cd', target) / ('cd_and', target) / ('noop'|'lastpipe'|'unresolved', None), or None."""
+    cleaned = _strip_redirections(tokens)
     idx = 0
-    saw_conditional = sep_before == "||"
+    saw_conditional = in_control_flow or sep_before == "||"
     while idx < len(cleaned):
         tok = cleaned[idx]
         if ENV_ASSIGN.match(tok):
             idx += 1
             continue
         if tok in SHELL_KEYWORDS:
-            if tok != "!":
+            if tok not in ("!", "{"):
                 saw_conditional = True
             idx += 1
             continue
@@ -836,11 +1072,18 @@ def _parse_dir_change(tokens, sep_before):
     if idx >= len(cleaned):
         return None
     cmd_name = cleaned[idx]
+    if cmd_name not in ("cd", "pushd", "popd"):
+        return None
+    # Pipelines and background commands execute in a subshell and never change parent cwd.
+    if sep_after in ("|", "|&", "&"):
+        return ("noop", None)
+    if sep_before in ("|", "|&"):
+        return ("lastpipe", None)
     if cmd_name in ("pushd", "popd"):
         return ("unresolved", None)
-    if cmd_name != "cd":
-        return None
     if saw_conditional:
+        return ("unresolved", None)
+    if sep_before == "&&" and sep_after != "&&":
         return ("unresolved", None)
     args = cleaned[idx + 1 :]
     pos = []
@@ -856,16 +1099,18 @@ def _parse_dir_change(tokens, sep_before):
         pos.append(arg)
     if len(pos) != 1:
         return ("unresolved", None)
-    return ("cd", pos[0])
+    return ("cd_and" if sep_before == "&&" else "cd", pos[0])
 
 
 def _parse_publish_command(tokens):
     """Return registry/path info for a real publish command, else None."""
-    cleaned = [tok for tok in tokens if not REDIR_TOKEN.match(tok)]
+    cleaned = _strip_redirections(tokens)
     idx = 0
     inline_registry = None
     inline_scoped_registries = {}
-    has_userconfig_override = False
+    inline_userconfig = None
+    env_chdir = None
+    env_chdir_unresolved = False
     while idx < len(cleaned):
         tok = cleaned[idx]
         assign = ENV_ASSIGN.match(tok)
@@ -874,7 +1119,7 @@ def _parse_publish_command(tokens):
             if kl == "npm_config_registry":
                 inline_registry = assign.group(2)
             elif kl == "npm_config_userconfig":
-                has_userconfig_override = True
+                inline_userconfig = assign.group(2)
             idx += 1
             continue
         if tok in SHELL_KEYWORDS:
@@ -899,17 +1144,39 @@ def _parse_publish_command(tokens):
                         if kl == "npm_config_registry":
                             inline_registry = wassign.group(2)
                         elif kl == "npm_config_userconfig":
-                            has_userconfig_override = True
+                            inline_userconfig = wassign.group(2)
+                        idx += 1
+                    elif wtok in ("-C", "--chdir") and idx + 1 < len(cleaned):
+                        env_chdir = cleaned[idx + 1]
+                        idx += 2
+                    elif wtok.startswith("-C") and len(wtok) > 2:
+                        env_chdir = wtok[2:]
+                        idx += 1
+                    elif wtok.startswith("--chdir="):
+                        env_chdir = wtok.split("=", 1)[1]
                         idx += 1
                     elif wtok in ("-u", "--unset") and idx + 1 < len(cleaned):
                         idx += 2
+                    elif wtok in ("-S", "--split-string"):
+                        env_chdir_unresolved = True
+                        idx += 2 if idx + 1 < len(cleaned) else 1
                     elif wtok.startswith("-"):
                         idx += 1
                     else:
                         break
             elif base == "sudo":
                 while idx < len(cleaned) and cleaned[idx].startswith("-"):
-                    if cleaned[idx] in ("-u", "-g", "-E", "-C", "-h", "-p") and cleaned[idx] != "-E" and idx + 1 < len(cleaned):
+                    stok = cleaned[idx]
+                    if stok == "--":
+                        idx += 1
+                        break
+                    if stok in ("-D", "--chdir") and idx + 1 < len(cleaned):
+                        env_chdir = cleaned[idx + 1]
+                        idx += 2
+                    elif stok.startswith("--chdir="):
+                        env_chdir = stok.split("=", 1)[1]
+                        idx += 1
+                    elif stok in SUDO_VALUE_OPTS and idx + 1 < len(cleaned):
                         idx += 2
                     else:
                         idx += 1
@@ -930,10 +1197,13 @@ def _parse_publish_command(tokens):
     dry_run = False
     flag_registry = None
     flag_scoped_registries = {}
+    flag_userconfig = None
     npm_prefix = None
     tool_cwd = None
+    tool_dir_unresolved = False
     has_single_workspace = False
     has_all_workspaces = False
+    workspaces_disabled = False
     has_filter = False
     for j, arg in enumerate(args):
         if skip_next:
@@ -982,29 +1252,55 @@ def _parse_publish_command(tokens):
             flag_registry = arg.split("=", 1)[1]
             continue
         if low == "--userconfig":
-            has_userconfig_override = True
             if j + 1 < len(args):
+                flag_userconfig = args[j + 1]
                 skip_next = True
             continue
         if low.startswith("--userconfig="):
-            has_userconfig_override = True
+            flag_userconfig = arg.split("=", 1)[1]
             continue
-        if low == "--prefix":
-            if j + 1 < len(args):
-                npm_prefix = args[j + 1]
+        # Apply directory flags according to each package manager's actual semantics.
+        if tool == "npm":
+            if low == "--prefix":
+                if j + 1 < len(args):
+                    npm_prefix = args[j + 1]
+                    skip_next = True
+                continue
+            if low.startswith("--prefix="):
+                npm_prefix = arg.split("=", 1)[1]
+                continue
+            if arg == "-C":
+                if j + 1 < len(args):
+                    npm_prefix = args[j + 1]
+                    skip_next = True
+                continue
+            if low in ("--cwd", "--dir") or low.startswith(("--cwd=", "--dir=")):
+                tool_dir_unresolved = True
+                continue
+        elif tool == "pnpm":
+            if arg == "-C" or low == "--dir":
+                if j + 1 < len(args):
+                    tool_cwd = args[j + 1]
+                    skip_next = True
+                continue
+            if low.startswith("--dir="):
+                tool_cwd = arg.split("=", 1)[1]
+                continue
+            if arg in ("-r", "--recursive"):
+                has_all_workspaces = True
+                continue
+        elif tool in ("yarn", "bun"):
+            if low == "--cwd":
+                if j + 1 < len(args):
+                    tool_cwd = args[j + 1]
+                    skip_next = True
+                continue
+            if low.startswith("--cwd="):
+                tool_cwd = arg.split("=", 1)[1]
+                continue
+            if tool == "yarn" and low in ("--include", "--exclude", "--from") and j + 1 < len(args):
                 skip_next = True
-            continue
-        if low.startswith("--prefix="):
-            npm_prefix = arg.split("=", 1)[1]
-            continue
-        if arg == "-C" or low in ("--dir", "--cwd"):
-            if j + 1 < len(args):
-                tool_cwd = args[j + 1]
-                skip_next = True
-            continue
-        if low.startswith("--dir=") or low.startswith("--cwd="):
-            tool_cwd = arg.split("=", 1)[1]
-            continue
+                continue
         if low in ("--workspace", "-w") or low.startswith("--workspace="):
             has_single_workspace = True
             if "=" not in low and j + 1 < len(args) and not args[j + 1].startswith("-"):
@@ -1012,16 +1308,22 @@ def _parse_publish_command(tokens):
             continue
         if arg == "--no-workspaces":
             has_all_workspaces = False
+            workspaces_disabled = True
             continue
         if low in ("--workspaces", "-ws"):
             if j + 1 < len(args) and args[j + 1] in ("true", "false"):
-                has_all_workspaces = args[j + 1] == "true"
+                enabled = args[j + 1] == "true"
+                has_all_workspaces = enabled
+                workspaces_disabled = not enabled
                 skip_next = True
             else:
                 has_all_workspaces = True
+                workspaces_disabled = False
             continue
         if low.startswith("--workspaces="):
-            has_all_workspaces = arg.split("=", 1)[1] != "false"
+            enabled = arg.split("=", 1)[1] != "false"
+            has_all_workspaces = enabled
+            workspaces_disabled = not enabled
             continue
         if arg == "-F" or low == "--filter" or low.startswith("--filter="):
             has_filter = True
@@ -1036,10 +1338,27 @@ def _parse_publish_command(tokens):
 
     if not pos:
         return None
-    subcmd = pos[0].lower()
-    if subcmd == "stage" and len(pos) > 1 and pos[1].lower() == "publish":
+    low_pos = [p.lower() for p in pos]
+    subcmd = low_pos[0]
+    if subcmd == "stage" and len(low_pos) > 1 and low_pos[1] == "publish":
         return None
-    if subcmd != "publish":
+    publish_args = None
+    force_workspace = False
+    if subcmd == "publish":
+        publish_args = pos[1:]
+    elif tool == "yarn" and len(low_pos) >= 2 and low_pos[0] == "npm" and low_pos[1] == "publish":
+        publish_args = pos[2:]
+    elif tool == "yarn" and len(low_pos) >= 3 and low_pos[0] == "workspace" and (
+        low_pos[2] == "publish" or (len(low_pos) >= 4 and low_pos[2] == "npm" and low_pos[3] == "publish")
+    ):
+        publish_args = pos[3:] if low_pos[2] == "publish" else pos[4:]
+        force_workspace = True
+    elif tool == "yarn" and len(low_pos) >= 3 and low_pos[0] == "workspaces" and low_pos[1] == "foreach" and (
+        low_pos[2] == "publish" or (len(low_pos) >= 4 and low_pos[2] == "npm" and low_pos[3] == "publish")
+    ):
+        publish_args = pos[3:] if low_pos[2] == "publish" else pos[4:]
+        force_workspace = True
+    else:
         return None
     if dry_run:
         return None
@@ -1047,13 +1366,18 @@ def _parse_publish_command(tokens):
         "tool": tool,
         "flag_registry": flag_registry,
         "flag_scoped_registries": flag_scoped_registries,
+        "flag_userconfig": flag_userconfig,
         "inline_registry": inline_registry,
         "inline_scoped_registries": inline_scoped_registries,
-        "has_userconfig_override": has_userconfig_override,
+        "inline_userconfig": inline_userconfig,
+        "env_chdir": env_chdir,
+        "env_chdir_unresolved": env_chdir_unresolved,
         "npm_prefix": npm_prefix,
         "tool_cwd": tool_cwd,
-        "has_workspace": has_single_workspace or has_all_workspaces or has_filter,
-        "publish_args": pos[1:],
+        "tool_dir_unresolved": tool_dir_unresolved,
+        "has_workspace": force_workspace or has_single_workspace or has_all_workspaces or has_filter,
+        "workspaces_disabled": workspaces_disabled,
+        "publish_args": publish_args,
     }
 
 
@@ -1082,17 +1406,19 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
     setup_default_reg = None
     setup_scoped = {}
     setup_dynamic_taint = False
-    wf_reg, wf_scoped, _ = _env_registry_values(workflow_env)
-    job_reg, job_scoped, _ = _env_registry_values(field(job, "env"))
+    setup_unconditional_userconfig = False
+    setup_any_userconfig = False
+    wf_reg, wf_scoped, wf_userconfig = _env_registry_values(workflow_env)
+    job_reg, job_scoped, job_userconfig = _env_registry_values(field(job, "env"))
     job_defaults_wd = field(field(field(job, "defaults"), "run"), "working-directory")
     repo_root = _workflow_repo_root(workflow_path)
     npmrc_cache = {}
     manifest_cache = {}
 
-    def get_npmrc(prefix_dir):
-        if prefix_dir not in npmrc_cache:
-            npmrc_cache[prefix_dir] = _parse_npmrc(prefix_dir / ".npmrc") if prefix_dir is not None else (None, {})
-        return npmrc_cache[prefix_dir]
+    def get_npmrc(npmrc_dir):
+        if npmrc_dir not in npmrc_cache:
+            npmrc_cache[npmrc_dir] = _parse_npmrc(npmrc_dir / ".npmrc") if npmrc_dir is not None else (None, {}, None)
+        return npmrc_cache[npmrc_dir]
 
     def get_manifest(pkg_dir):
         if pkg_dir not in manifest_cache:
@@ -1107,6 +1433,9 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
             if reg_val is not None and reg_val.id == "scalar":
                 scope_val = field(with_map, "scope")
                 step_has_if = field(step, "if") is not None
+                setup_any_userconfig = True
+                if not step_has_if:
+                    setup_unconditional_userconfig = True
                 reg_class, reg_host = _parse_registry_url(reg_val.value)
                 has_scope = scope_val is not None and scope_val.id == "scalar" and bool(scope_val.value.strip())
                 if has_scope:
@@ -1125,7 +1454,7 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
                 else:
                     if not step_has_if or reg_class in ("npmjs", "unresolved"):
                         setup_default_reg = reg_val.value
-        step_reg, step_scoped, step_has_userconfig = _env_registry_values(field(step, "env"))
+        step_reg, step_scoped, step_userconfig = _env_registry_values(field(step, "env"))
         run_key, run_node = pair(step, "run")
         if run_node is None or run_node.id != "scalar":
             continue
@@ -1149,38 +1478,79 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
             cur_unresolved = resolved_wd is None
             cur_explicit = True
         subshell_stack = []
+        control_flow_depth = 0
+        lastpipe_enabled = False
+        cd_and_conditional = False
 
         for cmd in _scan_shell_script(run_node.value):
             subshell = cmd.get("subshell")
             if subshell == "(":
-                subshell_stack.append((cur_dir, cur_unresolved, cur_explicit))
+                subshell_stack.append((cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth))
                 continue
             if subshell == ")":
                 if subshell_stack:
-                    cur_dir, cur_unresolved, cur_explicit = subshell_stack.pop()
+                    cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth = subshell_stack.pop()
                 continue
-            dir_change = _parse_dir_change(cmd["tokens"], cmd.get("sep_before"))
+            if cd_and_conditional and cmd.get("sep_before") != "&&":
+                cur_dir = None
+                cur_unresolved = True
+                cur_explicit = True
+                cd_and_conditional = False
+            tokens = cmd["tokens"]
+            if tokens and tokens[0] == "shopt" and "-s" in tokens and "lastpipe" in tokens:
+                lastpipe_enabled = True
+            lead = next((t for t in tokens if t not in ("{", "!")), None)
+            in_cf_for_cmd = control_flow_depth > 0
+            if lead in CONTROL_OPEN:
+                control_flow_depth += 1
+            elif lead in CONTROL_CLOSE:
+                control_flow_depth = max(0, control_flow_depth - 1)
+                in_cf_for_cmd = control_flow_depth > 0
+            dir_change = _parse_dir_change(
+                tokens,
+                cmd.get("sep_before"),
+                cmd.get("sep_after"),
+                in_control_flow=in_cf_for_cmd,
+            )
             if dir_change is not None:
                 kind, target = dir_change
+                if kind == "noop":
+                    continue
+                if kind == "lastpipe":
+                    if lastpipe_enabled:
+                        cur_dir = None
+                        cur_unresolved = True
+                        cur_explicit = True
+                    continue
                 if kind == "unresolved":
                     cur_dir = None
                     cur_unresolved = True
                     cur_explicit = True
+                    cd_and_conditional = False
                 else:
                     resolved_cd = _resolve_in_repo_dir(repo_root, cur_dir, target) if not cur_unresolved else None
                     cur_dir = resolved_cd
                     cur_unresolved = resolved_cd is None
                     cur_explicit = True
+                    cd_and_conditional = kind == "cd_and"
                 continue
             if cmd["waived"]:
                 continue
-            parsed = _parse_publish_command(cmd["tokens"])
+            parsed = _parse_publish_command(tokens)
             if parsed is None:
                 continue
 
             eff_cwd = cur_dir
-            target_unresolved = cur_unresolved
+            target_unresolved = cur_unresolved or parsed["env_chdir_unresolved"] or parsed["tool_dir_unresolved"]
             explicit_target = cur_explicit
+            if parsed["env_chdir"] is not None:
+                explicit_target = True
+                resolved_env_cwd = _resolve_in_repo_dir(repo_root, eff_cwd, parsed["env_chdir"]) if not target_unresolved else None
+                if resolved_env_cwd is None:
+                    target_unresolved = True
+                    eff_cwd = None
+                else:
+                    eff_cwd = resolved_env_cwd
             if parsed["tool_cwd"] is not None:
                 explicit_target = True
                 resolved_cwd = _resolve_in_repo_dir(repo_root, eff_cwd, parsed["tool_cwd"]) if not target_unresolved else None
@@ -1199,7 +1569,14 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
                 else:
                     local_prefix = resolved_prefix
             elif eff_cwd is not None and repo_root is not None:
-                local_prefix = _find_local_prefix(repo_root, eff_cwd)
+                local_prefix, prefix_unresolved = _find_local_prefix(
+                    repo_root,
+                    eff_cwd,
+                    tool=parsed["tool"],
+                    workspaces_disabled=parsed["workspaces_disabled"],
+                )
+                if prefix_unresolved:
+                    target_unresolved = True
 
             pkg_dir = None
             publish_args = parsed["publish_args"]
@@ -1225,16 +1602,55 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
             else:
                 target_unresolved = True
 
-            npmrc_default_reg, npmrc_scoped = get_npmrc(local_prefix)
+            npmrc_default_reg, npmrc_scoped, npmrc_default_scope = get_npmrc(local_prefix)
             manifest = get_manifest(pkg_dir)
             if explicit_target and not manifest["manifest_known"]:
                 target_unresolved = True
             if target_unresolved or setup_dynamic_taint:
                 return True
 
-            usercfg_override = parsed["has_userconfig_override"] or step_has_userconfig
-            eff_setup_default = None if usercfg_override else setup_default_reg
-            eff_setup_scoped = {} if usercfg_override else setup_scoped
+            explicit_userconfig = next(
+                (val for val in (parsed["flag_userconfig"], parsed["inline_userconfig"], step_userconfig) if val is not None),
+                None,
+            )
+            if explicit_userconfig is None and not setup_unconditional_userconfig:
+                explicit_userconfig = job_userconfig if job_userconfig is not None else wf_userconfig
+
+            userconfig_unknown = False
+            user_default_scope = None
+            if explicit_userconfig is not None:
+                resolved_uc = _resolve_in_repo_file(repo_root, eff_cwd, explicit_userconfig) if eff_cwd is not None else None
+                if resolved_uc is not None:
+                    user_default_reg, user_scoped, user_default_scope = _parse_npmrc(resolved_uc)
+                    if setup_any_userconfig and explicit_userconfig in (job_userconfig, wf_userconfig):
+                        if setup_default_reg is not None and _classify_registry(setup_default_reg) in ("npmjs", "unresolved"):
+                            return True
+                        if any(_classify_registry(v) in ("npmjs", "unresolved") for v in setup_scoped.values()):
+                            return True
+                else:
+                    user_default_reg, user_scoped = None, {}
+                    userconfig_unknown = True
+            else:
+                user_default_reg = setup_default_reg
+                user_scoped = setup_scoped
+
+            higher_scoped_sources = (
+                parsed["flag_scoped_registries"],
+                manifest["publish_config_scoped"],
+                parsed["inline_scoped_registries"],
+                step_scoped,
+                job_scoped,
+                wf_scoped,
+                npmrc_scoped,
+            )
+            all_scoped_sources = (*higher_scoped_sources, user_scoped)
+
+            if userconfig_unknown:
+                if manifest["manifest_known"] and manifest["package_scope"]:
+                    higher_scoped = _resolve_scoped_registry(manifest["package_scope"], higher_scoped_sources)
+                    if higher_scoped is not None and _classify_registry(higher_scoped) == "other":
+                        continue
+                return True
 
             # Resolve per config key first (CLI > publishConfig > env > project .npmrc > user .npmrc),
             # then select scope per npm-registry-fetch pickRegistry.
@@ -1249,52 +1665,30 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
                         job_reg,
                         wf_reg,
                         npmrc_default_reg,
-                        eff_setup_default,
+                        user_default_reg,
                     )
                     if val is not None
                 ),
                 None,
             )
 
-            def resolve_scoped(scope):
-                return next(
-                    (
-                        val
-                        for val in (
-                            parsed["flag_scoped_registries"].get(scope),
-                            manifest["publish_config_scoped"].get(scope),
-                            parsed["inline_scoped_registries"].get(scope),
-                            step_scoped.get(scope),
-                            job_scoped.get(scope),
-                            wf_scoped.get(scope),
-                            npmrc_scoped.get(scope),
-                            eff_setup_scoped.get(scope),
-                        )
-                        if val is not None
-                    ),
-                    None,
-                )
-
             if manifest["manifest_known"]:
                 pkg_scope = manifest["package_scope"]
-                effective = resolve_scoped(pkg_scope) if pkg_scope else None
+                effective = _resolve_scoped_registry(pkg_scope, all_scoped_sources) if pkg_scope else None
+                if effective is None and pkg_scope is None:
+                    eff_opt_scope = npmrc_default_scope or user_default_scope
+                    if eff_opt_scope:
+                        effective = _resolve_scoped_registry(eff_opt_scope, all_scoped_sources)
                 if effective is None:
                     effective = resolved_default_reg
                 if effective is not None and _classify_registry(effective) == "other":
                     continue
                 return True
 
-            all_scopes = (
-                set(parsed["flag_scoped_registries"])
-                | set(parsed["inline_scoped_registries"])
-                | set(step_scoped)
-                | set(job_scoped)
-                | set(wf_scoped)
-                | set(npmrc_scoped)
-                | set(eff_setup_scoped)
-            )
+            all_scopes = set().union(*all_scoped_sources)
             if any(
-                (sc_val := resolve_scoped(sc)) is not None and _classify_registry(sc_val) in ("npmjs", "unresolved")
+                (sc_val := _resolve_scoped_registry(sc, all_scoped_sources)) is not None
+                and _classify_registry(sc_val) in ("npmjs", "unresolved")
                 for sc in all_scopes
             ):
                 return True
@@ -1321,6 +1715,8 @@ def lint(path, yaml, *, check_hosted=True, check_npm=True):
             raise ValueError(f"expected a string job key at {location(job_key.start_mark)}")
         if check_npm:
             yield from _check_secret_mapping(field(job, "env"), job_key.value, lines, path)
+            yield from _check_secret_mapping(field(job, "secrets"), job_key.value, lines, path)
+            yield from _check_secret_mapping(field(job, "with"), job_key.value, lines, path)
             for step in items(field(job, "steps")):
                 yield from _check_secret_mapping(field(step, "env"), job_key.value, lines, path)
                 yield from _check_secret_mapping(field(step, "with"), job_key.value, lines, path)

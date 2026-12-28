@@ -1551,3 +1551,414 @@ def test_npm_shell_token_continuity_arith_and_empty_heredoc(tmp_path):
     assert [(v["job"], v["rule"]) for v in json.loads(res_hd.stdout)["violations"]] == [
         ("publish", "npm-token-secret"),
     ]
+
+
+def test_npm_publish_workspace_root_npmrc_resolution(tmp_path):
+    def make_ws(name, workspaces, root_npmrc, child_npmrc=None):
+        root = tmp_path / name
+        sub = root / "packages" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(
+            json.dumps({"name": "root-ws", "private": True, "workspaces": workspaces}),
+            encoding="utf-8",
+        )
+        if root_npmrc is not None:
+            (root / ".npmrc").write_text(root_npmrc, encoding="utf-8")
+        (sub / "package.json").write_text(json.dumps({"name": "@myorg/sub"}), encoding="utf-8")
+        if child_npmrc is not None:
+            (sub / ".npmrc").write_text(child_npmrc, encoding="utf-8")
+        return root
+
+    r1 = make_ws(
+        "ws-list-root-npmjs",
+        ["packages/*"],
+        "registry=https://registry.npmjs.org\n",
+        "registry=https://packages.internal.example/\n",
+    )
+    wf1 = workflow(r1, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - working-directory: packages/sub
+                run: npm publish
+        """, "ws-list.yml")
+    assert run(wf1).returncode == 1
+
+    r2 = make_ws(
+        "ws-dict-root-npmjs",
+        {"packages": ["packages/*"]},
+        "registry=https://registry.npmjs.org\n",
+        "registry=https://packages.internal.example/\n",
+    )
+    wf2 = workflow(r2, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - working-directory: packages/sub
+                run: npm publish
+        """, "ws-dict.yml")
+    assert run(wf2).returncode == 1
+
+    r3 = make_ws(
+        "ws-root-thirdparty-no-child-rc",
+        ["packages/*"],
+        "registry=https://packages.internal.example/\n",
+    )
+    wf3 = workflow(r3, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - working-directory: packages/sub
+                run: npm publish
+        """, "ws-root-tp.yml")
+    assert run(wf3).returncode == 0
+
+    r4 = make_ws(
+        "ws-complex-glob",
+        ["{a,b}/*"],
+        "registry=https://packages.internal.example/\n",
+        "registry=https://packages.internal.example/\n",
+    )
+    wf4 = workflow(r4, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - working-directory: packages/sub
+                run: npm publish
+        """, "ws-complex.yml")
+    assert run(wf4).returncode == 1
+
+    r5 = make_ws(
+        "ws-disabled-uses-child",
+        ["packages/*"],
+        "registry=https://registry.npmjs.org\n",
+        "registry=https://packages.internal.example/\n",
+    )
+    wf5 = workflow(r5, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - working-directory: packages/sub
+                run: npm publish --no-workspaces
+        """, "ws-disabled.yml")
+    assert run(wf5).returncode == 0
+
+
+def test_npm_publish_explicit_userconfig_resolution(tmp_path):
+    r1 = tmp_path / "uc-inrepo-npmjs"
+    wf1 = workflow(r1, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish --userconfig=./custom.npmrc
+        """, "uc-flag.yml")
+    (r1 / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
+    (r1 / ".npmrc").write_text("registry=https://packages.internal.example/\n", encoding="utf-8")
+    (r1 / "custom.npmrc").write_text("@myorg:registry=https://registry.npmjs.org\n", encoding="utf-8")
+    assert run(wf1).returncode == 1
+
+    for env_level, wf_body in [
+        (
+            "step",
+            """
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - env:
+                      NPM_CONFIG_USERCONFIG: ./custom.npmrc
+                    run: npm publish
+            """,
+        ),
+        (
+            "job",
+            """
+            jobs:
+              publish:
+                runs-on: self-hosted
+                env:
+                  NPM_CONFIG_USERCONFIG: ./custom.npmrc
+                steps:
+                  - run: npm publish
+            """,
+        ),
+    ]:
+        r_env = tmp_path / f"uc-env-{env_level}"
+        wf_env = workflow(r_env, wf_body, f"uc-{env_level}.yml")
+        (r_env / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
+        (r_env / ".npmrc").write_text("registry=https://packages.internal.example/\n", encoding="utf-8")
+        (r_env / "custom.npmrc").write_text("@myorg:registry=https://registry.npmjs.org\n", encoding="utf-8")
+        assert run(wf_env).returncode == 1, env_level
+
+    r2 = tmp_path / "uc-inrepo-gh"
+    wf2 = workflow(r2, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish --userconfig=./custom.npmrc
+        """, "uc-gh.yml")
+    (r2 / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
+    (r2 / ".npmrc").write_text("registry=https://registry.npmjs.org\n", encoding="utf-8")
+    (r2 / "custom.npmrc").write_text("@myorg:registry=https://npm.pkg.github.com\n", encoding="utf-8")
+    assert run(wf2).returncode == 0
+
+    r3 = tmp_path / "uc-unknown-fails-closed"
+    wf3 = workflow(r3, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish --userconfig=/tmp/out.npmrc
+        """, "uc-unknown.yml")
+    (r3 / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
+    (r3 / ".npmrc").write_text("registry=https://packages.internal.example/\n", encoding="utf-8")
+    assert run(wf3).returncode == 1
+
+    r4 = tmp_path / "uc-unknown-higher-scoped-exempt"
+    wf4 = workflow(r4, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish --userconfig=/tmp/out.npmrc
+        """, "uc-unknown-higher.yml")
+    (r4 / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
+    (r4 / ".npmrc").write_text("@myorg:registry=https://npm.pkg.github.com\n", encoding="utf-8")
+    assert run(wf4).returncode == 0
+
+
+def test_npm_publish_piped_bg_conditional_cd_and_tool_dir_flags(tmp_path):
+    def make_pair(name, root_pubcfg=None, child_pubcfg=None, child_npmrc=None, root_npmrc=None):
+        root = tmp_path / name
+        sub = root / "packages" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        root_pkg = {"name": "root-pkg"}
+        if root_pubcfg is not None:
+            root_pkg["publishConfig"] = root_pubcfg
+        (root / "package.json").write_text(json.dumps(root_pkg), encoding="utf-8")
+        if root_npmrc is not None:
+            (root / ".npmrc").write_text(root_npmrc, encoding="utf-8")
+        sub_pkg = {"name": "sub-pkg"}
+        if child_pubcfg is not None:
+            sub_pkg["publishConfig"] = child_pubcfg
+        (sub / "package.json").write_text(json.dumps(sub_pkg), encoding="utf-8")
+        if child_npmrc is not None:
+            (sub / ".npmrc").write_text(child_npmrc, encoding="utf-8")
+        return root
+
+    for label, script in [
+        ("pipe-out", "cd packages/sub | cat; npm publish"),
+        ("pipe-in", "echo hi | cd packages/sub; npm publish"),
+        ("bg", "cd packages/sub & npm publish"),
+        ("if-block", "if true; then\n  cd packages/sub\nfi\nnpm publish"),
+        ("false-and", "false && cd packages/sub; npm publish"),
+    ]:
+        r = make_pair(
+            f"cd-{label}",
+            root_pubcfg={"registry": "https://registry.npmjs.org"},
+            child_pubcfg={"registry": "https://packages.internal.example/"},
+        )
+        wf = workflow(r, f"""
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - run: |
+                      {textwrap.indent(script, "                      ").lstrip()}
+            """, f"{label}.yml")
+        assert run(wf).returncode == 1, label
+
+    for label, cmd in [
+        ("npm-cwd-after", "npm publish --cwd packages/sub"),
+        ("npm-cwd-eq-after", "npm publish --cwd=packages/sub"),
+        ("npm-cwd-eq-before", "npm --cwd=packages/sub publish"),
+    ]:
+        r = make_pair(
+            label,
+            root_pubcfg={"registry": "https://registry.npmjs.org"},
+            child_pubcfg={"registry": "https://packages.internal.example/"},
+        )
+        wf = workflow(r, f"""
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - run: {cmd}
+            """, f"{label}.yml")
+        assert run(wf).returncode == 1, label
+
+    for label, cmd in [
+        ("yarn-cwd", "yarn --cwd packages/sub publish"),
+        ("pnpm-dash-C", "pnpm -C packages/sub publish"),
+    ]:
+        r = make_pair(
+            label,
+            root_pubcfg={"registry": "https://registry.npmjs.org"},
+            child_pubcfg={"registry": "https://packages.internal.example/"},
+        )
+        wf = workflow(r, f"""
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - run: {cmd}
+            """, f"{label}.yml")
+        assert run(wf).returncode == 0, label
+
+    r_prefix_rc = make_pair(
+        "npm-dash-C-npmrc",
+        child_npmrc="registry=https://packages.internal.example/\n",
+    )
+    wf_prefix_rc = workflow(r_prefix_rc, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm -C packages/sub publish
+        """, "npm-c-rc.yml")
+    assert run(wf_prefix_rc).returncode == 0
+
+    r_prefix_pubcfg = make_pair(
+        "npm-dash-C-pubcfg",
+        root_pubcfg={"registry": "https://registry.npmjs.org"},
+        child_pubcfg={"registry": "https://packages.internal.example/"},
+    )
+    wf_prefix_pubcfg = workflow(r_prefix_pubcfg, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm -C packages/sub publish
+        """, "npm-c-pubcfg.yml")
+    assert run(wf_prefix_pubcfg).returncode == 1
+
+
+def test_npm_lint_bugbot_regressions(tmp_path):
+    redir_ok = workflow(tmp_path / "b1", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish --registry https://npm.pkg.github.com > publish.log
+              - run: npm publish --registry https://npm.pkg.github.com 2> err.log
+        """, "redir.yml")
+    assert run(redir_ok).returncode == 0
+
+    reusable_secrets = workflow(tmp_path / "b2", """
+        jobs:
+          call_secrets:
+            uses: org/repo/.github/workflows/pub.yml@main
+            secrets:
+              token: ${{ secrets.NPM_TOKEN }}
+          call_with:
+            uses: org/repo/.github/workflows/pub.yml@main
+            with:
+              token: ${{ secrets.NPM_TOKEN }}
+        """, "reusable.yml")
+    res_rs = run("--json", reusable_secrets)
+    assert res_rs.returncode == 1
+    assert [(v["job"], v["rule"]) for v in json.loads(res_rs.stdout)["violations"]] == [
+        ("call_secrets", "npm-token-secret"),
+        ("call_with", "npm-token-secret"),
+    ]
+
+    for label, cmd in [
+        ("yarn-berry", "yarn npm publish"),
+        ("yarn-ws-foreach", "yarn workspaces foreach -A npm publish"),
+        ("yarn-ws-single", "yarn workspace @org/a npm publish"),
+        ("pnpm-r", "pnpm publish -r"),
+        ("pnpm-recursive", "pnpm --recursive publish"),
+        ("cmd-subst", 'echo "$(npm publish)"'),
+        ("backtick-subst", "echo `npm publish`"),
+        ("npm-dash-f", "npm -f publish"),
+        ("trailing-dot", "npm publish --registry https://registry.npmjs.org."),
+        ("sudo-long", "sudo --user root npm publish"),
+        ("brace-plain", "{ npm publish; }"),
+    ]:
+        wf = workflow(tmp_path / label, f"""
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - run: |
+                      {cmd}
+            """, f"{label}.yml")
+        if label in ("pnpm-r", "pnpm-recursive"):
+            (tmp_path / label / ".npmrc").write_text("registry=https://packages.internal.example/\n", encoding="utf-8")
+        assert run(wf).returncode == 1, label
+
+    for label, cmd in [
+        ("quoted-cmd-subst", "echo '$(npm publish)'"),
+        ("quoted-backtick", "echo '`npm publish`'"),
+    ]:
+        wf = workflow(tmp_path / label, f"""
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - run: |
+                      {cmd}
+            """, f"{label}.yml")
+        assert run(wf).returncode == 0, label
+
+    for label, child_reg, expect_rc in [
+        ("env-chdir-npmjs", "https://registry.npmjs.org", 1),
+        ("env-chdir-tp", "https://packages.internal.example/", 0),
+    ]:
+        root = tmp_path / label
+        sub = root / "packages" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "package.json").write_text(
+            json.dumps({"name": "sub", "publishConfig": {"registry": child_reg}}),
+            encoding="utf-8",
+        )
+        wf = workflow(root, """
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - run: env -C packages/sub npm publish
+                  - run: env --chdir packages/sub npm publish
+            """, f"{label}.yml")
+        assert run(wf).returncode == expect_rc, label
+
+    brace_cd = tmp_path / "brace-cd"
+    sub_b = brace_cd / "packages" / "sub"
+    sub_b.mkdir(parents=True, exist_ok=True)
+    (brace_cd / ".npmrc").write_text("registry=https://packages.internal.example/\n", encoding="utf-8")
+    (sub_b / "package.json").write_text(
+        json.dumps({"name": "sub", "publishConfig": {"registry": "https://registry.npmjs.org"}}),
+        encoding="utf-8",
+    )
+    wf_brace = workflow(brace_cd, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  { cd packages/sub; npm publish; }
+        """, "brace-cd.yml")
+    assert run(wf_brace).returncode == 1
+
+    multiline_expr = workflow(tmp_path / "ml-secret", """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  echo "${{
+                    secrets.NPM_TOKEN
+                  }}"
+        """, "ml-secret.yml")
+    res_ml = run("--json", multiline_expr)
+    assert res_ml.returncode == 1
+    assert [(v["job"], v["rule"]) for v in json.loads(res_ml.stdout)["violations"]] == [
+        ("publish", "npm-token-secret"),
+    ]
