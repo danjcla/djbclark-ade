@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+# Temporary CodeRabbit guideline-scope check. Remove before merge.
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))   # `python -I` does not put the script's folder on the path
 try:

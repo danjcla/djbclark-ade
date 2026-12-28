@@ -1,0 +1,8 @@
+version: 3
+inheritance: true
+reviews:
+  behavior:
+    code_guidelines:
+      filePatterns:
+        - files: docs/code-review.md
+          applyTo: "bin/**, lib/**, claude/hooks/**, .github/workflows/**"
