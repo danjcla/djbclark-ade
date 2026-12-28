@@ -408,10 +408,12 @@ def test_npm_publish_hosted_dry_run_stage_and_gh_pkg_rules(tmp_path):
               - uses: actions/setup-node@v6
                 with:
                   registry-url: https://npm.pkg.github.com
+                  scope: '@myorg'
               - env:
                   NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
                 run: npm publish
         """, "publish.yml")
+    (tmp_path / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
     assert run("--private", path).returncode == 0
 
 
@@ -643,9 +645,10 @@ def test_npm_publish_chained_commands(tmp_path, cmd, expect_rc):
 
 
 def test_npm_publish_env_registry_precedence(tmp_path):
-    for label, wf_body, expect_rc in [
+    for label, pkg_json, wf_body, expect_rc in [
         (
             "step-override-npmjs",
+            None,
             """
             jobs:
               publish:
@@ -653,7 +656,7 @@ def test_npm_publish_env_registry_precedence(tmp_path):
                 steps:
                   - uses: actions/setup-node@v6
                     with:
-                      registry-url: https://npm.pkg.github.com
+                      registry-url: https://packages.internal.example/
                   - env:
                       NPM_CONFIG_REGISTRY: https://registry.npmjs.org
                     run: npm publish
@@ -662,6 +665,7 @@ def test_npm_publish_env_registry_precedence(tmp_path):
         ),
         (
             "job-override-lowercase",
+            None,
             """
             jobs:
               publish:
@@ -671,13 +675,14 @@ def test_npm_publish_env_registry_precedence(tmp_path):
                 steps:
                   - uses: actions/setup-node@v6
                     with:
-                      registry-url: https://npm.pkg.github.com
+                      registry-url: https://packages.internal.example/
                   - run: npm publish
             """,
             1,
         ),
         (
             "workflow-override-npmjs",
+            None,
             """
             env:
               NPM_CONFIG_REGISTRY: https://registry.npmjs.org
@@ -687,13 +692,29 @@ def test_npm_publish_env_registry_precedence(tmp_path):
                 steps:
                   - uses: actions/setup-node@v6
                     with:
-                      registry-url: https://npm.pkg.github.com
+                      registry-url: https://packages.internal.example/
                   - run: npm publish
             """,
             1,
         ),
         (
             "inline-override-npmjs",
+            None,
+            """
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - uses: actions/setup-node@v6
+                    with:
+                      registry-url: https://packages.internal.example/
+                  - run: NPM_CONFIG_REGISTRY=https://registry.npmjs.org npm publish
+            """,
+            1,
+        ),
+        (
+            "scoped-step-override-npmjs",
+            {"name": "@myorg/pkg"},
             """
             jobs:
               publish:
@@ -702,12 +723,50 @@ def test_npm_publish_env_registry_precedence(tmp_path):
                   - uses: actions/setup-node@v6
                     with:
                       registry-url: https://npm.pkg.github.com
-                  - run: NPM_CONFIG_REGISTRY=https://registry.npmjs.org npm publish
+                      scope: '@myorg'
+                  - env:
+                      npm_config_@myorg:registry: https://registry.npmjs.org
+                    run: npm publish
             """,
             1,
         ),
         (
+            "scoped-inline-override-npmjs",
+            {"name": "@myorg/pkg"},
+            """
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - uses: actions/setup-node@v6
+                    with:
+                      registry-url: https://npm.pkg.github.com
+                      scope: '@myorg'
+                  - run: env npm_config_@myorg:registry=https://registry.npmjs.org npm publish
+            """,
+            1,
+        ),
+        (
+            "unscoped-env-does-not-override-scoped-setup",
+            {"name": "@myorg/pkg"},
+            """
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - uses: actions/setup-node@v6
+                    with:
+                      registry-url: https://npm.pkg.github.com
+                      scope: '@myorg'
+                  - env:
+                      NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+                    run: npm publish
+            """,
+            0,
+        ),
+        (
             "step-env-gh-pkg-no-setup-node",
+            None,
             """
             jobs:
               publish:
@@ -721,6 +780,7 @@ def test_npm_publish_env_registry_precedence(tmp_path):
         ),
         (
             "step-gh-pkg-overrides-job-npmjs",
+            None,
             """
             jobs:
               publish:
@@ -735,7 +795,10 @@ def test_npm_publish_env_registry_precedence(tmp_path):
             0,
         ),
     ]:
-        path = workflow(tmp_path, wf_body, f"{label}.yml")
+        case_dir = tmp_path / label
+        path = workflow(case_dir, wf_body, f"{label}.yml")
+        if pkg_json is not None:
+            (case_dir / "package.json").write_text(json.dumps(pkg_json), encoding="utf-8")
         assert run(path).returncode == expect_rc, label
 
 
@@ -1031,4 +1094,460 @@ def test_npm_shell_single_pass_comments_multiline_strings_and_heredocs(tmp_path)
     assert res2.returncode == 1
     assert [(v["job"], v["line"], v["rule"]) for v in json.loads(res2.stdout)["violations"]] == [
         ("publish", 7, "npm-token-secret"),
+    ]
+
+
+def test_npm_publish_runner_group_unresolved_matrix_and_empty_labels(tmp_path):
+    group_unresolved_matrix = workflow(tmp_path, """
+        jobs:
+          publish:
+            strategy:
+              matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+            runs-on:
+              group: self-hosted-group
+              labels: ${{ matrix.runner }}
+            steps:
+              - run: npm publish --access public
+        """, "group-unresolved-matrix.yml")
+    res = run("--json", group_unresolved_matrix)
+    assert res.returncode == 1
+    assert [(v["job"], v["label"], v["rule"]) for v in json.loads(res.stdout)["violations"]] == [
+        ("publish", "group:self-hosted-group:${{ matrix.runner }}", "npm-publish-non-hosted"),
+    ]
+
+    group_unresolved_waived = workflow(tmp_path, """
+        jobs:
+          publish:
+            strategy:
+              matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+            runs-on:
+              group: self-hosted-group # ade-ci-label-lint: allow-npm-token reviewed-group
+              labels: ${{ matrix.runner }}
+            steps:
+              - run: npm publish --access public
+        """, "group-unresolved-waived.yml")
+    assert run(group_unresolved_waived).returncode == 0
+
+    group_empty_labels = workflow(tmp_path, """
+        jobs:
+          publish:
+            runs-on:
+              group: self-hosted-group
+              labels: []
+            steps:
+              - run: npm publish --access public
+        """, "group-empty-labels.yml")
+    res_empty = run("--json", group_empty_labels)
+    assert res_empty.returncode == 1
+    assert [(v["job"], v["label"], v["rule"]) for v in json.loads(res_empty.stdout)["violations"]] == [
+        ("publish", "group:self-hosted-group", "npm-publish-non-hosted"),
+    ]
+
+    unresolved_no_group = workflow(tmp_path, """
+        jobs:
+          publish:
+            strategy:
+              matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
+            runs-on: ${{ matrix.runner }}
+            steps:
+              - run: npm publish --access public
+        """, "unresolved-no-group.yml")
+    res_nogroup = run("--json", unresolved_no_group)
+    assert res_nogroup.returncode == 1
+    assert [(v["job"], v["label"], v["rule"]) for v in json.loads(res_nogroup.stdout)["violations"]] == [
+        ("publish", "${{ matrix.runner }}", "npm-publish-non-hosted"),
+    ]
+
+
+def test_npm_publish_setup_node_default_scope_and_per_key_precedence(tmp_path):
+    gh_no_scope_unscoped = workflow(tmp_path / "p1", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v7
+                with:
+                  registry-url: https://npm.pkg.github.com
+              - run: npm publish
+        """, "gh-no-scope-unscoped.yml")
+    (tmp_path / "p1" / "package.json").write_text(json.dumps({"name": "unscoped-pkg"}), encoding="utf-8")
+    assert run(gh_no_scope_unscoped).returncode == 1
+
+    gh_no_scope_scoped = workflow(tmp_path / "p2", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v7
+                with:
+                  registry-url: https://npm.pkg.github.com
+              - run: npm publish
+        """, "gh-no-scope-scoped.yml")
+    (tmp_path / "p2" / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
+    assert run(gh_no_scope_scoped).returncode == 1
+
+    project_overrides_setup_scoped = workflow(tmp_path / "p3", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v7
+                with:
+                  registry-url: https://npm.pkg.github.com
+                  scope: '@myorg'
+              - run: npm publish
+        """, "proj-overrides-setup-scoped.yml")
+    (tmp_path / "p3" / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
+    (tmp_path / "p3" / ".npmrc").write_text("@myorg:registry=https://registry.npmjs.org\n", encoding="utf-8")
+    assert run(project_overrides_setup_scoped).returncode == 1
+
+    project_overrides_setup_default = workflow(tmp_path / "p4", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v7
+                with:
+                  registry-url: https://packages.internal.example/
+              - run: npm publish
+        """, "proj-overrides-setup-default.yml")
+    (tmp_path / "p4" / "package.json").write_text(json.dumps({"name": "unscoped-pkg"}), encoding="utf-8")
+    (tmp_path / "p4" / ".npmrc").write_text("registry=https://registry.npmjs.org\n", encoding="utf-8")
+    assert run(project_overrides_setup_default).returncode == 1
+
+    cli_generic_loses_to_project_scoped = workflow(tmp_path / "p5", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish --registry https://packages.internal.example/
+        """, "cli-generic-loses.yml")
+    (tmp_path / "p5" / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
+    (tmp_path / "p5" / ".npmrc").write_text("@myorg:registry=https://registry.npmjs.org\n", encoding="utf-8")
+    assert run(cli_generic_loses_to_project_scoped).returncode == 1
+
+    pubcfg_generic_loses_to_project_scoped = workflow(tmp_path / "p6", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish
+        """, "pubcfg-generic-loses.yml")
+    (tmp_path / "p6" / "package.json").write_text(
+        json.dumps({"name": "@myorg/pkg", "publishConfig": {"registry": "https://packages.internal.example/"}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "p6" / ".npmrc").write_text("@myorg:registry=https://registry.npmjs.org\n", encoding="utf-8")
+    assert run(pubcfg_generic_loses_to_project_scoped).returncode == 1
+
+    cli_scoped_beats_project_scoped = workflow(tmp_path / "p7", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish --@myorg:registry=https://packages.internal.example/
+        """, "cli-scoped-beats.yml")
+    (tmp_path / "p7" / "package.json").write_text(json.dumps({"name": "@myorg/pkg"}), encoding="utf-8")
+    (tmp_path / "p7" / ".npmrc").write_text("@myorg:registry=https://registry.npmjs.org\n", encoding="utf-8")
+    assert run(cli_scoped_beats_project_scoped).returncode == 0
+
+    userconfig_override_clears_setup = workflow(tmp_path / "p8", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - uses: actions/setup-node@v7
+                with:
+                  registry-url: https://packages.internal.example/
+              - run: npm publish --userconfig=./custom.npmrc
+        """, "userconfig-override.yml")
+    assert run(userconfig_override_clears_setup).returncode == 1
+
+
+def test_npm_publish_working_dir_cd_positional_and_unresolved_targets(tmp_path):
+    def make_monorepo(name, sub_pubcfg=None, root_npmrc="registry=https://packages.internal.example/\n"):
+        root = tmp_path / name
+        sub = root / "packages" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(json.dumps({"name": "root-pkg"}), encoding="utf-8")
+        if root_npmrc is not None:
+            (root / ".npmrc").write_text(root_npmrc, encoding="utf-8")
+        sub_pkg = {"name": "sub-pkg"}
+        if sub_pubcfg is not None:
+            sub_pkg["publishConfig"] = sub_pubcfg
+        (sub / "package.json").write_text(json.dumps(sub_pkg), encoding="utf-8")
+        return root
+
+    r1 = make_monorepo("wd-pubcfg", {"registry": "https://registry.npmjs.org"})
+    wf1 = workflow(r1, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - working-directory: packages/sub
+                run: npm publish
+        """, "wd-pubcfg.yml")
+    assert run(wf1).returncode == 1
+
+    r2 = make_monorepo("wd-no-sub-npmrc")
+    wf2 = workflow(r2, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - working-directory: packages/sub
+                run: npm publish
+        """, "wd-no-sub-npmrc.yml")
+    assert run(wf2).returncode == 1
+
+    r3 = make_monorepo("job-default-wd", {"registry": "https://registry.npmjs.org"})
+    wf3 = workflow(r3, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            defaults:
+              run:
+                working-directory: packages/sub
+            steps:
+              - run: npm publish
+        """, "job-default-wd.yml")
+    assert run(wf3).returncode == 1
+
+    r4 = make_monorepo("wf-default-wd", {"registry": "https://registry.npmjs.org"})
+    wf4 = workflow(r4, """
+        defaults:
+          run:
+            working-directory: packages/sub
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish
+        """, "wf-default-wd.yml")
+    assert run(wf4).returncode == 1
+
+    r5 = make_monorepo("cd-static", {"registry": "https://registry.npmjs.org"})
+    wf5 = workflow(r5, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  cd packages/sub && npm publish
+        """, "cd-static.yml")
+    assert run(wf5).returncode == 1
+
+    r6 = make_monorepo("cd-dynamic")
+    wf6 = workflow(r6, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  cd "$DIR" && npm publish
+        """, "cd-dynamic.yml")
+    assert run(wf6).returncode == 1
+
+    r7 = make_monorepo("subshell-no-leak", {"registry": "https://registry.npmjs.org"})
+    wf7 = workflow(r7, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  (cd packages/sub && npm publish --dry-run)
+                  npm publish
+        """, "subshell-no-leak.yml")
+    assert run(wf7).returncode == 0
+
+    r8 = make_monorepo("pos-npmjs", {"registry": "https://registry.npmjs.org"})
+    wf8 = workflow(r8, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish ./packages/sub
+        """, "pos-npmjs.yml")
+    assert run(wf8).returncode == 1
+
+    r9 = make_monorepo("pos-gh", {"registry": "https://npm.pkg.github.com"})
+    wf9 = workflow(r9, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: npm publish ./packages/sub
+        """, "pos-gh.yml")
+    assert run(wf9).returncode == 0
+
+    for label, cmd in [
+        ("matrix-wd", None),
+        ("tarball", "npm publish ./dist/pkg.tgz"),
+        ("git-shorthand", "npm publish packages/sub"),
+        ("workspace-flag", "npm publish -w packages/sub"),
+    ]:
+        r = make_monorepo(f"unresolved-{label}")
+        if label == "matrix-wd":
+            body = """
+                jobs:
+                  publish:
+                    runs-on: self-hosted
+                    steps:
+                      - working-directory: ${{ matrix.dir }}
+                        run: npm publish
+                """
+        else:
+            body = f"""
+                jobs:
+                  publish:
+                    runs-on: self-hosted
+                    steps:
+                      - run: {cmd}
+                """
+        assert run(workflow(r, body, f"{label}.yml")).returncode == 1, label
+
+
+@pytest.mark.parametrize(("cmd", "expect_rc"), [
+    ("npm publish --no-dry-run=false", 0),
+    ("npm publish --no-dry-run=true", 1),
+    ("npm publish --dry-run --no-dry-run=true", 1),
+    ("npm publish --dry-run --no-dry-run=0", 1),
+    ("npm publish --dry-run --no-dry-run=false", 0),
+    ("npm publish --dry-run=false --no-dry-run=false", 0),
+    ("npm publish --no-dry-run=FALSE", 1),
+    ("npm publish --dry-run=FALSE", 0),
+])
+def test_npm_publish_negated_dry_run_equals_and_case_sensitivity(tmp_path, cmd, expect_rc):
+    path = workflow(tmp_path, f"""
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: {cmd}
+        """, "neg-dry-run.yml")
+    assert run(path).returncode == expect_rc
+
+
+def test_npm_shell_token_continuity_arith_and_empty_heredoc(tmp_path):
+    split_cmd = workflow(tmp_path / "s1", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  np\\
+                  m pub\\
+                  lish
+        """, "split-cmd.yml")
+    assert run(split_cmd).returncode == 1
+
+    split_reg = workflow(tmp_path / "s2", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  npm publish --reg\\
+                  istry=https://registry.npmjs.org
+        """, "split-reg.yml")
+    (tmp_path / "s2" / ".npmrc").write_text("registry=https://packages.internal.example/\n", encoding="utf-8")
+    assert run(split_reg).returncode == 1
+
+    for label, script in [
+        ("arith-plain", "(( x = 1 << 2 ))\nnpm publish"),
+        ("arith-if", "if (( x << 1 )); then npm publish; fi"),
+        ("arith-for", "for (( i=0; i < (1 << 2); i++ )); do npm publish; done"),
+        ("arith-and", "(( a <<= 2 )) && npm publish"),
+        ("nested-subshell", "((npm publish); echo ok)"),
+    ]:
+        wf = workflow(tmp_path / label, f"""
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - run: |
+                      {textwrap.indent(script, "                      ").lstrip()}
+            """, f"{label}.yml")
+        assert run(wf).returncode == 1, label
+
+    arith_secret = workflow(tmp_path / "arith-secret", """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  (( x = ${{ secrets.NPM_TOKEN }} << 1 ))
+        """, "arith-secret.yml")
+    res_as = run("--json", arith_secret)
+    assert res_as.returncode == 1
+    assert [(v["job"], v["rule"]) for v in json.loads(res_as.stdout)["violations"]] == [
+        ("publish", "npm-token-secret"),
+    ]
+
+    empty_hd_sq = workflow(tmp_path / "hd1", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  cat <<''
+                  npm publish
+
+                  echo done
+        """, "hd-sq.yml")
+    assert run(empty_hd_sq).returncode == 0
+
+    empty_hd_dq = workflow(tmp_path / "hd2", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  cat <<""
+                  npm publish
+
+                  echo done
+        """, "hd-dq.yml")
+    assert run(empty_hd_dq).returncode == 0
+
+    empty_hd_tab = workflow(tmp_path / "hd3", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  cat <<-''
+                  npm publish
+                  \t
+                  echo done
+        """, "hd-tab.yml")
+    assert run(empty_hd_tab).returncode == 0
+
+    empty_hd_after = workflow(tmp_path / "hd4", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  cat <<''
+                  body
+
+                  npm publish
+        """, "hd-after.yml")
+    assert run(empty_hd_after).returncode == 1
+
+    empty_hd_secret = workflow(tmp_path / "hd5", """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  cat <<''
+                  ${{ secrets.NPM_TOKEN }}
+
+        """, "hd-secret.yml")
+    res_hd = run("--json", empty_hd_secret)
+    assert res_hd.returncode == 1
+    assert [(v["job"], v["rule"]) for v in json.loads(res_hd.stdout)["violations"]] == [
+        ("publish", "npm-token-secret"),
     ]
