@@ -264,10 +264,109 @@ def _classify_registry(value):
     return _parse_registry_url(value)[0]
 
 
+def _normalize_scope_opt(val):
+    if val is None:
+        return None
+    text = val.strip()
+    if not text:
+        return None
+    if "${{" in text or "$" in text:
+        return "<unresolved>"
+    low = text.lower()
+    return low if low.startswith("@") else f"@{low}"
+
+
+def _find_closing_gha_expr(text, start):
+    """Return index right after closing '}}' for a GitHub Actions expression at start, else None."""
+    k = start + 3
+    n = len(text)
+    in_sq = False
+    while k < n:
+        c = text[k]
+        if in_sq:
+            if c == "'":
+                if k + 1 < n and text[k + 1] == "'":
+                    k += 2
+                    continue
+                in_sq = False
+            k += 1
+            continue
+        if c == "'":
+            in_sq = True
+            k += 1
+            continue
+        if c == "}" and k + 1 < n and text[k + 1] == "}":
+            return k + 2
+        k += 1
+    return None
+
+
+def _leading_brace_count(tokens):
+    count = 0
+    for tok in tokens:
+        if tok == "{":
+            count += 1
+            continue
+        if tok in SHELL_KEYWORDS or ENV_ASSIGN.match(tok):
+            continue
+        break
+    return count
+
+
+def _is_closing_brace_cmd(tokens):
+    return _strip_redirections(tokens) == ["}"]
+
+
+def _match_brace_groups(cmds):
+    """Pair '{' and '}' tokens per subshell and classify each group's cwd effect."""
+    opens = {}
+    closes = {}
+    subshell_stacks = [[]]
+    for idx, cmd in enumerate(cmds):
+        subshell = cmd.get("subshell")
+        if subshell == "(":
+            subshell_stacks.append([])
+            continue
+        if subshell == ")":
+            if len(subshell_stacks) > 1:
+                for open_idx, open_ord, _ in subshell_stacks.pop():
+                    opens.setdefault(open_idx, []).append((open_ord, "unresolved"))
+            continue
+        tokens = cmd["tokens"]
+        stack = subshell_stacks[-1]
+        bcount = _leading_brace_count(tokens)
+        if bcount:
+            sep_before = cmd.get("sep_before")
+            for ord_idx in range(bcount):
+                stack.append((idx, ord_idx, sep_before))
+        if _is_closing_brace_cmd(tokens) and stack:
+            open_idx, open_ord, open_sep = stack.pop()
+            close_sep = cmd.get("sep_after")
+            if close_sep in ("|", "|&", "&"):
+                mode = "subshell"
+            elif open_sep in ("|", "|&"):
+                mode = "lastpipe"
+            elif open_sep == "||" or (open_sep == "&&" and close_sep != "&&"):
+                mode = "conditional"
+            elif open_sep == "&&" and close_sep == "&&":
+                mode = "and_conditional"
+            else:
+                mode = "inline"
+            opens.setdefault(open_idx, []).append((open_ord, mode))
+            closes[idx] = mode
+    for stack in subshell_stacks:
+        for open_idx, open_ord, _ in stack:
+            opens.setdefault(open_idx, []).append((open_ord, "unresolved"))
+    for open_idx in opens:
+        opens[open_idx].sort()
+    return opens, closes
+
+
 def _env_registry_values(mapping):
     default_reg = None
     scoped = {}
     userconfig_val = None
+    scope_val = None
     for key, value in entries(mapping):
         if key.id != "scalar" or value.id != "scalar":
             continue
@@ -280,7 +379,9 @@ def _env_registry_values(mapping):
                 scoped[scope] = value.value
         elif kl == "npm_config_userconfig":
             userconfig_val = value.value
-    return default_reg, scoped, userconfig_val
+        elif kl == "npm_config_scope" and value.value != "":
+            scope_val = value.value
+    return default_reg, scoped, userconfig_val, scope_val
 
 
 def _workflow_repo_root(workflow_path):
@@ -471,8 +572,7 @@ def _parse_npmrc(path):
         if key == "registry":
             default_reg = val
         elif key == "scope":
-            sc = val.lower()
-            default_scope = (sc if sc.startswith("@") else f"@{sc}") if sc else None
+            default_scope = val
         elif key.startswith("@") and key.endswith(":registry"):
             scoped[key.split(":", 1)[0]] = val
     return default_reg, scoped, default_scope
@@ -484,6 +584,7 @@ def _read_package_manifest(pkg_dir):
         "package_scope": None,
         "publish_config_reg": None,
         "publish_config_scoped": {},
+        "publish_config_scope": None,
     }
     if pkg_dir is None:
         return info
@@ -503,6 +604,9 @@ def _read_package_manifest(pkg_dir):
                 reg = pub_cfg.get("registry")
                 if isinstance(reg, str):
                     info["publish_config_reg"] = reg
+                pub_scope = pub_cfg.get("scope")
+                if isinstance(pub_scope, str):
+                    info["publish_config_scope"] = pub_scope
                 for k, v in pub_cfg.items():
                     if isinstance(k, str) and isinstance(v, str):
                         kl = k.strip().lower()
@@ -556,16 +660,31 @@ def _scan_shell_script(text, *, _depth=0):
             cmd_lines.clear()
             emitted_hits = commands[-1]["secret_hits"]
             if pending_nested:
-                commands.append({"tokens": [], "waived": False, "secret_hits": [], "subshell": "(", "sep_before": None, "sep_after": None})
-                for ncmd in pending_nested:
-                    entry = dict(ncmd)
-                    entry["secret_hits"] = []
-                    entry["waived"] = bool(ncmd.get("waived") or waived)
-                    commands.append(entry)
-                commands.append({"tokens": [], "waived": False, "secret_hits": [], "subshell": ")", "sep_before": None, "sep_after": None})
+                for group in pending_nested:
+                    if not group:
+                        continue
+                    commands.append({"tokens": [], "waived": False, "secret_hits": [], "subshell": "(", "sep_before": None, "sep_after": None})
+                    for ncmd in group:
+                        entry = dict(ncmd)
+                        entry["secret_hits"] = []
+                        entry["waived"] = bool(ncmd.get("waived") or waived)
+                        commands.append(entry)
+                    commands.append({"tokens": [], "waived": False, "secret_hits": [], "subshell": ")", "sep_before": None, "sep_after": None})
                 pending_nested.clear()
         cur_sep = next_sep
         return emitted_hits
+
+    def consume_gha_expr(end_idx):
+        nonlocal i, line_idx, has_tok
+        has_tok = True
+        while i < end_idx:
+            c = text[i]
+            cur.append(c)
+            if c == "\n":
+                line_idx += 1
+            elif c != "\r":
+                record(c)
+            i += 1
 
     def try_consume_arith_cmd():
         nonlocal i, line_idx, has_tok
@@ -671,6 +790,11 @@ def _scan_shell_script(text, *, _depth=0):
         cur.append("$(")
         record("$(")
         while i < n and depth > 0:
+            if text[i : i + 3] == "${{":
+                end_idx = _find_closing_gha_expr(text, i)
+                if end_idx is not None:
+                    consume_gha_expr(end_idx)
+                    continue
             ch = text[i]
             if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
                 i += 2
@@ -688,6 +812,11 @@ def _scan_shell_script(text, *, _depth=0):
                 record(ch)
                 i += 1
                 while i < n and text[i] != "'":
+                    if text[i : i + 3] == "${{":
+                        end_idx = _find_closing_gha_expr(text, i)
+                        if end_idx is not None:
+                            consume_gha_expr(end_idx)
+                            continue
                     c = text[i]
                     cur.append(c)
                     if c == "\n":
@@ -704,6 +833,11 @@ def _scan_shell_script(text, *, _depth=0):
                 record(ch)
                 i += 1
                 while i < n and text[i] != '"':
+                    if text[i : i + 3] == "${{":
+                        end_idx = _find_closing_gha_expr(text, i)
+                        if end_idx is not None:
+                            consume_gha_expr(end_idx)
+                            continue
                     if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
                         i += 2
                         line_idx += 1
@@ -747,7 +881,7 @@ def _scan_shell_script(text, *, _depth=0):
                 i += 1
         if not is_arith and depth == 0 and _depth < 8:
             inner = text[inner_start : i - 1]
-            pending_nested.extend(_scan_shell_script(inner, _depth=_depth + 1))
+            pending_nested.append(_scan_shell_script(inner, _depth=_depth + 1))
 
     def consume_backtick(in_double_quotes=False):
         nonlocal i, line_idx
@@ -793,7 +927,7 @@ def _scan_shell_script(text, *, _depth=0):
             record(bc)
             i += 1
         if _depth < 8:
-            pending_nested.extend(_scan_shell_script("".join(inner_chars), _depth=_depth + 1))
+            pending_nested.append(_scan_shell_script("".join(inner_chars), _depth=_depth + 1))
 
     def parse_heredoc_delim():
         nonlocal i
@@ -860,6 +994,11 @@ def _scan_shell_script(text, *, _depth=0):
             i += 3
             line_idx += 1
             continue
+        if text[i : i + 3] == "${{":
+            end_idx = _find_closing_gha_expr(text, i)
+            if end_idx is not None:
+                consume_gha_expr(end_idx)
+                continue
         if ch == "$" and i + 1 < n and text[i + 1] == "'":
             has_tok = True
             record("$'")
@@ -897,6 +1036,11 @@ def _scan_shell_script(text, *, _depth=0):
             record("'")
             i += 1
             while i < n and text[i] != "'":
+                if text[i : i + 3] == "${{":
+                    end_idx = _find_closing_gha_expr(text, i)
+                    if end_idx is not None:
+                        consume_gha_expr(end_idx)
+                        continue
                 c = text[i]
                 cur.append(c)
                 if c == "\n":
@@ -913,6 +1057,11 @@ def _scan_shell_script(text, *, _depth=0):
             record('"')
             i += 1
             while i < n and text[i] != '"':
+                if text[i : i + 3] == "${{":
+                    end_idx = _find_closing_gha_expr(text, i)
+                    if end_idx is not None:
+                        consume_gha_expr(end_idx)
+                        continue
                 if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
                     i += 2
                     line_idx += 1
@@ -986,7 +1135,11 @@ def _scan_shell_script(text, *, _depth=0):
             i += 3
             continue
         if text[i : i + 2] == "<<":
-            flush_tok()
+            if has_tok and "".join(cur).isdigit():
+                cur.clear()
+                has_tok = False
+            else:
+                flush_tok()
             i += 2
             delim, strip_tabs = parse_heredoc_delim()
             if delim is not None:
@@ -1109,6 +1262,7 @@ def _parse_publish_command(tokens):
     inline_registry = None
     inline_scoped_registries = {}
     inline_userconfig = None
+    inline_scope = None
     env_chdir = None
     env_chdir_unresolved = False
     while idx < len(cleaned):
@@ -1120,6 +1274,8 @@ def _parse_publish_command(tokens):
                 inline_registry = assign.group(2)
             elif kl == "npm_config_userconfig":
                 inline_userconfig = assign.group(2)
+            elif kl == "npm_config_scope" and assign.group(2) != "":
+                inline_scope = assign.group(2)
             idx += 1
             continue
         if tok in SHELL_KEYWORDS:
@@ -1145,6 +1301,8 @@ def _parse_publish_command(tokens):
                             inline_registry = wassign.group(2)
                         elif kl == "npm_config_userconfig":
                             inline_userconfig = wassign.group(2)
+                        elif kl == "npm_config_scope" and wassign.group(2) != "":
+                            inline_scope = wassign.group(2)
                         idx += 1
                     elif wtok in ("-C", "--chdir") and idx + 1 < len(cleaned):
                         env_chdir = cleaned[idx + 1]
@@ -1198,6 +1356,7 @@ def _parse_publish_command(tokens):
     flag_registry = None
     flag_scoped_registries = {}
     flag_userconfig = None
+    flag_scope = None
     npm_prefix = None
     tool_cwd = None
     tool_dir_unresolved = False
@@ -1258,6 +1417,14 @@ def _parse_publish_command(tokens):
             continue
         if low.startswith("--userconfig="):
             flag_userconfig = arg.split("=", 1)[1]
+            continue
+        if low == "--scope":
+            if j + 1 < len(args):
+                flag_scope = args[j + 1]
+                skip_next = True
+            continue
+        if low.startswith("--scope="):
+            flag_scope = arg.split("=", 1)[1]
             continue
         # Apply directory flags according to each package manager's actual semantics.
         if tool == "npm":
@@ -1367,9 +1534,11 @@ def _parse_publish_command(tokens):
         "flag_registry": flag_registry,
         "flag_scoped_registries": flag_scoped_registries,
         "flag_userconfig": flag_userconfig,
+        "flag_scope": flag_scope,
         "inline_registry": inline_registry,
         "inline_scoped_registries": inline_scoped_registries,
         "inline_userconfig": inline_userconfig,
+        "inline_scope": inline_scope,
         "env_chdir": env_chdir,
         "env_chdir_unresolved": env_chdir_unresolved,
         "npm_prefix": npm_prefix,
@@ -1408,8 +1577,8 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
     setup_dynamic_taint = False
     setup_unconditional_userconfig = False
     setup_any_userconfig = False
-    wf_reg, wf_scoped, wf_userconfig = _env_registry_values(workflow_env)
-    job_reg, job_scoped, job_userconfig = _env_registry_values(field(job, "env"))
+    wf_reg, wf_scoped, wf_userconfig, wf_scope = _env_registry_values(workflow_env)
+    job_reg, job_scoped, job_userconfig, job_scope = _env_registry_values(field(job, "env"))
     job_defaults_wd = field(field(field(job, "defaults"), "run"), "working-directory")
     repo_root = _workflow_repo_root(workflow_path)
     npmrc_cache = {}
@@ -1454,7 +1623,7 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
                 else:
                     if not step_has_if or reg_class in ("npmjs", "unresolved"):
                         setup_default_reg = reg_val.value
-        step_reg, step_scoped, step_userconfig = _env_registry_values(field(step, "env"))
+        step_reg, step_scoped, step_userconfig, step_scope = _env_registry_values(field(step, "env"))
         run_key, run_node = pair(step, "run")
         if run_node is None or run_node.id != "scalar":
             continue
@@ -1478,25 +1647,60 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
             cur_unresolved = resolved_wd is None
             cur_explicit = True
         subshell_stack = []
+        brace_stack = []
         control_flow_depth = 0
         lastpipe_enabled = False
         cd_and_conditional = False
 
-        for cmd in _scan_shell_script(run_node.value):
+        cmds = _scan_shell_script(run_node.value)
+        brace_opens, _ = _match_brace_groups(cmds)
+
+        for cmd_idx, cmd in enumerate(cmds):
             subshell = cmd.get("subshell")
             if subshell == "(":
-                subshell_stack.append((cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth))
+                subshell_stack.append((cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, list(brace_stack)))
+                brace_stack = []
                 continue
             if subshell == ")":
                 if subshell_stack:
-                    cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth = subshell_stack.pop()
+                    cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, brace_stack = subshell_stack.pop()
                 continue
+            if cmd_idx in brace_opens:
+                for _, open_mode in brace_opens[cmd_idx]:
+                    brace_stack.append((open_mode, (cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth)))
+                    if open_mode == "unresolved":
+                        cur_dir = None
+                        cur_unresolved = True
+                        cur_explicit = True
             if cd_and_conditional and cmd.get("sep_before") != "&&":
                 cur_dir = None
                 cur_unresolved = True
                 cur_explicit = True
                 cd_and_conditional = False
             tokens = cmd["tokens"]
+            if _is_closing_brace_cmd(tokens):
+                if brace_stack:
+                    open_mode, saved = brace_stack.pop()
+                    saved_dir, saved_unres, saved_expl, saved_and, saved_cf = saved
+                    changed = (cur_dir, cur_unresolved, cur_explicit) != (saved_dir, saved_unres, saved_expl)
+                    if open_mode == "subshell":
+                        cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth = saved
+                    elif open_mode == "lastpipe":
+                        cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth = saved
+                        if changed and lastpipe_enabled:
+                            cur_dir = None
+                            cur_unresolved = True
+                            cur_explicit = True
+                    elif open_mode == "conditional":
+                        if changed:
+                            cur_dir = None
+                            cur_unresolved = True
+                            cur_explicit = True
+                            cd_and_conditional = False
+                    elif open_mode == "and_conditional":
+                        if changed:
+                            cd_and_conditional = True
+                continue
             if tokens and tokens[0] == "shopt" and "-s" in tokens and "lastpipe" in tokens:
                 lastpipe_enabled = True
             lead = next((t for t in tokens if t not in ("{", "!")), None)
@@ -1506,9 +1710,10 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
             elif lead in CONTROL_CLOSE:
                 control_flow_depth = max(0, control_flow_depth - 1)
                 in_cf_for_cmd = control_flow_depth > 0
+            eff_sep_before = None if cmd_idx in brace_opens else cmd.get("sep_before")
             dir_change = _parse_dir_change(
                 tokens,
-                cmd.get("sep_before"),
+                eff_sep_before,
                 cmd.get("sep_after"),
                 in_control_flow=in_cf_for_cmd,
             )
@@ -1672,13 +1877,32 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
                 None,
             )
 
+            raw_opt_scope = next(
+                (
+                    val
+                    for val in (
+                        parsed["flag_scope"],
+                        manifest["publish_config_scope"],
+                        parsed["inline_scope"],
+                        step_scope,
+                        job_scope,
+                        wf_scope,
+                        npmrc_default_scope,
+                        user_default_scope,
+                    )
+                    if val is not None
+                ),
+                None,
+            )
+            eff_opt_scope = _normalize_scope_opt(raw_opt_scope)
+            if eff_opt_scope == "<unresolved>":
+                return True
+
             if manifest["manifest_known"]:
                 pkg_scope = manifest["package_scope"]
                 effective = _resolve_scoped_registry(pkg_scope, all_scoped_sources) if pkg_scope else None
-                if effective is None and pkg_scope is None:
-                    eff_opt_scope = npmrc_default_scope or user_default_scope
-                    if eff_opt_scope:
-                        effective = _resolve_scoped_registry(eff_opt_scope, all_scoped_sources)
+                if effective is None and eff_opt_scope:
+                    effective = _resolve_scoped_registry(eff_opt_scope, all_scoped_sources)
                 if effective is None:
                     effective = resolved_default_reg
                 if effective is not None and _classify_registry(effective) == "other":

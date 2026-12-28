@@ -1962,3 +1962,226 @@ def test_npm_lint_bugbot_regressions(tmp_path):
     assert [(v["job"], v["rule"]) for v in json.loads(res_ml.stdout)["violations"]] == [
         ("publish", "npm-token-secret"),
     ]
+
+
+def test_npm_lint_r4_regressions(tmp_path):
+    # Finding 1: npm scope fallback across scoped/unscoped manifests, CLI, env, publishConfig, empty reset.
+    def make_scope_repo(name, pkg_json, npmrc):
+        root = tmp_path / name
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(json.dumps(pkg_json), encoding="utf-8")
+        (root / ".npmrc").write_text(npmrc, encoding="utf-8")
+        return root
+
+    s1 = make_scope_repo(
+        "scope-fallback-scoped-pkg",
+        {"name": "@other/pkg"},
+        "registry=https://packages.internal.example/\nscope=@npmjsscope\n@npmjsscope:registry=https://registry.npmjs.org\n",
+    )
+    assert run(workflow(s1, "jobs:\n  p:\n    runs-on: self-hosted\n    steps:\n      - run: npm publish\n", "s1.yml")).returncode == 1
+
+    for label, cmd in [
+        ("scope-cli-eq", "npm publish --scope=@npmjsscope"),
+        ("scope-cli-space", "npm publish --scope @npmjsscope"),
+        ("scope-dynamic", 'npm publish --scope="$SCOPE"'),
+    ]:
+        s = make_scope_repo(
+            label,
+            {"name": "unscoped-pkg"},
+            "registry=https://packages.internal.example/\n@npmjsscope:registry=https://registry.npmjs.org\n",
+        )
+        assert run(workflow(s, f"jobs:\n  p:\n    runs-on: self-hosted\n    steps:\n      - run: {cmd}\n", f"{label}.yml")).returncode == 1, label
+
+    s_env = make_scope_repo(
+        "scope-env",
+        {"name": "unscoped-pkg"},
+        "registry=https://packages.internal.example/\n@npmjsscope:registry=https://registry.npmjs.org\n",
+    )
+    wf_env = workflow(s_env, """
+        jobs:
+          p:
+            runs-on: self-hosted
+            steps:
+              - env:
+                  NPM_CONFIG_SCOPE: '@npmjsscope'
+                run: npm publish
+        """, "s-env.yml")
+    assert run(wf_env).returncode == 1
+
+    s_pubcfg = make_scope_repo(
+        "scope-pubcfg",
+        {"name": "unscoped-pkg", "publishConfig": {"scope": "@npmjsscope"}},
+        "registry=https://packages.internal.example/\n@npmjsscope:registry=https://registry.npmjs.org\n",
+    )
+    assert run(workflow(s_pubcfg, "jobs:\n  p:\n    runs-on: self-hosted\n    steps:\n      - run: npm publish\n", "s-pubcfg.yml")).returncode == 1
+
+    for label, cmd in [
+        ("scope-cli-empty-resets", "npm publish --scope="),
+        ("scope-cli-other-overrides", "npm publish --scope=@other"),
+    ]:
+        s_ok = make_scope_repo(
+            label,
+            {"name": "unscoped-pkg"},
+            "registry=https://packages.internal.example/\nscope=@npmjsscope\n@npmjsscope:registry=https://registry.npmjs.org\n",
+        )
+        assert run(workflow(s_ok, f"jobs:\n  p:\n    runs-on: self-hosted\n    steps:\n      - run: {cmd}\n", f"{label}.yml")).returncode == 0, label
+
+    # Finding 2: piped, backgrounded, and conditional brace groups must not mutate parent cwd.
+    def make_pair(name, root_reg, child_reg):
+        root = tmp_path / name
+        sub = root / "packages" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(json.dumps({"name": "root", "publishConfig": {"registry": root_reg}}), encoding="utf-8")
+        (sub / "package.json").write_text(json.dumps({"name": "sub", "publishConfig": {"registry": child_reg}}), encoding="utf-8")
+        return root
+
+    for label, script in [
+        ("brace-pipe-inline", "{ cd packages/sub; } | cat; npm publish"),
+        ("brace-pipe-multiline", "{\n  cd packages/sub\n} | cat\nnpm publish"),
+        ("brace-pipe-redir", "{ cd packages/sub; } 2>/dev/null | cat; npm publish"),
+        ("brace-pipe-nested", "{ { cd packages/sub; }; } | cat; npm publish"),
+        ("brace-bg", "{ cd packages/sub; } & npm publish"),
+        ("brace-pipe-in", "echo hi | { cd packages/sub; }; npm publish"),
+        ("brace-false-and", "false && { cd packages/sub; }; npm publish"),
+        ("brace-false-or", "false || { cd packages/sub; }; npm publish"),
+    ]:
+        r = make_pair(label, "https://registry.npmjs.org", "https://packages.internal.example/")
+        wf = workflow(r, f"""
+            jobs:
+              publish:
+                runs-on: self-hosted
+                steps:
+                  - run: |
+                      {textwrap.indent(script, "                      ").lstrip()}
+            """, f"{label}.yml")
+        assert run(wf).returncode == 1, label
+
+    r_inner = make_pair("brace-inner-pub", "https://packages.internal.example/", "https://registry.npmjs.org")
+    wf_inner = workflow(r_inner, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  { cd packages/sub; npm publish; } | cat
+        """, "brace-inner.yml")
+    assert run(wf_inner).returncode == 1
+
+    r_outer_tp = make_pair("brace-outer-tp", "https://packages.internal.example/", "https://registry.npmjs.org")
+    wf_outer_tp = workflow(r_outer_tp, """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  { cd packages/sub; } | cat; npm publish
+        """, "brace-outer-tp.yml")
+    assert run(wf_outer_tp).returncode == 0
+
+    # Finding 3: sibling command substitutions are isolated from each other.
+    for label, cmd in [
+        ("sib-subst", 'echo "$(cd packages/sub && pwd)" "$(npm publish)"'),
+        ("sib-backtick", "echo `cd packages/sub && pwd` `npm publish`"),
+    ]:
+        r = make_pair(label, "https://registry.npmjs.org", "https://packages.internal.example/")
+        wf = workflow(r, f"jobs:\n  p:\n    runs-on: self-hosted\n    steps:\n      - run: |\n          {cmd}\n", f"{label}.yml")
+        assert run(wf).returncode == 1, label
+
+    r_sib_tp = make_pair("sib-tp", "https://packages.internal.example/", "https://registry.npmjs.org")
+    wf_sib_tp = workflow(r_sib_tp, """
+        jobs:
+          p:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  echo "$(cd packages/sub && pwd)" "$(npm publish)"
+        """, "sib-tp.yml")
+    assert run(wf_sib_tp).returncode == 0
+
+    # Finding 4: unquoted multiline GitHub Actions expressions and command-bound waivers.
+    unquoted_ml = workflow(tmp_path / "gha-uq", """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  echo ${{
+                    secrets.NPM_TOKEN
+                  }}
+        """, "gha-uq.yml")
+    res_uq = run("--json", unquoted_ml)
+    assert res_uq.returncode == 1
+    assert [(v["job"], v["line"], v["rule"]) for v in json.loads(res_uq.stdout)["violations"]] == [
+        ("publish", 6, "npm-token-secret"),
+    ]
+
+    unquoted_waived = workflow(tmp_path / "gha-waived", """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  echo ${{
+                    secrets.NPM_TOKEN
+                  }} # ade-ci-label-lint: allow-npm-token legacy
+        """, "gha-waived.yml")
+    assert run(unquoted_waived).returncode == 0
+
+    unquoted_later_waiver = workflow(tmp_path / "gha-later", """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  echo ${{
+                    secrets.NPM_TOKEN
+                  }}; echo ok # ade-ci-label-lint: allow-npm-token only-echo
+        """, "gha-later.yml")
+    assert run(unquoted_later_waiver).returncode == 1
+
+    unquoted_fake_waiver = workflow(tmp_path / "gha-fake", """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  echo ${{ ' # ade-ci-label-lint: allow-npm-token fake' }} ${{ secrets.NPM_TOKEN }}
+        """, "gha-fake.yml")
+    assert run(unquoted_fake_waiver).returncode == 1
+
+    sq_ml = workflow(tmp_path / "gha-sq", """
+        jobs:
+          publish:
+            runs-on: ubuntu-latest
+            steps:
+              - run: |
+                  echo '${{
+                    secrets['NPM_TOKEN']
+                  }}'
+        """, "gha-sq.yml")
+    assert run(sq_ml).returncode == 1
+
+    # Finding 5: numbered heredoc descriptors must not enter argv.
+    hd_fd3 = workflow(tmp_path / "hd-fd3", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  npm publish --registry https://packages.internal.example/ 3<<'EOF'
+                  hello
+                  EOF
+        """, "hd-fd3.yml")
+    assert run(hd_fd3).returncode == 0
+
+    hd_fd0 = workflow(tmp_path / "hd-fd0", """
+        jobs:
+          publish:
+            runs-on: self-hosted
+            steps:
+              - run: |
+                  npm publish --registry https://packages.internal.example/ 0<<-EOF
+                  \thello
+                  \tEOF
+        """, "hd-fd0.yml")
+    assert run(hd_fd0).returncode == 0
