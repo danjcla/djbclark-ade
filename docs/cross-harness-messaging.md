@@ -130,10 +130,35 @@ Run `ade-send-registered` from any project. The ADE installer links the command 
 `ade-install apply --id ade-send-registered --yes`. The full checkout path works before
 the link is installed.
 
-Use the full recipient UUID. `ade-send-registered` searches the calling daemon and its
-enabled registered hosts, resolves a verified successor, and queues through
-the local daemon's authenticated host route. A broker-enrolled recipient
-routes to its broker owner. A legacy handoff needs matching retirement and
+For an **enrolled coordination role**, prefer explicit `--role ROLE_ID` so ordinary
+peer-to-lead messages go straight to the durable JetStream inbox (`ade.v1.peer_message.*`)
+independent of whether the lead's Paseo session is live, hung, archived, missing, or
+mid-handoff (`docs/nats-coordination.md`):
+
+```sh
+# Explicit role-addressed durable send (exit 5 = broker-accepted, handled=false)
+~/src/djbclark-ade/bin/ade-send-registered --role lead_project \
+    --msg-id "$stable_id" --subject "PR ready" --prompt 'Message for the repo lead'
+
+# Sender checks durable handled status (exit 0 = handled, exit 1 = accepted/unhandled or absent)
+~/src/djbclark-ade/bin/ade-send-registered --role lead_project --check-ack "$stable_id"
+
+# Current active role owner explicitly marks the message handled (or uses `bin/ade-coord peer-message pull|ack`)
+~/src/djbclark-ade/bin/ade-send-registered --role lead_project --ack "$stable_id"
+```
+
+When addressed by a positional **recipient UUID** on an enrolled host, `ade-send-registered`
+routes `--prompt`/`--prompt-file` through the durable role inbox whenever authenticated role
+routing resolves from the enrolled config/registry or a completed local handoff predecessor
+(failing closed if the broker is unavailable, rather than silently downgrading to volatile
+Paseo delivery). Pass `--legacy-paseo` for a deliberate legacy native Paseo send to an
+enrolled UUID, or use positional UUIDs for unenrolled peers, legacy `--ack`, and legacy
+`--check-ack --peer-server`.
+
+For unenrolled peers or `--legacy-paseo`, use the full recipient UUID. `ade-send-registered`
+searches the calling daemon and its enabled registered hosts, resolves a verified successor,
+and queues through the local daemon's authenticated host route. A broker-enrolled recipient
+under `--legacy-paseo` routes to its broker owner. A legacy handoff needs matching retirement and
 successor labels. A legacy transfer needs an archived source and exact
 transfer provenance at the destination. A runtime in `closed` state with
 no archive or retirement marker is still addressable.

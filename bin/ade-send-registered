@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -I
-"""Send a guarded Paseo message to an exact agent ID on a registered host."""
+"""Send a guarded Paseo message or a durable ADE coordination peer-to-lead message."""
 
 import argparse
 import json
@@ -9,29 +9,191 @@ import sys
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_coord  # noqa: E402
 from ade_paseo_client import DaemonError  # noqa: E402
 from ade_paseo_fleet import AGENT_ID, Fleet  # noqa: E402
 from ade_send_guard import REFUSE, guard_registered, send_registered  # noqa: E402
 
+_COORD_REFUSE_CODES = frozenset({
+    "ROLE_NOT_ENROLLED",
+    "STALE",
+    "CURRENT_OWNER_REQUIRED",
+    "IMMUTABLE",
+    "ENROLLMENT_REQUIRED",
+    "EXPLICIT_ENROLLMENT_CONFIRMATION_REQUIRED",
+    "INVALID_ENROLLMENT_OR_GENERATION",
+    "INVALID_LEAD_SUCCESSION",
+    "GENERATION",
+    "GENERATION_OR_ROLE_MISSING",
+    "ROLE_NOT_ACTIVE",
+    "SENDER_AGENT_REQUIRED",
+    "SENDER_MISMATCH",
+    "SENDER_IDENTITY_MISMATCH",
+    "SENDER_ROLE_MISMATCH",
+})
+_COORD_USAGE_CODES = frozenset({"INVALID", "INVALID_TOKEN"})
+
+
+def _coord_exit_code(exc: ade_coord.CoordinationError) -> int:
+    code = str(exc)
+    if code in _COORD_REFUSE_CODES:
+        return 4
+    if code in _COORD_USAGE_CODES:
+        return 2
+    return 1
+
+
+def _build_durable_reply_to(sender: str, cfg: dict) -> dict:
+    reply_to = {"agent": sender, "server": cfg["identity"]["server"]}
+    sender_role = ade_coord.role_for(sender, cfg=cfg)
+    if sender_role is not None:
+        reply_to["role_id"] = sender_role
+    return reply_to
+
+
+def _send_durable_role(
+    role_id: str,
+    prompt: str,
+    *,
+    sender: str,
+    cfg: dict,
+    msg_id: str | None = None,
+    subject: str | None = None,
+    delivery_class: int = 2,
+    resolved_from_target: str | None = None,
+) -> dict:
+    req = {
+        "role_id": role_id,
+        "body": prompt,
+        "delivery_class": delivery_class,
+        "reply_to": _build_durable_reply_to(sender, cfg),
+    }
+    if msg_id is not None:
+        req["message_id"] = msg_id
+    if subject is not None:
+        req["subject"] = subject
+    result = ade_coord.peer_message_send(req, cfg=cfg)
+    out = {**result, "route": "ade-coord-peer-message"}
+    if resolved_from_target is not None:
+        out["resolved_from_target"] = resolved_from_target
+    return out
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", help="full agent UUID, or the effective peer UUID when checking an ack")
+    parser.add_argument(
+        "target",
+        nargs="?",
+        help="full agent UUID, or the effective peer UUID when checking an ack (omit when using --role)",
+    )
+    parser.add_argument(
+        "--role",
+        help="enrolled ADE coordination role ID for durable peer-to-lead messaging",
+    )
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--prompt")
     group.add_argument("--prompt-file", type=Path)
-    group.add_argument("--ack", metavar="MESSAGE_ID", help="reply to a correlated message")
-    group.add_argument("--check-ack", metavar="MESSAGE_ID", help="check the caller's recent timeline")
-    parser.add_argument("--peer-server", help="effective server_id from the send receipt, required with --check-ack")
+    group.add_argument("--ack", metavar="MESSAGE_ID", help="reply to a correlated message (or handle a durable role message with --role)")
+    group.add_argument("--check-ack", metavar="MESSAGE_ID", help="check the caller's recent timeline (or durable role status with --role)")
+    parser.add_argument("--msg-id", help="stable deduplication message ID for durable role sends")
+    parser.add_argument("--subject", help="optional short single-line subject for durable role sends")
+    parser.add_argument("--delivery-class", type=int, choices=(1, 2, 3), default=2, help="delivery class for durable role sends (default: 2)")
+    parser.add_argument("--disposition", choices=("handled", "rejected"), default="handled", help="disposition for --role --ack (default: handled)")
+    parser.add_argument("--note", help="optional bounded single-line note for --role --ack")
+    parser.add_argument("--legacy-paseo", action="store_true", help="force deliberate legacy Paseo send to a UUID target instead of durable role routing")
+    parser.add_argument("--peer-server", help="effective server_id from the send receipt, required with --check-ack for UUID targets")
     args = parser.parse_args(argv)
+
+    if bool(args.target) == bool(args.role):
+        parser.error("specify exactly one of positional target UUID or --role ROLE_ID")
+    if args.role and args.legacy_paseo:
+        parser.error("--legacy-paseo cannot be combined with --role")
+    if args.role and args.peer_server:
+        parser.error("--peer-server is only used with UUID --check-ack, not --role")
+    if (args.ack or args.check_ack) and (args.msg_id or args.subject):
+        parser.error("--msg-id and --subject are only valid with --prompt or --prompt-file")
+    if (args.note is not None or args.disposition != "handled") and not (args.role and args.ack):
+        parser.error("--disposition and --note are only valid with --role and --ack")
+
     sender = (os.environ.get("PASEO_AGENT_ID") or "").strip()
-    if not AGENT_ID.fullmatch(sender) or not AGENT_ID.fullmatch(args.target):
-        parser.error("PASEO_AGENT_ID and target must be full lowercase agent UUIDs")
-    token = args.ack or args.check_ack
+    token = args.ack or args.check_ack or args.msg_id
     if token is not None and (not token or any(ch.isspace() for ch in token) or len(token) > 128):
         parser.error("invalid message ID")
+
+    if args.role:
+        if not args.check_ack and not AGENT_ID.fullmatch(sender):
+            parser.error("PASEO_AGENT_ID must be a full lowercase agent UUID")
+        try:
+            if args.check_ack:
+                status_res = ade_coord.peer_message_status({"role_id": args.role, "message_id": args.check_ack})
+                print(json.dumps({**status_res, "route": "ade-coord-peer-message"}))
+                return 0 if status_res.get("handled") is True else 1
+            if args.ack:
+                ack_req = {"role_id": args.role, "message_id": args.ack, "disposition": args.disposition}
+                if args.note is not None:
+                    ack_req["note"] = args.note
+                ack_res = ade_coord.peer_message_ack(ack_req)
+                print(json.dumps({**ack_res, "route": "ade-coord-peer-message"}))
+                return 0
+            prompt = args.prompt if args.prompt_file is None else args.prompt_file.read_text(encoding="utf-8")
+            if not prompt or not prompt.strip():
+                parser.error("prompt must not be empty")
+            cfg = ade_coord.config()
+            if not cfg:
+                raise ade_coord.CoordinationError("ENROLLMENT_REQUIRED")
+            result = _send_durable_role(
+                args.role,
+                prompt,
+                sender=sender,
+                cfg=cfg,
+                msg_id=args.msg_id,
+                subject=args.subject,
+                delivery_class=args.delivery_class,
+            )
+            print(json.dumps(result))
+            return 5  # broker-accepted; explicit ack under current ownership establishes handled
+        except ade_coord.CoordinationError as exc:
+            print(f"ade-send-registered: {exc}", file=sys.stderr)
+            return _coord_exit_code(exc)
+        except (OSError, ValueError) as exc:
+            print(f"ade-send-registered: {exc}", file=sys.stderr)
+            return 1
+
+    if not AGENT_ID.fullmatch(sender) or not AGENT_ID.fullmatch(args.target):
+        parser.error("PASEO_AGENT_ID and target must be full lowercase agent UUIDs")
     if bool(args.check_ack) != bool(args.peer_server):
         parser.error("--peer-server is required with --check-ack and only used for that operation")
+
+    is_prompt = args.prompt is not None or args.prompt_file is not None
+    if is_prompt and not args.legacy_paseo:
+        try:
+            cfg = ade_coord.config()
+            resolved_role = ade_coord.resolve_peer_role(args.target, cfg=cfg) if cfg else None
+            if resolved_role is not None:
+                prompt = args.prompt if args.prompt_file is None else args.prompt_file.read_text(encoding="utf-8")
+                if not prompt or not prompt.strip():
+                    parser.error("prompt must not be empty")
+                result = _send_durable_role(
+                    resolved_role,
+                    prompt,
+                    sender=sender,
+                    cfg=cfg,
+                    msg_id=args.msg_id,
+                    subject=args.subject,
+                    delivery_class=args.delivery_class,
+                    resolved_from_target=args.target,
+                )
+                print(json.dumps(result))
+                return 5  # broker-accepted; explicit ack under current ownership establishes handled
+        except ade_coord.CoordinationError as exc:
+            print(f"ade-send-registered: {exc}", file=sys.stderr)
+            return _coord_exit_code(exc)
+        except (OSError, ValueError) as exc:
+            print(f"ade-send-registered: {exc}", file=sys.stderr)
+            return 1
+
+    if args.subject is not None:
+        parser.error("--subject is only supported for durable coordination role sends")
 
     try:
         with Fleet() as fleet:
@@ -45,7 +207,7 @@ def main(argv=None):
             if route.action == REFUSE:
                 print(f"ade-send-registered: {route.reason}", file=sys.stderr)
                 return 4
-            message_id = str(uuid.uuid4())
+            message_id = args.msg_id or str(uuid.uuid4())
             if args.ack:
                 prompt = f"ack {args.target} {args.ack}"
             else:

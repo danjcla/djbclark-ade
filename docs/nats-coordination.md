@@ -312,6 +312,46 @@ New `bin/ade-coord` commands for dynamic enrollment and lead inbox handling:
 - `alias get` / `alias bind`: queries or binds an agent-to-role alias on an active role.
 - `inbox pull` and `inbox ack`: validates per-message worker assignment before issuing `ADE-inbox-recorded`, skips/quarantines unassigned messages and poison reports with unsafe or non-string `payload.sender` values (redacting unsafe senders to `null` in `quarantined[].sender`; quarantined reports remain disposable with `inbox ack` `disposition: "rejected"`), and records `processed` receipts on ack.
 
+## Durable peer-to-lead messages (`peer-message`)
+
+Ordinary peer-to-lead messages use dedicated JetStream subjects inside `ADE_COORD_V1`
+(`ade.v1.peer_message.<role_id>.<message_id>` and `ade.v1.peer_receipt.<role_id>.<message_id>.<stage>`)
+implemented in `lib/ade-coord/peer-message.js`, completely separate from worker completion
+reports (`ade.v1.report.*`). Acceptance is independent of destination Paseo session liveness:
+an enrolled role in `active`, non-voluntary `draining`, `quiescent`, or `checkpointed` state
+accepts peer messages even when the lead session is hung, archived, missing, or mid-handoff.
+Absent roles fail closed (`ROLE_NOT_ENROLLED`), retired or voluntarily draining roles fail
+closed (`STALE`), and broker outages fail closed without false acceptance.
+
+- **Typed contract (`ade.peer_message.v1`, `schema_version: 1`, `kind: "peer_message"`):**
+  carries `role_id`, stable dedup `message_id`, local-identity-bound `sender` (`agent`, `host`,
+  `server`, optional verified `role_id`), bounded UTF-8 `body` (max 64 KiB, no NUL/surrogates),
+  `delivery_class` in `{1, 2, 3}` (Class 0 steer is refused), optional single-line `subject`
+  (max 256 bytes), and optional `reply_to`. No payload text is written to audit logs or error
+  messages.
+- **Deduplication and immutability:** `peer-message send` uses an atomic guard-batch
+  (`Nats-Expected-Last-Subject-Sequence: 0` and `Nats-Msg-Id`) plus canonical SHA256 digest
+  reconciliation. Repeating the same `(role_id, message_id)` with identical content returns
+  `broker-accepted` with `duplicate: true` and the original revision; conflicting content under
+  the same ID fails closed with `IMMUTABLE`.
+- **Accepted vs handled and handoff survival:** `peer-message send` returns
+  `accepted: true, handled: false`. `peer-message pull` requires verified current active local
+  role ownership (`PASEO_AGENT_ID` + local `identity` + fresh broker snapshot), optionally
+  records `ADE-inbox-recorded` (unless `dry_run: true`), and leaves every message retained until
+  explicit `peer-message ack` commits `ade.v1.peer_receipt.<role_id>.<message_id>.handled`
+  (`disposition`: `"handled"` or `"rejected"`, optional bounded `note`) under an atomic
+  role-revision guard-batch. Unhandled peer messages survive handoff, block premature
+  voluntary/non-abandoning retirement (`UNPROCESSED_INBOX_BLOCKS_RETIRE`), and can be queried
+  metadata-only by senders via `peer-message status` (never echoing message body).
+
+```bash
+printf '%s\n' '{"role_id":"lead_ops","message_id":"msg-1","body":"Ready for review","subject":"PR #42"}' \
+  | bin/ade-coord peer-message send
+printf '%s\n' '{"role_id":"lead_ops","message_id":"msg-1"}' | bin/ade-coord peer-message status
+bin/ade-coord peer-message pull
+printf '%s\n' '{"message_id":"msg-1","disposition":"handled"}' | bin/ade-coord peer-message ack
+```
+
 ## Read-only configured agent relationships
 
 `bin/ade-coord agent relationships` accepts `{"agent_id":"worker_agent"}`
