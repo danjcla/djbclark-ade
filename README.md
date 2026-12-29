@@ -84,6 +84,10 @@ directory before queueing a wake on the local Paseo daemon. The daemon must guar
 the recipient records its acknowledgment using `ade-send ack REQUEST_UUID`. Repeating the same request
 with its original `--id` returns the existing receipt. [Messaging policy](docs/messaging-architecture.md)
 
+Agents can escalate verified outstanding alerts through the optional Chief of Staff
+email workflow. Run `bin/ade-chief-of-staff check` from the ADE checkout to check
+the private configuration. [Chief of Staff email workflow](skills/tell-chief-of-staff/SKILL.md#email-escalation)
+
 ## The review gate
 
 Master takes changes **by PR only** (branch protection, admins included). The PR body carries the adversary's

@@ -19,7 +19,8 @@ at the 30-minute threshold.
 ### Private configuration
 
 Link `~/.config/djbclark-ade/chief-of-staff.toml` to the TOML file in the
-private site checkout on each participating host. Run
+private site checkout on each participating host. Run the commands below
+from an ADE checkout. Run
 `bin/ade-chief-of-staff check` to validate it without printing any values.
 Use the [synthetic example](../../config/chief-of-staff.example.toml) for field
 names. Keep credentials in the existing credential store. If the check fails
