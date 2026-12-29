@@ -647,3 +647,42 @@ def test_quota_error_preserves_unread_counts_without_incrementing(tmp_path: Path
     assert json.loads((state / "unread-counts").read_text()) == {"opencode-go-djbclark": 1}
     assert len(_messages(sent)) == 1 and "quota unread" in _messages(sent)[0]
 
+
+
+def _unknown_lead_with_watcher(tmp_path, *, watcher_status="idle", watcher_archived=False):
+    bin_dir, home, state, sent = _harness(tmp_path, [_agent("a1")])
+    watcher = "98dbfeb4-cdf0-42ec-a9b9-2612cf34ac09"
+    (state / "lead").write_text(LEAD + NL)
+    _script(bin_dir / "load-watch", "#!/bin/sh",
+            "printf '%s\\n' '" + json.dumps({"channel": "paseo", "target": watcher}) + "'")
+    (bin_dir / "ade_send_guard.py").unlink()
+    _script(bin_dir / "ade_send_guard.py", "#!/usr/bin/env python3", "import json, sys",
+            f"reason = 'unknown to paseo: not guarded' if sys.argv[1] == {LEAD!r} else ''",
+            'print(json.dumps({"action": "pass", "target": sys.argv[1], "reason": reason}))')
+    _script(bin_dir / "paseo", "#!/bin/sh", 'case "$1" in',
+            "  agent) printf '%s\\n' '" + json.dumps({
+                "Id": watcher, "Status": watcher_status, "Archived": watcher_archived,
+            }) + "';;",
+            '  send) echo "$*" >> ' + str(sent) + """; printf '%s\\n' '{"status":"queued"}'; exit 5;;""",
+            "esac")
+    return bin_dir, home, state, sent, watcher
+
+
+def test_unknown_lead_routes_once_to_registered_live_watcher(tmp_path):
+    bin_dir, home, state, sent, watcher = _unknown_lead_with_watcher(tmp_path)
+    for _ in range(2):
+        assert _run(bin_dir, home, lead=None) == 0
+    assert len(_messages(sent)) == 1
+    assert f"-- {watcher} " in _messages(sent)[0]
+    assert (state / "lead").read_text() == LEAD + NL
+    assert json.loads((state / "notified").read_text()) == [_key("a1", lead=watcher)]
+
+
+def test_unknown_lead_with_archived_watcher_keeps_pending_findings(tmp_path):
+    bin_dir, home, state, sent, _ = _unknown_lead_with_watcher(tmp_path, watcher_archived=True)
+    for _ in range(2):
+        assert _run(bin_dir, home, lead=None) == 0
+    assert not _messages(sent)
+    assert not (state / "notified").exists()
+    assert len((tmp_path / "hermes.log").read_text().splitlines()) == 1
+    assert (state / "supervisor.log").read_text().count("not sending to") == 1

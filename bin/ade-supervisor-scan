@@ -75,12 +75,59 @@ print(d.get(sys.argv[1]) or "")' "$1" 2>>"$LOG"
 }
 guard_target="$(field target)"
 guard_reason="$(field reason)"
+local_watcher() {
+    # The registration is authority for the fallback, but this sender is local only.
+    python3 - "$(dirname "$GUARD")" "$LEAD" <<'WATCHER'
+import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from ade_queue_age import real_run, watcher_target
+
+watcher = watcher_target(real_run, str(Path(sys.argv[1]) / "load-watch"), 5)
+if watcher is None:
+    raise SystemExit(1)
+target, host_args = watcher
+if host_args or target == sys.argv[2]:
+    raise SystemExit(1)
+rc, output, _ = real_run(["paseo", "agent", "inspect", "--json", "--", target], 5)
+if rc != 0:
+    raise SystemExit(1)
+try:
+    info = json.loads(output)
+except ValueError:
+    raise SystemExit(1)
+if (not isinstance(info, dict) or info.get("Id") != target or info.get("Archived") is not False
+        or info.get("Status") not in {"idle", "running"}):
+    raise SystemExit(1)
+print(target)
+WATCHER
+}
 send_to=""
+fallback=""
 refused=""
 marker=""
 env_hint_marker=""
 case "$guard_rc" in
-    0) send_to="$LEAD" ;;
+    0)
+        if [ "$guard_reason" = "unknown to paseo: not guarded" ]; then
+            fallback="$(local_watcher 2>>"$LOG")"
+            if [ -n "$fallback" ]; then
+                send_to="$fallback"
+                fallback_marker="$STATE_DIR/.watcher-fallback.$LEAD.$fallback"
+                if [ ! -f "$fallback_marker" ]; then
+                    printf '%s ade-supervisor-scan: lead %s is unknown; routing findings to local watcher %s\n' \
+                        "$(now)" "$LEAD" "$fallback" >>"$LOG"
+                    : >"$fallback_marker"
+                fi
+            else
+                refused="configured lead $LEAD is unknown and no local watcher could be verified"
+            fi
+        else
+            send_to="$LEAD"
+        fi
+        ;;
     3) case "$guard_target" in
            ''|-*|*[!A-Za-z0-9._:-]*) refused="the replacement lead id \"$guard_target\" is unusable" ;;
            *) send_to="$guard_target"
@@ -266,11 +313,30 @@ if [ -f "$pending.plan" ]; then
     rm -f "$pending.plan"
 fi
 
+# Recheck watcher authority immediately before a send. A fail-open PASS is
+# insufficient here because this is a fallback selected by the scan itself.
+if [ -n "$fallback" ] && [ -n "$msg" ]; then
+    if ! env -u ADE_ALLOW_ARCHIVED_SEND -u ADE_ALLOW_REPLACED_SEND -u PASEO_AGENT_ID \
+        python3 "$GUARD" "$fallback" 2>>"$LOG" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if isinstance(d, dict) and d.get("action") == "pass"
+         and d.get("target") == sys.argv[1] and d.get("reason") == "" else 1)
+' "$fallback"; then
+        refused="local watcher $fallback no longer verified by the send guard"
+    fi
+fi
+
 send_failed=0
 accepted=0
 if [ -n "$refused" ]; then
     send_failed=1
-    printf '%s ade-supervisor-scan: not sending to %s: %s\n' "$(now)" "$LEAD" "$refused" >>"$LOG"
+    if [ ! -f "$STATE_DIR/.lead-unreachable.refused" ]; then
+        printf '%s ade-supervisor-scan: not sending to %s: %s\n' "$(now)" "$LEAD" "$refused" >>"$LOG"
+    fi
 elif [ -n "$msg" ] && [ -n "$send_to" ]; then
     printf '%s to %s: %s\n' "$(now)" "$send_to" "$msg" >>"$LOG"
     # Fork 15+: no sending agent here, so mark the send as an ADE system message (never Stop-held); empty on an older daemon
@@ -307,6 +373,8 @@ if [ "$send_failed" -eq 1 ]; then
         # Something wanted saying and it could not be said: tell the operator once per cause per outage.
         if [ -n "$refused" ]; then cause_slug=refused; else cause_slug=send-failed; fi
         ping_operator_once "${refused:-send failed}" "$cause_slug"
+    elif [ "$guard_reason" = "unknown to paseo: not guarded" ]; then
+        ping_operator_once "$refused" refused
     else
         printf '%s ade-supervisor-scan: quiet run, nothing lost (%s)\n' "$(now)" "${refused:-send failed}" >>"$LOG"
     fi

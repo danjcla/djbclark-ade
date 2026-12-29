@@ -98,6 +98,11 @@ ID on the first line of `~/.local/state/djbclark-ade/supervisor/lead`. Manual in
 also use `ADE_SUPERVISOR_LEAD`. The supervisor follows a completed self-handoff, updates the
 lead file, and logs the redirect once on first resolution (deferring the `ADE_SUPERVISOR_LEAD`
 "still names" hint until a notice is actually delivered so quiet runs add no per-tick lines).
+If the configured UUID is unknown to Paseo, the scan sends findings to the
+registered watcher only when it verifies that watcher on the same daemon.
+It keeps the configured UUID so normal lead succession can restore the
+primary route. If the watcher is unavailable, the scan sends one Hermes
+notice and retains pending findings for a later run.
 `bin/ade-pi-stuck` reads both `available` and schema-1.8 `unavailable` pools (including named
 `opencode:go` and `clinepass:default` sub-accounts) and falls back to reading
 `~/.cache/aiuse/snapshots/latest.json` (overridable via `AIUSE_SNAPSHOT`) marked stale if
