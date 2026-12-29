@@ -1702,3 +1702,28 @@ def test_ws_respond_to_permission_accepts_the_matching_outcome(monkeypatch) -> N
     reply = {"agentId": "a1", "requestId": "r1", "resolution": {"behavior": "allow"}}
     monkeypatch.setattr(ws, "rpc", lambda *args, **kwargs: (reply, []))
     assert ws.respond_to_permission("a1", "r1", {"behavior": "allow"}) == reply
+
+
+def test_sourceless_watcher_notice_requires_atomic_archive_guard(monkeypatch):
+    from ade_paseo_client import DaemonError, WsClient
+
+    client = WsClient("ws://127.0.0.1:7263/ws")
+    target = "98dbfeb4-cdf0-42ec-a9b9-2612cf34ac09"
+    calls = []
+
+    def rpc(message, *, expected_type):
+        calls.append(message)
+        assert expected_type == "send_agent_message_response"
+        return {"agentId": target, "accepted": True, "deliveryStatus": "queued"}, []
+
+    monkeypatch.setattr(client, "connect", lambda: None)
+    monkeypatch.setattr(client, "rpc", rpc)
+    client.server_info = {"features": {}}
+    with pytest.raises(DaemonError, match="archive"):
+        client.send_unarchived_notice(target, "Watch notice")
+    assert calls == []
+    client.server_info["features"]["nonAgentMessageQueueArchiveGuard"] = True
+    assert client.send_unarchived_notice(target, "Watch notice")["deliveryStatus"] == "queued"
+    assert calls[0]["unarchive"] is False
+    assert calls[0]["activeTurnBehavior"] == "queue"
+    assert "sourceAgentId" not in calls[0]

@@ -75,35 +75,7 @@ print(d.get(sys.argv[1]) or "")' "$1" 2>>"$LOG"
 }
 guard_target="$(field target)"
 guard_reason="$(field reason)"
-local_watcher() {
-    # The registration is authority for the fallback, but this sender is local only.
-    python3 - "$(dirname "$GUARD")" "$LEAD" <<'WATCHER'
-import json
-from pathlib import Path
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from ade_queue_age import real_run, watcher_target
-
-watcher = watcher_target(real_run, str(Path(sys.argv[1]) / "load-watch"), 5)
-if watcher is None:
-    raise SystemExit(1)
-target, host_args = watcher
-if host_args or target == sys.argv[2]:
-    raise SystemExit(1)
-rc, output, _ = real_run(["paseo", "agent", "inspect", "--json", "--", target], 5)
-if rc != 0:
-    raise SystemExit(1)
-try:
-    info = json.loads(output)
-except ValueError:
-    raise SystemExit(1)
-if (not isinstance(info, dict) or info.get("Id") != target or info.get("Archived") is not False
-        or info.get("Status") not in {"idle", "running"}):
-    raise SystemExit(1)
-print(target)
-WATCHER
-}
+WATCHER="$(dirname "$GUARD")/ade_supervisor_watcher.py"
 send_to=""
 fallback=""
 refused=""
@@ -112,8 +84,8 @@ env_hint_marker=""
 case "$guard_rc" in
     0)
         if [ "$guard_reason" = "unknown to paseo: not guarded" ]; then
-            fallback="$(local_watcher 2>>"$LOG")"
-            if [ -n "$fallback" ]; then
+            fallback="$(python3 "$WATCHER" 2>>"$LOG")"
+            if [ -n "$fallback" ] && [ "$fallback" != "$LEAD" ]; then
                 send_to="$fallback"
                 fallback_marker="$STATE_DIR/.watcher-fallback.$LEAD.$fallback"
                 if [ ! -f "$fallback_marker" ]; then
@@ -192,7 +164,7 @@ if not isinstance(d, dict):
     d = None
 try:
     raw_told = json.load(open(notified_path))
-    told = set(raw_told) if isinstance(raw_told, list) else set()      # a corrupt file is empty, never a set of its characters
+    told = {k for k in raw_told if isinstance(k, str)} if isinstance(raw_told, list) else set()      # a corrupt file is empty, never a set of its characters
 except Exception:
     told = set()
 try:
@@ -277,6 +249,9 @@ else:
                     s.get("alternative") or "no healthy alternative")
             items.append((recipient + "|%s|%s" % (s.get("id"), s.get("account")), text))
 seen = {key for key, _ in items}
+# The route may change while the underlying finding stays active.
+active = {key.partition("|")[2] for key in seen}
+carry.extend(sorted(key for key in told if key.partition("|")[2] in active))
 items += [(key, None) for key in carry if key not in seen]
 with open(pending_path, "w") as fh:
     json.dump(list(dict.fromkeys(k for k, _ in items)), fh)              # one entry per key, in order
@@ -340,13 +315,18 @@ if [ -n "$refused" ]; then
 elif [ -n "$msg" ] && [ -n "$send_to" ]; then
     printf '%s to %s: %s\n' "$(now)" "$send_to" "$msg" >>"$LOG"
     # Fork 15+: no sending agent here, so mark the send as an ADE system message (never Stop-held); empty on an older daemon
-    origin="$(python3 "$(cd "$(dirname "$0")" && pwd)/ade_send_origin.py" value ade:supervisor-scan 2>/dev/null || true)"
-    if [ -n "$origin" ]; then
-        send_json="$(PASEO_SEND_ORIGIN="$origin" paseo send --json --no-wait --behavior queue -- "$send_to" "$msg" 2>>"$LOG")"
+    if [ -n "$fallback" ]; then
+        send_json="$(python3 "$WATCHER" --send "$fallback" <<<"$msg" 2>>"$LOG")"
+        rc=$?
     else
-        send_json="$(paseo send --json --no-wait --behavior queue -- "$send_to" "$msg" 2>>"$LOG")"
+        origin="$(python3 "$(cd "$(dirname "$0")" && pwd)/ade_send_origin.py" value ade:supervisor-scan 2>/dev/null || true)"
+        if [ -n "$origin" ]; then
+            send_json="$(PASEO_SEND_ORIGIN="$origin" paseo send --json --no-wait --behavior queue -- "$send_to" "$msg" 2>>"$LOG")"
+        else
+            send_json="$(paseo send --json --no-wait --behavior queue -- "$send_to" "$msg" 2>>"$LOG")"
+        fi
+        rc=$?
     fi
-    rc=$?
     printf '%s\n' "$send_json" >>"$LOG"
     if { [ "$rc" -eq 0 ] || [ "$rc" -eq 5 ]; } && python3 -c '
 import json, sys
