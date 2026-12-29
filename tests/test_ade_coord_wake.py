@@ -19,12 +19,13 @@ class WakeTests(unittest.TestCase):
 
     def fixture(self,root):
         cfg={"generation":"g","state_dir":str(root),"identity":{"host":"h","server":"s"},"roles":{"r":{"wake":True}}}
-        state={"role":{"revision":1,"record":{"role_id":"r","generation":"g","state":"active","owner":{"host":"h","server":"s","agent":"a"},"ownership_epoch":1}},"pending":[{"revision":10,"record":{"report":{"message_id":"one"}}}],"ops":{},"mode":"busy","calls":0,"delivered":0,"gets":0}
+        state={"role":{"revision":1,"record":{"role_id":"r","generation":"g","state":"active","owner":{"host":"h","server":"s","agent":"a"},"ownership_epoch":1}},"pending":[{"revision":10,"record":{"report":{"message_id":"one"}}}],"peer_pending":[],"ops":{},"mode":"busy","calls":0,"delivered":0,"gets":0,"prompts":[],"targets":[]}
         def protocol(command,request,**kwargs):
             if command=="role get":
                 state["gets"]+=1
                 return copy.deepcopy(state["role"])
             if command=="inbox list":return copy.deepcopy(state["pending"])
+            if command=="peer-message list":return copy.deepcopy(state["peer_pending"])
             if command=="shared-operation inspect":return copy.deepcopy(state["ops"].get(request["id"]))
             if command=="shared-operation intent":
                 state["ops"][request["id"]]={"revision":20,"record":{"state":"UNKNOWN","intent":request["intent"]}};return state["ops"][request["id"]]
@@ -32,10 +33,17 @@ class WakeTests(unittest.TestCase):
                 row=state["ops"][request["id"]];row["record"].update(state=request["state"],resolution={"result":request["result"],"evidence":request["evidence"]});return row
             raise AssertionError(command)
         def native(argv):
-            if argv[:2]==["daemon","status"]:return {"serverId":"wrong" if state["mode"]=="wrong-server" else "s"}
-            if argv[:2]==["agent","inspect"]:return {"Id":state["role"]["record"]["owner"]["agent"],"Archived":state["mode"]=="archived","Status":"running" if state["mode"]=="busy" else "idle","PendingPermissions":[]}
+            if argv[:2]==["daemon","status"]:
+                if state["mode"]=="daemon-down":raise CoordinationError("WAKE_NATIVE_OUTCOME_UNKNOWN")
+                return {"serverId":"wrong" if state["mode"]=="wrong-server" else "s"}
+            if argv[:2]==["agent","inspect"]:
+                if state["mode"]=="missing":raise CoordinationError("WAKE_NATIVE_OUTCOME_UNKNOWN")
+                perms=[{"id":"perm-1"}] if state["mode"]=="pending-perm" else []
+                return {"Id":state["role"]["record"]["owner"]["agent"],"Archived":state["mode"]=="archived","Status":"running" if state["mode"]=="busy" else "idle","PendingPermissions":perms}
             if argv[0]=="send":
                 state["calls"]+=1
+                state["targets"].append(argv[argv.index("--prompt")-1])
+                state["prompts"].append(argv[argv.index("--prompt")+1])
                 if state["mode"]=="unknown":raise CoordinationError("UNKNOWN")
                 state["delivered"]+=1;return {"status":"queued"}
             raise AssertionError(argv)
@@ -93,5 +101,88 @@ class WakeTests(unittest.TestCase):
                     state["role"]["revision"]=2;state["role"]["record"]["ownership_epoch"]=2;state["role"]["record"]["owner"]["agent"]="b"
                 return protocol(command,request,**kwargs)
             self.assertEqual(wake(cfg,"r",protocol=replaced,native_call=native)["status"],"refused-replaced");self.assertEqual(state["calls"],0)
+
+    def test_peer_message_wake_omits_body_dedups_and_handles_delayed_recovery_and_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg,state,protocol,native=self.fixture(Path(tmp))
+            secret_body="CONFIDENTIAL_PEER_BODY_MUST_NOT_ENTER_WAKE_PROMPT"
+            secret_subj="CONFIDENTIAL_PEER_SUBJECT"
+            state["pending"]=[]
+            state["peer_pending"]=[{
+                "revision":14,
+                "record":{
+                    "generation":"g",
+                    "message":{
+                        "role_id":"r",
+                        "message_id":"peer-msg-1",
+                        "body":secret_body,
+                        "subject":secret_subj,
+                    },
+                },
+            }]
+            # Unavailable daemon, missing session, archived session, busy, and pending permission all refuse without burning wake state.
+            for mode,expected in (
+                ("daemon-down","refused-daemon"),
+                ("missing","refused-target"),
+                ("archived","refused-target"),
+                ("busy","deferred-busy"),
+                ("pending-perm","deferred-busy"),
+            ):
+                state["mode"]=mode
+                res=wake(cfg,"r",protocol=protocol,native_call=native)
+                self.assertEqual(res["status"],expected)
+                self.assertFalse(res["handled"])
+            self.assertEqual(state["calls"],0)
+            self.assertEqual(status(cfg,"r"),[])
+
+            # Delayed recovery: active owner becomes idle -> wakes once with safe guidance and zero body leakage.
+            state["mode"]="idle"
+            res=wake(cfg,"r",protocol=protocol,native_call=native)
+            self.assertEqual(res["status"],"accepted")
+            self.assertFalse(res["processed"])
+            self.assertFalse(res["handled"])
+            self.assertEqual(state["calls"],1)
+            self.assertEqual(state["targets"][-1],"a")
+            prompt=state["prompts"][-1]
+            self.assertNotIn(secret_body,prompt)
+            self.assertNotIn(secret_subj,prompt)
+            self.assertIn("bin/ade-coord peer-message pull",prompt)
+            self.assertIn("bin/ade-coord peer-message ack",prompt)
+            intent=next(iter(state["ops"].values()))["record"]["intent"]
+            self.assertEqual(intent["peer_messages"],["peer-msg-1"])
+            self.assertNotIn(secret_body,str(intent))
+
+            # Duplicate send retains same revision -> coalesced with zero extra wakes.
+            self.assertEqual(wake(cfg,"r",protocol=protocol,native_call=native)["status"],"coalesced")
+            self.assertEqual(state["calls"],1)
+
+            # Owner transfer / handoff (epoch 2): unhandled peer message wakes new owner b.
+            state["role"]["revision"]=2
+            state["role"]["record"]["ownership_epoch"]=2
+            state["role"]["record"]["owner"]["agent"]="b"
+            res2=wake(cfg,"r",protocol=protocol,native_call=native)
+            self.assertEqual(res2["status"],"accepted")
+            self.assertEqual(state["calls"],2)
+            self.assertEqual(state["targets"][-1],"b")
+
+            # After explicit ack clears peer_pending, wake reports empty.
+            state["peer_pending"]=[]
+            self.assertEqual(wake(cfg,"r",protocol=protocol,native_call=native)["status"],"empty")
+
+    def test_combined_reports_and_peer_messages_wake_prompt_guides_both(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg,state,protocol,native=self.fixture(Path(tmp))
+            state["mode"]="idle"
+            state["peer_pending"]=[{
+                "revision":15,
+                "record":{"generation":"g","message":{"role_id":"r","message_id":"peer-msg-2","body":"SECRET_COMBINED_BODY"}},
+            }]
+            res=wake(cfg,"r",protocol=protocol,native_call=native)
+            self.assertEqual(res["status"],"accepted")
+            prompt=state["prompts"][-1]
+            self.assertIn("inbox pull",prompt)
+            self.assertIn("peer-message pull",prompt)
+            self.assertIn("peer-message ack",prompt)
+            self.assertNotIn("SECRET_COMBINED_BODY",prompt)
 
 if __name__=="__main__":unittest.main()

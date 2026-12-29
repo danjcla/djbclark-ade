@@ -343,6 +343,19 @@ closed (`STALE`), and broker outages fail closed without false acceptance.
   role-revision guard-batch. Unhandled peer messages survive handoff, block premature
   voluntary/non-abandoning retirement (`UNPROCESSED_INBOX_BLOCKS_RETIRE`), and can be queried
   metadata-only by senders via `peer-message status` (never echoing message body).
+- **Opt-in wake and delayed recovery (`CoordDaemon` + `bin/ade_coord_wake.py`):**
+  `CoordDaemon` tails `ade.v1.peer_message.>` alongside `ade.v1.report.>` and `ade.v1.role.>`
+  and checks pending typed peer messages for any local role with `wake: true` (including roles
+  with `controller: false` and after handoff/owner transfer). `bin/ade_coord_wake.py` coalesces
+  wakes across both worker reports and peer messages using the shared `ADE_COORD_V1` stream
+  sequence high-water mark per `(role, generation, epoch, owner)`, skips busy, archived,
+  permission-blocked, missing, or unavailable sessions without burning a wake row (keeping
+  pending peer messages replayable on delayed recovery or owner transfer via `deferredRetryRoles`
+  and `deferredBusyRoles`), never copies peer message bodies or subjects into wake prompts or
+  shared-operation intents, and guides the lead to run `bin/ade-coord peer-message pull` and
+  explicit `bin/ade-coord peer-message ack` under current active owner authority. Neither
+  broker acceptance, wake admission, nor a stale owner `ADE-inbox-recorded` receipt counts as
+  handling.
 
 ```bash
 printf '%s\n' '{"role_id":"lead_ops","message_id":"msg-1","body":"Ready for review","subject":"PR #42"}' \
