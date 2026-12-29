@@ -197,7 +197,6 @@ SHORT_FIELD_ASSIGN_RE = re.compile(
     + r")['\"]?[ \t]*[:=][ \t]*['\"]?([0-9a-f]{7,8})\b"
 )
 
-PASEO_CMD_HEAD_RE = re.compile(r"\b(?:paseo|ade-send-registered)\b")
 PASEO_GLOBAL_VALUE_OPTS: frozenset[str] = frozenset({
     "--host",
     "-H",
@@ -229,8 +228,8 @@ PASEO_SEND_VALUE_OPTS: frozenset[str] = frozenset({
 })
 
 
-def _find_paseo_send_arg_start(items: list[tuple[str | None, int]], start: int) -> int | None:
-    """Return index of first arg after `[global-opts] [agent] send`, or None if not a send command."""
+def _find_paseo_send_arg_start(items: list[tuple[str | None, int]], start: int) -> tuple[int | None, int]:
+    """Return `(arg_start, stop_pos)` after `[global-opts] [agent] send`, or `(None, stop_pos)`."""
     skip_val = False
     seen_agent = False
     pos = start
@@ -241,7 +240,7 @@ def _find_paseo_send_arg_start(items: list[tuple[str | None, int]], start: int) 
             pos += 1
             continue
         if val is None:
-            return None
+            return None, pos
         sval = val.strip()
         if sval in PASEO_GLOBAL_VALUE_OPTS:
             skip_val = True
@@ -255,23 +254,25 @@ def _find_paseo_send_arg_start(items: list[tuple[str | None, int]], start: int) 
             pos += 1
             continue
         if sval == "send":
-            return pos + 1
-        return None
-    return None
+            return pos + 1, pos + 1
+        return None, pos
+    return None, pos
 
 
-def _tokenize_shell_segment(text: str, start: int) -> list[tuple[str | None, int]]:
-    """Quote-aware tokenization from `start` up to an unquoted command separator (`\\n`, `;`, `|`, `&`)."""
-    tokens: list[tuple[str | None, int]] = []
+def _tokenize_shell_commands(text: str) -> list[list[tuple[str, bool]]]:
+    """Single-pass O(N) quote-aware tokenization split into segments on unquoted `\\n`, `;`, `|`, `&`."""
+    segments: list[list[tuple[str, bool]]] = []
+    tokens: list[tuple[str, bool]] = []
     n = len(text)
-    i = start
+    i = 0
     cur: list[str] = []
     has_token = False
+    had_quotes = False
     quote: str | None = None
     while i < n:
         ch = text[i]
         if quote is not None:
-            if ch == "\\" and quote == '"' and i + 1 < n:
+            if ch == "\\" and quote in ('"', "`") and i + 1 < n:
                 cur.append(text[i + 1])
                 i += 2
                 continue
@@ -283,17 +284,28 @@ def _tokenize_shell_segment(text: str, start: int) -> list[tuple[str | None, int
             i += 1
             continue
         if ch in "\n;|&":
-            break
-        if ch in " \t\r":
             if has_token:
-                tokens.append(("".join(cur), 1))
+                tokens.append(("".join(cur), had_quotes))
                 cur = []
                 has_token = False
+                had_quotes = False
+            if tokens:
+                segments.append(tokens)
+                tokens = []
             i += 1
             continue
-        if ch in ("'", '"'):
+        if ch in " \t\r":
+            if has_token:
+                tokens.append(("".join(cur), had_quotes))
+                cur = []
+                has_token = False
+                had_quotes = False
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
             quote = ch
             has_token = True
+            had_quotes = True
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
@@ -305,42 +317,76 @@ def _tokenize_shell_segment(text: str, start: int) -> list[tuple[str | None, int
         has_token = True
         i += 1
     if has_token:
-        tokens.append(("".join(cur), 1))
-    return tokens
+        tokens.append(("".join(cur), had_quotes))
+    if tokens:
+        segments.append(tokens)
+    return segments
 
 
-def _find_paseo_send_short_ids(text: str) -> list[str]:
-    """Linear O(N) quote-aware scan for 7-8 hex short agent IDs in direct Paseo send commands."""
-    if "send" not in text:
-        return []
-    hits: list[str] = []
-    for m in PASEO_CMD_HEAD_RE.finditer(text):
-        head = m.group(0)
-        tokens = _tokenize_shell_segment(text, m.end())
-        arg_start = 0 if head == "ade-send-registered" else _find_paseo_send_arg_start(tokens, 0)
-        if arg_start is None:
+def _scan_shell_segment(tokens: list[tuple[str, bool]], hits: list[str], depth: int) -> None:
+    """Single-pass O(K) scan of one tokenized command segment for short Paseo send recipients."""
+    argv: list[tuple[str | None, int]] = [(tok.strip("`,()"), 1) for tok, _ in tokens]
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx][0]
+        assert tok is not None
+        base = _argv_basename(tok)
+        arg_start: int | None = None
+        next_idx = idx + 1
+        if base == "ade-send-registered":
+            arg_start = idx + 1
+        elif base == "paseo":
+            arg_start, stop_pos = _find_paseo_send_arg_start(argv, idx + 1)
+            next_idx = max(idx + 1, stop_pos)
+        else:
+            if (
+                depth == 0
+                and tokens[idx][1]
+                and "send" in tok
+                and ("paseo" in tok or "ade-send-registered" in tok)
+            ):
+                for inner in _tokenize_shell_commands(tok):
+                    _scan_shell_segment(inner, hits, depth + 1)
+            idx += 1
             continue
+
+        if arg_start is None:
+            idx = next_idx
+            continue
+
         skip_next = False
         after_dd = False
-        for raw_tok, _ in tokens[arg_start:]:
-            assert raw_tok is not None
-            tok = raw_tok.strip("`,()")
+        pos = arg_start
+        while pos < len(argv):
+            sval = argv[pos][0]
+            assert sval is not None
+            pos += 1
             if skip_next:
                 skip_next = False
                 continue
             if not after_dd:
-                if tok == "--":
+                if sval == "--":
                     after_dd = True
                     continue
-                if tok in PASEO_SEND_VALUE_OPTS:
+                if sval in PASEO_SEND_VALUE_OPTS:
                     skip_next = True
                     continue
-                if tok.startswith("-"):
+                if sval.startswith("-"):
                     continue
-            if is_short_hex_id(tok):
-                hits.append(tok)
+            if is_short_hex_id(sval):
+                hits.append(sval)
             # First non-option positional argument occupies the target slot; stop once seen.
             break
+        idx = max(idx + 1, pos)
+
+
+def _find_paseo_send_short_ids(text: str) -> list[str]:
+    """Linear O(N) quote-aware scan for 7-8 hex short agent IDs in direct Paseo send commands."""
+    if "send" not in text or ("paseo" not in text and "ade-send-registered" not in text):
+        return []
+    hits: list[str] = []
+    for segment in _tokenize_shell_commands(text):
+        _scan_shell_segment(segment, hits, depth=0)
     return hits
 
 
@@ -648,7 +694,7 @@ def _scan_argv(
         if base == "ade-send-registered":
             arg_start = idx + 1
         elif base == "paseo":
-            arg_start = _find_paseo_send_arg_start(items, idx + 1)
+            arg_start, _ = _find_paseo_send_arg_start(items, idx + 1)
 
         if arg_start is not None:
             skip_next = False

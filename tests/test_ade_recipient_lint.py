@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -447,6 +448,34 @@ def test_list_mode_reports_errors_and_exits_2(tmp_path):
     data = json.loads(res_json.stdout)
     assert data["ok"] is False
     assert any("bin/bad.py" in err for err in data["errors"])
+
+
+def test_repeated_non_send_paseo_mentions_stay_linear(tmp_path):
+    """Repeated non-send `paseo` mentions + `send` must scan in O(N), not quadratic time."""
+    repeated = ("paseo " * 40000) + "send\n"
+    alternating = ("paseo --host x " * 20000) + "send\n"
+    write_tree(
+        tmp_path,
+        {
+            "bin/prose.py": f'MSG = {repeated!r}\nALT = {alternating!r}\n',
+            "scripts/mentions.sh": f'#!/bin/sh\necho "{repeated.strip()}"\n',
+        },
+    )
+    t0 = time.monotonic()
+    res = run_cli("--json", root=tmp_path)
+    elapsed = time.monotonic() - t0
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert elapsed < 10.0, f"expected linear scan, took {elapsed:.2f}s"
+
+    # A real send command after many non-send mentions is still detected.
+    (tmp_path / "scripts" / "mentions.sh").write_text(
+        f'#!/bin/sh\necho {"paseo " * 5000}; paseo --host vps-hub send 15d8178c "hi"\n',
+        encoding="utf-8",
+    )
+    res_hit = run_cli("--json", root=tmp_path)
+    assert res_hit.returncode == 1
+    data = json.loads(res_hit.stdout)
+    assert any(f["rule"] == "hardcoded-short-recipient" and f["value"] == "15d8178c" for f in data["findings"])
 
 
 def test_list_flag_outputs_covered_files(tmp_path):
