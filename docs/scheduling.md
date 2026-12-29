@@ -68,6 +68,37 @@ hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 mean
 `ade-sched reconcile --yes` from `config/ade.toml [install.jobs]`; `--origin queue-age` is added once a fork build with
 `frdminc/paseo#35` runs.
 
+`com.djbclark.ade-lead-liveness` (Mac and Linux, opt in per host) runs
+[`bin/ade-lead-liveness --notify`](../bin/ade-lead-liveness) every five minutes.
+It watches local agents named by repo-lead records, agents labeled
+`ade.box=LEAD` with `ade.repo`, and agents carrying a structured project
+lead role with no conflicting box label. Two observations four to fifteen
+minutes apart must agree on an active turn that has been running for at least
+twenty minutes. The check reads queue readiness to exclude compaction and
+permission waits, and the snapshot to exclude recorded dependencies.
+It does not fetch history, which on some daemon paths can reopen a provider.
+A durable running turn is an advisory signal. WATCH checks actual progress
+before probing or escalating. The job writes a private observation ledger
+under `lead-liveness/` and sends a content-free notice once per episode,
+using the archive-safe system queue on admitted hosts and Hermes elsewhere.
+A crash after delivery and before the private
+ledger write can repeat the notice. Run `bin/ade-lead-liveness` for a read-only
+check.
+
+On a notice, WATCH verifies the current repo owner and reads its turn,
+queue readiness, pending permissions and timeline on the owning daemon.
+For an idle lead with undrained work, use the evidence from
+[queue age](queue-age.md) and check for a Stop hold. Idle time alone gives no
+evidence of an ACP failure. When the evidence warrants a probe, send one
+named queued liveness request and monitor for a completed turn and named ACK.
+A running lead can receive a cooperative tool-boundary steer only when the
+messaging policy allows it. If the owner remains unresponsive, preserve
+the handoff and unresolved message IDs and escalate to the operator. The
+scan does not stop agents, cancel work or move ownership. Use the existing
+controlled recovery procedure after the owner is confirmed failed.
+[Messaging policy](messaging-architecture.md) ·
+[Project-lead recovery](nats-coordination.md#planned-automatic-project-lead-recovery)
+
 `com.djbclark.ade-clip-recv` (2026-12-18, Mac only, `chosen = false`) runs `bin/ade-clip-recv --watch --interval 1 --duration 55`
 every 60 s through `ade-job-run` so Linux `clip` can forward Ed25519-signed UTF-8 text to the Mac pasteboard over the
 bounded, deletable `ADE_CLIP_V1` carrier (`mac_clip` role; [nats-coordination.md](nats-coordination.md)). Not installed

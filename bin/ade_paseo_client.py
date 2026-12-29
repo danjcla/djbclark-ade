@@ -1166,6 +1166,21 @@ class WsClient:
         self._seq += 1
         return f"ade-{self._seq}-{uuid.uuid4().hex[:6]}"
 
+    def queue_readiness(self, agent_id: str) -> Dict[str, Any]:
+        """Read a one-shot queue snapshot from this authenticated daemon."""
+        response, _ = self.rpc({
+            "type": "agent.queue.sync.request", "args": {"agentId": agent_id},
+        }, expected_type="agent.queue.sync.response")
+        sync = response.get("sync")
+        snapshot = response.get("snapshot")
+        if not isinstance(sync, dict) or sync.get("mode") != "snapshot" or not isinstance(snapshot, dict):
+            raise DaemonError("daemon did not return a queue snapshot")
+        meta = snapshot.get("meta")
+        readiness = meta.get("readiness") if isinstance(meta, dict) else None
+        if not isinstance(readiness, dict):
+            raise DaemonError("queue snapshot lacks readiness")
+        return readiness
+
     def host_directory(self) -> Dict[str, Any]:
         payload, _ = self.rpc({"type": "hosts.list.request"}, expected_type="hosts.list.response")
         directory = payload.get("directory")
