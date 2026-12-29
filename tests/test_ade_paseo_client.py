@@ -1720,10 +1720,17 @@ def test_sourceless_watcher_notice_requires_atomic_archive_guard(monkeypatch):
     monkeypatch.setattr(client, "rpc", rpc)
     client.server_info = {"features": {}}
     with pytest.raises(DaemonError, match="archive"):
-        client.send_unarchived_notice(target, "Watch notice")
+        client.send_unarchived_notice(target, "Watch notice", origin="ade:supervisor-scan")
     assert calls == []
     client.server_info["features"]["nonAgentMessageQueueArchiveGuard"] = True
-    assert client.send_unarchived_notice(target, "Watch notice")["deliveryStatus"] == "queued"
-    assert calls[0]["unarchive"] is False
+    with pytest.raises(DaemonError, match="system queue"):
+        client.send_unarchived_notice(target, "Watch notice", origin="ade:supervisor-scan")
+    assert calls == []
+    client.server_info["features"]["systemMessageOrigin"] = True
+    assert client.send_unarchived_notice(target, "Watch notice", origin="ade:supervisor-scan")["deliveryStatus"] == "queued"
+    # Fork 15 treats a system source as archive-guarded. Passing the explicit
+    # human-queue unarchive field with that source would be rejected.
+    assert "unarchive" not in calls[0]
+    assert calls[0]["sourceOrigin"] == "ade:supervisor-scan"
     assert calls[0]["activeTurnBehavior"] == "queue"
     assert "sourceAgentId" not in calls[0]

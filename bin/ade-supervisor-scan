@@ -352,7 +352,11 @@ if [ "$send_failed" -eq 1 ]; then
     if [ -n "$msg" ]; then
         # Something wanted saying and it could not be said: tell the operator once per cause per outage.
         if [ -n "$refused" ]; then cause_slug=refused; else cause_slug=send-failed; fi
-        ping_operator_once "${refused:-send failed}" "$cause_slug"
+        if [ "$guard_reason" = "unknown to paseo: not guarded" ]; then
+            ping_operator_once "${refused:-send failed}" "$cause_slug" "${msg:0:1600}"
+        else
+            ping_operator_once "${refused:-send failed}" "$cause_slug"
+        fi
     elif [ "$guard_reason" = "unknown to paseo: not guarded" ]; then
         ping_operator_once "$refused" refused
     else
