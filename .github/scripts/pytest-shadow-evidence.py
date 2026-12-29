@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
+import math
+import os
 import re
+import stat
+import sys
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -13,8 +19,13 @@ MAX_COLLECTED = 30_000
 MAX_SELECTED = 512
 MAX_NODE_ID = 512
 MAX_SHOWN_MISSES = 32
+MAX_PATH_LEN = 4096
+MAX_JSON_DEPTH = 32
+MAX_INT_DIGITS = 64
+MAX_FLOAT_CHARS = 64
 SCHEMA = 1
 SHA = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"[0-9a-f]{64}")
 VERSION = re.compile(r"sha256-[0-9a-f]{64}")
 STATUSES = {"passed", "failed", "error", "skipped"}
 EXCLUSIONS = {"outside-mapping", "outside-family"}
@@ -22,6 +33,11 @@ IDENTITY = {
     "event", "tested_sha", "pr_head_sha", "pr_base_sha", "push_before_sha",
     "pr_number", "run_id", "run_attempt", "selector_version",
 }
+
+
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_JSON_DELIM_RE = re.compile(r'\\.|"|[\[\]{}]', re.DOTALL)
+_BAD_PATH_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 class EvidenceError(ValueError):
@@ -57,6 +73,24 @@ def valid_node(node):
         return 0 < len(node.encode("utf-8")) <= MAX_NODE_ID and node.isprintable()
     except UnicodeEncodeError:
         return False
+
+
+def validate_path(path):
+    """Validate an input or output filesystem path without resolving symlinks."""
+    try:
+        raw = os.fspath(path)
+    except TypeError as exc:
+        raise EvidenceError("invalid-input-path") from exc
+    require(isinstance(raw, str), "invalid-input-path")
+    require(0 < len(raw) <= MAX_PATH_LEN, "invalid-input-path")
+    require(not any(unicodedata.category(ch) in _BAD_PATH_CATEGORIES for ch in raw), "invalid-input-path")
+    try:
+        require(len(raw.encode("utf-8")) <= MAX_PATH_LEN, "invalid-input-path")
+    except UnicodeEncodeError as exc:
+        raise EvidenceError("invalid-input-path") from exc
+    require(raw != "." and not raw.startswith("-"), "invalid-input-path")
+    require(".." not in raw.replace("\\", "/").split("/"), "invalid-input-path")
+    return Path(raw)
 
 
 def validate_identity(identity):
@@ -109,7 +143,7 @@ def compare(prediction, outcome):
         require(isinstance(selected, list) and 0 < len(selected) <= MAX_SELECTED, "invalid-selection")
         require(all(valid_node(node) for node in selected), "invalid-node-id")
         if selected_hashed:
-            require(all(re.fullmatch(r"[0-9a-f]{64}", node) for node in selected), "invalid-node-digest")
+            require(all(bool(DIGEST.fullmatch(node)) for node in selected), "invalid-node-digest")
         selected_set = {digest(node) if hashed and not selected_hashed else node for node in selected}
         require(len(selected_set) == len(selected), "duplicate-selection")
         exclusions = prediction["exclusions"]
@@ -127,7 +161,7 @@ def compare(prediction, outcome):
             node, status = result
             require(valid_node(node), "invalid-node-id")
             if hashed:
-                require(bool(re.fullmatch(r"[0-9a-f]{64}", node)), "invalid-node-digest")
+                require(bool(DIGEST.fullmatch(node)), "invalid-node-digest")
             require(isinstance(status, str) and status in STATUSES, "invalid-outcome")
             require(node not in observed, "duplicate-outcome")
             observed[node] = status
@@ -182,25 +216,140 @@ def summarize(observations):
             "matched_heads": counts["match"], "heads_with_misses": counts["miss"]}
 
 
+def _check_no_surrogates(value):
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            require(not _SURROGATE_RE.search(item), "invalid-json-encoding")
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, str):
+                    require(not _SURROGATE_RE.search(key), "invalid-json-encoding")
+                stack.append(child)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _check_json_depth(text):
+    in_string = False
+    stack: list[str] = []
+    for match in _JSON_DELIM_RE.finditer(text):
+        tok = match.group(0)
+        if in_string:
+            if tok == '"':
+                in_string = False
+            continue
+        if tok == '"':
+            in_string = True
+        elif tok in "{[":
+            expected = "}" if tok == "{" else "]"
+            stack.append(expected)
+            require(len(stack) <= MAX_JSON_DEPTH, "json-too-deep")
+        elif tok in "}]":
+            require(bool(stack) and stack.pop() == tok, "unreadable-input")
+        else:
+            raise EvidenceError("unreadable-input")
+    require(not in_string and not stack, "unreadable-input")
+
+
+def _parse_json_int(raw):
+    digits = raw[1:] if raw.startswith("-") else raw
+    require(len(digits) <= MAX_INT_DIGITS, "invalid-json-number")
+    return int(raw)
+
+
+def _parse_json_float(raw):
+    require(len(raw) <= MAX_FLOAT_CHARS, "invalid-json-number")
+    value = float(raw)
+    require(math.isfinite(value), "invalid-json-number")
+    return value
+
+
+def _reject_json_constant(_value):
+    raise EvidenceError("invalid-json-number")
+
+
 def no_duplicate_keys(pairs):
     result = {}
     for key, value in pairs:
+        require(not _SURROGATE_RE.search(key), "invalid-json-encoding")
         require(key not in result, "duplicate-json-key")
         result[key] = value
     return result
 
 
-def read_input(path):
-    with path.open("rb") as handle:
-        data = handle.read(MAX_INPUT + 1)
+def parse_json_bytes(data):
+    """Decode bounded UTF-8 JSON with depth, duplicate-key, number, and surrogate guards."""
+    require(isinstance(data, (bytes, bytearray)), "unreadable-input")
     require(len(data) <= MAX_INPUT, "oversized-input")
-    return json.loads(data.decode("utf-8"), object_pairs_hook=no_duplicate_keys)
+    try:
+        text = data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise EvidenceError("invalid-json-encoding") from exc
+    require(not text.startswith("\ufeff"), "invalid-json-encoding")
+    _check_json_depth(text)
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=no_duplicate_keys,
+            parse_int=_parse_json_int,
+            parse_float=_parse_json_float,
+            parse_constant=_reject_json_constant,
+        )
+    except RecursionError as exc:
+        raise EvidenceError("json-too-deep") from exc
+    _check_no_surrogates(parsed)
+    return parsed
+
+
+def _read_bounded_fd(fd):
+    buf = bytearray()
+    while len(buf) <= MAX_INPUT:
+        to_read = min(65536, (MAX_INPUT + 1) - len(buf))
+        try:
+            chunk = os.read(fd, to_read)
+        except OSError as exc:
+            if exc.errno == errno.EINTR:
+                continue
+            raise
+        if not chunk:
+            break
+        buf.extend(chunk)
+    require(len(buf) <= MAX_INPUT, "oversized-input")
+    return bytes(buf)
+
+
+def read_input(path):
+    target = validate_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(target, flags)
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode), "unreadable-input")
+        require(st.st_nlink == 1, "unreadable-input")
+        require(st.st_size <= MAX_INPUT, "oversized-input")
+        data = _read_bounded_fd(fd)
+        st_after = os.fstat(fd)
+        require(stat.S_ISREG(st_after.st_mode) and st_after.st_nlink == 1, "unreadable-input")
+    finally:
+        os.close(fd)
+    return parse_json_bytes(data)
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        sys.stderr.write("error: invalid arguments\n")
+        raise SystemExit(2)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare two report-only CI shadow records.")
-    parser.add_argument("prediction", type=Path)
-    parser.add_argument("outcome", type=Path)
+    parser = _SafeArgumentParser(
+        description="Compare two report-only CI shadow records.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("prediction", type=str)
+    parser.add_argument("outcome", type=str)
     args = parser.parse_args()
     try:
         result = compare(read_input(args.prediction), read_input(args.outcome))
