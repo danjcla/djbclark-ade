@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Check private GitHub Actions workflows for standard GitHub-hosted runners."""
+"""Check GitHub Actions workflows for private hosted-runner labels and npm token publishing."""
 
 import argparse
 import json
 from pathlib import Path
 import re
+import shlex
 import sys
+from urllib.parse import urlparse
 
 HOSTED = re.compile(r"(?:ubuntu|macos|windows)-[\w.-]+", re.I)
 SELECTOR = r"""\.([\w-]+)|\[\s*(?:'([^']+)'|"([^"]+)")\s*\]"""
@@ -16,10 +18,91 @@ VAR_DEFAULT = re.compile(
     re.I,
 )
 WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-hosted[ \t]+\S")
+NPM_TOKEN_WAIVER = re.compile(r"[ \t]+#\s*ade-ci-label-lint:\s*allow-npm-token[ \t]+\S")
+NPM_TOKEN_NAME = r"(?:NPM_[A-Z0-9_]*TOKEN[A-Z0-9_]*|NPM_TOKEN|NODE_AUTH_TOKEN)"
+NPM_TOKEN_SECRET = re.compile(
+    r"\$\{\{\s*secrets(?:\."
+    + NPM_TOKEN_NAME
+    + r"|\[\s*(?:'"
+    + NPM_TOKEN_NAME
+    + r"'|\""
+    + NPM_TOKEN_NAME
+    + r"\")\s*\])\s*\}\}",
+    re.I,
+)
+GITHUB_PACKAGES_HOST = "npm.pkg.github.com"
+NPMJS_HOST = "registry.npmjs.org"
+INI_SECTION = re.compile(r"^\[([^\]]*)\]\s*$")
+SETUP_NODE_ACTION = re.compile(r"^actions/setup-node@", re.I)
+ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+SCOPED_ENV_ASSIGN = re.compile(r"^(npm_config_@[^=:\s]+:registry)=(.*)$", re.I | re.S)
+REDIR_TOKEN = re.compile(r"^(?:\d*(?:>>?|<<?|<&|>&|<>|&>>?))")
+STANDALONE_REDIR = re.compile(r"^(?:\d*(?:>>?|<<<?|<&|>&|<>|&>>?))$")
+SHELL_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "{"})
+CONTROL_OPEN = frozenset({"if", "for", "while", "until", "case"})
+CONTROL_CLOSE = frozenset({"fi", "done", "esac"})
+WRAPPER_CMDS = frozenset({"command", "exec", "time", "corepack", "sudo", "env"})
+SUDO_VALUE_OPTS = frozenset({
+    "-u", "-g", "-C", "-h", "-p", "-R", "-D", "-U", "-t", "-r",
+    "--user", "--group", "--host", "--prompt", "--close-from", "--chdir", "--role", "--type", "--other-user",
+})
+PUBLISH_TOOLS = frozenset({"npm", "pnpm", "yarn", "bun"})
+GLOBAL_VALUE_FLAGS = frozenset({
+    "-c",
+    "--cache",
+    "--loglevel",
+    "--tag",
+    "--access",
+    "--otp",
+})
 MAX_DEPTH = 64
 MAX_NODES = 20_000
 STRING = "tag:yaml.org,2002:str"
 BOOLEAN = "tag:yaml.org,2002:bool"
+NULL = "tag:yaml.org,2002:null"
+SYSTEM_ENV_PATHS = frozenset({"env", "/usr/bin/env", "/bin/env"})
+SYSTEM_BASH_PATHS = frozenset({"bash", "/bin/bash", "/usr/bin/bash"})
+SYSTEM_SH_PATHS = frozenset({"sh", "/bin/sh", "/usr/bin/sh"})
+BASH_SAFE_LONG_FLAGS = frozenset({
+    "--noprofile",
+    "--norc",
+    "--posix",
+    "--login",
+    "--verbose",
+    "--noediting",
+    "--debug",
+})
+BASH_SAFE_SHORT_FLAGS = frozenset("abefhkmntuvxBCEHPT")
+BASH_SET_O_OPTIONS = frozenset({
+    "allexport",
+    "braceexpand",
+    "emacs",
+    "errexit",
+    "errtrace",
+    "functrace",
+    "hashall",
+    "histexpand",
+    "history",
+    "ignoreeof",
+    "interactive-comments",
+    "keyword",
+    "monitor",
+    "noclobber",
+    "noexec",
+    "noglob",
+    "nolog",
+    "notify",
+    "nounset",
+    "onecmd",
+    "physical",
+    "pipefail",
+    "posix",
+    "privileged",
+    "verbose",
+    "vi",
+    "xtrace",
+})
+SHOPT_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 
 
@@ -123,53 +206,2132 @@ def candidates(runner, matrix, budget):
         yield from matrix_values(row, path, budget)
 
 
-def waived(node, lines, *, key=False):
+def waived(node, lines, *, key=False, pattern=WAIVER):
     if node.id == "scalar" and node.style in ("|", ">"):
         # A block scalar can carry a comment on its header, outside its content.
         suffix = lines[node.start_mark.line][node.start_mark.column + 1:]
-        return bool(re.match(r"[1-9+-]*" + WAIVER.pattern, suffix))
+        return bool(re.match(r"[1-9+-]*" + pattern.pattern, suffix))
     end = node.end_mark
     if end.column == 0 or end.line >= len(lines):
         return False
     suffix = lines[end.line][end.column:]
     if key:
         suffix = suffix.removeprefix(":")
-    return bool(WAIVER.match(suffix))
+    return bool(pattern.match(suffix))
 
 
-def lint(path, yaml):
+def _check_secret_mapping(mapping, job_name, lines, path):
+    for key, value in entries(mapping):
+        if waived(key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(value, lines, pattern=NPM_TOKEN_WAIVER):
+            continue
+        if value.id != "scalar":
+            continue
+        for match in NPM_TOKEN_SECRET.finditer(value.value):
+            yield {
+                "path": str(path),
+                "line": value.start_mark.line + 1,
+                "job": job_name,
+                "label": match.group(0),
+                "rule": "npm-token-secret",
+            }
+
+
+def _strip_redirections(tokens):
+    out = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if STANDALONE_REDIR.match(tok):
+            skip_next = True
+            continue
+        if REDIR_TOKEN.match(tok):
+            continue
+        out.append(tok)
+    return out
+
+
+def _resolve_scoped_registry(scope, sources):
+    for mapping in sources:
+        val = mapping.get(scope)
+        if val is not None:
+            return val
+    return None
+
+
+def _find_secret_hits_multiline(lines_with_nos):
+    """Match NPM_TOKEN_SECRET across physical lines while reporting each match's start line."""
+    if not lines_with_nos:
+        return []
+    parts = []
+    starts = []
+    offset = 0
+    for lno, text_line in lines_with_nos:
+        starts.append((offset, lno))
+        parts.append(text_line)
+        offset += len(text_line) + 1
+    full_text = "\n".join(parts)
+    hits = []
+    for match in NPM_TOKEN_SECRET.finditer(full_text):
+        pos = match.start()
+        hit_lno = starts[0][1]
+        for st, lno in starts:
+            if st <= pos:
+                hit_lno = lno
+            else:
+                break
+        hits.append((hit_lno, match.group(0)))
+    return hits
+
+
+def _parse_registry_url(value):
+    text = value.strip().strip("'\"")
+    if not text or "${{" in text or "$" in text or any(ch.isspace() for ch in text):
+        return "unresolved", None
+    parsed = urlparse(text if "://" in text else f"https://{text}")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not host
+        or "." not in host
+        or parsed.query
+        or parsed.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return "unresolved", None
+    if host == NPMJS_HOST or host.endswith("." + NPMJS_HOST):
+        return "npmjs", host
+    return "other", host
+
+
+def _classify_registry(value):
+    return _parse_registry_url(value)[0]
+
+
+def _parse_ini_value(raw):
+    """Parse one ini key or value using npm/ini quoting and inline-comment rules."""
+    val = (raw or "").strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        if val[0] == "'":
+            return val[1:-1]
+        try:
+            parsed = json.loads(val)
+            return parsed if isinstance(parsed, str) else val[1:-1]
+        except ValueError:
+            return val[1:-1]
+    out = []
+    esc = False
+    for ch in val:
+        if esc:
+            if ch in ("\\", ";", "#"):
+                out.append(ch)
+            else:
+                out.append("\\" + ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch in (";", "#"):
+            break
+        else:
+            out.append(ch)
+    if esc:
+        out.append("\\")
+    return "".join(out).strip()
+
+
+def _parse_shopt_lastpipe(tokens):
+    cleaned = _strip_redirections(tokens)
+    idx = 0
+    while idx < len(cleaned):
+        tok = cleaned[idx]
+        if ENV_ASSIGN.match(tok) or tok in SHELL_KEYWORDS:
+            idx += 1
+            continue
+        base = Path(tok).name
+        if base == "builtin":
+            idx += 1
+            continue
+        if base == "command":
+            idx += 1
+            while idx < len(cleaned) and cleaned[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    if idx >= len(cleaned) or Path(cleaned[idx]).name != "shopt":
+        return False
+    args = cleaned[idx + 1 :]
+    has_s = False
+    pos = []
+    after_dd = False
+    for arg in args:
+        if not after_dd and arg == "--":
+            after_dd = True
+            continue
+        if not after_dd and arg.startswith("-") and arg != "-":
+            if "s" in arg[1:]:
+                has_s = True
+            continue
+        pos.append(arg)
+    return has_s and any(p == "lastpipe" or "$" in p or "${{" in p for p in pos)
+
+
+def _normalize_scope_opt(val):
+    if val is None:
+        return None
+    text = val.strip()
+    if not text:
+        return None
+    if "${{" in text or "$" in text:
+        return "<unresolved>"
+    return text if text.startswith("@") else f"@{text}"
+
+
+def _find_closing_gha_expr(text, start):
+    """Return index right after closing '}}' for a GitHub Actions expression at start, else None."""
+    k = start + 3
+    n = len(text)
+    in_sq = False
+    while k < n:
+        c = text[k]
+        if in_sq:
+            if c == "'":
+                if k + 1 < n and text[k + 1] == "'":
+                    k += 2
+                    continue
+                in_sq = False
+            k += 1
+            continue
+        if c == "'":
+            in_sq = True
+            k += 1
+            continue
+        if c == "}" and k + 1 < n and text[k + 1] == "}":
+            return k + 2
+        k += 1
+    return None
+
+
+def _leading_brace_count(tokens):
+    count = 0
+    for tok in tokens:
+        if tok == "{":
+            count += 1
+            continue
+        if tok in SHELL_KEYWORDS or ENV_ASSIGN.match(tok):
+            continue
+        break
+    return count
+
+
+def _is_closing_brace_cmd(tokens):
+    return _strip_redirections(tokens) == ["}"]
+
+
+def _match_brace_groups(cmds):
+    """Pair '{' and '}' tokens per subshell and classify each group's cwd effect."""
+    opens = {}
+    closes = {}
+    subshell_stacks = [[]]
+    for idx, cmd in enumerate(cmds):
+        subshell = cmd.get("subshell")
+        if subshell == "(":
+            subshell_stacks.append([])
+            continue
+        if subshell == ")":
+            if len(subshell_stacks) > 1:
+                for open_idx, open_ord, _ in subshell_stacks.pop():
+                    opens.setdefault(open_idx, []).append((open_ord, "unresolved"))
+            continue
+        tokens = cmd["tokens"]
+        stack = subshell_stacks[-1]
+        bcount = _leading_brace_count(tokens)
+        if bcount:
+            sep_before = cmd.get("sep_before")
+            for ord_idx in range(bcount):
+                stack.append((idx, ord_idx, sep_before))
+        if _is_closing_brace_cmd(tokens) and stack:
+            open_idx, open_ord, open_sep = stack.pop()
+            close_sep = cmd.get("sep_after")
+            if close_sep in ("|", "|&", "&"):
+                mode = "subshell"
+            elif open_sep in ("|", "|&"):
+                mode = "lastpipe"
+            elif open_sep == "||" or (open_sep == "&&" and close_sep != "&&"):
+                mode = "conditional"
+            elif open_sep == "&&" and close_sep == "&&":
+                mode = "and_conditional"
+            else:
+                mode = "inline"
+            opens.setdefault(open_idx, []).append((open_ord, mode))
+            closes[idx] = mode
+    for stack in subshell_stacks:
+        for open_idx, open_ord, _ in stack:
+            opens.setdefault(open_idx, []).append((open_ord, "unresolved"))
+    for open_idx in opens:
+        opens[open_idx].sort()
+    return opens, closes
+
+
+def _env_registry_values(mapping):
+    default_reg = None
+    scoped = {}
+    userconfig_val = None
+    scope_val = None
+    for key, value in entries(mapping):
+        if key.id != "scalar" or value.id != "scalar":
+            continue
+        kl = key.value.lower()
+        if kl == "npm_config_registry":
+            default_reg = value.value
+        elif kl.startswith("npm_config_@") and kl.endswith(":registry"):
+            scope = kl[len("npm_config_") :].split(":", 1)[0]
+            if len(scope) > 1:
+                scoped[scope] = value.value
+        elif kl == "npm_config_userconfig":
+            userconfig_val = value.value
+        elif kl == "npm_config_scope" and value.value != "":
+            scope_val = value.value
+    return default_reg, scoped, userconfig_val, scope_val
+
+
+def _workflow_repo_root(workflow_path):
+    if workflow_path is None:
+        return None
+    wf = Path(workflow_path)
+    if wf.parent.name != "workflows" or wf.parent.parent.name != ".github":
+        return None
+    return wf.parent.parent.parent.resolve()
+
+
+def _resolve_in_repo_path(repo_root, base_dir, rel_str, *, want_dir):
+    if repo_root is None or base_dir is None or rel_str is None:
+        return None
+    pstr = rel_str.strip()
+    if (
+        not pstr
+        or "${{" in pstr
+        or "$" in pstr
+        or pstr.startswith("~")
+        or any(ch in pstr for ch in "*?[")
+        or Path(pstr).is_absolute()
+    ):
+        return None
+    cur = base_dir
+    for part in Path(pstr).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if cur == repo_root:
+                return None
+            parent = cur.parent
+            if not parent.is_relative_to(repo_root):
+                return None
+            cur = parent
+            continue
+        nxt = cur / part
+        if nxt.is_symlink():
+            return None
+        cur = nxt
+    try:
+        resolved = cur.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(repo_root):
+        return None
+    if want_dir:
+        return resolved if resolved.is_dir() else None
+    return resolved if resolved.is_file() and not resolved.is_symlink() else None
+
+
+def _resolve_in_repo_dir(repo_root, base_dir, rel_str):
+    return _resolve_in_repo_path(repo_root, base_dir, rel_str, want_dir=True)
+
+
+def _resolve_in_repo_file(repo_root, base_dir, rel_str):
+    return _resolve_in_repo_path(repo_root, base_dir, rel_str, want_dir=False)
+
+
+def _workspace_pattern_matches(rel_posix, patterns):
+    """Match a workspace-relative POSIX path against simple npm workspace globs; None if unsupported."""
+    if not isinstance(patterns, list):
+        return None
+    matched = False
+    for raw in patterns:
+        if not isinstance(raw, str):
+            return None
+        pat = raw.strip()
+        if not pat:
+            continue
+        if any(ch in pat for ch in "{}()["):
+            return None
+        neg = pat.startswith("!")
+        if neg:
+            pat = pat[1:]
+        while pat.startswith("./"):
+            pat = pat[2:]
+        pat = pat.rstrip("/")
+        if not pat:
+            continue
+        # Convert glob tokens (** / * / ?) into an anchored regex.
+        parts = []
+        idx = 0
+        plen = len(pat)
+        while idx < plen:
+            if pat.startswith("**/", idx):
+                parts.append("(?:.+/)?")
+                idx += 3
+            elif pat.startswith("**", idx):
+                parts.append(".*")
+                idx += 2
+            elif pat[idx] == "*":
+                parts.append("[^/]*")
+                idx += 1
+            elif pat[idx] == "?":
+                parts.append("[^/]")
+                idx += 1
+            else:
+                parts.append(re.escape(pat[idx]))
+                idx += 1
+        if re.fullmatch("".join(parts), rel_posix):
+            matched = not neg
+    return matched
+
+
+def _find_local_prefix(repo_root, eff_cwd, *, tool="npm", workspaces_disabled=False):
+    """Return (prefix_dir, prefix_unresolved) matching npm/pnpm workspace root config lookup."""
+    cur = eff_cwd
+    nearest_prefix = None
+    while True:
+        pkg_json = cur / "package.json"
+        node_mods = cur / "node_modules"
+        if (pkg_json.is_file() and not pkg_json.is_symlink()) or (node_mods.is_dir() and not node_mods.is_symlink()):
+            nearest_prefix = cur
+            break
+        if cur == repo_root or not cur.parent.is_relative_to(repo_root):
+            return eff_cwd, False
+        cur = cur.parent
+
+    if tool == "pnpm":
+        anc = nearest_prefix.parent
+        while anc.is_relative_to(repo_root):
+            pnpm_ws = anc / "pnpm-workspace.yaml"
+            if pnpm_ws.is_file() and not pnpm_ws.is_symlink():
+                child_rc = nearest_prefix / ".npmrc"
+                root_rc = anc / ".npmrc"
+                if child_rc.is_file() and not child_rc.is_symlink():
+                    return None, True
+                if root_rc.is_file() and not root_rc.is_symlink():
+                    return anc, False
+                return anc, False
+            if anc == repo_root:
+                break
+            anc = anc.parent
+
+    if workspaces_disabled:
+        return nearest_prefix, False
+
+    anc = nearest_prefix.parent
+    while anc.is_relative_to(repo_root):
+        anc_pkg = anc / "package.json"
+        if anc_pkg.is_file() and not anc_pkg.is_symlink():
+            try:
+                data = json.loads(anc_pkg.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, ValueError):
+                return None, True
+            if isinstance(data, dict):
+                ws = data.get("workspaces")
+                if ws is not None and ws != [] and ws != {}:
+                    if isinstance(ws, list):
+                        patterns = ws
+                    elif isinstance(ws, dict) and isinstance(ws.get("packages"), list):
+                        patterns = ws["packages"]
+                    else:
+                        return None, True
+                    rel = nearest_prefix.relative_to(anc).as_posix()
+                    res = _workspace_pattern_matches(rel, patterns)
+                    if res is None:
+                        return None, True
+                    if res:
+                        return anc, False
+        if anc == repo_root:
+            break
+        anc = anc.parent
+
+    return nearest_prefix, False
+
+
+def _parse_npmrc(path):
+    default_reg = None
+    scoped = {}
+    default_scope = None
+    if not path.is_file() or path.is_symlink():
+        return default_reg, scoped, default_scope
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return default_reg, scoped, default_scope
+    for raw in content.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if INI_SECTION.match(raw):
+            break
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = _parse_ini_value(key)
+        val = _parse_ini_value(val)
+        if key == "registry":
+            default_reg = val
+        elif key == "scope":
+            default_scope = val
+        elif key.startswith("@") and key.endswith(":registry") and len(key) > len("@:registry"):
+            scoped[key.split(":", 1)[0]] = val
+    return default_reg, scoped, default_scope
+
+
+def _read_package_manifest(pkg_dir):
+    info = {
+        "manifest_known": False,
+        "package_scope": None,
+        "publish_config_reg": None,
+        "publish_config_scoped": {},
+        "publish_config_scope": None,
+    }
+    if pkg_dir is None:
+        return info
+    pkg_json = pkg_dir / "package.json"
+    if pkg_json.is_file() and not pkg_json.is_symlink():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            return info
+        if isinstance(data, dict):
+            info["manifest_known"] = True
+            name = data.get("name")
+            if isinstance(name, str) and name.startswith("@") and "/" in name:
+                info["package_scope"] = name.split("/", 1)[0]
+            pub_cfg = data.get("publishConfig")
+            if isinstance(pub_cfg, dict):
+                reg = pub_cfg.get("registry")
+                if isinstance(reg, str):
+                    info["publish_config_reg"] = reg
+                pub_scope = pub_cfg.get("scope")
+                if isinstance(pub_scope, str):
+                    info["publish_config_scope"] = pub_scope
+                for k, v in pub_cfg.items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        ks = k.strip()
+                        if ks.startswith("@") and ks.endswith(":registry") and len(ks) > len("@:registry"):
+                            info["publish_config_scoped"][ks.split(":", 1)[0]] = v
+    return info
+
+
+def _scan_shell_script(text, *, _depth=0):
+    """Single-pass shell scanner preserving quotes/comments/continuations/heredocs per command."""
+    commands = []
+    tokens = []
+    cur = []
+    has_tok = False
+    cmd_lines = {}
+    pending_heredocs = []
+    pending_nested = []
+    line_idx = 0
+    i = 0
+    n = len(text)
+
+    cur_sep = None
+
+    def record(seg, lno=None):
+        if not seg:
+            return
+        key = line_idx if lno is None else lno
+        cmd_lines.setdefault(key, []).append(seg)
+
+    def flush_tok():
+        nonlocal has_tok
+        if has_tok:
+            tokens.append("".join(cur))
+            cur.clear()
+            has_tok = False
+
+    def flush_cmd(waived=False, next_sep=None):
+        nonlocal cur_sep
+        flush_tok()
+        emitted_hits = None
+        if tokens or cmd_lines:
+            hits = _find_secret_hits_multiline([(lno, "".join(parts)) for lno, parts in sorted(cmd_lines.items())])
+            commands.append({
+                "tokens": list(tokens),
+                "waived": waived,
+                "secret_hits": hits,
+                "sep_before": cur_sep,
+                "sep_after": next_sep,
+            })
+            tokens.clear()
+            cmd_lines.clear()
+            emitted_hits = commands[-1]["secret_hits"]
+            if pending_nested:
+                for group in pending_nested:
+                    if not group:
+                        continue
+                    commands.append({"tokens": [], "waived": False, "secret_hits": [], "subshell": "(", "sep_before": None, "sep_after": None})
+                    for ncmd in group:
+                        entry = dict(ncmd)
+                        entry["secret_hits"] = []
+                        entry["waived"] = bool(ncmd.get("waived") or waived)
+                        commands.append(entry)
+                    commands.append({"tokens": [], "waived": False, "secret_hits": [], "subshell": ")", "sep_before": None, "sep_after": None})
+                pending_nested.clear()
+        cur_sep = next_sep
+        return emitted_hits
+
+    def consume_gha_expr(end_idx):
+        nonlocal i, line_idx, has_tok
+        has_tok = True
+        while i < end_idx:
+            c = text[i]
+            cur.append(c)
+            if c == "\n":
+                line_idx += 1
+            elif c != "\r":
+                record(c)
+            i += 1
+
+    def try_consume_arith_cmd():
+        nonlocal i, line_idx, has_tok
+        k = i + 2
+        depth = 2
+        start_line = line_idx
+        tmp_line = line_idx
+        while k < n and depth > 0:
+            c = text[k]
+            if c == "\\" and k + 1 < n and text[k + 1] == "\n":
+                k += 2
+                tmp_line += 1
+            elif c == "\\" and k + 2 < n and text[k + 1] == "\r" and text[k + 2] == "\n":
+                k += 3
+                tmp_line += 1
+            elif c == "\\" and k + 1 < n:
+                k += 2
+            elif c == "'":
+                k += 1
+                while k < n and text[k] != "'":
+                    if text[k] == "\n":
+                        tmp_line += 1
+                    k += 1
+                if k < n:
+                    k += 1
+            elif c == '"':
+                k += 1
+                while k < n and text[k] != '"':
+                    if text[k] == "\\" and k + 1 < n and text[k + 1] == "\n":
+                        k += 2
+                        tmp_line += 1
+                    elif text[k] == "\\" and k + 2 < n and text[k + 1] == "\r" and text[k + 2] == "\n":
+                        k += 3
+                        tmp_line += 1
+                    elif text[k] == "\\" and k + 1 < n:
+                        k += 2
+                    elif text[k] == "\n":
+                        tmp_line += 1
+                        k += 1
+                    else:
+                        k += 1
+                if k < n:
+                    k += 1
+            elif c == "(":
+                depth += 1
+                k += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 1:
+                    if k + 1 < n and text[k + 1] == ")":
+                        end_k = k + 2
+                        seg = text[i:end_k]
+                        rec_lno = start_line
+                        for part in seg.splitlines(keepends=True):
+                            record(part.rstrip("\r\n"), rec_lno)
+                            if part.endswith("\n"):
+                                rec_lno += 1
+                        has_tok = True
+                        cur.append("((arith))")
+                        i = end_k
+                        line_idx = tmp_line
+                        return True
+                    return False
+                k += 1
+            elif c == "\n":
+                tmp_line += 1
+                k += 1
+            else:
+                k += 1
+        return False
+
+    def consume_heredocs():
+        nonlocal i, line_idx
+        while pending_heredocs and i < n:
+            delim, strip_tabs, target_hits = pending_heredocs.pop(0)
+            body_lines = []
+            while i < n:
+                nl = text.find("\n", i)
+                if nl == -1:
+                    raw_line = text[i:]
+                    next_i = n
+                else:
+                    raw_line = text[i:nl].removesuffix("\r")
+                    next_i = nl + 1
+                cmp_line = raw_line.lstrip("\t") if strip_tabs else raw_line
+                cur_lno = line_idx
+                i = next_i
+                if nl != -1:
+                    line_idx += 1
+                if cmp_line == delim:
+                    break
+                if target_hits is not None:
+                    body_lines.append((cur_lno, raw_line))
+            if target_hits is not None and body_lines:
+                target_hits.extend(_find_secret_hits_multiline(body_lines))
+
+    def consume_cmd_subst():
+        nonlocal i, line_idx
+        is_arith = i + 2 < n and text[i + 2] == "("
+        inner_start = i + 2
+        i += 2
+        depth = 1
+        cur.append("$(")
+        record("$(")
+        while i < n and depth > 0:
+            if text[i : i + 3] == "${{":
+                end_idx = _find_closing_gha_expr(text, i)
+                if end_idx is not None:
+                    consume_gha_expr(end_idx)
+                    continue
+            ch = text[i]
+            if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+                i += 2
+                line_idx += 1
+            elif ch == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+                i += 3
+                line_idx += 1
+            elif ch == "\\":
+                seg = text[i : i + 2]
+                cur.append(seg)
+                record(seg)
+                i += len(seg)
+            elif ch == "'":
+                cur.append(ch)
+                record(ch)
+                i += 1
+                while i < n and text[i] != "'":
+                    if text[i : i + 3] == "${{":
+                        end_idx = _find_closing_gha_expr(text, i)
+                        if end_idx is not None:
+                            consume_gha_expr(end_idx)
+                            continue
+                    c = text[i]
+                    cur.append(c)
+                    if c == "\n":
+                        line_idx += 1
+                    else:
+                        record(c)
+                    i += 1
+                if i < n:
+                    cur.append("'")
+                    record("'")
+                    i += 1
+            elif ch == '"':
+                cur.append(ch)
+                record(ch)
+                i += 1
+                while i < n and text[i] != '"':
+                    if text[i : i + 3] == "${{":
+                        end_idx = _find_closing_gha_expr(text, i)
+                        if end_idx is not None:
+                            consume_gha_expr(end_idx)
+                            continue
+                    if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
+                        i += 2
+                        line_idx += 1
+                    elif text[i] == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+                        i += 3
+                        line_idx += 1
+                    elif text[i] == "\\" and i + 1 < n:
+                        seg = text[i : i + 2]
+                        cur.append(seg)
+                        record(seg)
+                        i += 2
+                    elif text[i] == "\n":
+                        cur.append("\n")
+                        i += 1
+                        line_idx += 1
+                    else:
+                        cur.append(text[i])
+                        record(text[i])
+                        i += 1
+                if i < n:
+                    cur.append('"')
+                    record('"')
+                    i += 1
+            elif ch == "(":
+                depth += 1
+                cur.append(ch)
+                record(ch)
+                i += 1
+            elif ch == ")":
+                depth -= 1
+                cur.append(ch)
+                record(ch)
+                i += 1
+            elif ch == "\n":
+                cur.append("\n")
+                i += 1
+                line_idx += 1
+            else:
+                cur.append(ch)
+                record(ch)
+                i += 1
+        if not is_arith and depth == 0 and _depth < 8:
+            inner = text[inner_start : i - 1]
+            pending_nested.append(_scan_shell_script(inner, _depth=_depth + 1))
+
+    def consume_backtick(in_double_quotes=False):
+        nonlocal i, line_idx
+        i += 1
+        cur.append("`")
+        record("`")
+        inner_chars = []
+        unescape_chars = ('$', '`', '\\', '"') if in_double_quotes else ('$', '`', '\\')
+        while i < n:
+            bc = text[i]
+            if bc == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    line_idx += 1
+                    continue
+                if nxt == "\r" and i + 2 < n and text[i + 2] == "\n":
+                    i += 3
+                    line_idx += 1
+                    continue
+                seg = text[i : i + 2]
+                cur.append(seg)
+                record(seg)
+                if nxt in unescape_chars:
+                    inner_chars.append(nxt)
+                else:
+                    inner_chars.append(seg)
+                i += 2
+                continue
+            if bc == "`":
+                cur.append("`")
+                record("`")
+                i += 1
+                break
+            if bc == "\n":
+                inner_chars.append("\n")
+                cur.append("\n")
+                i += 1
+                line_idx += 1
+                continue
+            inner_chars.append(bc)
+            cur.append(bc)
+            record(bc)
+            i += 1
+        if _depth < 8:
+            pending_nested.append(_scan_shell_script("".join(inner_chars), _depth=_depth + 1))
+
+    def parse_heredoc_delim():
+        nonlocal i
+        strip_tabs = False
+        if i < n and text[i] == "-":
+            strip_tabs = True
+            i += 1
+        while i < n and text[i] in (" ", "\t"):
+            i += 1
+        delim = []
+        has_delim = False
+        while i < n and text[i] not in (" ", "\t", "\r", "\n", ";", "|", "&", ")", "("):
+            has_delim = True
+            ch = text[i]
+            if ch == "'":
+                i += 1
+                while i < n and text[i] != "'":
+                    delim.append(text[i])
+                    i += 1
+                if i < n:
+                    i += 1
+            elif ch == '"':
+                i += 1
+                while i < n and text[i] != '"':
+                    if text[i] == "\\" and i + 1 < n:
+                        delim.append(text[i + 1])
+                        i += 2
+                    else:
+                        delim.append(text[i])
+                        i += 1
+                if i < n:
+                    i += 1
+            elif ch == "\\" and i + 1 < n:
+                delim.append(text[i + 1])
+                i += 2
+            else:
+                delim.append(ch)
+                i += 1
+        return ("".join(delim) if has_delim else None), strip_tabs
+
+    def bind_heredocs_to(target_hits):
+        for idx, (delim, strip_tabs, existing) in enumerate(pending_heredocs):
+            if existing is None:
+                pending_heredocs[idx] = (delim, strip_tabs, target_hits)
+
+    while i < n:
+        ch = text[i]
+        if ch == "\r":
+            i += 1
+            continue
+        if ch == "\n":
+            hits = flush_cmd(next_sep="\n")
+            bind_heredocs_to(hits)
+            i += 1
+            line_idx += 1
+            if pending_heredocs:
+                consume_heredocs()
+            continue
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+            i += 2
+            line_idx += 1
+            continue
+        if ch == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+            i += 3
+            line_idx += 1
+            continue
+        if text[i : i + 3] == "${{":
+            end_idx = _find_closing_gha_expr(text, i)
+            if end_idx is not None:
+                consume_gha_expr(end_idx)
+                continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            has_tok = True
+            record("$'")
+            i += 2
+            while i < n and text[i] != "'":
+                if text[i] == "\\" and i + 1 < n:
+                    nxt = text[i + 1]
+                    record(text[i : i + 2])
+                    cur.append("\n" if nxt == "n" else nxt)
+                    if nxt == "\n":
+                        line_idx += 1
+                    i += 2
+                elif text[i] == "\n":
+                    cur.append("\n")
+                    i += 1
+                    line_idx += 1
+                else:
+                    cur.append(text[i])
+                    record(text[i])
+                    i += 1
+            if i < n:
+                record("'")
+                i += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+            has_tok = True
+            consume_cmd_subst()
+            continue
+        if ch == "`":
+            has_tok = True
+            consume_backtick(in_double_quotes=False)
+            continue
+        if ch == "'":
+            has_tok = True
+            record("'")
+            i += 1
+            while i < n and text[i] != "'":
+                if text[i : i + 3] == "${{":
+                    end_idx = _find_closing_gha_expr(text, i)
+                    if end_idx is not None:
+                        consume_gha_expr(end_idx)
+                        continue
+                c = text[i]
+                cur.append(c)
+                if c == "\n":
+                    line_idx += 1
+                else:
+                    record(c)
+                i += 1
+            if i < n:
+                record("'")
+                i += 1
+            continue
+        if ch == '"':
+            has_tok = True
+            record('"')
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i : i + 3] == "${{":
+                    end_idx = _find_closing_gha_expr(text, i)
+                    if end_idx is not None:
+                        consume_gha_expr(end_idx)
+                        continue
+                if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
+                    i += 2
+                    line_idx += 1
+                elif text[i] == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+                    i += 3
+                    line_idx += 1
+                elif text[i] == "\\" and i + 1 < n and text[i + 1] in ('"', "\\", "$", "`"):
+                    record(text[i : i + 2])
+                    cur.append(text[i + 1])
+                    i += 2
+                elif text[i] == "$" and i + 1 < n and text[i + 1] == "(":
+                    consume_cmd_subst()
+                elif text[i] == "`":
+                    consume_backtick(in_double_quotes=True)
+                elif text[i] == "\n":
+                    cur.append("\n")
+                    i += 1
+                    line_idx += 1
+                else:
+                    cur.append(text[i])
+                    record(text[i])
+                    i += 1
+            if i < n:
+                record('"')
+                i += 1
+            continue
+        if ch == "\\":
+            has_tok = True
+            if i + 1 < n:
+                record(text[i : i + 2])
+                cur.append(text[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch == "#" and not has_tok:
+            nl = text.find("\n", i)
+            if nl == -1:
+                comment_text = text[i:]
+                next_i = n
+            else:
+                comment_text = text[i:nl].removesuffix("\r")
+                next_i = nl + 1
+            waived = bool(NPM_TOKEN_WAIVER.search(" " + comment_text))
+            hits = flush_cmd(waived=waived if tokens else False, next_sep="\n")
+            bind_heredocs_to(hits)
+            i = next_i
+            if nl != -1:
+                line_idx += 1
+                if pending_heredocs:
+                    consume_heredocs()
+            continue
+        if ch in (" ", "\t"):
+            flush_tok()
+            record(ch)
+            i += 1
+            continue
+        if (
+            text[i : i + 2] == "(("
+            and not has_tok
+            and (not tokens or all(t in SHELL_KEYWORDS for t in tokens) or tokens[-1] == "for")
+            and try_consume_arith_cmd()
+        ):
+            continue
+        if text[i : i + 3] == "<<<":
+            if has_tok and not "".join(cur).isdigit():
+                flush_tok()
+            has_tok = True
+            cur.append("<<<")
+            record("<<<")
+            i += 3
+            continue
+        if text[i : i + 2] == "<<":
+            if has_tok and "".join(cur).isdigit():
+                cur.clear()
+                has_tok = False
+            else:
+                flush_tok()
+            i += 2
+            delim, strip_tabs = parse_heredoc_delim()
+            if delim is not None:
+                pending_heredocs.append((delim, strip_tabs, None))
+            continue
+        if text[i : i + 3] == "&>>":
+            if has_tok and not "".join(cur).isdigit():
+                flush_tok()
+            has_tok = True
+            cur.append("&>>")
+            record("&>>")
+            i += 3
+            continue
+        if text[i : i + 2] in (">&", "<&", "&>"):
+            if has_tok and not "".join(cur).isdigit():
+                flush_tok()
+            seg = text[i : i + 2]
+            has_tok = True
+            cur.append(seg)
+            record(seg)
+            i += 2
+            continue
+        if ch in (">", "<"):
+            if has_tok and not "".join(cur).isdigit():
+                flush_tok()
+            has_tok = True
+            cur.append(ch)
+            record(ch)
+            i += 1
+            continue
+        if text[i : i + 2] in ("&&", "||", "|&"):
+            op = text[i : i + 2]
+            hits = flush_cmd(next_sep=op)
+            bind_heredocs_to(hits)
+            i += 2
+            continue
+        if ch in ("(", ")"):
+            hits = flush_cmd(next_sep=ch)
+            bind_heredocs_to(hits)
+            commands.append({"tokens": [], "waived": False, "secret_hits": [], "subshell": ch, "sep_before": None, "sep_after": None})
+            i += 1
+            continue
+        if ch in (";", "|", "&"):
+            hits = flush_cmd(next_sep=ch)
+            bind_heredocs_to(hits)
+            i += 1
+            continue
+        has_tok = True
+        cur.append(ch)
+        record(ch)
+        i += 1
+
+    hits = flush_cmd()
+    bind_heredocs_to(hits)
+    return commands
+
+
+def _parse_dir_change(tokens, sep_before, sep_after=None, *, in_control_flow=False):
+    """Return ('cd', target) / ('cd_and', target) / ('noop'|'lastpipe'|'unresolved', None), or None."""
+    cleaned = _strip_redirections(tokens)
+    idx = 0
+    saw_conditional = in_control_flow or sep_before == "||"
+    while idx < len(cleaned):
+        tok = cleaned[idx]
+        if ENV_ASSIGN.match(tok):
+            idx += 1
+            continue
+        if tok in SHELL_KEYWORDS:
+            if tok not in ("!", "{"):
+                saw_conditional = True
+            idx += 1
+            continue
+        base = Path(tok).name.lower()
+        if base == "builtin":
+            idx += 1
+            continue
+        if base == "command":
+            idx += 1
+            while idx < len(cleaned) and cleaned[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    if idx >= len(cleaned):
+        return None
+    cmd_name = cleaned[idx]
+    if cmd_name not in ("cd", "pushd", "popd"):
+        return None
+    # Pipelines and background commands execute in a subshell and never change parent cwd.
+    if sep_after in ("|", "|&", "&"):
+        return ("noop", None)
+    if sep_before in ("|", "|&"):
+        return ("lastpipe", None)
+    if cmd_name in ("pushd", "popd"):
+        return ("unresolved", None)
+    if saw_conditional:
+        return ("unresolved", None)
+    if sep_before == "&&" and sep_after != "&&":
+        return ("unresolved", None)
+    args = cleaned[idx + 1 :]
+    pos = []
+    after_dd = False
+    for arg in args:
+        if not after_dd and arg == "--":
+            after_dd = True
+            continue
+        if not after_dd and arg in ("-L", "-P"):
+            continue
+        if not after_dd and arg.startswith("-"):
+            return ("unresolved", None)
+        pos.append(arg)
+    if len(pos) != 1:
+        return ("unresolved", None)
+    return ("cd_and" if sep_before == "&&" else "cd", pos[0])
+
+
+def _parse_publish_command(tokens):
+    """Return registry/path info for a real publish command, else None."""
+    cleaned = _strip_redirections(tokens)
+    idx = 0
+    inline_registry = None
+    inline_scoped_registries = {}
+    inline_userconfig = None
+    inline_scope = None
+    env_chdir = None
+    env_chdir_unresolved = False
+    while idx < len(cleaned):
+        tok = cleaned[idx]
+        assign = ENV_ASSIGN.match(tok)
+        if assign:
+            kl = assign.group(1).lower()
+            if kl == "npm_config_registry":
+                inline_registry = assign.group(2)
+            elif kl == "npm_config_userconfig":
+                inline_userconfig = assign.group(2)
+            elif kl == "npm_config_scope" and assign.group(2) != "":
+                inline_scope = assign.group(2)
+            idx += 1
+            continue
+        if tok in SHELL_KEYWORDS:
+            idx += 1
+            continue
+        base = Path(tok).name.lower()
+        if base in WRAPPER_CMDS:
+            idx += 1
+            if base == "env":
+                while idx < len(cleaned):
+                    wtok = cleaned[idx]
+                    sm = SCOPED_ENV_ASSIGN.match(wtok)
+                    if sm:
+                        scope = sm.group(1)[len("npm_config_") :].lower().split(":", 1)[0]
+                        if len(scope) > 1:
+                            inline_scoped_registries[scope] = sm.group(2)
+                        idx += 1
+                        continue
+                    wassign = ENV_ASSIGN.match(wtok)
+                    if wassign:
+                        kl = wassign.group(1).lower()
+                        if kl == "npm_config_registry":
+                            inline_registry = wassign.group(2)
+                        elif kl == "npm_config_userconfig":
+                            inline_userconfig = wassign.group(2)
+                        elif kl == "npm_config_scope" and wassign.group(2) != "":
+                            inline_scope = wassign.group(2)
+                        idx += 1
+                    elif wtok in ("-C", "--chdir") and idx + 1 < len(cleaned):
+                        env_chdir = cleaned[idx + 1]
+                        idx += 2
+                    elif wtok.startswith("-C") and len(wtok) > 2:
+                        env_chdir = wtok[2:]
+                        idx += 1
+                    elif wtok.startswith("--chdir="):
+                        env_chdir = wtok.split("=", 1)[1]
+                        idx += 1
+                    elif wtok in ("-u", "--unset") and idx + 1 < len(cleaned):
+                        idx += 2
+                    elif wtok in ("-S", "--split-string"):
+                        env_chdir_unresolved = True
+                        idx += 2 if idx + 1 < len(cleaned) else 1
+                    elif wtok.startswith("-"):
+                        idx += 1
+                    else:
+                        break
+            elif base == "sudo":
+                while idx < len(cleaned) and cleaned[idx].startswith("-"):
+                    stok = cleaned[idx]
+                    if stok == "--":
+                        idx += 1
+                        break
+                    if stok in ("-D", "--chdir") and idx + 1 < len(cleaned):
+                        env_chdir = cleaned[idx + 1]
+                        idx += 2
+                    elif stok.startswith("--chdir="):
+                        env_chdir = stok.split("=", 1)[1]
+                        idx += 1
+                    elif stok in SUDO_VALUE_OPTS and idx + 1 < len(cleaned):
+                        idx += 2
+                    else:
+                        idx += 1
+            elif base == "command":
+                while idx < len(cleaned) and cleaned[idx].startswith("-"):
+                    idx += 1
+            continue
+        break
+
+    if idx >= len(cleaned) or Path(cleaned[idx]).name.lower() not in PUBLISH_TOOLS:
+        return None
+
+    tool = Path(cleaned[idx]).name.lower()
+    args = cleaned[idx + 1 :]
+    pos = []
+    skip_next = False
+    after_dd = False
+    dry_run = False
+    flag_registry = None
+    flag_scoped_registries = {}
+    flag_userconfig = None
+    flag_scope = None
+    npm_prefix = None
+    tool_cwd = None
+    tool_dir_unresolved = False
+    has_single_workspace = False
+    has_all_workspaces = False
+    workspaces_disabled = False
+    has_filter = False
+    for j, arg in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if after_dd:
+            pos.append(arg)
+            continue
+        if arg == "--":
+            after_dd = True
+            continue
+        # Match npm/nopt case-sensitive CLI option names and Boolean semantics.
+        if arg == "--dry-run":
+            if j + 1 < len(args) and args[j + 1] in ("true", "false"):
+                dry_run = args[j + 1] == "true"
+                skip_next = True
+            else:
+                dry_run = True
+            continue
+        if arg.startswith("--dry-run="):
+            dry_run = arg.split("=", 1)[1] != "false"
+            continue
+        if arg == "--no-dry-run":
+            if j + 1 < len(args) and args[j + 1] in ("true", "false"):
+                dry_run = args[j + 1] == "false"
+                skip_next = True
+            else:
+                dry_run = False
+            continue
+        if arg.startswith("--no-dry-run="):
+            dry_run = arg.split("=", 1)[1] == "false"
+            continue
+        if arg.startswith("--@") and ":registry=" in arg:
+            flag_key, flag_val = arg.split("=", 1)
+            if flag_key.endswith(":registry"):
+                scope = flag_key[2:].split(":", 1)[0]
+                if len(scope) > 1:
+                    flag_scoped_registries[scope] = flag_val
+            continue
+        if arg == "--registry":
+            if j + 1 < len(args):
+                flag_registry = args[j + 1]
+                skip_next = True
+            continue
+        if arg.startswith("--registry="):
+            flag_registry = arg.split("=", 1)[1]
+            continue
+        if arg == "--userconfig":
+            if j + 1 < len(args):
+                flag_userconfig = args[j + 1]
+                skip_next = True
+            continue
+        if arg.startswith("--userconfig="):
+            flag_userconfig = arg.split("=", 1)[1]
+            continue
+        if arg == "--scope":
+            if j + 1 < len(args):
+                flag_scope = args[j + 1]
+                skip_next = True
+            continue
+        if arg.startswith("--scope="):
+            flag_scope = arg.split("=", 1)[1]
+            continue
+        # Apply directory flags according to each package manager's actual semantics.
+        if tool == "npm":
+            if arg == "--prefix":
+                if j + 1 < len(args):
+                    npm_prefix = args[j + 1]
+                    skip_next = True
+                continue
+            if arg.startswith("--prefix="):
+                npm_prefix = arg.split("=", 1)[1]
+                continue
+            if arg == "-C":
+                if j + 1 < len(args):
+                    npm_prefix = args[j + 1]
+                    skip_next = True
+                continue
+            if arg in ("--cwd", "--dir") or arg.startswith(("--cwd=", "--dir=")):
+                tool_dir_unresolved = True
+                continue
+        elif tool == "pnpm":
+            if arg in ("-C", "--dir"):
+                if j + 1 < len(args):
+                    tool_cwd = args[j + 1]
+                    skip_next = True
+                continue
+            if arg.startswith("--dir="):
+                tool_cwd = arg.split("=", 1)[1]
+                continue
+            if arg in ("-r", "--recursive"):
+                has_all_workspaces = True
+                continue
+        elif tool in ("yarn", "bun"):
+            if arg == "--cwd":
+                if j + 1 < len(args):
+                    tool_cwd = args[j + 1]
+                    skip_next = True
+                continue
+            if arg.startswith("--cwd="):
+                tool_cwd = arg.split("=", 1)[1]
+                continue
+            if tool == "yarn" and arg in ("--include", "--exclude", "--from") and j + 1 < len(args):
+                skip_next = True
+                continue
+        if arg in ("--workspace", "-w") or arg.startswith("--workspace="):
+            has_single_workspace = True
+            if "=" not in arg and j + 1 < len(args) and not args[j + 1].startswith("-"):
+                skip_next = True
+            continue
+        if arg == "--no-workspaces":
+            has_all_workspaces = False
+            workspaces_disabled = True
+            continue
+        if arg in ("--workspaces", "-ws"):
+            if j + 1 < len(args) and args[j + 1] in ("true", "false"):
+                enabled = args[j + 1] == "true"
+                has_all_workspaces = enabled
+                workspaces_disabled = not enabled
+                skip_next = True
+            else:
+                has_all_workspaces = True
+                workspaces_disabled = False
+            continue
+        if arg.startswith("--workspaces="):
+            enabled = arg.split("=", 1)[1] != "false"
+            has_all_workspaces = enabled
+            workspaces_disabled = not enabled
+            continue
+        if arg in ("-F", "--filter") or arg.startswith("--filter="):
+            has_filter = True
+            if "=" not in arg and j + 1 < len(args) and not args[j + 1].startswith("-"):
+                skip_next = True
+            continue
+        if arg.startswith("-"):
+            if "=" not in arg and arg in GLOBAL_VALUE_FLAGS and j + 1 < len(args) and not args[j + 1].startswith("-"):
+                skip_next = True
+            continue
+        pos.append(arg)
+
+    if not pos:
+        return None
+    low_pos = [p.lower() for p in pos]
+    subcmd = low_pos[0]
+    if subcmd == "stage" and len(low_pos) > 1 and low_pos[1] == "publish":
+        return None
+    publish_args = None
+    force_workspace = False
+    if subcmd == "publish":
+        publish_args = pos[1:]
+    elif tool == "yarn" and len(low_pos) >= 2 and low_pos[0] == "npm" and low_pos[1] == "publish":
+        publish_args = pos[2:]
+    elif tool == "yarn" and len(low_pos) >= 3 and low_pos[0] == "workspace" and (
+        low_pos[2] == "publish" or (len(low_pos) >= 4 and low_pos[2] == "npm" and low_pos[3] == "publish")
+    ):
+        publish_args = pos[3:] if low_pos[2] == "publish" else pos[4:]
+        force_workspace = True
+    elif tool == "yarn" and len(low_pos) >= 3 and low_pos[0] == "workspaces" and low_pos[1] == "foreach" and (
+        low_pos[2] == "publish" or (len(low_pos) >= 4 and low_pos[2] == "npm" and low_pos[3] == "publish")
+    ):
+        publish_args = pos[3:] if low_pos[2] == "publish" else pos[4:]
+        force_workspace = True
+    else:
+        return None
+    if dry_run:
+        return None
+    return {
+        "tool": tool,
+        "flag_registry": flag_registry,
+        "flag_scoped_registries": flag_scoped_registries,
+        "flag_userconfig": flag_userconfig,
+        "flag_scope": flag_scope,
+        "inline_registry": inline_registry,
+        "inline_scoped_registries": inline_scoped_registries,
+        "inline_userconfig": inline_userconfig,
+        "inline_scope": inline_scope,
+        "env_chdir": env_chdir,
+        "env_chdir_unresolved": env_chdir_unresolved,
+        "npm_prefix": npm_prefix,
+        "tool_cwd": tool_cwd,
+        "tool_dir_unresolved": tool_dir_unresolved,
+        "has_workspace": force_workspace or has_single_workspace or has_all_workspaces or has_filter,
+        "workspaces_disabled": workspaces_disabled,
+        "publish_args": publish_args,
+    }
+
+
+def _check_run_secrets(step, job_name, lines, path):
+    run_key, run_node = pair(step, "run")
+    if run_node is None or run_node.id != "scalar":
+        return
+    if waived(run_key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(run_node, lines, pattern=NPM_TOKEN_WAIVER):
+        return
+    base_line = run_node.start_mark.line + (2 if run_node.style in ("|", ">") else 1)
+    for cmd in _scan_shell_script(run_node.value):
+        if cmd["waived"]:
+            continue
+        for line_idx, label in cmd["secret_hits"]:
+            line_no = min(base_line + line_idx, len(lines)) if lines else base_line + line_idx
+            yield {
+                "path": str(path),
+                "line": line_no,
+                "job": job_name,
+                "label": label,
+                "rule": "npm-token-secret",
+            }
+
+
+def _env_bash_startup_vars(wf_env, job_env, step_env):
+    bashopts = None
+    bashopts_unres = False
+    bash_env = None
+    bash_env_unres = False
+    shellopts = None
+    shellopts_unres = False
+    for mapping in (wf_env, job_env, step_env):
+        for key, value in entries(mapping):
+            if key.id != "scalar":
+                continue
+            if key.value == "BASHOPTS":
+                if value.id != "scalar":
+                    bashopts, bashopts_unres = None, True
+                else:
+                    bashopts = "" if value.tag == NULL else value.value
+                    bashopts_unres = False
+            elif key.value == "BASH_ENV":
+                if value.id != "scalar":
+                    bash_env, bash_env_unres = None, True
+                else:
+                    bash_env = "" if value.tag == NULL else value.value
+                    bash_env_unres = False
+            elif key.value == "SHELLOPTS":
+                if value.id != "scalar":
+                    shellopts, shellopts_unres = None, True
+                else:
+                    shellopts = "" if value.tag == NULL else value.value
+                    shellopts_unres = False
+    bashopts_lastpipe = bashopts_unres or (
+        bashopts is not None and ("${{" in bashopts or "$" in bashopts or "lastpipe" in bashopts.split(":"))
+    )
+    bash_env_active = bash_env_unres or (bash_env is not None and bool(bash_env))
+    shellopts_privileged = False
+    shellopts_posix = False
+    if not shellopts_unres and shellopts is not None and "${{" not in shellopts and "$" not in shellopts:
+        sparts = shellopts.split(":")
+        shellopts_privileged = "privileged" in sparts
+        shellopts_posix = "posix" in sparts
+    return bashopts_lastpipe, bash_env_active, shellopts_privileged, shellopts_posix
+
+
+def _parse_bash_shell_template(raw_shell):
+    raw = raw_shell.strip()
+    if raw.lower() == "bash":
+        return {"is_sh": False, "cli_lastpipe": False, "privileged": False, "posix": False}
+    if raw.lower() == "sh":
+        return {"is_sh": True, "cli_lastpipe": False, "privileged": False, "posix": True}
+    if "${{" in raw or "'" in raw or "\\" in raw:
+        return None
+    try:
+        tokens = shlex.split(raw, posix=True)
+    except ValueError:
+        return None
+    if not tokens or "{0}" not in tokens:
+        return None
+    placeholder_idx = tokens.index("{0}")
+    if placeholder_idx == 0:
+        return None
+    if any("$" in tok or "`" in tok for tok in tokens[:placeholder_idx]):
+        return None
+    idx = 0
+    exe = tokens[0]
+    if exe in SYSTEM_ENV_PATHS:
+        idx = 1
+        if idx < placeholder_idx and tokens[idx] == "--":
+            idx += 1
+        if idx >= placeholder_idx:
+            return None
+        exe = tokens[idx]
+    if exe in SYSTEM_BASH_PATHS:
+        is_sh = False
+    elif exe in SYSTEM_SH_PATHS:
+        is_sh = True
+    else:
+        return None
+    arg_tokens = tokens[idx + 1 : placeholder_idx]
+    cli_lastpipe = False
+    privileged = False
+    posix = is_sh
+    login = False
+    no_profile = False
+    seen_short = False
+    i = 0
+    while i < len(arg_tokens):
+        tok = arg_tokens[i]
+        i += 1
+        if tok in ("--", "-"):
+            if i != len(arg_tokens):
+                return None
+            break
+        if tok.startswith("--"):
+            if seen_short or tok not in BASH_SAFE_LONG_FLAGS:
+                return None
+            if tok == "--noprofile":
+                no_profile = True
+            elif tok == "--posix":
+                posix = True
+            elif tok == "--login":
+                login = True
+            continue
+        seen_short = True
+        if len(tok) < 2 or tok[0] not in ("-", "+"):
+            return None
+        sign = tok[0]
+        for ch in tok[1:]:
+            if ch == "p":
+                privileged = sign == "-"
+            elif ch == "l":
+                login = True
+            elif ch == "o":
+                if i >= len(arg_tokens):
+                    return None
+                opt_name = arg_tokens[i]
+                i += 1
+                if opt_name not in BASH_SET_O_OPTIONS:
+                    return None
+                if opt_name == "privileged":
+                    privileged = sign == "-"
+                elif opt_name == "posix":
+                    posix = sign == "-"
+            elif ch == "O":
+                if i >= len(arg_tokens):
+                    return None
+                shopt_name = arg_tokens[i]
+                i += 1
+                if not SHOPT_NAME.fullmatch(shopt_name):
+                    return None
+                if shopt_name == "lastpipe":
+                    cli_lastpipe = sign == "-"
+            elif ch in BASH_SAFE_SHORT_FLAGS:
+                pass
+            else:
+                return None
+    if login and not no_profile:
+        return None
+    return {"is_sh": is_sh, "cli_lastpipe": cli_lastpipe, "privileged": privileged, "posix": posix}
+
+
+def _initial_lastpipe_enabled(shell_node, wf_env, job_env, step_env):
+    if shell_node is None:
+        parsed = {"is_sh": False, "cli_lastpipe": False, "privileged": False, "posix": False}
+    elif shell_node.id != "scalar":
+        return True
+    else:
+        parsed = _parse_bash_shell_template(shell_node.value)
+        if parsed is None:
+            return True
+    bashopts_lastpipe, bash_env_active, shellopts_privileged, shellopts_posix = _env_bash_startup_vars(
+        wf_env, job_env, step_env
+    )
+    privileged = parsed["privileged"]
+    posix = parsed["posix"]
+    if not privileged:
+        if shellopts_privileged:
+            privileged = True
+        if shellopts_posix:
+            posix = True
+    if parsed["cli_lastpipe"]:
+        return True
+    if not privileged and bashopts_lastpipe:
+        return True
+    if not privileged and not posix and not parsed["is_sh"] and bash_env_active:
+        return True
+    return False
+
+
+def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, workflow_defaults_wd=None, workflow_defaults_shell=None):
+    setup_default_reg = None
+    setup_scoped = {}
+    setup_dynamic_taint = False
+    setup_unconditional_userconfig = False
+    setup_any_userconfig = False
+    job_env = field(job, "env")
+    wf_reg, wf_scoped, wf_userconfig, wf_scope = _env_registry_values(workflow_env)
+    job_reg, job_scoped, job_userconfig, job_scope = _env_registry_values(job_env)
+    job_defaults_wd = field(field(field(job, "defaults"), "run"), "working-directory")
+    job_defaults_shell = field(field(field(job, "defaults"), "run"), "shell")
+    repo_root = _workflow_repo_root(workflow_path)
+    npmrc_cache = {}
+    manifest_cache = {}
+
+    def get_npmrc(npmrc_dir):
+        if npmrc_dir not in npmrc_cache:
+            npmrc_cache[npmrc_dir] = _parse_npmrc(npmrc_dir / ".npmrc") if npmrc_dir is not None else (None, {}, None)
+        return npmrc_cache[npmrc_dir]
+
+    def get_manifest(pkg_dir):
+        if pkg_dir not in manifest_cache:
+            manifest_cache[pkg_dir] = _read_package_manifest(pkg_dir)
+        return manifest_cache[pkg_dir]
+
+    for step in items(field(job, "steps")):
+        uses_val = field(step, "uses")
+        if uses_val is not None and uses_val.id == "scalar" and SETUP_NODE_ACTION.match(uses_val.value.strip()):
+            with_map = field(step, "with")
+            reg_val = field(with_map, "registry-url")
+            if reg_val is not None and reg_val.id == "scalar":
+                scope_val = field(with_map, "scope")
+                step_has_if = field(step, "if") is not None
+                setup_any_userconfig = True
+                if not step_has_if:
+                    setup_unconditional_userconfig = True
+                reg_class, reg_host = _parse_registry_url(reg_val.value)
+                has_scope = scope_val is not None and scope_val.id == "scalar" and bool(scope_val.value.strip())
+                if has_scope:
+                    raw_scope = scope_val.value.strip()
+                    if "${{" in raw_scope or "$" in raw_scope:
+                        if reg_class in ("npmjs", "unresolved"):
+                            setup_dynamic_taint = True
+                    else:
+                        sk = raw_scope.lower()
+                        scope_key = sk if sk.startswith("@") else f"@{sk}"
+                        if not step_has_if or reg_class in ("npmjs", "unresolved"):
+                            setup_scoped[scope_key] = reg_val.value
+                elif reg_host == GITHUB_PACKAGES_HOST:
+                    # actions/setup-node defaults GitHub Packages to @<repo.owner>, not default registry.
+                    pass
+                else:
+                    if not step_has_if or reg_class in ("npmjs", "unresolved"):
+                        setup_default_reg = reg_val.value
+        step_reg, step_scoped, step_userconfig, step_scope = _env_registry_values(field(step, "env"))
+        run_key, run_node = pair(step, "run")
+        if run_node is None or run_node.id != "scalar":
+            continue
+        if waived(run_key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(run_node, lines, pattern=NPM_TOKEN_WAIVER):
+            continue
+
+        step_wd_node = field(step, "working-directory")
+        if step_wd_node is None:
+            step_wd_node = job_defaults_wd if job_defaults_wd is not None else workflow_defaults_wd
+        if step_wd_node is None:
+            cur_dir = repo_root
+            cur_unresolved = False
+            cur_explicit = False
+        elif step_wd_node.id != "scalar":
+            cur_dir = None
+            cur_unresolved = True
+            cur_explicit = True
+        else:
+            resolved_wd = _resolve_in_repo_dir(repo_root, repo_root, step_wd_node.value)
+            cur_dir = resolved_wd
+            cur_unresolved = resolved_wd is None
+            cur_explicit = True
+        step_shell_node = field(step, "shell")
+        if step_shell_node is None:
+            step_shell_node = job_defaults_shell if job_defaults_shell is not None else workflow_defaults_shell
+        subshell_stack = []
+        brace_stack = []
+        control_flow_depth = 0
+        lastpipe_enabled = _initial_lastpipe_enabled(step_shell_node, workflow_env, job_env, field(step, "env"))
+        cd_and_conditional = False
+
+        cmds = _scan_shell_script(run_node.value)
+        brace_opens, _ = _match_brace_groups(cmds)
+
+        for cmd_idx, cmd in enumerate(cmds):
+            subshell = cmd.get("subshell")
+            if subshell == "(":
+                subshell_stack.append((cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled, list(brace_stack)))
+                brace_stack = []
+                continue
+            if subshell == ")":
+                if subshell_stack:
+                    cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled, brace_stack = subshell_stack.pop()
+                continue
+            if cmd_idx in brace_opens:
+                for _, open_mode in brace_opens[cmd_idx]:
+                    brace_stack.append((open_mode, (cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled)))
+                    if open_mode == "unresolved":
+                        cur_dir = None
+                        cur_unresolved = True
+                        cur_explicit = True
+            if cd_and_conditional and cmd.get("sep_before") != "&&":
+                cur_dir = None
+                cur_unresolved = True
+                cur_explicit = True
+                cd_and_conditional = False
+            tokens = cmd["tokens"]
+            if _is_closing_brace_cmd(tokens):
+                if brace_stack:
+                    open_mode, saved = brace_stack.pop()
+                    saved_dir, saved_unres, saved_expl, saved_and, saved_cf, saved_lastpipe = saved
+                    changed = (cur_dir, cur_unresolved, cur_explicit) != (saved_dir, saved_unres, saved_expl)
+                    if open_mode == "subshell":
+                        cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled = saved
+                    elif open_mode == "lastpipe":
+                        cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled = saved
+                        if changed and saved_lastpipe:
+                            cur_dir = None
+                            cur_unresolved = True
+                            cur_explicit = True
+                    elif open_mode == "conditional":
+                        if changed:
+                            cur_dir = None
+                            cur_unresolved = True
+                            cur_explicit = True
+                            cd_and_conditional = False
+                    elif open_mode == "and_conditional":
+                        if changed:
+                            cd_and_conditional = True
+                continue
+            if _parse_shopt_lastpipe(tokens):
+                lastpipe_enabled = True
+            lead = next((t for t in tokens if t not in ("{", "!")), None)
+            in_cf_for_cmd = control_flow_depth > 0
+            if lead in CONTROL_OPEN:
+                control_flow_depth += 1
+            elif lead in CONTROL_CLOSE:
+                control_flow_depth = max(0, control_flow_depth - 1)
+                in_cf_for_cmd = control_flow_depth > 0
+            eff_sep_before = None if cmd_idx in brace_opens else cmd.get("sep_before")
+            dir_change = _parse_dir_change(
+                tokens,
+                eff_sep_before,
+                cmd.get("sep_after"),
+                in_control_flow=in_cf_for_cmd,
+            )
+            if dir_change is not None:
+                kind, target = dir_change
+                if kind == "noop":
+                    continue
+                if kind == "lastpipe":
+                    if lastpipe_enabled:
+                        cur_dir = None
+                        cur_unresolved = True
+                        cur_explicit = True
+                    continue
+                if kind == "unresolved":
+                    cur_dir = None
+                    cur_unresolved = True
+                    cur_explicit = True
+                    cd_and_conditional = False
+                else:
+                    resolved_cd = _resolve_in_repo_dir(repo_root, cur_dir, target) if not cur_unresolved else None
+                    cur_dir = resolved_cd
+                    cur_unresolved = resolved_cd is None
+                    cur_explicit = True
+                    cd_and_conditional = kind == "cd_and"
+                continue
+            if cmd["waived"]:
+                continue
+            parsed = _parse_publish_command(tokens)
+            if parsed is None:
+                continue
+
+            eff_cwd = cur_dir
+            target_unresolved = cur_unresolved or parsed["env_chdir_unresolved"] or parsed["tool_dir_unresolved"]
+            explicit_target = cur_explicit
+            if parsed["env_chdir"] is not None:
+                explicit_target = True
+                resolved_env_cwd = _resolve_in_repo_dir(repo_root, eff_cwd, parsed["env_chdir"]) if not target_unresolved else None
+                if resolved_env_cwd is None:
+                    target_unresolved = True
+                    eff_cwd = None
+                else:
+                    eff_cwd = resolved_env_cwd
+            if parsed["tool_cwd"] is not None:
+                explicit_target = True
+                resolved_cwd = _resolve_in_repo_dir(repo_root, eff_cwd, parsed["tool_cwd"]) if not target_unresolved else None
+                if resolved_cwd is None:
+                    target_unresolved = True
+                    eff_cwd = None
+                else:
+                    eff_cwd = resolved_cwd
+
+            local_prefix = None
+            if parsed["npm_prefix"] is not None:
+                explicit_target = True
+                resolved_prefix = _resolve_in_repo_dir(repo_root, eff_cwd, parsed["npm_prefix"]) if eff_cwd is not None else None
+                if resolved_prefix is None:
+                    target_unresolved = True
+                else:
+                    local_prefix = resolved_prefix
+            elif eff_cwd is not None and repo_root is not None:
+                local_prefix, prefix_unresolved = _find_local_prefix(
+                    repo_root,
+                    eff_cwd,
+                    tool=parsed["tool"],
+                    workspaces_disabled=parsed["workspaces_disabled"],
+                )
+                if prefix_unresolved:
+                    target_unresolved = True
+
+            pkg_dir = None
+            publish_args = parsed["publish_args"]
+            if parsed["has_workspace"]:
+                target_unresolved = True
+            elif len(publish_args) == 0:
+                pkg_dir = eff_cwd
+            elif len(publish_args) == 1:
+                explicit_target = True
+                raw = publish_args[0]
+                is_file_spec = raw.startswith("file:")
+                rel_target = raw[5:] if is_file_spec else raw
+                if "://" in raw or raw.lower().endswith((".tgz", ".tar.gz", ".tar")):
+                    target_unresolved = True
+                elif parsed["tool"] != "npm" or is_file_spec or rel_target in (".", "..") or rel_target.startswith(("./", "../")) or rel_target.count("/") >= 2:
+                    resolved_pkg = _resolve_in_repo_dir(repo_root, eff_cwd, rel_target) if eff_cwd is not None else None
+                    if resolved_pkg is not None and (resolved_pkg / "package.json").is_file() and not (resolved_pkg / "package.json").is_symlink():
+                        pkg_dir = resolved_pkg
+                    else:
+                        target_unresolved = True
+                else:
+                    target_unresolved = True
+            else:
+                target_unresolved = True
+
+            npmrc_default_reg, npmrc_scoped, npmrc_default_scope = get_npmrc(local_prefix)
+            manifest = get_manifest(pkg_dir)
+            if explicit_target and not manifest["manifest_known"]:
+                target_unresolved = True
+            if target_unresolved or setup_dynamic_taint:
+                return True
+
+            explicit_userconfig = next(
+                (val for val in (parsed["flag_userconfig"], parsed["inline_userconfig"], step_userconfig) if val is not None),
+                None,
+            )
+            if explicit_userconfig is None and not setup_unconditional_userconfig:
+                explicit_userconfig = job_userconfig if job_userconfig is not None else wf_userconfig
+
+            userconfig_unknown = False
+            user_default_scope = None
+            if explicit_userconfig is not None:
+                resolved_uc = _resolve_in_repo_file(repo_root, eff_cwd, explicit_userconfig) if eff_cwd is not None else None
+                if resolved_uc is not None:
+                    user_default_reg, user_scoped, user_default_scope = _parse_npmrc(resolved_uc)
+                    if setup_any_userconfig and explicit_userconfig in (job_userconfig, wf_userconfig):
+                        if setup_default_reg is not None and _classify_registry(setup_default_reg) in ("npmjs", "unresolved"):
+                            return True
+                        if any(_classify_registry(v) in ("npmjs", "unresolved") for v in setup_scoped.values()):
+                            return True
+                else:
+                    user_default_reg, user_scoped = None, {}
+                    userconfig_unknown = True
+            else:
+                user_default_reg = setup_default_reg
+                user_scoped = setup_scoped
+
+            higher_scoped_sources = (
+                parsed["flag_scoped_registries"],
+                manifest["publish_config_scoped"],
+                parsed["inline_scoped_registries"],
+                step_scoped,
+                job_scoped,
+                wf_scoped,
+                npmrc_scoped,
+            )
+            all_scoped_sources = (*higher_scoped_sources, user_scoped)
+
+            if userconfig_unknown:
+                if manifest["manifest_known"] and manifest["package_scope"]:
+                    higher_scoped = _resolve_scoped_registry(manifest["package_scope"], higher_scoped_sources)
+                    if higher_scoped is not None and _classify_registry(higher_scoped) == "other":
+                        continue
+                return True
+
+            # Resolve per config key first (CLI > publishConfig > env > project .npmrc > user .npmrc),
+            # then select scope per npm-registry-fetch pickRegistry.
+            resolved_default_reg = next(
+                (
+                    val
+                    for val in (
+                        parsed["flag_registry"],
+                        manifest["publish_config_reg"],
+                        parsed["inline_registry"],
+                        step_reg,
+                        job_reg,
+                        wf_reg,
+                        npmrc_default_reg,
+                        user_default_reg,
+                    )
+                    if val is not None
+                ),
+                None,
+            )
+
+            raw_opt_scope = next(
+                (
+                    val
+                    for val in (
+                        parsed["flag_scope"],
+                        manifest["publish_config_scope"],
+                        parsed["inline_scope"],
+                        step_scope,
+                        job_scope,
+                        wf_scope,
+                        npmrc_default_scope,
+                        user_default_scope,
+                    )
+                    if val is not None
+                ),
+                None,
+            )
+            eff_opt_scope = _normalize_scope_opt(raw_opt_scope)
+            if eff_opt_scope == "<unresolved>":
+                return True
+
+            if manifest["manifest_known"]:
+                pkg_scope = manifest["package_scope"]
+                effective = _resolve_scoped_registry(pkg_scope, all_scoped_sources) if pkg_scope else None
+                if effective is None and eff_opt_scope:
+                    effective = _resolve_scoped_registry(eff_opt_scope, all_scoped_sources)
+                if effective is None:
+                    effective = resolved_default_reg
+                if effective is not None and _classify_registry(effective) == "other":
+                    continue
+                return True
+
+            all_scopes = set().union(*all_scoped_sources)
+            if any(
+                (sc_val := _resolve_scoped_registry(sc, all_scoped_sources)) is not None
+                and _classify_registry(sc_val) in ("npmjs", "unresolved")
+                for sc in all_scopes
+            ):
+                return True
+            if resolved_default_reg is not None and _classify_registry(resolved_default_reg) == "other":
+                continue
+            return True
+    return False
+
+
+def lint(path, yaml, *, check_hosted=True, check_npm=True):
     source = path.read_text(encoding="utf-8")
     lines = source.splitlines()
     workflow = compose(source, yaml)
     validate_tree(workflow)
     budget = iter(range(MAX_NODES))
+    workflow_env = field(workflow, "env")
+    workflow_defaults_wd = field(field(field(workflow, "defaults"), "run"), "working-directory")
+    workflow_defaults_shell = field(field(field(workflow, "defaults"), "run"), "shell")
+    if check_npm:
+        yield from _check_secret_mapping(workflow_env, "<workflow>", lines, path)
     for job_key, job in entries(field(workflow, "jobs")):
         # PyYAML resolves plain YAML 1.1 booleans such as "on" as booleans.
         boolean_id = job_key.tag == BOOLEAN and JOB_ID.fullmatch(job_key.value)
         if job_key.tag != STRING and not boolean_id:
             raise ValueError(f"expected a string job key at {location(job_key.start_mark)}")
+        if check_npm:
+            yield from _check_secret_mapping(field(job, "env"), job_key.value, lines, path)
+            yield from _check_secret_mapping(field(job, "secrets"), job_key.value, lines, path)
+            yield from _check_secret_mapping(field(job, "with"), job_key.value, lines, path)
+            for step in items(field(job, "steps")):
+                yield from _check_secret_mapping(field(step, "env"), job_key.value, lines, path)
+                yield from _check_secret_mapping(field(step, "with"), job_key.value, lines, path)
+                yield from _check_run_secrets(step, job_key.value, lines, path)
+        needs_npm_host = check_npm and _job_has_npmjs_publish(
+            job,
+            lines,
+            workflow_env=workflow_env,
+            workflow_path=path,
+            workflow_defaults_wd=workflow_defaults_wd,
+            workflow_defaults_shell=workflow_defaults_shell,
+        )
+        if not check_hosted and not needs_npm_host:
+            continue
         matrix = field(field(job, "strategy"), "matrix")
         for key, value in entries(job):
-            if key.id != "scalar" or key.value != "runs-on" or waived(key, lines, key=True) or waived(value, lines):
+            if key.id != "scalar" or key.value != "runs-on":
                 continue
+            hosted_waived = waived(key, lines, key=True) or waived(value, lines)
+            npm_waived = waived(key, lines, key=True, pattern=NPM_TOKEN_WAIVER) or waived(value, lines, pattern=NPM_TOKEN_WAIVER)
+            group_key, group_val = pair(value, "group") if value.id == "mapping" else (None, None)
+            group_npm_waived = npm_waived or bool(group_key and waived(group_key, lines, key=True, pattern=NPM_TOKEN_WAIVER)) or bool(group_val and waived(group_val, lines, pattern=NPM_TOKEN_WAIVER))
             labels_key, labels = pair(value, "labels") if value.id == "mapping" else (None, value)
-            if labels is None or (labels_key and waived(labels_key, lines, key=True)) or waived(labels, lines):
+            group_name = None
+            if group_val is not None:
+                group_name = group_val.value.strip() if group_val.id == "scalar" else "<mapping>"
+            if labels is None:
+                if needs_npm_host and group_val is not None and not group_npm_waived:
+                    yield {
+                        "path": str(path),
+                        "line": group_val.start_mark.line + 1,
+                        "job": job_key.value,
+                        "label": f"group:{group_name}",
+                        "rule": "npm-publish-non-hosted",
+                    }
                 continue
+            hosted_waived = hosted_waived or bool(labels_key and waived(labels_key, lines, key=True)) or waived(labels, lines)
+            npm_waived = npm_waived or bool(labels_key and waived(labels_key, lines, key=True, pattern=NPM_TOKEN_WAIVER)) or waived(labels, lines, pattern=NPM_TOKEN_WAIVER)
+            emitted_npm_for_runs_on = False
             for runner in scalars(labels):
-                if waived(runner, lines):
+                r_hosted_waived = hosted_waived or waived(runner, lines)
+                r_npm_waived = npm_waived or waived(runner, lines, pattern=NPM_TOKEN_WAIVER)
+                runner_candidates = list(candidates(runner, matrix, budget))
+                if not runner_candidates:
+                    if needs_npm_host and not r_npm_waived:
+                        if group_val is not None and not group_npm_waived:
+                            yield {
+                                "path": str(path),
+                                "line": runner.start_mark.line + 1,
+                                "job": job_key.value,
+                                "label": f"group:{group_name}:{runner.value.strip()}",
+                                "rule": "npm-publish-non-hosted",
+                            }
+                            emitted_npm_for_runs_on = True
+                        elif group_val is None:
+                            yield {
+                                "path": str(path),
+                                "line": runner.start_mark.line + 1,
+                                "job": job_key.value,
+                                "label": runner.value.strip(),
+                                "rule": "npm-publish-non-hosted",
+                            }
+                            emitted_npm_for_runs_on = True
                     continue
-                for candidate in candidates(runner, matrix, budget):
+                for candidate in runner_candidates:
                     label = candidate.value.strip()
                     var_default = VAR_DEFAULT.fullmatch(label)
                     if var_default:
                         label = var_default["label"]
-                    if HOSTED.fullmatch(label) and not waived(candidate, lines):
+                    is_hosted = bool(HOSTED.fullmatch(label))
+                    if check_hosted and is_hosted and not r_hosted_waived and not waived(candidate, lines):
                         yield {
                             "path": str(path),
                             "line": runner.start_mark.line + 1,
                             "job": job_key.value,
                             "label": label,
                         }
+                    if needs_npm_host and not r_npm_waived and not waived(candidate, lines, pattern=NPM_TOKEN_WAIVER):
+                        if not is_hosted:
+                            yield {
+                                "path": str(path),
+                                "line": runner.start_mark.line + 1,
+                                "job": job_key.value,
+                                "label": label,
+                                "rule": "npm-publish-non-hosted",
+                            }
+                            emitted_npm_for_runs_on = True
+                        elif group_val is not None and not group_npm_waived:
+                            yield {
+                                "path": str(path),
+                                "line": runner.start_mark.line + 1,
+                                "job": job_key.value,
+                                "label": f"group:{group_name}:{label}",
+                                "rule": "npm-publish-non-hosted",
+                            }
+                            emitted_npm_for_runs_on = True
+            if needs_npm_host and group_val is not None and not group_npm_waived and not emitted_npm_for_runs_on:
+                yield {
+                    "path": str(path),
+                    "line": group_val.start_mark.line + 1,
+                    "job": job_key.value,
+                    "label": f"group:{group_name}",
+                    "rule": "npm-publish-non-hosted",
+                }
 
 
 def reject_symlink(path):
@@ -215,6 +2377,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--private", action="store_true", help="enforce the private-repository label policy")
     parser.add_argument("--allow-hosted", action="store_true", help="override the private-repository label policy for this run")
+    parser.add_argument("--allow-npm-token", action="store_true", help="override the npm trusted-publishing / token-secret policy for this run")
     parser.add_argument("--json", action="store_true", help="emit a JSON result")
     parser.add_argument("paths", nargs="+", type=Path, help="repository roots or explicit workflow files")
     args = parser.parse_args()
@@ -225,7 +2388,9 @@ def main():
     except (OSError, ValueError) as exc:
         paths = []
         errors.append(str(exc))
-    if args.private and not args.allow_hosted and paths:
+    check_hosted = bool(args.private and not args.allow_hosted)
+    check_npm = not args.allow_npm_token
+    if (check_hosted or check_npm) and paths:
         try:
             import yaml
         except ImportError:
@@ -233,7 +2398,7 @@ def main():
         else:
             for path in paths:
                 try:
-                    violations.extend(lint(path, yaml))
+                    violations.extend(lint(path, yaml, check_hosted=check_hosted, check_npm=check_npm))
                 except yaml.YAMLError as exc:
                     mark = getattr(exc, "problem_mark", None)
                     where = f" at {location(mark)}" if mark is not None else ""
@@ -248,11 +2413,17 @@ def main():
         print(json.dumps({"violations": violations, "errors": errors}))
     else:
         for item in violations:
-            print(f"{item['path']}:{item['line']}: job {item['job']}: GitHub-hosted runner {item['label']!r}")
+            rule = item.get("rule")
+            if rule == "npm-token-secret":
+                print(f"{item['path']}:{item['line']}: job {item['job']}: npm token secret {item['label']!r}")
+            elif rule == "npm-publish-non-hosted":
+                print(f"{item['path']}:{item['line']}: job {item['job']}: npm publish on non-GitHub-hosted runner {item['label']!r}")
+            else:
+                print(f"{item['path']}:{item['line']}: job {item['job']}: GitHub-hosted runner {item['label']!r}")
         for error in errors:
             print(error, file=sys.stderr)
         if not violations and not errors:
-            print("No private workflow runner-label violations.")
+            print("No workflow runner-label or npm publishing policy violations.")
     return 2 if errors else int(bool(violations))
 
 
