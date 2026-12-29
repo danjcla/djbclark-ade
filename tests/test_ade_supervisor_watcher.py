@@ -74,7 +74,7 @@ def test_fleet_watcher_requires_explicit_external_registration(monkeypatch, tmp_
     assert watcher.fleet_registration() == (target, "srv_remote")
 
 
-@pytest.mark.parametrize("change", ["none", "archived", "registration", "daemon", "held"])
+@pytest.mark.parametrize("change", ["none", "archived", "registration", "daemon", "held", "successor", "transfer"])
 def test_verify_remote_notice_on_exact_socket(monkeypatch, change):
     from contextlib import nullcontext
     import io
@@ -99,7 +99,13 @@ def test_verify_remote_notice_on_exact_socket(monkeypatch, change):
     registered = (target, server)
     snapshots = iter([registered, None if change == "registration" else registered])
     monkeypatch.setattr(watcher, "fleet_registration", lambda: next(snapshots))
-    monkeypatch.setattr(sys, "argv", ["watcher", "--send", f"{server}/{target}"])
+    argv = ["watcher", "--send", f"{server}/{target}"]
+    if change in ("successor", "transfer"):
+        argv.extend(["--supervisor", "a" * 36])
+        action = "redirect" if change == "successor" else "refuse"
+        decision = SimpleNamespace(action=action, server_id=server, target=target)
+        monkeypatch.setattr(watcher, "guard_registered", lambda *_: decision)
+    monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(sys, "stdin", io.StringIO("pending"))
-    assert watcher.main() == (0 if change == "none" else 1)
-    assert delivered == ([((target, "pending"), {"origin": "ade:supervisor-scan"})] if change == "none" else [])
+    assert watcher.main() == (0 if change in ("none", "successor") else 1)
+    assert delivered == ([((target, "pending"), {"origin": "ade:supervisor-scan"})] if change in ("none", "successor") else [])
