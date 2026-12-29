@@ -191,15 +191,18 @@ PYTHON
 ```
 
 If ownership cannot be verified locally, the job defers resumes and sends
-one Hermes alert per outage. For a recorded local lead confirmed closed,
-archived, or gone, the apply job can ask `ade-lead-of ensure` to recover it
-under the existing per-repo lock. The next scan resolves ownership again
+one Hermes alert per outage. When creation is allowed, an apply job can ask
+`ade-lead-of ensure` to recover a recorded local lead confirmed closed,
+archived, or gone, or to open the first lead when no owner or candidate
+exists and the repo record is absent. Ensure checks these conditions under
+the existing per-repo lock. The next scan resolves ownership again
 before sending. Unverified candidates, remote owners and watcher registrations
 do not grant resume authority.
 
 For a file-managed installation, set `__OWNER_SELECTOR__=--lead-file` and
-`__OWNER__` to a dedicated absolute path such as
-`~/.local/state/ade/net-resume/lead` with the home directory expanded. Maintain
+`__OWNER__` to the dedicated path `~/.local/state/ade/net-resume/lead` with
+the home directory expanded. The new template accepts repository names
+and that fixed file path. Maintain
 that file separately from supervisor alert routing. Existing explicit
 `--lead UUID` and `--lead-file PATH` calls continue to follow their recorded
 handoffs. See [net-resume.md](net-resume.md) for quota eligibility and ledger

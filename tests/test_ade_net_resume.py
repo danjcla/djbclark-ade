@@ -1791,7 +1791,7 @@ def repo_scanner(monkeypatch, tmp_path):
     scope = Scanner.repo_owner.__globals__
     lead_of = scope["lead_of"]
     (tmp_path / "server-id").write_text("srv_local\n")
-    for key in ("PASEO_HOST", "ADE_PASEO_URL"):
+    for key in ("PASEO_HOST", "ADE_PASEO_URL", "ADE_LOCAL_SERVER_ID"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("LW_STATE_DIR", str(tmp_path))
     monkeypatch.setattr(scope["paseo_client"], "resolve_paseo_home", lambda: tmp_path)
@@ -1807,7 +1807,7 @@ def repo_scanner(monkeypatch, tmp_path):
     return scanner, discovery, record, lead_of
 
 
-@pytest.mark.parametrize("override", [None, "PASEO_HOST", "ADE_PASEO_URL"])
+@pytest.mark.parametrize("override", [None, "PASEO_HOST", "ADE_PASEO_URL", "ADE_LOCAL_SERVER_ID"])
 def test_repo_selector_requires_local_authority(repo_scanner, monkeypatch, override):
     scanner, discovery, record, _ = repo_scanner
     if override is not None:
@@ -1877,3 +1877,27 @@ def test_repo_owner_outage_alert_deduplicates_and_rearms(repo_scanner, monkeypat
     discovery["server_id"] = "srv_remote"
     assert scanner.scan() == 0
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("fleet", [None, (0, None, None)])
+def test_repo_selector_ensures_clean_absence_only_with_apply(repo_scanner, monkeypatch, fleet):
+    scanner, discovery, _, lead_of = repo_scanner
+    discovery.clear()
+    discovery.update(source="none", verified=False, candidates=[])
+    monkeypatch.setattr(lead_of, "_probe_fleet_lead_client", lambda *_a, **_kw: (None, fleet))
+    monkeypatch.setattr(lead_of, "read_repo_lead", lambda *_a, **_kw: None)
+    calls = []
+    monkeypatch.setattr(lead_of, "ensure_repo_lead", lambda repo, **kw: calls.append((repo, kw)))
+
+    assert scanner.resolve_lead() is None
+    scanner.apply = False
+    assert scanner.resolve_lead(ensure=True) is None
+    scanner.apply = True
+    discovery.update(source="ambiguous", candidates=[{"id": CHILD}])
+    assert scanner.resolve_lead(ensure=True) is None
+    assert not calls
+
+    discovery.update(source="none", candidates=[])
+    assert scanner.resolve_lead(ensure=True) is None
+    assert len(calls) == 1
+    assert calls[0][0] == "example" and calls[0][1]["require_valid_record"] is True

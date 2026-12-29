@@ -221,12 +221,12 @@ def test_non_path_source_is_left_alone():
     assert job().source == "<dict>"
 
 
-@pytest.mark.parametrize(("selector", "owner"), [
-    ("--repo", "djbclark-ade"),
-    ("--lead-file", "/state/net-resume/lead"),
-    ("--lead", "11111111-1111-4111-8111-111111111111"),
-])
-def test_net_resume_template_enables_quota_sends(selector, owner, fake, tmp_path):
+@pytest.mark.parametrize("host", ["mac", "bigmac"])
+@pytest.mark.parametrize("selector", ["--repo", "--lead-file"])
+def test_net_resume_template_enables_quota_sends(host, selector, fake, tmp_path, monkeypatch):
+    home = tmp_path / host
+    monkeypatch.setenv("HOME", str(home))
+    owner = "djbclark-ade" if selector == "--repo" else str(home / ".local/state/ade/net-resume/lead")
     plist = REPO / "config/launchd/com.djbclark.ade-net-resume.plist"
     j = S.Job.from_plist(plist, {**SUBST, "__OWNER_SELECTOR__": selector, "__OWNER__": owner}, ade=tmp_path)
     rendered = S.render(j, "launchd", env=fake.env)
@@ -237,6 +237,32 @@ def test_net_resume_template_enables_quota_sends(selector, owner, fake, tmp_path
         f"{tmp_path.resolve()}/bin/ade-net-resume", selector, owner, "--quota", "--apply",
         "--transition-below", TRANSITION,
     ]
+
+
+@pytest.mark.parametrize(("selector", "owner"), [
+    ("--lead", "11111111-1111-4111-8111-111111111111"),
+    ("--apply", "djbclark-ade"),
+    ("--repo", "11111111-1111-4111-8111-111111111111"),
+    ("--repo", "../other"),
+    ("--lead-file", ".local/state/ade/net-resume/lead"),
+    ("--lead-file", "/tmp/lead"),
+    ("--lead-file", "/home/example/.local/state/djbclark-ade/supervisor/lead"),
+])
+def test_new_net_resume_template_rejects_unsupported_owner(selector, owner):
+    plist = REPO / "config/launchd/com.djbclark.ade-net-resume.plist"
+    with pytest.raises(S.SchedError, match="dedicated resume owner file"):
+        S.Job.from_plist(plist, {**SUBST, "__OWNER_SELECTOR__": selector, "__OWNER__": owner})
+
+
+def test_legacy_net_resume_plist_still_reads_pinned_uuid(tmp_path):
+    owner = "11111111-1111-4111-8111-111111111111"
+    legacy = tmp_path / "com.djbclark.ade-net-resume.plist"
+    legacy.write_bytes(plistlib.dumps({
+        "Label": "com.djbclark.ade-net-resume",
+        "ProgramArguments": ["/usr/local/bin/ade-net-resume", "--lead", owner, "--quota"],
+        "StartInterval": 60,
+    }))
+    assert S.Job.from_plist(legacy).argv[1:] == ("--lead", owner, "--quota")
 
 
 def test_unfilled_placeholder_is_exit_2():

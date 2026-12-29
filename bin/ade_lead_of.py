@@ -2653,6 +2653,7 @@ def ensure_repo_lead(
     cwd: str | None = None,
     dry_run: bool = False,
     lock_timeout: float | None = 300.0,
+    require_valid_record: bool = False,
     paseo: str = "paseo",
     state_dir: Path | None = None,
     repo_leads_dir: Path | None = None,
@@ -2674,6 +2675,8 @@ def ensure_repo_lead(
     host is listed in `[lead_launch].hosts` (one host, vps-hub since 2026-12-19): the remote daemon's host for a remote fleet launch, else this
     machine (the OS hostname, or `host_resolver(env)` when injected). The check runs before any `paseo run` and, on the fleet path,
     before the standby/CAS steps; a dry run refuses the same way. Unknown host or missing `hosts`: refused.
+
+    With require_valid_record, an existing record that cannot be validated for this Paseo home blocks creation.
 
     Everything runs under the per-repo lock that `finish`, `link` and `set` share, so two callers never open two leads: the
     second waits, re-reads the record the first wrote and gets `status: live`. Dead means closed, archived or gone in Paseo
@@ -2723,7 +2726,15 @@ def ensure_repo_lead(
             raise EnsureError(f"paseo cannot list agents ({type(exc).__name__}); refusing to open a lead on a guess") from None
         rec = read_repo_lead(clean, repo_leads_dir=rdir, state_dir=sdir, home=phome, env=e)
         if rec is None:
-            raw_rec = _read_regular_json(repo_record_path(clean, repo_leads_dir=rdir, state_dir=sdir, env=e))
+            record_path = repo_record_path(clean, repo_leads_dir=rdir, state_dir=sdir, env=e)
+            if require_valid_record:
+                try:
+                    record_path.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise EnsureError(f"repo lead record for {clean} exists but is not valid for this Paseo home")
+            raw_rec = _read_regular_json(record_path)
             if (isinstance(raw_rec, dict) and raw_rec.get("kind") == "repo-lead" and raw_rec.get("repo") == clean
                     and isinstance(raw_rec.get("lead"), str) and UUID_RE.fullmatch(raw_rec["lead"])
                     and isinstance(raw_rec.get("home"), str) and os.path.isabs(raw_rec["home"])):

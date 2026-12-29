@@ -296,7 +296,9 @@ class Scanner:
         home = paseo_client.resolve_paseo_home()
         raw_id = paseo_client._read_bounded_regular(home / "server-id", 128)
         server = json.loads(self.cli("daemon", "status", "--json")).get("serverId")
-        if not raw_id or not isinstance(server, str) or not server or raw_id.strip() != server.encode():
+        configured_server = os.environ.get("ADE_LOCAL_SERVER_ID", "").strip()
+        if (not raw_id or not isinstance(server, str) or not server or raw_id.strip() != server.encode()
+                or (configured_server and configured_server != server)):
             raise ScanError("cannot confirm the local Paseo daemon identity")
 
         inspect = lead_of.paseo_inspect_fn("paseo")
@@ -308,6 +310,7 @@ class Scanner:
         if owner and (owner.get("agent"), owner.get("server")) != (aid, server):
             return None
         _, fleet = lead_of._probe_fleet_lead_client(self.repo, explicit_client=None, env=os.environ, home=home)
+        fleet_record = None
         if fleet is not None:
             _, fleet_record, error = fleet
             if error:
@@ -322,8 +325,6 @@ class Scanner:
             return None
         recorded = result.get("record") or lead_of.read_repo_lead(self.repo, home=home)
         candidate = aid or result.get("stale_record")
-        if candidate is None:
-            return None
         watcher_path = Path(os.environ.get("LW_STATE_DIR") or Path.home() / ".local/state/load-watch") / "watcher.json"
         if os.path.lexists(watcher_path):
             raw = paseo_client._read_bounded_regular(watcher_path, 16384)
@@ -334,17 +335,19 @@ class Scanner:
                 watcher_id = agent_id(watcher.get("target"))
                 if candidate in (watcher_id, succ.effective_lead(watcher_id, home=home)):
                     return None
-        status, record = lead_of.probe_state(inspect, candidate)
+        status, record = lead_of.probe_state(inspect, candidate) if candidate else ("none", None)
         if record is not None and (record.get("Id") != candidate or lead_of._is_worker_row(record)):
             return None
         if aid and status in ("live", "error") and record.get("Archived") is False:
             lineage = frozenset(succ.lineage(aid, home=home)) | {aid}
             self.pinned, self.lead, self.leads = aid, aid, lineage
             return record
-        if (ensure and self.apply and recorded and status in ("closed", "archived", "gone")
-                and not result.get("candidates") and fleet is None and not owner):
+        clean_absence = candidate is None and recorded is None and result.get("source") == "none"
+        recorded_dead = recorded is not None and status in ("closed", "archived", "gone")
+        if (ensure and self.apply and (clean_absence or recorded_dead)
+                and not result.get("candidates") and fleet_record is None and not owner):
             lead_of.ensure_repo_lead(self.repo, inspect=inspect, list_agents=self._list_agents,
-                                     home=home, lock_timeout=0,
+                                     home=home, lock_timeout=0, require_valid_record=True,
                                      fleet_host_selector=lambda *_: (lead_of.local_host_name() or "local", server))
         return None
 
