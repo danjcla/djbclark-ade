@@ -649,7 +649,7 @@ def test_quota_error_preserves_unread_counts_without_incrementing(tmp_path: Path
 
 
 
-def _unknown_lead_with_watcher(tmp_path, *, watcher_available=True):
+def _unknown_lead_with_watcher(tmp_path, *, watcher_available=True, enrolled=False):
     bin_dir, home, state, sent = _harness(tmp_path, [_agent("a1")])
     watcher = "98dbfeb4-cdf0-42ec-a9b9-2612cf34ac09"
     (state / "lead").write_text(LEAD + NL)
@@ -667,9 +667,12 @@ def _unknown_lead_with_watcher(tmp_path, *, watcher_available=True):
             f"with open({str(sent)!r}, 'a') as log: print('send --', target, sys.stdin.read().strip(), file=log)",
             "print(json.dumps({'status': 'queued'}))")
     (bin_dir / "ade_send_guard.py").unlink()
+    missing_reason = ("authoritative stable role owner (not known to this Paseo: another host or gone; state not checked here)"
+                      if enrolled else "unknown to paseo: not guarded")
+    watcher_reason = "authoritative stable role owner" if enrolled else ""
     _script(bin_dir / "ade_send_guard.py", "#!/usr/bin/env python3", "import json, sys", "from pathlib import Path",
             f"missing = sys.argv[1] == {LEAD!r} and not Path({str(tmp_path / 'lead-back')!r}).exists()",
-            "reason = 'unknown to paseo: not guarded' if missing else ''",
+            f"reason = {missing_reason!r} if missing else {watcher_reason!r}",
             'print(json.dumps({"action": "pass", "target": sys.argv[1], "reason": reason}))')
     return bin_dir, home, state, sent, watcher
 
@@ -721,3 +724,18 @@ def test_watcher_change_during_scan_preserves_pending_findings(tmp_path):
     assert _run(bin_dir, home, lead=None) == 0
     assert not _messages(sent)
     assert not (state / "notified").exists()
+
+
+def test_missing_enrolled_lead_can_route_to_enrolled_live_watcher(tmp_path):
+    bin_dir, home, _, sent, watcher = _unknown_lead_with_watcher(tmp_path, enrolled=True)
+    assert _run(bin_dir, home, lead=None) == 0
+    assert len(_messages(sent)) == 1
+    assert f"-- {watcher} " in _messages(sent)[0]
+
+
+def test_quiet_missing_lead_scan_retains_unread_account_observation(tmp_path):
+    bin_dir, home, state, sent, _ = _unknown_lead_with_watcher(tmp_path, watcher_available=False)
+    (bin_dir / "feed.json").write_text(json.dumps({"stuck": [], "unread_mapped": ["openai"]}))
+    assert _run(bin_dir, home, lead=None) == 0
+    assert not _messages(sent)
+    assert json.loads((state / "unread-counts").read_text()) == {"openai": 1}
