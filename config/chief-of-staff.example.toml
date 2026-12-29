@@ -1,0 +1,20 @@
+schema_version = 1
+
+[mail]
+general = "intake@example.invalid"
+briefs = "intake+briefs@example.invalid"
+urgent = "intake+urgent@example.invalid"
+hint = "intake+{assistant}@example.invalid"
+urgent_hint = "intake+urgent-{assistant}@example.invalid"
+accepted_senders = ["sender@example.invalid"]
+
+[delivery]
+briefs_fallback_time = "09:00"
+briefs_timezone = "Etc/UTC"
+urgent_followup_minutes = 45
+urgent_followup_channels = ["example operator notification"]
+email_reply = false
+
+[assistants]
+work = "Project tracking"
+support = "Operational support"
