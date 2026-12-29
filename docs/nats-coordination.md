@@ -384,33 +384,38 @@ closed (`STALE`), and broker outages fail closed without false acceptance.
   metadata-only by senders via `peer-message status` (never echoing message body).
 - **Opt-in wake and delayed recovery (`CoordDaemon` + `bin/ade_coord_wake.py`):**
   `CoordDaemon` tails `ade.v1.peer_message.>` alongside `ade.v1.report.>` and `ade.v1.role.>`
-  and checks pending typed peer messages via bounded metadata-only `listPendingMeta` (headers-only
-  scan, never loading peer bodies into daemon or wake IPC) for any local role with `wake: true`
-  (including roles with `controller: false` and after handoff/owner transfer).
-  `bin/ade_coord_wake.py` queries `peer-message list-meta` (default limit 64), keeps worker-report
-  wakes viable if the peer metadata query fails (marking `peer_query_degraded: true` or
-  `deferred-peer-query` so the daemon retries), coalesces wakes across both worker reports and
-  peer messages using the shared `ADE_COORD_V1` stream sequence high-water mark per
-  `(role, generation, epoch, owner)`, marks conclusively pre-send same-owner revision-only
-  changes as `REARMED_NOT_APPLIED` so retries do not self-coalesce, skips busy, archived,
-  permission-blocked, missing, or unavailable sessions without burning a wake row (keeping
-  pending peer messages replayable on delayed recovery or owner transfer via `deferredRetryRoles`
-  and `deferredBusyRoles`), never copies peer message bodies or subjects into wake prompts or
-  shared-operation intents, and guides the lead to run `bin/ade-coord peer-message pull` and
-  explicit `bin/ade-coord peer-message ack` under current active owner authority. For peer-message
-  wakes over local Paseo WebSocket `send_agent_message_request` (`activeTurnBehavior: "queue"`,
-  no `sourceAgentId`), wake mode is chosen from configured host admission (`[messaging].system_origin_hosts`
-  via `bin/ade_send_origin.py`) and the same daemon's advertised `server_info.features`:
-  - **Fork 15+ (`system-origin`):** when the host is admitted in `[messaging].system_origin_hosts`
-    and `features.systemMessageOrigin === true`, sends `sourceOrigin: "ade:coord-wake"` and
-    **omits `unarchive`** (Fork 15 rejects combining `unarchive` with an origin, and a system
+  and checks pending typed peer messages via `hasPending` (subject-map-only, zero consumer scans
+  and zero body reads) for any local role with `wake: true` (including roles with `controller: false`
+  and after handoff/owner transfer). `bin/ade_coord_wake.py` queries `peer-message list-meta`
+  (default limit 64, headers-only cursor-paged scan), keeps worker-report wakes viable if the
+  peer metadata query fails (marking `peer_query_degraded: true` or `deferred-peer-query` so the
+  daemon retries), tracks worker-report and peer high-water marks per `(role, generation, epoch,
+  owner)`, marks conclusively pre-send same-owner revision-only changes as `REARMED_NOT_APPLIED`
+  so retries do not self-coalesce, skips busy, archived, permission-blocked, missing, or
+  unavailable sessions without burning a wake row (keeping pending peer messages replayable on
+  delayed recovery or owner transfer via `deferredRetryRoles` and `deferredBusyRoles`), never
+  copies peer message bodies or subjects into wake prompts or shared-operation intents, and
+  guides the lead to run `bin/ade-coord peer-message pull` and explicit `bin/ade-coord
+  peer-message ack` under current active owner authority. For peer-message wakes over local Paseo
+  WebSocket `send_agent_message_request` (`activeTurnBehavior: "queue"`, no `sourceAgentId`),
+  **only the admitted Fork 15+ system-origin route is permitted** (never falling back to
+  Stop-holdable Fork 13 human queues, honoring the operator no-up-arrow rule):
+  - **Admitted Fork 15+ (`system-origin`):** requires (a) no selector override (`ADE_PASEO_URL`,
+    `PASEO_HOST`, and `ADE_SEND_ORIGIN_OFF` must all be unset, matching PRs #1989/#1991),
+    (b) local server identity attested against `PASEO_HOME/server-id` matching
+    `server_info.serverId == record.owner.server`, (c) physical host admission in
+    `[messaging].system_origin_hosts` (`bin/ade_send_origin.py`), and (d) the same local daemon
+    advertising both `features.systemMessageOrigin === true` and
+    `features.nonAgentMessageQueueArchiveGuard === true`. Sends `sourceOrigin: "ade:coord-wake"`
+    and **omits `unarchive`** (Fork 15 rejects combining `unarchive` with an origin, and a system
     origin implies both no unarchive and no Stop hold).
-  - **Fork 13+ (`archive-guard`):** otherwise, when `features.nonAgentMessageQueueArchiveGuard === true`,
-    sends `unarchive: false` and omits `sourceOrigin` (guarantees no unarchive, with the Fork 13
-    caveat that a source-less queued human item can be Stop-held if the target was Stopped).
-  - **Unsupported daemon:** when neither safe non-resurrecting path is available, refuses with
-    `refused-archive-guard-unsupported` without writing wake state and retains accepted peer
-    messages pending in `deferredRetryRoles`.
+  - **Unavailable / unadmitted host or pre-Fork-15 daemon:** peer-only wakes refuse with
+    `refused-system-origin-unsupported` without writing wake state, retaining accepted peer
+    messages in JetStream (`deferredRetryRoles`) for later safe wake or manual
+    `bin/ade-coord peer-message pull`. In a **mixed backlog** (pending worker reports + pending
+    peer messages), existing worker-report-only CLI wakes are preserved (`peer_wake_deferred: true`),
+    recording only the worker-report high-water mark so deferred peer messages remain eligible
+    once safe system-origin wakes become available.
   Concurrent archive/not-found refusals (`accepted: false` with archived/not-found error)
   reconcile `NOT_APPLIED` / `REARMED_NOT_APPLIED` and return `refused-target`; ambiguous
   `accepted: false` errors fail closed as `unknown-no-retry`. Report-only wakes keep their

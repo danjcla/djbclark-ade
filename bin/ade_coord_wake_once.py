@@ -149,6 +149,7 @@ def _validate_env() -> None:
         ("ADE_COORD_ENROLLMENT_MARKER", "INVALID_MARKER_PATH"),
         ("ADE_COORD_BUNDLE_ROOT", "INVALID_BUNDLE_PATH"),
         ("ADE_COORD_METRICS", "INVALID_METRICS_PATH"),
+        ("PASEO_HOME", "INVALID_ENV"),
     ):
         val = os.environ.get(key)
         if val:
@@ -157,16 +158,6 @@ def _validate_env() -> None:
     if paseo_bin:
         _validate_bounded_str(
             paseo_bin, max_len=MAX_PATH_LEN, code="INVALID_PASEO_BIN", require_abs=False
-        )
-    paseo_url = os.environ.get("ADE_PASEO_URL")
-    if paseo_url:
-        _validate_bounded_str(
-            paseo_url, max_len=MAX_PATH_LEN, code="INVALID_PASEO_URL", require_abs=False
-        )
-    paseo_host = os.environ.get("PASEO_HOST")
-    if paseo_host:
-        _validate_bounded_str(
-            paseo_host, max_len=MAX_ENV_LEN, code="INVALID_ENV", require_abs=False
         )
     agent_id = os.environ.get("PASEO_AGENT_ID")
     if agent_id:
