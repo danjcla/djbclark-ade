@@ -29,7 +29,7 @@ function setup(metadata = {}) {
     send: async (prompt) => calls.push(prompt),
   };
   const paseo = { agents: { ref: () => handle } };
-  const state = { active: new Set(), pendingContinue: new Map() };
+  const state = { active: new Set() };
   registerAdeCodexPlanServer({ addHook: (k,v) => { hooks.set(k,v); return () => hooks.delete(k); } },
     { state, log: () => {} });
   const fire = (event, data) => hooks.get("agent." + event)({ agent, ...data }, { paseo });
@@ -115,4 +115,55 @@ test("read older plan on demand, refuse other sessions, changed epochs and stuck
     }};
     assert.equal(await recoverPlan({timeline}, "a", id, new AbortController().signal), next === page ? plan : null);
   }
+});
+
+test("an armed legacy exit never starts work on missing ID, no signal, or newer turn", async () => {
+  for (const [turnId, entries] of [[null, [row]], ["t", []], ["t", [{ ...row, turnId: "other" }]]]) {
+    const x = setup({ [META_ACTIVE]: true, [META_CONTINUE]: true });
+    x.handle.timeline.refetch = async () => ({ ...page, entries });
+    x.agent.options.plan_mode = false;
+    await x.fire("turn.after", { turnId, outcome: { kind: "completed" } });
+    assert.equal(x.agent.metadata[META_CONTINUE], undefined);
+    assert.deepEqual(x.calls, []);
+    assert.deepEqual(x.ids(), []);
+  }
+});
+
+test("a native dismissal vetoes an old continuation even if its plan row replays", async () => {
+  const x = setup({ [META_CONTINUE]: true });
+  await x.open();
+  await x.answer({ behavior: "deny", selectedActionId: "dismiss" });
+  await x.fire("turn.after", { turnId: "t", outcome: { kind: "completed" } });
+  assert.equal(x.agent.metadata[META_CONTINUE], undefined);
+  assert.deepEqual(x.ids(), []);
+  assert.deepEqual(x.calls, []);
+});
+
+test("turn end looks behind a newer turn and includes plans outside a short tail", async () => {
+  const x = setup();
+  const reads = [];
+  x.handle.timeline.refetch = async ({ direction, wholeTurns, limit }) => {
+    reads.push([direction, wholeTurns, limit]);
+    if (direction === "tail") return { ...page, entries: [{ ...row, turnId: "later" }],
+      hasOlder: true, startCursor: { epoch: "e", seq: 90 } };
+    return { ...page, entries: [row, ...Array(50).fill({ ...row, item: { type: "other" } })] };
+  };
+  await x.fire("turn.after", { turnId: "t", outcome: { kind: "completed" } });
+  assert.deepEqual(reads, [["tail", true, 1], ["before", true, 1]]);
+  assert.deepEqual(x.ids(), [id]);
+});
+
+test("missing history allows explicit dismissal of a stale reminder only", async () => {
+  const x = setup({ [META_CONTINUE]: true });
+  await x.open();
+  x.handle.timeline.refetch = async () => ({ ...page, entries: [] });
+  assert.equal(await recoverPlan(x.handle, "a", id, new AbortController().signal), null);
+  const dismiss = () => closeReminder(x.handle, "a", id, "dismissed-reminder");
+  x.agent.pendingPermissions = [request];
+  assert.equal(await dismiss(), false);
+  x.agent.pendingPermissions = [];
+  assert.equal(await dismiss(), true);
+  await x.fire("turn.after", { turnId: "t", outcome: { kind: "completed" } });
+  assert.deepEqual(x.ids(), []);
+  assert.deepEqual(x.calls, []);
 });

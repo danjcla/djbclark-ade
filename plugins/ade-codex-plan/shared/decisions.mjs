@@ -55,22 +55,41 @@ export function turnProposals(entries, turnId) {
   return [];
 }
 
-export async function recoverPlan(handle, agentId, id, signal) {
+async function* history(handle, agentId, options, signal) {
   let cursor;
   do {
-    if (signal.aborted) return null;
+    if (signal?.aborted) return;
     const page = await handle.timeline.refetch({
-      direction: cursor ? "before" : "tail", cursor, limit: 100, projection: "canonical",
+      direction: cursor ? "before" : "tail", cursor, ...options, projection: "canonical",
     });
     if (page.agentId !== agentId || page.error || page.staleCursor || page.reset ||
         (cursor && page.epoch !== cursor.epoch)) break;
-    const row = page.entries.find((e) => reference(e) === id);
-    if (row) return row.item.detail?.text ?? row.item.text;
+    yield page.entries;
     const next = page.startCursor;
     if (!page.hasOlder || !next || next.epoch !== page.epoch ||
         !Number.isSafeInteger(next.seq) || next.seq < 0 || (cursor && next.seq >= cursor.seq)) break;
     cursor = next;
   } while (cursor);
+}
+
+// A newer turn can start before this hook reads the tail. Look back a
+// bounded number of whole turns and never attribute a neighbor's plan.
+export async function completedTurn(handle, agentId, turnId) {
+  if (!turnId) return null;
+  let remaining = 8;
+  for await (const entries of history(handle, agentId, { limit: 1, wholeTurns: true })) {
+    const matching = entries.filter((entry) => entry.turnId === turnId);
+    if (matching.length) return matching;
+    if (--remaining === 0) break;
+  }
+  return null;
+}
+
+export async function recoverPlan(handle, agentId, id, signal) {
+  for await (const entries of history(handle, agentId, { limit: 100 }, signal)) {
+    const row = entries.find((e) => reference(e) === id);
+    if (row) return row.item.detail?.text ?? row.item.text;
+  }
   return null;
 }
 

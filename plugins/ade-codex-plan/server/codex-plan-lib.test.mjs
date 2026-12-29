@@ -43,6 +43,8 @@ function makeFakePaseo(agentState) {
         else agentState.metadata[k] = v;
       }
     },
+    timeline: { refetch: async () => ({ agentId: agentState.id,
+      entries: [{ turnId: "test", provider: "codex", item: { type: "assistant_message", text: "Done" } }] }) },
     async send(text, options) {
       calls.push({ op: "send", text, options });
     },
@@ -86,7 +88,7 @@ test("agent.open.before injects exit tool only for interactive Codex sessions wi
 
 test("agent.prompt.before enables plan_mode on /loose and /steps for Codex and skips non-matching", async () => {
   const server = makeServer();
-  const state = { active: new Set(), pendingContinue: new Map() };
+  const state = { active: new Set() };
   registerAdeCodexPlanServer(server, { state, log: () => {} });
 
   const promptHook = server.hooks.get("agent.prompt.before");
@@ -169,7 +171,7 @@ test("queued examples and notifications do not enable Plan Mode", async () => {
 
 test("a soft-steer offer leaves the running turn alone and idle dispatch asks for Plan Mode", async () => {
   const server = makeServer();
-  const state = { active: new Set(), pendingContinue: new Map() };
+  const state = { active: new Set() };
   registerAdeCodexPlanServer(server, { state, log: () => {} });
   const agent = {
     id: "a1", provider: "codex", status: "running", activeTurn: { turnId: "first" },
@@ -195,9 +197,9 @@ test("a soft-steer offer leaves the running turn alone and idle dispatch asks fo
   assert.equal(agent.metadata[META_COMMAND], "loose");
 });
 
-test("ade_codex_exit_plan_mode disables plan_mode and auto-continues once on turn.after", async () => {
+test("ade_codex_exit_plan_mode disables plan_mode without starting work even on a legacy request", async () => {
   const server = makeServer();
-  const state = { active: new Set(["a2"]), pendingContinue: new Map() };
+  const state = { active: new Set(["a2"]) };
   const execute = createExitPlanModeExecutor(state);
   registerAdeCodexPlanServer(server, { state, log: () => {} });
 
@@ -216,52 +218,21 @@ test("ade_codex_exit_plan_mode disables plan_mode and auto-continues once on tur
   );
   assert.equal(toolResult.structuredContent.plan_mode, false);
   assert.equal(agentState.options.plan_mode, false);
-  assert.equal(agentState.metadata[META_CONTINUE], true);
-  assert.equal(agentState.metadata[META_CONTINUE_SUMMARY], "- Apply fix\n- Run tests");
+  assert.equal(toolResult.structuredContent.resume_implementation, false);
+  assert.equal(agentState.metadata[META_CONTINUE], undefined);
+  assert.equal(agentState.metadata[META_CONTINUE_SUMMARY], undefined);
 
   const turnAfter = server.hooks.get("agent.turn.after");
   await turnAfter(
-    { agent: { id: "a2", provider: "codex" }, outcome: { kind: "completed" } },
+    { agent: { id: "a2", provider: "codex" }, turnId: "test", outcome: { kind: "completed" } },
     { paseo },
   );
 
-  const sends = calls.filter((c) => c.op === "send");
-  assert.equal(sends.length, 1);
-  assert.match(sends[0].text, /Plan mode is now off/);
-  assert.match(sends[0].text, /Apply fix/);
-  assert.equal(agentState.metadata[META_CONTINUE], undefined);
-
-  // Second turn.after must not loop.
-  await turnAfter(
-    { agent: { id: "a2", provider: "codex" }, outcome: { kind: "completed" } },
-    { paseo },
-  );
-  assert.equal(calls.filter((c) => c.op === "send").length, 1);
-});
-
-test("exit executor keeps at most 1200 UTF-16 code units without the tool validator", async () => {
-  const atLimit = "a".repeat(1198) + "🙂";
-  for (const summary of [atLimit, `${atLimit}b`]) {
-    const agentState = {
-      id: "summary-agent",
-      provider: "codex",
-      options: { plan_mode: true },
-      metadata: { [META_ACTIVE]: true },
-      pendingPermissions: [],
-    };
-    const { paseo } = makeFakePaseo(agentState);
-    const state = { active: new Set(), pendingContinue: new Map() };
-    const execute = createExitPlanModeExecutor(state);
-
-    await execute({ summary }, { agent: agentState, paseo });
-
-    assert.equal(agentState.metadata[META_CONTINUE_SUMMARY], atLimit);
-    assert.equal(state.pendingContinue.get(agentState.id), atLimit);
-  }
+  assert.equal(calls.filter((c) => c.op === "send").length, 0);
 });
 
 test("ade_codex_exit_plan_mode refuses manual Plan Mode, pendingTurn, and unresolved questions", async () => {
-  const state = { active: new Set(), pendingContinue: new Map() };
+  const state = { active: new Set() };
   const execute = createExitPlanModeExecutor(state);
 
   // Manual Plan Mode (no META_ACTIVE, not in state.active) -> must refuse.
@@ -333,7 +304,7 @@ test("turn.after fallback turns off plugin-owned plan_mode once no pending quest
 
   // Still has a pending question -> keep plan_mode ON.
   await turnAfter(
-    { agent: { id: "a3", provider: "codex" }, outcome: { kind: "completed" } },
+    { agent: { id: "a3", provider: "codex" }, turnId: "test", outcome: { kind: "completed" } },
     { paseo },
   );
   assert.equal(agentState.options.plan_mode, true);
@@ -342,7 +313,7 @@ test("turn.after fallback turns off plugin-owned plan_mode once no pending quest
   // Question resolved -> turn completes -> turn plan_mode OFF.
   agentState.pendingPermissions = [];
   await turnAfter(
-    { agent: { id: "a3", provider: "codex" }, outcome: { kind: "completed" } },
+    { agent: { id: "a3", provider: "codex" }, turnId: "test", outcome: { kind: "completed" } },
     { paseo },
   );
   assert.equal(agentState.options.plan_mode, false);
@@ -365,7 +336,7 @@ test("turn.after preserves plan_mode across an earlier running turn when pending
 
   // Earlier turn finishes -> keep plan_mode ON, clear pendingTurn.
   await turnAfter(
-    { agent: { id: "a4", provider: "codex" }, outcome: { kind: "completed" } },
+    { agent: { id: "a4", provider: "codex" }, turnId: "test", outcome: { kind: "completed" } },
     { paseo },
   );
   assert.equal(agentState.options.plan_mode, true);
@@ -374,7 +345,7 @@ test("turn.after preserves plan_mode across an earlier running turn when pending
 
   // Queued /steps turn finishes -> now turn plan_mode OFF.
   await turnAfter(
-    { agent: { id: "a4", provider: "codex" }, outcome: { kind: "completed" } },
+    { agent: { id: "a4", provider: "codex" }, turnId: "test", outcome: { kind: "completed" } },
     { paseo },
   );
   assert.equal(agentState.options.plan_mode, false);
@@ -396,7 +367,7 @@ test("turn.after never touches manually enabled plan_mode (no META_ACTIVE)", asy
   const { calls, paseo } = makeFakePaseo(agentState);
 
   await turnAfter(
-    { agent: { id: "a5", provider: "codex" }, outcome: { kind: "completed" } },
+    { agent: { id: "a5", provider: "codex" }, turnId: "test", outcome: { kind: "completed" } },
     { paseo },
   );
   assert.equal(agentState.options.plan_mode, true);

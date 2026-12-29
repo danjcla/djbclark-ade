@@ -1,7 +1,6 @@
-import { decision, explicitChoice, pendingPlans, proposal, turnProposals } from "../shared/decisions.mjs";
+import { decision, explicitChoice, pendingPlans, proposal, completedTurn, turnProposals } from "../shared/decisions.mjs";
 import {
   CODEX_PROVIDER,
-  EXIT_PLAN_SUMMARY_MAX_LENGTH,
   EXIT_PLAN_TOOL_NAME,
   META_ACTIVE,
   META_COMMAND,
@@ -11,9 +10,6 @@ import {
   isPlanModeEnabled,
   parsePlanSlashCommand,
 } from "../shared/codex-plan-contract.mjs";
-
-const CONTINUATION_BASE_PROMPT =
-  "Plan mode is now off. Begin implementing the agreed decisions.";
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -25,16 +21,6 @@ function hasPendingQuestionOrPlan(agent) {
   return pending.some(
     (req) => req && typeof req === "object" && (req.kind === "question" || req.kind === "plan"),
   );
-}
-
-function hasAnyPendingPermissions(agent) {
-  return Array.isArray(agent?.pendingPermissions) && agent.pendingPermissions.length > 0;
-}
-
-function buildContinuationPrompt(summary) {
-  const trimmed = typeof summary === "string" ? summary.trim() : "";
-  if (!trimmed) return CONTINUATION_BASE_PROMPT;
-  return `${CONTINUATION_BASE_PROMPT}\n\nAgreed next steps:\n${trimmed}`;
 }
 
 async function safeSetMetadata(handle, patch) {
@@ -51,7 +37,7 @@ async function safeSetMetadata(handle, patch) {
  * Create the server-side tool execution handler for `ade_codex_exit_plan_mode`.
  */
 export function createExitPlanModeExecutor(state) {
-  return async function executeExitPlanMode(input, { agent, paseo }) {
+  return async function executeExitPlanMode(_input, { agent, paseo }) {
     const agentId = agent?.id;
     if (!agentId) {
       return { isError: true, text: "Missing agent id." };
@@ -63,10 +49,6 @@ export function createExitPlanModeExecutor(state) {
       };
     }
 
-    const resumeImplementation = input?.resume_implementation !== false;
-    const summary = typeof input?.summary === "string"
-      ? input.summary.trim().slice(0, EXIT_PLAN_SUMMARY_MAX_LENGTH)
-      : "";
     const handle = paseo.agents.ref(agentId);
 
     const refreshed = (await handle.refresh?.().catch(() => null))?.agent ?? null;
@@ -97,30 +79,17 @@ export function createExitPlanModeExecutor(state) {
     await handle.setOptions({ plan_mode: false });
 
     state.active.delete(agentId);
-    if (resumeImplementation) {
-      state.pendingContinue.set(agentId, summary);
-    } else {
-      state.pendingContinue.delete(agentId);
-    }
-
     await safeSetMetadata(handle, {
       [META_ACTIVE]: null,
       [META_COMMAND]: null,
       [META_PENDING_TURN]: null,
-      [META_CONTINUE]: resumeImplementation ? true : null,
-      [META_CONTINUE_SUMMARY]: resumeImplementation && summary ? summary : null,
+      [META_CONTINUE]: null,
+      [META_CONTINUE_SUMMARY]: null,
     });
 
-    const text = resumeImplementation
-      ? "Codex plan_mode is now disabled for the next turn. Wrap up this planning turn briefly with the agreed decisions; implementation will start automatically on the next turn in normal mode."
-      : "Codex plan_mode is now disabled for the next turn.";
-
     return {
-      text,
-      structuredContent: {
-        plan_mode: false,
-        resume_implementation: resumeImplementation,
-      },
+      text: "Codex Plan Mode is disabled for the next turn. No turn was started. Wait for an explicit decision before implementing.",
+      structuredContent: { plan_mode: false, resume_implementation: false },
     };
   };
 }
@@ -130,15 +99,13 @@ export function createExitPlanModeExecutor(state) {
  * 1. `agent.open.before`: attach `ade_codex_exit_plan_mode` tool and short Codex guidance.
  * 2. `agent.prompt.before` (when supported by the Paseo daemon): enable `plan_mode: true`
  *    on `/loose` and `/steps` prompts for Codex across UI, CLI, MCP, and peer sends.
- * 3. `agent.turn.after`: auto-continue into implementation after `ade_codex_exit_plan_mode`,
- *    or fall back to disabling plugin-enabled `plan_mode` once no question/plan cards remain.
+ * 3. Track explicit plan decisions and restore plugin-owned mode at turn end.
  */
 export function registerAdeCodexPlanServer(server, deps = {}) {
   const log = deps.log ?? ((line) => console.error(line));
   const exitPlanTool = deps.exitPlanTool ?? null;
   const state = deps.state ?? {
     active: new Set(),
-    pendingContinue: new Map(),
   };
 
   const cleanups = [];
@@ -188,7 +155,6 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
         if (alreadyPlan) return;
 
         state.active.add(request.agentId);
-        state.pendingContinue.delete(request.agentId);
         if (handle) {
           await safeSetMetadata(handle, {
             [META_ACTIVE]: true,
@@ -228,7 +194,7 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
     }),
   );
 
-  // 3. Turn-end transition: auto-continue into implementation or turn off plugin-owned plan_mode.
+  // Never send an implementation prompt. Only native user actions or a new message can start work.
   cleanups.push(
     server.addHook("agent.turn.after", async (event, { paseo }) => {
       const agent = event?.agent;
@@ -242,22 +208,18 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
       const refreshed = (await handle.refresh?.().catch(() => null))?.agent ?? null;
       const meta = isPlainObject(refreshed?.metadata) ? refreshed.metadata : {};
 
-      const wantsContinue = state.pendingContinue.has(agentId) || meta[META_CONTINUE] === true;
-      const summary = state.pendingContinue.get(agentId) ?? (typeof meta[META_CONTINUE_SUMMARY] === "string" ? meta[META_CONTINUE_SUMMARY] : "");
+      // Retire one-shot requests left by older builds. An exit tool call
+      // does not establish consent, even with no visible permission card.
+      if (meta[META_CONTINUE] || meta[META_CONTINUE_SUMMARY]) {
+        await safeSetMetadata(handle, { [META_CONTINUE]: null, [META_CONTINUE_SUMMARY]: null });
+      }
 
-      // Also capture final proposals that did not generate a native card
-      // (e.g. Plan Mode switched off before turn/completed). Never infer
-      // the turn from the latest message or scan another turn after a race.
       let pending = !refreshed || pendingPlans(meta).length > 0;
-      if (event.turnId && event.outcome?.kind === "completed" && !agent.background) {
+      if (event.outcome?.kind === "completed" && !agent.background) {
         try {
-          const page = await handle.timeline.refetch({
-            direction: "tail", limit: 32, projection: "canonical",
-          });
-          if (page.agentId !== agentId || page.error || page.reset || page.staleCursor) {
-            throw new Error("Timeline unavailable");
-          }
-          for (const id of turnProposals(page.entries, event.turnId)) {
+          const entries = await completedTurn(handle, agentId, event.turnId);
+          if (!entries) pending = true;
+          for (const id of turnProposals(entries ?? [], event.turnId)) {
             const patch = proposal(id);
             if (pendingPlans({ ...meta, ...patch }).includes(id)) {
               pending = true;
@@ -268,27 +230,6 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
           pending = true;
           log("ade-codex-plan: could not verify the completed turn, suppressing automatic mode changes");
         }
-      }
-
-      if (wantsContinue) {
-        // Always consume the one-shot continuation flag before sending so we can never loop.
-        state.pendingContinue.delete(agentId);
-        state.active.delete(agentId);
-        await safeSetMetadata(handle, {
-          [META_ACTIVE]: null,
-          [META_COMMAND]: null,
-          [META_PENDING_TURN]: null,
-          [META_CONTINUE]: null,
-          [META_CONTINUE_SUMMARY]: null,
-        });
-
-        if (event.outcome?.kind !== "completed") return;
-        if (pending || hasAnyPendingPermissions(refreshed)) return;
-        if (isPlanModeEnabled(refreshed)) {
-          await handle.setOptions({ plan_mode: false }).catch(() => {});
-        }
-        await handle.send(buildContinuationPrompt(summary));
-        return;
       }
 
       const pluginOwned = state.active.has(agentId) || meta[META_ACTIVE] === true;
@@ -303,11 +244,16 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
       }
 
       // Keep plan_mode active while an async question or plan-approval card awaits the user.
-      if (pending || hasPendingQuestionOrPlan(refreshed)) return;
+      if (pending) return;
+      // A newer turn or permission can arrive during timeline pagination.
+      const latest = (await handle.refresh().catch(() => null))?.agent;
+      if (latest?.id !== agentId || latest.activeTurn || latest.nextTurnPending ||
+          latest.metadata?.[META_PENDING_TURN] || pendingPlans(latest.metadata).length ||
+          hasPendingQuestionOrPlan(latest)) return;
 
       // Turn completed with no remaining questions/plans, or was canceled/failed: restore normal mode.
       state.active.delete(agentId);
-      if (isPlanModeEnabled(refreshed)) {
+      if (isPlanModeEnabled(latest)) {
         await handle.setOptions({ plan_mode: false });
       }
       await safeSetMetadata(handle, {

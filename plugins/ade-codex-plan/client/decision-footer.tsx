@@ -54,12 +54,12 @@ function PlanRow({ agentId, id, color }: RowProps) {
           {loading ? "Cancel loading plan" : text ? "Collapse pending plan" : "Review pending plan"}
         </Text>
       </Pressable>
-      {text ? <>
-        <Text selectable style={{ color }}>{text}</Text>
+      {text || notice ? <>
+        {text ? <Text selectable style={{ color }}>{text}</Text> : null}
         <Text style={{ color }}>Use the original card or reply in chat. Closing this reminder never starts work.</Text>
-        <Pressable accessibilityRole="button" onPress={() => resolve("decided-in-chat")}>
+        {text ? <Pressable accessibilityRole="button" onPress={() => resolve("decided-in-chat")}>
           <Text style={{ color, textDecorationLine: "underline" }}>Already decided in chat</Text>
-        </Pressable>
+        </Pressable> : null}
         <Pressable accessibilityRole="button" onPress={() => resolve("dismissed-reminder")}>
           <Text style={{ color, textDecorationLine: "underline" }}>Dismiss this reminder</Text>
         </Pressable>
