@@ -1596,19 +1596,53 @@ class ArchiveRequestService:
                 )
                 continue
 
-            # Final pre-apply revalidation of live caller, protected watcher IDs, and live target authority
-            # immediately before invoking `paseo agent archive`.
-            watcher_ids, current_watcher, current_watcher_live = self._load_watcher_authority()
-            if caller_id is not None:
-                self._verify_live_sweep_caller(
-                    caller_id,
-                    all_requests=all_requests,
-                    current_watcher=current_watcher,
-                    current_watcher_live=current_watcher_live,
-                )
-            if agent_id in watcher_ids:
-                results.append({"file": path.name, "agent_id": agent_id, "action": "skip", "reason": "standing-watcher"})
+            # Final pre-apply revalidation:
+            # 1) Refresh the requester inspect snapshot and re-verify target ownership/authority.
+            # 2) AFTER those blocking reads finish, re-read watcher registration/protected IDs
+            #    and live caller authority immediately before invoking `paseo agent archive`.
+            try:
+                fresh_info = self.inspect_agent(agent_id)
+            except AgentNotFoundError:
+                results.append({"file": path.name, "agent_id": agent_id, "action": "skip", "reason": "not-found"})
                 continue
+            except PaseoUnavailableError as exc:
+                errors += 1
+                results.append(
+                    {"file": path.name, "agent_id": agent_id, "action": "error", "reason": bounded_text(exc)}
+                )
+                continue
+            if fresh_info.get("Archived") is True:
+                results.append(
+                    {
+                        "file": path.name,
+                        "agent_id": agent_id,
+                        "action": "already-archived",
+                        "reason": "already-archived-in-paseo",
+                    }
+                )
+                continue
+            if fresh_info.get("Archived") is not False:
+                results.append({"file": path.name, "agent_id": agent_id, "action": "skip", "reason": "archived-unknown"})
+                continue
+            fresh_status = str(fresh_info.get("Status") or "").strip().lower()
+            if fresh_status not in SWEEP_ARCHIVEABLE_STATUSES:
+                results.append(
+                    {
+                        "file": path.name,
+                        "agent_id": agent_id,
+                        "action": "skip",
+                        "reason": f"status:{fresh_status or 'unknown'}",
+                    }
+                )
+                continue
+            fresh_perms = fresh_info.get("PendingPermissions")
+            if not isinstance(fresh_perms, list) or len(fresh_perms) != 0:
+                results.append(
+                    {"file": path.name, "agent_id": agent_id, "action": "skip", "reason": "pending-permissions"}
+                )
+                continue
+
+            watcher_ids, current_watcher, current_watcher_live = self._load_watcher_authority()
             if not all_requests:
                 assert caller_id is not None
                 try:
@@ -1639,7 +1673,7 @@ class ArchiveRequestService:
             try:
                 final_auth_skip = self._verify_request_target_authority(
                     agent_id,
-                    info,
+                    fresh_info,
                     record,
                     current_watcher=current_watcher,
                     current_watcher_live=current_watcher_live,
@@ -1667,6 +1701,51 @@ class ArchiveRequestService:
                     }
                 )
                 continue
+
+            # Final watcher + caller check AFTER blocking target-authority reads, immediately before archive.
+            post_watcher_ids, post_watcher, post_watcher_live = self._load_watcher_authority()
+            if caller_id is not None:
+                self._verify_live_sweep_caller(
+                    caller_id,
+                    all_requests=all_requests,
+                    current_watcher=post_watcher,
+                    current_watcher_live=post_watcher_live,
+                )
+            if agent_id in post_watcher_ids:
+                results.append({"file": path.name, "agent_id": agent_id, "action": "skip", "reason": "standing-watcher"})
+                continue
+            if post_watcher != current_watcher or post_watcher_live != current_watcher_live:
+                try:
+                    post_auth_skip = self._verify_request_target_authority(
+                        agent_id,
+                        fresh_info,
+                        record,
+                        current_watcher=post_watcher,
+                        current_watcher_live=post_watcher_live,
+                    )
+                except (ArchiveRequestRefused, PaseoUnavailableError) as exc:
+                    errors += 1
+                    results.append(
+                        {
+                            "file": path.name,
+                            "agent_id": agent_id,
+                            "target_id": target_id,
+                            "action": "error",
+                            "reason": bounded_text(exc),
+                        }
+                    )
+                    continue
+                if post_auth_skip is not None:
+                    results.append(
+                        {
+                            "file": path.name,
+                            "agent_id": agent_id,
+                            "target_id": target_id,
+                            "action": "skip",
+                            "reason": post_auth_skip,
+                        }
+                    )
+                    continue
 
             # Apply: non-forced exact-ID archive, NEVER --force, NEVER workspace archive.
             proc = self._run_cmd(

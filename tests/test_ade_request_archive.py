@@ -1929,3 +1929,115 @@ def test_sweep_revalidates_watcher_loss_newly_registered_watcher_and_handoff_mid
     assert json.loads(p3_second.read_text(encoding="utf-8"))["status"] == "pending"
     archive_calls3 = [c for c in base_fake3.calls if c[1:3] == ["agent", "archive"]]
     assert archive_calls3 == [["paseo", "agent", "archive", id_first, "--json"]]
+
+
+def test_sweep_rechecks_watcher_after_final_target_authority_reads_and_refreshes_requester_inspect(
+    tmp_path: Path,
+) -> None:
+    """R2 P2: Watcher changes during the final target-authority read of the CURRENT request block apply,
+    and the final pre-apply check refreshes the requester inspect snapshot."""
+    watcher_new = "99999999-9999-9999-9999-999999999999"
+
+    # Case A: Watcher registration changes to watcher_new DURING the final target-authority lead inspect
+    #         of a single pending request under `sweep --all --apply` -> old watcher refuses, 0 archives!
+    tmp_a = tmp_path / "case_a"
+    _write_agent_label(tmp_a / "paseo-home", SELF_ID, LEAD_NEW)
+    p_a = _seed_request(tmp_a, SELF_ID, LEAD_NEW, target_kind="lead")
+    fake_a = FakePaseo(
+        agents={
+            SELF_ID: _agent(SELF_ID, status="idle"),
+            LEAD_NEW: _agent(LEAD_NEW, status="running"),
+            WATCHER_ID: _agent(WATCHER_ID, status="running"),
+            watcher_new: _agent(watcher_new, status="running"),
+        },
+        listed=[SELF_ID, LEAD_NEW, WATCHER_ID, watcher_new],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
+    )
+    lead_inspects_a = 0
+
+    def swap_during_final_lead_inspect_a(argv: list[str], **kwargs):
+        nonlocal lead_inspects_a
+        res = fake_a(argv, **kwargs)
+        if argv[:3] == ["paseo", "agent", "inspect"] and argv[3] == LEAD_NEW:
+            lead_inspects_a += 1
+            # 1st lead inspect is initial per-request verification; 2nd is final pre-apply target read!
+            if lead_inspects_a == 2:
+                fake_a.watcher_payload = {"channel": "paseo", "target": watcher_new}
+        return res
+
+    svc_a = _make_service(tmp_a, swap_during_final_lead_inspect_a, env={"PASEO_AGENT_ID": WATCHER_ID})
+    with pytest.raises(ara.ArchiveRequestRefused, match="verified live standing watcher"):
+        svc_a.sweep(apply=True, all_requests=True)
+    assert lead_inspects_a == 2
+    assert json.loads(p_a.read_text(encoding="utf-8"))["status"] == "pending"
+    assert not any(c[1:3] == ["agent", "archive"] for c in fake_a.calls)
+
+    # Case B: Requester SELF_ID is promoted to standing watcher DURING the final target-authority lead
+    #         inspect of its own request -> immediately skipped as standing-watcher, 0 archives!
+    tmp_b = tmp_path / "case_b"
+    _write_agent_label(tmp_b / "paseo-home", SELF_ID, LEAD_NEW)
+    p_b = _seed_request(tmp_b, SELF_ID, LEAD_NEW, target_kind="lead")
+    fake_b = FakePaseo(
+        agents={
+            SELF_ID: _agent(SELF_ID, status="idle"),
+            LEAD_NEW: _agent(LEAD_NEW, status="running"),
+            WATCHER_ID: _agent(WATCHER_ID, status="running"),
+        },
+        listed=[SELF_ID, LEAD_NEW, WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
+    )
+    saw_fresh_self_inspect_b = False
+    promoted_b = False
+    self_inspects_b = 0
+
+    def promote_during_final_lead_inspect_b(argv: list[str], **kwargs):
+        nonlocal saw_fresh_self_inspect_b, promoted_b, self_inspects_b
+        res = fake_b(argv, **kwargs)
+        if argv[:3] == ["paseo", "agent", "inspect"] and argv[3] == SELF_ID:
+            self_inspects_b += 1
+            if self_inspects_b == 2:
+                saw_fresh_self_inspect_b = True
+        elif saw_fresh_self_inspect_b and not promoted_b and argv[:3] == ["paseo", "agent", "inspect"] and argv[3] == LEAD_NEW:
+            promoted_b = True
+            fake_b.watcher_payload = {"channel": "paseo", "target": SELF_ID}
+        return res
+
+    svc_b = _make_service(tmp_b, promote_during_final_lead_inspect_b, env={"PASEO_AGENT_ID": LEAD_NEW})
+    out_b = svc_b.sweep(apply=True, all_requests=False)
+    assert promoted_b is True
+    assert out_b["errors"] == 0
+    assert out_b["results"][0]["action"] == "skip"
+    assert out_b["results"][0]["reason"] == "standing-watcher"
+    assert json.loads(p_b.read_text(encoding="utf-8"))["status"] == "pending"
+    assert not any(c[1:3] == ["agent", "archive"] for c in fake_b.calls)
+
+    # Case C: Requester inspect fallback (`Labels["ade.lead"]`) changes before final pre-apply inspect ->
+    #         fresh requester snapshot catches the drifted owning lead and skips without archiving!
+    tmp_c = tmp_path / "case_c"
+    p_c = _seed_request(tmp_c, SELF_ID, LEAD_NEW, target_kind="lead")
+    self_with_label = {**_agent(SELF_ID, status="idle"), "Labels": {"ade.lead": LEAD_NEW}}
+    fake_c = FakePaseo(
+        agents={
+            SELF_ID: self_with_label,
+            LEAD_NEW: _agent(LEAD_NEW, status="running"),
+        },
+        listed=[SELF_ID, LEAD_NEW],
+    )
+    self_inspects_c = 0
+
+    def drift_requester_label_before_final_inspect(argv: list[str], **kwargs):
+        nonlocal self_inspects_c
+        if argv[:3] == ["paseo", "agent", "inspect"] and argv[3] == SELF_ID:
+            self_inspects_c += 1
+            if self_inspects_c == 2:
+                fake_c.agents[SELF_ID] = {**_agent(SELF_ID, status="idle"), "Labels": {"ade.lead": OTHER_ID}}
+        return fake_c(argv, **kwargs)
+
+    svc_c = _make_service(tmp_c, drift_requester_label_before_final_inspect, env={"PASEO_AGENT_ID": LEAD_NEW})
+    out_c = svc_c.sweep(apply=True, all_requests=False)
+    assert self_inspects_c == 2
+    assert out_c["errors"] == 0
+    assert out_c["results"][0]["action"] == "skip"
+    assert out_c["results"][0]["reason"] == "stale-target-authority"
+    assert json.loads(p_c.read_text(encoding="utf-8"))["status"] == "pending"
+    assert not any(c[1:3] == ["agent", "archive"] for c in fake_c.calls)

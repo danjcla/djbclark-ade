@@ -1067,9 +1067,12 @@ action before ending its turn:
    ~/src/djbclark-ade/bin/ade-request-archive sweep [--apply] [--all] [--state-dir DIR] [--paseo-home DIR] [--json]
    ```
    Observe-only unless `--apply`. Re-reads live watcher registration, protected watcher IDs,
-   and caller liveness/succession per pending request and immediately before each
-   `paseo agent archive` apply (narrows the check-to-archive window to the archive RPC itself,
-   without claiming an atomic cross-daemon transaction lock between `watcher.json` and Paseo).
+   and caller liveness/succession per pending request; immediately before each
+   `paseo agent archive` apply, refreshes the requester inspect snapshot and target-authority
+   proofs first and then rechecks caller authority and watcher registration/protected IDs
+   after those blocking reads finish (minimizing check-to-archive drift, while remaining
+   non-atomic across the final check and the Paseo archive RPC because `watcher.json` and
+   Paseo share no cross-daemon transaction lock).
    Verifies the sweeping caller is a live (`Archived: false`), unreplaced Paseo agent
    (`sweep --all` by a Paseo agent requires the verified live standing watcher, and
    `sweep --all --apply` refuses an unauthenticated shell with no verified watcher identity;
