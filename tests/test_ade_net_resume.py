@@ -1855,7 +1855,7 @@ def test_repo_selector_only_ensures_recorded_dead_owner_in_apply_scan(repo_scann
     monkeypatch.setattr(lead_of, "ensure_repo_lead", lambda repo, **_: calls.append(repo) or {"status": "enrolled"})
     record["Status"] = "error"
     assert scanner.resolve_lead(ensure=True) == record
-    record["Status"] = "closed"
+    record.update(Status="closed", Archived=True)
     assert scanner.resolve_lead() is None
     scanner.apply = False
     assert scanner.resolve_lead(ensure=True) is None
@@ -1957,7 +1957,7 @@ def test_repo_selector_delegates_dead_owner_only_when_authority_is_local(repo_sc
 
 def test_repo_owner_create_rechecks_and_defers_without_missing_alert(repo_scanner, monkeypatch):
     scanner, discovery, record, lead_of = repo_scanner
-    record["Status"] = "closed"
+    record.update(Status="closed", Archived=True)
     calls = []
 
     def discover(*_a, **kw):
@@ -1968,7 +1968,7 @@ def test_repo_owner_create_rechecks_and_defers_without_missing_alert(repo_scanne
     def ensure(*_a, **kw):
         assert callable(kw["list_workspaces"])
         calls.append("ensure")
-        record["Status"] = "idle"
+        record.update(Status="idle", Archived=False)
         return {"status": "opened", "lead": LEAD}
 
     monkeypatch.setattr(lead_of, "resolve_repo_lead", discover)
@@ -2035,3 +2035,32 @@ def test_repo_owner_change_before_network_send_does_not_reserve_or_send(repo_sca
     assert not any(event["action"] == "reserved" for event in events)
     if change == "transfer":
         assert any(event["action"] == "changed" for event in events)
+
+
+def test_repo_selector_keeps_verified_closed_enrolled_owner(repo_scanner, monkeypatch):
+    scanner, _, record, lead_of = repo_scanner
+    scope = Scanner.repo_owner.__globals__
+    record["Status"] = "closed"
+    monkeypatch.setattr(scope["coord"], "message_owner_address",
+                        lambda *_a, **_kw: {"agent": LEAD, "server": "srv_local"})
+    monkeypatch.setattr(lead_of, "ensure_repo_lead", lambda *_a, **_kw: pytest.fail("replace closed owner"))
+    monkeypatch.setattr(scanner, "report_missing_owner", lambda *_: pytest.fail("alert on closed owner"))
+
+    assert scanner.scan() == 0
+    assert scanner.lead == LEAD
+
+
+def test_repo_owner_defers_when_alert_budget_is_exhausted(repo_scanner, monkeypatch, capsys):
+    scanner, _, _, _ = repo_scanner
+    scope = Scanner.repo_owner.__globals__
+
+    def declined_owner(*, ensure=False):
+        assert ensure
+        scanner.deadline = 0
+        return None
+
+    monkeypatch.setattr(scanner, "resolve_lead", declined_owner)
+    monkeypatch.setattr(scope["subprocess"], "run", lambda *_a, **_kw: pytest.fail("alert exceeded deadline"))
+    assert scanner.scan() == 0
+    assert "resume deferred" in capsys.readouterr().err
+    assert not (scanner.state / "events.jsonl").read_text()

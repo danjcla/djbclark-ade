@@ -354,7 +354,7 @@ class Scanner:
                 status = lead_of.lead_state(record)
                 if status == "unknown":
                     raise ScanError("repo owner state unknown")
-        if aid and status in ("live", "error") and record.get("Archived") is False:
+        if aid and status in ("live", "error", "closed") and record.get("Archived") is False:
             lineage = frozenset(succ.lineage(aid, home=home)) | {aid}
             self.pinned, self.lead, self.leads = aid, aid, lineage
             return record
@@ -427,9 +427,12 @@ class Scanner:
         if not self.apply:
             print(text, file=sys.stderr)
             return
+        budget = min(CLI_TIMEOUT, self.deadline - time.monotonic())
+        if budget <= 0:
+            print(text, file=sys.stderr)
+            return
         try:
-            result = subprocess.run(["hermes-ping", text], capture_output=True, check=False,
-                                    timeout=min(CLI_TIMEOUT, self.remaining()))
+            result = subprocess.run(["hermes-ping", text], capture_output=True, check=False, timeout=budget)
         except (OSError, subprocess.TimeoutExpired):
             result = None
         if result is not None and result.returncode == 0:

@@ -192,10 +192,10 @@ PYTHON
 
 If ownership cannot be verified locally, the job defers resumes and sends
 one Hermes alert per outage. When creation is allowed, an apply job can ask
-`ade-lead-of ensure` to recover a recorded local lead confirmed closed,
-archived, or gone, or to open the first lead when no owner or candidate
+`ade-lead-of ensure` to recover a recorded local lead confirmed archived or gone, or to open the first lead when no owner or candidate
 exists and the repo record is absent. Ensure checks these conditions under
-the existing per-repo lock. The job rechecks authority after ensure and
+the existing per-repo lock. A verified closed, unarchived owner remains the
+resume root. The job rechecks authority after ensure and
 defers sends until a later verified scan. An enrolled owner that ensure
 cannot replace, a fleet ownership fence, an unverified candidate, or a watcher
 registration defers recovery. A broken daemon, unreadable authority, or

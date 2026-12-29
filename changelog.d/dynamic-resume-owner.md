@@ -1,3 +1,3 @@
 ### Changed
 
-- Quota resume jobs can resolve their local repository owner independently of supervisor alert routing (#1996)
+- Enabled quota resume jobs to resolve their local repository owner independently of supervisor alert routing (#1996)
