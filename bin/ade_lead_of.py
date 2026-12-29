@@ -1954,6 +1954,7 @@ def _cli_fleet_from_paseo(
     home: Path,
     local_inspect: Callable[[str], dict[str, Any]],
     timeout: int = 5,
+    strict: bool = False,
 ) -> _CliFleet | None:
     """Build a `_CliFleet` from `paseo host ls --json` when paired remote hosts exist, else None."""
     tenv = dict(env)
@@ -1966,15 +1967,23 @@ def _cli_fleet_from_paseo(
             check=False,
             env=tenv,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if strict:
+            raise OSError(f"cannot discover Paseo hosts: {exc}") from exc
         return None
     if proc.returncode != 0:
+        if strict:
+            raise OSError(f"cannot discover Paseo hosts: host ls exited {proc.returncode}")
         return None
     try:
         raw_hosts = json.loads(proc.stdout)
-    except ValueError:
+    except ValueError as exc:
+        if strict:
+            raise OSError("cannot discover Paseo hosts: invalid JSON") from exc
         return None
     if not isinstance(raw_hosts, list):
+        if strict:
+            raise OSError("cannot discover Paseo hosts: expected a list")
         return None
 
     self_host: dict[str, Any] = {}
@@ -2002,9 +2011,13 @@ def _cli_fleet_from_paseo(
 
     hosts: dict[str, dict[str, Any]] = {}
     for row in raw_hosts:
+        if strict and not isinstance(row, dict):
+            raise OSError("cannot discover Paseo hosts: invalid host entry")
         if not isinstance(row, dict) or row.get("enabled") is False:
             continue
         sid = row.get("serverId")
+        if strict and (not isinstance(sid, str) or not SERVER_ID_RE.fullmatch(sid)):
+            raise OSError("cannot discover Paseo hosts: invalid server identity")
         if not isinstance(sid, str) or not SERVER_ID_RE.fullmatch(sid) or sid == local_server:
             continue
         hosts[sid] = row
@@ -3189,10 +3202,28 @@ def verify_lead_for_set(agent_id: str, paseo: str = "paseo", *, home: Path,
                 raise exc
             return data
 
-        cli_fleet = _cli_fleet_from_paseo(paseo, env=tenv, home=home, local_inspect=local_inspect)
+        cli_fleet = _cli_fleet_from_paseo(paseo, env=tenv, home=home, local_inspect=local_inspect, strict=True)
         if cli_fleet is None:
-            # Legacy single-host CLI, or a CLI without host discovery.
-            return local(agent_id)
+            # Discovery succeeded and reported no other enabled hosts.
+            info = local(agent_id)
+            if isinstance(info, dict) and "Id" in info and info["Id"] != agent_id:
+                raise OSError("Paseo returned a different agent identity")
+            return info
+
+        run_json = cli_fleet._run_json
+
+        def checked_run_json(args: list[str], *, target: str | None = None,
+                             timeout: int | None = None) -> tuple[int, Any, str]:
+            rc, result, err = run_json(args, target=target, timeout=timeout)
+            if rc == 0 and (not isinstance(result, dict) or result.get("Id") != agent_id):
+                return -2, None, "Paseo returned a different or missing agent identity"
+            if rc > 0 and "ambiguous" in err.lower():
+                from ade_paseo_fleet import AmbiguousAgentError
+
+                raise AmbiguousAgentError(f"agent {agent_id} is ambiguous in Paseo")
+            return rc, result, err
+
+        cli_fleet._run_json = checked_run_json  # type: ignore[method-assign]
         try:
             info = checked(cli_fleet)
         except (LookupError, OSError) as exc:

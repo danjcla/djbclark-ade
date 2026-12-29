@@ -175,7 +175,8 @@ def test_explicit_offline_set_skips_verification(fleet_env):
     assert w.client_envs == []
 
 
-@pytest.mark.parametrize("scenario", ["remote", "ambiguous", "unreachable", "local-error", "archived"])
+@pytest.mark.parametrize("scenario", ["remote", "single-host", "ambiguous", "unreachable", "local-error", "archived",
+                        "discovery-error", "discovery-timeout", "discovery-invalid", "remote-mismatch", "remote-ambiguous"])
 def test_set_cli_transport_uses_paired_hosts(tmp_path, monkeypatch, capsys, scenario):
     monkeypatch.delenv("ADE_PASEO_URL", raising=False)
     monkeypatch.setenv("ADE_PASEO_TRANSPORT", "cli")
@@ -184,11 +185,19 @@ def test_set_cli_transport_uses_paired_hosts(tmp_path, monkeypatch, capsys, scen
         args = cmd[1:]
         rc, out, err = 0, "", ""
         if args == ["host", "ls", "--json"]:
+            if scenario == "discovery-timeout":
+                raise subprocess.TimeoutExpired(cmd, 5)
+            if scenario == "discovery-error":
+                return subprocess.CompletedProcess(cmd, 1, "", "failed")
+            if scenario == "discovery-invalid":
+                return subprocess.CompletedProcess(cmd, 0, "not-json", "")
+            if scenario == "single-host":
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
             out = json.dumps([{"serverId": "srv_dann", "name": "dann", "targetDescription": "dann", "enabled": True}])
         elif args == ["status", "--json"]:
             out = json.dumps({"serverId": "srv_local"})
         elif args == ["agent", "inspect", A, "--json"]:
-            if scenario == "ambiguous":
+            if scenario in ("ambiguous", "single-host", "discovery-error", "discovery-timeout", "discovery-invalid"):
                 out = json.dumps({"Id": A, "Archived": False})
             elif scenario == "local-error":
                 rc, err = 2, "daemon failed"
@@ -197,6 +206,10 @@ def test_set_cli_transport_uses_paired_hosts(tmp_path, monkeypatch, capsys, scen
         elif args == ["--host", "dann", "agent", "inspect", A, "--json"]:
             if scenario == "unreachable":
                 rc, err = 2, "connection failed"
+            elif scenario == "remote-mismatch":
+                out = json.dumps({"Id": OLD, "Archived": False})
+            elif scenario == "remote-ambiguous":
+                rc, err = 1, "agent id is ambiguous"
             else:
                 out = json.dumps({"Id": A, "Archived": scenario == "archived"})
         else:
@@ -208,7 +221,7 @@ def test_set_cli_transport_uses_paired_hosts(tmp_path, monkeypatch, capsys, scen
     home.mkdir()
     rc = lead_of.main(["--state-dir", str(state), "--repo-leads-dir", str(records),
                        "--paseo-home", str(home), "set", "project", A])
-    if scenario == "remote":
+    if scenario in ("remote", "single-host"):
         assert rc == lead_of.EXIT_OK, capsys.readouterr().err
         assert json.loads((records / "project.json").read_text())["lead"] == A
     else:
