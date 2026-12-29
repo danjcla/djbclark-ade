@@ -2089,3 +2089,55 @@ def test_sweep_rechecks_watcher_after_final_target_authority_reads_and_refreshes
     assert out_d["results"][0]["reason"] == "watcher-state-changed"
     assert json.loads(p_d.read_text(encoding="utf-8"))["status"] == "pending"
     assert not any(c[1:3] == ["agent", "archive"] for c in fake_d.calls)
+
+
+def test_bot_threads_broker_lag_not_misread_as_cycle_and_legacy_explicit_requires_recorded_watcher_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bot threads 5087205395 (broker lag != cycle) and 5087205369 (legacy explicit cannot inherit watcher via unrelated handoff)."""
+    # 1. Broker lag (5087205395): local completed handoff LEAD_OLD -> LEAD_NEW exists, while authoritative
+    #    broker `effective_lead(LEAD_OLD)` still returns LEAD_OLD. Must honor LEAD_OLD (no false cycle error).
+    tmp1 = tmp_path / "broker_lag"
+    _write_agent_label(tmp1 / "paseo-home", SELF_ID, LEAD_OLD)
+    _write_handoff(tmp1 / "self-session", tmp1 / "paseo-home", LEAD_OLD, LEAD_NEW)
+    fake1 = FakePaseo(
+        agents={
+            SELF_ID: _agent(SELF_ID, status="idle"),
+            LEAD_OLD: _agent(LEAD_OLD, status="running"),
+            LEAD_NEW: _agent(LEAD_NEW, status="running"),
+        },
+        listed=[SELF_ID, LEAD_OLD, LEAD_NEW],
+    )
+    svc1 = _make_service(tmp1, fake1, env={"PASEO_AGENT_ID": LEAD_OLD})
+    monkeypatch.setattr(ara.succ, "effective_lead", lambda lead, **kw: LEAD_OLD if lead == LEAD_OLD else lead)
+    assert svc1._completed_chain(LEAD_OLD) == [LEAD_OLD]
+    p_lag = _seed_request(tmp1, SELF_ID, LEAD_OLD, target_kind="lead")
+    out_lag = svc1.sweep(apply=True, all_requests=False)
+    assert out_lag["errors"] == 0
+    assert out_lag["results"][0]["action"] == "archived"
+    assert json.loads(p_lag.read_text(encoding="utf-8"))["status"] == "archived"
+
+    # 2. Legacy explicit target (5087205369): unrelated OTHER_ID handed off to watcher_new, which was later
+    #    registered in watcher.json. Legacy explicit request (no authority_kind) targeting OTHER_ID MUST be
+    #    skipped as unauthorized-target, while watcher-addressed request from a watcher handoff still succeeds.
+    monkeypatch.undo()
+    tmp2 = tmp_path / "legacy_explicit_watcher"
+    watcher_new = "99999999-9999-9999-9999-999999999999"
+    _write_handoff(tmp2 / "self-session", tmp2 / "paseo-home", OTHER_ID, watcher_new)
+    p_legacy = _seed_request(tmp2, SELF_ID, OTHER_ID, target_kind="explicit")
+    fake2 = FakePaseo(
+        agents={
+            SELF_ID: _agent(SELF_ID, status="idle"),
+            OTHER_ID: _agent(OTHER_ID, archived=True),
+            watcher_new: _agent(watcher_new, status="running"),
+        },
+        listed=[SELF_ID, watcher_new],
+        watcher_payload={"channel": "paseo", "target": watcher_new},
+    )
+    svc2 = _make_service(tmp2, fake2, env={"PASEO_AGENT_ID": watcher_new})
+    out_leg = svc2.sweep(apply=True, all_requests=True)
+    assert out_leg["errors"] == 0
+    assert out_leg["results"][0]["action"] == "skip"
+    assert out_leg["results"][0]["reason"] == "unauthorized-target"
+    assert json.loads(p_legacy.read_text(encoding="utf-8"))["status"] == "pending"
+    assert not any(c[1:3] == ["agent", "archive"] for c in fake2.calls)

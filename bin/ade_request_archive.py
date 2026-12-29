@@ -649,7 +649,10 @@ class ArchiveRequestService:
         resolved = self._effective_lead(lead_id)
         if resolved != local_chain[-1]:
             if resolved in local_chain:
-                raise ArchiveRequestRefused(f"cyclic lead succession ledger for {lead_id}")
+                # Authoritative broker role (effective_lead) lags local handoff records:
+                # honor the broker's current holder as the end of the validated prefix rather than
+                # misreading broker lag as a succession cycle (real cycles are caught by succ.chain above).
+                return local_chain[: local_chain.index(resolved) + 1]
             local_chain.append(resolved)
         return local_chain
 
@@ -1230,6 +1233,7 @@ class ArchiveRequestService:
         agent_info: dict[str, Any],
         record: dict[str, Any],
         *,
+        watcher_ids: set[str],
         current_watcher: str | None,
         current_watcher_live: bool,
     ) -> str | None:
@@ -1255,23 +1259,26 @@ class ArchiveRequestService:
             except AgentNotFoundError:
                 target_is_lead = False
 
-        target_is_watcher = (
+        target_is_watcher_successor = (
             current_watcher_live
             and current_watcher is not None
             and current_watcher != agent_id
             and resolved_target == current_watcher
         )
+        # Legacy explicit records (without authority_kind) must target an ID in the recorded watcher
+        # chain rather than an unrelated agent whose handoff later ended at a newly registered watcher.
+        target_in_watcher_chain = target_is_watcher_successor and (target_id in watcher_ids)
 
         if target_kind == "lead" or authority_kind == "lead":
             if not target_is_lead:
                 return "stale-target-authority"
             return None
         if target_kind == "watcher" or authority_kind == "watcher":
-            if not target_is_watcher:
+            if not target_is_watcher_successor:
                 return "stale-target-authority"
             return None
         if target_kind == "explicit":
-            if not (target_is_lead or target_is_watcher):
+            if not (target_is_lead or target_in_watcher_chain):
                 return "unauthorized-target"
             return None
         return "unauthorized-target"
@@ -1469,6 +1476,7 @@ class ArchiveRequestService:
                     agent_id,
                     info,
                     record,
+                    watcher_ids=watcher_ids,
                     current_watcher=current_watcher,
                     current_watcher_live=current_watcher_live,
                 )
@@ -1675,6 +1683,7 @@ class ArchiveRequestService:
                     agent_id,
                     fresh_info,
                     record,
+                    watcher_ids=watcher_ids,
                     current_watcher=current_watcher,
                     current_watcher_live=current_watcher_live,
                 )
