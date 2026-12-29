@@ -18,13 +18,19 @@
 # exits 0, so launchd stays quiet.
 set -uo pipefail
 STATE_DIR="${ADE_SUPERVISOR_STATE_DIR:-${HOME}/.local/state/djbclark-ade/supervisor}"
+# Hold the same open file description from pointer lookup through outbox
+# retirement. Manual and scheduled invocations share this lock on macOS too.
+mkdir -p "$STATE_DIR" || exit 0
+exec 9>>"$STATE_DIR/.scan.lock" || exit 0
+python3 -c 'import fcntl, signal
+signal.alarm(60)
+fcntl.flock(9, fcntl.LOCK_EX)' || exit 0
 LEAD="${ADE_SUPERVISOR_LEAD:-}"
 lead_from_env=1
 if [ -z "$LEAD" ]; then
     lead_from_env=0
     LEAD="$(head -1 "$STATE_DIR/lead" 2>/dev/null || true)"
 fi
-mkdir -p "$STATE_DIR"
 LOG="$STATE_DIR/supervisor.log"
 NOTIFIED="$STATE_DIR/notified"
 UNREAD_COUNTS="$STATE_DIR/unread-counts"

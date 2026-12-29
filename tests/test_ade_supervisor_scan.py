@@ -801,3 +801,35 @@ def test_multibyte_outbox_drains_only_confirmed_batches(tmp_path):
     assert "later" in _messages(sent)[1]
     assert _run(bin_dir, home) == 0
     assert len(_messages(sent)) == 2
+
+
+def test_receipt_serializes_with_second_scan(tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    bin_dir, home, state, sent = _harness(tmp_path, [_agent("first")])
+    ready, release = tmp_path / "ready", tmp_path / "release"
+    (bin_dir / "paseo").rename(bin_dir / "paseo-stub")
+    _script(bin_dir / "paseo", "#!/bin/sh",
+            'if [ "$1" = send ]; then',
+            f'  if [ -e "{ready}" ]; then exit 2; fi',
+            f'  touch "{ready}"',
+            f'  while [ ! -e "{release}" ]; do sleep 0.05; done',
+            'fi', f'exec "{bin_dir}/paseo-stub" "$@"')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(_run, bin_dir, home)
+        try:
+            deadline = time.monotonic() + 20
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert ready.exists()
+            (bin_dir / "feed.json").write_text(json.dumps({"stuck": [_agent("second")]}))
+            second = pool.submit(_run, bin_dir, home)
+            time.sleep(0.25)
+            assert not second.done()
+            assert "second" not in (state / "notified.pending").read_text()
+        finally:
+            release.touch()
+        assert first.result() == second.result() == 0
+    assert "second" in (state / "notified.pending").read_text()
+    assert len(_messages(sent)) == 1

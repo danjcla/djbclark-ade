@@ -108,6 +108,9 @@ server, the live recipient and archive-safe system queue support. A transfer
 or unreadable ownership authority defers delivery. The scan repeats validation
 before sending, retains pending findings on failure and escalates through
 Hermes once per outage until a confirmed delivery. Watcher selection leaves the lead file intact.
+Manual and scheduled scans serialize on `.scan.lock` from pointer lookup
+through receipt handling. If the lock stays busy for 60 seconds, the tick
+exits without touching the queue.
 The private `notified.pending` file retains transient findings. Each tick
 sends at most one batch, reserving room for the header below 65,536 UTF-8 bytes.
 A single finding over 64,000 bytes is shortened with a truncation notice.
