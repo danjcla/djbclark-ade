@@ -27,8 +27,23 @@ below before deciding whether the operator needs a page.
 
 ## Ordinary messages
 
-Use `paseo send --json --no-wait --behavior queue ID --prompt '…'` and keep
-notify-on-finish off for routine peer sends. Queue worker progress, completion
+For ordinary peer-to-lead messages targeting an **enrolled coordination role**,
+use the role-addressed durable ADE send (`bin/ade-send-registered --role <role_id> --msg-id <id> --prompt '…'`
+or `bin/ade-coord peer-message send`) when the role is known, or
+`bin/ade-send-registered <uuid> --prompt '…'` when the recipient UUID is verified
+enrolled (which resolves the role from authenticated enrollment/registry or a
+completed local handoff predecessor and fails closed on broker outage).
+**Durability prerequisites:** retention across hung, archived, missing, or
+replaced leads applies **only** when the destination role is enrolled and the
+publish returns broker acceptance (`status: "broker-accepted"`, `accepted: true`).
+Broker acceptance never implies handling (`handled: true` requires explicit
+acknowledgment under current active role ownership).
+
+Plain native Paseo (`paseo send --json --no-wait --behavior queue ID --prompt '…'`,
+or `bin/ade-send-registered --legacy-paseo` for explicit legacy sends to an
+enrolled UUID) remains the transport for unenrolled peers and intentional
+control operations, keeping the low-level native CLI and its consumers
+compatible. Keep notify-on-finish off for routine peer sends. Queue worker progress, completion
 notices, ACKs, wake-ups and recovery notices. Use the recipient's full ID and
 resolve its current session before sending. Ask for a named ACK on first contact
 and when delivery matters. Follow [orchestration practices](orchestration-practices.md#5a-messages-between-agents-agentsmd-order-10-re-based-2026-11-09)

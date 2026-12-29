@@ -130,10 +130,47 @@ Run `ade-send-registered` from any project. The ADE installer links the command 
 `ade-install apply --id ade-send-registered --yes`. The full checkout path works before
 the link is installed.
 
-Use the full recipient UUID. `ade-send-registered` searches the calling daemon and its
-enabled registered hosts, resolves a verified successor, and queues through
-the local daemon's authenticated host route. A broker-enrolled recipient
-routes to its broker owner. A legacy handoff needs matching retirement and
+For an **enrolled coordination lead**, use the role-addressed durable ADE send
+(`--role ROLE_ID`) when the role is known, or the registered UUID resolver
+(`ade-send-registered <uuid> --prompt ...`) when the recipient UUID is verified
+enrolled, so ordinary peer-to-lead messages go to the durable JetStream inbox
+(`ade.v1.peer_message.*`) independent of whether the lead's Paseo session is live,
+hung, archived, missing, or mid-handoff (`docs/nats-coordination.md`).
+**Durability prerequisites:** JetStream durability applies **only** when the
+destination role is enrolled and the send returns broker acceptance
+(`status: "broker-accepted"`, `accepted: true`, exit 5). Pass an explicit
+caller-owned `--msg-id` for idempotent retries; when omitted, `ade_coord.py`
+persists the generated metadata-only send intent before publish and surfaces
+`role_id`/`message_id` on failure so ambiguous outcomes remain reconcilable.
+Broker acceptance never implies handling (`handled: true` requires explicit ack
+under current active role ownership).
+
+```sh
+# Explicit role-addressed durable send (exit 5 = broker-accepted, handled=false)
+~/src/djbclark-ade/bin/ade-send-registered --role lead_project \
+    --msg-id "$stable_id" --subject "PR ready" --prompt 'Message for the repo lead'
+
+# Sender checks durable handled status (exit 0 = handled, exit 1 = accepted/unhandled or absent)
+~/src/djbclark-ade/bin/ade-send-registered --role lead_project --check-ack "$stable_id"
+
+# Current active role owner explicitly marks the message handled (or uses `bin/ade-coord peer-message pull|ack`)
+~/src/djbclark-ade/bin/ade-send-registered --role lead_project --ack "$stable_id"
+```
+
+When addressed by a positional **recipient UUID** on an enrolled host, `ade-send-registered`
+routes `--prompt`/`--prompt-file` through the durable role inbox whenever authenticated role
+routing resolves from the enrolled config/registry or a completed local handoff predecessor
+(failing closed if the broker is unavailable, rather than silently downgrading to volatile
+Paseo delivery). Plain native Paseo (`paseo send --json --no-wait --behavior queue` or
+`ade-send-registered --legacy-paseo`) remains the transport for **unenrolled peers** and
+**intentional control operations**, keeping the low-level native CLI and its existing
+consumers compatible (along with positional UUIDs for unenrolled peers, legacy `--ack`, and
+legacy `--check-ack --peer-server`).
+
+For unenrolled peers or `--legacy-paseo`, use the full recipient UUID. `ade-send-registered`
+searches the calling daemon and its enabled registered hosts, resolves a verified successor,
+and queues through the local daemon's authenticated host route. A broker-enrolled recipient
+under `--legacy-paseo` routes to its broker owner. A legacy handoff needs matching retirement and
 successor labels. A legacy transfer needs an archived source and exact
 transfer provenance at the destination. A runtime in `closed` state with
 no archive or retirement marker is still addressable.

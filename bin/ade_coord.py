@@ -20,7 +20,10 @@ import time
 import uuid
 
 class CoordinationError(ValueError):
-    pass
+    def __init__(self, *args, role_id=None, message_id=None):
+        super().__init__(*args)
+        self.role_id = role_id
+        self.message_id = message_id
 
 
 class FleetConflict(CoordinationError):
@@ -66,7 +69,7 @@ def runtime_root():
 def _sibling(name):
     import importlib.util
     import sys
-    if name not in {"ade_claims", "ade_coord_resources", "ade_coord_handoff", "ade_coord_wake", "ade_lead_succession"}:
+    if name not in {"ade_claims", "ade_coord_resources", "ade_coord_handoff", "ade_coord_wake", "ade_lead_succession", "ade_paseo_client"}:
         raise CoordinationError("UNSUPPORTED_SIBLING")
     path = Path(__file__).resolve().with_name(name + ".py")
     found = sys.modules.get(name)
@@ -467,6 +470,7 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
         "alias get", "alias bind", "assignment get", "assignment bind", "assignment rounds", "assignment unresolved", "receipt status", "claim get", "claim bind",
         "report publish", "report buffer", "report flush", "report status",
         "inbox list", "inbox read", "inbox dispose", "inbox intake", "inbox pull", "inbox ack",
+        "peer-message send", "peer-message status", "peer-message list", "peer-message list-meta", "peer-message pull", "peer-message ack",
         "outbox status", "outbox reconcile",
         "operation intent", "operation inspect", "operation reconcile",
         "shared-operation intent", "shared-operation inspect", "shared-operation list", "shared-operation reconcile",
@@ -477,7 +481,7 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
     if command not in allowed:
         raise CoordinationError("INVALID_COMMAND")
     offline = {"report buffer", "outbox status", "operation intent", "operation inspect", "operation reconcile"}
-    long_ops = {"artifact upload", "artifact read", "outbox reconcile", "broker provision", "broker provision-fleet", "broker provision-clip", "inbox pull", "inbox ack"}
+    long_ops = {"artifact upload", "artifact read", "outbox reconcile", "broker provision", "broker provision-fleet", "broker provision-clip", "inbox pull", "inbox ack", "peer-message pull", "peer-message ack"}
     def invoke(action, body, network):
         payload_obj = {**body, "generation": cfg["generation"]}
         payload = json.dumps(payload_obj, allow_nan=False).encode()
@@ -1437,3 +1441,275 @@ def inbox_ack(request, *, cfg=None):
     if disposition != "rejected":
         _validate_report_or_fetch_assignment(record["record"]["report"], role_id, cfg)
     return call("inbox ack", {"snapshot": current, "authority": authority(current), "message_id": msg_id, "disposition": disposition}, cfg=cfg)
+
+
+PEER_MESSAGE_SCHEMA = "ade.peer_message.v1"
+PEER_MESSAGE_SCHEMA_VERSION = 1
+MAX_PEER_MESSAGE_BODY_BYTES = 64 * 1024
+MAX_PEER_MESSAGE_SUBJECT_BYTES = 256
+MAX_PEER_RECEIPT_NOTE_BYTES = 512
+PEER_DISPOSITIONS = frozenset({"handled", "rejected"})
+PEER_DELIVERY_CLASSES = frozenset({1, 2, 3})
+_SINGLE_LINE_FORBIDDEN_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
+
+
+def _validate_single_line_text(value, max_bytes, code="INVALID"):
+    if not isinstance(value, str) or not value.strip() or _SINGLE_LINE_FORBIDDEN_RE.search(value):
+        raise CoordinationError(code)
+    try:
+        encoded = value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise CoordinationError(code) from None
+    if len(encoded) > max_bytes:
+        raise CoordinationError(code)
+    return value
+
+
+def resolve_peer_role(identifier, *, cfg=None, state_dir=None, home=None):
+    """Resolve an enrolled destination role ID from a role name, alias, or completed local predecessor.
+
+    Returns None when the host is unenrolled or the identifier is not mapped to an enrolled role.
+    Fails closed on corrupt enrollment config or cyclic local handoff chains.
+    """
+    cfg = config() if cfg is None else cfg
+    if not cfg or not isinstance(identifier, str) or not identifier.strip():
+        return None
+    role = role_for(identifier, cfg=cfg)
+    if role is not None:
+        return role
+    succession = _sibling("ade_lead_succession")
+    if succession.UUID_RE.fullmatch(identifier):
+        try:
+            current_lead = succession.chain(identifier, state_dir, home)[-1]
+        except succession.SuccessionError:
+            raise CoordinationError("INVALID_LEAD_SUCCESSION") from None
+        if current_lead != identifier:
+            return role_for(current_lead, cfg=cfg)
+    return None
+
+
+def _resolve_local_peer_owner_snapshot(request, cfg):
+    if not cfg:
+        raise CoordinationError("ENROLLMENT_REQUIRED")
+    actor = (os.environ.get("PASEO_AGENT_ID") or "").strip()
+    if not actor:
+        raise CoordinationError("CURRENT_OWNER_REQUIRED")
+    _safe_token(actor)
+    role_id = request.get("role_id") or os.environ.get("ADE_COORD_ROLE") or role_for(actor, cfg=cfg)
+    if not role_id:
+        raise CoordinationError("ROLE_ID_REQUIRED")
+    current = snapshot(_safe_token(role_id), cfg=cfg)
+    caller_owner = {**cfg["identity"], "agent": actor}
+    if current["record"]["owner"] != caller_owner:
+        raise CoordinationError("CURRENT_OWNER_REQUIRED")
+    return role_id, current, caller_owner
+
+
+MAX_PEER_SEND_INTENT_BYTES = 1024 * 1024
+
+
+def _record_peer_send_intent(cfg, role_id, message_id, msg_digest):
+    """Persist metadata-only send intent (no body/subject) before publish so ambiguous outcomes are reconcilable."""
+    state_dir = cfg.get("state_dir")
+    if not state_dir:
+        return
+    root = Path(state_dir)
+    try:
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        path = root / "peer-send-intents.jsonl"
+        try:
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return
+            if st.st_size >= MAX_PEER_SEND_INTENT_BYTES:
+                rotated = root / "peer-send-intents.jsonl.1"
+                try:
+                    os.replace(path, rotated)
+                except OSError:
+                    pass
+        except FileNotFoundError:
+            pass
+        entry = json.dumps(
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "role_id": role_id,
+                "message_id": message_id,
+                "digest": msg_digest,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8") + b"\n"
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, entry)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def peer_message_send(request, *, cfg=None):
+    """Publish a typed durable peer-to-lead message independent of destination session liveness."""
+    cfg = cfg or config()
+    if not cfg:
+        raise CoordinationError("ENROLLMENT_REQUIRED")
+    if not isinstance(request, dict):
+        raise CoordinationError("INVALID")
+    role_id = _safe_token(request.get("role_id"))
+    message_id = _safe_token(request.get("message_id") or str(uuid.uuid4()))
+    body = request.get("body")
+    if not isinstance(body, str) or not body.strip() or "\x00" in body:
+        raise CoordinationError("INVALID")
+    try:
+        body_bytes = body.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise CoordinationError("INVALID") from None
+    if len(body_bytes) > MAX_PEER_MESSAGE_BODY_BYTES:
+        raise CoordinationError("INVALID")
+    delivery_class = 2 if request.get("delivery_class") is None else request.get("delivery_class")
+    if type(delivery_class) is not int or delivery_class not in PEER_DELIVERY_CLASSES:
+        raise CoordinationError("INVALID")
+
+    env_actor = (os.environ.get("PASEO_AGENT_ID") or "").strip()
+    if not env_actor:
+        raise CoordinationError("SENDER_AGENT_REQUIRED")
+    env_actor = _safe_token(env_actor)
+    raw_sender = request.get("sender")
+    if raw_sender is None:
+        s_agent = env_actor
+        sender = {
+            "agent": s_agent,
+            "host": _safe_token(cfg["identity"]["host"]),
+            "server": _safe_token(cfg["identity"]["server"]),
+        }
+        sender_role = role_for(s_agent, cfg=cfg)
+        if sender_role is not None:
+            sender["role_id"] = sender_role
+    elif isinstance(raw_sender, dict):
+        if not set(raw_sender).issubset({"agent", "host", "server", "role_id"}):
+            raise CoordinationError("INVALID")
+        s_agent = _safe_token(raw_sender.get("agent") or env_actor)
+        if s_agent != env_actor:
+            raise CoordinationError("SENDER_MISMATCH")
+        s_host = _safe_token(raw_sender.get("host") or cfg["identity"]["host"])
+        s_server = _safe_token(raw_sender.get("server") or cfg["identity"]["server"])
+        if s_host != cfg["identity"]["host"] or s_server != cfg["identity"]["server"]:
+            raise CoordinationError("SENDER_IDENTITY_MISMATCH")
+        sender = {"agent": s_agent, "host": s_host, "server": s_server}
+        if raw_sender.get("role_id") is not None:
+            s_role = _safe_token(raw_sender["role_id"])
+            if role_for(s_agent, cfg=cfg) != s_role:
+                raise CoordinationError("SENDER_ROLE_MISMATCH")
+            sender["role_id"] = s_role
+    else:
+        raise CoordinationError("INVALID")
+
+    message = {
+        "schema": PEER_MESSAGE_SCHEMA,
+        "schema_version": PEER_MESSAGE_SCHEMA_VERSION,
+        "kind": "peer_message",
+        "role_id": role_id,
+        "message_id": message_id,
+        "sender": sender,
+        "body": body,
+        "delivery_class": delivery_class,
+    }
+    if request.get("subject") is not None:
+        message["subject"] = _validate_single_line_text(request["subject"], MAX_PEER_MESSAGE_SUBJECT_BYTES)
+    if request.get("reply_to") is not None:
+        raw_reply = request["reply_to"]
+        if not isinstance(raw_reply, dict) or not set(raw_reply).issubset({"role_id", "agent", "server"}):
+            raise CoordinationError("INVALID")
+        reply_to = {
+            k: _safe_token(raw_reply[k])
+            for k in ("role_id", "agent", "server")
+            if raw_reply.get(k) is not None
+        }
+        if not reply_to:
+            raise CoordinationError("INVALID")
+        message["reply_to"] = reply_to
+
+    msg_digest = hashlib.sha256(
+        json.dumps(message, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    # Persist metadata-only send intent BEFORE publish so any ambiguous outcome exposes a reconcilable ID.
+    _record_peer_send_intent(cfg, role_id, message_id, msg_digest)
+    try:
+        res = call("peer-message send", {"message": message}, cfg=cfg)
+    except CoordinationError as exc:
+        raise CoordinationError(str(exc), role_id=role_id, message_id=message_id) from None
+    return {
+        "status": res.get("status", "broker-accepted"),
+        "accepted": bool(res.get("accepted", True)),
+        "handled": bool(res.get("handled", False)),
+        "duplicate": bool(res.get("duplicate", False)),
+        "role_id": res["role_id"],
+        "message_id": res["message_id"],
+        "revision": res["revision"],
+        "digest": res["digest"],
+    }
+
+
+def peer_message_status(request, *, cfg=None):
+    """Query durable peer-message acceptance vs handled status (metadata only, no payload)."""
+    cfg = cfg or config()
+    if not cfg:
+        raise CoordinationError("ENROLLMENT_REQUIRED")
+    if not isinstance(request, dict):
+        raise CoordinationError("INVALID")
+    role_id = _safe_token(request.get("role_id"))
+    message_id = _safe_token(request.get("message_id"))
+    return call("peer-message status", {"role_id": role_id, "message_id": message_id}, cfg=cfg)
+
+
+def peer_message_pull(request, *, cfg=None):
+    """Pull bounded retained unhandled peer messages under verified current local role ownership."""
+    cfg = cfg or config()
+    if not isinstance(request, dict):
+        raise CoordinationError("INVALID")
+    limit = request.get("limit")
+    if limit is not None and (type(limit) is not int or limit <= 0 or limit > 100):
+        raise CoordinationError("INVALID")
+    max_bytes = request.get("max_bytes")
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0 or max_bytes > 4 * 1024 * 1024):
+        raise CoordinationError("INVALID")
+    after_seq = request.get("after_seq")
+    if after_seq is not None and (type(after_seq) is not int or after_seq < 0):
+        raise CoordinationError("INVALID")
+    _, current, caller_owner = _resolve_local_peer_owner_snapshot(request, cfg)
+    auth = authority(current)
+    payload = {
+        "snapshot": current,
+        "authority": auth,
+        "caller_owner": caller_owner,
+        "limit": limit,
+        "dry_run": bool(request.get("dry_run")),
+    }
+    if max_bytes is not None:
+        payload["max_bytes"] = max_bytes
+    if after_seq is not None:
+        payload["after_seq"] = after_seq
+    return call("peer-message pull", payload, cfg=cfg)
+
+
+def peer_message_ack(request, *, cfg=None):
+    """Explicitly mark a peer message handled (or rejected) under verified current local ownership."""
+    cfg = cfg or config()
+    if not isinstance(request, dict):
+        raise CoordinationError("INVALID")
+    _, current, caller_owner = _resolve_local_peer_owner_snapshot(request, cfg)
+    msg_id = _safe_token(request.get("message_id"))
+    disposition = "handled" if request.get("disposition") is None else request.get("disposition")
+    if not isinstance(disposition, str) or disposition not in PEER_DISPOSITIONS:
+        raise CoordinationError("INVALID")
+    payload = {
+        "snapshot": current,
+        "authority": authority(current),
+        "caller_owner": caller_owner,
+        "message_id": msg_id,
+        "disposition": disposition,
+    }
+    if request.get("note") is not None:
+        payload["note"] = _validate_single_line_text(request["note"], MAX_PEER_RECEIPT_NOTE_BYTES)
+    return call("peer-message ack", payload, cfg=cfg)

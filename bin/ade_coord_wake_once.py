@@ -149,6 +149,7 @@ def _validate_env() -> None:
         ("ADE_COORD_ENROLLMENT_MARKER", "INVALID_MARKER_PATH"),
         ("ADE_COORD_BUNDLE_ROOT", "INVALID_BUNDLE_PATH"),
         ("ADE_COORD_METRICS", "INVALID_METRICS_PATH"),
+        ("PASEO_HOME", "INVALID_ENV"),
     ):
         val = os.environ.get(key)
         if val:

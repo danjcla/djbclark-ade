@@ -245,8 +245,16 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
    one stash stack, so a pop can apply another writer's WIP (2026-11-12: two workers swapped uncommitted edits); set work
    aside with `git diff > PATCH` and `git checkout -- PATHS`, or a WIP commit on your own branch.
 
-10. **Queue ordinary peer messages explicitly and verify receipt.** Use
-   `paseo send --json --no-wait --behavior queue` and ask for `Please reply: ack <your id>` on first contact
+10. **Queue ordinary peer messages explicitly and verify receipt.** For an **enrolled coordination lead**,
+   use the role-addressed durable ADE send (`bin/ade-send-registered --role <role_id> --msg-id <id> --prompt ...`,
+   or `bin/ade-coord peer-message send`) when the role is known, or `bin/ade-send-registered <uuid> --prompt ...`
+   when the recipient UUID is verified enrolled (fails closed if the broker is unavailable). **Durability
+   prerequisites:** JetStream retention across hung, archived, missing, or replaced leads applies only when
+   the destination role is enrolled and the send returns broker acceptance (`status: "broker-accepted"`,
+   `accepted: true`); broker acceptance never implies handling (`handled: true` requires explicit owner ack).
+   Plain native Paseo (`paseo send --json --no-wait --behavior queue`, or `bin/ade-send-registered --legacy-paseo`)
+   remains the transport for unenrolled peers and intentional control operations, keeping the low-level native
+   CLI and its consumers compatible. For native Paseo sends, ask for `Please reply: ack <your id>` on first contact
    and whenever delivery matters. Read the structured receipt. `queued` records admission. A peer's named
    ack proves delivery. For sourceless notices, `sent` or `completed` confirms delivery at the transport.
    Answer a peer in its own inbox. Record the original message and ACK deadline. On expiry, reconcile receipts

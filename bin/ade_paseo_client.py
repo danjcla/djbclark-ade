@@ -1231,6 +1231,7 @@ class WsClient:
         expected_type: Optional[str] = None,
         timeout: Optional[float] = None,
         collect_updates_type: Optional[str] = None,
+        raise_on_error: bool = True,
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """Send one correlated session request and wait for its matching response."""
         self.connect()
@@ -1259,7 +1260,7 @@ class WsClient:
                 updates.append(payload)
                 continue
             if expected_type is None or itype == expected_type:
-                if payload.get("error"):
+                if raise_on_error and payload.get("error"):
                     err = str(payload.get("error"))
                     if _is_not_found_text(err):
                         raise AgentNotFoundError(err)

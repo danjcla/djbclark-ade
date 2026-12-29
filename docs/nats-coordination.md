@@ -312,6 +312,128 @@ New `bin/ade-coord` commands for dynamic enrollment and lead inbox handling:
 - `alias get` / `alias bind`: queries or binds an agent-to-role alias on an active role.
 - `inbox pull` and `inbox ack`: validates per-message worker assignment before issuing `ADE-inbox-recorded`, skips/quarantines unassigned messages and poison reports with unsafe or non-string `payload.sender` values (redacting unsafe senders to `null` in `quarantined[].sender`; quarantined reports remain disposable with `inbox ack` `disposition: "rejected"`), and records `processed` receipts on ack.
 
+## Durable peer-to-lead messages (`peer-message`)
+
+Ordinary peer-to-lead messages use dedicated JetStream subjects inside `ADE_COORD_V1`
+(`ade.v1.peer_message.<role_id>.<message_id>` and `ade.v1.peer_receipt.<role_id>.<message_id>.<stage>`)
+implemented in `lib/ade-coord/peer-message.js`, completely separate from worker completion
+reports (`ade.v1.report.*`). Acceptance is independent of destination Paseo session liveness:
+an enrolled role in `active`, non-voluntary `draining`, `quiescent`, or `checkpointed` state
+accepts peer messages even when the lead session is hung, archived, missing, or mid-handoff.
+Absent roles fail closed (`ROLE_NOT_ENROLLED`), retired or voluntarily draining roles fail
+closed (`STALE`), and broker outages fail closed without false acceptance.
+
+- **Typed contract (`ade.peer_message.v1`, `schema_version: 1`, `kind: "peer_message"`):**
+  carries `role_id`, stable dedup `message_id`, local-identity-bound `sender` (`agent`, `host`,
+  `server`, optional verified `role_id`), bounded UTF-8 `body` (max 64 KiB, no NUL/surrogates),
+  `delivery_class` in `{1, 2, 3}` (Class 0 steer is refused), optional single-line `subject`
+  (max 256 bytes), and optional `reply_to`. No payload text is written to audit logs or error
+  messages.
+- **Deduplication, immutability, and pre-publish intent:** `peer-message send` uses an atomic
+  guard-batch (`Nats-Expected-Last-Subject-Sequence: 0` and `Nats-Msg-Id`) plus canonical SHA256
+  digest reconciliation. Repeating the same `(role_id, message_id)` with identical content
+  returns `broker-accepted` with `duplicate: true` and the original revision; conflicting
+  content under the same ID fails closed with `IMMUTABLE`. Callers should supply an explicit
+  stable `message_id` (`--msg-id`); when omitted, `bin/ade_coord.py` persists a metadata-only
+  send intent (`peer-send-intents.jsonl`, mode `0600`, no body/subject) before publish and
+  attaches `role_id`/`message_id` to any publish error so ambiguous outcomes remain reconcilable.
+  Role enrollment and broker acceptance (`status: "broker-accepted"`, `accepted: true`) are
+  prerequisites for any durability claim; unenrolled peers and intentional control operations
+  continue to use plain native Paseo.
+- **Shared-UID dispatcher boundary (`lib/ade-coord/registry.js`):** Unix socket permissions on
+  `coord.sock` authenticate the local host/UID (not per-agent UUIDs; see `docs/peer-trust.md`).
+  The common dispatcher (`executeOnlineCommand`, shared by `CoordDaemon` and `cli.js`) enforces
+  local `identity.host` and `identity.server` from its own validated configuration on all peer
+  commands (`SENDER_IDENTITY_MISMATCH` on `peer-message send`, `CURRENT_OWNER_REQUIRED` on
+  `list`/`list-meta`/`pull`/`ack`), requires an explicit matching `caller_owner` (`{host, server,
+  agent}`) on all body-returning and receipt-writing commands (`peer-message list`,
+  `peer-message pull`, and `peer-message ack`, mirroring voluntary retirement) while keeping
+  metadata-only `peer-message list-meta` host-scoped for the wake daemon, and preserves atomic
+  role-revision CAS checks against concurrent handoff.
+- **Stream capacity headroom reservation (`lib/ade-coord/peer-message.js`):** Because
+  `ADE_COORD_V1` is append-only (`discard: "new"`, `deny_delete: true`, `deny_purge: true`),
+  new `peer-message send` admissions reserve at least 25% of stream capacity (and at least 6
+  records / 8 KiB) for role transitions and worker reports **plus** 2 records / 2 KiB per
+  currently-pending peer message so every accepted peer message can commit its terminal
+  `handled` receipt (`STREAM_CAPACITY_RESERVED`; duplicate reconciliation of an already-accepted
+  ID still succeeds). The admitted stream usage snapshot's `state.last_seq` is bound atomically
+  to the guard-batch via `Nats-Expected-Last-Sequence` alongside the role subject revision CAS,
+  serializing shared-stream headroom even across concurrent sends to different roles (retrying
+  on `10071` and re-checking headroom so two concurrent publishers cannot spend the same last
+  slot). Non-terminal `ADE-inbox-recorded` pull receipts likewise bind `Nats-Expected-Last-Sequence`
+  and preserve per-pending `handled` receipt headroom plus at least 2 records / 4 KiB.
+  **Residual pressure from non-peer writers:** non-peer writers (`role` transitions, worker
+  reports/receipts, assignments, aliases, claims, shared operations) intentionally remain free
+  to write into the shared stream reserve that peer admission protects, so heavy non-peer writes
+  after peer admission still consume from the same shared append-only stream; long-term stream
+  capacity still relies on operator generation rotation when `doctor check` warns at >=70%.
+- **Accepted vs handled, bounded cursor-paged pull, and handoff survival:** `peer-message send`
+  returns `accepted: true, handled: false`. `peer-message pull` requires verified current active
+  local role ownership (`PASEO_AGENT_ID` + local `identity` + `caller_owner` + fresh broker
+  snapshot), scans pending sequences headers-only via `listPendingMeta` with explicit cursor
+  paging (`after_seq` -> `opt_start_seq`, returning `next_cursor`) and bounded scan work
+  (`max_scan` capped at 2048 header frames per call in 256-message fetches, stopping immediately
+  at `limit` and computing O(1) `highwater` via `last_by_subj` when truncated), bounds each
+  page by count (default 20, max 100) and cumulative response bytes (4 MiB, returning
+  `total_pending`, `has_more`, and `next_cursor` where `has_more` / `truncated` strictly reflect
+  whether unhandled items remain in the suffix past `after_seq`, including returning `has_more: false`
+  on final and empty pages while earlier pages remain unacknowledged), commits `ADE-inbox-recorded` only for the
+  returned page (unless `dry_run: true`), and leaves every message retained until explicit
+  `peer-message ack` commits `ade.v1.peer_receipt.<role_id>.<message_id>.handled`
+  (`disposition`: `"handled"` or `"rejected"`, optional bounded `note`) under an atomic
+  role-revision guard-batch. Unhandled peer messages survive handoff, block premature
+  voluntary/non-abandoning retirement (`UNPROCESSED_INBOX_BLOCKS_RETIRE`, guarded by a
+  pre-scan stream `lastSequence` fence on all non-abandoning retirements so a peer message
+  accepted during a drain cannot race past an empty-inbox observation), and can be queried
+  metadata-only by senders via `peer-message status` (never echoing message body).
+- **Opt-in wake and delayed recovery (`CoordDaemon` + `bin/ade_coord_wake.py`):**
+  `CoordDaemon` tails `ade.v1.peer_message.>` alongside `ade.v1.report.>` and `ade.v1.role.>`
+  and checks pending typed peer messages via `hasPending` (subject-map-only, zero consumer scans
+  and zero body reads) for any local role with `wake: true` (including roles with `controller: false`
+  and after handoff/owner transfer). `bin/ade_coord_wake.py` queries `peer-message list-meta`
+  (default limit 64, headers-only cursor-paged scan), keeps worker-report wakes viable if the
+  peer metadata query fails (marking `peer_query_degraded: true` or `deferred-peer-query` so the
+  daemon retries), tracks worker-report and peer high-water marks per `(role, generation, epoch,
+  owner)`, marks conclusively pre-send same-owner revision-only changes as `REARMED_NOT_APPLIED`
+  so retries do not self-coalesce, skips busy, archived, permission-blocked, missing, or
+  unavailable sessions without burning a wake row (keeping pending peer messages replayable on
+  delayed recovery or owner transfer via `deferredRetryRoles` and `deferredBusyRoles`), never
+  copies peer message bodies or subjects into wake prompts or shared-operation intents, and
+  guides the lead to run `bin/ade-coord peer-message pull` and explicit `bin/ade-coord
+  peer-message ack` under current active owner authority. For peer-message wakes over local Paseo
+  WebSocket `send_agent_message_request` (`activeTurnBehavior: "queue"`, no `sourceAgentId`),
+  **only the admitted Fork 15+ system-origin route is permitted** (never falling back to
+  Stop-holdable Fork 13 human queues, honoring the operator no-up-arrow rule):
+  - **Admitted Fork 15+ (`system-origin`):** requires (a) no selector override (`ADE_PASEO_URL`,
+    `PASEO_HOST`, and `ADE_SEND_ORIGIN_OFF` must all be unset, matching PRs #1989/#1991),
+    (b) local server identity attested against `PASEO_HOME/server-id` matching
+    `server_info.serverId == record.owner.server`, (c) physical host admission in
+    `[messaging].system_origin_hosts` (`bin/ade_send_origin.py`), and (d) the same local daemon
+    advertising both `features.systemMessageOrigin === true` and
+    `features.nonAgentMessageQueueArchiveGuard === true`. Sends `sourceOrigin: "ade:coord-wake"`
+    and **omits `unarchive`** (Fork 15 rejects combining `unarchive` with an origin, and a system
+    origin implies both no unarchive and no Stop hold).
+  - **Unavailable / unadmitted host or pre-Fork-15 daemon:** peer-only wakes refuse with
+    `refused-system-origin-unsupported` without writing wake state, retaining accepted peer
+    messages in JetStream (`deferredRetryRoles`) for later safe wake or manual
+    `bin/ade-coord peer-message pull`. In a **mixed backlog** (pending worker reports + pending
+    peer messages), existing worker-report-only CLI wakes are preserved (`peer_wake_deferred: true`),
+    recording only the worker-report high-water mark so deferred peer messages remain eligible
+    once safe system-origin wakes become available.
+  Concurrent archive/not-found refusals (`accepted: false` with archived/not-found error)
+  reconcile `NOT_APPLIED` / `REARMED_NOT_APPLIED` and return `refused-target`; ambiguous
+  `accepted: false` errors fail closed as `unknown-no-retry`. Report-only wakes keep their
+  existing CLI path untouched. Neither broker acceptance, wake admission, nor a stale owner
+  `ADE-inbox-recorded` receipt counts as handling.
+
+```bash
+printf '%s\n' '{"role_id":"lead_ops","message_id":"msg-1","body":"Ready for review","subject":"PR #42"}' \
+  | bin/ade-coord peer-message send
+printf '%s\n' '{"role_id":"lead_ops","message_id":"msg-1"}' | bin/ade-coord peer-message status
+bin/ade-coord peer-message pull
+printf '%s\n' '{"message_id":"msg-1","disposition":"handled"}' | bin/ade-coord peer-message ack
+```
+
 ## Read-only configured agent relationships
 
 `bin/ade-coord agent relationships` accepts `{"agent_id":"worker_agent"}`
