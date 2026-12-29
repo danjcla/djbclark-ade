@@ -1242,3 +1242,29 @@ upstream = "https://github.com/getpaseo/paseo/discussions/14113"
 trial_required = false
 order = 159
 notes = "2026-12-19/25 Fork 16. Fork PR https://github.com/frdminc/paseo/pull/48 @ 68724cfc2a14c15f58836254668fca2a8db72817, squash-merged to frdminc/paseo:main as de58e0f0dcdaff9266a256c5c32c4346cc8d2ac9 (app-tests, typecheck, quality, and 7/8 Playwright shards including composer-queue passed; only unrelated workspace-archive-undo flake in shard 7/8 before frdminc/paseo Actions blocked retries). Tracks upstream discussion https://github.com/getpaseo/paseo/discussions/14113 (#13894 is a separate closed client sync/relay issue); no upstream PR yet."
+
+[[pick]]
+id = "paseo-cmdk-sidebar-reveal"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 55
+expected_head = "1c28c566ec0a33ae4bedae9a5e27e445cedbd66a"
+intent = "scroll to and highlight the target workspace row in the visible non-compact desktop sidebar when jumping from Cmd+K without opening a hidden sidebar or leaving focus mode"
+target = "desktop-build-15"
+status = "carried"
+trial_required = false
+order = 160
+notes = "2026-12-28 Fork 15. Fork PR https://github.com/frdminc/paseo/pull/55 @ 1c28c566ec0a33ae4bedae9a5e27e445cedbd66a, squash-merged to frdminc/paseo:main as 4da9b74b50210e344ddd827d89f74e8703a26802 (10/10 unit tests, format, lint, typecheck, Gitleaks 0 leaks; no upstream PR yet)."
+
+[[pick]]
+id = "paseo-cross-tab-full-text-search"
+component = "paseo"
+repo = "frdminc/paseo"
+pr = 49
+expected_head = "8cd3877b442c84b4ae314323f43d0f954db31d12"
+intent = "search open agent chat timelines across the current workspace or all open tabs via daemon agent.timeline.search RPC (Cmd/Ctrl+Alt+F, Cmd+K, or Cmd+F scope bar), gated on server_info.features.crossTabTimelineSearch, with exact-match navigation and sidebar reveal"
+target = "desktop-build-15"
+status = "carried"
+trial_required = false
+order = 161
+notes = "2026-12-29 Fork 15. Fork PR https://github.com/frdminc/paseo/pull/49 @ 8cd3877b442c84b4ae314323f43d0f954db31d12, squash-merged to frdminc/paseo:main as d16f9fc8627115ae7fbd5de29aaa669499b796d5 (independent cross-vendor Codex adversary 6b87e443 Round 4 APPROVE 0H/0M/0L; protocol 73/73, server 204/204, app 207/207, Playwright E2E 13/13, format/lint/typecheck clean; no upstream PR yet)."
