@@ -353,11 +353,16 @@ closed (`STALE`), and broker outages fail closed without false acceptance.
   sequence high-water mark per `(role, generation, epoch, owner)`, skips busy, archived,
   permission-blocked, missing, or unavailable sessions without burning a wake row (keeping
   pending peer messages replayable on delayed recovery or owner transfer via `deferredRetryRoles`
-  and `deferredBusyRoles`), never copies peer message bodies or subjects into wake prompts or
-  shared-operation intents, and guides the lead to run `bin/ade-coord peer-message pull` and
-  explicit `bin/ade-coord peer-message ack` under current active owner authority. Neither
-  broker acceptance, wake admission, nor a stale owner `ADE-inbox-recorded` receipt counts as
-  handling.
+  and `deferredBusyRoles`), uses local Paseo WebSocket `send_agent_message_request` with
+  `activeTurnBehavior: "queue"` and `unarchive: false` gated on Fork 13+
+  `features.nonAgentMessageQueueArchiveGuard === true` for peer-message wakes (refusing with
+  `refused-archive-guard-unsupported` and keeping accepted peer messages pending when a
+  non-resurrecting wake cannot be guaranteed, and reconciling `NOT_APPLIED` if the target is
+  archived concurrently; report-only wakes keep their existing CLI path), never copies peer
+  message bodies or subjects into wake prompts or shared-operation intents, and guides the lead
+  to run `bin/ade-coord peer-message pull` and explicit `bin/ade-coord peer-message ack` under
+  current active owner authority. Neither broker acceptance, wake admission, nor a stale owner
+  `ADE-inbox-recorded` receipt counts as handling.
 
 ```bash
 printf '%s\n' '{"role_id":"lead_ops","message_id":"msg-1","body":"Ready for review","subject":"PR #42"}' \

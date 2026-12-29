@@ -158,6 +158,11 @@ def _validate_env() -> None:
         _validate_bounded_str(
             paseo_bin, max_len=MAX_PATH_LEN, code="INVALID_PASEO_BIN", require_abs=False
         )
+    paseo_url = os.environ.get("ADE_PASEO_URL")
+    if paseo_url:
+        _validate_bounded_str(
+            paseo_url, max_len=MAX_PATH_LEN, code="INVALID_PASEO_URL", require_abs=False
+        )
     agent_id = os.environ.get("PASEO_AGENT_ID")
     if agent_id:
         _validate_bounded_str(

@@ -66,7 +66,7 @@ def runtime_root():
 def _sibling(name):
     import importlib.util
     import sys
-    if name not in {"ade_claims", "ade_coord_resources", "ade_coord_handoff", "ade_coord_wake", "ade_lead_succession"}:
+    if name not in {"ade_claims", "ade_coord_resources", "ade_coord_handoff", "ade_coord_wake", "ade_lead_succession", "ade_paseo_client"}:
         raise CoordinationError("UNSUPPORTED_SIBLING")
     path = Path(__file__).resolve().with_name(name + ".py")
     found = sys.modules.get(name)
