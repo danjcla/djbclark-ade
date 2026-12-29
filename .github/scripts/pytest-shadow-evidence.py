@@ -303,10 +303,10 @@ def parse_json_bytes(data):
     return parsed
 
 
-def _read_bounded_fd(fd):
+def _read_bounded_fd(fd, *, max_bytes=MAX_INPUT):
     buf = bytearray()
-    while len(buf) <= MAX_INPUT:
-        to_read = min(65536, (MAX_INPUT + 1) - len(buf))
+    while len(buf) <= max_bytes:
+        to_read = min(65536, (max_bytes + 1) - len(buf))
         try:
             chunk = os.read(fd, to_read)
         except OSError as exc:
@@ -316,24 +316,38 @@ def _read_bounded_fd(fd):
         if not chunk:
             break
         buf.extend(chunk)
-    require(len(buf) <= MAX_INPUT, "oversized-input")
+    require(len(buf) <= max_bytes, "oversized-input")
     return bytes(buf)
 
 
-def read_input(path):
+def read_input(path, *, max_bytes=MAX_INPUT, nofollow_parent=False):
     target = validate_path(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(target, flags)
+    require(type(max_bytes) is int and 0 < max_bytes <= MAX_INPUT, "invalid-input-limit")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec
+    parent_fd = None
+    fd = None
     try:
+        if nofollow_parent:
+            parent_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec)
+            fd = os.open(target.name, flags, dir_fd=parent_fd)
+        else:
+            fd = os.open(target, flags)
         st = os.fstat(fd)
         require(stat.S_ISREG(st.st_mode), "unreadable-input")
         require(st.st_nlink == 1, "unreadable-input")
-        require(st.st_size <= MAX_INPUT, "oversized-input")
-        data = _read_bounded_fd(fd)
+        require(st.st_size <= max_bytes, "oversized-input")
+        data = _read_bounded_fd(fd, max_bytes=max_bytes)
         st_after = os.fstat(fd)
         require(stat.S_ISREG(st_after.st_mode) and st_after.st_nlink == 1, "unreadable-input")
     finally:
-        os.close(fd)
+        try:
+            if fd is not None:
+                os.close(fd)
+        finally:
+            if parent_fd is not None:
+                os.close(parent_fd)
     return parse_json_bytes(data)
 
 
