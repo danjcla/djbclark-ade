@@ -307,6 +307,18 @@ class PeerMessageAdapterTests(unittest.TestCase):
                             "sender": {"agent": SENDER, "host": "evil_host", "server": "srv_local"},
                         })
 
+                # Missing PASEO_AGENT_ID fails closed even when explicit sender.agent is supplied.
+                with patch.dict(os.environ, {**base_env, "PASEO_AGENT_ID": ""}, clear=False):
+                    with self.assertRaisesRegex(coord.CoordinationError, "SENDER_AGENT_REQUIRED"):
+                        coord.peer_message_send({
+                            "role_id": "lead_proj",
+                            "message_id": "msg-no-env-actor",
+                            "body": "Missing PASEO_AGENT_ID",
+                            "sender": {"agent": SENDER, "host": "h1", "server": "srv_local"},
+                        })
+
+                with patch.dict(os.environ, {**base_env, "PASEO_AGENT_ID": SENDER}, clear=False):
+
                     # Class 0 refused on NATS peer messages.
                     with self.assertRaisesRegex(coord.CoordinationError, "INVALID"):
                         coord.peer_message_send({
@@ -677,6 +689,7 @@ class DisposableBrokerJsConformanceTests(unittest.TestCase):
 
     def test_end_to_end_cli_to_coord_daemon_and_disposable_nats_broker(self):
         import re
+        import select
         import shutil
         import time
 
@@ -702,24 +715,33 @@ class DisposableBrokerJsConformanceTests(unittest.TestCase):
                 [nats_bin, "-c", str(nats_conf)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                text=True,
             )
             daemon_proc = None
             try:
                 nats_url = None
                 deadline = time.monotonic() + 10.0
-                log_lines = []
+                buf = ""
+                log_chunks = []
                 assert nats_proc.stderr is not None
-                while time.monotonic() < deadline:
-                    line = nats_proc.stderr.readline()
-                    if not line:
+                stderr_fd = nats_proc.stderr.fileno()
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         break
-                    log_lines.append(line)
-                    m = re.search(r"Listening for client connections on (127\.0\.0\.1:\d+)", line)
+                    ready, _, _ = select.select([stderr_fd], [], [], remaining)
+                    if not ready:
+                        break
+                    chunk = os.read(stderr_fd, 4096)
+                    if not chunk:
+                        break
+                    text = chunk.decode("utf-8", errors="replace")
+                    log_chunks.append(text)
+                    buf += text
+                    m = re.search(r"Listening for client connections on (127\.0\.0\.1:\d+)", buf)
                     if m:
                         nats_url = "nats://" + m.group(1)
                         break
-                self.assertIsNotNone(nats_url, f"nats-server failed to start: {''.join(log_lines)}")
+                self.assertIsNotNone(nats_url, f"nats-server failed to start: {''.join(log_chunks)}")
 
                 # Provision ADE_COORD_V1 + ADE_ARTIFACTS_V1 on the disposable broker.
                 prov_env = {**node_env, "ADE_NATS_URL": nats_url, "ADE_NATS_TOKEN": "disposable-token"}

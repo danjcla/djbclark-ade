@@ -1572,11 +1572,12 @@ def peer_message_send(request, *, cfg=None):
         raise CoordinationError("INVALID")
 
     env_actor = (os.environ.get("PASEO_AGENT_ID") or "").strip()
+    if not env_actor:
+        raise CoordinationError("SENDER_AGENT_REQUIRED")
+    env_actor = _safe_token(env_actor)
     raw_sender = request.get("sender")
     if raw_sender is None:
-        if not env_actor:
-            raise CoordinationError("SENDER_AGENT_REQUIRED")
-        s_agent = _safe_token(env_actor)
+        s_agent = env_actor
         sender = {
             "agent": s_agent,
             "host": _safe_token(cfg["identity"]["host"]),
@@ -1589,7 +1590,7 @@ def peer_message_send(request, *, cfg=None):
         if not set(raw_sender).issubset({"agent", "host", "server", "role_id"}):
             raise CoordinationError("INVALID")
         s_agent = _safe_token(raw_sender.get("agent") or env_actor)
-        if env_actor and s_agent != env_actor:
+        if s_agent != env_actor:
             raise CoordinationError("SENDER_MISMATCH")
         s_host = _safe_token(raw_sender.get("host") or cfg["identity"]["host"])
         s_server = _safe_token(raw_sender.get("server") or cfg["identity"]["server"])
