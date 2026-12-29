@@ -25,6 +25,7 @@ PLISTS = sorted([*(REPO / "launchd").glob("*.plist"), *(REPO / "config/launchd")
 TRANSITION = "40"
 SUBST = {"@TARGET@": "claude", "@STATE@": "/st/cpu", "__STATE__": "/st/state", "__REPO__": "/r/ade",
          "__INDEX_DIR__": "/i/index", "__LEAD__": "11111111-1111-4111-8111-111111111111",
+         "__OWNER_SELECTOR__": "--repo", "__OWNER__": "djbclark-ade",
          "__TRANSITION__": TRANSITION}
 NASTY = "a&b <c> 'd' %x $y \"z\""
 
@@ -220,19 +221,22 @@ def test_non_path_source_is_left_alone():
     assert job().source == "<dict>"
 
 
-@pytest.mark.parametrize("lead", ["11111111-1111-4111-8111-111111111111",
-                                  "22222222-2222-4222-8222-222222222222"])
-def test_net_resume_template_enables_quota_sends(lead, fake, tmp_path):
-    """Operator decision 2026-11-16: recovery must act, not only log decisions."""
+@pytest.mark.parametrize(("selector", "owner"), [
+    ("--repo", "djbclark-ade"),
+    ("--lead-file", "/state/net-resume/lead"),
+    ("--lead", "11111111-1111-4111-8111-111111111111"),
+])
+def test_net_resume_template_enables_quota_sends(selector, owner, fake, tmp_path):
     plist = REPO / "config/launchd/com.djbclark.ade-net-resume.plist"
-    j = S.Job.from_plist(plist, {**SUBST, "__LEAD__": lead}, ade=tmp_path)
+    j = S.Job.from_plist(plist, {**SUBST, "__OWNER_SELECTOR__": selector, "__OWNER__": owner}, ade=tmp_path)
     rendered = S.render(j, "launchd", env=fake.env)
     doc = plistlib.loads(next(iter(rendered.files.values())).encode())
-    argv = doc["ProgramArguments"]
-    assert argv == [f"{tmp_path.resolve()}/bin/ade-job-run", "--lock-dir", S.default_subst()["__ADMISSION__"],   # W21c: every launch is wrapped
-                    "com.djbclark.ade-net-resume", "--",
-                    f"{tmp_path.resolve()}/bin/ade-net-resume", "--lead", lead, "--quota", "--apply",
-                    "--transition-below", TRANSITION]
+    assert doc["ProgramArguments"] == [
+        f"{tmp_path.resolve()}/bin/ade-job-run", "--lock-dir", S.default_subst()["__ADMISSION__"],
+        "com.djbclark.ade-net-resume", "--",
+        f"{tmp_path.resolve()}/bin/ade-net-resume", selector, owner, "--quota", "--apply",
+        "--transition-below", TRANSITION,
+    ]
 
 
 def test_unfilled_placeholder_is_exit_2():
@@ -996,7 +1000,10 @@ def test_net_resume_documented_install_validation(monkeypatch, value):
     else:
         monkeypatch.setenv("TRANSITION_REMAINING_PERCENT", value)
     if value == "40":
+        monkeypatch.setenv("RESUME_REPO", "djbclark-ade")
         exec(recipe, {})
+        assert "__OWNER_SELECTOR__=--repo" in calls[0]
+        assert "__OWNER__=djbclark-ade" in calls[0]
         assert calls[0][-3:] == ["__TRANSITION__=40", "install", "config/launchd/com.djbclark.ade-net-resume.plist"]
     else:
         with pytest.raises((SystemExit, KeyError)):

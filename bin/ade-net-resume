@@ -23,6 +23,8 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ade_coord as coord  # noqa: E402
+import ade_lead_of as lead_of  # noqa: E402
 import ade_lead_succession as succ  # noqa: E402
 import ade_paseo_client as paseo_client  # noqa: E402
 from ade_send_origin import origin_env_for_argv  # noqa: E402 - Fork 15+ system send origin (docs/uparrow-smoke.md)
@@ -197,11 +199,12 @@ def transient(provider, logs):
 class Scanner:
     def __init__(self, lead=None, state=None, apply=False, duration=120, max_error_age_minutes=30, quota=False,
                  only_agents=(), quota_per_pool=1, quota_grace_seconds=60, guard_state=None,
-                 transition_below=None, lead_file=None, daemon_url=None, paseo_client_obj=None):
-        if (lead is None) == (lead_file is None):
-            raise ScanError("provide exactly one of --lead or --lead-file")
+                 transition_below=None, lead_file=None, daemon_url=None, paseo_client_obj=None, repo=None):
+        if sum(value is not None for value in (lead, lead_file, repo)) != 1:
+            raise ScanError("provide exactly one of --lead, --lead-file or --repo")
+        self.repo = lead_of.validate_repo(repo) if repo is not None else None
         self.lead_file = Path(lead_file).expanduser() if lead_file is not None else None
-        if self.lead_file is not None:
+        if lead is None:
             self.pinned = None
             self.lead = None
             self.leads = frozenset()
@@ -287,12 +290,104 @@ class Scanner:
             raise ScanError("invalid inspect response")
         return data
 
-    def resolve_lead(self):
+    def repo_owner(self, *, ensure=False):
+        if self._daemon_url or any(os.environ.get(key) for key in ("PASEO_HOST", paseo_client.ENV_DAEMON_URL)):
+            raise ScanError("repo ownership requires the local Paseo daemon")
+        home = paseo_client.resolve_paseo_home()
+        raw_id = paseo_client._read_bounded_regular(home / "server-id", 128)
+        server = json.loads(self.cli("daemon", "status", "--json")).get("serverId")
+        if not raw_id or not isinstance(server, str) or not server or raw_id.strip() != server.encode():
+            raise ScanError("cannot confirm the local Paseo daemon identity")
+
+        inspect = lead_of.paseo_inspect_fn("paseo")
+        result = lead_of.resolve_repo_lead(self.repo, inspect=inspect, list_agents=self._list_agents, home=home)
+        aid = result.get("lead") if result.get("verified") is True else None
+        if result.get("source") in ("error", "record-unconfirmed"):
+            return None
+        owner = coord.message_owner_address(f"lead_{self.repo}", allow_draining=False)
+        if owner and (owner.get("agent"), owner.get("server")) != (aid, server):
+            return None
+        _, fleet = lead_of._probe_fleet_lead_client(self.repo, explicit_client=None, env=os.environ, home=home)
+        if fleet is not None:
+            _, fleet_record, error = fleet
+            if error:
+                return None
+            if fleet_record:
+                owner = fleet_record.get("owner") or {}
+                if (fleet_record.get("state") != "active"
+                        or (owner.get("agent_id"), owner.get("server_id")) != (aid, server)):
+                    return None
+
+        if aid is not None and result.get("server_id") != server:
+            return None
+        recorded = result.get("record") or lead_of.read_repo_lead(self.repo, home=home)
+        candidate = aid or result.get("stale_record")
+        if candidate is None:
+            return None
+        watcher_path = Path(os.environ.get("LW_STATE_DIR") or Path.home() / ".local/state/load-watch") / "watcher.json"
+        if os.path.lexists(watcher_path):
+            raw = paseo_client._read_bounded_regular(watcher_path, 16384)
+            watcher = json.loads(raw) if raw is not None else None
+            if not isinstance(watcher, dict):
+                return None
+            if watcher.get("channel") == "paseo":
+                watcher_id = agent_id(watcher.get("target"))
+                if candidate in (watcher_id, succ.effective_lead(watcher_id, home=home)):
+                    return None
+        status, record = lead_of.probe_state(inspect, candidate)
+        if record is not None and (record.get("Id") != candidate or lead_of._is_worker_row(record)):
+            return None
+        if aid and status in ("live", "error") and record.get("Archived") is False:
+            lineage = frozenset(succ.lineage(aid, home=home)) | {aid}
+            self.pinned, self.lead, self.leads = aid, aid, lineage
+            return record
+        if (ensure and self.apply and recorded and status in ("closed", "archived", "gone")
+                and not result.get("candidates") and fleet is None and not owner):
+            lead_of.ensure_repo_lead(self.repo, inspect=inspect, list_agents=self._list_agents,
+                                     home=home, lock_timeout=0,
+                                     fleet_host_selector=lambda *_: (lead_of.local_host_name() or "local", server))
+        return None
+
+    def repo_owner_still_current(self):
+        if self.repo is None:
+            return True
+        pinned, lead, chain = self.pinned, self.lead, self.leads
+        try:
+            return self.resolve_lead() is not None and self.lead == lead and self.leads == chain
+        finally:
+            self.pinned, self.lead, self.leads = pinned, lead, chain
+
+    def report_missing_owner(self, history, events):
+        last = next((e for e in reversed(events)
+                     if e.get("repo") == self.repo and e.get("action") in ("owner-unavailable", "owner-available")), None)
+        if last and last["action"] == "owner-unavailable":
+            return
+        text = f"ade-net-resume: no verified local resume owner for {self.repo}; resume deferred"
+        if not self.apply:
+            print(text, file=sys.stderr)
+            return
+        try:
+            result = subprocess.run(["hermes-ping", text], capture_output=True, check=False,
+                                    timeout=min(CLI_TIMEOUT, self.remaining()))
+        except (OSError, subprocess.TimeoutExpired):
+            result = None
+        if result is not None and result.returncode == 0:
+            self.event(history, None, "owner-unavailable", repo=self.repo)
+        else:
+            print(text, file=sys.stderr)
+
+    def resolve_lead(self, *, ensure=False):
         """Follow `--lead` (or the UUID freshly read from `--lead-file` each tick) through completed self-handoffs
         (bin/ade_lead_succession.py) to the agent that holds the role now.
         Returns its record, or None when that agent is archived or no longer exists: a lead retired without a successor must
         end the scheduled job quietly, not crash-loop it (2026-11-14: exit 2 every minute until load-watch stopped it).
         A Paseo outage or unreadable/malformed `--lead-file` still raises ScanError."""
+        if self.repo is not None:
+            try:
+                return self.repo_owner(ensure=ensure)
+            except (ScanError, lead_of.EnsureError, succ.SuccessionError,
+                    paseo_client.DaemonError, OSError, TypeError, ValueError, AttributeError):
+                return None
         if self.lead_file is not None:
             self.pinned = read_lead_file(self.lead_file)
         try:
@@ -721,7 +816,9 @@ class Scanner:
                     continue
                 chain = self.leads
                 latest = self.inspect(aid)
-                if (self.resolve_lead() is None or self.leads != chain
+                owner_changed = (not self.repo_owner_still_current() if self.repo else
+                                 self.resolve_lead() is None or self.leads != chain)
+                if (owner_changed
                         or self.safety_identity(latest) != self.safety_identity(record)
                         or latest.get("Status") not in ("running", "idle")
                         or latest.get("Archived") is not False
@@ -989,7 +1086,7 @@ class Scanner:
                 if same and status == "error":
                     same = (quota_line(pool, fresh_logs) and self.signature(fresh, fresh_logs) == signature
                             and self.quota_activity(aid, pool) == "ok")
-                if not same:
+                if not same or not self.repo_owner_still_current():
                     self.note(history, events, aid, "changed", key=f"presend:{signature}")
                     continue
                 if self.remaining() < CLI_TIMEOUT + RESERVE_MARGIN:
@@ -1055,7 +1152,10 @@ class Scanner:
                        or not math.isfinite(e["time"]) for e in events):
                     raise ScanError("invalid event history")
                 history.seek(0, 2)
-                if self.resolve_lead() is None:
+                if (self.resolve_lead(ensure=True) if self.repo else self.resolve_lead()) is None:
+                    if self.repo is not None:
+                        self.report_missing_owner(history, events)
+                        return 0
                     last = next((e for e in reversed(events)
                                  if e.get("action") == "skip-lead-retired" and e.get("pinned") == self.pinned), None)
                     if not (last and last.get("lead") == self.lead):
@@ -1067,6 +1167,11 @@ class Scanner:
                               f"completed self-handoff replaced it; nothing to resume ({hint})",
                               file=sys.stderr)
                     return 0
+                if self.repo is not None:
+                    last = next((e for e in reversed(events) if e.get("repo") == self.repo
+                                 and e.get("action") in ("owner-unavailable", "owner-available")), None)
+                    if last and last["action"] == "owner-unavailable":
+                        self.event(history, None, "owner-available", repo=self.repo)
                 agents = self._list_agents(include_archived=False)
                 if not isinstance(agents, list):
                     raise ScanError("invalid agent listing")
@@ -1114,7 +1219,8 @@ class Scanner:
                                 or fresh.get("PendingPermissions") != []
                                 or fresh.get("Provider") != provider or not self.in_chain(aid)
                                 or not self.recent_error(fresh) or self.delivered(aid, provider)
-                                or self.signature(fresh, self.cli("logs", aid), provider) != signature):
+                                or self.signature(fresh, self.cli("logs", aid), provider) != signature
+                                or not self.repo_owner_still_current()):
                             self.event(history, aid, "changed")
                             continue
                         # Reserve durably BEFORE the outward action. An uncertain send is never retried.
@@ -1140,6 +1246,7 @@ class Scanner:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     lead_group = parser.add_mutually_exclusive_group(required=True)
+    lead_group.add_argument("--repo", help="resolve the authoritative local resume owner of this repository")
     lead_group.add_argument("--lead", help="full UUID; every live agent in this chain is eligible")
     lead_group.add_argument("--lead-file", type=Path, metavar="PATH",
                             help="regular file (no symlinks) whose first non-empty line holds the lead UUID; re-read each tick")
@@ -1178,7 +1285,7 @@ def main(argv=None):
     try:
         scanner = Scanner(args.lead, args.state_dir, args.apply, args.watch or 120, args.max_error_age_minutes,
                           args.quota, args.only_agent, args.quota_per_pool, args.quota_grace_seconds,
-                          transition_below=args.transition_below, lead_file=args.lead_file)
+                          transition_below=args.transition_below, lead_file=args.lead_file, repo=args.repo)
         while True:
             rc = scanner.scan()
             if not args.watch:

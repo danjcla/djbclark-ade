@@ -1784,3 +1784,96 @@ def test_lead_file_retired_lead_skips_with_lead_file_hint(handed_off, tmp_path, 
     assert not sent.exists()
     err = capsys.readouterr().err
     assert "update lead file" in err and str(lead_file) in err
+
+
+@pytest.fixture
+def repo_scanner(monkeypatch, tmp_path):
+    scope = Scanner.repo_owner.__globals__
+    lead_of = scope["lead_of"]
+    (tmp_path / "server-id").write_text("srv_local\n")
+    for key in ("PASEO_HOST", "ADE_PASEO_URL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LW_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(scope["paseo_client"], "resolve_paseo_home", lambda: tmp_path)
+    scanner = Scanner(state=tmp_path / "resume", repo="example", apply=True)
+    monkeypatch.setattr(scanner, "cli", lambda *_: '{"serverId":"srv_local"}')
+    record = {"Id": LEAD, "Status": "running", "Archived": False}
+    discovery = {"lead": LEAD, "verified": True, "server_id": "srv_local", "record": {"lead": LEAD}}
+    monkeypatch.setattr(lead_of, "resolve_repo_lead", lambda *_a, **_kw: discovery)
+    monkeypatch.setattr(lead_of, "paseo_inspect_fn", lambda *_: lambda _: record)
+    monkeypatch.setattr(lead_of, "_probe_fleet_lead_client", lambda *_a, **_kw: (None, None))
+    monkeypatch.setattr(scope["coord"], "message_owner_address", lambda *_a, **_kw: None)
+    monkeypatch.setattr(scope["succ"], "lineage", lambda *_a, **_kw: {LEAD})
+    return scanner, discovery, record, lead_of
+
+
+@pytest.mark.parametrize("override", [None, "PASEO_HOST", "ADE_PASEO_URL"])
+def test_repo_selector_requires_local_authority(repo_scanner, monkeypatch, override):
+    scanner, discovery, record, _ = repo_scanner
+    if override is not None:
+        monkeypatch.setenv(override, "other")
+        assert scanner.resolve_lead() is None
+        return
+    assert scanner.resolve_lead() == record
+    assert scanner.lead == LEAD
+    discovery["server_id"] = "srv_remote"
+    assert scanner.resolve_lead() is None
+
+
+def test_repo_selector_rejects_provisional_candidates_and_registered_watcher(repo_scanner, tmp_path):
+    scanner, discovery, record, _ = repo_scanner
+    discovery["verified"] = False
+    assert scanner.resolve_lead() is None
+    discovery["verified"] = True
+    (tmp_path / "watcher.json").write_text(json.dumps({"channel": "paseo", "target": LEAD}))
+    assert scanner.resolve_lead() is None
+    (tmp_path / "watcher.json").unlink()
+    record["Labels"] = {"ade.box": "WATCH"}
+    assert scanner.resolve_lead() is None
+
+
+def test_repo_selector_rejects_conflicting_project_authority(repo_scanner, monkeypatch):
+    scanner, _, _, lead_of = repo_scanner
+    scope = Scanner.repo_owner.__globals__
+    monkeypatch.setattr(scope["coord"], "message_owner_address",
+                        lambda *_a, **_kw: {"agent": LEAD, "server": "srv_remote"})
+    assert scanner.resolve_lead() is None
+    monkeypatch.setattr(scope["coord"], "message_owner_address", lambda *_a, **_kw: None)
+    monkeypatch.setattr(lead_of, "_probe_fleet_lead_client", lambda *_a, **_kw: (object(), (1, {
+        "state": "transferring",
+    }, None)))
+    assert scanner.resolve_lead() is None
+
+
+def test_repo_selector_only_ensures_recorded_dead_owner_in_apply_scan(repo_scanner, monkeypatch):
+    scanner, _, record, lead_of = repo_scanner
+    calls = []
+    monkeypatch.setattr(lead_of, "ensure_repo_lead", lambda repo, **_: calls.append(repo))
+    record["Status"] = "error"
+    assert scanner.resolve_lead(ensure=True) == record
+    record["Status"] = "closed"
+    assert scanner.resolve_lead() is None
+    scanner.apply = False
+    assert scanner.resolve_lead(ensure=True) is None
+    assert not calls
+    scanner.apply = True
+    assert scanner.resolve_lead(ensure=True) is None
+    assert calls == ["example"]
+
+
+def test_repo_owner_outage_alert_deduplicates_and_rearms(repo_scanner, monkeypatch):
+    scanner, discovery, _, _ = repo_scanner
+    calls = []
+    scope = Scanner.repo_owner.__globals__
+    monkeypatch.setattr(scope["subprocess"], "run",
+                        lambda argv, **_: (calls.append(argv), type("Receipt", (), {"returncode": 0})())[1])
+    monkeypatch.setattr(scanner, "_list_agents", lambda **_: [])
+    discovery["server_id"] = "srv_remote"
+    assert scanner.scan() == scanner.scan() == 0
+    assert len(calls) == 1
+    assert calls[0][0] == "hermes-ping"
+    discovery["server_id"] = "srv_local"
+    assert scanner.scan() == 0
+    discovery["server_id"] = "srv_remote"
+    assert scanner.scan() == 0
+    assert len(calls) == 2
