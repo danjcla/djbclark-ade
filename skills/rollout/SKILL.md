@@ -105,15 +105,34 @@ whole process is finished (or the operator explicitly says `stop`).
    new dispatches, and reach a graceful idle point) — do not wait for separate operator permission to send a
    gentle quiesce notice, and never interrupt or discard in-flight work unasked:
 
+   Before broadcasting, use the inventory from step 1 to start a private work
+   log under the host's run directory, outside anything the rollback replaces.
+   For every active task record its host, owner, agent and workspace IDs,
+   original state and any child, terminal, background process or external job
+   that could outlive the session. Include the rollout coordinator. Keep the
+   recovery path available from a second host if the coordinator goes offline.
+   Record references to protected files only. Omit transcript text and secrets.
+
    ```sh
    env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE/bin/ade-tell-all-local" run \
-     --message "<project> maintenance on <host>. Pause new dispatches and reach a graceful idle point." \
+     --message "<project> maintenance on <host>. Pause dispatch. Finish the current unit. Preserve edits and record the next step, running jobs and handoff path for your lead before going idle." \
      --state-dir "$RUN/broadcast" --json
    env -u PASEO_HOST -u PASEO_AGENT_ID PASEO_HOME="$DATA_ROOT" "$ADE/bin/ade-tell-all-local" quiet \
      --reason "<project> rollout" --state-dir "$RUN/quiet" --json
    ```
 
    Launch each in the background and act on its exit; it writes the three-minute reports (+3, +6, +9 min).
+   Reconcile the work log with owners and the fresh inventory before activation.
+   Classify each task as finished, safely paused, or blocked. For paused work,
+   verify the saved path, worktree and revision where applicable, outstanding
+   job IDs, next action and who will resume it. Preserve staged, unstaged and
+   untracked work in place. Do not stash, reset or commit another writer's work.
+   A queued notice or idle status alone cannot prove work was saved. New work,
+   a missing checkpoint or a process that would lose work blocks the restart.
+   Keep the host paused, allow the work to finish or checkpoint, then recheck.
+   Restart approval alone never waives preservation or permits forced stops.
+   The quiet command's `--resume` continues the wait only.
+
    Account for every Paseo agent (background ones too), Hermes and standalone TUIs. Proceed **only at
    measured quiet**, or on the operator's explicit word recorded as the host's `quiet_override` (falling back
    to `quiet.override`) demands
@@ -205,7 +224,15 @@ whole process is finished (or the operator explicitly says `stop`).
     - `on_fail = "stop"`: stop the rollout immediately with no further changes, and report.
     Keep every failed run, snapshot and copy; the hook authorizes no cleanup.
 11. **Done.** One completion line per host to the lead, plus `hermes-ping "<project>: <host> verified"`.
-    Keep dispatch paused on that host until verified; then tell the leads they may resume.
+    Keep dispatch paused on that host until verified. After a successful
+    upgrade or verified rollback, reconcile the work log against live agents
+    and jobs. If maintenance ends before activation, first verify the original
+    service is healthy. Release the pause through the same owners. Resume each
+    unfinished task once in its original agent after checking for a surviving
+    job, pending card or successor. Preserve existing waits. Leave previously
+    idle or finished work alone. Confirm each recovery by a named ACK or
+    observed continuation, and record the result. Report missing work to
+    the owner and operator before moving on. Keep the log for recovery.
 
 ## 3. After the last host
 
