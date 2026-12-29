@@ -418,6 +418,35 @@ class WakeTests(unittest.TestCase):
             self.assertEqual(state["calls"],2)
             self.assertIn("peer-message pull",state["prompts"][-1])
 
+            # 4. New worker report at rev 20 while peer remains at rev 8 takes report-only CLI path without opening WS!
+            state["pending"]=[{"revision":20,"record":{"report":{"message_id":"rep-2"}}}]
+            def fail_ws():
+                raise AssertionError("report-only follow-up must not open WS when peer highwater is unchanged")
+            res4=wake(cfg,"r",protocol=protocol,native_call=native,ws_factory=fail_ws,host_admitted=lambda _sid:True)
+            self.assertEqual(res4["status"],"accepted")
+            self.assertEqual(state["calls"],3)
+            self.assertNotIn("peer-message pull",state["prompts"][-1])
+
+            # 5. WS connection failure in mixed backlog (new report rev 30 + new peer rev 25) still wakes report via CLI!
+            state["pending"]=[{"revision":30,"record":{"report":{"message_id":"rep-3"}}}]
+            state["peer_pending"].append({
+                "revision":25,
+                "record":{"generation":"g","message":{"role_id":"r","message_id":"peer-mixed-2","body":"SECRET2"}},
+            })
+            state["mode"]="daemon-down"
+            # native_call needs idle daemon even though WS connect fails:
+            def idle_native(argv):
+                if argv[:2]==["daemon","status"]:return {"serverId":"s"}
+                if argv[:2]==["agent","inspect"]:return {"Id":"a","Archived":False,"Status":"idle","PendingPermissions":[]}
+                if argv[0]=="send":
+                    state["calls"]+=1;state["prompts"].append(argv[argv.index("--prompt")+1]);return {"status":"queued"}
+                raise AssertionError(argv)
+            res5=wake(cfg,"r",protocol=protocol,native_call=idle_native,ws_factory=ws_factory,host_admitted=lambda _sid:True)
+            self.assertEqual(res5["status"],"accepted")
+            self.assertTrue(res5.get("peer_wake_deferred"))
+            self.assertEqual(state["calls"],4)
+            self.assertNotIn("peer-message pull",state["prompts"][-1])
+
     def test_peer_query_failure_keeps_report_wakes_viable_and_defers_peer_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg,state,protocol,native=self.fixture(Path(tmp))

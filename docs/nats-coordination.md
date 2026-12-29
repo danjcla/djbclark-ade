@@ -346,8 +346,10 @@ closed (`STALE`), and broker outages fail closed without false acceptance.
   local `identity.host` and `identity.server` from its own validated configuration on all peer
   commands (`SENDER_IDENTITY_MISMATCH` on `peer-message send`, `CURRENT_OWNER_REQUIRED` on
   `list`/`list-meta`/`pull`/`ack`), requires an explicit matching `caller_owner` (`{host, server,
-  agent}`) on `peer-message pull` and `peer-message ack` (mirroring voluntary retirement), and
-  preserves atomic role-revision CAS checks against concurrent handoff.
+  agent}`) on all body-returning and receipt-writing commands (`peer-message list`,
+  `peer-message pull`, and `peer-message ack`, mirroring voluntary retirement) while keeping
+  metadata-only `peer-message list-meta` host-scoped for the wake daemon, and preserves atomic
+  role-revision CAS checks against concurrent handoff.
 - **Stream capacity headroom reservation (`lib/ade-coord/peer-message.js`):** Because
   `ADE_COORD_V1` is append-only (`discard: "new"`, `deny_delete: true`, `deny_purge: true`),
   new `peer-message send` admissions reserve at least 25% of stream capacity (and at least 6
@@ -373,7 +375,9 @@ closed (`STALE`), and broker outages fail closed without false acceptance.
   (`max_scan` capped at 2048 header frames per call in 256-message fetches, stopping immediately
   at `limit` and computing O(1) `highwater` via `last_by_subj` when truncated), bounds each
   page by count (default 20, max 100) and cumulative response bytes (4 MiB, returning
-  `total_pending`, `has_more`, and `next_cursor`), commits `ADE-inbox-recorded` only for the
+  `total_pending`, `has_more`, and `next_cursor` where `has_more` / `truncated` strictly reflect
+  whether unhandled items remain in the suffix past `after_seq`, including returning `has_more: false`
+  on final and empty pages while earlier pages remain unacknowledged), commits `ADE-inbox-recorded` only for the
   returned page (unless `dry_run: true`), and leaves every message retained until explicit
   `peer-message ack` commits `ade.v1.peer_receipt.<role_id>.<message_id>.handled`
   (`disposition`: `"handled"` or `"rejected"`, optional bounded `note`) under an atomic

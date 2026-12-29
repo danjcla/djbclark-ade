@@ -109,11 +109,15 @@ def _local_system_queue_admitted(server_id):
 def _peer_ws_preflight(ws, record, *, host_admitted=None):
     """Connect and verify local serverId attestation, admitted Fork 15 system-origin
     capabilities (both systemMessageOrigin and nonAgentMessageQueueArchiveGuard), and
-    an unarchived idle owner. Never falls back to Stop-holdable Fork 13 human queues."""
+    an unarchived idle owner. Never falls back to Stop-holdable Fork 13 human queues.
+
+    Returns `(refused_result, allow_report_fallback)` where `allow_report_fallback` is True
+    for peer-transport/capability/admission failures (not target-archived or target-busy).
+    """
     server_info = ws.connect()
     server_id = server_info.get("serverId") if isinstance(server_info, dict) else None
     if not isinstance(server_id, str) or server_id != record["owner"]["server"]:
-        return {"status": "refused-daemon", "processed": False, "handled": False}, False
+        return {"status": "refused-daemon", "processed": False, "handled": False}, True
     features = server_info.get("features")
     if (
         not isinstance(features, dict)
@@ -136,23 +140,33 @@ def _peer_ws_preflight(ws, record, *, host_admitted=None):
     return None, False
 
 
-def _row_has_reports(row):
+def _row_report_highwater(row):
     try:
         intent = json.loads(row.get("intent") or "{}")
     except ValueError:
-        return True
+        return int(row.get("highwater") or 0)
     if not isinstance(intent, dict):
-        return True
+        return int(row.get("highwater") or 0)
+    if isinstance(intent.get("report_highwater"), int):
+        return intent["report_highwater"]
     reports = intent.get("reports")
-    return bool(reports) if reports is not None else True
+    if reports is None:
+        return int(row.get("highwater") or 0)
+    return int(row.get("highwater") or 0) if reports else 0
 
 
-def _row_has_peers(row):
+def _row_peer_highwater(row):
     try:
         intent = json.loads(row.get("intent") or "{}")
     except ValueError:
-        return False
-    return isinstance(intent, dict) and bool(intent.get("peer_messages") or intent.get("peer_total"))
+        return 0
+    if not isinstance(intent, dict):
+        return 0
+    if isinstance(intent.get("peer_highwater"), int):
+        return intent["peer_highwater"]
+    if intent.get("peer_messages") or intent.get("peer_total"):
+        return int(row.get("highwater") or 0)
+    return 0
 
 
 def _is_definite_pre_enqueue_refusal(reply, target):
@@ -225,8 +239,8 @@ def wake(cfg,role,*,protocol=call,native_call=native,ws_factory=None,host_admitt
         try:
             rows=[row for row in _rows(db,role) if row["generation"]==cfg["generation"] and row["epoch"]==epoch and row["owner"]==owner]
             active_rows=[row for row in rows if row["status"]!="REARMED_NOT_APPLIED"]
-            prior_report=max((row["highwater"] for row in active_rows if _row_has_reports(row)),default=0)
-            prior_peer=max((row["highwater"] for row in active_rows if _row_has_peers(row)),default=0)
+            prior_report=max((_row_report_highwater(row) for row in active_rows),default=0)
+            prior_peer=max((_row_peer_highwater(row) for row in active_rows),default=0)
             reports_need_wake=bool(report_highwater and report_highwater>prior_report)
             peers_need_wake=bool(peer_highwater and peer_highwater>prior_peer)
             if not reports_need_wake and not peers_need_wake:
@@ -245,12 +259,11 @@ def wake(cfg,role,*,protocol=call,native_call=native,ws_factory=None,host_admitt
                     try:
                         ws_obj=(ws_factory or _local_paseo_ws)()
                     except CoordinationError as exc:
-                        if str(exc)=="SYSTEM_ORIGIN_UNSUPPORTED":
-                            if reports_need_wake:
-                                use_peer_ws=False
-                                peer_wake_deferred=True
-                            else:
-                                return _finish({"status":"refused-system-origin-unsupported","processed":False,"handled":False})
+                        if reports_need_wake:
+                            use_peer_ws=False
+                            peer_wake_deferred=True
+                        elif str(exc)=="SYSTEM_ORIGIN_UNSUPPORTED":
+                            return _finish({"status":"refused-system-origin-unsupported","processed":False,"handled":False})
                         else:
                             return _finish({"status":"refused-daemon","processed":False,"handled":False})
                     except Exception:  # noqa: BLE001 - daemon WS unavailable before any wake intent
@@ -264,17 +277,17 @@ def wake(cfg,role,*,protocol=call,native_call=native,ws_factory=None,host_admitt
             with ws_ctx as ws:
                 if use_peer_ws:
                     try:
-                        refused,unsupported=_peer_ws_preflight(ws,record,host_admitted=host_admitted)
+                        refused,allow_report_fallback=_peer_ws_preflight(ws,record,host_admitted=host_admitted)
                     except Exception:  # noqa: BLE001 - daemon WS handshake/probe failure before any wake intent
                         if reports_need_wake:
                             use_peer_ws=False
                             peer_wake_deferred=True
                             refused=None
-                            unsupported=False
+                            allow_report_fallback=False
                         else:
                             return _finish({"status":"refused-daemon","processed":False,"handled":False})
                     if refused is not None:
-                        if unsupported and reports_need_wake:
+                        if allow_report_fallback and reports_need_wake:
                             # Mixed backlog: safe peer wake unavailable, preserve existing worker-report-only CLI wake!
                             use_peer_ws=False
                             peer_wake_deferred=True
@@ -295,14 +308,23 @@ def wake(cfg,role,*,protocol=call,native_call=native,ws_factory=None,host_admitt
                         return _finish({"status":"refused-target","processed":False,"handled":False})
                     if agent.get("Status") not in ("idle","closed") or agent.get("PendingPermissions")!=[]:
                         return _finish({"status":"deferred-busy","processed":False,"handled":False})
-                highwater=max(report_highwater,peer_highwater) if use_peer_ws else report_highwater
+                wake_reports=report_ids if reports_need_wake else []
+                if use_peer_ws and reports_need_wake:
+                    highwater=max(report_highwater,peer_highwater)
+                elif use_peer_ws:
+                    highwater=peer_highwater
+                else:
+                    highwater=report_highwater
                 attempt=1+max((row["attempt"] for row in rows if row["highwater"]==highwater),default=-1)
                 key=json.dumps([role,cfg["generation"],epoch,owner,highwater,attempt],separators=(",",":"))
                 wake_id="wake_"+hashlib.sha256(key.encode()).hexdigest()
-                intent={"kind":"ADE-inbox-wake","role_id":role,"owner":record["owner"],"ownership_epoch":epoch,"highwater":highwater,"reports":report_ids,"nonce":uuid.uuid4().hex}
+                intent={"kind":"ADE-inbox-wake","role_id":role,"owner":record["owner"],"ownership_epoch":epoch,"highwater":highwater,"reports":wake_reports,"nonce":uuid.uuid4().hex}
+                if reports_need_wake:
+                    intent["report_highwater"]=report_highwater
                 if use_peer_ws:
                     intent["peer_messages"]=peer_ids
                     intent["peer_total"]=peer_total
+                    intent["peer_highwater"]=peer_highwater
                     if peer_truncated:
                         intent["peer_truncated"]=True
                     intent["wake_mode"]="system-origin"
@@ -333,7 +355,7 @@ def wake(cfg,role,*,protocol=call,native_call=native,ws_factory=None,host_admitt
                     row_status="REARMED_NOT_APPLIED" if same_eligible_owner else "NOT_APPLIED"
                     with db:db.execute("UPDATE wakes SET status=? WHERE id=?",(row_status,wake_id))
                     return _finish({"status":"refused-replaced","wake_id":wake_id,"processed":False,"handled":False})
-                prompt=_wake_prompt(role,report_ids,peer_total if use_peer_ws else 0)
+                prompt=_wake_prompt(role,wake_reports,peer_total if use_peer_ws else 0)
                 started=time.monotonic()
                 if use_peer_ws:
                     # Admitted Fork 15+ system-origin path: sends sourceOrigin and omits unarchive
