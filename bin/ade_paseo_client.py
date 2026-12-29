@@ -28,6 +28,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import socket
 import stat
 import struct
@@ -1182,6 +1183,23 @@ class WsClient:
         }, expected_type="send_agent_message_response")
         if receipt.get("agentId") != agent_id or receipt.get("accepted") is not True:
             raise DaemonError("daemon did not confirm the requested agent send")
+        return receipt
+
+    def send_unarchived_notice(self, agent_id: str, prompt: str, *, origin: str) -> Dict[str, Any]:
+        """Queue a system-origin notice that the daemon will neither unarchive nor Stop-hold."""
+        self.connect()
+        features = self.server_info.get("features")
+        if (not isinstance(features, dict) or features.get("nonAgentMessageQueueArchiveGuard") is not True
+                or features.get("systemMessageOrigin") is not True):
+            raise DaemonError("daemon lacks the archive-safe system queue")
+        if not isinstance(origin, str) or not re.fullmatch(r"[a-z0-9][a-z0-9:._-]{0,47}", origin):
+            raise ValueError("invalid Paseo system origin")
+        receipt, _ = self.rpc({
+            "type": "send_agent_message_request", "agentId": agent_id, "text": prompt,
+            "activeTurnBehavior": "queue", "messageId": str(uuid.uuid4()), "sourceOrigin": origin,
+        }, expected_type="send_agent_message_response")
+        if receipt.get("agentId") != agent_id or receipt.get("accepted") is not True:
+            raise DaemonError("daemon did not confirm the requested guarded notice")
         return receipt
 
     def routed(self, server_id: str) -> "WsClient":

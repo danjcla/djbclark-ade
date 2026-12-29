@@ -647,3 +647,95 @@ def test_quota_error_preserves_unread_counts_without_incrementing(tmp_path: Path
     assert json.loads((state / "unread-counts").read_text()) == {"opencode-go-djbclark": 1}
     assert len(_messages(sent)) == 1 and "quota unread" in _messages(sent)[0]
 
+
+
+def _unknown_lead_with_watcher(tmp_path, *, watcher_available=True, enrolled=False):
+    bin_dir, home, state, sent = _harness(tmp_path, [_agent("a1")])
+    watcher = "98dbfeb4-cdf0-42ec-a9b9-2612cf34ac09"
+    (state / "lead").write_text(LEAD + NL)
+    watcher_file = tmp_path / "watcher"
+    if watcher_available:
+        watcher_file.write_text(watcher)
+    (bin_dir / "ade_supervisor_watcher.py").unlink()
+    _script(bin_dir / "ade_supervisor_watcher.py", "#!/usr/bin/env python3", "import json, sys",
+            "from pathlib import Path",
+            f"p = Path({str(watcher_file)!r})",
+            "if not p.exists(): raise SystemExit(1)",
+            "target = p.read_text()",
+            "if not sys.argv[1:]: print(target); raise SystemExit(0)",
+            "if sys.argv[1:] != ['--send', target]: raise SystemExit(1)",
+            f"with open({str(sent)!r}, 'a') as log: print('send --', target, sys.stdin.read().strip(), file=log)",
+            "print(json.dumps({'status': 'queued'}))")
+    (bin_dir / "ade_send_guard.py").unlink()
+    missing_reason = ("authoritative stable role owner (not known to this Paseo: another host or gone; state not checked here)"
+                      if enrolled else "unknown to paseo: not guarded")
+    watcher_reason = "authoritative stable role owner" if enrolled else ""
+    _script(bin_dir / "ade_send_guard.py", "#!/usr/bin/env python3", "import json, sys", "from pathlib import Path",
+            f"missing = sys.argv[1] == {LEAD!r} and not Path({str(tmp_path / 'lead-back')!r}).exists()",
+            f"reason = {missing_reason!r} if missing else {watcher_reason!r}",
+            'print(json.dumps({"action": "pass", "target": sys.argv[1], "reason": reason}))')
+    return bin_dir, home, state, sent, watcher
+
+
+def test_unknown_lead_routes_once_to_registered_live_watcher(tmp_path):
+    bin_dir, home, state, sent, watcher = _unknown_lead_with_watcher(tmp_path)
+    for _ in range(2):
+        assert _run(bin_dir, home, lead=None) == 0
+    assert len(_messages(sent)) == 1
+    assert f"-- {watcher} " in _messages(sent)[0]
+    assert (state / "lead").read_text() == LEAD + NL
+    assert json.loads((state / "notified").read_text()) == [_key("a1", lead=watcher)]
+
+
+def test_unknown_lead_with_unavailable_watcher_keeps_pending_findings(tmp_path):
+    bin_dir, home, state, sent, _ = _unknown_lead_with_watcher(tmp_path, watcher_available=False)
+    for _ in range(2):
+        assert _run(bin_dir, home, lead=None) == 0
+    assert not _messages(sent)
+    assert not (state / "notified").exists()
+    assert len((tmp_path / "hermes.log").read_text().splitlines()) == 1
+    assert (state / "supervisor.log").read_text().count("not sending to") == 1
+
+
+def test_watcher_receipt_survives_route_flap_until_the_finding_clears(tmp_path):
+    bin_dir, home, _, sent, watcher = _unknown_lead_with_watcher(tmp_path)
+    primary = tmp_path / "lead-back"
+    assert _run(bin_dir, home, lead=None) == 0
+    primary.touch()
+    assert _run(bin_dir, home, lead=None) == 0
+    primary.unlink()
+    assert _run(bin_dir, home, lead=None) == 0
+    messages = _messages(sent)
+    assert len(messages) == 2 and f"-- {watcher} " in messages[0] and f"-- {LEAD} " in messages[1]
+    feed = bin_dir / "feed.json"
+    feed.write_text(json.dumps({"stuck": []}))
+    assert _run(bin_dir, home, lead=None) == 0
+    feed.write_text(json.dumps({"stuck": [_agent("a1")]}))
+    assert _run(bin_dir, home, lead=None) == 0
+    assert len(_messages(sent)) == 3
+
+
+def test_watcher_change_during_scan_preserves_pending_findings(tmp_path):
+    bin_dir, home, state, sent, _ = _unknown_lead_with_watcher(tmp_path)
+    watcher_file = tmp_path / "watcher"
+    _script(bin_dir / "ade-pi-stuck", "#!/bin/sh",
+            "printf %s 'f18c988f-4967-4367-b529-4d63a7303a2f' > " + str(watcher_file),
+            "cat " + str(bin_dir / "feed.json"))
+    assert _run(bin_dir, home, lead=None) == 0
+    assert not _messages(sent)
+    assert not (state / "notified").exists()
+
+
+def test_missing_enrolled_lead_can_route_to_enrolled_live_watcher(tmp_path):
+    bin_dir, home, _, sent, watcher = _unknown_lead_with_watcher(tmp_path, enrolled=True)
+    assert _run(bin_dir, home, lead=None) == 0
+    assert len(_messages(sent)) == 1
+    assert f"-- {watcher} " in _messages(sent)[0]
+
+
+def test_quiet_missing_lead_scan_retains_unread_account_observation(tmp_path):
+    bin_dir, home, state, sent, _ = _unknown_lead_with_watcher(tmp_path, watcher_available=False)
+    (bin_dir / "feed.json").write_text(json.dumps({"stuck": [], "unread_mapped": ["openai"]}))
+    assert _run(bin_dir, home, lead=None) == 0
+    assert not _messages(sent)
+    assert json.loads((state / "unread-counts").read_text()) == {"openai": 1}
