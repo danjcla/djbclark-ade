@@ -3141,6 +3141,77 @@ def _insert_default_get(argv: list[str]) -> list[str]:
     return argv
 
 
+def verify_lead_for_set(agent_id: str, paseo: str = "paseo", *, home: Path,
+                        env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Read-only fleet verification before recording a manual lead.
+
+    Unlike the read-only lookup, a write requires every enabled registered host to answer:
+    an unreachable host could hold another copy of the same agent.
+    """
+    tenv = _env(env)
+
+    def incomplete(fleet: Any) -> str:
+        hosts = ", ".join(fleet.host_name(s) or s for s in sorted(fleet.unavailable))
+        return f"agent lookup incomplete: cannot verify Paseo host(s) {hosts}; retry when every enabled host is reachable"
+
+    def checked(fleet: Any) -> dict[str, Any]:
+        try:
+            info = fleet.inspect(agent_id)
+        except LookupError as exc:
+            if fleet.unavailable:
+                raise OSError(incomplete(fleet)) from exc
+            raise
+        except paseo_client.DaemonError as exc:
+            from ade_paseo_fleet import AmbiguousAgentError
+
+            if fleet.unavailable and not isinstance(exc, AmbiguousAgentError):
+                raise OSError(incomplete(fleet)) from exc
+            raise OSError(str(exc)) from exc
+        if fleet.unavailable:
+            raise OSError(incomplete(fleet))
+        return info
+
+    if paseo_client.transport_mode(cli_override=paseo, env=tenv) == "cli":
+        local = paseo_inspect_fn(paseo, env=tenv)
+        local_errors: list[BaseException] = []
+
+        def local_inspect(ident: str) -> dict[str, Any]:
+            try:
+                data = local(ident)
+            except (OSError, ValueError) as exc:
+                local_errors.append(exc)
+                raise
+            if not isinstance(data, dict):
+                raise OSError("paseo agent inspect returned invalid data")
+            if "Id" in data and data["Id"] != ident:
+                exc = OSError("Paseo returned a different agent identity")
+                local_errors.append(exc)
+                raise exc
+            return data
+
+        cli_fleet = _cli_fleet_from_paseo(paseo, env=tenv, home=home, local_inspect=local_inspect)
+        if cli_fleet is None:
+            # Legacy single-host CLI, or a CLI without host discovery.
+            return local(agent_id)
+        try:
+            info = checked(cli_fleet)
+        except (LookupError, OSError) as exc:
+            if local_errors:
+                raise OSError(str(local_errors[0])) from exc
+            raise
+        if local_errors:
+            raise OSError(str(local_errors[0]))
+        return info
+
+    from ade_paseo_fleet import Fleet
+
+    try:
+        with Fleet(paseo_client.PaseoClient(env=tenv, timeout=5)) as fleet:
+            return checked(fleet)
+    except paseo_client.DaemonError as exc:
+        raise OSError(f"paseo fleet inspect failed: {exc}") from exc
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = _insert_default_get(list(sys.argv[1:] if argv is None else argv))
     p = argparse.ArgumentParser(prog="ade-lead-of", description=__doc__)
@@ -3289,9 +3360,8 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_USAGE
         cwd = args.cwd
         if not args.offline:
-            inspect = paseo_inspect_fn(args.paseo, env=cli_env)
             try:
-                info = inspect(args.agent_id)
+                info = verify_lead_for_set(args.agent_id, args.paseo, home=phome, env=cli_env)
             except LookupError:
                 print(f"ade-lead-of: agent {args.agent_id} not found in Paseo", file=sys.stderr)
                 return EXIT_NOT_FOUND

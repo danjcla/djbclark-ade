@@ -699,6 +699,9 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    ~/src/djbclark-ade/bin/ade-lead-of list [--json] [--check]
    ~/src/djbclark-ade/bin/ade-lead-of ensure REPO [--cwd DIR] [--dry-run] [--json]
    ```
+   `set` checks the local Paseo daemon and every enabled registered host. It records the agent only when
+   exactly one host has it, every such host answered, and the agent is not archived. Explicit `--offline`
+   skips this verification.
    `ensure` (operator ruling 2026-12-05, docs/archived-send-guard.md) is the default when the repo has no live lead: it
    re-checks the recorded lead live under this same lock and, only when it is closed, archived or gone (and no live candidate
    exists), opens and records a fresh top-level Hermes lead (`source: auto-open`). The launch settings and host allowlist
