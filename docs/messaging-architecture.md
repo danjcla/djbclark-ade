@@ -16,6 +16,15 @@ and ACKs can refer to the same request. A transport receipt records acceptance
 or delivery as reported by that transport. A named ACK records that the peer
 read the request. A handled record or artifact records completion.
 
+## Operator escalation by email
+
+Any agent may use the [Chief of Staff email workflow](../skills/tell-chief-of-staff/SKILL.md#email-escalation)
+for an outstanding operator-facing alert. Check the original source for an
+acknowledgment or resolution and check the incident receipt and Gmail Sent
+before sending. Coordinate with the incident owner if several agents are
+involved. Keep overdue peer acknowledgments on the standing-watcher path
+below before deciding whether the operator needs a page.
+
 ## Ordinary messages
 
 Use `paseo send --json --no-wait --behavior queue ID --prompt '…'` and keep

@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Check private email configuration or prepare a Gmail escalation."""
+import argparse
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from ade_config import read_toml
+
+EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+DEFAULT_CONFIG = Path.home() / ".config/djbclark-ade/chief-of-staff.toml"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def table(document, name, keys):
+    value = document.get(name)
+    require(isinstance(value, dict) and value.keys() == set(keys),
+            f"invalid {name} fields")
+    return value
+
+
+def load_config(path):
+    try:
+        # Nonblocking open prevents a FIFO or device from stalling the check.
+        document = read_toml(path)
+    except ValueError:
+        # TOML parser diagnostics can contain the private input.
+        raise ValueError("configuration missing, unreadable, or invalid TOML") from None
+    require(document.keys() == {"schema_version", "mail", "delivery", "assistants"}
+            and type(document["schema_version"]) is int and document["schema_version"] == 1,
+            "invalid configuration fields or schema version")
+    mail = table(document, "mail", ("general", "briefs", "urgent", "hint", "urgent_hint",
+                                    "accepted_senders"))
+    assistants = document["assistants"]
+    require(isinstance(assistants, dict) and bool(assistants) and all(
+        SLUG.fullmatch(key) and key not in {"urgent", "briefs"} and not key.startswith("urgent-")
+        and isinstance(description, str) and description.strip()
+        for key, description in assistants.items()), "invalid assistant directory")
+    for key in ("general", "briefs", "urgent", "hint", "urgent_hint"):
+        address = mail[key]
+        hint = key in ("hint", "urgent_hint")
+        require(isinstance(address, str) and address.count("{assistant}") == int(hint)
+                and EMAIL.fullmatch(address.replace("{assistant}", "assistant")),
+                f"invalid mail.{key}")
+    require(len({mail[key].casefold() for key in ("general", "briefs", "urgent")}) == 3,
+            "mail routes must be distinct")
+    senders = mail["accepted_senders"]
+    require(isinstance(senders, list) and bool(senders) and all(
+        isinstance(value, str) and EMAIL.fullmatch(value) for value in senders),
+        "invalid mail.accepted_senders")
+    delivery = table(document, "delivery", ("briefs_fallback_time", "briefs_timezone",
+                                            "urgent_followup_minutes", "urgent_followup_channels",
+                                            "email_reply"))
+    require(isinstance(delivery["briefs_fallback_time"], str)
+            and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", delivery["briefs_fallback_time"]),
+            "invalid delivery.briefs_fallback_time")
+    try:
+        ZoneInfo(delivery["briefs_timezone"])
+    except (ValueError, TypeError, ZoneInfoNotFoundError):
+        raise ValueError("invalid delivery.briefs_timezone") from None
+    minutes = delivery["urgent_followup_minutes"]
+    channels = delivery["urgent_followup_channels"]
+    require(type(minutes) is int and minutes > 0 and isinstance(channels, list)
+            and bool(channels) and all(isinstance(item, str) and item.strip() for item in channels)
+            and type(delivery["email_reply"]) is bool, "invalid delivery policy")
+    return document
+
+
+def reference(incident):
+    require(bool(incident) and incident == incident.strip() and not any(
+        char.isspace() for char in incident), "incident must be a stable identifier without whitespace")
+    return "ADEESC" + hashlib.sha256(incident.encode()).hexdigest()[:24]
+
+
+def recipient(config, route, assistant):
+    mail = config["mail"]
+    if assistant is None:
+        return mail[route]
+    require(assistant in config["assistants"], "unknown assistant")
+    if route == "briefs":
+        return mail["briefs"]
+    key = "urgent_hint" if route == "urgent" else "hint"
+    return mail[key].replace("{assistant}", assistant)
+
+
+def sender(config, identities):
+    require(isinstance(identities, dict) and isinstance(identities.get("send_as"), list),
+            "Gmail send-as listing required")
+    allowlist = {email.casefold() for email in config["mail"]["accepted_senders"]}
+    accepted = []
+    for identity in identities["send_as"]:
+        require(isinstance(identity, dict), "invalid Gmail send-as record")
+        address = identity.get("send_as_email")
+        if (isinstance(address, str) and address.casefold() in allowlist
+                and (identity.get("is_primary") is True
+                     or identity.get("verification_status") == "accepted")):
+            accepted.append(identity)
+    require(bool(accepted), "no Gmail sending identity is on the private allowlist")
+    selected = next((identity for identity in accepted if identity.get("is_default") is True),
+                    accepted[0])
+    return selected["send_as_email"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("check", help="validate without printing configuration values")
+    commands.add_parser("directory", help="print the private assistant directory")
+    lookup = commands.add_parser("reference", help="derive a stable Gmail Sent search token")
+    lookup.add_argument("incident")
+    prepare = commands.add_parser("prepare", help="read Gmail send-as JSON from stdin")
+    prepare.add_argument("incident")
+    prepare.add_argument("route", choices=("general", "briefs", "urgent"))
+    prepare.add_argument("--assistant")
+    prepare.add_argument("--source-open", required=True, choices=("yes", "no"))
+    prepare.add_argument("--sent-status", required=True, choices=("clear", "found", "uncertain"))
+    args = parser.parse_args()
+    try:
+        if args.command == "reference":
+            print(reference(args.incident))
+            return 0
+        config = load_config(args.config)
+        if args.command == "check":
+            print("Chief of Staff email configuration valid")
+        elif args.command == "directory":
+            print(json.dumps(config["assistants"]))
+        else:
+            require(args.source_open == "yes", "original alert no longer needs attention")
+            require(args.sent_status == "clear", "Sent status requires reconciliation before sending")
+            try:
+                identities = json.load(sys.stdin)
+            except (ValueError, RecursionError):
+                raise ValueError("invalid Gmail send-as JSON") from None
+            print(json.dumps({
+                "to": recipient(config, args.route, args.assistant),
+                "from_address": sender(config, identities),
+                "reference": reference(args.incident),
+            }))
+    except ValueError as error:
+        print(f"ade-chief-of-staff: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
