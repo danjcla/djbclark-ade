@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import threading
+import tomllib
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -59,6 +60,7 @@ class World:
         self.link_next = None
         self.redirect_org = None
         self.requests: list[tuple[str, str, str]] = []
+        self.fj_forbidden = False
 
 
 def make_handler(w: World):
@@ -135,6 +137,8 @@ def make_handler(w: World):
                         r["pull_request_creation_policy"] = val
                 return self.send(200, {"full_name": repo, "pull_request_creation_policy": "all" if w.stale_patch else val})
             if p == "/fj/api/v1/user":
+                if w.fj_forbidden:
+                    return self.send(403, {"message": "This account is prohibited from signing in"})
                 return self.send(200, {"login": "djbclark"})
             if p == "/fj/api/v1/repos/issues/search":
                 page = int(qs.get("page", ["1"])[0])
@@ -445,6 +449,59 @@ def test_plain_http_to_a_real_host_is_refused(env):
     p = env("plan", "--only", "github", "--json")
     assert p.returncode == 1 and any("refusing to send a token over http" in e for e in json.loads(p.stdout)["errors"])
     assert not any(r[1].startswith("/gh/") for r in env.world.requests)
+
+
+def test_shipped_config_disables_mit_forgejo():
+    cfg = tomllib.loads((REPO / "config/pr-policy.toml").read_text())
+    assert cfg["forgejo"]["host"] == "forgejo.mit.edu"
+    assert cfg["forgejo"]["enabled"] is False
+
+
+@pytest.mark.parametrize("command", [("plan",), ("apply", "--yes", "--notify", "--quiet")])
+def test_disabled_forgejo_is_skipped_and_github_still_enforced(env, command):
+    env.world.fj_forbidden = True
+    env.cfg.write_text(env.cfg.read_text().replace("[forgejo]\n", "[forgejo]\nenabled = false\n"))
+    p = env(*command, "--json", extra={"FAIL_SECRET": "FJ_TOK"})
+    assert p.returncode == 0, p.stdout + p.stderr
+    out = json.loads(p.stdout)
+    assert out["errors"] == []
+    assert {a["forge"] for a in out["actions"]} == {"github"}
+    assert sorted((a["kind"], a["repo"]) for a in out["actions"]) == [
+        ("draft", "frdminc/x"), ("lock", "djbclark/a"), ("lock", "djbclark/c"), ("lock", "frdminc/x")]
+    assert out["stats"]["github_repos"] > 0
+    assert not any(r[1].startswith("/fj/") for r in env.world.requests)
+    if command[0] == "apply":
+        assert out["done"] == 4
+        assert env.world.user_repos[0]["pull_request_creation_policy"] == "collaborators_only"
+        assert env.world.gh_search[0]["draft"] is True
+        pings = env.pings.read_text().splitlines()
+        assert len(pings) == 1 and "4 change(s)" in pings[0] and "new error" not in pings[0]
+    else:
+        assert writes(env.world) == []
+
+
+@pytest.mark.parametrize("setting", ["", "enabled = true\n"])
+def test_enabled_other_forgejo_still_works_and_reports_errors(env, setting):
+    env.world.fj_forbidden = True
+    env.cfg.write_text(env.cfg.read_text().replace("[forgejo]\n", "[forgejo]\n" + setting))
+    p = env("apply", "--yes", "--json")
+    assert p.returncode == 1
+    out = json.loads(p.stdout)
+    assert out["errors"] == ["forgejo: GET /fj/api/v1/user: HTTP 403 This account is prohibited from signing in"]
+    assert out["done"] == 4   # GitHub still ran
+
+    env.world.fj_forbidden = False
+    p = env("apply", "--yes", "--only", "forgejo", "--json")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert json.loads(p.stdout)["done"] == 2
+
+
+@pytest.mark.parametrize("value", ['"false"', "0"])
+def test_non_boolean_forgejo_enabled_is_a_config_error(env, value):
+    env.cfg.write_text(env.cfg.read_text().replace("[forgejo]\n", f"[forgejo]\nenabled = {value}\n"))
+    p = env("plan")
+    assert p.returncode == 2 and "[forgejo] enabled must be true or false" in p.stderr
+    assert env.world.requests == []
 
 
 def test_bad_config_schema_exits_2(env):

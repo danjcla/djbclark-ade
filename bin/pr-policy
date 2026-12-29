@@ -308,6 +308,9 @@ def load_config(path: Path) -> dict:
         raise SystemExit(die(f"{path}: {e}", 2)) from None
     if (cfg.get("meta") or {}).get("schema") != 1:
         raise SystemExit(die(f"{path}: [meta] schema must be 1", 2))
+    fj = cfg.get("forgejo")
+    if isinstance(fj, dict) and not isinstance(fj.get("enabled", True), bool):
+        raise SystemExit(die(f"{path}: [forgejo] enabled must be true or false", 2))
     return cfg
 
 
@@ -325,6 +328,8 @@ def connect(cfg: dict, only: str | None):
             errs.append(f"github: {e}")
     if "forgejo" in cfg and only in (None, "forgejo"):
         c = cfg["forgejo"]
+        if isinstance(c, dict) and not c.get("enabled", True):
+            return gh, gh_login, fj, fj_login, errs
         try:
             fj = Api(c.get("api") or f"https://{c['host']}/api/v1", read_secret(c["token_secret"]), "forgejo")
             fj_login = fj.call("GET", "/user")[1]["login"]
