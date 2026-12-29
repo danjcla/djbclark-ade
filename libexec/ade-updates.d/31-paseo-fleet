@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Read-only daily inventory. Mac also covers the two Linux daemons."""
+import hashlib
+import json
+import os
+import socket
+import subprocess
+from pathlib import Path
+
+from ade_paseo_plugins import load_manifest, resolve_git_ref
+
+ROOT = Path(os.environ.get("ADE_ROOT", Path(__file__).resolve().parents[2]))
+MANIFEST = ROOT / "config/paseo-plugins.toml"
+
+
+def issues(host, data, raw):
+    if (data["schema"] != "ade.paseo-plugins.receipt/v1" or data["mode"] != "verify"
+            or data["host"] != host or not isinstance(data["plugins"], list)):
+        raise ValueError("invalid verification receipt")
+    if data["manifest_sha256"] != hashlib.sha256(raw).hexdigest():
+        yield "manifest-mismatch"
+    rows = {r["id"]: r for r in data["plugins"]}
+    for item in load_manifest(raw):
+        if host not in item.get("host_scope", [host]):
+            continue
+        pid = item["id"]
+        row = rows.get(pid)
+        if not row or not row["in_scope"]:
+            yield f"{pid}=unverified"
+        elif row["state"] != "ok":
+            yield f"{pid}={row['state']}"
+        elif item["enabled"] and item["source"] == "git" and not item["ref"]:
+            # Reconcile accepts the default branch at install time. Audit its tip too.
+            try:
+                tip = resolve_git_ref(item["url"], "")
+            except RuntimeError:
+                yield f"{pid}=unknown_ref"
+            else:
+                if row["actual"].get("commit") != tip:
+                    yield f"{pid}=outdated"
+
+
+def main():
+    local = socket.gethostname().split(".")[0].lower()
+    raw = MANIFEST.read_bytes()
+    failed = False
+    for host in ([local, "vps-hub", "dann"] if local == "mac" else [local]):
+        cmd = [str(ROOT / "bin/ade-paseo-plugins"), "verify", "--manifest", str(MANIFEST),
+               "--host", host, "--json"]
+        if host != local:
+            cmd = ["ssh", "-oBatchMode=yes", "-oConnectTimeout=10", host,
+                   "~/src/djbclark-ade/bin/ade-paseo-plugins verify --manifest "
+                   f"~/src/djbclark-ade/config/paseo-plugins.toml --host {host} --json"]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=110, stdin=subprocess.DEVNULL)
+            if proc.returncode not in (0, 1):
+                raise ValueError("verification unavailable")
+            found = list(issues(host, json.loads(proc.stdout), raw))
+            if proc.returncode and not found:
+                found.append("inventory-failed")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            found = ["verification-unavailable"]
+        if found:
+            failed = True
+            print(f"FAILED {host} " + ", ".join(sorted(found, key=lambda x: not x.startswith(
+                ("go-to-session=", "transcript-search=")))))
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

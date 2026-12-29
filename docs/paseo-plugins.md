@@ -66,3 +66,12 @@ Reconcile uses Paseo's CLI to install, enable, disable and replace plugins. Pase
 The CLI prints `ade.paseo-plugins.receipt/v1` JSON and atomically saves the same object under `~/.local/state/djbclark-ade/paseo-plugins/`. Verify uses `receipt-<host>.verify.json`, reconcile uses `receipt-<host>.reconcile.json`, and dry-run uses `receipt-<host>.dry-run.json` with `mode: reconcile` in the receipt. Verify and dry-run preserve the reconcile receipt and its restart flag. A no-op reconcile retains `restart_required`, the original `restart_required_since`, and the pending `mutation_summary`. A reachable daemon with `startedAt` later than `restart_required_since` clears the pending restart on the next reconcile. After restarting the daemon, the rollout kit can also run `bin/ade-paseo-plugins ack-restart --host H` to acknowledge it explicitly. Acknowledgement clears the pending restart fields in the reconcile receipt and keeps pin convergence evidence. It does not contact the daemon. It includes the host, Paseo home, manifest path and SHA-256, UTC timestamp, mode, `ok`, `restart_required`, per-plugin expected and actual state, action and detail, plus counts for converged, drifted, failed and out-of-scope entries. The receipt includes `pin_capable`, and `actual.pinned` requires agreement between the daemon inventory and the disk record. State values are `ok`, `missing`, `disabled`, `errored`, `drift_source`, `drift_ref`, `unknown_ref`, `upstream_binding`, `unpinned`, `pin_not_reflected`, `settings_drift` and `should_be_off`. Actions are `none`, `installed`, `migrated`, `enabled`, `disabled`, `removed`, `settings_applied`, `failed` and `skipped_dry_run`.
 
 The rollout kit calls the CLI on each host and checks its exit status and receipt for the expected host and manifest digest. Rollout completes only after a fresh verify reports convergence on all four hosts. Live reconciliation and a daemon restart are separate rollout steps.
+
+## Daily drift notices
+
+The daily `ade-tool-updates --notify` job runs `31-paseo-fleet` locally.
+Mac also verifies vps-hub and dann over noninteractive SSH. Each host writes its
+usual verify receipt. A missing host, stale manifest, missing plugin, unhealthy
+install, or revision mismatch fails the unit and includes a bounded summary in
+the Hermes notice. The audit checks remote HEAD for default-branch Git installs.
+It never removes plugins or restarts daemons. Full details are in the updater log.
