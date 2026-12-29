@@ -2185,3 +2185,117 @@ def test_npm_lint_r4_regressions(tmp_path):
                   \tEOF
         """, "hd-fd0.yml")
     assert run(hd_fd0).returncode == 0
+
+
+def test_npm_lint_r5_regressions(tmp_path):
+    def make_repo(name, pkg_json, npmrc):
+        root = tmp_path / name
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(json.dumps(pkg_json), encoding="utf-8")
+        (root / ".npmrc").write_text(npmrc, encoding="utf-8")
+        return root
+
+    # Finding 1: case-sensitive CLI option spelling, case-sensitive scope lookup, .npmrc quoting/comments.
+    for label, pkg_json, npmrc, cmd, expect_rc in [
+        (
+            "upper-SCOPE-ignored",
+            {"name": "unscoped"},
+            "@myscope:registry=https://packages.internal.example/\n",
+            "npm publish --SCOPE=@myscope",
+            1,
+        ),
+        (
+            "mixed-scope-mismatch",
+            {"name": "unscoped"},
+            "@myscope:registry=https://packages.internal.example/\n",
+            "npm publish --scope=@MyScope",
+            1,
+        ),
+        (
+            "upper-REGISTRY-ignored",
+            {"name": "unscoped"},
+            "",
+            "npm publish --REGISTRY=https://packages.internal.example/",
+            1,
+        ),
+        (
+            "mixed-cli-scoped-reg-mismatch",
+            {"name": "@myscope/pkg"},
+            "",
+            "npm publish --@MyScope:registry=https://packages.internal.example/",
+            1,
+        ),
+        (
+            "npmrc-double-quoted-scope",
+            {"name": "unscoped"},
+            'registry=https://packages.internal.example/\nscope="@myscope"\n@myscope:registry=https://registry.npmjs.org\n',
+            "npm publish",
+            1,
+        ),
+        (
+            "npmrc-single-quoted-scope",
+            {"name": "unscoped"},
+            "registry=https://packages.internal.example/\nscope='@myscope'\n@myscope:registry=https://registry.npmjs.org\n",
+            "npm publish",
+            1,
+        ),
+        (
+            "npmrc-hash-comment-scope",
+            {"name": "unscoped"},
+            "registry=https://packages.internal.example/\nscope=@myscope # inline comment\n@myscope:registry=https://registry.npmjs.org\n",
+            "npm publish",
+            1,
+        ),
+        (
+            "npmrc-semi-comment-scope",
+            {"name": "unscoped"},
+            "registry=https://packages.internal.example/\nscope=@myscope ; semicolon comment\n@myscope:registry=https://registry.npmjs.org\n",
+            "npm publish",
+            1,
+        ),
+        (
+            "mixed-scope-exact-npmjs",
+            {"name": "unscoped"},
+            "registry=https://packages.internal.example/\n@MyScope:registry=https://registry.npmjs.org\n",
+            "npm publish --scope=@MyScope",
+            1,
+        ),
+        (
+            "mixed-scope-exact-tp",
+            {"name": "unscoped"},
+            "registry=https://packages.internal.example/\n@MyScope:registry=https://packages.internal.example/\n",
+            "npm publish --scope=@MyScope",
+            0,
+        ),
+    ]:
+        root = make_repo(label, pkg_json, npmrc)
+        wf = workflow(root, f"jobs:\n  p:\n    runs-on: self-hosted\n    steps:\n      - run: {cmd}\n", f"{label}.yml")
+        assert run(wf).returncode == expect_rc, label
+
+    # Finding 2: shopt -s lastpipe inside inline brace groups and compound prefixes.
+    def make_pair(name):
+        root = tmp_path / name
+        sub = root / "packages" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(
+            json.dumps({"name": "root", "publishConfig": {"registry": "https://packages.internal.example/"}}),
+            encoding="utf-8",
+        )
+        (sub / "package.json").write_text(
+            json.dumps({"name": "sub", "publishConfig": {"registry": "https://registry.npmjs.org"}}),
+            encoding="utf-8",
+        )
+        return root
+
+    for label, script, expect_rc in [
+        ("brace-shopt-then-pipe", "{ shopt -s lastpipe; }; echo hi | { cd packages/sub; }; npm publish", 1),
+        ("brace-shopt-wrapping-pipe", "{ shopt -s lastpipe; echo hi | { cd packages/sub; }; }; npm publish", 1),
+        ("brace-shopt-qs", "{ shopt -qs lastpipe; }; echo hi | cd packages/sub; npm publish", 1),
+        ("if-shopt-then-pipe", "if true; then shopt -s lastpipe; fi; echo hi | { cd packages/sub; }; npm publish", 1),
+        ("builtin-shopt-then-pipe", "builtin shopt -s lastpipe; echo hi | { cd packages/sub; }; npm publish", 1),
+        ("subshell-shopt-no-leak", "(shopt -s lastpipe); echo hi | { cd packages/sub; }; npm publish", 0),
+        ("piped-brace-shopt-no-leak", "{ shopt -s lastpipe; } | cat; echo hi | { cd packages/sub; }; npm publish", 0),
+    ]:
+        r = make_pair(label)
+        wf = workflow(r, f"jobs:\n  p:\n    runs-on: self-hosted\n    steps:\n      - run: |\n          {script}\n", f"{label}.yml")
+        assert run(wf).returncode == expect_rc, label

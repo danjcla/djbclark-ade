@@ -264,6 +264,73 @@ def _classify_registry(value):
     return _parse_registry_url(value)[0]
 
 
+def _parse_ini_value(raw):
+    """Parse one ini key or value using npm/ini quoting and inline-comment rules."""
+    val = (raw or "").strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        if val[0] == "'":
+            return val[1:-1]
+        try:
+            parsed = json.loads(val)
+            return parsed if isinstance(parsed, str) else val[1:-1]
+        except ValueError:
+            return val[1:-1]
+    out = []
+    esc = False
+    for ch in val:
+        if esc:
+            if ch in ("\\", ";", "#"):
+                out.append(ch)
+            else:
+                out.append("\\" + ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch in (";", "#"):
+            break
+        else:
+            out.append(ch)
+    if esc:
+        out.append("\\")
+    return "".join(out).strip()
+
+
+def _parse_shopt_lastpipe(tokens):
+    cleaned = _strip_redirections(tokens)
+    idx = 0
+    while idx < len(cleaned):
+        tok = cleaned[idx]
+        if ENV_ASSIGN.match(tok) or tok in SHELL_KEYWORDS:
+            idx += 1
+            continue
+        base = Path(tok).name
+        if base == "builtin":
+            idx += 1
+            continue
+        if base == "command":
+            idx += 1
+            while idx < len(cleaned) and cleaned[idx].startswith("-"):
+                idx += 1
+            continue
+        break
+    if idx >= len(cleaned) or Path(cleaned[idx]).name != "shopt":
+        return False
+    args = cleaned[idx + 1 :]
+    has_s = False
+    pos = []
+    after_dd = False
+    for arg in args:
+        if not after_dd and arg == "--":
+            after_dd = True
+            continue
+        if not after_dd and arg.startswith("-") and arg != "-":
+            if "s" in arg[1:]:
+                has_s = True
+            continue
+        pos.append(arg)
+    return has_s and any(p == "lastpipe" or "$" in p or "${{" in p for p in pos)
+
+
 def _normalize_scope_opt(val):
     if val is None:
         return None
@@ -272,8 +339,7 @@ def _normalize_scope_opt(val):
         return None
     if "${{" in text or "$" in text:
         return "<unresolved>"
-    low = text.lower()
-    return low if low.startswith("@") else f"@{low}"
+    return text if text.startswith("@") else f"@{text}"
 
 
 def _find_closing_gha_expr(text, start):
@@ -567,13 +633,13 @@ def _parse_npmrc(path):
         if "=" not in line:
             continue
         key, val = line.split("=", 1)
-        key = key.strip().lower()
-        val = val.strip()
+        key = _parse_ini_value(key)
+        val = _parse_ini_value(val)
         if key == "registry":
             default_reg = val
         elif key == "scope":
             default_scope = val
-        elif key.startswith("@") and key.endswith(":registry"):
+        elif key.startswith("@") and key.endswith(":registry") and len(key) > len("@:registry"):
             scoped[key.split(":", 1)[0]] = val
     return default_reg, scoped, default_scope
 
@@ -598,7 +664,7 @@ def _read_package_manifest(pkg_dir):
             info["manifest_known"] = True
             name = data.get("name")
             if isinstance(name, str) and name.startswith("@") and "/" in name:
-                info["package_scope"] = name.split("/", 1)[0].lower()
+                info["package_scope"] = name.split("/", 1)[0]
             pub_cfg = data.get("publishConfig")
             if isinstance(pub_cfg, dict):
                 reg = pub_cfg.get("registry")
@@ -609,9 +675,9 @@ def _read_package_manifest(pkg_dir):
                     info["publish_config_scope"] = pub_scope
                 for k, v in pub_cfg.items():
                     if isinstance(k, str) and isinstance(v, str):
-                        kl = k.strip().lower()
-                        if kl.startswith("@") and kl.endswith(":registry"):
-                            info["publish_config_scoped"][kl.split(":", 1)[0]] = v
+                        ks = k.strip()
+                        if ks.startswith("@") and ks.endswith(":registry") and len(ks) > len("@:registry"):
+                            info["publish_config_scoped"][ks.split(":", 1)[0]] = v
     return info
 
 
@@ -1374,8 +1440,7 @@ def _parse_publish_command(tokens):
         if arg == "--":
             after_dd = True
             continue
-        low = arg.lower()
-        # Match npm/nopt case-sensitive Boolean semantics for both positive and negated forms.
+        # Match npm/nopt case-sensitive CLI option names and Boolean semantics.
         if arg == "--dry-run":
             if j + 1 < len(args) and args[j + 1] in ("true", "false"):
                 dry_run = args[j + 1] == "true"
@@ -1396,44 +1461,45 @@ def _parse_publish_command(tokens):
         if arg.startswith("--no-dry-run="):
             dry_run = arg.split("=", 1)[1] == "false"
             continue
-        if low.startswith("--@") and ":registry=" in low:
+        if arg.startswith("--@") and ":registry=" in arg:
             flag_key, flag_val = arg.split("=", 1)
-            scope = flag_key[2:].lower().split(":", 1)[0]
-            if len(scope) > 1:
-                flag_scoped_registries[scope] = flag_val
+            if flag_key.endswith(":registry"):
+                scope = flag_key[2:].split(":", 1)[0]
+                if len(scope) > 1:
+                    flag_scoped_registries[scope] = flag_val
             continue
-        if low == "--registry":
+        if arg == "--registry":
             if j + 1 < len(args):
                 flag_registry = args[j + 1]
                 skip_next = True
             continue
-        if low.startswith("--registry="):
+        if arg.startswith("--registry="):
             flag_registry = arg.split("=", 1)[1]
             continue
-        if low == "--userconfig":
+        if arg == "--userconfig":
             if j + 1 < len(args):
                 flag_userconfig = args[j + 1]
                 skip_next = True
             continue
-        if low.startswith("--userconfig="):
+        if arg.startswith("--userconfig="):
             flag_userconfig = arg.split("=", 1)[1]
             continue
-        if low == "--scope":
+        if arg == "--scope":
             if j + 1 < len(args):
                 flag_scope = args[j + 1]
                 skip_next = True
             continue
-        if low.startswith("--scope="):
+        if arg.startswith("--scope="):
             flag_scope = arg.split("=", 1)[1]
             continue
         # Apply directory flags according to each package manager's actual semantics.
         if tool == "npm":
-            if low == "--prefix":
+            if arg == "--prefix":
                 if j + 1 < len(args):
                     npm_prefix = args[j + 1]
                     skip_next = True
                 continue
-            if low.startswith("--prefix="):
+            if arg.startswith("--prefix="):
                 npm_prefix = arg.split("=", 1)[1]
                 continue
             if arg == "-C":
@@ -1441,43 +1507,43 @@ def _parse_publish_command(tokens):
                     npm_prefix = args[j + 1]
                     skip_next = True
                 continue
-            if low in ("--cwd", "--dir") or low.startswith(("--cwd=", "--dir=")):
+            if arg in ("--cwd", "--dir") or arg.startswith(("--cwd=", "--dir=")):
                 tool_dir_unresolved = True
                 continue
         elif tool == "pnpm":
-            if arg == "-C" or low == "--dir":
+            if arg in ("-C", "--dir"):
                 if j + 1 < len(args):
                     tool_cwd = args[j + 1]
                     skip_next = True
                 continue
-            if low.startswith("--dir="):
+            if arg.startswith("--dir="):
                 tool_cwd = arg.split("=", 1)[1]
                 continue
             if arg in ("-r", "--recursive"):
                 has_all_workspaces = True
                 continue
         elif tool in ("yarn", "bun"):
-            if low == "--cwd":
+            if arg == "--cwd":
                 if j + 1 < len(args):
                     tool_cwd = args[j + 1]
                     skip_next = True
                 continue
-            if low.startswith("--cwd="):
+            if arg.startswith("--cwd="):
                 tool_cwd = arg.split("=", 1)[1]
                 continue
-            if tool == "yarn" and low in ("--include", "--exclude", "--from") and j + 1 < len(args):
+            if tool == "yarn" and arg in ("--include", "--exclude", "--from") and j + 1 < len(args):
                 skip_next = True
                 continue
-        if low in ("--workspace", "-w") or low.startswith("--workspace="):
+        if arg in ("--workspace", "-w") or arg.startswith("--workspace="):
             has_single_workspace = True
-            if "=" not in low and j + 1 < len(args) and not args[j + 1].startswith("-"):
+            if "=" not in arg and j + 1 < len(args) and not args[j + 1].startswith("-"):
                 skip_next = True
             continue
         if arg == "--no-workspaces":
             has_all_workspaces = False
             workspaces_disabled = True
             continue
-        if low in ("--workspaces", "-ws"):
+        if arg in ("--workspaces", "-ws"):
             if j + 1 < len(args) and args[j + 1] in ("true", "false"):
                 enabled = args[j + 1] == "true"
                 has_all_workspaces = enabled
@@ -1487,14 +1553,14 @@ def _parse_publish_command(tokens):
                 has_all_workspaces = True
                 workspaces_disabled = False
             continue
-        if low.startswith("--workspaces="):
+        if arg.startswith("--workspaces="):
             enabled = arg.split("=", 1)[1] != "false"
             has_all_workspaces = enabled
             workspaces_disabled = not enabled
             continue
-        if arg == "-F" or low == "--filter" or low.startswith("--filter="):
+        if arg in ("-F", "--filter") or arg.startswith("--filter="):
             has_filter = True
-            if "=" not in low and j + 1 < len(args) and not args[j + 1].startswith("-"):
+            if "=" not in arg and j + 1 < len(args) and not args[j + 1].startswith("-"):
                 skip_next = True
             continue
         if arg.startswith("-"):
@@ -1658,16 +1724,16 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
         for cmd_idx, cmd in enumerate(cmds):
             subshell = cmd.get("subshell")
             if subshell == "(":
-                subshell_stack.append((cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, list(brace_stack)))
+                subshell_stack.append((cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled, list(brace_stack)))
                 brace_stack = []
                 continue
             if subshell == ")":
                 if subshell_stack:
-                    cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, brace_stack = subshell_stack.pop()
+                    cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled, brace_stack = subshell_stack.pop()
                 continue
             if cmd_idx in brace_opens:
                 for _, open_mode in brace_opens[cmd_idx]:
-                    brace_stack.append((open_mode, (cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth)))
+                    brace_stack.append((open_mode, (cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled)))
                     if open_mode == "unresolved":
                         cur_dir = None
                         cur_unresolved = True
@@ -1681,13 +1747,14 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
             if _is_closing_brace_cmd(tokens):
                 if brace_stack:
                     open_mode, saved = brace_stack.pop()
-                    saved_dir, saved_unres, saved_expl, saved_and, saved_cf = saved
+                    saved_dir, saved_unres, saved_expl, saved_and, saved_cf, saved_lastpipe = saved
                     changed = (cur_dir, cur_unresolved, cur_explicit) != (saved_dir, saved_unres, saved_expl)
                     if open_mode == "subshell":
-                        cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth = saved
+                        cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled = saved
                     elif open_mode == "lastpipe":
-                        cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth = saved
-                        if changed and lastpipe_enabled:
+                        effective_lastpipe = saved_lastpipe or lastpipe_enabled
+                        cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled = saved
+                        if changed and effective_lastpipe:
                             cur_dir = None
                             cur_unresolved = True
                             cur_explicit = True
@@ -1701,7 +1768,7 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
                         if changed:
                             cd_and_conditional = True
                 continue
-            if tokens and tokens[0] == "shopt" and "-s" in tokens and "lastpipe" in tokens:
+            if _parse_shopt_lastpipe(tokens):
                 lastpipe_enabled = True
             lead = next((t for t in tokens if t not in ("{", "!")), None)
             in_cf_for_cmd = control_flow_depth > 0
