@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -22,6 +23,21 @@ OLD_LEAD = "22222222-2222-4222-8222-222222222222"
 NEW_LEAD = "33333333-3333-4333-8333-333333333333"
 OTHER_AGENT = "44444444-4444-4444-8444-444444444444"
 UNENROLLED_PEER = "55555555-5555-4555-8555-555555555555"
+
+
+def _extract_complete_nats_url(buf: str, *, eof: bool = False) -> tuple[str | None, str]:
+    """Parse complete newline-terminated nats-server readiness lines without matching partial ports."""
+    pattern = re.compile(r"Listening for client connections on (127\.0\.0\.1:\d+)(?:\s|$)")
+    while "\n" in buf:
+        line, buf = buf.split("\n", 1)
+        m = pattern.search(line.rstrip("\r"))
+        if m:
+            return "nats://" + m.group(1), buf
+    if eof and buf:
+        m = pattern.search(buf.rstrip("\r"))
+        if m:
+            return "nats://" + m.group(1), ""
+    return None, buf
 
 
 def _make_cfg(
@@ -687,8 +703,15 @@ class DisposableBrokerJsConformanceTests(unittest.TestCase):
             f"peer-message.test.js failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}",
         )
 
+    def test_readiness_parser_requires_complete_line_before_matching_port(self):
+        buf = "[123] [INF] Listening for client connections on 127.0.0.1:42"
+        url, buf = _extract_complete_nats_url(buf)
+        self.assertIsNone(url)
+        buf += "195\n[123] [INF] Server is ready\n"
+        url, _ = _extract_complete_nats_url(buf)
+        self.assertEqual(url, "nats://127.0.0.1:42195")
+
     def test_end_to_end_cli_to_coord_daemon_and_disposable_nats_broker(self):
-        import re
         import select
         import shutil
         import time
@@ -733,13 +756,13 @@ class DisposableBrokerJsConformanceTests(unittest.TestCase):
                         break
                     chunk = os.read(stderr_fd, 4096)
                     if not chunk:
+                        nats_url, buf = _extract_complete_nats_url(buf, eof=True)
                         break
                     text = chunk.decode("utf-8", errors="replace")
                     log_chunks.append(text)
                     buf += text
-                    m = re.search(r"Listening for client connections on (127\.0\.0\.1:\d+)", buf)
-                    if m:
-                        nats_url = "nats://" + m.group(1)
+                    nats_url, buf = _extract_complete_nats_url(buf)
+                    if nats_url is not None:
                         break
                 self.assertIsNotNone(nats_url, f"nats-server failed to start: {''.join(log_chunks)}")
 
