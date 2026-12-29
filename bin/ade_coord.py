@@ -1673,6 +1673,9 @@ def peer_message_pull(request, *, cfg=None):
     max_bytes = request.get("max_bytes")
     if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0 or max_bytes > 4 * 1024 * 1024):
         raise CoordinationError("INVALID")
+    after_seq = request.get("after_seq")
+    if after_seq is not None and (type(after_seq) is not int or after_seq < 0):
+        raise CoordinationError("INVALID")
     _, current, caller_owner = _resolve_local_peer_owner_snapshot(request, cfg)
     auth = authority(current)
     payload = {
@@ -1684,6 +1687,8 @@ def peer_message_pull(request, *, cfg=None):
     }
     if max_bytes is not None:
         payload["max_bytes"] = max_bytes
+    if after_seq is not None:
+        payload["after_seq"] = after_seq
     return call("peer-message pull", payload, cfg=cfg)
 
 

@@ -354,22 +354,34 @@ closed (`STALE`), and broker outages fail closed without false acceptance.
   records / 8 KiB) for role transitions and worker reports **plus** 2 records / 2 KiB per
   currently-pending peer message so every accepted peer message can commit its terminal
   `handled` receipt (`STREAM_CAPACITY_RESERVED`; duplicate reconciliation of an already-accepted
-  ID still succeeds). Non-terminal `ADE-inbox-recorded` pull receipts likewise preserve
-  per-pending `handled` receipt capacity plus at least 2 records / 4 KiB.
-- **Accepted vs handled, bounded paginated pull, and handoff survival:** `peer-message send`
+  ID still succeeds). The admitted stream usage snapshot's `state.last_seq` is bound atomically
+  to the guard-batch via `Nats-Expected-Last-Sequence` alongside the role subject revision CAS,
+  serializing shared-stream headroom even across concurrent sends to different roles (retrying
+  on `10071` and re-checking headroom so two concurrent publishers cannot spend the same last
+  slot). Non-terminal `ADE-inbox-recorded` pull receipts likewise bind `Nats-Expected-Last-Sequence`
+  and preserve per-pending `handled` receipt headroom plus at least 2 records / 4 KiB.
+  **Residual pressure from non-peer writers:** non-peer writers (`role` transitions, worker
+  reports/receipts, assignments, aliases, claims, shared operations) intentionally remain free
+  to write into the shared stream reserve that peer admission protects, so heavy non-peer writes
+  after peer admission still consume from the same shared append-only stream; long-term stream
+  capacity still relies on operator generation rotation when `doctor check` warns at >=70%.
+- **Accepted vs handled, bounded cursor-paged pull, and handoff survival:** `peer-message send`
   returns `accepted: true, handled: false`. `peer-message pull` requires verified current active
   local role ownership (`PASEO_AGENT_ID` + local `identity` + `caller_owner` + fresh broker
-  snapshot), scans pending sequences headers-only first, bounds each page by count (default 20,
-  max 100) and cumulative response bytes (4 MiB, returning `total_pending` and `has_more`),
-  commits `ADE-inbox-recorded` only for the returned page (unless `dry_run: true`), and leaves
-  every message retained until explicit `peer-message ack` commits
-  `ade.v1.peer_receipt.<role_id>.<message_id>.handled` (`disposition`: `"handled"` or
-  `"rejected"`, optional bounded `note`) under an atomic role-revision guard-batch. Unhandled
-  peer messages survive handoff, block premature voluntary/non-abandoning retirement
-  (`UNPROCESSED_INBOX_BLOCKS_RETIRE`, guarded by a pre-scan stream `lastSequence` fence on all
-  non-abandoning retirements so a peer message accepted during a drain cannot race past an
-  empty-inbox observation), and can be queried metadata-only by senders via `peer-message status`
-  (never echoing message body).
+  snapshot), scans pending sequences headers-only via `listPendingMeta` with explicit cursor
+  paging (`after_seq` -> `opt_start_seq`, returning `next_cursor`) and bounded scan work
+  (`max_scan` capped at 2048 header frames per call in 256-message fetches, stopping immediately
+  at `limit` and computing O(1) `highwater` via `last_by_subj` when truncated), bounds each
+  page by count (default 20, max 100) and cumulative response bytes (4 MiB, returning
+  `total_pending`, `has_more`, and `next_cursor`), commits `ADE-inbox-recorded` only for the
+  returned page (unless `dry_run: true`), and leaves every message retained until explicit
+  `peer-message ack` commits `ade.v1.peer_receipt.<role_id>.<message_id>.handled`
+  (`disposition`: `"handled"` or `"rejected"`, optional bounded `note`) under an atomic
+  role-revision guard-batch. Unhandled peer messages survive handoff, block premature
+  voluntary/non-abandoning retirement (`UNPROCESSED_INBOX_BLOCKS_RETIRE`, guarded by a
+  pre-scan stream `lastSequence` fence on all non-abandoning retirements so a peer message
+  accepted during a drain cannot race past an empty-inbox observation), and can be queried
+  metadata-only by senders via `peer-message status` (never echoing message body).
 - **Opt-in wake and delayed recovery (`CoordDaemon` + `bin/ade_coord_wake.py`):**
   `CoordDaemon` tails `ade.v1.peer_message.>` alongside `ade.v1.report.>` and `ade.v1.role.>`
   and checks pending typed peer messages via bounded metadata-only `listPendingMeta` (headers-only
