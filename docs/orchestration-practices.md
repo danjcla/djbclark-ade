@@ -403,18 +403,20 @@ Ordinary stalls and hangs follow this section.
    send; if it does, tell the successor (it re-archives the ex-lead) and re-send to it.
    **Lead coverage for every ADE project (operator, 2026-12-29).** Keep a verified open lead for every
    project that uses djbclark-ade, including projects with Hermes lead profiles. Check coverage
-   during fleet sweeps and when taking on project work. Use `bin/ade-lead-of get REPO --json` and inspect
+   during fleet sweeps and when taking on project work. Use `~/src/djbclark-ade/bin/ade-lead-of get REPO --json` and inspect
    the returned agent on the reported daemon. Reuse an unarchived, verified live lead, including one
    that is idle. Follow verified succession for archived leads. If `ensure` holds a closed, unarchived
    enrolled owner, use its existing recovery route. Verify and record an unverified candidate before
    routing work. Resolve an ambiguous owner or unavailable owning host before starting any lead.
-   When there is no verified open lead or held owner, run `bin/ade-lead-of ensure REPO` on the
+   When there is no verified open lead or held owner, run `~/src/djbclark-ade/bin/ade-lead-of ensure REPO` on the
    configured launch host. Pass `--cwd` with the project's canonical checkout when it differs
    from `~/src/REPO`. The current `[lead_launch].hosts` and any project host fence must both admit
    the launch. Exit 4 means check the reported live lead, candidate, enrollment hold, or pending
    launch before taking further action. Verify the resulting lead in the registry and on its
-   daemon. Dann coordinates its own lead launches and retains its open-weights routing policy.
-   [Lead placement](unified-fleet-authority.md) · [Hermes profiles](hermes-lead-profiles.md)
+   daemon. Coordinate lead launches for Dann-owned projects with Dann and use its configured
+   open-weights providers.
+   [Lead placement](unified-fleet-authority.md) · [Hermes profiles](hermes-lead-profiles.md) ·
+   [Dann provider policy](../config/pi-pool-acceptance.toml)
 
 
 8. **Self-archiving finished sessions (operator ruling 2026-11-22; recorded 2026-11-23).** Operator ruling: *"sessions that
