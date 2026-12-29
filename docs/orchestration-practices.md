@@ -401,6 +401,15 @@ Ordinary stalls and hangs follow this section.
    archived agent (the PATH shim and the hook do, docs/archived-send-guard.md; a lead's own archived worker is the one case they let through, ruling 2026-11-21): a message un-archives it, and the resurrected ex-lead then competes with its successor (2026-11-14:
    ex-lead 994234ba was resurrected twice by other repos' leads). A handoff can still land between the inspect and the
    send; if it does, tell the successor (it re-archives the ex-lead) and re-send to it.
+   **Lead coverage for every ADE project (operator, 2026-12-29).** Whenever taking on work for an ADE
+   project or checking a group of projects that use djbclark-ade, verify that each relevant project has
+   an open lead on its owning host. Reuse an open lead, including one that is idle. If no open lead
+   exists, use `bin/ade-lead-of ensure REPO` with that project's canonical checkout and verify the
+   resulting lead in the registry and Paseo before routing work. Apply the project's configured
+   host and provider policy, including Dann's own coordination boundary. Resolve an ambiguous
+   candidate or unreachable host before launching to avoid a second lead. This applies to every
+   project using ADE, including projects with Hermes profiles.
+
 8. **Self-archiving finished sessions (operator ruling 2026-11-22; recorded 2026-11-23).** Operator ruling: *"sessions that
    are no longer needed should always archive themselves"*. Empirical Paseo behavior: plain `paseo agent archive <own id>`
    from inside a running session fails (`rc=1`, agent is currently running), while `paseo agent archive --force <own id>`
