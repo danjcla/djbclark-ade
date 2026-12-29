@@ -147,5 +147,110 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(json.loads(result)["reason"], "duplicate-json-key")
 
 
+def _join(*parts):
+    return "".join(parts)
+
+
+class InputGuardTests(unittest.TestCase):
+    def test_validate_path_rejects_invalid_and_traversal_inputs(self):
+        bad_paths = (
+            "",
+            ".",
+            "..",
+            "../secret.json",
+            "dir/../secret.json",
+            "dir\\..\\secret.json",
+            "-flag",
+            "--flag",
+            "a\x00b.json",
+            "a\x1bb.json",
+            "a\x85b.json",
+            "a\u202eb.json",
+            "a\u2028b.json",
+            "a\ud800b.json",
+            "a" * (evidence.MAX_PATH_LEN + 1),
+            b"bytes.json",
+            123,
+        )
+        for bad in bad_paths:
+            with self.subTest(bad_type=type(bad).__name__, bad_len=len(bad) if hasattr(bad, "__len__") else 0):
+                with self.assertRaisesRegex(evidence.EvidenceError, "invalid-input-path"):
+                    evidence.validate_path(bad)
+        self.assertEqual(evidence.validate_path("prediction.json"), Path("prediction.json"))
+
+    def test_read_input_rejects_symlink_hardlink_fifo_dir_and_oversized(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            regular = root / "regular.json"
+            regular.write_text('{"ok": true}', encoding="utf-8")
+            self.assertEqual(evidence.read_input(regular), {"ok": True})
+
+            symlink = root / "sym.json"
+            symlink.symlink_to(regular)
+            with self.assertRaises(OSError):
+                evidence.read_input(symlink)
+
+            hardlink = root / "hl.json"
+            import os
+            os.link(regular, hardlink)
+            try:
+                with self.assertRaisesRegex(evidence.EvidenceError, "unreadable-input"):
+                    evidence.read_input(regular)
+            finally:
+                hardlink.unlink()
+
+            if hasattr(os, "mkfifo"):
+                fifo = root / "pipe.json"
+                os.mkfifo(fifo)
+                with self.assertRaisesRegex(evidence.EvidenceError, "unreadable-input"):
+                    evidence.read_input(fifo)
+
+            with self.assertRaises((OSError, evidence.EvidenceError)):
+                evidence.read_input(root)
+
+            oversized = root / "oversized.json"
+            oversized.write_bytes(b" " * (evidence.MAX_INPUT + 1))
+            with self.assertRaisesRegex(evidence.EvidenceError, "oversized-input"):
+                evidence.read_input(oversized)
+
+    def test_parse_json_bytes_guards(self):
+        deep = b"[" * (evidence.MAX_JSON_DEPTH + 1) + b"]" * (evidence.MAX_JSON_DEPTH + 1)
+        with self.assertRaisesRegex(evidence.EvidenceError, "json-too-deep"):
+            evidence.parse_json_bytes(deep)
+        with self.assertRaisesRegex(evidence.EvidenceError, "duplicate-json-key"):
+            evidence.parse_json_bytes(b'{"a":1,"a":2}')
+        huge_int = b'{"n":' + b"9" * (evidence.MAX_INT_DIGITS + 1) + b"}"
+        with self.assertRaisesRegex(evidence.EvidenceError, "invalid-json-number"):
+            evidence.parse_json_bytes(huge_int)
+        for bad_num in (b'{"x":NaN}', b'{"x":Infinity}', b'{"x":-Infinity}', b'{"x":1e9999}'):
+            with self.subTest(bad_num=bad_num):
+                with self.assertRaisesRegex(evidence.EvidenceError, "invalid-json-number"):
+                    evidence.parse_json_bytes(bad_num)
+        for bad_enc in (b'{"s":"\\ud800"}', b"\xef\xbb\xbf{}", b"\xff\xfe"):
+            with self.subTest(bad_enc=bad_enc):
+                with self.assertRaisesRegex(evidence.EvidenceError, "invalid-json-encoding"):
+                    evidence.parse_json_bytes(bad_enc)
+        self.assertEqual(evidence.parse_json_bytes(b'{"s":"\\ud83d\\ude00"}'), {"s": "\U0001f600"})
+        self.assertEqual(evidence.parse_json_bytes(b'{"s":"a\\"b\\\\c"}'), {"s": 'a"b\\c'})
+
+    def test_cli_rejects_bad_paths_and_sanitizes_stderr(self):
+        secret = _join("S3c", "r3t", "Arg", "Val", "77")
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "../outside.json", "outcome.json"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout)["reason"], "invalid-input-path")
+
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "a", "b", f"--bad=\x1b[31m{_join('Bea', 'rer ', secret)}\x1b[0m"],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("\x1b", proc.stderr)
+        self.assertNotIn(secret, proc.stderr)
+        self.assertEqual(proc.stderr, "error: invalid arguments\n")
+
+
 if __name__ == "__main__":
     unittest.main()
