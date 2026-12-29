@@ -24,15 +24,10 @@ if ! git remote get-url "$remote" >/dev/null 2>&1; then
 fi
 
 base_ref=
-if git show-ref --verify --quiet refs/remotes/"$remote"/ci/base; then
-  base_ref=refs/remotes/"$remote"/ci/base
-  if git show-ref --verify --quiet refs/heads/ci/base &&
-     ! git merge-base --is-ancestor "$base_ref" refs/heads/ci/base &&
-     git merge-base --is-ancestor refs/heads/ci/base "$base_ref"; then
-    echo "github-ci-run: local ci/base is behind $remote/ci/base; using $remote/ci/base" >&2
-  fi
-elif git show-ref --verify --quiet refs/heads/ci/base; then
+if git show-ref --verify --quiet refs/heads/ci/base; then
   base_ref=refs/heads/ci/base
+elif git show-ref --verify --quiet refs/remotes/"$remote"/ci/base; then
+  base_ref=refs/remotes/"$remote"/ci/base
 else
   echo "github-ci-run: ci/base not found locally or on $remote" >&2
   exit 2
@@ -40,11 +35,11 @@ fi
 
 target_sha=$(git rev-parse --verify "$ref^{commit}")
 short=$(git rev-parse --short=8 "$target_sha")
-slug=$(echo "$ref" | gtr '/:' '--' | gtr -c 'A-Za-z0-9._-' '-' | gsed 's/-\+/-/g; s/^-//; s/-$//')
-[ -n "$slug" ] || slug='head'
+slug=$(echo "$ref" | tr '/:' '--' | tr -c 'A-Za-z0-9._-' '-' | gsed 's/-\+/-/g; s/^-//; s/-$//')
+[ -n "$slug" ] || slug=head
 run_branch="ci/run/${slug}-${short}"
 
-work=$(gmktemp -d)
+work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export GIT_DIR="$top/.git"
 export GIT_INDEX_FILE="$work/index"
@@ -66,7 +61,7 @@ for path in "${overlay_paths[@]}"; do
   fi
 done
 if overlay_git ls-tree -r --name-only "$base_ref" | ggrep -q '^scripts/ci/'; then
-  overlay_git archive "$base_ref" -- scripts/ci | gtar -x -C "$GIT_WORK_TREE"
+  overlay_git archive "$base_ref" -- scripts/ci | tar -x -C "$GIT_WORK_TREE"
 fi
 
 # Neutralise workflows that would fire on a push to ci/run/**.
@@ -173,4 +168,4 @@ if [ -z "$run_id" ] || [ "$run_id" = null ]; then
   exit 1
 fi
 echo "watching run $run_id"
-timeout 480 gh run watch "$run_id" -R "$repo" --exit-status --interval 60
+timeout 480 gh run watch "$run_id" -R "$repo" --exit-status
