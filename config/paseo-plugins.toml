@@ -212,6 +212,17 @@ fork = false
 enabled = true
 
 [[plugin]]
+id = "genui"
+kind = "upstream"
+source = "registry"
+url = "https://plugins.paseo.sh/anh-chu/genui"
+ref = ""
+path = "."
+fork = false
+enabled = true
+host_scope = ["mac", "bigmac", "vps-hub"]
+
+[[plugin]]
 id = "github-board"
 kind = "upstream"
 source = "registry"

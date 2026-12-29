@@ -275,7 +275,7 @@ for plugin in manifest:
     if plugin['enabled'] and plugin['kind'] in ('ade', 'owned'):
         row = dict(id=plugin['id'], source='https://github.com/upstream/example.git')
         assert is_fork_paseo_plugin(row, catalog)[0], row
-assert len([p for p in manifest if p['enabled']]) == 33
+assert len([p for p in manifest if p['enabled']]) == 34
 """
     subprocess.run(["python3", "-c", code, str(ROOT)], env=env, check=True, timeout=15)
 
@@ -869,6 +869,19 @@ def test_manifest_rejects_settings_on_a_disabled_plugin(fleet):
         'state = "off"\n', 'state = "off"\n[plugin.settings.presentation]\nkey = 1\n', 1))
     with pytest.raises(ValueError, match="require an enabled plugin"):
         ade_paseo_plugins.load_manifest(manifest.read_bytes())
+
+
+def test_genui_registry_install_on_operator_hosts_only():
+    rows = ade_paseo_plugins.load_manifest((ROOT / "config/paseo-plugins.toml").read_bytes())
+    plugin = next(p for p in rows if p["id"] == "genui")
+    for host in ("mac", "bigmac", "vps-hub", "dann"):
+        row, = ade_paseo_plugins.inventory([plugin], {}, host, pin_capable=True)
+        action, commands = ade_paseo_plugins.plan(plugin, row, pin_capable=True)
+        if host == "dann":
+            assert not row["in_scope"] and action == "none" and not commands
+        else:
+            assert row["in_scope"] and action == "installed"
+            assert commands == [["install", "--id", "genui", "--", "plugins.paseo.sh/anh-chu/genui"]]
 
 
 def test_repo_manifest_declares_better_paseo_turn_references():
