@@ -227,3 +227,58 @@ def test_set_cli_transport_uses_paired_hosts(tmp_path, monkeypatch, capsys, scen
     else:
         assert rc == lead_of.EXIT_NOT_FOUND
         assert not (records / "project.json").exists()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("scenario", ["live", "archived", "closed", "missing", "offline", "ambiguous"])
+def test_ensure_checks_fleet_before_replacing_locally_missing_lead(fleet_env, tmp_path, monkeypatch, capsys, scenario, dry_run):
+    w = fleet_env
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(lead_of, "enrolled_hold", lambda *a, **k: None)
+    monkeypatch.setattr(lead_of, "_probe_fleet_lead_client", lambda *a, **k: (None, None))
+    row = agent(archived=scenario == "archived")
+    row["status"] = "closed" if scenario == "closed" else "idle"
+    if scenario != "missing":
+        w.rows["srv_dann"][A] = row
+    if scenario == "offline":
+        w.status["srv_bigmac"] = "offline"
+    if scenario == "ambiguous":
+        w.rows["srv_bigmac"][A] = dict(row)
+
+    state = tmp_path / "state"
+    lead_of.write_repo_lead("project", A, source="manual", repo_leads_dir=w.records, state_dir=state, home=w.home)
+    before = w.path.read_bytes()
+    launched = []
+
+    def local_inspect(ident):
+        raise LookupError(ident)
+
+    def launch(*args, **kwargs):
+        launched.append(args)
+        return OLD
+
+    monkeypatch.setattr(lead_of, "paseo_inspect_fn", lambda *a, **k: local_inspect)
+    monkeypatch.setattr(lead_of, "paseo_list_agents_fn", lambda *a, **k: (lambda: []))
+    monkeypatch.setattr(lead_of, "paseo_list_workspaces_fn", lambda *a, **k: (lambda: []))
+    monkeypatch.setattr(lead_of, "plan_lead_launch", lambda *a, **k: ["--provider", "claude/opus-routed"])
+    monkeypatch.setattr(lead_of, "launch_top_level_lead", launch)
+    args = ["--state-dir", str(state), "--repo-leads-dir", str(w.records), "--paseo-home", str(w.home),
+            "ensure", "project", "--cwd", str(tmp_path), "--json"]
+    if dry_run:
+        args.append("--dry-run")
+    rc = lead_of.main(args)
+    captured = capsys.readouterr()
+    if scenario == "live":
+        assert rc == lead_of.EXIT_LIVE, captured.err
+        result = json.loads(captured.out)
+        assert result["status"] == "live" and result["lead"] == A
+        assert launched == [] and w.path.read_bytes() == before
+    elif scenario in ("archived", "missing"):
+        assert rc == lead_of.EXIT_OK, captured.err
+        result = json.loads(captured.out)
+        assert result["status"] == ("dry-run" if dry_run else "opened")
+        assert len(launched) == (0 if dry_run else 1)
+    else:
+        assert rc == lead_of.EXIT_NOT_FOUND, captured.out
+        assert "refusing to open a lead" in captured.err
+        assert launched == [] and w.path.read_bytes() == before

@@ -702,6 +702,8 @@ Two steps of `finish` run after the archive is confirmed (and again on a re-run 
    `set` checks the local Paseo daemon and every enabled registered host. It records the agent only when
    exactly one host has it, every such host answered, and the agent is not archived. Explicit `--offline`
    skips this verification.
+   Before opening a replacement for a lead missing locally, `ensure` checks the fleet too. A live remote lead
+   prevents a new launch, and an incomplete lookup refuses to open one.
    `ensure` (operator ruling 2026-12-05, docs/archived-send-guard.md) is the default when the repo has no live lead: it
    re-checks the recorded lead live under this same lock and, only when it is closed, archived or gone (and no live candidate
    exists), opens and records a fresh top-level Hermes lead (`source: auto-open`). The launch settings and host allowlist

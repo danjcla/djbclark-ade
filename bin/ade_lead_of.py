@@ -2680,6 +2680,7 @@ def ensure_repo_lead(
     fleet_now_ms: Callable[[], int] | None = None,
     identify: Callable[..., bool] | None = None,
     host_resolver: Callable[[Mapping[str, str]], str | None] | None = None,
+    inspect_fleet: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Open and record a fresh top-level lead of `repo` when, and only when, its recorded lead is dead.
 
@@ -3049,12 +3050,41 @@ def ensure_repo_lead(
                 "message": f"opened a fresh {clean} lead {new_id[:7]} ({new_id}), replacing "
                            f"{(dead_id[:7] + ' (' + state + ')') if dead_id else 'none on record'}"}
 
-    if dry_run:
+    def run_decision() -> dict[str, Any]:
         refusal, dead_id, state, where = decide()
-        return refusal if refusal is not None else open_one(dead_id, state, where)
+        if refusal is not None:
+            return refusal
+        if inspect_fleet is not None:
+            # Local absence does not mean a lead recorded by fleet-aware set is dead.
+            current = read_repo_lead(clean, repo_leads_dir=rdir, state_dir=sdir, home=phome, env=e)
+            ids: list[str] = []
+            if current and isinstance(current.get("lead"), str):
+                ids.append(current["lead"])
+            if dead_id:
+                ids.append(dead_id)
+            for ident in dict.fromkeys(ids):
+                if probe_state(inspect, ident)[0] != "gone":
+                    continue
+                try:
+                    info = inspect_fleet(ident)
+                except LookupError:
+                    continue  # every enabled host answered and none has this agent
+                except (OSError, ValueError) as exc:
+                    raise EnsureError(f"cannot confirm that {ident} is gone from the fleet ({exc}); refusing to open a lead") from None
+                st = lead_state(info)
+                if st == "archived":
+                    continue
+                if st == "live":
+                    return {"status": "live", "repo": clean, "lead": ident, "state": "live", "source": "fleet",
+                            "message": f"{clean} already has a live lead {ident[:7]} ({ident}) in the fleet; nothing opened"}
+                raise EnsureError(f"fleet agent {ident} is {st} and not confirmed archived; refusing to open a lead. "
+                                  "Resume it on its host or archive it first")
+        return open_one(dead_id, state, where)
+
+    if dry_run:
+        return run_decision()
     with _repo_lead_lock(clean, repo_leads_dir=rdir, state_dir=sdir, env=e, timeout=lock_timeout):
-        refusal, dead_id, state, where = decide()  # re-checked under the lock: the loser of a race lands in `live` here
-        return refusal if refusal is not None else open_one(dead_id, state, where)
+        return run_decision()  # re-checked under the lock: the loser of a race lands in the live state here
 
 
 def _lead_cwd(repo: str, cwd: str | None, rec: Mapping[str, Any] | None, env: Mapping[str, str]) -> str:
@@ -3340,6 +3370,7 @@ def main(argv: list[str] | None = None) -> int:
                 list_workspaces=paseo_list_workspaces_fn(args.paseo, env=cli_env),
                 cwd=args.cwd, dry_run=args.dry_run, paseo=args.paseo,
                 state_dir=sdir, repo_leads_dir=rdir, home=phome, env=cli_env,
+                inspect_fleet=lambda ident: verify_lead_for_set(ident, args.paseo, home=phome, env=cli_env),
             )
         except (EnsureError, OSError) as exc:
             print(f"ade-lead-of: ensure {clean}: {exc}", file=sys.stderr)
