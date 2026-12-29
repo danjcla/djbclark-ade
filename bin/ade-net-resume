@@ -79,6 +79,10 @@ class ScanError(Exception):
     pass
 
 
+class RepoOwnerError(ScanError):
+    """Operational failure of the repo-wide authority check."""
+
+
 def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
@@ -301,55 +305,109 @@ class Scanner:
                 or (configured_server and configured_server != server)):
             raise ScanError("cannot confirm the local Paseo daemon identity")
 
-        inspect = lead_of.paseo_inspect_fn("paseo")
-        result = lead_of.resolve_repo_lead(self.repo, inspect=inspect, list_agents=self._list_agents, home=home)
+        inspect = (self.inspect_repo_owner if self._use_daemon else
+                   lead_of.paseo_inspect_fn("paseo", timeout=min(5, self.remaining())))
+        list_workspaces = lead_of.paseo_list_workspaces_fn("paseo", timeout=min(5, self.remaining()))
+        agents = self._list_agents()
+        if not isinstance(agents, list):
+            raise ScanError("invalid agent listing")
+        result = lead_of.resolve_repo_lead(self.repo, inspect=inspect, list_agents=lambda: agents,
+                                           list_workspaces=list_workspaces, home=home)
+        if result.get("source") == "record-unconfirmed":
+            raise ScanError("cannot confirm the recorded repo owner")
         aid = result.get("lead") if result.get("verified") is True else None
-        if result.get("source") in ("error", "record-unconfirmed"):
-            return None
-        owner = coord.message_owner_address(f"lead_{self.repo}", allow_draining=False)
-        if owner and (owner.get("agent"), owner.get("server")) != (aid, server):
-            return None
-        _, fleet = lead_of._probe_fleet_lead_client(self.repo, explicit_client=None, env=os.environ, home=home)
-        fleet_record = None
-        if fleet is not None:
-            _, fleet_record, error = fleet
-            if error:
-                return None
-            if fleet_record:
-                owner = fleet_record.get("owner") or {}
-                if (fleet_record.get("state") != "active"
-                        or (owner.get("agent_id"), owner.get("server_id")) != (aid, server)):
-                    return None
-
         if aid is not None and result.get("server_id") != server:
             return None
         recorded = result.get("record") or lead_of.read_repo_lead(self.repo, home=home)
         candidate = aid or result.get("stale_record")
-        watcher_path = Path(os.environ.get("LW_STATE_DIR") or Path.home() / ".local/state/load-watch") / "watcher.json"
-        if os.path.lexists(watcher_path):
-            raw = paseo_client._read_bounded_regular(watcher_path, 16384)
-            watcher = json.loads(raw) if raw is not None else None
-            if not isinstance(watcher, dict):
-                return None
-            if watcher.get("channel") == "paseo":
-                watcher_id = agent_id(watcher.get("target"))
-                if candidate in (watcher_id, succ.effective_lead(watcher_id, home=home)):
-                    return None
-        status, record = lead_of.probe_state(inspect, candidate) if candidate else ("none", None)
-        if record is not None and (record.get("Id") != candidate or lead_of._is_worker_row(record)):
+        if self.is_repo_watcher(candidate, home, server):
             return None
+
+        coord_owner = coord.message_owner_address(f"lead_{self.repo}", allow_draining=False)
+        if coord_owner is not None and (coord_owner.get("agent"), coord_owner.get("server")) != (candidate, server):
+            return None
+        _, fleet = lead_of._probe_fleet_lead_client(self.repo, explicit_client=None, env=os.environ, home=home)
+        if fleet is not None:
+            _, fleet_record, error = fleet
+            if error:
+                raise ScanError("cannot read fleet lead authority")
+            if fleet_record:
+                fleet_owner = fleet_record.get("owner") or {}
+                if (fleet_record.get("state") != "active"
+                        or (fleet_owner.get("agent_id"), fleet_owner.get("server_id")) != (candidate, server)):
+                    return None
+        if result.get("source") == "error":
+            raise ScanError("cannot confirm repo owner through ADE lead discovery")
+
+        record = None
+        status = "none"
+        if candidate:
+            try:
+                record = inspect(candidate)
+            except LookupError:
+                status = "gone"
+            else:
+                if not isinstance(record, dict) or record.get("Id") != candidate:
+                    raise ScanError("invalid repo owner inspection")
+                if lead_of._is_worker_row(record):
+                    return None
+                status = lead_of.lead_state(record)
+                if status == "unknown":
+                    raise ScanError("repo owner state unknown")
         if aid and status in ("live", "error") and record.get("Archived") is False:
             lineage = frozenset(succ.lineage(aid, home=home)) | {aid}
             self.pinned, self.lead, self.leads = aid, aid, lineage
             return record
         clean_absence = candidate is None and recorded is None and result.get("source") == "none"
         recorded_dead = recorded is not None and status in ("closed", "archived", "gone")
-        if (ensure and self.apply and (clean_absence or recorded_dead)
-                and not result.get("candidates") and fleet_record is None and not owner):
-            lead_of.ensure_repo_lead(self.repo, inspect=inspect, list_agents=self._list_agents,
-                                     home=home, lock_timeout=0, require_valid_record=True,
-                                     fleet_host_selector=lambda *_: (lead_of.local_host_name() or "local", server))
+        if ensure and self.apply and (clean_absence or recorded_dead) and not result.get("candidates"):
+            try:
+                outcome = lead_of.ensure_repo_lead(
+                    self.repo, inspect=inspect, list_agents=self._list_agents, list_workspaces=list_workspaces,
+                    home=home, lock_timeout=0, require_valid_record=True,
+                    fleet_host_selector=lambda *_: (lead_of.local_host_name() or "local", server),
+                )
+            except TimeoutError:
+                self.owner_recovery_pending = True
+            else:
+                state = outcome.get("status")
+                if state in ("opened", "live", "in_progress"):
+                    self.owner_recovery_pending = True
+                if state in ("opened", "live"):
+                    # Re-read authority after ensure. Resume only on a fresh tick.
+                    self.repo_owner()
         return None
+
+    def inspect_repo_owner(self, aid):
+        try:
+            return self._daemon().inspect_agent(agent_id(aid), cli_shape=True)
+        except paseo_client.AgentNotFoundError as exc:
+            raise LookupError(aid) from exc
+
+    def is_repo_watcher(self, candidate, home, server):
+        path = Path(os.environ.get("LW_STATE_DIR") or Path.home() / ".local/state/load-watch") / "watcher.json"
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return False
+        raw = paseo_client._read_bounded_regular(path, 16384)
+        watcher = json.loads(raw) if raw is not None else None
+        if not isinstance(watcher, dict) or watcher.get("channel") != "paseo":
+            raise ScanError("invalid watcher registration")
+        watcher_id = agent_id(watcher.get("target"))
+        watcher_home = watcher.get("paseo_home")
+        watcher_server = watcher.get("server_id")
+        if watcher_home is not None and (not isinstance(watcher_home, str) or not Path(watcher_home).is_absolute()):
+            raise ScanError("invalid watcher Paseo home")
+        if watcher_server is not None and (not isinstance(watcher_server, str)
+                                           or not lead_of.SERVER_ID_RE.fullmatch(watcher_server)):
+            raise ScanError("invalid watcher server identity")
+        if candidate == watcher_id:
+            return True
+        if ((watcher_home is not None and Path(watcher_home).resolve() != home.resolve())
+                or (watcher_server is not None and watcher_server != server)):
+            return False
+        return candidate in (set(succ.chain(watcher_id, home=home)) | succ.lineage(watcher_id, home=home))
 
     def repo_owner_still_current(self):
         if self.repo is None:
@@ -388,9 +446,13 @@ class Scanner:
         if self.repo is not None:
             try:
                 return self.repo_owner(ensure=ensure)
-            except (ScanError, lead_of.EnsureError, succ.SuccessionError,
-                    paseo_client.DaemonError, OSError, TypeError, ValueError, AttributeError):
-                return None
+            except coord.CoordinationError as exc:
+                if str(exc) in ("ROLE_RETIRED", "ROLE_NOT_ACTIVE"):
+                    return None
+                raise RepoOwnerError("cannot read coordination lead authority") from exc
+            except (ScanError, lead_of.EnsureError, succ.SuccessionError, paseo_client.DaemonError,
+                    OSError, ValueError, TypeError, AttributeError) as exc:
+                raise RepoOwnerError(str(exc)) from exc
         if self.lead_file is not None:
             self.pinned = read_lead_file(self.lead_file)
         try:
@@ -846,6 +908,8 @@ class Scanner:
                     self.note(history, events, aid, "transition-uncertain", key=episode)
                     continue
                 self.note(history, events, aid, "transition-submitted", key=episode)
+            except RepoOwnerError:
+                raise
             except (ScanError, ValueError, TypeError, AttributeError):
                 self.event(history, row.get("id") if isinstance(row, dict) else None, "unavailable")
 
@@ -1102,6 +1166,8 @@ class Scanner:
                 resumed[pool] = resumed.get(pool, 0) + 1
                 self.cli("send", "--json", "--no-wait", "--behavior", "queue", "--", aid, QUOTA_PROMPT, accepted=True)
                 self.event(history, aid, "submitted", kind="quota")
+            except RepoOwnerError:
+                raise
             except (ScanError, ValueError, TypeError, AttributeError) as exc:
                 self.remaining()  # Expired watch still exits at its deadline.
                 self.note(history, events, aid, "unavailable", key=f"{type(exc).__name__}:{int(time.time() // 600)}",
@@ -1155,9 +1221,11 @@ class Scanner:
                        or not math.isfinite(e["time"]) for e in events):
                     raise ScanError("invalid event history")
                 history.seek(0, 2)
+                self.owner_recovery_pending = False
                 if (self.resolve_lead(ensure=True) if self.repo else self.resolve_lead()) is None:
                     if self.repo is not None:
-                        self.report_missing_owner(history, events)
+                        if not self.owner_recovery_pending:
+                            self.report_missing_owner(history, events)
                         return 0
                     last = next((e for e in reversed(events)
                                  if e.get("action") == "skip-lead-retired" and e.get("pinned") == self.pinned), None)
@@ -1234,6 +1302,8 @@ class Scanner:
                         events.append({"agent": aid, "action": "reserved", "time": time.time(), "signature": signature})
                         self.cli("send", "--json", "--no-wait", "--behavior", "queue", "--", aid, PROMPT, accepted=True)
                         self.event(history, aid, "submitted")
+                    except RepoOwnerError:
+                        raise
                     except (ScanError, ValueError, TypeError, AttributeError):
                         self.remaining()  # Expired watch still exits at its deadline.
                         self.event(history, row.get("id") if isinstance(row, dict) else None, "unavailable")
@@ -1285,6 +1355,11 @@ def main(argv=None):
         parser.error("interval must be 5..300 seconds")
     if args.watch is not None and (not math.isfinite(args.watch) or not 1 <= args.watch <= 3600):
         parser.error("watch must be 1..3600 seconds")
+    if args.repo is not None:
+        try:
+            lead_of.validate_repo(args.repo)
+        except ValueError as exc:
+            parser.error(str(exc))
     try:
         scanner = Scanner(args.lead, args.state_dir, args.apply, args.watch or 120, args.max_error_age_minutes,
                           args.quota, args.only_agent, args.quota_per_pool, args.quota_grace_seconds,

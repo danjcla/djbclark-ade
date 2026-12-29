@@ -195,9 +195,11 @@ one Hermes alert per outage. When creation is allowed, an apply job can ask
 `ade-lead-of ensure` to recover a recorded local lead confirmed closed,
 archived, or gone, or to open the first lead when no owner or candidate
 exists and the repo record is absent. Ensure checks these conditions under
-the existing per-repo lock. The next scan resolves ownership again
-before sending. Unverified candidates, remote owners and watcher registrations
-do not grant resume authority.
+the existing per-repo lock. The job rechecks authority after ensure and
+defers sends until a later verified scan. An enrolled owner that ensure
+cannot replace, a fleet ownership fence, an unverified candidate, or a watcher
+registration defers recovery. A broken daemon, unreadable authority, or
+invalid runtime configuration returns exit 2 without a missing-owner alert.
 
 For a file-managed installation, set `__OWNER_SELECTOR__=--lead-file` and
 `__OWNER__` to the dedicated path `~/.local/state/ade/net-resume/lead` with

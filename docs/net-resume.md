@@ -1,7 +1,8 @@
 # Network recovery for a lead's agents
 
 `bin/ade-net-resume` (2026-11-12) scans `paseo ls -g --background --json` for error-status
-descendants of an explicit full `--lead` UUID or a `--lead-file` path (2026-11-23). Background workspaces are included. Unresolvable unrelated agents are skipped. Ancestry uses inspect's
+descendants of a repository owner selected by `--repo`, an explicit full
+`--lead` UUID, or a `--lead-file` path. Background workspaces are included. Unresolvable unrelated agents are skipped. Ancestry uses inspect's
 `ParentAgentId` and verified completed self-session links from eligible workers (whose successors
 are top-level too); missing records, cycles, archived agents and unknown providers
 cannot authorize a resume. PR 585's auto-permit helper was not on master when
@@ -9,7 +10,7 @@ this tool was built, so this command has its own small ancestry walk.
 
 ```
 bin/ade-net-resume --lead LEAD_UUID
-bin/ade-net-resume --lead-file ~/.local/state/djbclark-ade/supervisor/lead --apply
+bin/ade-net-resume --lead-file ~/.local/state/ade/net-resume/lead --apply
 bin/ade-net-resume --lead LEAD_UUID --apply
 bin/ade-net-resume --lead LEAD_UUID --apply --watch 600 --interval 30
 ```
