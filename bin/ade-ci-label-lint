@@ -1640,15 +1640,50 @@ def _check_run_secrets(step, job_name, lines, path):
             }
 
 
-def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, workflow_defaults_wd=None):
+def _env_lastpipe_startup(wf_env, job_env, step_env):
+    bashopts = None
+    bash_env = None
+    for mapping in (wf_env, job_env, step_env):
+        for key, value in entries(mapping):
+            if key.id != "scalar" or value.id != "scalar":
+                continue
+            if key.value == "BASHOPTS":
+                bashopts = value.value
+            elif key.value == "BASH_ENV":
+                bash_env = value.value
+    if bashopts is not None:
+        if "${{" in bashopts or "$" in bashopts or "lastpipe" in [p.strip() for p in bashopts.split(":")]:
+            return True
+    if bash_env is not None and bool(bash_env.strip()):
+        return True
+    return False
+
+
+def _initial_lastpipe_enabled(shell_node, wf_env, job_env, step_env):
+    if _env_lastpipe_startup(wf_env, job_env, step_env):
+        return True
+    if shell_node is None:
+        return False
+    if shell_node.id != "scalar":
+        return True
+    sh = shell_node.value.strip().lower()
+    if sh in ("bash", "sh"):
+        return False
+    # Treat custom shell templates conservatively since startup flags may enable lastpipe.
+    return True
+
+
+def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, workflow_defaults_wd=None, workflow_defaults_shell=None):
     setup_default_reg = None
     setup_scoped = {}
     setup_dynamic_taint = False
     setup_unconditional_userconfig = False
     setup_any_userconfig = False
+    job_env = field(job, "env")
     wf_reg, wf_scoped, wf_userconfig, wf_scope = _env_registry_values(workflow_env)
-    job_reg, job_scoped, job_userconfig, job_scope = _env_registry_values(field(job, "env"))
+    job_reg, job_scoped, job_userconfig, job_scope = _env_registry_values(job_env)
     job_defaults_wd = field(field(field(job, "defaults"), "run"), "working-directory")
+    job_defaults_shell = field(field(field(job, "defaults"), "run"), "shell")
     repo_root = _workflow_repo_root(workflow_path)
     npmrc_cache = {}
     manifest_cache = {}
@@ -1715,10 +1750,13 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
             cur_dir = resolved_wd
             cur_unresolved = resolved_wd is None
             cur_explicit = True
+        step_shell_node = field(step, "shell")
+        if step_shell_node is None:
+            step_shell_node = job_defaults_shell if job_defaults_shell is not None else workflow_defaults_shell
         subshell_stack = []
         brace_stack = []
         control_flow_depth = 0
-        lastpipe_enabled = False
+        lastpipe_enabled = _initial_lastpipe_enabled(step_shell_node, workflow_env, job_env, field(step, "env"))
         cd_and_conditional = False
 
         cmds = _scan_shell_script(run_node.value)
@@ -1999,6 +2037,7 @@ def lint(path, yaml, *, check_hosted=True, check_npm=True):
     budget = iter(range(MAX_NODES))
     workflow_env = field(workflow, "env")
     workflow_defaults_wd = field(field(field(workflow, "defaults"), "run"), "working-directory")
+    workflow_defaults_shell = field(field(field(workflow, "defaults"), "run"), "shell")
     if check_npm:
         yield from _check_secret_mapping(workflow_env, "<workflow>", lines, path)
     for job_key, job in entries(field(workflow, "jobs")):
@@ -2020,6 +2059,7 @@ def lint(path, yaml, *, check_hosted=True, check_npm=True):
             workflow_env=workflow_env,
             workflow_path=path,
             workflow_defaults_wd=workflow_defaults_wd,
+            workflow_defaults_shell=workflow_defaults_shell,
         )
         if not check_hosted and not needs_npm_host:
             continue

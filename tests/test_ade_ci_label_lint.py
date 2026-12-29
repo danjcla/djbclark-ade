@@ -2369,3 +2369,182 @@ def test_npm_lint_r6_regressions(tmp_path):
         )
         wf = workflow(root, f"jobs:\n  p:\n    runs-on: self-hosted\n    steps:\n      - run: |\n          {script}\n", f"{label}.yml")
         assert run(wf).returncode == expect_rc, label
+
+
+def test_npm_lint_r7_regressions(tmp_path):
+    def make_pair(name):
+        root = tmp_path / name
+        sub = root / "packages" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(
+            json.dumps({"name": "root", "publishConfig": {"registry": "https://packages.internal.example/"}}),
+            encoding="utf-8",
+        )
+        (sub / "package.json").write_text(
+            json.dumps({"name": "sub", "publishConfig": {"registry": "https://registry.npmjs.org"}}),
+            encoding="utf-8",
+        )
+        return root
+
+    for label, body, expect_rc in [
+        (
+            "step-shell-lastpipe-brace",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -O lastpipe -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "step-shell-lastpipe-cd",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -O lastpipe -e {0}
+                    run: |
+                      echo hi | cd packages/sub; npm publish
+            """,
+            1,
+        ),
+        (
+            "job-default-shell-lastpipe",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                defaults:
+                  run:
+                    shell: bash -O lastpipe {0}
+                steps:
+                  - run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "wf-default-shell-lastpipe",
+            """
+            defaults:
+              run:
+                shell: bash -O lastpipe {0}
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "custom-zsh-shell",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: zsh {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "dynamic-shell",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: ${{ inputs.shell }}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "env-bashopts-lastpipe",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash
+                    env:
+                      BASHOPTS: lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "env-bash-env-init",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash
+                    env:
+                      BASH_ENV: ./init.sh
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "builtin-bash-ignores-inner-lastpipe",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash
+                    run: |
+                      echo hi | { shopt -s lastpipe; cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "step-bashopts-empty-overrides-wf",
+            """
+            env:
+              BASHOPTS: lastpipe
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash
+                    env:
+                      BASHOPTS: ""
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "step-bash-overrides-job-custom-shell",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                defaults:
+                  run:
+                    shell: bash -O lastpipe {0}
+                steps:
+                  - shell: bash
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+    ]:
+        r = make_pair(label)
+        assert run(workflow(r, body, f"{label}.yml")).returncode == expect_rc, label
