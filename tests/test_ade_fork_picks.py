@@ -109,7 +109,7 @@ AUDITED = 'audited_base = "v0.21.1"'
 def test_shipped_registry_is_valid():
     entries = fp.load_registry()
     by_id = {e["id"]: e for e in entries}
-    assert len(by_id) == len(entries) == 90
+    assert len(by_id) == len(entries) == 92
     host_channel_sub_recover = by_id["paseo-host-channel-sub-recover"]
     assert host_channel_sub_recover["component"] == "paseo"
     assert host_channel_sub_recover["repo"] == "frdminc/paseo"
@@ -131,6 +131,20 @@ def test_shipped_registry_is_valid():
         assert pick["pr"] == pr
         assert pick["status"] == status
         assert pick["targets"] == targets
+        assert pick["order"] == order
+        assert pick["trial_required"] is False
+    fork15_search_picks = {
+        "paseo-cmdk-sidebar-reveal": (55, "1c28c566ec0a33ae4bedae9a5e27e445cedbd66a", "desktop-build-15", 160),
+        "paseo-cross-tab-full-text-search": (49, "8cd3877b442c84b4ae314323f43d0f954db31d12", "desktop-build-15", 161),
+    }
+    for pick_id, (pr, expected_head, target, order) in fork15_search_picks.items():
+        pick = by_id[pick_id]
+        assert pick["component"] == "paseo"
+        assert pick["repo"] == "frdminc/paseo"
+        assert pick["pr"] == pr
+        assert pick["expected_head"] == expected_head
+        assert pick["targets"] == [target]
+        assert pick["status"] == "carried"
         assert pick["order"] == order
         assert pick["trial_required"] is False
     upstream_backports = {
