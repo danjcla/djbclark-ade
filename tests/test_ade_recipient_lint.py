@@ -90,6 +90,7 @@ def write_tree(root: Path, files: dict[str, str], *, git_init: bool = False) -> 
         # Scripts & workflows
         ("scripts/notify.sh", f'#!/bin/sh\npaseo send --behavior queue {SAMPLE_UUID} "hi"\n', "hardcoded-uuid", SAMPLE_UUID),
         ("scripts/notify-short.sh", '#!/bin/sh\npaseo send --behavior queue 15d8178c "hi"\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-host-short.sh", '#!/bin/sh\npaseo --host vps-hub agent send --behavior queue 15d8178c "hi"\n', "hardcoded-short-recipient", "15d8178c"),
         ("scripts/env-short.sh", '#!/bin/sh\nADE_SUPERVISOR_LEAD=15d8178c ade-supervisor-scan\n', "hardcoded-short-recipient", "15d8178c"),
         (".github/workflows/job.yml", f"name: x\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo {SAMPLE_UUID}\n", "hardcoded-uuid", SAMPLE_UUID),
         ("justfile", f"notify:\n    paseo send --behavior queue {SAMPLE_UUID} hi\n", "hardcoded-uuid", SAMPLE_UUID),
@@ -133,6 +134,36 @@ def write_tree(root: Path, files: dict[str, str], *, git_init: bool = False) -> 
         (
             "bin/dynamic_opt_val.py",
             'def f(mode):\n    return ["paseo", "send", "--behavior", mode, "15d8178c", "hello"]\n',
+            "hardcoded-short-recipient",
+            "15d8178c",
+        ),
+        (
+            "bin/global_host_opt.py",
+            'def f(host):\n    return ["paseo", "--host", host, "agent", "send", "--behavior", "queue", "15d8178c", "hello"]\n',
+            "hardcoded-short-recipient",
+            "15d8178c",
+        ),
+        (
+            "bin/global_host_eq.py",
+            'CMD = ["paseo", "--host=vps-hub", "send", "15d8178c", "hello"]\n',
+            "hardcoded-short-recipient",
+            "15d8178c",
+        ),
+        (
+            "config/launchd/com.djbclark.global_host.plist",
+            '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>ProgramArguments</key><array><string>/opt/homebrew/bin/paseo</string><string>--host</string><string>vps-hub</string><string>agent</string><string>send</string><string>15d8178c</string><string>hello</string></array></dict></plist>\n',
+            "hardcoded-short-recipient",
+            "15d8178c",
+        ),
+        (
+            ".claude/settings.json",
+            json.dumps({"hooks": {"args": ["paseo", "--host", "vps-hub", "agent", "send", "15d8178c", "hi"]}}),
+            "hardcoded-short-recipient",
+            "15d8178c",
+        ),
+        (
+            ".codex/config.toml",
+            'cmd = ["paseo", "--host", "vps-hub", "agent", "send", "15d8178c", "hi"]\n',
             "hardcoded-short-recipient",
             "15d8178c",
         ),
@@ -304,18 +335,26 @@ def test_dynamic_argv_slots_do_not_flag_hex_prompt(tmp_path):
         tmp_path,
         {
             "bin/dynamic_send.py": (
-                'def send_all(target, mode, extra):\n'
+                'def send_all(host, target, mode, extra):\n'
                 '    a = ["paseo", "send", "--behavior", "queue", target, "dead1234"]\n'
                 '    b = ["paseo", "send", "--behavior", mode, target, "dead1234"]\n'
                 '    c = ["paseo", "send", *extra, "dead1234"]\n'
                 '    d = ["paseo", "send", "--", target, "dead1234"]\n'
                 '    e = ["bin/ade-send-registered", target, "dead1234"]\n'
-                '    return (a, b, c, d, e)\n'
+                '    f = ["paseo", "--host", host, "agent", "send", "--behavior", "queue", target, "dead1234"]\n'
+                '    g = ["paseo", "--host", "vps-hub", "send", target, "dead1234"]\n'
+                '    h = ["paseo", "--host", "vps-hub", "ls", "send", "dead1234"]\n'
+                '    return (a, b, c, d, e, f, g, h)\n'
+            ),
+            "scripts/dynamic_host_send.sh": (
+                '#!/bin/sh\n'
+                'paseo --host "$HOST" agent send --behavior queue "$TARGET" dead1234\n'
             ),
             "config/launchd/com.djbclark.prompt.plist": (
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
                 '<plist version="1.0"><dict><key>ProgramArguments</key><array>'
-                '<string>paseo</string><string>send</string>'
+                '<string>paseo</string><string>--host</string><string>vps-hub</string>'
+                '<string>agent</string><string>send</string>'
                 '<string>--behavior</string><string>queue</string>'
                 '<string>__LEAD__</string><string>dead1234</string>'
                 '</array></dict></plist>\n'
@@ -323,6 +362,7 @@ def test_dynamic_argv_slots_do_not_flag_hex_prompt(tmp_path):
             ".claude/settings.json": json.dumps({
                 "commands": [
                     ["paseo", "send", "--behavior", "queue", "__LEAD__", "dead1234"],
+                    ["paseo", "--host", "vps-hub", "agent", "send", "__LEAD__", "dead1234"],
                     ["paseo", "send", 123, "dead1234"],
                 ]
             }),

@@ -197,14 +197,27 @@ SHORT_FIELD_ASSIGN_RE = re.compile(
     r"[ \t]*[:=][ \t]*['\"]?([0-9a-f]{7,8})\b"
 )
 
-PASEO_SEND_HEAD_RE = re.compile(r"\b(?:paseo(?:[ \t]+agent)?[ \t]+send|ade-send-registered)\b")
+PASEO_CMD_HEAD_RE = re.compile(r"\b(?:paseo|ade-send-registered)\b")
 CMD_STOP_RE = re.compile(r"[\n;|&]")
+PASEO_GLOBAL_VALUE_OPTS: frozenset[str] = frozenset({
+    "--host",
+    "-H",
+    "--home",
+    "--url",
+    "--server",
+    "--server-id",
+    "--config",
+    "--timeout",
+    "-o",
+    "--format",
+})
 PASEO_SEND_VALUE_OPTS: frozenset[str] = frozenset({
     "--behavior",
     "--prompt",
     "--prompt-file",
     "--image",
     "--host",
+    "-H",
     "--home",
     "--origin",
     "--delivery-class",
@@ -217,20 +230,55 @@ PASEO_SEND_VALUE_OPTS: frozenset[str] = frozenset({
 })
 
 
+def _find_paseo_send_arg_start(items: list[tuple[str | None, int]], start: int) -> int | None:
+    """Return index of first arg after `[global-opts] [agent] send`, or None if not a send command."""
+    skip_val = False
+    seen_agent = False
+    pos = start
+    while pos < len(items):
+        val, _ = items[pos]
+        if skip_val:
+            skip_val = False
+            pos += 1
+            continue
+        if val is None:
+            return None
+        sval = val.strip()
+        if sval in PASEO_GLOBAL_VALUE_OPTS:
+            skip_val = True
+            pos += 1
+            continue
+        if sval.startswith("-"):
+            pos += 1
+            continue
+        if sval == "agent" and not seen_agent:
+            seen_agent = True
+            pos += 1
+            continue
+        if sval == "send":
+            return pos + 1
+        return None
+    return None
+
+
 def _find_paseo_send_short_ids(text: str) -> list[str]:
     """Linear O(N) scan for 7-8 hex short agent IDs in direct Paseo send commands."""
     if "send" not in text:
         return []
     hits: list[str] = []
-    for m in PASEO_SEND_HEAD_RE.finditer(text):
+    for m in PASEO_CMD_HEAD_RE.finditer(text):
+        head = m.group(0)
         tail = text[m.end():]
         stop = CMD_STOP_RE.search(tail)
         segment = tail[:stop.start()] if stop else tail
-        tokens = segment.split()
+        tokens = [(raw.strip("'\"`,()"), 1) for raw in segment.split()]
+        arg_start = 0 if head == "ade-send-registered" else _find_paseo_send_arg_start(tokens, 0)
+        if arg_start is None:
+            continue
         skip_next = False
         after_dd = False
-        for raw in tokens:
-            tok = raw.strip("'\"`,()")
+        for tok, _ in tokens[arg_start:]:
+            assert tok is not None
             if skip_next:
                 skip_next = False
                 continue
@@ -541,24 +589,16 @@ def _scan_argv(
             continue
 
         base = _argv_basename(stripped)
-        is_paseo_send = base == "ade-send-registered"
-        if not is_paseo_send and stripped == "send":
-            prev1 = items[idx - 1][0] if idx >= 1 else None
-            prev2 = items[idx - 2][0] if idx >= 2 else None
-            if prev1 is not None and _argv_basename(prev1) == "paseo":
-                is_paseo_send = True
-            elif (
-                prev1 is not None
-                and prev1.strip() == "agent"
-                and prev2 is not None
-                and _argv_basename(prev2) == "paseo"
-            ):
-                is_paseo_send = True
+        arg_start: int | None = None
+        if base == "ade-send-registered":
+            arg_start = idx + 1
+        elif base == "paseo":
+            arg_start = _find_paseo_send_arg_start(items, idx + 1)
 
-        if is_paseo_send:
+        if arg_start is not None:
             skip_next = False
             after_dd = False
-            for aval, arg_line in items[idx + 1:]:
+            for aval, arg_line in items[arg_start:]:
                 if aval is None:
                     if skip_next:
                         skip_next = False
