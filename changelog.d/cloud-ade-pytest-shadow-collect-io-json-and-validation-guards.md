@@ -1,4 +1,4 @@
 ### Security
 
-- Hardened shadow collector identity reads using the shared bounded UTF-8 JSON reader and a 64 KiB collector cap. Reject linked or nonregular inputs and keep atomic, private, no-overwrite publication of outcomes (#1892).
-- Bound the read-only Git HEAD check and discard child output on errors. Ensure timeout cleanup handles descendants after their session leader exits (#1892).
+- Hardened shadow collector identity reads with the shared bounded UTF-8 JSON reader and a 64 KiB collector cap. Rejected linked or nonregular inputs and preserved atomic, private, no-overwrite publication of outcomes (#1892).
+- Added bounds to the read-only Git HEAD check and discarded child output on errors. Extended timeout cleanup to descendants whose session leader had exited (#1892).
