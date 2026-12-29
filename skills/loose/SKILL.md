@@ -361,9 +361,10 @@ Workspace archival is a separate operation under `tidy` §G. Active claims
 block `finish_archive`; resolve outstanding work and claims before retrying.
 
 If the Codex Plan plugin enabled Plan mode, evaluate without `--record-decision` first.
-For a finishing worker, call `ade_codex_exit_plan_mode` with
-`resume_implementation=true` after any `/steps` questions. Carry the exact
-timeline ACK into the next turn. In that turn, rerun lifecycle with
+For a finishing worker, call `ade_codex_exit_plan_mode` after any `/steps`
+questions. Exiting only changes the mode. Report the hold to the owning lead
+for explicit continuation and carry the exact timeline ACK into the next turn.
+In that turn, rerun lifecycle with
 `--record-decision` before requesting archive and put the ACK in the final
 response. An idle fleet sweep leaves a worker in its existing mode. If a
 worker is already in manually enabled Plan mode, report the archive hold to

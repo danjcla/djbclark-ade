@@ -12,7 +12,13 @@ NODE = shutil.which("node")
 @pytest.mark.skipif(NODE is None, reason="Node is not installed")
 def test_ade_codex_plan_node_suite():
     result = subprocess.run(
-        [NODE, "--test", "client/commands.test.mjs", "server/codex-plan-lib.test.mjs"],
+        [
+            NODE,
+            "--test",
+            "client/commands.test.mjs",
+            "server/codex-plan-lib.test.mjs",
+            "server/decisions.test.mjs",
+        ],
         cwd=PLUGIN,
         capture_output=True,
         text=True,
