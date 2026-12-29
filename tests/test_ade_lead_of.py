@@ -308,6 +308,9 @@ def test_cli_end_to_end_get_set_list(tmp_path):
     fake_paseo.write_text(f"""#!/usr/bin/env python3
 import json, sys
 a = sys.argv[1:]
+if a[:2] == ["host", "ls"]:
+    print("[]")
+    sys.exit(0)
 if a[:2] == ["agent", "inspect"]:
     if a[2] == {A!r}:
         print(json.dumps({{"Id": {A!r}, "Archived": False, "Cwd": {str(repo_dir)!r}, "Name": "LEAD delta", "WorkspaceId": {WKS_LEAD!r}}}))
@@ -575,6 +578,9 @@ import json, os, sys
 with open({str(seen_homes)!r}, "a") as fh:
     fh.write(os.environ.get("PASEO_HOME", "") + "\\n")
 a = sys.argv[1:]
+if a[:2] == ["host", "ls"]:
+    print("[]")
+    sys.exit(0)
 if a[:2] == ["agent", "inspect"] and a[2] == {A!r}:
     if os.environ.get("FAKE_BAD_JSON"):
         print("not-json")

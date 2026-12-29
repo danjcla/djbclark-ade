@@ -1954,6 +1954,7 @@ def _cli_fleet_from_paseo(
     home: Path,
     local_inspect: Callable[[str], dict[str, Any]],
     timeout: int = 5,
+    strict: bool = False,
 ) -> _CliFleet | None:
     """Build a `_CliFleet` from `paseo host ls --json` when paired remote hosts exist, else None."""
     tenv = dict(env)
@@ -1966,15 +1967,23 @@ def _cli_fleet_from_paseo(
             check=False,
             env=tenv,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if strict:
+            raise OSError(f"cannot discover Paseo hosts: {exc}") from exc
         return None
     if proc.returncode != 0:
+        if strict:
+            raise OSError(f"cannot discover Paseo hosts: host ls exited {proc.returncode}")
         return None
     try:
         raw_hosts = json.loads(proc.stdout)
-    except ValueError:
+    except ValueError as exc:
+        if strict:
+            raise OSError("cannot discover Paseo hosts: invalid JSON") from exc
         return None
     if not isinstance(raw_hosts, list):
+        if strict:
+            raise OSError("cannot discover Paseo hosts: expected a list")
         return None
 
     self_host: dict[str, Any] = {}
@@ -2002,9 +2011,13 @@ def _cli_fleet_from_paseo(
 
     hosts: dict[str, dict[str, Any]] = {}
     for row in raw_hosts:
+        if strict and not isinstance(row, dict):
+            raise OSError("cannot discover Paseo hosts: invalid host entry")
         if not isinstance(row, dict) or row.get("enabled") is False:
             continue
         sid = row.get("serverId")
+        if strict and (not isinstance(sid, str) or not SERVER_ID_RE.fullmatch(sid)):
+            raise OSError("cannot discover Paseo hosts: invalid server identity")
         if not isinstance(sid, str) or not SERVER_ID_RE.fullmatch(sid) or sid == local_server:
             continue
         hosts[sid] = row
@@ -2667,6 +2680,7 @@ def ensure_repo_lead(
     fleet_now_ms: Callable[[], int] | None = None,
     identify: Callable[..., bool] | None = None,
     host_resolver: Callable[[Mapping[str, str]], str | None] | None = None,
+    inspect_fleet: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Open and record a fresh top-level lead of `repo` when, and only when, its recorded lead is dead.
 
@@ -3036,12 +3050,41 @@ def ensure_repo_lead(
                 "message": f"opened a fresh {clean} lead {new_id[:7]} ({new_id}), replacing "
                            f"{(dead_id[:7] + ' (' + state + ')') if dead_id else 'none on record'}"}
 
-    if dry_run:
+    def run_decision() -> dict[str, Any]:
         refusal, dead_id, state, where = decide()
-        return refusal if refusal is not None else open_one(dead_id, state, where)
+        if refusal is not None:
+            return refusal
+        if inspect_fleet is not None:
+            # Local absence does not mean a lead recorded by fleet-aware set is dead.
+            current = read_repo_lead(clean, repo_leads_dir=rdir, state_dir=sdir, home=phome, env=e)
+            ids: list[str] = []
+            if current and isinstance(current.get("lead"), str):
+                ids.append(current["lead"])
+            if dead_id:
+                ids.append(dead_id)
+            for ident in dict.fromkeys(ids):
+                if probe_state(inspect, ident)[0] != "gone":
+                    continue
+                try:
+                    info = inspect_fleet(ident)
+                except LookupError:
+                    continue  # every enabled host answered and none has this agent
+                except (OSError, ValueError) as exc:
+                    raise EnsureError(f"cannot confirm that {ident} is gone from the fleet ({exc}); refusing to open a lead") from None
+                st = lead_state(info)
+                if st == "archived":
+                    continue
+                if st == "live":
+                    return {"status": "live", "repo": clean, "lead": ident, "state": "live", "source": "fleet",
+                            "message": f"{clean} already has a live lead {ident[:7]} ({ident}) in the fleet; nothing opened"}
+                raise EnsureError(f"fleet agent {ident} is {st} and not confirmed archived; refusing to open a lead. "
+                                  "Resume it on its host or archive it first")
+        return open_one(dead_id, state, where)
+
+    if dry_run:
+        return run_decision()
     with _repo_lead_lock(clean, repo_leads_dir=rdir, state_dir=sdir, env=e, timeout=lock_timeout):
-        refusal, dead_id, state, where = decide()  # re-checked under the lock: the loser of a race lands in `live` here
-        return refusal if refusal is not None else open_one(dead_id, state, where)
+        return run_decision()  # re-checked under the lock: the loser of a race lands in the live state here
 
 
 def _lead_cwd(repo: str, cwd: str | None, rec: Mapping[str, Any] | None, env: Mapping[str, str]) -> str:
@@ -3141,6 +3184,95 @@ def _insert_default_get(argv: list[str]) -> list[str]:
     return argv
 
 
+def verify_lead_for_set(agent_id: str, paseo: str = "paseo", *, home: Path,
+                        env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Read-only fleet verification before recording a manual lead.
+
+    Unlike the read-only lookup, a write requires every enabled registered host to answer:
+    an unreachable host could hold another copy of the same agent.
+    """
+    tenv = _env(env)
+
+    def incomplete(fleet: Any) -> str:
+        hosts = ", ".join(fleet.host_name(s) or s for s in sorted(fleet.unavailable))
+        return f"agent lookup incomplete: cannot verify Paseo host(s) {hosts}; retry when every enabled host is reachable"
+
+    def checked(fleet: Any) -> dict[str, Any]:
+        try:
+            info = fleet.inspect(agent_id)
+        except LookupError as exc:
+            if fleet.unavailable:
+                raise OSError(incomplete(fleet)) from exc
+            raise
+        except paseo_client.DaemonError as exc:
+            from ade_paseo_fleet import AmbiguousAgentError
+
+            if fleet.unavailable and not isinstance(exc, AmbiguousAgentError):
+                raise OSError(incomplete(fleet)) from exc
+            raise OSError(str(exc)) from exc
+        if fleet.unavailable:
+            raise OSError(incomplete(fleet))
+        return info
+
+    if paseo_client.transport_mode(cli_override=paseo, env=tenv) == "cli":
+        local = paseo_inspect_fn(paseo, env=tenv)
+        local_errors: list[BaseException] = []
+
+        def local_inspect(ident: str) -> dict[str, Any]:
+            try:
+                data = local(ident)
+            except (OSError, ValueError) as exc:
+                local_errors.append(exc)
+                raise
+            if not isinstance(data, dict):
+                raise OSError("paseo agent inspect returned invalid data")
+            if "Id" in data and data["Id"] != ident:
+                exc = OSError("Paseo returned a different agent identity")
+                local_errors.append(exc)
+                raise exc
+            return data
+
+        cli_fleet = _cli_fleet_from_paseo(paseo, env=tenv, home=home, local_inspect=local_inspect, strict=True)
+        if cli_fleet is None:
+            # Discovery succeeded and reported no other enabled hosts.
+            info = local(agent_id)
+            if isinstance(info, dict) and "Id" in info and info["Id"] != agent_id:
+                raise OSError("Paseo returned a different agent identity")
+            return info
+
+        run_json = cli_fleet._run_json
+
+        def checked_run_json(args: list[str], *, target: str | None = None,
+                             timeout: int | None = None) -> tuple[int, Any, str]:
+            rc, result, err = run_json(args, target=target, timeout=timeout)
+            if rc == 0 and (not isinstance(result, dict) or result.get("Id") != agent_id):
+                return -2, None, "Paseo returned a different or missing agent identity"
+            if rc > 0 and "ambiguous" in err.lower():
+                from ade_paseo_fleet import AmbiguousAgentError
+
+                raise AmbiguousAgentError(f"agent {agent_id} is ambiguous in Paseo")
+            return rc, result, err
+
+        cli_fleet._run_json = checked_run_json  # type: ignore[method-assign]
+        try:
+            info = checked(cli_fleet)
+        except (LookupError, OSError) as exc:
+            if local_errors:
+                raise OSError(str(local_errors[0])) from exc
+            raise
+        if local_errors:
+            raise OSError(str(local_errors[0]))
+        return info
+
+    from ade_paseo_fleet import Fleet
+
+    try:
+        with Fleet(paseo_client.PaseoClient(env=tenv, timeout=5)) as fleet:
+            return checked(fleet)
+    except paseo_client.DaemonError as exc:
+        raise OSError(f"paseo fleet inspect failed: {exc}") from exc
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = _insert_default_get(list(sys.argv[1:] if argv is None else argv))
     p = argparse.ArgumentParser(prog="ade-lead-of", description=__doc__)
@@ -3238,6 +3370,7 @@ def main(argv: list[str] | None = None) -> int:
                 list_workspaces=paseo_list_workspaces_fn(args.paseo, env=cli_env),
                 cwd=args.cwd, dry_run=args.dry_run, paseo=args.paseo,
                 state_dir=sdir, repo_leads_dir=rdir, home=phome, env=cli_env,
+                inspect_fleet=lambda ident: verify_lead_for_set(ident, args.paseo, home=phome, env=cli_env),
             )
         except (EnsureError, OSError) as exc:
             print(f"ade-lead-of: ensure {clean}: {exc}", file=sys.stderr)
@@ -3289,9 +3422,8 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_USAGE
         cwd = args.cwd
         if not args.offline:
-            inspect = paseo_inspect_fn(args.paseo, env=cli_env)
             try:
-                info = inspect(args.agent_id)
+                info = verify_lead_for_set(args.agent_id, args.paseo, home=phome, env=cli_env)
             except LookupError:
                 print(f"ade-lead-of: agent {args.agent_id} not found in Paseo", file=sys.stderr)
                 return EXIT_NOT_FOUND
