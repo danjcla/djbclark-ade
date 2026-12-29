@@ -1714,38 +1714,23 @@ class ArchiveRequestService:
             if agent_id in post_watcher_ids:
                 results.append({"file": path.name, "agent_id": agent_id, "action": "skip", "reason": "standing-watcher"})
                 continue
-            if post_watcher != current_watcher or post_watcher_live != current_watcher_live:
-                try:
-                    post_auth_skip = self._verify_request_target_authority(
-                        agent_id,
-                        fresh_info,
-                        record,
-                        current_watcher=post_watcher,
-                        current_watcher_live=post_watcher_live,
-                    )
-                except (ArchiveRequestRefused, PaseoUnavailableError) as exc:
-                    errors += 1
-                    results.append(
-                        {
-                            "file": path.name,
-                            "agent_id": agent_id,
-                            "target_id": target_id,
-                            "action": "error",
-                            "reason": bounded_text(exc),
-                        }
-                    )
-                    continue
-                if post_auth_skip is not None:
-                    results.append(
-                        {
-                            "file": path.name,
-                            "agent_id": agent_id,
-                            "target_id": target_id,
-                            "action": "skip",
-                            "reason": post_auth_skip,
-                        }
-                    )
-                    continue
+            if (
+                post_watcher_ids != watcher_ids
+                or post_watcher != current_watcher
+                or post_watcher_live != current_watcher_live
+            ):
+                # Watcher state shifted during target-authority reads; defer fail-closed to next sweep
+                # without repeating blocking target reads after the final protection check.
+                results.append(
+                    {
+                        "file": path.name,
+                        "agent_id": agent_id,
+                        "target_id": target_id,
+                        "action": "skip",
+                        "reason": "watcher-state-changed",
+                    }
+                )
+                continue
 
             # Apply: non-forced exact-ID archive, NEVER --force, NEVER workspace archive.
             proc = self._run_cmd(

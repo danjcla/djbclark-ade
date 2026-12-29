@@ -1070,9 +1070,11 @@ action before ending its turn:
    and caller liveness/succession per pending request; immediately before each
    `paseo agent archive` apply, refreshes the requester inspect snapshot and target-authority
    proofs first and then rechecks caller authority and watcher registration/protected IDs
-   after those blocking reads finish (minimizing check-to-archive drift, while remaining
-   non-atomic across the final check and the Paseo archive RPC because `watcher.json` and
-   Paseo share no cross-daemon transaction lock).
+   after those blocking reads finish (deferring fail-closed to the next sweep as
+   `watcher-state-changed` if watcher state shifted during validation rather than repeating
+   blocking target reads; this keeps the remaining non-atomic boundary strictly between the
+   final check and the Paseo archive RPC because `watcher.json` and Paseo share no
+   cross-daemon transaction lock).
    Verifies the sweeping caller is a live (`Archived: false`), unreplaced Paseo agent
    (`sweep --all` by a Paseo agent requires the verified live standing watcher, and
    `sweep --all --apply` refuses an unauthenticated shell with no verified watcher identity;

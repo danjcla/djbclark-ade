@@ -2041,3 +2041,51 @@ def test_sweep_rechecks_watcher_after_final_target_authority_reads_and_refreshes
     assert out_c["results"][0]["reason"] == "stale-target-authority"
     assert json.loads(p_c.read_text(encoding="utf-8"))["status"] == "pending"
     assert not any(c[1:3] == ["agent", "archive"] for c in fake_c.calls)
+
+    # Case D (R3 P2): During a normal lead sweep of a valid lead-addressed request, two unrelated watchers
+    #                 rotate during the final target-authority lead inspect -> defer fail-closed to next sweep
+    #                 (`watcher-state-changed`) without repeating blocking target-authority reads or archiving!
+    tmp_d = tmp_path / "case_d"
+    _write_agent_label(tmp_d / "paseo-home", SELF_ID, LEAD_NEW)
+    p_d = _seed_request(tmp_d, SELF_ID, LEAD_NEW, target_kind="lead")
+    fake_d = FakePaseo(
+        agents={
+            SELF_ID: _agent(SELF_ID, status="idle"),
+            LEAD_NEW: _agent(LEAD_NEW, status="running"),
+            WATCHER_ID: _agent(WATCHER_ID, status="running"),
+            watcher_new: _agent(watcher_new, status="running"),
+        },
+        listed=[SELF_ID, LEAD_NEW, WATCHER_ID, watcher_new],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
+    )
+    saw_fresh_self_inspect_d = False
+    rotated_d = False
+    self_inspects_d = 0
+    lead_inspects_after_rotation_d = 0
+
+    def rotate_unrelated_watchers_during_final_lead_inspect_d(argv: list[str], **kwargs):
+        nonlocal saw_fresh_self_inspect_d, rotated_d, self_inspects_d, lead_inspects_after_rotation_d
+        res = fake_d(argv, **kwargs)
+        if argv[:3] == ["paseo", "agent", "inspect"] and argv[3] == SELF_ID:
+            self_inspects_d += 1
+            if self_inspects_d == 2:
+                saw_fresh_self_inspect_d = True
+        elif saw_fresh_self_inspect_d and argv[:3] == ["paseo", "agent", "inspect"] and argv[3] == LEAD_NEW:
+            if not rotated_d:
+                rotated_d = True
+                fake_d.watcher_payload = {"channel": "paseo", "target": watcher_new}
+            else:
+                # Only the single final `_verify_live_sweep_caller(LEAD_NEW)` inspect may run;
+                # target-authority must NOT repeat a second lead inspect after the final check!
+                lead_inspects_after_rotation_d += 1
+        return res
+
+    svc_d = _make_service(tmp_d, rotate_unrelated_watchers_during_final_lead_inspect_d, env={"PASEO_AGENT_ID": LEAD_NEW})
+    out_d = svc_d.sweep(apply=True, all_requests=False)
+    assert rotated_d is True
+    assert lead_inspects_after_rotation_d == 1  # only _verify_live_sweep_caller, zero repeated target-authority reads
+    assert out_d["errors"] == 0
+    assert out_d["results"][0]["action"] == "skip"
+    assert out_d["results"][0]["reason"] == "watcher-state-changed"
+    assert json.loads(p_d.read_text(encoding="utf-8"))["status"] == "pending"
+    assert not any(c[1:3] == ["agent", "archive"] for c in fake_d.calls)
