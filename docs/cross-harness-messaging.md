@@ -130,10 +130,20 @@ Run `ade-send-registered` from any project. The ADE installer links the command 
 `ade-install apply --id ade-send-registered --yes`. The full checkout path works before
 the link is installed.
 
-For an **enrolled coordination role**, prefer explicit `--role ROLE_ID` so ordinary
-peer-to-lead messages go straight to the durable JetStream inbox (`ade.v1.peer_message.*`)
-independent of whether the lead's Paseo session is live, hung, archived, missing, or
-mid-handoff (`docs/nats-coordination.md`):
+For an **enrolled coordination lead**, use the role-addressed durable ADE send
+(`--role ROLE_ID`) when the role is known, or the registered UUID resolver
+(`ade-send-registered <uuid> --prompt ...`) when the recipient UUID is verified
+enrolled, so ordinary peer-to-lead messages go to the durable JetStream inbox
+(`ade.v1.peer_message.*`) independent of whether the lead's Paseo session is live,
+hung, archived, missing, or mid-handoff (`docs/nats-coordination.md`).
+**Durability prerequisites:** JetStream durability applies **only** when the
+destination role is enrolled and the send returns broker acceptance
+(`status: "broker-accepted"`, `accepted: true`, exit 5). Pass an explicit
+caller-owned `--msg-id` for idempotent retries; when omitted, `ade_coord.py`
+persists the generated metadata-only send intent before publish and surfaces
+`role_id`/`message_id` on failure so ambiguous outcomes remain reconcilable.
+Broker acceptance never implies handling (`handled: true` requires explicit ack
+under current active role ownership).
 
 ```sh
 # Explicit role-addressed durable send (exit 5 = broker-accepted, handled=false)
@@ -151,9 +161,11 @@ When addressed by a positional **recipient UUID** on an enrolled host, `ade-send
 routes `--prompt`/`--prompt-file` through the durable role inbox whenever authenticated role
 routing resolves from the enrolled config/registry or a completed local handoff predecessor
 (failing closed if the broker is unavailable, rather than silently downgrading to volatile
-Paseo delivery). Pass `--legacy-paseo` for a deliberate legacy native Paseo send to an
-enrolled UUID, or use positional UUIDs for unenrolled peers, legacy `--ack`, and legacy
-`--check-ack --peer-server`.
+Paseo delivery). Plain native Paseo (`paseo send --json --no-wait --behavior queue` or
+`ade-send-registered --legacy-paseo`) remains the transport for **unenrolled peers** and
+**intentional control operations**, keeping the low-level native CLI and its existing
+consumers compatible (along with positional UUIDs for unenrolled peers, legacy `--ack`, and
+legacy `--check-ack --peer-server`).
 
 For unenrolled peers or `--legacy-paseo`, use the full recipient UUID. `ade-send-registered`
 searches the calling daemon and its enabled registered hosts, resolves a verified successor,

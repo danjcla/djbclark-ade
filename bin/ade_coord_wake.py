@@ -10,7 +10,10 @@ import subprocess
 import time
 import uuid
 from ade_coord import call, CoordinationError, authority, _sibling, metric
-from ade_send_origin import origin_env_for_argv
+from ade_send_origin import origin_env_for_argv, clients_compatible, ADE_SEND_ORIGIN_OFF
+
+PEER_WAKE_META_LIMIT = 64
+PEER_WAKE_SYSTEM_ORIGIN = "ade:coord-wake"
 
 def native(argv):
     paseo_bin=(os.environ.get("ADE_PASEO_BIN") or "").strip() or "paseo"
@@ -45,19 +48,19 @@ def status(cfg,role):
 def blockers(cfg,role,epoch):
     return [row["id"] for row in status(cfg,role) if row["epoch"]==epoch and row["status"] in ("RESERVED","UNKNOWN","ACCEPTED_UNCONFIRMED")]
 
-def _wake_prompt(role, report_ids, peer_ids):
+def _wake_prompt(role, report_ids, peer_count):
     """Build a bounded notifier prompt that never copies peer message bodies or subjects."""
-    if report_ids and peer_ids:
+    if report_ids and peer_count:
         return (
             f"ADE durable inbox changed for role {role} "
-            f"({len(report_ids)} report(s), {len(peer_ids)} peer message(s) pending). "
+            f"({len(report_ids)} report(s), {peer_count} peer message(s) pending). "
             "Read worker reports under current active owner authority (`bin/ade-coord inbox pull` / `inbox ack`) "
             "and pull/ack peer messages (`bin/ade-coord peer-message pull` / `peer-message ack`). "
             "Neither broker acceptance nor this wake implies intake, understanding, or handling."
         )
-    if peer_ids:
+    if peer_count:
         return (
-            f"ADE durable peer inbox has {len(peer_ids)} pending message(s) for role {role}. "
+            f"ADE durable peer inbox has {peer_count} pending message(s) for role {role}. "
             "Pull under current active owner authority with `bin/ade-coord peer-message pull` "
             "and explicitly acknowledge each handled item with `bin/ade-coord peer-message ack` "
             f"(or `bin/ade-send-registered --role {role} --ack <message_id>`). "
@@ -77,28 +80,49 @@ def _local_paseo_ws():
     return paseo_client.WsClient(target.ws_url, timeout=10, auth=paseo_client.read_local_auth())
 
 
-def _peer_ws_preflight(ws, record):
-    """Connect and verify serverId, Fork 13 nonAgentMessageQueueArchiveGuard, and unarchived idle owner."""
+def _host_admitted_for_system_origin():
+    env = os.environ
+    if env.get(ADE_SEND_ORIGIN_OFF):
+        return False
+    return bool(clients_compatible((), env))
+
+
+def _peer_ws_preflight(ws, record, *, host_admitted=None):
+    """Connect and verify serverId, safe non-resurrecting wake capability, and unarchived idle owner.
+
+    Returns `(refused_result, wake_mode)` where `wake_mode` is:
+      - `"system-origin"`: Fork 15+ (`features.systemMessageOrigin` + host in `[messaging].system_origin_hosts`).
+        Sends `sourceOrigin` and omits `unarchive` -> implies no unarchive AND no Stop hold.
+      - `"archive-guard"`: Fork 13+ (`features.nonAgentMessageQueueArchiveGuard`).
+        Sends `unarchive: False` and omits `sourceOrigin` -> guarantees no unarchive (Stop-hold caveat applies).
+    """
     server_info = ws.connect()
     if not isinstance(server_info, dict) or server_info.get("serverId") != record["owner"]["server"]:
-        return {"status": "refused-daemon", "processed": False, "handled": False}
+        return {"status": "refused-daemon", "processed": False, "handled": False}, None
     features = server_info.get("features")
-    if not isinstance(features, dict) or features.get("nonAgentMessageQueueArchiveGuard") is not True:
-        return {"status": "refused-archive-guard-unsupported", "processed": False, "handled": False}
+    if not isinstance(features, dict):
+        return {"status": "refused-archive-guard-unsupported", "processed": False, "handled": False}, None
+    admitted = _host_admitted_for_system_origin() if host_admitted is None else bool(host_admitted())
+    if admitted and features.get("systemMessageOrigin") is True:
+        wake_mode = "system-origin"
+    elif features.get("nonAgentMessageQueueArchiveGuard") is True:
+        wake_mode = "archive-guard"
+    else:
+        return {"status": "refused-archive-guard-unsupported", "processed": False, "handled": False}, None
     target = record["owner"]["agent"]
     try:
         agent = ws.fetch_agent(target, timeout=10)
     except Exception:  # noqa: BLE001 - absent/uninspectable target fails closed before any wake intent
-        return {"status": "refused-target", "processed": False, "handled": False}
+        return {"status": "refused-target", "processed": False, "handled": False}, None
     if not isinstance(agent, dict) or agent.get("id") != target or agent.get("archivedAt") is not None:
-        return {"status": "refused-target", "processed": False, "handled": False}
+        return {"status": "refused-target", "processed": False, "handled": False}, None
     if agent.get("status") not in ("idle", "closed") or agent.get("pendingPermissions") != []:
-        return {"status": "deferred-busy", "processed": False, "handled": False}
-    return None
+        return {"status": "deferred-busy", "processed": False, "handled": False}, None
+    return None, wake_mode
 
 
 def _is_definite_pre_enqueue_refusal(reply, target):
-    """True only when Fork 13 positively refused before enqueueing (archived or missing target)."""
+    """True only when the Paseo daemon positively refused before enqueueing (archived or missing target)."""
     if not isinstance(reply, dict) or reply.get("accepted") is not False or reply.get("agentId") != target:
         return False
     err = str(reply.get("error") or "").strip().lower()
@@ -112,7 +136,7 @@ def _is_definite_pre_enqueue_refusal(reply, target):
     )
 
 
-def wake(cfg,role,*,protocol=call,native_call=native,ws_factory=None):
+def wake(cfg,role,*,protocol=call,native_call=native,ws_factory=None,host_admitted=None):
     if cfg["roles"].get(role,{}).get("wake") is not True:
         return {"status":"disabled","processed":False,"handled":False}
     admission=_sibling("ade_coord_resources").admission
@@ -123,65 +147,97 @@ def wake(cfg,role,*,protocol=call,native_call=native,ws_factory=None):
             return {"status":"refused-remote","processed":False,"handled":False}
         auth=authority(current)
         pending_reports=protocol("inbox list",{"snapshot":current,"authority":auth},cfg=cfg) or []
-        pending_peers=[]
+        peer_total=0
+        peer_highwater=0
+        peer_ids=[]
+        peer_truncated=False
+        peer_query_degraded=False
         try:
-            pending_peers=protocol("peer-message list",{"snapshot":current,"authority":auth},cfg=cfg) or []
+            peer_meta=protocol(
+                "peer-message list-meta",
+                {"snapshot":current,"authority":auth,"limit":PEER_WAKE_META_LIMIT},
+                cfg=cfg,
+            )
+            if isinstance(peer_meta,dict):
+                peer_total=int(peer_meta.get("total_pending") or 0)
+                peer_highwater=int(peer_meta.get("highwater") or 0)
+                peer_truncated=bool(peer_meta.get("truncated"))
+                raw_items=peer_meta.get("items") or []
+                peer_ids=sorted(
+                    str(item["message_id"])
+                    for item in raw_items
+                    if isinstance(item,dict) and item.get("message_id")
+                )
         except CoordinationError as exc:
             if str(exc) not in ("INVALID_COMMAND","INVALID"):
-                raise
-        revisions=[row["revision"] for row in pending_reports]+[row["revision"] for row in pending_peers]
-        if not revisions:return {"status":"empty","processed":False,"handled":False}
+                # Keep worker-report wakes viable even if peer-inbox metadata lookup fails.
+                peer_query_degraded=True
+        revisions=[row["revision"] for row in pending_reports]
+        if peer_highwater>0:
+            revisions.append(peer_highwater)
+        if not revisions:
+            if peer_query_degraded:
+                return {"status":"deferred-peer-query","processed":False,"handled":False}
+            return {"status":"empty","processed":False,"handled":False}
         highwater=max(revisions)
         owner=json.dumps(record["owner"],sort_keys=True,separators=(",",":"));epoch=record["ownership_epoch"]
         report_ids=sorted(row["record"]["report"]["message_id"] for row in pending_reports)
-        peer_ids=sorted(row["record"]["message"]["message_id"] for row in pending_peers)
-        use_peer_ws=bool(peer_ids)
+        use_peer_ws=peer_total>0 or bool(peer_ids)
+        def _finish(payload):
+            if peer_query_degraded:
+                payload={**payload,"peer_query_degraded":True}
+            return payload
         db=database(cfg)
         try:
             rows=[row for row in _rows(db,role) if row["generation"]==cfg["generation"] and row["epoch"]==epoch and row["owner"]==owner]
             prior=max((row["highwater"] for row in rows if row["status"]!="REARMED_NOT_APPLIED"),default=0)
-            if highwater<=prior:return {"status":"coalesced","processed":False,"handled":False}
+            if highwater<=prior:return _finish({"status":"coalesced","processed":False,"handled":False})
             target=record["owner"]["agent"]
             ws_ctx=contextlib.nullcontext(None)
+            wake_mode="cli-report"
             if use_peer_ws:
                 try:
                     ws_obj=(ws_factory or _local_paseo_ws)()
                 except CoordinationError as exc:
                     if str(exc)=="ARCHIVE_GUARD_UNSUPPORTED":
-                        return {"status":"refused-archive-guard-unsupported","processed":False,"handled":False}
-                    return {"status":"refused-daemon","processed":False,"handled":False}
+                        return _finish({"status":"refused-archive-guard-unsupported","processed":False,"handled":False})
+                    return _finish({"status":"refused-daemon","processed":False,"handled":False})
                 except Exception:  # noqa: BLE001 - daemon WS unavailable before any wake intent
-                    return {"status":"refused-daemon","processed":False,"handled":False}
+                    return _finish({"status":"refused-daemon","processed":False,"handled":False})
                 ws_ctx=ws_obj
             with ws_ctx as ws:
                 if use_peer_ws:
                     try:
-                        refused=_peer_ws_preflight(ws,record)
+                        refused,wake_mode=_peer_ws_preflight(ws,record,host_admitted=host_admitted)
                     except Exception:  # noqa: BLE001 - daemon WS handshake/probe failure before any wake intent
-                        return {"status":"refused-daemon","processed":False,"handled":False}
+                        return _finish({"status":"refused-daemon","processed":False,"handled":False})
                     if refused is not None:
-                        return refused
+                        return _finish(refused)
                 else:
                     try:
                         host=native_call(["daemon","status","--json"])
                     except CoordinationError:
-                        return {"status":"refused-daemon","processed":False,"handled":False}
+                        return _finish({"status":"refused-daemon","processed":False,"handled":False})
                     if not isinstance(host,dict) or host.get("serverId")!=record["owner"]["server"]:
-                        return {"status":"refused-daemon","processed":False,"handled":False}
+                        return _finish({"status":"refused-daemon","processed":False,"handled":False})
                     try:
                         agent=native_call(["agent","inspect",target,"--json"])
                     except CoordinationError:
-                        return {"status":"refused-target","processed":False,"handled":False}
+                        return _finish({"status":"refused-target","processed":False,"handled":False})
                     if not isinstance(agent,dict) or agent.get("Id")!=target or agent.get("Archived") is not False:
-                        return {"status":"refused-target","processed":False,"handled":False}
+                        return _finish({"status":"refused-target","processed":False,"handled":False})
                     if agent.get("Status") not in ("idle","closed") or agent.get("PendingPermissions")!=[]:
-                        return {"status":"deferred-busy","processed":False,"handled":False}
+                        return _finish({"status":"deferred-busy","processed":False,"handled":False})
                 attempt=1+max((row["attempt"] for row in rows if row["highwater"]==highwater),default=-1)
                 key=json.dumps([role,cfg["generation"],epoch,owner,highwater,attempt],separators=(",",":"))
                 wake_id="wake_"+hashlib.sha256(key.encode()).hexdigest()
                 intent={"kind":"ADE-inbox-wake","role_id":role,"owner":record["owner"],"ownership_epoch":epoch,"highwater":highwater,"reports":report_ids,"nonce":uuid.uuid4().hex}
-                if peer_ids:
+                if use_peer_ws:
                     intent["peer_messages"]=peer_ids
+                    intent["peer_total"]=peer_total
+                    if peer_truncated:
+                        intent["peer_truncated"]=True
+                    intent["wake_mode"]=wake_mode
                 # Persist before any native send or authoritative external-operation intent.
                 with db:
                     db.execute("INSERT INTO wakes VALUES (?,?,?,?,?,?,?,'RESERVED',?,NULL)",(wake_id,role,cfg["generation"],epoch,owner,highwater,attempt,json.dumps(intent,sort_keys=True)))
@@ -190,61 +246,82 @@ def wake(cfg,role,*,protocol=call,native_call=native,ws_factory=None):
                     operation=existing["record"]
                     adopted={"SUCCEEDED":"ACCEPTED","NOT_APPLIED":"NOT_APPLIED"}.get(operation["state"],"UNKNOWN")
                     with db:db.execute("UPDATE wakes SET status=?,intent=?,result=? WHERE id=?",(adopted,json.dumps(operation["intent"],sort_keys=True),json.dumps(operation.get("resolution")),wake_id))
-                    return {"status":"unknown-no-retry" if adopted=="UNKNOWN" else "coalesced-authoritative","wake_id":wake_id,"processed":False,"handled":False}
+                    return _finish({"status":"unknown-no-retry" if adopted=="UNKNOWN" else "coalesced-authoritative","wake_id":wake_id,"processed":False,"handled":False})
                 protocol("shared-operation intent",{"snapshot":current,"id":wake_id,"intent":intent},cfg=cfg)
                 with db:db.execute("UPDATE wakes SET status='UNKNOWN' WHERE id=?",(wake_id,))
                 fresh=protocol("role get",{"role_id":role},cfg=cfg)
                 if fresh!=current:
                     # Definitely no native send. Resolve only the operation ledger;
-                    # this is not an automatic retry or a role grant.
+                    # if the same active owner and epoch remain eligible (revision-only change),
+                    # mark REARMED_NOT_APPLIED so the daemon's retry does not coalesce against itself.
                     protocol("shared-operation reconcile",{"snapshot":fresh,"id":wake_id,"state":"NOT_APPLIED","result":None,"evidence":{"before_send":"role changed"}},cfg=cfg)
-                    with db:db.execute("UPDATE wakes SET status='NOT_APPLIED' WHERE id=?",(wake_id,))
-                    return {"status":"refused-replaced","wake_id":wake_id,"processed":False,"handled":False}
-                prompt=_wake_prompt(role,report_ids,peer_ids)
+                    same_eligible_owner=(
+                        isinstance(fresh,dict)
+                        and isinstance(fresh.get("record"),dict)
+                        and fresh["record"].get("state")=="active"
+                        and fresh["record"].get("owner")==record["owner"]
+                        and fresh["record"].get("ownership_epoch")==epoch
+                    )
+                    row_status="REARMED_NOT_APPLIED" if same_eligible_owner else "NOT_APPLIED"
+                    with db:db.execute("UPDATE wakes SET status=? WHERE id=?",(row_status,wake_id))
+                    return _finish({"status":"refused-replaced","wake_id":wake_id,"processed":False,"handled":False})
+                prompt=_wake_prompt(role,report_ids,peer_total if use_peer_ws else 0)
                 started=time.monotonic()
                 if use_peer_ws:
+                    send_req={
+                        "type":"send_agent_message_request",
+                        "agentId":target,
+                        "text":prompt,
+                        "activeTurnBehavior":"queue",
+                        "messageId":wake_id,
+                    }
+                    if wake_mode=="system-origin":
+                        # Fork 15+ system-origin path: sends sourceOrigin and omits unarchive
+                        # (server rejects combining human-only unarchive with an origin; implies no unarchive + no Stop hold).
+                        send_req["sourceOrigin"]=PEER_WAKE_SYSTEM_ORIGIN
+                    else:
+                        # Fork 13 guarded human queue: sends unarchive=false and omits sourceOrigin.
+                        send_req["unarchive"]=False
                     try:
                         reply,_=ws.rpc(
-                            {
-                                "type":"send_agent_message_request",
-                                "agentId":target,
-                                "text":prompt,
-                                "activeTurnBehavior":"queue",
-                                "unarchive":False,
-                                "messageId":wake_id,
-                            },
+                            send_req,
                             expected_type="send_agent_message_response",
                             timeout=10,
                             raise_on_error=False,
                         )
                     except Exception:  # noqa: BLE001 - unconfirmed WS send outcome stays unknown-no-retry
-                        return {"status":"unknown-no-retry","wake_id":wake_id,"processed":False,"handled":False}
+                        return _finish({"status":"unknown-no-retry","wake_id":wake_id,"processed":False,"handled":False})
                     if _is_definite_pre_enqueue_refusal(reply,target):
-                        # Server positively refused delivery before enqueueing (e.g. concurrent archive with unarchive:false).
+                        # Server positively refused delivery before enqueueing (e.g. concurrent archive or missing target).
                         try:
                             protocol("shared-operation reconcile",{"snapshot":current,"id":wake_id,"state":"NOT_APPLIED","result":None,"evidence":{"native_rejected":"accepted_false","wake_id":wake_id}},cfg=cfg)
                         except Exception:  # noqa: BLE001 - unconfirmed ledger reconciliation stays unknown-no-retry
-                            return {"status":"unknown-no-retry","wake_id":wake_id,"processed":False,"handled":False}
+                            return _finish({"status":"unknown-no-retry","wake_id":wake_id,"processed":False,"handled":False})
                         with db:db.execute("UPDATE wakes SET status='REARMED_NOT_APPLIED',result=? WHERE id=?",(json.dumps({"native_rejected":"accepted_false"}),wake_id))
-                        return {"status":"refused-target","wake_id":wake_id,"processed":False,"handled":False}
+                        return _finish({"status":"refused-target","wake_id":wake_id,"processed":False,"handled":False})
                     if not (isinstance(reply,dict) and reply.get("accepted") is True and reply.get("agentId")==target and reply.get("deliveryStatus") in ("queued","sent","completed")):
-                        return {"status":"unknown-no-retry","wake_id":wake_id,"processed":False,"handled":False}
+                        return _finish({"status":"unknown-no-retry","wake_id":wake_id,"processed":False,"handled":False})
                     native_status=reply["deliveryStatus"]
                 else:
                     try:
                         answer=native_call(["send", "--json", "--no-wait", "--behavior", "queue", target, "--prompt", prompt])
                         if answer.get("status") not in ("queued","sent","completed"):raise CoordinationError("WAKE_NATIVE_OUTCOME_UNKNOWN")
                     except Exception:  # noqa: BLE001 - an unconfirmed wake send is reported unknown-no-retry and never retried
-                        return {"status":"unknown-no-retry","wake_id":wake_id,"processed":False,"handled":False}
+                        return _finish({"status":"unknown-no-retry","wake_id":wake_id,"processed":False,"handled":False})
                     native_status=answer["status"]
                 receipt={"native_status":native_status}
+                if use_peer_ws:
+                    receipt["wake_mode"]=wake_mode
                 with db:db.execute("UPDATE wakes SET status='ACCEPTED_UNCONFIRMED',result=? WHERE id=?",(json.dumps(receipt),wake_id))
                 metric("inbox wake",time.monotonic()-started,len(prompt.encode()),0,wake_calls=1)
                 try:
                     protocol("shared-operation reconcile",{"snapshot":current,"id":wake_id,"state":"SUCCEEDED","result":receipt,"evidence":{"native_acceptance":native_status,"wake_id":wake_id}},cfg=cfg)
-                except Exception:return {"status":"accepted-ledger-unknown","wake_id":wake_id,"processed":False,"handled":False}  # noqa: BLE001 - an unconfirmed ledger write after an accepted send is reported accepted-ledger-unknown
+                except Exception:return _finish({"status":"accepted-ledger-unknown","wake_id":wake_id,"processed":False,"handled":False})  # noqa: BLE001 - an unconfirmed ledger write after an accepted send is reported accepted-ledger-unknown
                 with db:db.execute("UPDATE wakes SET status='ACCEPTED' WHERE id=?",(wake_id,))
-                return {"status":"accepted","wake_id":wake_id,"native_status":native_status,"processed":False,"handled":False}
+                out={"status":"accepted","wake_id":wake_id,"native_status":native_status,"processed":False,"handled":False}
+                if use_peer_ws:
+                    out["wake_mode"]=wake_mode
+                return _finish(out)
         finally:db.close()
 
 def reconcile(cfg,request,*,protocol=call):

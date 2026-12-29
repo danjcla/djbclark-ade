@@ -56,6 +56,7 @@ reconciled authority evidence. Commands are exactly these two-token pairs:
 | peer-message send | message (typed `ade.peer_message.v1` contract; requires active/draining/quiescent/checkpointed role; fails closed on absent/retired role) |
 | peer-message status | role_id, message_id (metadata only; distinguishes `accepted` vs `handled`, never echoes payload) |
 | peer-message list | snapshot, authority |
+| peer-message list-meta | snapshot, authority, optional limit |
 | peer-message pull | snapshot, authority, limit?, dry_run? (retains until explicit `peer-message ack`) |
 | peer-message ack | snapshot, authority, message_id, disposition? (`handled`\|`rejected`), note? |
 | outbox status | none (offline) |

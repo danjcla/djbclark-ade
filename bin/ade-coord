@@ -54,7 +54,7 @@ try:
         raise CoordinationError("JSON_OBJECT_REQUIRED")
     if command == "role get" and not isinstance(request.get("role_id"), str):
         raise CoordinationError("ROLE_ID_REQUIRED")
-    if command in ("inbox list", "inbox read", "inbox intake", "inbox dispose", "peer-message list"):
+    if command in ("inbox list", "inbox read", "inbox intake", "inbox dispose", "peer-message list", "peer-message list-meta"):
         current = request.get("snapshot")
         if not isinstance(current, dict) or not isinstance(current.get("record"), dict) or type(current.get("revision")) is not int:
             raise CoordinationError("SNAPSHOT_RECORD_AND_REVISION_REQUIRED")
@@ -116,6 +116,11 @@ except Exception as error:  # noqa: BLE001 - CLI boundary: every failure becomes
     details = {"code": code}
     if isinstance(error, FleetConflict):
         details["current"] = error.current
+    if isinstance(error, CoordinationError):
+        if getattr(error, "role_id", None):
+            details["role_id"] = error.role_id
+        if getattr(error, "message_id", None):
+            details["message_id"] = error.message_id
     if sys.argv[1:] in (["inbox", "pull"], ["peer-message", "pull"]):
         if code == "ROLE_ID_REQUIRED":
             details["hint"] = 'Run from the enrolled lead session or pipe JSON with "role_id".'

@@ -30,6 +30,7 @@ _COORD_REFUSE_CODES = frozenset({
     "SENDER_MISMATCH",
     "SENDER_IDENTITY_MISMATCH",
     "SENDER_ROLE_MISMATCH",
+    "STREAM_CAPACITY_RESERVED",
 })
 _COORD_USAGE_CODES = frozenset({"INVALID", "INVALID_TOKEN"})
 
@@ -153,7 +154,12 @@ def main(argv=None):
             print(json.dumps(result))
             return 5  # broker-accepted; explicit ack under current ownership establishes handled
         except ade_coord.CoordinationError as exc:
-            print(f"ade-send-registered: {exc}", file=sys.stderr)
+            suffix = (
+                f" (role_id={exc.role_id} message_id={exc.message_id})"
+                if getattr(exc, "message_id", None)
+                else ""
+            )
+            print(f"ade-send-registered: {exc}{suffix}", file=sys.stderr)
             return _coord_exit_code(exc)
         except (OSError, ValueError) as exc:
             print(f"ade-send-registered: {exc}", file=sys.stderr)
@@ -186,7 +192,12 @@ def main(argv=None):
                 print(json.dumps(result))
                 return 5  # broker-accepted; explicit ack under current ownership establishes handled
         except ade_coord.CoordinationError as exc:
-            print(f"ade-send-registered: {exc}", file=sys.stderr)
+            suffix = (
+                f" (role_id={exc.role_id} message_id={exc.message_id})"
+                if getattr(exc, "message_id", None)
+                else ""
+            )
+            print(f"ade-send-registered: {exc}{suffix}", file=sys.stderr)
             return _coord_exit_code(exc)
         except (OSError, ValueError) as exc:
             print(f"ade-send-registered: {exc}", file=sys.stderr)

@@ -19,13 +19,29 @@ class WakeTests(unittest.TestCase):
 
     def fixture(self,root):
         cfg={"generation":"g","state_dir":str(root),"identity":{"host":"h","server":"s"},"roles":{"r":{"wake":True}}}
-        state={"role":{"revision":1,"record":{"role_id":"r","generation":"g","state":"active","owner":{"host":"h","server":"s","agent":"a"},"ownership_epoch":1}},"pending":[{"revision":10,"record":{"report":{"message_id":"one"}}}],"peer_pending":[],"ops":{},"mode":"busy","calls":0,"delivered":0,"gets":0,"prompts":[],"targets":[],"ws_requests":[],"archive_guard":True,"ws_calls":0}
+        state={"role":{"revision":1,"record":{"role_id":"r","generation":"g","state":"active","owner":{"host":"h","server":"s","agent":"a"},"ownership_epoch":1}},"pending":[{"revision":10,"record":{"report":{"message_id":"one"}}}],"peer_pending":[],"peer_meta":None,"peer_meta_error":None,"ops":{},"mode":"busy","calls":0,"delivered":0,"gets":0,"prompts":[],"targets":[],"ws_requests":[],"archive_guard":True,"system_origin":False,"ws_calls":0}
         def protocol(command,request,**kwargs):
             if command=="role get":
                 state["gets"]+=1
                 return copy.deepcopy(state["role"])
             if command=="inbox list":return copy.deepcopy(state["pending"])
-            if command=="peer-message list":return copy.deepcopy(state["peer_pending"])
+            if command=="peer-message list":
+                raise AssertionError("wake must use metadata-only peer-message list-meta, never peer-message list")
+            if command=="peer-message list-meta":
+                if state["peer_meta_error"]:
+                    raise CoordinationError(state["peer_meta_error"])
+                if state["peer_meta"] is not None:
+                    return copy.deepcopy(state["peer_meta"])
+                items=[{"message_id":row["record"]["message"]["message_id"],"revision":row["revision"]} for row in state["peer_pending"]]
+                items.sort(key=lambda r:r["revision"])
+                limit=request.get("limit") or 64
+                return {
+                    "role_id":"r",
+                    "total_pending":len(items),
+                    "highwater":items[-1]["revision"] if items else 0,
+                    "truncated":len(items)>limit,
+                    "items":items[:limit],
+                }
             if command=="shared-operation inspect":return copy.deepcopy(state["ops"].get(request["id"]))
             if command=="shared-operation intent":
                 state["ops"][request["id"]]={"revision":20,"record":{"state":"UNKNOWN","intent":request["intent"]}};return state["ops"][request["id"]]
@@ -55,7 +71,13 @@ class WakeTests(unittest.TestCase):
             def __exit__(self,*_):return None
             def connect(self):
                 if state["mode"]=="daemon-down":raise OSError("ws down")
-                return {"serverId":"wrong" if state["mode"]=="wrong-server" else "s","features":{"nonAgentMessageQueueArchiveGuard":state["archive_guard"]}}
+                return {
+                    "serverId":"wrong" if state["mode"]=="wrong-server" else "s",
+                    "features":{
+                        "nonAgentMessageQueueArchiveGuard":state["archive_guard"],
+                        "systemMessageOrigin":state["system_origin"],
+                    },
+                }
             def fetch_agent(self,aid,timeout=None):
                 if state["mode"]=="missing":raise LookupError("missing")
                 perms=[{"id":"perm-1"}] if state["mode"]=="pending-perm" else []
@@ -63,6 +85,9 @@ class WakeTests(unittest.TestCase):
             def rpc(self,msg,expected_type=None,timeout=None,raise_on_error=True):
                 state["ws_calls"]+=1
                 state["ws_requests"].append(copy.deepcopy(msg))
+                # Mirror Fork 15 server validation: never combine unarchive=false with sourceOrigin or sourceAgentId.
+                if msg.get("unarchive") is False and (msg.get("sourceOrigin") or msg.get("sourceAgentId") or msg.get("activeTurnBehavior")!="queue"):
+                    raise AssertionError(f"invalid Fork 15 send_agent_message_request: {msg}")
                 if state["mode"]=="archive-race":
                     payload={"agentId":msg["agentId"],"accepted":False,"error":f"Agent {msg['agentId']} is archived"}
                     if raise_on_error:
@@ -267,9 +292,128 @@ class WakeTests(unittest.TestCase):
                 "record":{"generation":"g","message":{"role_id":"r","message_id":"peer-msg-ambig","body":"SECRET"}},
             }]
             state["mode"]="ambiguous-reject"
-            res=wake(cfg,"r",protocol=protocol,native_call=native,ws_factory=ws_factory)
+            res=wake(cfg,"r",protocol=protocol,native_call=native,ws_factory=ws_factory,host_admitted=lambda:False)
             self.assertEqual(res["status"],"unknown-no-retry")
             self.assertEqual(blockers(cfg,"r",1),[res["wake_id"]])
             self.assertEqual(state["ops"][res["wake_id"]]["record"]["state"],"UNKNOWN")
+
+    def test_fork15_system_origin_omits_unarchive_and_respects_host_admission(self):
+        import ade_send_origin
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg,state,protocol,native=self.fixture(Path(tmp))
+            ws_factory=self._ws_factory(state)
+            state["pending"]=[]
+            state["peer_pending"]=[{
+                "revision":22,
+                "record":{"generation":"g","message":{"role_id":"r","message_id":"peer-f15-1","body":"SECRET"}},
+            }]
+            state["system_origin"]=True
+            state["archive_guard"]=True
+
+            # Unadmitted host falls back to Fork 13 archive-guard (unarchive: False, no sourceOrigin).
+            tmp_cfg=Path(tmp)/"ade.toml"
+            tmp_cfg.write_text('[messaging]\nsystem_origin_hosts = ["other-host"]\n',encoding="utf-8")
+            with mock.patch.object(ade_send_origin,"CONFIG_PATH",tmp_cfg), mock.patch.dict(os.environ,{"PASEO_HOST":"test-host"},clear=False):
+                os.environ.pop("ADE_SEND_ORIGIN_OFF",None)
+                state["mode"]="idle"
+                res_f13=wake(cfg,"r",protocol=protocol,native_call=native,ws_factory=ws_factory)
+                self.assertEqual(res_f13["status"],"accepted")
+                self.assertEqual(res_f13["wake_mode"],"archive-guard")
+                req13=state["ws_requests"][-1]
+                self.assertIs(req13["unarchive"],False)
+                self.assertNotIn("sourceOrigin",req13)
+                self.assertNotIn("sourceAgentId",req13)
+
+            # Admitted host on Fork 15 sends sourceOrigin, omits unarchive (implies no unarchive + no Stop hold).
+            tmp_cfg.write_text('[messaging]\nsystem_origin_hosts = ["test-host"]\n',encoding="utf-8")
+            state["peer_pending"].append({
+                "revision":23,
+                "record":{"generation":"g","message":{"role_id":"r","message_id":"peer-f15-2","body":"SECRET2"}},
+            })
+            with mock.patch.object(ade_send_origin,"CONFIG_PATH",tmp_cfg), mock.patch.dict(os.environ,{"PASEO_HOST":"test-host"},clear=False):
+                os.environ.pop("ADE_SEND_ORIGIN_OFF",None)
+                # First hit TOCTOU archive race on Fork 15 system-origin path -> reconciles NOT_APPLIED & rearms!
+                state["mode"]="archive-race"
+                res_race=wake(cfg,"r",protocol=protocol,native_call=native,ws_factory=ws_factory)
+                self.assertEqual(res_race["status"],"refused-target")
+                self.assertEqual(blockers(cfg,"r",1),[])
+                req_race=state["ws_requests"][-1]
+                self.assertEqual(req_race["sourceOrigin"],"ade:coord-wake")
+                self.assertNotIn("unarchive",req_race)
+                self.assertNotIn("sourceAgentId",req_race)
+                self.assertEqual(req_race["activeTurnBehavior"],"queue")
+
+                # Then live idle owner accepts on Fork 15 system-origin path.
+                state["mode"]="idle"
+                res_f15=wake(cfg,"r",protocol=protocol,native_call=native,ws_factory=ws_factory)
+                self.assertEqual(res_f15["status"],"accepted")
+                self.assertEqual(res_f15["wake_mode"],"system-origin")
+                req15=state["ws_requests"][-1]
+                self.assertEqual(req15["sourceOrigin"],"ade:coord-wake")
+                self.assertNotIn("unarchive",req15)
+                self.assertNotIn("sourceAgentId",req15)
+                self.assertEqual(req15["activeTurnBehavior"],"queue")
+
+    def test_peer_query_failure_keeps_report_wakes_viable_and_defers_peer_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg,state,protocol,native=self.fixture(Path(tmp))
+            state["mode"]="idle"
+            state["peer_meta_error"]="UNKNOWN_COORDINATION_OUTCOME"
+            # Report pending + peer query failed -> report wake STILL succeeds and flags peer_query_degraded!
+            res=wake(cfg,"r",protocol=protocol,native_call=native)
+            self.assertEqual(res["status"],"accepted")
+            self.assertTrue(res.get("peer_query_degraded"))
+            self.assertEqual(state["calls"],1)
+
+            # Peer-only (no reports) + peer query failed -> verified pre-send deferral with no wake row!
+            state["pending"]=[]
+            res2=wake(cfg,"r",protocol=protocol,native_call=native)
+            self.assertEqual(res2["status"],"deferred-peer-query")
+            self.assertEqual(len(status(cfg,"r")),1)
+
+    def test_same_owner_revision_change_before_send_rearms_instead_of_coalescing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg,state,protocol,native=self.fixture(Path(tmp))
+            ws_factory=self._ws_factory(state)
+            state["pending"]=[]
+            state["peer_pending"]=[{
+                "revision":30,
+                "record":{"generation":"g","message":{"role_id":"r","message_id":"peer-rev-1","body":"SECRET"}},
+            }]
+            state["mode"]="idle"
+            def rev_bump_once(command,request,**kwargs):
+                if command=="role get" and state["gets"]==1:
+                    # Same active owner & epoch, only role revision bumped before send!
+                    state["role"]["revision"]=2
+                return protocol(command,request,**kwargs)
+            first=wake(cfg,"r",protocol=rev_bump_once,native_call=native,ws_factory=ws_factory,host_admitted=lambda:False)
+            self.assertEqual(first["status"],"refused-replaced")
+            self.assertEqual(state["calls"],0)
+            self.assertEqual(status(cfg,"r")[0]["status"],"REARMED_NOT_APPLIED")
+            # Next retry for the same owner & epoch MUST wake (not coalesce against its own aborted attempt!).
+            second=wake(cfg,"r",protocol=protocol,native_call=native,ws_factory=ws_factory,host_admitted=lambda:False)
+            self.assertEqual(second["status"],"accepted")
+            self.assertEqual(state["calls"],1)
+
+    def test_backlogged_metadata_wake_uses_bounded_ids_and_total_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg,state,protocol,native=self.fixture(Path(tmp))
+            ws_factory=self._ws_factory(state)
+            state["pending"]=[]
+            state["mode"]="idle"
+            state["peer_meta"]={
+                "role_id":"r",
+                "total_pending":250,
+                "highwater":999,
+                "truncated":True,
+                "items":[{"message_id":f"m-{i:03d}","revision":700+i} for i in range(64)],
+            }
+            res=wake(cfg,"r",protocol=protocol,native_call=native,ws_factory=ws_factory,host_admitted=lambda:False)
+            self.assertEqual(res["status"],"accepted")
+            self.assertIn("250 pending message(s)",state["prompts"][-1])
+            intent=state["ops"][res["wake_id"]]["record"]["intent"]
+            self.assertEqual(len(intent["peer_messages"]),64)
+            self.assertEqual(intent["peer_total"],250)
+            self.assertTrue(intent["peer_truncated"])
 
 if __name__=="__main__":unittest.main()

@@ -20,7 +20,10 @@ import time
 import uuid
 
 class CoordinationError(ValueError):
-    pass
+    def __init__(self, code, *, role_id=None, message_id=None):
+        super().__init__(code)
+        self.role_id = role_id
+        self.message_id = message_id
 
 
 class FleetConflict(CoordinationError):
@@ -467,7 +470,7 @@ def call(command, request, *, cfg=None, _retirement_proof=False):
         "alias get", "alias bind", "assignment get", "assignment bind", "assignment rounds", "assignment unresolved", "receipt status", "claim get", "claim bind",
         "report publish", "report buffer", "report flush", "report status",
         "inbox list", "inbox read", "inbox dispose", "inbox intake", "inbox pull", "inbox ack",
-        "peer-message send", "peer-message status", "peer-message list", "peer-message pull", "peer-message ack",
+        "peer-message send", "peer-message status", "peer-message list", "peer-message list-meta", "peer-message pull", "peer-message ack",
         "outbox status", "outbox reconcile",
         "operation intent", "operation inspect", "operation reconcile",
         "shared-operation intent", "shared-operation inspect", "shared-operation list", "shared-operation reconcile",
@@ -1496,10 +1499,54 @@ def _resolve_local_peer_owner_snapshot(request, cfg):
     if not role_id:
         raise CoordinationError("ROLE_ID_REQUIRED")
     current = snapshot(_safe_token(role_id), cfg=cfg)
-    owner = current["record"]["owner"]
-    if owner != {**cfg["identity"], "agent": actor}:
+    caller_owner = {**cfg["identity"], "agent": actor}
+    if current["record"]["owner"] != caller_owner:
         raise CoordinationError("CURRENT_OWNER_REQUIRED")
-    return role_id, current
+    return role_id, current, caller_owner
+
+
+MAX_PEER_SEND_INTENT_BYTES = 1024 * 1024
+
+
+def _record_peer_send_intent(cfg, role_id, message_id, msg_digest):
+    """Persist metadata-only send intent (no body/subject) before publish so ambiguous outcomes are reconcilable."""
+    state_dir = cfg.get("state_dir")
+    if not state_dir:
+        return
+    root = Path(state_dir)
+    try:
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        path = root / "peer-send-intents.jsonl"
+        try:
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return
+            if st.st_size >= MAX_PEER_SEND_INTENT_BYTES:
+                rotated = root / "peer-send-intents.jsonl.1"
+                try:
+                    os.replace(path, rotated)
+                except OSError:
+                    pass
+        except FileNotFoundError:
+            pass
+        entry = json.dumps(
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "role_id": role_id,
+                "message_id": message_id,
+                "digest": msg_digest,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8") + b"\n"
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, entry)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 def peer_message_send(request, *, cfg=None):
@@ -1582,7 +1629,15 @@ def peer_message_send(request, *, cfg=None):
             raise CoordinationError("INVALID")
         message["reply_to"] = reply_to
 
-    res = call("peer-message send", {"message": message}, cfg=cfg)
+    msg_digest = hashlib.sha256(
+        json.dumps(message, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    # Persist metadata-only send intent BEFORE publish so any ambiguous outcome exposes a reconcilable ID.
+    _record_peer_send_intent(cfg, role_id, message_id, msg_digest)
+    try:
+        res = call("peer-message send", {"message": message}, cfg=cfg)
+    except CoordinationError as exc:
+        raise CoordinationError(str(exc), role_id=role_id, message_id=message_id) from None
     return {
         "status": res.get("status", "broker-accepted"),
         "accepted": bool(res.get("accepted", True)),
@@ -1608,20 +1663,28 @@ def peer_message_status(request, *, cfg=None):
 
 
 def peer_message_pull(request, *, cfg=None):
-    """Pull retained unhandled peer messages under verified current local role ownership."""
+    """Pull bounded retained unhandled peer messages under verified current local role ownership."""
     cfg = cfg or config()
     if not isinstance(request, dict):
         raise CoordinationError("INVALID")
     limit = request.get("limit")
-    if limit is not None and (type(limit) is not int or limit <= 0):
+    if limit is not None and (type(limit) is not int or limit <= 0 or limit > 100):
         raise CoordinationError("INVALID")
-    _, current = _resolve_local_peer_owner_snapshot(request, cfg)
+    max_bytes = request.get("max_bytes")
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes <= 0 or max_bytes > 4 * 1024 * 1024):
+        raise CoordinationError("INVALID")
+    _, current, caller_owner = _resolve_local_peer_owner_snapshot(request, cfg)
     auth = authority(current)
-    return call(
-        "peer-message pull",
-        {"snapshot": current, "authority": auth, "limit": limit, "dry_run": bool(request.get("dry_run"))},
-        cfg=cfg,
-    )
+    payload = {
+        "snapshot": current,
+        "authority": auth,
+        "caller_owner": caller_owner,
+        "limit": limit,
+        "dry_run": bool(request.get("dry_run")),
+    }
+    if max_bytes is not None:
+        payload["max_bytes"] = max_bytes
+    return call("peer-message pull", payload, cfg=cfg)
 
 
 def peer_message_ack(request, *, cfg=None):
@@ -1629,7 +1692,7 @@ def peer_message_ack(request, *, cfg=None):
     cfg = cfg or config()
     if not isinstance(request, dict):
         raise CoordinationError("INVALID")
-    _, current = _resolve_local_peer_owner_snapshot(request, cfg)
+    _, current, caller_owner = _resolve_local_peer_owner_snapshot(request, cfg)
     msg_id = _safe_token(request.get("message_id"))
     disposition = "handled" if request.get("disposition") is None else request.get("disposition")
     if not isinstance(disposition, str) or disposition not in PEER_DISPOSITIONS:
@@ -1637,6 +1700,7 @@ def peer_message_ack(request, *, cfg=None):
     payload = {
         "snapshot": current,
         "authority": authority(current),
+        "caller_owner": caller_owner,
         "message_id": msg_id,
         "disposition": disposition,
     }

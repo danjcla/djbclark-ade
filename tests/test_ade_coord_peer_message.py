@@ -540,6 +540,70 @@ class AdeSendRegisteredMigrationTests(unittest.TestCase):
                 self.assertEqual(rc, 5)
                 self.assertEqual(json.loads(out.getvalue())["status"], "queued")
 
+    def test_generated_id_persisted_before_publish_and_exposed_on_ambiguous_failure(self):
+        from io import StringIO
+        import contextlib
+
+        main = self._load_main()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_file, marker, state_dir = _make_cfg(root)
+            broker = FakePeerBroker()
+            env = {
+                "ADE_COORD_CONFIG": str(cfg_file),
+                "ADE_COORD_ENROLLMENT_MARKER": str(marker),
+                "PASEO_AGENT_ID": SENDER,
+            }
+            captured_sent = []
+
+            def ambiguous_after_commit(command, request, **kw):
+                if command == "peer-message send":
+                    # Simulate broker committing the message, then dropping the IPC reply!
+                    res = broker.call(command, request, **kw)
+                    captured_sent.append(res)
+                    raise coord.CoordinationError("UNKNOWN_COORDINATION_OUTCOME")
+                return broker.call(command, request, **kw)
+
+            secret_body = "DO_NOT_LOG_TO_INTENTS_BODY"
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(coord, "call", side_effect=ambiguous_after_commit),
+                patch.dict(main.__globals__, {"ade_coord": coord}),
+            ):
+                out, err = StringIO(), StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = main(["--role", "lead_proj", "--prompt", secret_body])
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(captured_sent), 1)
+                committed_id = captured_sent[0]["message_id"]
+                self.assertIn("UNKNOWN_COORDINATION_OUTCOME", err.getvalue())
+                self.assertIn(f"role_id=lead_proj message_id={committed_id}", err.getvalue())
+
+            # Metadata-only intent journal persisted before publish (0600, no body text).
+            intent_path = state_dir / "peer-send-intents.jsonl"
+            self.assertTrue(intent_path.is_file())
+            self.assertEqual(intent_path.stat().st_mode & 0o777, 0o600)
+            intent_text = intent_path.read_text(encoding="utf-8")
+            self.assertNotIn(secret_body, intent_text)
+            intent_row = json.loads(intent_text.strip().splitlines()[-1])
+            self.assertEqual(intent_row["role_id"], "lead_proj")
+            self.assertEqual(intent_row["message_id"], committed_id)
+
+            # Caller reconciles status & idempotent retry using the exposed message_id!
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(coord, "call", side_effect=broker.call),
+                patch.dict(main.__globals__, {"ade_coord": coord}),
+            ):
+                out, err = StringIO(), StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = main(["--role", "lead_proj", "--msg-id", committed_id, "--prompt", secret_body])
+                self.assertEqual(rc, 5)
+                res = json.loads(out.getvalue())
+                self.assertTrue(res["duplicate"])
+                self.assertEqual(res["message_id"], committed_id)
+                self.assertEqual(res["revision"], captured_sent[0]["revision"])
+
 
 def _find_nats_server() -> str | None:
     import glob
