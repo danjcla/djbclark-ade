@@ -4,6 +4,7 @@ import select
 import stat
 import subprocess
 import sys
+from unittest import SkipTest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "bin/ade_coord_flock_exec.py"
@@ -59,3 +60,24 @@ def test_rejects_nonregular_lock_without_running_target(tmp_path):
                        text=True, timeout=5, check=False)
     assert r.returncode == 2
     assert r.stderr == "ade_coord_flock_exec: lockfile untrusted\n"
+
+
+def test_owned_state_dir_without_read_permission_is_repaired(tmp_path):
+    if sys.platform != "linux" or not hasattr(os, "O_PATH") or not Path("/proc/self/fd").is_dir():
+        raise SkipTest("Linux pinned descriptor repair requires procfs")
+    if os.geteuid() == 0:
+        raise SkipTest("root can read a mode-000 directory without repair")
+    state = tmp_path / "state"
+    state.mkdir()
+    state.chmod(0)
+    try:
+        result = subprocess.run(
+            command(state, "print('ordinary fixture')"),
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "ordinary fixture"
+        assert stat.S_IMODE(state.stat().st_mode) == 0o700
+        assert (state / "daemon.lock").is_file()
+    finally:
+        state.chmod(0o700)

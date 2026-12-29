@@ -59,11 +59,44 @@ def _validate_home_env() -> bool:
     return True
 
 
+def _repair_unreadable_state_dir(state_dir: Path, dir_flags: int) -> int:
+    """Restore owner permissions using a pinned Linux procfs descriptor only."""
+    if sys.platform != "linux" or not hasattr(os, "O_PATH"):
+        raise OSError(errno.ENOTSUP, "pinned directory repair unavailable")
+    pin = os.open(state_dir, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        original = os.fstat(pin)
+        if not stat.S_ISDIR(original.st_mode) or original.st_uid != os.geteuid():
+            raise OSError(errno.ENOTDIR, "untrusted directory")
+        # Linux O_PATH does not support fchmod(); use the pinned descriptor.
+        os.chmod(f"/proc/self/fd/{pin}", 0o700)
+        return _reopen_same_state_dir(state_dir, dir_flags, original)
+    finally:
+        os.close(pin)
+
+def _reopen_same_state_dir(state_dir: Path, dir_flags: int, original: os.stat_result) -> int:
+    dir_fd = os.open(state_dir, dir_flags)
+    try:
+        if not os.path.samestat(original, os.fstat(dir_fd)):
+            raise OSError(errno.ENOTDIR, "directory identity changed")
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd
+
+
+def _open_state_dir_readable(state_dir: Path, dir_flags: int) -> int:
+    try:
+        return os.open(state_dir, dir_flags)
+    except PermissionError:
+        return _repair_unreadable_state_dir(state_dir, dir_flags)
+
+
 def _open_trusted_state_dir(state_dir: Path) -> tuple[int, int]:
     """Return (dir_fd, exit_code). dir_fd >= 0 iff exit_code == 0."""
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
-        dir_fd = os.open(state_dir, dir_flags)
+        dir_fd = _open_state_dir_readable(state_dir, dir_flags)
     except FileNotFoundError:
         try:
             state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -76,7 +109,7 @@ def _open_trusted_state_dir(state_dir: Path) -> tuple[int, int]:
             _write_stderr("ade_coord_flock_exec: state_dir error")
             return -1, 1
         try:
-            dir_fd = os.open(state_dir, dir_flags)
+            dir_fd = _open_state_dir_readable(state_dir, dir_flags)
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                 _write_stderr("ade_coord_flock_exec: state_dir untrusted")
