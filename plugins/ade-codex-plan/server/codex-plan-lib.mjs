@@ -68,7 +68,7 @@ export function createExitPlanModeExecutor(state) {
         structuredContent: { changed: false, reason: "pending_turn" },
       };
     }
-    if (!refreshed || pendingPlans(meta).length || hasPendingQuestionOrPlan(refreshed)) {
+    if (refreshed?.id !== agentId || pendingPlans(meta).length || hasPendingQuestionOrPlan(refreshed)) {
       return {
         isError: true,
         text: "Refused: pending question or plan approval cards must be resolved before exiting Plan Mode.",
@@ -76,20 +76,12 @@ export function createExitPlanModeExecutor(state) {
       };
     }
 
-    await handle.setOptions({ plan_mode: false });
-
-    state.active.delete(agentId);
-    await safeSetMetadata(handle, {
-      [META_ACTIVE]: null,
-      [META_COMMAND]: null,
-      [META_PENDING_TURN]: null,
-      [META_CONTINUE]: null,
-      [META_CONTINUE_SUMMARY]: null,
-    });
-
+    // Paseo publishes the native approval just before turn_completed.
+    // Changing the live option here could discard its private plan result.
+    // Keep ownership intact for the guarded agent.turn.after hook below.
     return {
-      text: "Codex Plan Mode is disabled for the next turn. No turn was started. Wait for an explicit decision before implementing.",
-      structuredContent: { plan_mode: false, resume_implementation: false },
+      text: "Exit deferred until the turn ends and all decisions are resolved. No turn will be started. Wait for explicit approval before implementing.",
+      structuredContent: { changed: false, deferred: true, resume_implementation: false },
     };
   };
 }
@@ -198,7 +190,7 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
   cleanups.push(
     server.addHook("agent.turn.after", async (event, { paseo }) => {
       const agent = event?.agent;
-      if (!agent || agent.provider !== CODEX_PROVIDER) return;
+      if (!agent || agent.provider !== CODEX_PROVIDER || agent.background) return;
       const agentId = agent.id;
       if (!agentId) return;
 
@@ -215,7 +207,7 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
       }
 
       let pending = !refreshed || pendingPlans(meta).length > 0;
-      if (event.outcome?.kind === "completed" && !agent.background) {
+      if (event.outcome?.kind === "completed") {
         try {
           const entries = await completedTurn(handle, agentId, event.turnId);
           if (!entries) pending = true;

@@ -82,7 +82,7 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
    asking all `/steps` questions via `request_user_input` first; the moment
    questions are complete and you are ready to begin implementation, call
    `ade_codex_exit_plan_mode` (when available from the `ade-codex-plan`
-   plugin) so `plan_mode` toggles off for the next turn without starting work.
+   plugin) to request a mode change after the turn ends and decisions settle.
    Use the native Implement action or an explicit chat instruction to proceed.
    Without that tool, the agent cannot switch collaboration mode itself.
    `request_user_input_async` is a different surface: an `accepted` response

@@ -12,7 +12,7 @@ export default function contribute(server: PluginServerContext) {
     name: EXIT_PLAN_TOOL_NAME,
     title: "Exit Codex Plan Mode",
     description:
-      "Disable plugin-owned Plan Mode for the next turn after /loose or /steps questions are answered. This tool cannot approve a plan or start work.",
+      "Request exit from plugin-owned Plan Mode at turn end after /loose or /steps decisions are resolved. This tool cannot approve a plan or start work.",
     input: z.object({
       resume_implementation: z
         .boolean()

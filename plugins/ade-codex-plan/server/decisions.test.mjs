@@ -25,7 +25,7 @@ function setup(metadata = {}) {
       }
     },
     timeline: { refetch: async () => page },
-    setOptions: async (options) => calls.push(options),
+    setOptions: async (options) => { calls.push(options); Object.assign(agent.options, options); },
     send: async (prompt) => calls.push(prompt),
   };
   const paseo = { agents: { ref: () => handle } };
@@ -165,5 +165,35 @@ test("missing history allows explicit dismissal of a stale reminder only", async
   assert.equal(await dismiss(), true);
   await x.fire("turn.after", { turnId: "t", outcome: { kind: "completed" } });
   assert.deepEqual(x.ids(), []);
+  assert.deepEqual(x.calls, []);
+});
+
+test("plugin exit preserves a private provider plan until its native approval is published", async () => {
+  const x = setup({ [META_ACTIVE]: true });
+  // Codex has cached the result but suppressed its row in Plan Mode.
+  let entries = [];
+  x.handle.timeline.refetch = async () => ({ ...page, entries });
+  assert.equal((await x.exit()).structuredContent.deferred, true);
+  assert.deepEqual(x.calls, []);
+  // Paseo only publishes the card at completion if the live mode is still on.
+  if (x.agent.options.plan_mode) {
+    entries = [row];
+    x.agent.pendingPermissions = [request];
+    await x.open();
+  }
+  await x.fire("turn.after", { turnId: "t", outcome: { kind: "completed" } });
+  assert.deepEqual(x.ids(), [id]);
+  assert.deepEqual(x.calls, []);
+  assert.equal(await recoverPlan(x.handle, "a", id, new AbortController().signal), plan);
+});
+
+test("an earlier turn cannot exit Plan Mode under a newer active turn", async () => {
+  const x = setup({ [META_ACTIVE]: true });
+  await x.exit();
+  x.handle.timeline.refetch = async () => {
+    x.agent.activeTurn = { turnId: "new" };
+    return { ...page, entries: [{...row, item: { type: "other" }}] };
+  };
+  await x.fire("turn.after", { turnId: "t", outcome: { kind: "completed" } });
   assert.deepEqual(x.calls, []);
 });

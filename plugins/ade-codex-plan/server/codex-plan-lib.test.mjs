@@ -197,7 +197,7 @@ test("a soft-steer offer leaves the running turn alone and idle dispatch asks fo
   assert.equal(agent.metadata[META_COMMAND], "loose");
 });
 
-test("ade_codex_exit_plan_mode disables plan_mode without starting work even on a legacy request", async () => {
+test("ade_codex_exit_plan_mode defers exit until turn end and never starts work on a legacy request", async () => {
   const server = makeServer();
   const state = { active: new Set(["a2"]) };
   const execute = createExitPlanModeExecutor(state);
@@ -216,8 +216,9 @@ test("ade_codex_exit_plan_mode disables plan_mode without starting work even on 
     { resume_implementation: true, summary: "- Apply fix\n- Run tests" },
     { agent: { id: "a2", provider: "codex" }, paseo },
   );
-  assert.equal(toolResult.structuredContent.plan_mode, false);
-  assert.equal(agentState.options.plan_mode, false);
+  assert.equal(toolResult.structuredContent.deferred, true);
+  assert.equal(agentState.options.plan_mode, true);
+  assert.equal(agentState.metadata[META_ACTIVE], true);
   assert.equal(toolResult.structuredContent.resume_implementation, false);
   assert.equal(agentState.metadata[META_CONTINUE], undefined);
   assert.equal(agentState.metadata[META_CONTINUE_SUMMARY], undefined);
@@ -228,6 +229,7 @@ test("ade_codex_exit_plan_mode disables plan_mode without starting work even on 
     { paseo },
   );
 
+  assert.equal(agentState.options.plan_mode, false);
   assert.equal(calls.filter((c) => c.op === "send").length, 0);
 });
 
