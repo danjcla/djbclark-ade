@@ -44,6 +44,10 @@ it ready (GitHub) or remove the `WIP: ` prefix (Forgejo). A labelled pull reques
 next run would make it a draft again. Setting a label needs triage or write access, so the author cannot approve
 their own pull request this way.
 
+## Disabling a Forgejo target
+
+The enabled setting under [forgejo] can be set to false to skip that Forgejo target entirely, without reading its token or sending it any request; GitHub enforcement is unchanged. The default is true, so existing configurations keep their behavior and an enabled Forgejo instance still reports its errors. The shipped configuration disables forgejo.mit.edu, because access to it was lost on 2026-12-25. To enforce the policy on another Forgejo instance, set [forgejo] to that instance's host, token_secret and owners, and set enabled = true.
+
 ## Commands
 
 | Command | Does |

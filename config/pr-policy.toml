@@ -13,6 +13,8 @@ trusted_authors = []               # logins whose pull requests stay ready witho
 approved_label = "pr-policy-approved"   # djbclark's approval of one outside pull request: it is left ready
 
 [forgejo]
+# Disabled on 2026-12-29: access to MIT Forgejo was lost on 2026-12-25.
+enabled = false
 host = "forgejo.mit.edu"
 token_secret = "DJBCLARK_FORGEJO_MIT_EDU_TOKEN"
 owners = ["djbclark"]
