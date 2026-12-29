@@ -63,6 +63,10 @@ def write_tree(root: Path, files: dict[str, str], *, git_init: bool = False) -> 
         ("bin/srv.py", 'HOST = "srv_N-kMZYxz7uv1"\n', "hardcoded-paseo-id", "srv_N-kMZYxz7uv1"),
         ("bin/wks.py", 'WS = "wks_0123456789abcdef"\n', "hardcoded-paseo-id", "wks_0123456789abcdef"),
         ("bin/mail.py", 'alert_email = "ops@frdm.internal"\n', "hardcoded-email-recipient", "ops@frdm.internal"),
+        ("bin/mail_display.py", 'notify_to = "Alice <alice@corp.com>"\n', "hardcoded-email-recipient", "alice@corp.com"),
+        ("bin/mail_csv.py", 'notify_to = "safe@example.com, bob@corp.com"\n', "hardcoded-email-recipient", "bob@corp.com"),
+        ("bin/sub_lead.py", 'cfg = {}\ncfg["lead"] = "15d8178c"\n', "hardcoded-short-recipient", "15d8178c"),
+        ("bin/sub_env.py", 'import os\nos.environ["PASEO_AGENT_ID"] = "15d8178c"\n', "hardcoded-short-recipient", "15d8178c"),
         ("claude/hooks/gate.py", f'LEAD = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
         ("claude/agents/helper.py", f'LEAD = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
         # Active skill scripts, hooks, and agent settings/configs
@@ -80,17 +84,31 @@ def write_tree(root: Path, files: dict[str, str], *, git_init: bool = False) -> 
         # Defaults & config
         ("config/ade.toml", f'[watcher]\ntarget = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
         ("config/ade.toml", '[watcher]\nlead_id = "15d8178c"\n', "hardcoded-short-recipient", "15d8178c"),
+        ("config/ade.toml", '[alerts]\nnotify_to = ["ops@corp.com"]\n', "hardcoded-email-recipient", "ops@corp.com"),
+        ("config/ade.toml", '[alerts]\nlead = ["15d8178c"]\n', "hardcoded-short-recipient", "15d8178c"),
         ("config/defaults.json", json.dumps({"default_recipient": "ops@frdm.internal"}), "hardcoded-email-recipient", "ops@frdm.internal"),
         ("config/fork-picks.toml", f'[[pick]]\nid = "x"\nbranch = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
         ("skills/rollout/examples/paseo.rollout.toml", f'[[quiet.allow]]\nunit = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
         # Installer templates
         ("agents/hermes/config.yaml.tmpl", f"watcher_id: {SAMPLE_UUID}\n", "hardcoded-uuid", SAMPLE_UUID),
+        ("agents/hermes/config.yaml.tmpl", 'recipient: "15d8178c"\n', "hardcoded-short-recipient", "15d8178c"),
+        ("agents/hermes/config.yaml.tmpl", "PASEO_AGENT_ID: 15d8178c\n", "hardcoded-short-recipient", "15d8178c"),
+        ("agents/hermes/config.yaml.tmpl", "notify_email: ops@frdm.internal\n", "hardcoded-email-recipient", "ops@frdm.internal"),
+        ("agents/hermes/config.yaml.tmpl", f'lead: \'{{{{ "{SAMPLE_UUID}" }}}}\'\n', "hardcoded-uuid", SAMPLE_UUID),
         ("agents/claude/settings.json.tmpl", json.dumps({"env": {"PASEO_AGENT_ID": SAMPLE_UUID}}), "hardcoded-uuid", SAMPLE_UUID),
+        ("agents/claude/settings.json.tmpl", '{"notify_to": "ops@corp.com"}\n', "hardcoded-email-recipient", "ops@corp.com"),
+        ("agents/claude/settings.json.tmpl", '{"env": {"PASEO_AGENT_ID": "15d8178c"}}\n', "hardcoded-short-recipient", "15d8178c"),
+        ("agents/claude/settings.json.tmpl", '{"lead": "15d8178c"}\n', "hardcoded-short-recipient", "15d8178c"),
         ("agents/codex/config.toml.tmpl", 'default_lead = "15d8178c"\n', "hardcoded-short-recipient", "15d8178c"),
         # Scripts & workflows
         ("scripts/notify.sh", f'#!/bin/sh\npaseo send --behavior queue {SAMPLE_UUID} "hi"\n', "hardcoded-uuid", SAMPLE_UUID),
         ("scripts/notify-short.sh", '#!/bin/sh\npaseo send --behavior queue 15d8178c "hi"\n', "hardcoded-short-recipient", "15d8178c"),
         ("scripts/notify-host-short.sh", '#!/bin/sh\npaseo --host vps-hub agent send --behavior queue 15d8178c "hi"\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-multiword.sh", '#!/bin/sh\npaseo send --prompt-file "/tmp/prompt file.txt" 15d8178c\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-quoted-sep.sh", '#!/bin/sh\npaseo send --prompt "hello; world" 15d8178c\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-len.sh", '#!/bin/sh\necho ${#ids} && paseo send --behavior queue 15d8178c "hi"\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-cont.sh", '#!/bin/sh\npaseo send --behavior queue \\\n  15d8178c "hi"\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-email.sh", '#!/bin/sh\nnotify_email=ops@frdm.internal\n', "hardcoded-email-recipient", "ops@frdm.internal"),
         ("scripts/env-short.sh", '#!/bin/sh\nADE_SUPERVISOR_LEAD=15d8178c ade-supervisor-scan\n', "hardcoded-short-recipient", "15d8178c"),
         (".github/workflows/job.yml", f"name: x\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo {SAMPLE_UUID}\n", "hardcoded-uuid", SAMPLE_UUID),
         ("justfile", f"notify:\n    paseo send --behavior queue {SAMPLE_UUID} hi\n", "hardcoded-uuid", SAMPLE_UUID),
@@ -175,6 +193,7 @@ def write_tree(root: Path, files: dict[str, str], *, git_init: bool = False) -> 
         ),
         # Plugins & extensions
         ("plugins/ade-coord/server/hook.mjs", f'const LEAD = "{SAMPLE_UUID}";\n', "hardcoded-uuid", SAMPLE_UUID),
+        ("plugins/ade-coord/server/regex.mjs", f'const re = /https?:\\/\\//; const LEAD = "{SAMPLE_UUID}";\n', "hardcoded-uuid", SAMPLE_UUID),
         ("pi-extensions/notify/index.mjs", 'const SRV = "srv_N-kMZYxz7uv1";\n', "hardcoded-paseo-id", "srv_N-kMZYxz7uv1"),
         ("opencode-plugins/notify.ts", 'const target = "15d8178c";\nconst cmd = "paseo send --behavior queue 15d8178c hi";\n', "hardcoded-short-recipient", "15d8178c"),
     ],
@@ -405,6 +424,29 @@ def test_size_cap_applies_only_after_exclusions(tmp_path):
     data_cov = json.loads(res_cov.stdout)
     assert data_cov["ok"] is False
     assert any("bin/huge.py" in err and "exceeds" in err for err in data_cov["errors"])
+
+
+def test_nul_containing_runtime_files_fail_closed_exit_2(tmp_path):
+    (tmp_path / "config").mkdir(parents=True)
+    (tmp_path / "config" / "utf16.json").write_bytes(b'{\x00"a": 1}')
+    res = run_cli("--json", root=tmp_path)
+    assert res.returncode == 2
+    data = json.loads(res.stdout)
+    assert data["ok"] is False
+    assert any("NUL" in err for err in data["errors"])
+
+
+def test_list_mode_reports_errors_and_exits_2(tmp_path):
+    write_tree(tmp_path, {"bin/ok.py": "X = 1\n"})
+    (tmp_path / "bin" / "bad.py").write_bytes(b"\xff\xfeinvalid")
+    res_text = run_cli("--list", root=tmp_path)
+    assert res_text.returncode == 2
+    assert "bin/bad.py" in res_text.stderr
+    res_json = run_cli("--list", "--json", root=tmp_path)
+    assert res_json.returncode == 2
+    data = json.loads(res_json.stdout)
+    assert data["ok"] is False
+    assert any("bin/bad.py" in err for err in data["errors"])
 
 
 def test_list_flag_outputs_covered_files(tmp_path):

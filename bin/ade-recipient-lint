@@ -188,17 +188,16 @@ SHORT_FLAG_TARGET_RE = re.compile(
 
 SHORT_ENV_TARGET_RE = re.compile(
     r"\b(?:ADE_SUPERVISOR_LEAD|PASEO_AGENT_ID|ADE_ALLOW_ARCHIVED_SEND|ADE_ALLOW_REPLACED_SEND"
-    r"|ADE_ALLOW_RETIRED_OPEN|ADE_RECIPIENT|ADE_WATCHER_ID)[ \t]*=[ \t]*['\"]?([0-9a-f]{7,8})\b"
+    r"|ADE_ALLOW_RETIRED_OPEN|ADE_RECIPIENT|ADE_WATCHER_ID)['\"]?[ \t]*[:=][ \t]*['\"]?([0-9a-f]{7,8})\b"
 )
 
 SHORT_FIELD_ASSIGN_RE = re.compile(
-    r"(?i)\b(?:lead_id|requester_id|recipient_id|watcher_id|target_agent|target_agent_id"
-    r"|default_lead|default_watcher|default_recipient|supervisor_lead)"
-    r"[ \t]*[:=][ \t]*['\"]?([0-9a-f]{7,8})\b"
+    r"(?i)\b(?:"
+    + "|".join(sorted(RECIPIENT_FIELD_NAMES, key=len, reverse=True))
+    + r")['\"]?[ \t]*[:=][ \t]*['\"]?([0-9a-f]{7,8})\b"
 )
 
 PASEO_CMD_HEAD_RE = re.compile(r"\b(?:paseo|ade-send-registered)\b")
-CMD_STOP_RE = re.compile(r"[\n;|&]")
 PASEO_GLOBAL_VALUE_OPTS: frozenset[str] = frozenset({
     "--host",
     "-H",
@@ -261,24 +260,71 @@ def _find_paseo_send_arg_start(items: list[tuple[str | None, int]], start: int) 
     return None
 
 
+def _tokenize_shell_segment(text: str, start: int) -> list[tuple[str | None, int]]:
+    """Quote-aware tokenization from `start` up to an unquoted command separator (`\\n`, `;`, `|`, `&`)."""
+    tokens: list[tuple[str | None, int]] = []
+    n = len(text)
+    i = start
+    cur: list[str] = []
+    has_token = False
+    quote: str | None = None
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                cur.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+                i += 1
+                continue
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in "\n;|&":
+            break
+        if ch in " \t\r":
+            if has_token:
+                tokens.append(("".join(cur), 1))
+                cur = []
+                has_token = False
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            has_token = True
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            cur.append(text[i + 1])
+            has_token = True
+            i += 2
+            continue
+        cur.append(ch)
+        has_token = True
+        i += 1
+    if has_token:
+        tokens.append(("".join(cur), 1))
+    return tokens
+
+
 def _find_paseo_send_short_ids(text: str) -> list[str]:
-    """Linear O(N) scan for 7-8 hex short agent IDs in direct Paseo send commands."""
+    """Linear O(N) quote-aware scan for 7-8 hex short agent IDs in direct Paseo send commands."""
     if "send" not in text:
         return []
     hits: list[str] = []
     for m in PASEO_CMD_HEAD_RE.finditer(text):
         head = m.group(0)
-        tail = text[m.end():]
-        stop = CMD_STOP_RE.search(tail)
-        segment = tail[:stop.start()] if stop else tail
-        tokens = [(raw.strip("'\"`,()"), 1) for raw in segment.split()]
+        tokens = _tokenize_shell_segment(text, m.end())
         arg_start = 0 if head == "ade-send-registered" else _find_paseo_send_arg_start(tokens, 0)
         if arg_start is None:
             continue
         skip_next = False
         after_dd = False
-        for tok, _ in tokens[arg_start:]:
-            assert tok is not None
+        for raw_tok, _ in tokens[arg_start:]:
+            assert raw_tok is not None
+            tok = raw_tok.strip("`,()")
             if skip_next:
                 skip_next = False
                 continue
@@ -297,10 +343,12 @@ def _find_paseo_send_short_ids(text: str) -> list[str]:
             break
     return hits
 
-EMAIL_LITERAL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\Z")
+
+EMAIL_SEARCH_RE = re.compile(r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,}))(?![A-Za-z0-9.-])")
 EMAIL_ASSIGN_RE = re.compile(
-    r"(?i)\b(?:recipient|recipient_email|default_recipient|notify_to|notify_email|to_email|mail_to"
-    r"|escalation_to|alert_email|chief_email)\s*[:=]\s*['\"]([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})['\"]"
+    r"(?i)\b(?:"
+    + "|".join(sorted(EMAIL_FIELD_NAMES, key=len, reverse=True))
+    + r")['\"]?[ \t]*[:=][ \t]*([^\n#;]+)"
 )
 SAFE_EXAMPLE_DOMAINS: frozenset[str] = frozenset({
     "example.com",
@@ -463,7 +511,7 @@ def read_text_bounded(path: Path, rel: str) -> str | None:
     finally:
         os.close(fd)
     if b"\x00" in raw:
-        return None
+        raise LintError(f"{sanitize(rel)} contains NUL bytes (binary/UTF-16 runtime file refused)")
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -486,12 +534,18 @@ def _check_uuid_allowed(value: str, rel: str, kind: str) -> bool:
     return False
 
 
-def _is_safe_email(value: str) -> bool:
-    m = EMAIL_LITERAL_RE.fullmatch(value.strip())
-    if not m:
-        return True
-    domain = m.group(1).lower()
-    return domain in SAFE_EXAMPLE_DOMAINS or domain.endswith(".example")
+def _find_unsafe_emails(value: str) -> list[str]:
+    """Return non-example email addresses embedded in a recipient field value."""
+    if "@" not in value:
+        return []
+    bad: list[str] = []
+    for m in EMAIL_SEARCH_RE.finditer(value):
+        addr = m.group(1)
+        domain = m.group(2).lower()
+        if domain in SAFE_EXAMPLE_DOMAINS or domain.endswith(".example"):
+            continue
+        bad.append(addr)
+    return bad
 
 
 def _make_finding(rel: str, line: int, rule: str, value: str, detail: str) -> dict[str, Any]:
@@ -516,9 +570,6 @@ def _scan_string_value(
     """Check one runtime string literal for hardcoded UUIDs, Paseo IDs, or recipient targets."""
     if len(text) < 7:
         return
-    if "{{" in text and "}}" in text:
-        # Strip Go/chezmoi template placeholders before scanning remaining literal text.
-        text = re.sub(r"\{\{[^}]*\}\}", "", text)
 
     if len(text) >= 36 and "-" in text:
         for m in UUID_RE.finditer(text):
@@ -539,7 +590,7 @@ def _scan_string_value(
             if is_short_hex_id(m.group(1)):
                 findings.append(_make_finding(rel, line, "hardcoded-short-recipient", m.group(1), "hardcoded short agent ID in recipient flag"))
 
-    if "=" in text:
+    if "=" in text or ":" in text:
         for m in SHORT_ENV_TARGET_RE.finditer(text):
             if is_short_hex_id(m.group(1)):
                 findings.append(_make_finding(rel, line, "hardcoded-short-recipient", m.group(1), "hardcoded short agent ID in recipient env assignment"))
@@ -549,12 +600,16 @@ def _scan_string_value(
             findings.append(_make_finding(rel, line, "hardcoded-short-recipient", short_id, "hardcoded short agent ID in Paseo send command"))
 
     if field_name:
-        low_field = field_name.strip().lower()
+        raw_field = field_name.strip()
+        low_field = raw_field.lower()
         stripped = text.strip()
+        if raw_field in RECIPIENT_ENV_NAMES and is_short_hex_id(stripped):
+            findings.append(_make_finding(rel, line, "hardcoded-short-recipient", stripped, f"hardcoded short agent ID in `{raw_field}`"))
         if low_field in RECIPIENT_FIELD_NAMES and is_short_hex_id(stripped):
             findings.append(_make_finding(rel, line, "hardcoded-short-recipient", stripped, f"hardcoded short agent ID in `{low_field}`"))
-        if low_field in EMAIL_FIELD_NAMES and "@" in stripped and not _is_safe_email(stripped):
-            findings.append(_make_finding(rel, line, "hardcoded-email-recipient", stripped, f"hardcoded email recipient in `{low_field}`"))
+        if low_field in EMAIL_FIELD_NAMES:
+            for email in _find_unsafe_emails(stripped):
+                findings.append(_make_finding(rel, line, "hardcoded-email-recipient", email, f"hardcoded email recipient in `{low_field}`"))
 
 
 def _argv_basename(token: str) -> str:
@@ -703,12 +758,20 @@ def _scan_python(rel: str, text: str) -> list[dict[str, Any]]:
                     _scan_string_value(rel, def_node.lineno, val, "python", local, field_name=arg_node.arg)
                     add_unique(local)
 
-        # Named assignments: recipient = "15d8178c", default_lead = "...", alert_email = "user@domain"
+        # Named/subscript assignments: recipient = "15d8178c", cfg["lead"] = "15d8178c",
+        # os.environ["PASEO_AGENT_ID"] = "15d8178c", alert_email = "user@domain"
         elif isinstance(node, ast.Assign):
             val = str_val(node.value)
             if val is not None:
                 for tgt in node.targets:
-                    name = tgt.id if isinstance(tgt, ast.Name) else (tgt.attr if isinstance(tgt, ast.Attribute) else None)
+                    if isinstance(tgt, ast.Name):
+                        name = tgt.id
+                    elif isinstance(tgt, ast.Attribute):
+                        name = tgt.attr
+                    elif isinstance(tgt, ast.Subscript):
+                        name = str_val(tgt.slice)
+                    else:
+                        name = None
                     if name:
                         local = []
                         _scan_string_value(rel, node.lineno, val, "python", local, field_name=name)
@@ -717,9 +780,15 @@ def _scan_python(rel: str, text: str) -> list[dict[str, Any]]:
         elif isinstance(node, ast.AnnAssign):
             val = str_val(node.value)
             if val is not None:
-                name = node.target.id if isinstance(node.target, ast.Name) else (
-                    node.target.attr if isinstance(node.target, ast.Attribute) else None
-                )
+                tgt = node.target
+                if isinstance(tgt, ast.Name):
+                    name = tgt.id
+                elif isinstance(tgt, ast.Attribute):
+                    name = tgt.attr
+                elif isinstance(tgt, ast.Subscript):
+                    name = str_val(tgt.slice)
+                else:
+                    name = None
                 if name:
                     local = []
                     _scan_string_value(rel, node.lineno, val, "python", local, field_name=name)
@@ -774,31 +843,25 @@ def _scan_toml(rel: str, text: str) -> list[dict[str, Any]]:
     lines = text.splitlines()
     findings: list[dict[str, Any]] = []
 
-    def walk(obj: Any, path_parts: list[str]) -> None:
+    def walk(obj: Any, path_parts: list[str], field: str | None = None) -> None:
         if isinstance(obj, dict):
             for k, v in obj.items():
                 if isinstance(k, str):
                     local: list[dict[str, Any]] = []
                     _scan_string_value(rel, _find_line(lines, k), k, "toml", local)
                     findings.extend(local)
-                    if isinstance(v, str) and k in RECIPIENT_ENV_NAMES and is_short_hex_id(v.strip()):
-                        findings.append(_make_finding(
-                            rel, _find_line(lines, v.strip()), "hardcoded-short-recipient", v.strip(),
-                            f"hardcoded short agent ID in TOML key `{k}`",
-                        ))
-                walk(v, [*path_parts, str(k)])
+                walk(v, [*path_parts, str(k)], str(k))
         elif isinstance(obj, list):
             items = [(item, 1) if isinstance(item, str) else (None, 1) for item in obj]
             for f in _scan_argv(rel, items, context="TOML argv"):
                 f["line"] = _find_line(lines, f["value"])
                 findings.append(f)
             for item in obj:
-                walk(item, [*path_parts, "*"])
+                walk(item, [*path_parts, "*"], field)
         elif isinstance(obj, str):
             dotted = ".".join(path_parts)
             if (rel, dotted) in HISTORICAL_TOML_FIELDS:
                 return
-            field = path_parts[-1] if path_parts else None
             local = []
             _scan_string_value(rel, 1, obj, "toml", local, field_name=field)
             for f in local:
@@ -939,19 +1002,70 @@ def _strip_hash_comments(text: str) -> list[tuple[int, str]]:
                 out.append(ch)
                 continue
             if ch == "#" and not in_sq and not in_dq:
-                if idx == 0 or line[idx - 1].isspace() or line[idx - 1] in ";,[]{}()":
+                # Never treat `${#var}` or `${var#pat}` shell expansions as comments.
+                if idx == 0 or line[idx - 1].isspace() or line[idx - 1] in ";,[]()":
                     break
             out.append(ch)
         result.append((lineno, "".join(out)))
     return result
 
 
-def _strip_c_style_comments(text: str) -> list[tuple[int, str]]:
-    """Strip `//` and `/* ... */` comments outside JS/TS/Swift string literals, preserving lines."""
+def _join_shell_continuations(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Join physical shell lines ending with an unescaped trailing `\\`, keeping start line numbers."""
+    joined: list[tuple[int, str]] = []
+    cur_line: int | None = None
+    parts: list[str] = []
+    for lineno, text in lines:
+        stripped = text.rstrip(" \t")
+        bs = len(stripped) - len(stripped.rstrip("\\"))
+        if bs % 2 == 1:
+            if cur_line is None:
+                cur_line = lineno
+            parts.append(stripped[:-1])
+        else:
+            if cur_line is not None:
+                parts.append(text)
+                joined.append((cur_line, " ".join(parts)))
+                cur_line = None
+                parts = []
+            else:
+                joined.append((lineno, text))
+    if cur_line is not None:
+        joined.append((cur_line, " ".join(parts)))
+    return joined
+
+
+JS_REGEX_PREFIX_KEYWORDS: frozenset[str] = frozenset({
+    "return", "typeof", "void", "in", "of", "case", "else", "throw", "yield", "await", "delete", "new",
+})
+
+
+def _can_start_js_regex(out: list[str]) -> bool:
+    """Return True when a `/` at the end of `out` can begin a JS regular-expression literal."""
+    j = len(out) - 1
+    while j >= 0 and out[j] in " \t\r\n":
+        j -= 1
+    if j < 0:
+        return True
+    prev = out[j]
+    if prev in "=([{:;,!?&|^~+-*%<>":
+        return True
+    if prev.isalnum() or prev in "_$":
+        end = j + 1
+        while j >= 0 and (out[j].isalnum() or out[j] in "_$"):
+            j -= 1
+        word = "".join(out[j + 1:end])
+        return word in JS_REGEX_PREFIX_KEYWORDS
+    return False
+
+
+def _strip_c_style_comments(text: str, *, js_regex: bool = False) -> list[tuple[int, str]]:
+    """Strip `//` and `/* ... */` comments outside JS/TS/Swift string (and JS regex) literals."""
     out: list[str] = []
     i = 0
     n = len(text)
     state = "code"
+    in_regex_class = False
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
@@ -964,12 +1078,34 @@ def _strip_c_style_comments(text: str) -> list[tuple[int, str]]:
                 state = "block_comment"
                 i += 2
                 continue
+            if js_regex and ch == "/" and nxt not in ("/", "*") and _can_start_js_regex(out):
+                state = "regex"
+                in_regex_class = False
+                out.append(ch)
+                i += 1
+                continue
             if ch in ("'", '"', "`"):
                 state = ch
                 out.append(ch)
                 i += 1
                 continue
             out.append(ch)
+            i += 1
+        elif state == "regex":
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "\n":
+                state = "code"
+                in_regex_class = False
+            elif ch == "[" and not in_regex_class:
+                in_regex_class = True
+            elif ch == "]" and in_regex_class:
+                in_regex_class = False
+            elif ch == "/" and not in_regex_class:
+                state = "code"
             i += 1
         elif state == "line_comment":
             if ch == "\n":
@@ -1011,8 +1147,7 @@ def _scan_lines(rel: str, lines: list[tuple[int, str]], kind: str) -> list[dict[
                     local.append(_make_finding(rel, lineno, "hardcoded-short-recipient", m.group(1), "hardcoded short agent ID in recipient field"))
         if "@" in line:
             for m in EMAIL_ASSIGN_RE.finditer(line):
-                email = m.group(1)
-                if not _is_safe_email(email):
+                for email in _find_unsafe_emails(m.group(1)):
                     local.append(_make_finding(rel, lineno, "hardcoded-email-recipient", email, "hardcoded email recipient literal"))
         for f in local:
             key = (f["line"], f["rule"], f["value"])
@@ -1068,12 +1203,17 @@ def scan_file(rel: str, text: str) -> list[dict[str, Any]]:
         return _scan_json(rel, text)
     if kind == "plist":
         return _scan_plist(rel, text)
-    if kind in ("js", "swift"):
-        return _scan_lines(rel, _strip_c_style_comments(text), kind)
+    if kind == "js":
+        return _scan_lines(rel, _strip_c_style_comments(text, js_regex=True), kind)
+    if kind == "swift":
+        return _scan_lines(rel, _strip_c_style_comments(text, js_regex=False), kind)
     # template, shell, yaml, text
     if kind == "template" and rel.endswith(".json.tmpl"):
         return _scan_lines(rel, list(enumerate(text.splitlines(), 1)), "template")
-    return _scan_lines(rel, _strip_hash_comments(text), kind)
+    stripped_lines = _strip_hash_comments(text)
+    if kind == "shell":
+        stripped_lines = _join_shell_continuations(stripped_lines)
+    return _scan_lines(rel, stripped_lines, kind)
 
 
 def run_check(root: Path, explicit_files: list[str] | None = None, *, list_only: bool = False) -> dict[str, Any]:
@@ -1147,11 +1287,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.list:
         if args.json:
-            print(json.dumps({"checked_files": report["checked_files"]}, indent=2))
+            print(json.dumps({
+                "checked_files": report["checked_files"],
+                "errors": report["errors"],
+                "ok": not report["errors"],
+            }, indent=2))
         else:
             for rel in report["checked_files"]:
                 print(rel)
-        return 0
+            for e in report["errors"]:
+                print(f"ade-recipient-lint: error: {e}", file=sys.stderr)
+        return 2 if report["errors"] else 0
 
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
