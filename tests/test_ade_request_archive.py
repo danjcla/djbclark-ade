@@ -639,25 +639,48 @@ def test_sweep_apply_guards_running_perms_listing_gap_already_archived_and_archi
         assert json.loads(p.read_text(encoding="utf-8"))["status"] == "pending"
 
 
-def test_sweep_all_flag_allows_verified_watcher_to_sweep_verified_lead_request(tmp_path: Path) -> None:
-    """Verified standing watcher with --all can sweep a valid owning-lead request (e.g. stranded worker)."""
-    _write_agent_label(tmp_path / "paseo-home", SELF_ID, LEAD_OLD)
-    p_lead = _seed_request(tmp_path, SELF_ID, LEAD_OLD, target_kind="lead")
+def test_sweep_all_flag_allows_verified_watcher_to_sweep_live_verified_lead_request(tmp_path: Path) -> None:
+    """Verified standing watcher with --all sweeps a valid owning-lead request when the resolved lead holder is live
+    (including via validated successor), and skips when the resolved owning lead is dead/archived or missing."""
+    id_live_succ = SELF_ID
+    id_dead_lead = "11111111-1111-1111-1111-111111111151"
+    id_missing_lead = "11111111-1111-1111-1111-111111111152"
+    dead_lead = "22222222-2222-2222-2222-222222222251"
+    missing_lead = "22222222-2222-2222-2222-222222222252"
+
+    _write_agent_label(tmp_path / "paseo-home", id_live_succ, LEAD_OLD)
+    _write_handoff(tmp_path / "self-session", tmp_path / "paseo-home", LEAD_OLD, LEAD_NEW)
+    _write_agent_label(tmp_path / "paseo-home", id_dead_lead, dead_lead)
+    _write_agent_label(tmp_path / "paseo-home", id_missing_lead, missing_lead)
+
+    p_live = _seed_request(tmp_path, id_live_succ, LEAD_OLD, target_kind="lead")
+    p_dead = _seed_request(tmp_path, id_dead_lead, dead_lead, target_kind="lead")
+    p_missing = _seed_request(tmp_path, id_missing_lead, missing_lead, target_kind="lead")
+
     fake = FakePaseo(
         agents={
-            SELF_ID: _agent(SELF_ID, status="idle"),
+            id_live_succ: _agent(id_live_succ, status="idle"),
+            id_dead_lead: _agent(id_dead_lead, status="idle"),
+            id_missing_lead: _agent(id_missing_lead, status="idle"),
             LEAD_OLD: _agent(LEAD_OLD, archived=True),
+            LEAD_NEW: _agent(LEAD_NEW, status="running"),
+            dead_lead: _agent(dead_lead, archived=True),
             WATCHER_ID: _agent(WATCHER_ID, status="running"),
         },
-        listed=[SELF_ID, WATCHER_ID],
+        listed=[id_live_succ, id_dead_lead, id_missing_lead, LEAD_NEW, WATCHER_ID],
         watcher_payload={"channel": "paseo", "target": WATCHER_ID},
     )
     svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
 
     out = svc.sweep(apply=True, all_requests=True)
     assert out["errors"] == 0
-    assert out["results"][0]["action"] == "archived"
-    assert json.loads(p_lead.read_text(encoding="utf-8"))["status"] == "archived"
+    by_id = {r["agent_id"]: r for r in out["results"]}
+    assert by_id[id_live_succ]["action"] == "archived"
+    assert by_id[id_dead_lead]["action"] == "skip" and by_id[id_dead_lead]["reason"] == "stale-target-authority"
+    assert by_id[id_missing_lead]["action"] == "skip" and by_id[id_missing_lead]["reason"] == "stale-target-authority"
+    assert json.loads(p_live.read_text(encoding="utf-8"))["status"] == "archived"
+    assert json.loads(p_dead.read_text(encoding="utf-8"))["status"] == "pending"
+    assert json.loads(p_missing.read_text(encoding="utf-8"))["status"] == "pending"
 
 
 def test_sweep_successor_owns_predecessor_requests(tmp_path: Path) -> None:
@@ -1568,7 +1591,7 @@ def test_sweep_guards_stale_supervisor_unverified_and_unchained_watcher_requests
 
     _write_supervisor_lead(tmp_path / "supervisor", SUP_ID)
     _write_agent_label(tmp_path / "paseo-home", id_wrong_lead, LEAD_NEW)
-    _write_agent_label(tmp_path / "paseo-home", id_valid_lead, LEAD_OLD)
+    _write_agent_label(tmp_path / "paseo-home", id_valid_lead, LEAD_NEW)
 
     p_sup = _seed_request(tmp_path, id_sup, SUP_ID, target_kind="supervisor")
     p_unv = _seed_request(tmp_path, id_unverified_explicit, OTHER_ID, target_kind="explicit")
@@ -1578,7 +1601,7 @@ def test_sweep_guards_stale_supervisor_unverified_and_unchained_watcher_requests
     p_contra = _seed_request(
         tmp_path, id_contradictory, watcher_new, target_kind="lead", authority_kind="watcher"
     )
-    p_valid = _seed_request(tmp_path, id_valid_lead, LEAD_OLD, target_kind="lead")
+    p_valid = _seed_request(tmp_path, id_valid_lead, LEAD_NEW, target_kind="lead")
 
     # Watcher was switched out-of-band to watcher_new (NO handoff linking WATCHER_ID -> watcher_new).
     fake = FakePaseo(
@@ -1802,3 +1825,107 @@ sys.exit(99)
         timeout=30,
     )
     assert r_all.returncode == ara.EXIT_REFUSED, r_all.stderr
+
+
+def test_sweep_revalidates_watcher_loss_newly_registered_watcher_and_handoff_mid_sweep(tmp_path: Path) -> None:
+    """R1 P1: A running sweep re-reads watcher registration, protected IDs, and caller authority per apply."""
+    watcher_new = "99999999-9999-9999-9999-999999999999"
+    id_first = "11111111-1111-1111-1111-111111111161"
+    id_second = "11111111-1111-1111-1111-111111111162"
+
+    # Case 1: Standing watcher loses registration right after archiving id_first during `sweep --all --apply`.
+    p_first = _seed_request(tmp_path, id_first, WATCHER_ID, target_kind="watcher")
+    p_second = _seed_request(tmp_path, id_second, WATCHER_ID, target_kind="watcher")
+
+    base_fake = FakePaseo(
+        agents={
+            id_first: _agent(id_first, status="idle"),
+            id_second: _agent(id_second, status="idle"),
+            WATCHER_ID: _agent(WATCHER_ID, status="running"),
+            watcher_new: _agent(watcher_new, status="running"),
+        },
+        listed=[id_first, id_second, WATCHER_ID, watcher_new],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
+    )
+
+    def mid_sweep_watcher_swap(argv: list[str], **kwargs):
+        res = base_fake(argv, **kwargs)
+        if argv[:3] == ["paseo", "agent", "archive"] and argv[3] == id_first:
+            # Watcher registration switches out-of-band to watcher_new immediately after first archive!
+            base_fake.watcher_payload = {"channel": "paseo", "target": watcher_new}
+        return res
+
+    svc_all = _make_service(tmp_path, mid_sweep_watcher_swap, env={"PASEO_AGENT_ID": WATCHER_ID})
+    with pytest.raises(ara.ArchiveRequestRefused, match="verified live standing watcher"):
+        svc_all.sweep(apply=True, all_requests=True)
+
+    assert json.loads(p_first.read_text(encoding="utf-8"))["status"] == "archived"
+    assert json.loads(p_second.read_text(encoding="utf-8"))["status"] == "pending"
+    archive_calls = [c for c in base_fake.calls if c[1:3] == ["agent", "archive"]]
+    assert archive_calls == [["paseo", "agent", "archive", id_first, "--json"]]
+
+    # Case 2: id_second becomes the newly registered standing watcher mid-sweep while owning lead LEAD_NEW sweeps.
+    tmp2 = tmp_path / "case2"
+    _write_agent_label(tmp2 / "paseo-home", id_first, LEAD_NEW)
+    _write_agent_label(tmp2 / "paseo-home", id_second, LEAD_NEW)
+    p2_first = _seed_request(tmp2, id_first, LEAD_NEW, target_kind="lead")
+    p2_second = _seed_request(tmp2, id_second, LEAD_NEW, target_kind="lead")
+
+    base_fake2 = FakePaseo(
+        agents={
+            id_first: _agent(id_first, status="idle"),
+            id_second: _agent(id_second, status="idle"),
+            LEAD_NEW: _agent(LEAD_NEW, status="running"),
+            WATCHER_ID: _agent(WATCHER_ID, status="running"),
+        },
+        listed=[id_first, id_second, LEAD_NEW, WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
+    )
+
+    def mid_sweep_promote_second_to_watcher(argv: list[str], **kwargs):
+        res = base_fake2(argv, **kwargs)
+        if argv[:3] == ["paseo", "agent", "archive"] and argv[3] == id_first:
+            base_fake2.watcher_payload = {"channel": "paseo", "target": id_second}
+        return res
+
+    svc_lead = _make_service(tmp2, mid_sweep_promote_second_to_watcher, env={"PASEO_AGENT_ID": LEAD_NEW})
+    out2 = svc_lead.sweep(apply=True, all_requests=False)
+    assert out2["errors"] == 0
+    by_id2 = {r["agent_id"]: r for r in out2["results"]}
+    assert by_id2[id_first]["action"] == "archived"
+    assert by_id2[id_second]["action"] == "skip"
+    assert by_id2[id_second]["reason"] == "standing-watcher"
+    assert json.loads(p2_first.read_text(encoding="utf-8"))["status"] == "archived"
+    assert json.loads(p2_second.read_text(encoding="utf-8"))["status"] == "pending"
+
+    # Case 3: Owning lead LEAD_OLD completes handoff to LEAD_NEW mid-sweep after archiving id_first -> stops before id_second.
+    tmp3 = tmp_path / "case3"
+    _write_agent_label(tmp3 / "paseo-home", id_first, LEAD_OLD)
+    _write_agent_label(tmp3 / "paseo-home", id_second, LEAD_OLD)
+    p3_first = _seed_request(tmp3, id_first, LEAD_OLD, target_kind="lead")
+    p3_second = _seed_request(tmp3, id_second, LEAD_OLD, target_kind="lead")
+
+    base_fake3 = FakePaseo(
+        agents={
+            id_first: _agent(id_first, status="idle"),
+            id_second: _agent(id_second, status="idle"),
+            LEAD_OLD: _agent(LEAD_OLD, status="running"),
+            LEAD_NEW: _agent(LEAD_NEW, status="running"),
+        },
+        listed=[id_first, id_second, LEAD_OLD, LEAD_NEW],
+    )
+
+    def mid_sweep_lead_handoff(argv: list[str], **kwargs):
+        res = base_fake3(argv, **kwargs)
+        if argv[:3] == ["paseo", "agent", "archive"] and argv[3] == id_first:
+            _write_handoff(tmp3 / "self-session", tmp3 / "paseo-home", LEAD_OLD, LEAD_NEW)
+        return res
+
+    svc_old_lead = _make_service(tmp3, mid_sweep_lead_handoff, env={"PASEO_AGENT_ID": LEAD_OLD})
+    with pytest.raises(ara.ArchiveRequestRefused, match="replaced by validated successor"):
+        svc_old_lead.sweep(apply=True, all_requests=False)
+
+    assert json.loads(p3_first.read_text(encoding="utf-8"))["status"] == "archived"
+    assert json.loads(p3_second.read_text(encoding="utf-8"))["status"] == "pending"
+    archive_calls3 = [c for c in base_fake3.calls if c[1:3] == ["agent", "archive"]]
+    assert archive_calls3 == [["paseo", "agent", "archive", id_first, "--json"]]

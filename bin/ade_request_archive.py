@@ -1210,6 +1210,20 @@ class ArchiveRequestService:
                 f"sweep --all requires the verified live standing watcher (caller {caller_id} is not authorized)"
             )
 
+    def _load_watcher_authority(self) -> tuple[set[str], str | None, bool]:
+        """Re-read standing watcher registration and validated succession, returning `(watcher_ids, current_watcher, is_live)`."""
+        watcher_chain = self._verified_watcher_chain()
+        watcher_ids = set(watcher_chain)
+        current_watcher = watcher_chain[-1] if watcher_chain else None
+        current_watcher_live = False
+        if current_watcher is not None:
+            try:
+                w_info = self.inspect_agent(current_watcher)
+                current_watcher_live = w_info.get("Archived") is False
+            except AgentNotFoundError:
+                current_watcher_live = False
+        return watcher_ids, current_watcher, current_watcher_live
+
     def _verify_request_target_authority(
         self,
         agent_id: str,
@@ -1219,7 +1233,7 @@ class ArchiveRequestService:
         current_watcher: str | None,
         current_watcher_live: bool,
     ) -> str | None:
-        """Return None when `record` still targets a verified archive authority for `agent_id`, else skip reason."""
+        """Return None when `record` still targets a live verified archive authority for `agent_id`, else skip reason."""
         target_id = record["target_id"]
         target_kind = record.get("target_kind")
         authority_kind = record.get("authority_kind")
@@ -1233,7 +1247,14 @@ class ArchiveRequestService:
         lead_lineage_ids = {aid for c in valid_lead_chains for aid in c}
         current_lead_holders = {c[-1] for c in valid_lead_chains}
 
-        target_is_lead = (target_id in lead_lineage_ids) and (resolved_target in current_lead_holders)
+        target_is_lead = False
+        if (target_id in lead_lineage_ids) and (resolved_target in current_lead_holders):
+            try:
+                lead_info = self.inspect_agent(resolved_target)
+                target_is_lead = lead_info.get("Archived") is False
+            except AgentNotFoundError:
+                target_is_lead = False
+
         target_is_watcher = (
             current_watcher_live
             and current_watcher is not None
@@ -1283,16 +1304,7 @@ class ArchiveRequestService:
                 )
 
         # Fail closed if the standing watcher record or its succession ledger is broken/cyclic.
-        watcher_chain = self._verified_watcher_chain()
-        watcher_ids = set(watcher_chain)
-        current_watcher = watcher_chain[-1] if watcher_chain else None
-        current_watcher_live = False
-        if current_watcher is not None:
-            try:
-                w_info = self.inspect_agent(current_watcher)
-                current_watcher_live = w_info.get("Archived") is False
-            except AgentNotFoundError:
-                current_watcher_live = False
+        watcher_ids, current_watcher, current_watcher_live = self._load_watcher_authority()
 
         if caller_id is not None:
             self._verify_live_sweep_caller(
@@ -1383,6 +1395,17 @@ class ArchiveRequestService:
             if caller_id is not None and agent_id == caller_id:
                 results.append({"file": path.name, "agent_id": agent_id, "action": "skip", "reason": "self-skip"})
                 continue
+
+            # Re-read live watcher registration, protected watcher IDs, and caller authority per pending request.
+            watcher_ids, current_watcher, current_watcher_live = self._load_watcher_authority()
+            if caller_id is not None:
+                self._verify_live_sweep_caller(
+                    caller_id,
+                    all_requests=all_requests,
+                    current_watcher=current_watcher,
+                    current_watcher_live=current_watcher_live,
+                )
+
             if agent_id in watcher_ids:
                 results.append({"file": path.name, "agent_id": agent_id, "action": "skip", "reason": "standing-watcher"})
                 continue
@@ -1449,7 +1472,7 @@ class ArchiveRequestService:
                     current_watcher=current_watcher,
                     current_watcher_live=current_watcher_live,
                 )
-            except ArchiveRequestRefused as exc:
+            except (ArchiveRequestRefused, PaseoUnavailableError) as exc:
                 errors += 1
                 results.append(
                     {
@@ -1569,6 +1592,78 @@ class ArchiveRequestService:
                         "target_id": target_id,
                         "action": "would-archive",
                         "agent_status": agent_status,
+                    }
+                )
+                continue
+
+            # Final pre-apply revalidation of live caller, protected watcher IDs, and live target authority
+            # immediately before invoking `paseo agent archive`.
+            watcher_ids, current_watcher, current_watcher_live = self._load_watcher_authority()
+            if caller_id is not None:
+                self._verify_live_sweep_caller(
+                    caller_id,
+                    all_requests=all_requests,
+                    current_watcher=current_watcher,
+                    current_watcher_live=current_watcher_live,
+                )
+            if agent_id in watcher_ids:
+                results.append({"file": path.name, "agent_id": agent_id, "action": "skip", "reason": "standing-watcher"})
+                continue
+            if not all_requests:
+                assert caller_id is not None
+                try:
+                    still_owned = self._owns_target(target_id, caller_id)
+                except ArchiveRequestRefused as exc:
+                    errors += 1
+                    results.append(
+                        {
+                            "file": path.name,
+                            "agent_id": agent_id,
+                            "target_id": target_id,
+                            "action": "error",
+                            "reason": bounded_text(exc),
+                        }
+                    )
+                    continue
+                if not still_owned:
+                    results.append(
+                        {
+                            "file": path.name,
+                            "agent_id": agent_id,
+                            "target_id": target_id,
+                            "action": "skip",
+                            "reason": "other-target",
+                        }
+                    )
+                    continue
+            try:
+                final_auth_skip = self._verify_request_target_authority(
+                    agent_id,
+                    info,
+                    record,
+                    current_watcher=current_watcher,
+                    current_watcher_live=current_watcher_live,
+                )
+            except (ArchiveRequestRefused, PaseoUnavailableError) as exc:
+                errors += 1
+                results.append(
+                    {
+                        "file": path.name,
+                        "agent_id": agent_id,
+                        "target_id": target_id,
+                        "action": "error",
+                        "reason": bounded_text(exc),
+                    }
+                )
+                continue
+            if final_auth_skip is not None:
+                results.append(
+                    {
+                        "file": path.name,
+                        "agent_id": agent_id,
+                        "target_id": target_id,
+                        "action": "skip",
+                        "reason": final_auth_skip,
                     }
                 )
                 continue

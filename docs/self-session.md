@@ -1066,21 +1066,26 @@ action before ending its turn:
    ```bash
    ~/src/djbclark-ade/bin/ade-request-archive sweep [--apply] [--all] [--state-dir DIR] [--paseo-home DIR] [--json]
    ```
-   Observe-only unless `--apply`. Verifies the sweeping caller is a live (`Archived: false`),
-   unreplaced Paseo agent (`sweep --all` by a Paseo agent requires the verified live standing
-   watcher, and `sweep --all --apply` refuses an unauthenticated shell with no verified
-   watcher identity; observe-only `sweep --all` remains usable from a plain operator/Herdr
-   shell). Enforces current-holder `target_id` ownership via validated succession (blocking
-   replaced predecessors) unless `--all` is passed by the verified standing watcher. For
-   every pending request (including under `--all`), re-verifies live request target authority
-   against the requester's current owning lead or the verified standing watcher's validated
-   lineage — skipping stale or unauthorized requests (`target_kind: "supervisor"`, unverified
-   targets, drifted owning leads, or old watchers replaced out-of-band without validated
-   succession). Then verifies exact presence in `paseo ls -g --json` (guards against
-   `getpaseo/paseo#9668`), checks `paseo agent inspect <id> --json` reads `Status` in
-   (`idle`, `closed`), `Archived: false`, and `PendingPermissions == []`, runs
-   `paseo agent archive <id> --json` (never `--force`, never workspace archive), verifies
-   `Archived: true` readback, and atomically updates the record to `status: "archived"`.
+   Observe-only unless `--apply`. Re-reads live watcher registration, protected watcher IDs,
+   and caller liveness/succession per pending request and immediately before each
+   `paseo agent archive` apply (narrows the check-to-archive window to the archive RPC itself,
+   without claiming an atomic cross-daemon transaction lock between `watcher.json` and Paseo).
+   Verifies the sweeping caller is a live (`Archived: false`), unreplaced Paseo agent
+   (`sweep --all` by a Paseo agent requires the verified live standing watcher, and
+   `sweep --all --apply` refuses an unauthenticated shell with no verified watcher identity;
+   observe-only `sweep --all` remains usable from a plain operator/Herdr shell). Enforces
+   current-holder `target_id` ownership via validated succession (blocking replaced
+   predecessors) unless `--all` is passed by the verified standing watcher. For every pending
+   request (including under `--all`), re-verifies that the request's resolved owning lead or
+   standing watcher is **live** (`Archived: false`) and still holds verified archive authority
+   over the requester — skipping stale or unauthorized requests (`target_kind: "supervisor"`,
+   unverified targets, dead/missing owning leads with no live validated successor, drifted
+   owning leads, or old watchers replaced out-of-band without validated succession). Then
+   verifies exact presence in `paseo ls -g --json` (guards against `getpaseo/paseo#9668`),
+   checks `paseo agent inspect <id> --json` reads `Status` in (`idle`, `closed`),
+   `Archived: false`, and `PendingPermissions == []`, runs `paseo agent archive <id> --json`
+   (never `--force`, never workspace archive), verifies `Archived: true` readback, and
+   atomically updates the record to `status: "archived"`.
 5. **Exit codes.** `0` request sent / sweep clean; `1` operational, Paseo, send
    or sweep error; `2` usage or UUID validation error; `4` refused/blocked.
 
