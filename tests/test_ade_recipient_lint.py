@@ -108,6 +108,12 @@ def write_tree(root: Path, files: dict[str, str], *, git_init: bool = False) -> 
         ("scripts/notify-multiword.sh", '#!/bin/sh\npaseo send --prompt-file "/tmp/prompt file.txt" 15d8178c\n', "hardcoded-short-recipient", "15d8178c"),
         ("scripts/notify-quoted-sep.sh", '#!/bin/sh\npaseo send --prompt "hello; world" 15d8178c\n', "hardcoded-short-recipient", "15d8178c"),
         ("scripts/notify-len.sh", '#!/bin/sh\necho ${#ids} && paseo send --behavior queue 15d8178c "hi"\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-subst.sh", '#!/bin/sh\nOUT=$(paseo send --behavior queue 15d8178c "hi")\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-subst-quoted.sh", '#!/bin/sh\nOUT="$(paseo send --prompt "hello world" 15d8178c)"\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-subst-nested.sh", '#!/bin/sh\nOUT="$(echo $(paseo --host vps-hub agent send 15d8178c "hi"))"\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-backtick.sh", '#!/bin/sh\nOUT=`paseo send --behavior queue 15d8178c hi`\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-backtick-quoted.sh", '#!/bin/sh\nOUT="`paseo send --behavior queue 15d8178c hi`"\n', "hardcoded-short-recipient", "15d8178c"),
+        ("scripts/notify-opt-subst.sh", '#!/bin/sh\npaseo send --prompt "$(echo hello world)" 15d8178c\n', "hardcoded-short-recipient", "15d8178c"),
         ("scripts/notify-cont.sh", '#!/bin/sh\npaseo send --behavior queue \\\n  15d8178c "hi"\n', "hardcoded-short-recipient", "15d8178c"),
         ("scripts/notify-email.sh", '#!/bin/sh\nnotify_email=ops@frdm.internal\n', "hardcoded-email-recipient", "ops@frdm.internal"),
         ("scripts/env-short.sh", '#!/bin/sh\nADE_SUPERVISOR_LEAD=15d8178c ade-supervisor-scan\n', "hardcoded-short-recipient", "15d8178c"),
@@ -369,6 +375,7 @@ def test_dynamic_argv_slots_do_not_flag_hex_prompt(tmp_path):
             "scripts/dynamic_host_send.sh": (
                 '#!/bin/sh\n'
                 'paseo --host "$HOST" agent send --behavior queue "$TARGET" dead1234\n'
+                'OUT="$(paseo send --behavior queue "$(resolve_target)" dead1234)"\n'
             ),
             "config/launchd/com.djbclark.prompt.plist": (
                 '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -454,11 +461,12 @@ def test_repeated_non_send_paseo_mentions_stay_linear(tmp_path):
     """Repeated non-send `paseo` mentions + `send` must scan in O(N), not quadratic time."""
     repeated = ("paseo " * 40000) + "send\n"
     alternating = ("paseo --host x " * 20000) + "send\n"
+    nested_subst = ("$(" * 5000) + ("paseo " * 5000) + "send" + (")" * 5000) + "\n"
     write_tree(
         tmp_path,
         {
             "bin/prose.py": f'MSG = {repeated!r}\nALT = {alternating!r}\n',
-            "scripts/mentions.sh": f'#!/bin/sh\necho "{repeated.strip()}"\n',
+            "scripts/mentions.sh": f'#!/bin/sh\necho "{repeated.strip()}"\n{nested_subst}',
         },
     )
     t0 = time.monotonic()

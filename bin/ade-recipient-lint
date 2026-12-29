@@ -259,67 +259,128 @@ def _find_paseo_send_arg_start(items: list[tuple[str | None, int]], start: int) 
     return None, pos
 
 
+MAX_SUBSHELL_DEPTH = 16
+
+
 def _tokenize_shell_commands(text: str) -> list[list[tuple[str, bool]]]:
-    """Single-pass O(N) quote-aware tokenization split into segments on unquoted `\\n`, `;`, `|`, `&`."""
+    """Single-pass O(N) quote- and substitution-aware command segmentation.
+
+    Splits segments on unquoted `\\n`, `;`, `|`, `&`, and pushes bounded frames for `$(...)`
+    and backtick command substitutions (both unquoted and inside double quotes) so embedded
+    `paseo send` commands are tokenized cleanly while occupying a single slot in the outer command.
+    """
     segments: list[list[tuple[str, bool]]] = []
-    tokens: list[tuple[str, bool]] = []
+    # Each frame: [tokens, cur_chars, has_token, had_quotes, quote, close_kind, paren_depth]
+    stack: list[list[Any]] = [[[], [], False, False, None, None, 0]]
+
+    def flush_token(frame: list[Any]) -> None:
+        if frame[2]:
+            frame[0].append(("".join(frame[1]), frame[3]))
+            frame[1] = []
+            frame[2] = False
+            frame[3] = False
+
+    def flush_segment(frame: list[Any]) -> None:
+        flush_token(frame)
+        if frame[0]:
+            segments.append(frame[0])
+            frame[0] = []
+
     n = len(text)
     i = 0
-    cur: list[str] = []
-    has_token = False
-    had_quotes = False
-    quote: str | None = None
     while i < n:
+        frame = stack[-1]
+        quote: str | None = frame[4]
+        close_kind: str | None = frame[5]
         ch = text[i]
-        if quote is not None:
-            if ch == "\\" and quote in ('"', "`") and i + 1 < n:
-                cur.append(text[i + 1])
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if quote == "'":
+            if ch == "'":
+                frame[4] = None
+            else:
+                frame[1].append(ch)
+            i += 1
+            continue
+
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                frame[1].append(nxt)
                 i += 2
                 continue
-            if ch == quote:
-                quote = None
+            if ch == "$" and nxt == "(" and len(stack) < MAX_SUBSHELL_DEPTH:
+                frame[2] = True
+                stack.append([[], [], False, False, None, ")", 0])
+                i += 2
+                continue
+            if ch == "`" and close_kind != "`" and len(stack) < MAX_SUBSHELL_DEPTH:
+                frame[2] = True
+                stack.append([[], [], False, False, None, "`", 0])
                 i += 1
                 continue
-            cur.append(ch)
+            if ch == '"':
+                frame[4] = None
+            else:
+                frame[1].append(ch)
+            i += 1
+            continue
+
+        # Unquoted state in current frame.
+        if ch == "\\" and i + 1 < n:
+            frame[1].append(nxt)
+            frame[2] = True
+            i += 2
+            continue
+        if ch == "$" and nxt == "(" and len(stack) < MAX_SUBSHELL_DEPTH:
+            frame[2] = True
+            stack.append([[], [], False, False, None, ")", 0])
+            i += 2
+            continue
+        if ch == "`":
+            if close_kind == "`":
+                flush_segment(frame)
+                stack.pop()
+                i += 1
+                continue
+            if len(stack) < MAX_SUBSHELL_DEPTH:
+                frame[2] = True
+                stack.append([[], [], False, False, None, "`", 0])
+                i += 1
+                continue
+        if ch == "(" and close_kind == ")":
+            frame[6] += 1
+            flush_segment(frame)
+            i += 1
+            continue
+        if ch == ")" and close_kind == ")":
+            if frame[6] > 0:
+                frame[6] -= 1
+                flush_segment(frame)
+            else:
+                flush_segment(frame)
+                stack.pop()
             i += 1
             continue
         if ch in "\n;|&":
-            if has_token:
-                tokens.append(("".join(cur), had_quotes))
-                cur = []
-                has_token = False
-                had_quotes = False
-            if tokens:
-                segments.append(tokens)
-                tokens = []
+            flush_segment(frame)
             i += 1
             continue
         if ch in " \t\r":
-            if has_token:
-                tokens.append(("".join(cur), had_quotes))
-                cur = []
-                has_token = False
-                had_quotes = False
+            flush_token(frame)
             i += 1
             continue
-        if ch in ("'", '"', "`"):
-            quote = ch
-            has_token = True
-            had_quotes = True
+        if ch in ("'", '"'):
+            frame[4] = ch
+            frame[2] = True
+            frame[3] = True
             i += 1
             continue
-        if ch == "\\" and i + 1 < n:
-            cur.append(text[i + 1])
-            has_token = True
-            i += 2
-            continue
-        cur.append(ch)
-        has_token = True
+        frame[1].append(ch)
+        frame[2] = True
         i += 1
-    if has_token:
-        tokens.append(("".join(cur), had_quotes))
-    if tokens:
-        segments.append(tokens)
+
+    while stack:
+        flush_segment(stack.pop())
     return segments
 
 
