@@ -64,11 +64,25 @@ def write_tree(root: Path, files: dict[str, str], *, git_init: bool = False) -> 
         ("bin/wks.py", 'WS = "wks_0123456789abcdef"\n', "hardcoded-paseo-id", "wks_0123456789abcdef"),
         ("bin/mail.py", 'alert_email = "ops@frdm.internal"\n', "hardcoded-email-recipient", "ops@frdm.internal"),
         ("claude/hooks/gate.py", f'LEAD = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
+        ("claude/agents/helper.py", f'LEAD = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
+        # Active skill scripts, hooks, and agent settings/configs
+        ("skills/example/scripts/run.py", f'LEAD = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
+        ("skills/example/scripts/send", '#!/bin/sh\npaseo send --behavior queue 15d8178c "hi"\n', "hardcoded-short-recipient", "15d8178c"),
+        (".claude/helpers/hook.cjs", f'const LEAD = "{SAMPLE_UUID}";\n', "hardcoded-uuid", SAMPLE_UUID),
+        (".claude/settings.json", json.dumps({"hooks": {"args": ["paseo", "send", "--behavior", "queue", "15d8178c", "hi"]}}), "hardcoded-short-recipient", "15d8178c"),
+        (".claude/settings.json", json.dumps({"env": {"ADE_SUPERVISOR_LEAD": "15d8178c"}}), "hardcoded-short-recipient", "15d8178c"),
+        (".codex/hooks.json", json.dumps({"args": ["--lead", "994234ba"]}), "hardcoded-short-recipient", "994234ba"),
+        (".codex/config.toml", f'lead = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
+        (".codex/config.toml", 'cmd = ["paseo", "send", "--behavior", "queue", "15d8178c", "hi"]\n', "hardcoded-short-recipient", "15d8178c"),
+        (".cursor/hooks/hook.cjs", f'const LEAD = "{SAMPLE_UUID}";\n', "hardcoded-uuid", SAMPLE_UUID),
+        (".cursor/mcp.json", json.dumps({"args": ["__ADE__/bin/ade-send-registered", "15d8178c", "hi"]}), "hardcoded-short-recipient", "15d8178c"),
+        (".trail/hook.cjs", f'const LEAD = "{SAMPLE_UUID}";\n', "hardcoded-uuid", SAMPLE_UUID),
         # Defaults & config
         ("config/ade.toml", f'[watcher]\ntarget = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
         ("config/ade.toml", '[watcher]\nlead_id = "15d8178c"\n', "hardcoded-short-recipient", "15d8178c"),
         ("config/defaults.json", json.dumps({"default_recipient": "ops@frdm.internal"}), "hardcoded-email-recipient", "ops@frdm.internal"),
         ("config/fork-picks.toml", f'[[pick]]\nid = "x"\nbranch = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
+        ("skills/rollout/examples/paseo.rollout.toml", f'[[quiet.allow]]\nunit = "{SAMPLE_UUID}"\n', "hardcoded-uuid", SAMPLE_UUID),
         # Installer templates
         ("agents/hermes/config.yaml.tmpl", f"watcher_id: {SAMPLE_UUID}\n", "hardcoded-uuid", SAMPLE_UUID),
         ("agents/claude/settings.json.tmpl", json.dumps({"env": {"PASEO_AGENT_ID": SAMPLE_UUID}}), "hardcoded-uuid", SAMPLE_UUID),
@@ -97,6 +111,36 @@ def write_tree(root: Path, files: dict[str, str], *, git_init: bool = False) -> 
             '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>EnvironmentVariables</key><dict><key>ADE_SUPERVISOR_LEAD</key><string>994234ba</string></dict></dict></plist>\n',
             "hardcoded-short-recipient",
             "994234ba",
+        ),
+        (
+            "config/launchd/com.djbclark.pos.plist",
+            '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>ProgramArguments</key><array><string>paseo</string><string>send</string><string>--behavior</string><string>queue</string><string>15d8178c</string><string>hello</string></array></dict></plist>\n',
+            "hardcoded-short-recipient",
+            "15d8178c",
+        ),
+        (
+            "config/launchd/com.djbclark.wrapped.plist",
+            '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>ProgramArguments</key><array><string>__ADE__/bin/ade-job-run</string><string>--lock-dir</string><string>__ADMISSION__</string><string>job</string><string>--</string><string>/opt/homebrew/bin/paseo</string><string>agent</string><string>send</string><string>15d8178c</string><string>hello</string></array></dict></plist>\n',
+            "hardcoded-short-recipient",
+            "15d8178c",
+        ),
+        (
+            "config/launchd/com.djbclark.registered.plist",
+            '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>ProgramArguments</key><array><string>__ADE__/bin/ade-send-registered</string><string>15d8178c</string><string>hello</string></array></dict></plist>\n',
+            "hardcoded-short-recipient",
+            "15d8178c",
+        ),
+        (
+            "bin/dynamic_opt_val.py",
+            'def f(mode):\n    return ["paseo", "send", "--behavior", mode, "15d8178c", "hello"]\n',
+            "hardcoded-short-recipient",
+            "15d8178c",
+        ),
+        (
+            "bin/registered_dynamic_opt.py",
+            'def f(host):\n    return ["bin/ade-send-registered", "--host", host, "15d8178c", "hello"]\n',
+            "hardcoded-short-recipient",
+            "15d8178c",
         ),
         # Plugins & extensions
         ("plugins/ade-coord/server/hook.mjs", f'const LEAD = "{SAMPLE_UUID}";\n', "hardcoded-uuid", SAMPLE_UUID),
@@ -127,21 +171,31 @@ def test_allows_narrow_exceptions(tmp_path):
             "plugins/ade-coord/ws.mjs": f'const GUID = "{RFC_WS_GUID}";\n',
             # Nil sentinel UUIDs allowed in executable source code ONLY
             "bin/placeholder.py": f'NIL = "{NIL_UUID}"\nNIL4 = "{NIL_V4_UUID}"\n',
-            # Inert historical notes field in config/fork-picks.toml
+            # Inert historical notes/ruling fields in config/example TOML files
             "config/fork-picks.toml": (
                 'schema_version = 1\n'
                 '[[pick]]\n'
                 'id = "paseo-example"\n'
                 f'notes = "approved by past lead {SAMPLE_UUID} on 2026-11-24"\n'
             ),
+            "skills/rollout/examples/paseo.rollout.toml": (
+                '[[quiet.allow]]\n'
+                'id = "example"\n'
+                f'ruling = "operator approved in past session {SAMPLE_UUID}"\n'
+            ),
             # Test fixtures and test suites
             "tests/test_sample.py": f'LEAD = "{SAMPLE_UUID}"\n',
             "plugins/ade-coord/server/hook.test.mjs": f'const id = "{SAMPLE_UUID}";\n',
             "plugins/ade-coord/tests/fixture.json": json.dumps({"agent": SAMPLE_UUID}),
-            # Inert historical docs & prompts
+            # Inert historical docs, skill prose, cursor rules, and prompt prose
             "docs/handoffs/HANDOFF.md": f"Lead {SAMPLE_UUID} handed off to {SAMPLE_UUID_2}.\n",
             "changelog.d/fix.md": f"### Fixed\n- Handled {SAMPLE_UUID} (#1)\n",
             "skills/tidy/SKILL.md": f"Example: {SAMPLE_UUID}\n",
+            ".agents/skills/graft/SKILL.md": f"Example: {SAMPLE_UUID}\n",
+            ".cursor/rules/graft.mdc": f"Rule note: {SAMPLE_UUID}\n",
+            "prompts/setup/hermes.md": f"Setup example: {SAMPLE_UUID}\n",
+            "claude/agents/adversary.md": f"Prompt note: {SAMPLE_UUID}\n",
+            "vendor/hermes/claude-collaboration.SKILL.md": f"Upstream prose: {SAMPLE_UUID}\n",
             "README.md": f"Historical lead {SAMPLE_UUID}\n",
             # Comments & docstrings do not trigger false positives
             "bin/commented.py": (
@@ -245,6 +299,74 @@ def test_git_repo_ignores_untracked_files(tmp_path):
     assert res.returncode == 0, res.stdout + res.stderr
 
 
+def test_dynamic_argv_slots_do_not_flag_hex_prompt(tmp_path):
+    write_tree(
+        tmp_path,
+        {
+            "bin/dynamic_send.py": (
+                'def send_all(target, mode, extra):\n'
+                '    a = ["paseo", "send", "--behavior", "queue", target, "dead1234"]\n'
+                '    b = ["paseo", "send", "--behavior", mode, target, "dead1234"]\n'
+                '    c = ["paseo", "send", *extra, "dead1234"]\n'
+                '    d = ["paseo", "send", "--", target, "dead1234"]\n'
+                '    e = ["bin/ade-send-registered", target, "dead1234"]\n'
+                '    return (a, b, c, d, e)\n'
+            ),
+            "config/launchd/com.djbclark.prompt.plist": (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict><key>ProgramArguments</key><array>'
+                '<string>paseo</string><string>send</string>'
+                '<string>--behavior</string><string>queue</string>'
+                '<string>__LEAD__</string><string>dead1234</string>'
+                '</array></dict></plist>\n'
+            ),
+            ".claude/settings.json": json.dumps({
+                "commands": [
+                    ["paseo", "send", "--behavior", "queue", "__LEAD__", "dead1234"],
+                    ["paseo", "send", 123, "dead1234"],
+                ]
+            }),
+        },
+    )
+    res = run_cli("--json", root=tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    data = json.loads(res.stdout)
+    assert data["ok"] is True
+    assert data["findings"] == []
+
+
+def test_size_cap_applies_only_after_exclusions(tmp_path):
+    mod = load_module()
+    oversized = "x" * (mod.MAX_FILE_BYTES + 1024)
+
+    # Excluded oversized files (test fixture, doc, binary extension) must not fail discovery.
+    excl_repo = tmp_path / "excl"
+    write_tree(
+        excl_repo,
+        {
+            "bin/ok.py": "X = 1\n",
+            "tests/fixtures/huge.json": oversized,
+            "docs/huge.md": oversized,
+            "assets/huge.png": oversized,
+        },
+        git_init=True,
+    )
+    res_excl = run_cli("--json", root=excl_repo)
+    assert res_excl.returncode == 0, res_excl.stdout + res_excl.stderr
+    data_excl = json.loads(res_excl.stdout)
+    assert data_excl["ok"] is True
+    assert data_excl["checked_files"] == ["bin/ok.py"]
+
+    # Covered oversized runtime file must still fail closed with exit 2.
+    cov_repo = tmp_path / "cov"
+    write_tree(cov_repo, {"bin/huge.py": f'X = "{oversized}"\n'}, git_init=True)
+    res_cov = run_cli("--json", root=cov_repo)
+    assert res_cov.returncode == 2, res_cov.stdout + res_cov.stderr
+    data_cov = json.loads(res_cov.stdout)
+    assert data_cov["ok"] is False
+    assert any("bin/huge.py" in err and "exceeds" in err for err in data_cov["errors"])
+
+
 def test_list_flag_outputs_covered_files(tmp_path):
     write_tree(tmp_path, {"bin/a.py": "X = 1\n", "docs/b.md": "hi\n", "tests/test_a.py": "X = 1\n"})
     res = run_cli("--list", root=tmp_path)
@@ -276,12 +398,25 @@ def test_live_repo_passes_recipient_lint():
         "scripts/github-ci-run",
         "plugins/ade-coord/server/hook.mjs",
         "plugins/ade-retired-guard/server/retired-lib.mjs",
+        "skills/dialogue/scripts/dialogue.py",
+        "skills/session-finder/session-history.py",
+        "skills/operator-script/templates/operator_script.py",
+        ".claude/settings.json",
+        ".claude/helpers/graft-hooks.cjs",
+        ".codex/config.toml",
+        ".codex/hooks.json",
+        ".cursor/hooks.json",
+        ".cursor/hooks/graft-hooks.cjs",
+        ".trail/hook.cjs",
         ".github/workflows/test.yml",
         ".github/workflows/fork-ci.yml",
     ):
         assert expected in checked, f"expected runtime file {expected} to be covered"
     assert "docs/orchestration-practices.md" not in checked
     assert "tests/test_ade_recipient_lint.py" not in checked
+    assert "skills/tidy/SKILL.md" not in checked
+    assert ".cursor/rules/graft.mdc" not in checked
+    assert "prompts/setup/hermes.md" not in checked
 
 
 def test_ci_workflows_wire_recipient_lint():

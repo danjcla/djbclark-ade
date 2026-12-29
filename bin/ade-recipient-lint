@@ -54,36 +54,21 @@ CODE_NIL_UUIDS: frozenset[str] = frozenset({
     "ffffffff-ffff-ffff-ffff-ffffffffffff",  # RFC 9562 Max UUID sentinel
 })
 
-# Narrow inert historical data fields inside active config files.
+# Narrow inert historical data fields inside active config/example TOML files.
 # Each entry is (repo_relative_path, dotted_pattern) where '*' matches list indices.
 HISTORICAL_TOML_FIELDS: frozenset[tuple[str, str]] = frozenset({
     ("config/fork-picks.toml", "pick.*.notes"),
+    ("skills/rollout/examples/paseo.rollout.toml", "quiet.allow.*.ruling"),
 })
 
-# Top-level directories strictly excluded as inert documentation, history, prompts, or tests.
+# Top-level directories strictly excluded as inert documentation, history, or test suites.
 EXCLUDED_TOP_DIRS: frozenset[str] = frozenset({
     "tests",
     "docs",
     "changelog.d",
     "research",
     "experiments",
-    "skills",
-    "prompts",
-    "vendor",
-    ".agents",
-    ".claude",
-    ".codex",
-    ".cursor",
-    ".trail",
 })
-
-# Subtrees excluded as prose/prompt definitions rather than runtime executable code.
-EXCLUDED_PREFIXES: tuple[str, ...] = (
-    "claude/agents/",
-    "claude/commands/",
-    "omp/commands/",
-    "opencode/commands/",
-)
 
 # Any path containing one of these directory segments is a test suite or fixture.
 TEST_DIR_SEGMENTS: frozenset[str] = frozenset({
@@ -107,6 +92,20 @@ EXCLUDED_EXACT_FILES: frozenset[str] = frozenset({
     ".gnu-tools-check-ignore",
     ".ignore",
     ".worktreeinclude",
+})
+
+# Inert prose/license/ignore filenames excluded anywhere in the tree.
+EXCLUDED_BASENAMES: frozenset[str] = frozenset({
+    "LICENSE",
+    "README.md",
+    "UPSTREAM.md",
+    ".gitignore",
+})
+
+# Inert prose extensions (Markdown docs, skill instructions, prompt prose, Cursor rules).
+PROSE_EXTENSIONS: frozenset[str] = frozenset({
+    ".md",
+    ".mdc",
 })
 
 BINARY_EXTENSIONS: frozenset[str] = frozenset({
@@ -246,10 +245,8 @@ def _find_paseo_send_short_ids(text: str) -> list[str]:
                     continue
             if is_short_hex_id(tok):
                 hits.append(tok)
-                break
-            # First non-option positional argument is the target; stop once seen.
-            if tok:
-                break
+            # First non-option positional argument occupies the target slot; stop once seen.
+            break
     return hits
 
 EMAIL_LITERAL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\Z")
@@ -296,17 +293,17 @@ def is_excluded_path(rel: str) -> str | None:
         return "inert-doc"
     if parts[0] in EXCLUDED_TOP_DIRS:
         return "test-fixture" if parts[0] == "tests" else "inert-doc"
-    for prefix in EXCLUDED_PREFIXES:
-        if rel.startswith(prefix):
-            return "inert-doc"
     if any(seg in TEST_DIR_SEGMENTS for seg in parts[:-1]):
         return "test-fixture"
     name = parts[-1]
     if TEST_FILE_RE.search(name):
         return "test-fixture"
-    if name == "README.md" or (name.endswith(".md") and parts[0] in ("opencode-plugins", "plugins", "agents", "companion")):
+    if name in EXCLUDED_BASENAMES:
         return "inert-doc"
-    if Path(name).suffix.lower() in BINARY_EXTENSIONS:
+    suffix = Path(name).suffix.lower()
+    if suffix in PROSE_EXTENSIONS:
+        return "inert-doc"
+    if suffix in BINARY_EXTENSIONS:
         return "binary"
     return None
 
@@ -337,8 +334,6 @@ def _check_safe_rel(root: Path, rel: str, checked_dirs: set[str]) -> Path | None
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
-    if st.st_size > MAX_FILE_BYTES:
-        raise LintError(f"{sanitize(rel)} exceeds {MAX_FILE_BYTES} bytes ({st.st_size} bytes)")
     return target
 
 
@@ -514,6 +509,84 @@ def _scan_string_value(
             findings.append(_make_finding(rel, line, "hardcoded-email-recipient", stripped, f"hardcoded email recipient in `{low_field}`"))
 
 
+def _argv_basename(token: str) -> str:
+    return token.strip().replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _scan_argv(
+    rel: str,
+    items: list[tuple[str | None, int]],
+    *,
+    context: str,
+) -> list[dict[str, Any]]:
+    """Scan an argv-like sequence of `(literal_or_None, lineno)` items for short recipients.
+
+    `None` represents an unknown/dynamic element (Python AST expression, `*starred` unpack,
+    or non-string JSON/plist entry): when an option value is expected it consumes that value
+    slot; otherwise it occupies the positional recipient slot so a following hex-shaped
+    prompt string is never misclassified as the recipient.
+    """
+    findings: list[dict[str, Any]] = []
+    for idx, (tok, _line) in enumerate(items):
+        if tok is None:
+            continue
+        stripped = tok.strip()
+        if stripped in RECIPIENT_FLAGS and idx + 1 < len(items):
+            nxt_val, nxt_line = items[idx + 1]
+            if nxt_val is not None and is_short_hex_id(nxt_val.strip()):
+                findings.append(_make_finding(
+                    rel, nxt_line, "hardcoded-short-recipient", nxt_val.strip(),
+                    f"hardcoded short agent ID after `{stripped}` in {context}",
+                ))
+            continue
+
+        base = _argv_basename(stripped)
+        is_paseo_send = base == "ade-send-registered"
+        if not is_paseo_send and stripped == "send":
+            prev1 = items[idx - 1][0] if idx >= 1 else None
+            prev2 = items[idx - 2][0] if idx >= 2 else None
+            if prev1 is not None and _argv_basename(prev1) == "paseo":
+                is_paseo_send = True
+            elif (
+                prev1 is not None
+                and prev1.strip() == "agent"
+                and prev2 is not None
+                and _argv_basename(prev2) == "paseo"
+            ):
+                is_paseo_send = True
+
+        if is_paseo_send:
+            skip_next = False
+            after_dd = False
+            for aval, arg_line in items[idx + 1:]:
+                if aval is None:
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    # Dynamic/unknown positional item occupies the recipient slot.
+                    break
+                sval = aval.strip()
+                if skip_next:
+                    skip_next = False
+                    continue
+                if not after_dd:
+                    if sval == "--":
+                        after_dd = True
+                        continue
+                    if sval in PASEO_SEND_VALUE_OPTS:
+                        skip_next = True
+                        continue
+                    if sval.startswith("-"):
+                        continue
+                if is_short_hex_id(sval):
+                    findings.append(_make_finding(
+                        rel, arg_line, "hardcoded-short-recipient", sval,
+                        f"hardcoded short agent ID in Paseo send {context}",
+                    ))
+                break
+    return findings
+
+
 def _docstring_nodes(tree: ast.AST) -> set[int]:
     """Return `id(node)` for true module, class, and function docstring Constant nodes."""
     ids: set[int] = set()
@@ -636,50 +709,8 @@ def _scan_python(rel: str, text: str) -> list[dict[str, Any]]:
         # Argv list/tuple literals: ["paseo", "send", "--behavior", "queue", "15d8178c", "msg"]
         # or ["--lead", "15d8178c"]
         elif isinstance(node, (ast.List, ast.Tuple)):
-            elts = node.elts
-            for idx, elt in enumerate(elts):
-                tok = str_val(elt)
-                if tok is None:
-                    continue
-                if tok in RECIPIENT_FLAGS and idx + 1 < len(elts):
-                    nxt = str_val(elts[idx + 1])
-                    if nxt is not None and is_short_hex_id(nxt.strip()):
-                        add_unique([_make_finding(
-                            rel, elts[idx + 1].lineno, "hardcoded-short-recipient", nxt.strip(),
-                            f"hardcoded short agent ID after `{tok}`",
-                        )])
-                elif tok in ("send", "ade-send-registered"):
-                    # Check nearby positional string args after send/ade-send-registered.
-                    is_paseo_send = tok == "ade-send-registered" or (
-                        idx >= 1 and (str_val(elts[0]) or "").endswith("paseo")
-                    )
-                    if is_paseo_send:
-                        skip_next = False
-                        after_dd = False
-                        for arg_elt in elts[idx + 1:]:
-                            aval = str_val(arg_elt)
-                            if aval is None:
-                                skip_next = False
-                                continue
-                            sval = aval.strip()
-                            if skip_next:
-                                skip_next = False
-                                continue
-                            if not after_dd:
-                                if sval == "--":
-                                    after_dd = True
-                                    continue
-                                if sval in PASEO_SEND_VALUE_OPTS:
-                                    skip_next = True
-                                    continue
-                                if sval.startswith("-"):
-                                    continue
-                            if is_short_hex_id(sval):
-                                add_unique([_make_finding(
-                                    rel, arg_elt.lineno, "hardcoded-short-recipient", sval,
-                                    "hardcoded short agent ID in Paseo send argv",
-                                )])
-                            break
+            items = [(str_val(elt), elt.lineno) for elt in node.elts]
+            add_unique(_scan_argv(rel, items, context="argv"))
 
     return findings
 
@@ -710,8 +741,17 @@ def _scan_toml(rel: str, text: str) -> list[dict[str, Any]]:
                     local: list[dict[str, Any]] = []
                     _scan_string_value(rel, _find_line(lines, k), k, "toml", local)
                     findings.extend(local)
+                    if isinstance(v, str) and k in RECIPIENT_ENV_NAMES and is_short_hex_id(v.strip()):
+                        findings.append(_make_finding(
+                            rel, _find_line(lines, v.strip()), "hardcoded-short-recipient", v.strip(),
+                            f"hardcoded short agent ID in TOML key `{k}`",
+                        ))
                 walk(v, [*path_parts, str(k)])
         elif isinstance(obj, list):
+            items = [(item, 1) if isinstance(item, str) else (None, 1) for item in obj]
+            for f in _scan_argv(rel, items, context="TOML argv"):
+                f["line"] = _find_line(lines, f["value"])
+                findings.append(f)
             for item in obj:
                 walk(item, [*path_parts, "*"])
         elif isinstance(obj, str):
@@ -726,7 +766,14 @@ def _scan_toml(rel: str, text: str) -> list[dict[str, Any]]:
                 findings.append(f)
 
     walk(data, [])
-    return findings
+    dedup: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, str]] = set()
+    for f in findings:
+        key = (f["line"], f["rule"], f["value"])
+        if key not in seen:
+            seen.add(key)
+            dedup.append(f)
+    return dedup
 
 
 def _scan_json(rel: str, text: str) -> list[dict[str, Any]]:
@@ -745,8 +792,17 @@ def _scan_json(rel: str, text: str) -> list[dict[str, Any]]:
                     local: list[dict[str, Any]] = []
                     _scan_string_value(rel, _find_line(lines, k), k, "json", local)
                     findings.extend(local)
+                    if isinstance(v, str) and k in RECIPIENT_ENV_NAMES and is_short_hex_id(v.strip()):
+                        findings.append(_make_finding(
+                            rel, _find_line(lines, v.strip()), "hardcoded-short-recipient", v.strip(),
+                            f"hardcoded short agent ID in JSON key `{k}`",
+                        ))
                 walk(v, str(k))
         elif isinstance(obj, list):
+            items = [(item, 1) if isinstance(item, str) else (None, 1) for item in obj]
+            for f in _scan_argv(rel, items, context="JSON argv"):
+                f["line"] = _find_line(lines, f["value"])
+                findings.append(f)
             for item in obj:
                 walk(item, field)
         elif isinstance(obj, str):
@@ -757,7 +813,14 @@ def _scan_json(rel: str, text: str) -> list[dict[str, Any]]:
                 findings.append(f)
 
     walk(data)
-    return findings
+    dedup: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, str]] = set()
+    for f in findings:
+        key = (f["line"], f["rule"], f["value"])
+        if key not in seen:
+            seen.add(key)
+            dedup.append(f)
+    return dedup
 
 
 def _scan_plist(rel: str, text: str) -> list[dict[str, Any]]:
@@ -790,14 +853,11 @@ def _scan_plist(rel: str, text: str) -> list[dict[str, Any]]:
                         ))
                 walk(v, str(k))
         elif isinstance(obj, list):
-            for idx, item in enumerate(obj):
-                if isinstance(item, str) and item.strip() in RECIPIENT_FLAGS and idx + 1 < len(obj):
-                    nxt = obj[idx + 1]
-                    if isinstance(nxt, str) and is_short_hex_id(nxt.strip()):
-                        findings.append(_make_finding(
-                            rel, _find_line(lines, nxt.strip()), "hardcoded-short-recipient", nxt.strip(),
-                            f"hardcoded short agent ID after `{item.strip()}` in plist",
-                        ))
+            items = [(item, 1) if isinstance(item, str) else (None, 1) for item in obj]
+            for f in _scan_argv(rel, items, context="plist argv"):
+                f["line"] = _find_line(lines, f["value"])
+                findings.append(f)
+            for item in obj:
                 walk(item, field)
         elif isinstance(obj, str):
             add_findings(obj, field_name=field)
