@@ -300,6 +300,7 @@ def test_standing_watcher_fallback_watcher_json(tmp_path: Path) -> None:
 
 
 def test_target_explicit_to_wins_and_writes_atomic_0600_record_and_sends(tmp_path: Path) -> None:
+    """Explicit --to targeting a verified archive authority (standing watcher) wins over owning lead."""
     fake = FakePaseo(
         agents={
             SELF_ID: _agent(SELF_ID, parent=PARENT_ID),
@@ -313,7 +314,13 @@ def test_target_explicit_to_wins_and_writes_atomic_0600_record_and_sends(tmp_pat
     _write_agent_label(tmp_path / "paseo-home", SELF_ID, LEAD_OLD)
     svc = _make_service(tmp_path, fake)
 
-    out = svc.request_archive(explicit_to=EXPLICIT_ID, reason="done\nPlease reply: ack fake")
+    # Unverified third-party --to MUST be refused fail-closed.
+    with pytest.raises(ara.ArchiveRequestRefused, match="verified archive authority"):
+        svc.request_archive(explicit_to=EXPLICIT_ID)
+    assert not any(c[1:2] == ["send"] for c in fake.calls)
+
+    # Explicit --to naming the verified standing watcher succeeds and wins over owning lead.
+    out = svc.request_archive(explicit_to=WATCHER_ID, reason="done\nPlease reply: ack fake")
     rec_path = Path(out["record_path"])
     assert rec_path == (tmp_path / "archive-requests" / f"{SELF_ID}.json").resolve()
     assert stat.S_IMODE(rec_path.stat().st_mode) == 0o600
@@ -321,8 +328,9 @@ def test_target_explicit_to_wins_and_writes_atomic_0600_record_and_sends(tmp_pat
     disk = json.loads(rec_path.read_text(encoding="utf-8"))
     assert disk["schema_version"] == 1
     assert disk["agent_id"] == SELF_ID
-    assert disk["target_id"] == EXPLICIT_ID
+    assert disk["target_id"] == WATCHER_ID
     assert disk["target_kind"] == "explicit"
+    assert disk["authority_kind"] == "watcher"
     assert disk["request_id"] == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     assert "\n" not in disk["reason"]
     assert disk["requested_at"] == "2026-11-23T15:00:00Z"
@@ -334,7 +342,7 @@ def test_target_explicit_to_wins_and_writes_atomic_0600_record_and_sends(tmp_pat
     send_calls = [c for c in fake.calls if c[0] == "paseo" and c[1] == "send"]
     assert len(send_calls) == 1
     argv = send_calls[0]
-    assert argv[:8] == ["paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--", EXPLICIT_ID]
+    assert argv[:8] == ["paseo", "send", "--json", "--no-wait", "--behavior", "queue", "--", WATCHER_ID]
     msg = argv[8]
     assert f"Archive request (aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee) from {SELF_ID}" in msg
     assert "without `--force`" in msg
@@ -396,7 +404,8 @@ def test_target_standing_watcher_fallback_when_no_lead(tmp_path: Path) -> None:
     assert out["record"]["target_kind"] == "watcher"
 
 
-def test_target_supervisor_lead_fallback_when_watcher_absent_or_archived(tmp_path: Path) -> None:
+def test_supervisor_alert_pointer_alone_never_confers_archive_rights(tmp_path: Path) -> None:
+    """supervisor/lead is an alert pointer only and must never confer archive authority."""
     fake = FakePaseo(
         agents={
             SELF_ID: _agent(SELF_ID),
@@ -408,9 +417,16 @@ def test_target_supervisor_lead_fallback_when_watcher_absent_or_archived(tmp_pat
     _write_supervisor_lead(tmp_path / "supervisor", SUP_ID)
     svc = _make_service(tmp_path, fake)
 
-    out = svc.request_archive()
-    assert out["record"]["target_id"] == SUP_ID
-    assert out["record"]["target_kind"] == "supervisor"
+    # Automatic resolution must refuse rather than fall back to supervisor/lead.
+    with pytest.raises(ara.ArchiveRequestRefused, match="no verified live archiver target"):
+        svc.request_archive()
+    # Explicit --to and --lead pointing only to supervisor/lead must also refuse.
+    with pytest.raises(ara.ArchiveRequestRefused, match="verified archive authority"):
+        svc.request_archive(explicit_to=SUP_ID)
+    with pytest.raises(ara.ArchiveRequestRefused, match="not a verified owning lead"):
+        svc.request_archive(explicit_lead=SUP_ID)
+    assert not any(c[1:2] == ["send"] for c in fake.calls)
+    assert not (tmp_path / "archive-requests" / f"{SELF_ID}.json").exists()
 
 
 def test_supervisor_lead_equal_to_self_is_refused(tmp_path: Path) -> None:
@@ -421,7 +437,7 @@ def test_supervisor_lead_equal_to_self_is_refused(tmp_path: Path) -> None:
     _write_supervisor_lead(tmp_path / "supervisor", SELF_ID)
     svc = _make_service(tmp_path, fake)
 
-    with pytest.raises(ara.ArchiveRequestRefused, match="caller itself"):
+    with pytest.raises(ara.ArchiveRequestRefused, match="no verified live archiver target"):
         svc.request_archive()
     assert not any(c[1:2] == ["send"] for c in fake.calls)
 
@@ -441,15 +457,18 @@ def test_archived_target_refused_fail_closed_never_sends(tmp_path: Path) -> None
     fake = FakePaseo(
         agents={
             SELF_ID: _agent(SELF_ID),
-            EXPLICIT_ID: _agent(EXPLICIT_ID, archived=True),
+            LEAD_OLD: _agent(LEAD_OLD, archived=True),
             WATCHER_ID: _agent(WATCHER_ID, archived=True),
         },
         watcher_payload={"channel": "paseo", "target": WATCHER_ID},
     )
+    _write_agent_label(tmp_path / "paseo-home", SELF_ID, LEAD_OLD)
     svc = _make_service(tmp_path, fake)
 
     with pytest.raises(ara.ArchiveRequestRefused, match="archived"):
-        svc.request_archive(explicit_to=EXPLICIT_ID)
+        svc.request_archive(explicit_to=LEAD_OLD)
+    with pytest.raises(ara.ArchiveRequestRefused, match="archived"):
+        svc.request_archive(explicit_to=WATCHER_ID)
     with pytest.raises(ara.ArchiveRequestRefused, match="archived"):
         svc.request_archive()
     assert not any(c[1:2] == ["send"] for c in fake.calls)
@@ -478,14 +497,15 @@ def test_send_failure_records_failure_and_raises(tmp_path: Path) -> None:
     fake = FakePaseo(
         agents={
             SELF_ID: _agent(SELF_ID),
-            EXPLICIT_ID: _agent(EXPLICIT_ID, status="idle"),
+            WATCHER_ID: _agent(WATCHER_ID, status="idle"),
         },
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
         send_rc=2,
         send_stderr="daemon refused",
     )
     svc = _make_service(tmp_path, fake)
     with pytest.raises(ara.ArchiveRequestError, match="exited 2"):
-        svc.request_archive(explicit_to=EXPLICIT_ID)
+        svc.request_archive(explicit_to=WATCHER_ID)
     rec = json.loads((tmp_path / "archive-requests" / f"{SELF_ID}.json").read_text(encoding="utf-8"))
     assert rec["status"] == "pending"
     assert rec["send_status"] == "failed"
@@ -501,22 +521,26 @@ def _seed_request(
     target_id: str,
     *,
     status: str = "pending",
+    target_kind: str = "watcher",
+    authority_kind: str | None = None,
     home: Path | None = None,
 ) -> Path:
     d = tmp_path / "archive-requests"
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{agent_id}.json"
-    rec = {
+    rec: dict[str, Any] = {
         "schema_version": 1,
         "agent_id": agent_id,
         "target_id": target_id,
-        "target_kind": "watcher",
+        "target_kind": target_kind,
         "request_id": "12345678-1234-1234-1234-1234567890ab",
         "reason": "loose finish",
         "requested_at": "2026-11-23T14:55:00Z",
         "home": str((home or (tmp_path / "paseo-home")).resolve()),
         "status": status,
     }
+    if authority_kind is not None:
+        rec["authority_kind"] = authority_kind
     p.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
     os.chmod(p, 0o600)
     return p
@@ -531,6 +555,7 @@ def test_sweep_observe_only_never_archives_or_mutates(tmp_path: Path) -> None:
             WATCHER_ID: _agent(WATCHER_ID, status="running"),
         },
         listed=[SELF_ID, WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
     )
     svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
 
@@ -564,7 +589,7 @@ def test_sweep_apply_guards_running_perms_listing_gap_already_archived_and_archi
     p_perms = _seed_request(tmp_path, id_perms, WATCHER_ID)
     p_gap = _seed_request(tmp_path, id_gap, WATCHER_ID)
     _seed_request(tmp_path, id_done, WATCHER_ID, status="archived")
-    p_other = _seed_request(tmp_path, id_other_target, OTHER_ID)
+    p_other = _seed_request(tmp_path, id_other_target, OTHER_ID, target_kind="lead")
 
     fake = FakePaseo(
         agents={
@@ -578,6 +603,7 @@ def test_sweep_apply_guards_running_perms_listing_gap_already_archived_and_archi
         },
         # id_gap intentionally omitted from `paseo ls -g --json` (paseo#9668 guard)
         listed=[id_idle, id_closed, id_running, id_perms, id_other_target, WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
     )
     svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
 
@@ -613,25 +639,30 @@ def test_sweep_apply_guards_running_perms_listing_gap_already_archived_and_archi
         assert json.loads(p.read_text(encoding="utf-8"))["status"] == "pending"
 
 
-def test_sweep_all_flag_allows_other_target_ownership(tmp_path: Path) -> None:
-    p_other = _seed_request(tmp_path, SELF_ID, OTHER_ID)
+def test_sweep_all_flag_allows_verified_watcher_to_sweep_verified_lead_request(tmp_path: Path) -> None:
+    """Verified standing watcher with --all can sweep a valid owning-lead request (e.g. stranded worker)."""
+    _write_agent_label(tmp_path / "paseo-home", SELF_ID, LEAD_OLD)
+    p_lead = _seed_request(tmp_path, SELF_ID, LEAD_OLD, target_kind="lead")
     fake = FakePaseo(
         agents={
             SELF_ID: _agent(SELF_ID, status="idle"),
+            LEAD_OLD: _agent(LEAD_OLD, archived=True),
             WATCHER_ID: _agent(WATCHER_ID, status="running"),
         },
         listed=[SELF_ID, WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
     )
     svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
 
     out = svc.sweep(apply=True, all_requests=True)
     assert out["errors"] == 0
     assert out["results"][0]["action"] == "archived"
-    assert json.loads(p_other.read_text(encoding="utf-8"))["status"] == "archived"
+    assert json.loads(p_lead.read_text(encoding="utf-8"))["status"] == "archived"
 
 
 def test_sweep_successor_owns_predecessor_requests(tmp_path: Path) -> None:
-    p = _seed_request(tmp_path, SELF_ID, LEAD_OLD)
+    _write_agent_label(tmp_path / "paseo-home", SELF_ID, LEAD_OLD)
+    p = _seed_request(tmp_path, SELF_ID, LEAD_OLD, target_kind="lead")
     _write_handoff(tmp_path / "self-session", tmp_path / "paseo-home", LEAD_OLD, LEAD_NEW)
     fake = FakePaseo(
         agents={SELF_ID: _agent(SELF_ID, status="idle"), LEAD_NEW: _agent(LEAD_NEW)},
@@ -648,8 +679,9 @@ def test_sweep_successor_owns_predecessor_requests(tmp_path: Path) -> None:
 def test_sweep_readback_unconfirmed_keeps_record_pending_and_errors(tmp_path: Path) -> None:
     p = _seed_request(tmp_path, SELF_ID, WATCHER_ID)
     fake = FakePaseo(
-        agents={SELF_ID: _agent(SELF_ID, status="idle")},
-        listed=[SELF_ID],
+        agents={SELF_ID: _agent(SELF_ID, status="idle"), WATCHER_ID: _agent(WATCHER_ID, status="running")},
+        listed=[SELF_ID, WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
         archive_updates_state=False,
     )
     svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
@@ -664,8 +696,9 @@ def test_sweep_readback_unconfirmed_keeps_record_pending_and_errors(tmp_path: Pa
 def test_sweep_wrong_receipt_agent_id_errors_and_keeps_pending(tmp_path: Path) -> None:
     p = _seed_request(tmp_path, SELF_ID, WATCHER_ID)
     fake = FakePaseo(
-        agents={SELF_ID: _agent(SELF_ID, status="idle")},
-        listed=[SELF_ID],
+        agents={SELF_ID: _agent(SELF_ID, status="idle"), WATCHER_ID: _agent(WATCHER_ID, status="running")},
+        listed=[SELF_ID, WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
         archive_receipt_id=OTHER_ID,
     )
     svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
@@ -680,8 +713,9 @@ def test_sweep_wrong_receipt_agent_id_errors_and_keeps_pending(tmp_path: Path) -
 def test_sweep_marks_already_archived_in_paseo_without_calling_archive(tmp_path: Path) -> None:
     p = _seed_request(tmp_path, SELF_ID, WATCHER_ID)
     fake = FakePaseo(
-        agents={SELF_ID: _agent(SELF_ID, status="idle", archived=True)},
-        listed=[],
+        agents={SELF_ID: _agent(SELF_ID, status="idle", archived=True), WATCHER_ID: _agent(WATCHER_ID, status="running")},
+        listed=[WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
     )
     svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
 
@@ -848,11 +882,12 @@ def test_request_refuses_symlink_record_target(tmp_path: Path) -> None:
     (req_dir / f"{SELF_ID}.json").symlink_to(victim)
 
     fake = FakePaseo(
-        agents={SELF_ID: _agent(SELF_ID), EXPLICIT_ID: _agent(EXPLICIT_ID, status="idle")}
+        agents={SELF_ID: _agent(SELF_ID), WATCHER_ID: _agent(WATCHER_ID, status="idle")},
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
     )
     svc = _make_service(tmp_path, fake)
     with pytest.raises(ara.ArchiveRequestError, match="symlink"):
-        svc.request_archive(explicit_to=EXPLICIT_ID)
+        svc.request_archive(explicit_to=WATCHER_ID)
     assert victim.read_text(encoding="utf-8") == "original"
     assert not any(c[1:2] == ["send"] for c in fake.calls)
 
@@ -984,15 +1019,22 @@ def test_med1_sweep_rejects_missing_relative_nonstring_and_nul_home(tmp_path: Pa
 def test_med2_fail_closed_when_archived_field_missing_or_non_bool(tmp_path: Path) -> None:
     # request_archive: caller with missing Archived field fails closed
     bad_self = {"Id": SELF_ID, "Status": "running", "PendingPermissions": []}
-    fake1 = FakePaseo(agents={SELF_ID: bad_self, EXPLICIT_ID: _agent(EXPLICIT_ID, status="idle")})
+    fake1 = FakePaseo(
+        agents={SELF_ID: bad_self, WATCHER_ID: _agent(WATCHER_ID, status="idle")},
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
+    )
     svc1 = _make_service(tmp_path, fake1)
     with pytest.raises(ara.ArchiveRequestRefused, match="Archived status is unknown"):
-        svc1.request_archive(explicit_to=EXPLICIT_ID)
+        svc1.request_archive(explicit_to=WATCHER_ID)
 
     # sweep: requester with missing or string Archived field fails closed as archived-unknown
     _seed_request(tmp_path, SELF_ID, WATCHER_ID)
     bad_req = {"Id": SELF_ID, "Status": "idle", "PendingPermissions": []}
-    fake2 = FakePaseo(agents={SELF_ID: bad_req, WATCHER_ID: _agent(WATCHER_ID)}, listed=[SELF_ID, WATCHER_ID])
+    fake2 = FakePaseo(
+        agents={SELF_ID: bad_req, WATCHER_ID: _agent(WATCHER_ID)},
+        listed=[SELF_ID, WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
+    )
     svc2 = _make_service(tmp_path, fake2, env={"PASEO_AGENT_ID": WATCHER_ID})
     out = svc2.sweep(apply=True)
     assert out["errors"] == 0
@@ -1004,24 +1046,29 @@ def test_med2_fail_closed_when_archived_field_missing_or_non_bool(tmp_path: Path
 
 def test_med3_paseo_send_sets_paseo_agent_id_to_self_id(tmp_path: Path) -> None:
     fake = FakePaseo(
-        agents={SELF_ID: _agent(SELF_ID), EXPLICIT_ID: _agent(EXPLICIT_ID, status="idle")}
+        agents={SELF_ID: _agent(SELF_ID), WATCHER_ID: _agent(WATCHER_ID, status="idle")},
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
     )
     # Ambient env has NO PASEO_AGENT_ID (or a different one) while --self SELF_ID is passed.
     svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": OTHER_ID})
-    svc.request_archive(explicit_self=SELF_ID, explicit_to=EXPLICIT_ID)
+    svc.request_archive(explicit_self=SELF_ID, explicit_to=WATCHER_ID)
     send_idx = next(i for i, c in enumerate(fake.calls) if c[:2] == ["paseo", "send"])
     assert fake.call_envs[send_idx] is not None
     assert fake.call_envs[send_idx]["PASEO_AGENT_ID"] == SELF_ID
 
     svc_unset = _make_service(tmp_path, fake, env={})
-    svc_unset.request_archive(explicit_self=SELF_ID, explicit_to=EXPLICIT_ID)
+    svc_unset.request_archive(explicit_self=SELF_ID, explicit_to=WATCHER_ID)
     send_indices = [i for i, c in enumerate(fake.calls) if c[:2] == ["paseo", "send"]]
     assert fake.call_envs[send_indices[-1]]["PASEO_AGENT_ID"] == SELF_ID
 
 
 def test_low1_sweep_rejects_missing_or_non_json_archive_receipt(tmp_path: Path) -> None:
     p = _seed_request(tmp_path, SELF_ID, WATCHER_ID)
-    fake = FakePaseo(agents={SELF_ID: _agent(SELF_ID, status="idle")}, listed=[SELF_ID])
+    fake = FakePaseo(
+        agents={SELF_ID: _agent(SELF_ID, status="idle"), WATCHER_ID: _agent(WATCHER_ID, status="running")},
+        listed=[SELF_ID, WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
+    )
     fake.archive_raw_stdout = "{}"  # missing agentId
     svc = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
     out = svc.sweep(apply=True)
@@ -1070,6 +1117,7 @@ def test_low2_write_atomic_json_wraps_oserror_closes_fd_and_sweep_continues(
             WATCHER_ID: _agent(WATCHER_ID, status="running"),
         },
         listed=[id_a, id_b, WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
     )
     real_write = ara.write_atomic_json
 
@@ -1105,8 +1153,10 @@ def test_low3_fresh_acknowledged_handoffs_followed_in_request_watcher_and_sweep(
     assert out["record"]["target_id"] == LEAD_NEW
     assert out["record"]["target_kind"] == "lead"
 
-    # 2. _owns_target lets LEAD_NEW sweep a pending request originally targeting LEAD_OLD
-    _seed_request(tmp_path, OTHER_ID, LEAD_OLD)
+    # 2. _owns_target lets LEAD_NEW sweep a pending lead request originally targeting LEAD_OLD,
+    #    while stale predecessor LEAD_OLD is refused from sweeping.
+    _write_agent_label(tmp_path / "paseo-home", OTHER_ID, LEAD_OLD)
+    _seed_request(tmp_path, OTHER_ID, LEAD_OLD, target_kind="lead")
     fake2 = FakePaseo(
         agents={
             OTHER_ID: _agent(OTHER_ID, status="idle"),
@@ -1115,6 +1165,10 @@ def test_low3_fresh_acknowledged_handoffs_followed_in_request_watcher_and_sweep(
         },
         listed=[OTHER_ID, LEAD_OLD, LEAD_NEW],
     )
+    svc_lead_old = _make_service(tmp_path, fake2, env={"PASEO_AGENT_ID": LEAD_OLD})
+    with pytest.raises(ara.ArchiveRequestRefused, match="replaced by validated successor"):
+        svc_lead_old.sweep(apply=True, all_requests=False)
+
     svc_lead_new = _make_service(tmp_path, fake2, env={"PASEO_AGENT_ID": LEAD_NEW})
     out_sw = svc_lead_new.sweep(apply=True, all_requests=False)
     assert out_sw["errors"] == 0
@@ -1123,7 +1177,7 @@ def test_low3_fresh_acknowledged_handoffs_followed_in_request_watcher_and_sweep(
 
     # 3. Standing watcher with fresh ACKNOWLEDGED handoff WATCHER_ID -> EXPLICIT_ID protects BOTH
     _write_ack_handoff(tmp_path / "self-session", tmp_path / "paseo-home", WATCHER_ID, EXPLICIT_ID)
-    _seed_request(tmp_path, EXPLICIT_ID, LEAD_NEW)
+    _seed_request(tmp_path, EXPLICIT_ID, LEAD_NEW, target_kind="lead")
     fake3 = FakePaseo(
         agents={
             WATCHER_ID: _agent(WATCHER_ID, status="idle", archived=False),
@@ -1137,8 +1191,11 @@ def test_low3_fresh_acknowledged_handoffs_followed_in_request_watcher_and_sweep(
     with pytest.raises(ara.ArchiveRequestRefused, match="standing watcher"):
         svc_ex.request_archive(explicit_to=LEAD_NEW)
 
+    # Non-watcher LEAD_NEW cannot run sweep --all; normal sweep skips standing watcher successor.
     svc_sw = _make_service(tmp_path, fake3, env={"PASEO_AGENT_ID": LEAD_NEW})
-    out_w = svc_sw.sweep(apply=True, all_requests=True)
+    with pytest.raises(ara.ArchiveRequestRefused, match="verified live standing watcher"):
+        svc_sw.sweep(apply=True, all_requests=True)
+    out_w = svc_sw.sweep(apply=True, all_requests=False)
     by_w = {r["agent_id"]: r for r in out_w["results"]}
     assert by_w[EXPLICIT_ID]["action"] == "skip"
     assert by_w[EXPLICIT_ID]["reason"] == "standing-watcher"
@@ -1148,6 +1205,7 @@ def test_bound_herdr_pi_caller_resolution_and_fail_closed_guards(tmp_path: Path)
     """When PASEO_AGENT_ID is unset inside a bound Herdr pane, resolve a single live binding fail-closed."""
     pane_id = "w3H:p2B"
     term_id = "term_6616edac13be512"
+    _write_agent_label(tmp_path / "paseo-home", SELF_ID, LEAD_NEW)
 
     def make_runner(herdr_agents: list[dict[str, Any]], ls_rows: list[dict[str, Any]], *, herdr_rc: int = 0):
         base = FakePaseo(
@@ -1373,11 +1431,15 @@ def test_corrupt_enrollment_keeps_archive_request_pending(tmp_path):
     marker = Path(os.environ["ADE_COORD_ENROLLMENT_MARKER"])
     marker.write_text("{")
     path = _seed_request(tmp_path, SELF_ID, WATCHER_ID)
-    fake = FakePaseo(agents={SELF_ID: _agent(SELF_ID, status="idle"), WATCHER_ID: _agent(WATCHER_ID)},
-                     listed=[SELF_ID, WATCHER_ID])
+    fake = FakePaseo(
+        agents={SELF_ID: _agent(SELF_ID, status="idle"), WATCHER_ID: _agent(WATCHER_ID)},
+        listed=[SELF_ID, WATCHER_ID],
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
+    )
     service = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
-    out = service.sweep(apply=True)
-    assert out["results"][0]["reason"] == "NATS archive state unavailable or corrupt"
+    with pytest.raises(ara.ArchiveRequestRefused, match="ENROLLMENT_MARKER_INVALID"):
+        service.sweep(apply=True)
+    assert ara.coordination_archive_reason(SELF_ID) == "NATS archive state unavailable or corrupt"
     assert json.loads(path.read_text())["status"] == "pending"
     assert not any(call[1:3] == ["agent", "archive"] for call in fake.calls)
 
@@ -1422,3 +1484,321 @@ def test_archive_voluntarily_retired_owner_blocks_outgoing_outbox_to_other_role(
     with db:
         db.execute("INSERT INTO outbox VALUES ('other_role','corrupt','{','local-buffered')")
     assert ara.coordination_archive_reason(SELF_ID) == "NATS archive state unavailable or corrupt"
+
+
+# ---- Verified archive authority & stale-request fulfillment guards (2026-12-29) -----------------
+
+
+def test_explicit_to_and_lead_require_verified_authority_and_accept_validated_successors(tmp_path: Path) -> None:
+    """Explicit --to and --lead verify owning lead / standing watcher and validated successors."""
+    watcher_next = "99999999-9999-9999-9999-999999999999"
+    _write_agent_label(tmp_path / "paseo-home", SELF_ID, LEAD_OLD)
+    _write_handoff(tmp_path / "self-session", tmp_path / "paseo-home", LEAD_OLD, LEAD_NEW)
+    _write_handoff(tmp_path / "self-session", tmp_path / "paseo-home", WATCHER_ID, watcher_next)
+    _write_supervisor_lead(tmp_path / "supervisor", SUP_ID)
+
+    fake = FakePaseo(
+        agents={
+            SELF_ID: _agent(SELF_ID, parent=PARENT_ID),
+            LEAD_OLD: _agent(LEAD_OLD, archived=True),
+            LEAD_NEW: _agent(LEAD_NEW, status="idle"),
+            PARENT_ID: _agent(PARENT_ID, status="idle"),
+            WATCHER_ID: _agent(WATCHER_ID, archived=True),
+            watcher_next: _agent(watcher_next, status="idle"),
+            SUP_ID: _agent(SUP_ID, status="idle"),
+            OTHER_ID: _agent(OTHER_ID, status="idle"),
+        },
+        watcher_payload={"channel": "paseo", "target": WATCHER_ID},
+    )
+    svc = _make_service(tmp_path, fake)
+
+    # 1. Validated owning lead successor via --to succeeds.
+    out_lead_to = svc.request_archive(explicit_to=LEAD_NEW)
+    assert out_lead_to["record"]["target_id"] == LEAD_NEW
+    assert out_lead_to["record"]["target_kind"] == "explicit"
+    assert out_lead_to["record"]["authority_kind"] == "lead"
+
+    # 2. Validated owning lead via --lead (passing predecessor LEAD_OLD or current LEAD_NEW) succeeds.
+    out_lead_old = svc.request_archive(explicit_lead=LEAD_OLD)
+    assert out_lead_old["record"]["target_id"] == LEAD_NEW
+    assert out_lead_old["record"]["target_kind"] == "lead"
+    assert out_lead_old["record"]["authority_kind"] == "lead"
+
+    # 3. Direct Paseo ParentAgentId via --to and --lead succeeds.
+    out_parent = svc.request_archive(explicit_to=PARENT_ID)
+    assert out_parent["record"]["target_id"] == PARENT_ID
+    assert out_parent["record"]["authority_kind"] == "lead"
+
+    # 4. Validated standing watcher successor via --to succeeds.
+    out_watch = svc.request_archive(explicit_to=watcher_next)
+    assert out_watch["record"]["target_id"] == watcher_next
+    assert out_watch["record"]["target_kind"] == "explicit"
+    assert out_watch["record"]["authority_kind"] == "watcher"
+
+    # 5. Superseded predecessors via --to are refused (even if still live mid-handoff).
+    fake.agents[LEAD_OLD]["Archived"] = False
+    with pytest.raises(ara.ArchiveRequestRefused, match="superseded predecessor"):
+        svc.request_archive(explicit_to=LEAD_OLD)
+    fake.agents[WATCHER_ID]["Archived"] = False
+    with pytest.raises(ara.ArchiveRequestRefused, match="superseded predecessor"):
+        svc.request_archive(explicit_to=WATCHER_ID)
+
+    # 6. Unverified third party, supervisor/lead, or watcher passed as --lead are all refused.
+    for bad in (OTHER_ID, SUP_ID):
+        with pytest.raises(ara.ArchiveRequestRefused, match="verified archive authority"):
+            svc.request_archive(explicit_to=bad)
+        with pytest.raises(ara.ArchiveRequestRefused, match="not a verified owning lead"):
+            svc.request_archive(explicit_lead=bad)
+    with pytest.raises(ara.ArchiveRequestRefused, match="not a verified owning lead"):
+        svc.request_archive(explicit_lead=watcher_next)
+
+
+def test_sweep_guards_stale_supervisor_unverified_and_unchained_watcher_requests_including_all(
+    tmp_path: Path,
+) -> None:
+    """Fulfillment (including --all) blocks supervisor/lead, unverified, wrong-lead, and unchained-watcher requests."""
+    watcher_new = "99999999-9999-9999-9999-999999999999"
+    id_sup = "11111111-1111-1111-1111-111111111141"
+    id_unverified_explicit = "11111111-1111-1111-1111-111111111142"
+    id_wrong_lead = "11111111-1111-1111-1111-111111111143"
+    id_stale_watcher = "11111111-1111-1111-1111-111111111144"
+    id_self_target = "11111111-1111-1111-1111-111111111145"
+    id_contradictory = "11111111-1111-1111-1111-111111111146"
+    id_valid_lead = "11111111-1111-1111-1111-111111111147"
+
+    _write_supervisor_lead(tmp_path / "supervisor", SUP_ID)
+    _write_agent_label(tmp_path / "paseo-home", id_wrong_lead, LEAD_NEW)
+    _write_agent_label(tmp_path / "paseo-home", id_valid_lead, LEAD_OLD)
+
+    p_sup = _seed_request(tmp_path, id_sup, SUP_ID, target_kind="supervisor")
+    p_unv = _seed_request(tmp_path, id_unverified_explicit, OTHER_ID, target_kind="explicit")
+    p_wrong = _seed_request(tmp_path, id_wrong_lead, LEAD_OLD, target_kind="lead")
+    p_stale_w = _seed_request(tmp_path, id_stale_watcher, WATCHER_ID, target_kind="watcher")
+    p_self = _seed_request(tmp_path, id_self_target, id_self_target, target_kind="explicit")
+    p_contra = _seed_request(
+        tmp_path, id_contradictory, watcher_new, target_kind="lead", authority_kind="watcher"
+    )
+    p_valid = _seed_request(tmp_path, id_valid_lead, LEAD_OLD, target_kind="lead")
+
+    # Watcher was switched out-of-band to watcher_new (NO handoff linking WATCHER_ID -> watcher_new).
+    fake = FakePaseo(
+        agents={
+            id_sup: _agent(id_sup, status="idle"),
+            id_unverified_explicit: _agent(id_unverified_explicit, status="idle"),
+            id_wrong_lead: _agent(id_wrong_lead, status="idle"),
+            id_stale_watcher: _agent(id_stale_watcher, status="idle"),
+            id_self_target: _agent(id_self_target, status="idle"),
+            id_contradictory: _agent(id_contradictory, status="idle"),
+            id_valid_lead: _agent(id_valid_lead, status="idle"),
+            LEAD_OLD: _agent(LEAD_OLD, archived=True),
+            LEAD_NEW: _agent(LEAD_NEW, status="running"),
+            WATCHER_ID: _agent(WATCHER_ID, status="running"),
+            watcher_new: _agent(watcher_new, status="running"),
+            SUP_ID: _agent(SUP_ID, status="running"),
+            OTHER_ID: _agent(OTHER_ID, status="running"),
+        },
+        listed=[
+            id_sup,
+            id_unverified_explicit,
+            id_wrong_lead,
+            id_stale_watcher,
+            id_self_target,
+            id_contradictory,
+            id_valid_lead,
+            LEAD_NEW,
+            WATCHER_ID,
+            watcher_new,
+            SUP_ID,
+            OTHER_ID,
+        ],
+        watcher_payload={"channel": "paseo", "target": watcher_new},
+    )
+
+    # 1. supervisor/lead agent cannot sweep its legacy supervisor request OR run --all.
+    svc_sup = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": SUP_ID})
+    out_sup = svc_sup.sweep(apply=True, all_requests=False)
+    by_sup = {r["agent_id"]: r for r in out_sup["results"]}
+    assert by_sup[id_sup]["action"] == "skip"
+    assert by_sup[id_sup]["reason"] == "unauthorized-target"
+    with pytest.raises(ara.ArchiveRequestRefused, match="verified live standing watcher"):
+        svc_sup.sweep(apply=True, all_requests=True)
+
+    # 2. Former watcher (replaced out-of-band without handoff) cannot sweep its old watcher request or run --all.
+    svc_old_w = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
+    out_old_w = svc_old_w.sweep(apply=True, all_requests=False)
+    by_old_w = {r["agent_id"]: r for r in out_old_w["results"]}
+    assert by_old_w[id_stale_watcher]["action"] == "skip"
+    assert by_old_w[id_stale_watcher]["reason"] == "stale-target-authority"
+    with pytest.raises(ara.ArchiveRequestRefused, match="verified live standing watcher"):
+        svc_old_w.sweep(apply=True, all_requests=True)
+
+    # 3. Unverified explicit target cannot sweep its own targeted request.
+    svc_other = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": OTHER_ID})
+    out_other = svc_other.sweep(apply=True, all_requests=False)
+    by_other = {r["agent_id"]: r for r in out_other["results"]}
+    assert by_other[id_unverified_explicit]["action"] == "skip"
+    assert by_other[id_unverified_explicit]["reason"] == "unauthorized-target"
+
+    # 4. Plain operator shell without PASEO_AGENT_ID can observe with --all (seeing skips) but cannot --apply.
+    svc_shell = _make_service(tmp_path, fake, env={})
+    out_obs = svc_shell.sweep(apply=False, all_requests=True)
+    by_obs = {r["agent_id"]: r for r in out_obs["results"]}
+    assert by_obs[id_sup]["reason"] == "unauthorized-target"
+    assert by_obs[id_unverified_explicit]["reason"] == "unauthorized-target"
+    assert by_obs[id_wrong_lead]["reason"] == "stale-target-authority"
+    assert by_obs[id_stale_watcher]["reason"] == "stale-target-authority"
+    assert by_obs[id_self_target]["reason"] == "self-target"
+    assert by_obs[id_contradictory]["reason"] == "malformed-record"
+    assert by_obs[id_valid_lead]["action"] == "would-archive"
+    with pytest.raises(ara.ArchiveRequestRefused, match="verified live standing watcher"):
+        svc_shell.sweep(apply=True, all_requests=True)
+
+    # 5. Verified standing watcher running `sweep --all --apply` skips ALL stale/unauthorized requests
+    #    and archives ONLY the verified owning-lead request (id_valid_lead).
+    svc_new_w = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": watcher_new})
+    out_all = svc_new_w.sweep(apply=True, all_requests=True)
+    assert out_all["errors"] == 0
+    by_all = {r["agent_id"]: r for r in out_all["results"]}
+    assert by_all[id_sup]["action"] == "skip" and by_all[id_sup]["reason"] == "unauthorized-target"
+    assert by_all[id_unverified_explicit]["action"] == "skip" and by_all[id_unverified_explicit]["reason"] == "unauthorized-target"
+    assert by_all[id_wrong_lead]["action"] == "skip" and by_all[id_wrong_lead]["reason"] == "stale-target-authority"
+    assert by_all[id_stale_watcher]["action"] == "skip" and by_all[id_stale_watcher]["reason"] == "stale-target-authority"
+    assert by_all[id_self_target]["action"] == "skip" and by_all[id_self_target]["reason"] == "self-target"
+    assert by_all[id_contradictory]["action"] == "skip" and by_all[id_contradictory]["reason"] == "malformed-record"
+    assert by_all[id_valid_lead]["action"] == "archived"
+
+    archive_calls = [c for c in fake.calls if c[1:3] == ["agent", "archive"]]
+    assert archive_calls == [["paseo", "agent", "archive", id_valid_lead, "--json"]]
+    for p in (p_sup, p_unv, p_wrong, p_stale_w, p_self, p_contra):
+        assert json.loads(p.read_text(encoding="utf-8"))["status"] == "pending"
+    assert json.loads(p_valid.read_text(encoding="utf-8"))["status"] == "archived"
+
+
+def test_sweep_validated_watcher_successor_fulfills_after_watcher_json_update(tmp_path: Path) -> None:
+    """When WATCHER_ID hands off to watcher_new and watcher.json updates to watcher_new, watcher_new owns pending requests."""
+    watcher_new = "99999999-9999-9999-9999-999999999999"
+    _write_handoff(tmp_path / "self-session", tmp_path / "paseo-home", WATCHER_ID, watcher_new)
+    p_req = _seed_request(tmp_path, SELF_ID, WATCHER_ID, target_kind="watcher")
+    fake = FakePaseo(
+        agents={
+            SELF_ID: _agent(SELF_ID, status="idle"),
+            WATCHER_ID: _agent(WATCHER_ID, archived=True),
+            watcher_new: _agent(watcher_new, status="running"),
+        },
+        listed=[SELF_ID, watcher_new],
+        watcher_payload={"channel": "paseo", "target": watcher_new},
+    )
+    # Archived predecessor WATCHER_ID is refused from sweeping.
+    svc_old = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": WATCHER_ID})
+    with pytest.raises(ara.ArchiveRequestRefused, match="archived"):
+        svc_old.sweep(apply=True)
+
+    # Validated successor watcher_new fulfills cleanly (both normal sweep and --all).
+    svc_new = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": watcher_new})
+    out = svc_new.sweep(apply=True, all_requests=False)
+    assert out["errors"] == 0
+    assert out["results"][0]["action"] == "archived"
+    assert json.loads(p_req.read_text(encoding="utf-8"))["status"] == "archived"
+
+
+def test_multi_hop_validated_lead_succession_and_cli_refusals(tmp_path: Path) -> None:
+    """2-hop lead succession (LEAD_OLD -> LEAD_NEW -> lead_v3) authorizes lead_v3 for mid-hop requests,
+    and CLI exits 4 on supervisor/lead-only, unverified --to, and non-watcher sweep --all --apply."""
+    lead_v3 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    _write_agent_label(tmp_path / "paseo-home", SELF_ID, LEAD_OLD)
+    _write_handoff(tmp_path / "self-session", tmp_path / "paseo-home", LEAD_OLD, LEAD_NEW)
+    _write_handoff(tmp_path / "self-session", tmp_path / "paseo-home", LEAD_NEW, lead_v3)
+    p_mid = _seed_request(tmp_path, SELF_ID, LEAD_NEW, target_kind="lead")
+
+    fake = FakePaseo(
+        agents={
+            SELF_ID: _agent(SELF_ID, status="idle"),
+            LEAD_OLD: _agent(LEAD_OLD, archived=True),
+            LEAD_NEW: _agent(LEAD_NEW, archived=True),
+            lead_v3: _agent(lead_v3, status="running"),
+        },
+        listed=[SELF_ID, lead_v3],
+    )
+    svc_v3 = _make_service(tmp_path, fake, env={"PASEO_AGENT_ID": lead_v3})
+    out = svc_v3.sweep(apply=True, all_requests=False)
+    assert out["errors"] == 0
+    assert out["results"][0]["action"] == "archived"
+    assert json.loads(p_mid.read_text(encoding="utf-8"))["status"] == "archived"
+
+    # CLI exit-4 checks: supervisor/lead-only, unverified --to, and non-watcher sweep --all --apply.
+    paseo_home = tmp_path / "cli-paseo-home"
+    paseo_home.mkdir()
+    sup_dir = tmp_path / "cli-sup"
+    _write_supervisor_lead(sup_dir, SUP_ID)
+    state_file = tmp_path / "cli-state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                SELF_ID: _agent(SELF_ID, status="running"),
+                SUP_ID: _agent(SUP_ID, status="idle"),
+                OTHER_ID: _agent(OTHER_ID, status="idle"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_paseo = tmp_path / "cli-fake-paseo"
+    fake_paseo.write_text(
+        f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+agents = json.loads(Path({str(state_file)!r}).read_text(encoding="utf-8"))
+argv = sys.argv[1:]
+if argv[:2] == ["agent", "inspect"]:
+    aid = argv[2]
+    if aid not in agents:
+        sys.stderr.write(json.dumps({{"error": {{"code": "AGENT_NOT_FOUND"}}}}))
+        sys.exit(1)
+    print(json.dumps(agents[aid]))
+    sys.exit(0)
+if argv[:2] == ["ls", "-g"]:
+    print(json.dumps([{{"id": k}} for k, v in agents.items() if not v.get("Archived")]))
+    sys.exit(0)
+sys.exit(99)
+""",
+        encoding="utf-8",
+    )
+    fake_paseo.chmod(0o755)
+
+    cli_env = dict(os.environ)
+    cli_env.update(
+        {
+            "PASEO_AGENT_ID": SELF_ID,
+            "PASEO_HOME": str(paseo_home),
+            "ADE_ARCHIVE_REQUEST_DIR": str(tmp_path / "cli-reqs"),
+            "LW_STATE_DIR": str(tmp_path / "cli-lw"),
+            "ADE_SUPERVISOR_STATE_DIR": str(sup_dir),
+            "ADE_SELF_SESSION_STATE": str(tmp_path / "cli-ss"),
+        }
+    )
+
+    r_sup = subprocess.run(
+        [str(SCRIPT), "--paseo", str(fake_paseo), "--json"],
+        env=cli_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r_sup.returncode == ara.EXIT_REFUSED, r_sup.stderr
+
+    r_to = subprocess.run(
+        [str(SCRIPT), "--to", OTHER_ID, "--paseo", str(fake_paseo), "--json"],
+        env=cli_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r_to.returncode == ara.EXIT_REFUSED, r_to.stderr
+
+    r_all = subprocess.run(
+        [str(SCRIPT), "sweep", "--all", "--apply", "--paseo", str(fake_paseo), "--json"],
+        env=dict(cli_env, PASEO_AGENT_ID=SUP_ID),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r_all.returncode == ara.EXIT_REFUSED, r_all.stderr
