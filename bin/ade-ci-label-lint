@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shlex
 import sys
 from urllib.parse import urlparse
 
@@ -58,6 +59,47 @@ MAX_DEPTH = 64
 MAX_NODES = 20_000
 STRING = "tag:yaml.org,2002:str"
 BOOLEAN = "tag:yaml.org,2002:bool"
+NULL = "tag:yaml.org,2002:null"
+BASH_SAFE_LONG_FLAGS = frozenset({
+    "--noprofile",
+    "--norc",
+    "--posix",
+    "--login",
+    "--verbose",
+    "--noediting",
+    "--debug",
+})
+BASH_SAFE_SHORT_FLAGS = frozenset("abefhkmntuvxBCEHPT")
+BASH_SET_O_OPTIONS = frozenset({
+    "allexport",
+    "braceexpand",
+    "emacs",
+    "errexit",
+    "errtrace",
+    "functrace",
+    "hashall",
+    "histexpand",
+    "history",
+    "ignoreeof",
+    "interactive-comments",
+    "keyword",
+    "monitor",
+    "noclobber",
+    "noexec",
+    "noglob",
+    "nolog",
+    "notify",
+    "nounset",
+    "onecmd",
+    "physical",
+    "pipefail",
+    "posix",
+    "privileged",
+    "verbose",
+    "vi",
+    "xtrace",
+})
+SHOPT_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 
 
@@ -1640,37 +1682,170 @@ def _check_run_secrets(step, job_name, lines, path):
             }
 
 
-def _env_lastpipe_startup(wf_env, job_env, step_env):
+def _env_bash_startup_vars(wf_env, job_env, step_env):
     bashopts = None
+    bashopts_unres = False
     bash_env = None
+    bash_env_unres = False
+    shellopts = None
+    shellopts_unres = False
     for mapping in (wf_env, job_env, step_env):
         for key, value in entries(mapping):
-            if key.id != "scalar" or value.id != "scalar":
+            if key.id != "scalar":
                 continue
             if key.value == "BASHOPTS":
-                bashopts = value.value
+                if value.id != "scalar":
+                    bashopts, bashopts_unres = None, True
+                else:
+                    bashopts = "" if value.tag == NULL else value.value
+                    bashopts_unres = False
             elif key.value == "BASH_ENV":
-                bash_env = value.value
-    if bashopts is not None:
-        if "${{" in bashopts or "$" in bashopts or "lastpipe" in [p.strip() for p in bashopts.split(":")]:
-            return True
-    if bash_env is not None and bool(bash_env.strip()):
-        return True
-    return False
+                if value.id != "scalar":
+                    bash_env, bash_env_unres = None, True
+                else:
+                    bash_env = "" if value.tag == NULL else value.value
+                    bash_env_unres = False
+            elif key.value == "SHELLOPTS":
+                if value.id != "scalar":
+                    shellopts, shellopts_unres = None, True
+                else:
+                    shellopts = "" if value.tag == NULL else value.value
+                    shellopts_unres = False
+    bashopts_lastpipe = bashopts_unres or (
+        bashopts is not None and ("${{" in bashopts or "$" in bashopts or "lastpipe" in bashopts.split(":"))
+    )
+    bash_env_active = bash_env_unres or (bash_env is not None and bool(bash_env))
+    shellopts_privileged = False
+    shellopts_posix = False
+    if not shellopts_unres and shellopts is not None and "${{" not in shellopts and "$" not in shellopts:
+        sparts = shellopts.split(":")
+        shellopts_privileged = "privileged" in sparts
+        shellopts_posix = "posix" in sparts
+    return bashopts_lastpipe, bash_env_active, shellopts_privileged, shellopts_posix
+
+
+def _parse_bash_shell_template(raw_shell):
+    raw = raw_shell.strip()
+    if raw.lower() == "bash":
+        return {"is_sh": False, "cli_lastpipe": False, "privileged": False, "posix": False}
+    if raw.lower() == "sh":
+        return {"is_sh": True, "cli_lastpipe": False, "privileged": False, "posix": True}
+    if "${{" in raw or "'" in raw or "\\" in raw:
+        return None
+    try:
+        tokens = shlex.split(raw, posix=True)
+    except ValueError:
+        return None
+    if not tokens or "{0}" not in tokens:
+        return None
+    placeholder_idx = tokens.index("{0}")
+    if placeholder_idx == 0:
+        return None
+    if any("$" in tok or "`" in tok for tok in tokens[:placeholder_idx]):
+        return None
+    idx = 0
+    base = tokens[0].rsplit("/", 1)[-1]
+    if base == "env":
+        idx = 1
+        if idx < placeholder_idx and tokens[idx] == "--":
+            idx += 1
+        if idx >= placeholder_idx:
+            return None
+        if tokens[idx].startswith("-") or "=" in tokens[idx]:
+            return None
+        base = tokens[idx].rsplit("/", 1)[-1]
+    if base not in ("bash", "sh"):
+        return None
+    is_sh = base == "sh"
+    arg_tokens = tokens[idx + 1 : placeholder_idx]
+    cli_lastpipe = False
+    privileged = False
+    posix = is_sh
+    login = False
+    no_profile = False
+    seen_short = False
+    i = 0
+    while i < len(arg_tokens):
+        tok = arg_tokens[i]
+        i += 1
+        if tok in ("--", "-"):
+            if i != len(arg_tokens):
+                return None
+            break
+        if tok.startswith("--"):
+            if seen_short or tok not in BASH_SAFE_LONG_FLAGS:
+                return None
+            if tok == "--noprofile":
+                no_profile = True
+            elif tok == "--posix":
+                posix = True
+            elif tok == "--login":
+                login = True
+            continue
+        seen_short = True
+        if len(tok) < 2 or tok[0] not in ("-", "+"):
+            return None
+        sign = tok[0]
+        for ch in tok[1:]:
+            if ch == "p":
+                privileged = sign == "-"
+            elif ch == "l":
+                login = True
+            elif ch == "o":
+                if i >= len(arg_tokens):
+                    return None
+                opt_name = arg_tokens[i]
+                i += 1
+                if opt_name not in BASH_SET_O_OPTIONS:
+                    return None
+                if opt_name == "privileged":
+                    privileged = sign == "-"
+                elif opt_name == "posix":
+                    posix = sign == "-"
+            elif ch == "O":
+                if i >= len(arg_tokens):
+                    return None
+                shopt_name = arg_tokens[i]
+                i += 1
+                if not SHOPT_NAME.fullmatch(shopt_name):
+                    return None
+                if shopt_name == "lastpipe":
+                    cli_lastpipe = sign == "-"
+            elif ch in BASH_SAFE_SHORT_FLAGS:
+                pass
+            else:
+                return None
+    if login and not no_profile:
+        return None
+    return {"is_sh": is_sh, "cli_lastpipe": cli_lastpipe, "privileged": privileged, "posix": posix}
 
 
 def _initial_lastpipe_enabled(shell_node, wf_env, job_env, step_env):
-    if _env_lastpipe_startup(wf_env, job_env, step_env):
-        return True
     if shell_node is None:
-        return False
-    if shell_node.id != "scalar":
+        parsed = {"is_sh": False, "cli_lastpipe": False, "privileged": False, "posix": False}
+    elif shell_node.id != "scalar":
         return True
-    sh = shell_node.value.strip().lower()
-    if sh in ("bash", "sh"):
-        return False
-    # Treat custom shell templates conservatively since startup flags may enable lastpipe.
-    return True
+    else:
+        parsed = _parse_bash_shell_template(shell_node.value)
+        if parsed is None:
+            return True
+    bashopts_lastpipe, bash_env_active, shellopts_privileged, shellopts_posix = _env_bash_startup_vars(
+        wf_env, job_env, step_env
+    )
+    privileged = parsed["privileged"]
+    posix = parsed["posix"]
+    if not privileged:
+        if shellopts_privileged:
+            privileged = True
+        if shellopts_posix:
+            posix = True
+    if parsed["cli_lastpipe"]:
+        return True
+    if not privileged and bashopts_lastpipe:
+        return True
+    if not privileged and not posix and not parsed["is_sh"] and bash_env_active:
+        return True
+    return False
 
 
 def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, workflow_defaults_wd=None, workflow_defaults_shell=None):

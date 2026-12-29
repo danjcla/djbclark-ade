@@ -2548,3 +2548,507 @@ def test_npm_lint_r7_regressions(tmp_path):
     ]:
         r = make_pair(label)
         assert run(workflow(r, body, f"{label}.yml")).returncode == expect_rc, label
+
+
+def test_npm_lint_r8_regressions(tmp_path):
+    def make_pair(name):
+        root = tmp_path / name
+        sub = root / "packages" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(
+            json.dumps({"name": "root", "publishConfig": {"registry": "https://packages.internal.example/"}}),
+            encoding="utf-8",
+        )
+        (sub / "package.json").write_text(
+            json.dumps({"name": "sub", "publishConfig": {"registry": "https://registry.npmjs.org"}}),
+            encoding="utf-8",
+        )
+        return root
+
+    for label, body, expect_rc in [
+        (
+            "bash-e-ordinary",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bash-noprofile-norc-eo-pipefail",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash --noprofile --norc -eo pipefail {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "abs-bash-quoted-placeholder",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /usr/bin/bash --noprofile --norc -euo pipefail "{0}"
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "env-bash-e",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /usr/bin/env bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bash-enable-then-disable-no-env",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -O lastpipe +O lastpipe {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bash-clustered-plus-eO-lastpipe",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -O globstar -O lastpipe +eO lastpipe {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bash-flag-after-placeholder-ignored",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -e -- {0} -O lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bash-p-ignores-bashopts-and-bash-env",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -p {0}
+                    env:
+                      BASHOPTS: lastpipe
+                      BASH_ENV: ./init.sh
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bash-o-privileged-ignores-env",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -o privileged {0}
+                    env:
+                      BASHOPTS: lastpipe
+                      BASH_ENV: ./init.sh
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bash-pe-enable-disable-ignores-env",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -pe -O lastpipe +O lastpipe {0}
+                    env:
+                      BASHOPTS: lastpipe
+                      BASH_ENV: ./init.sh
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bash-posix-skips-bash-env",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash --posix {0}
+                    env:
+                      BASH_ENV: ./init.sh
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bash-noprofile-login-allowed",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash --noprofile --login -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "sh-skips-bash-env",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: sh
+                    env:
+                      BASH_ENV: ./init.sh
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "sh-p-ignores-bashopts",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: sh -p -e {0}
+                    env:
+                      BASHOPTS: lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "shellopts-privileged-ignores-env",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash
+                    env:
+                      SHELLOPTS: privileged
+                      BASHOPTS: lastpipe
+                      BASH_ENV: ./init.sh
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "step-bash-env-null-clears-wf",
+            """
+            env:
+              BASH_ENV: ./init.sh
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash
+                    env:
+                      BASH_ENV: null
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bash-disable-insufficient-with-bashopts",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash +O lastpipe {0}
+                    env:
+                      BASHOPTS: lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-enable-disable-insufficient-with-bashopts",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -O lastpipe +O lastpipe {0}
+                    env:
+                      BASHOPTS: lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-disable-insufficient-with-bash-env",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash +O lastpipe {0}
+                    env:
+                      BASH_ENV: ./init.sh
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-p-explicit-lastpipe-flagged",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -p -O lastpipe {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-p-then-plus-p-reads-bashopts",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -p +p {0}
+                    env:
+                      BASHOPTS: lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-o-priv-then-plus-o-priv-reads-bash-env",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -o privileged +o privileged {0}
+                    env:
+                      BASH_ENV: ./init.sh
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-posix-still-reads-bashopts",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash --posix {0}
+                    env:
+                      BASHOPTS: lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-posix-then-plus-o-posix-reads-bash-env",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash --posix +o posix {0}
+                    env:
+                      BASH_ENV: ./init.sh
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-disable-after-placeholder-ignored",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -O lastpipe {0} +O lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-login-reads-profile",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -l -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-plus-l-enables-login",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash +l -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-login-privileged-still-reads-profile",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -l -p {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-long-privileged-invalid-conservative",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash --privileged {0}
+                    env:
+                      BASHOPTS: lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-long-after-short-conservative",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash -e --noprofile {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-rcfile-conservative",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash --rcfile ./init.sh {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "bash-wrapper-script-conservative",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: bash wrapper.sh {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "env-assignment-conservative",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: env BASHOPTS=lastpipe bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "sh-template-reads-bashopts",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: sh -e {0}
+                    env:
+                      BASHOPTS: lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+    ]:
+        r = make_pair(label)
+        assert run(workflow(r, body, f"{label}.yml")).returncode == expect_rc, label
