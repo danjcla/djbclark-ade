@@ -388,6 +388,9 @@ def maybe_notify(
                 continue
             new_receipts.update(unseen)
         failed_units.append(result.name)
+        if result.name == "31-paseo-fleet":
+            # The audit emits only host, plugin IDs and status codes.
+            failed_units.extend(line[:240] for line in result.failed[:3])
 
     # Prune receipts for causes absent from this run, so a fixed cause that recurs is notified again. Only on a
     # full, trustworthy run: any filtered-out unit, timeout or hard failure keeps every receipt.

@@ -1052,3 +1052,32 @@ def test_pi_goal_fork_guard_skips_update_and_verifies_continuation_pacing(tmp_pa
     assert "continuation-pacing.ts verified" in out_ok
     assert not any("pi-goal" in " ".join(c) for c in calls)
 
+
+
+def test_fleet_audit_checks_default_branch_and_unknowns(monkeypatch):
+    audit = _load_script_module("fleet_audit", DROPIN_DIR / "31-paseo-fleet")
+    raw = b"fixture"
+    monkeypatch.setattr(audit, "load_manifest", lambda _: [
+        dict(id="search", enabled=True, source="git", ref="", url="fixture"),
+        dict(id="missing"), dict(id="elsewhere", host_scope=["mac"])])
+    row = dict(id="search", state="ok", in_scope=True, actual={"commit": "old"})
+    data = dict(schema="ade.paseo-plugins.receipt/v1", mode="verify", host="dann",
+                plugins=[row], manifest_sha256=audit.hashlib.sha256(raw).hexdigest())
+    monkeypatch.setattr(audit, "resolve_git_ref", lambda *_: "new")
+    assert list(audit.issues("dann", data, raw)) == ["search=outdated", "missing=unverified"]
+    row["actual"]["commit"] = "new"
+    assert list(audit.issues("dann", data, raw)) == ["missing=unverified"]
+    with pytest.raises(ValueError):
+        list(audit.issues("mac", data, raw))
+
+
+def test_fleet_audit_rejects_bad_rows_and_reports_all_extras(monkeypatch):
+    audit = _load_script_module("fleet_bad_inventory", DROPIN_DIR / "31-paseo-fleet")
+    monkeypatch.setattr(audit, "load_manifest", lambda _: [dict(id="wanted")])
+    extra = dict(id="extra", state="should_be_off", in_scope=True)
+    data = dict(schema="ade.paseo-plugins.receipt/v1", mode="verify", host="mac",
+                plugins=[extra], manifest_sha256=audit.hashlib.sha256(b"").hexdigest())
+    assert list(audit.issues("mac", data, b"")) == ["extra=undeclared", "wanted=unverified"]
+    for rows in ([extra, extra], [dict(extra, state="bad\nUPDATED x")]):
+        with pytest.raises(ValueError):
+            list(audit.issues("mac", dict(data, plugins=rows), b""))

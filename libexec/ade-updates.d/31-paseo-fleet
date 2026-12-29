@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Read-only daily inventory. Mac also covers the two Linux daemons."""
+import functools
+import hashlib
+import signal
+import time
+import json
+import os
+import socket
+import subprocess
+from pathlib import Path
+
+from ade_paseo_plugins import NAME, load_manifest, resolve_git_ref
+
+ROOT = Path(os.environ.get("ADE_ROOT") or Path(__file__).resolve().parents[2])
+MANIFEST = ROOT / "config/paseo-plugins.toml"
+
+
+@functools.lru_cache(maxsize=64)
+def tip_for(url):
+    try:
+        return resolve_git_ref(url, "")
+    except RuntimeError:
+        return None
+
+
+def issues(host, data, raw, deadline=float("inf")):
+    if (data["schema"] != "ade.paseo-plugins.receipt/v1" or data["mode"] != "verify"
+            or data["host"] != host or not isinstance(data["plugins"], list)):
+        raise ValueError("invalid verification receipt")
+    if data["manifest_sha256"] != hashlib.sha256(raw).hexdigest():
+        yield "manifest-mismatch"
+    rows = {}
+    manifest = load_manifest(raw)
+    declared = {item["id"] for item in manifest}
+    for row in data["plugins"]:
+        pid = row["id"]
+        if (not NAME.fullmatch(pid) or len(pid) > 100 or pid in rows
+                or type(row["in_scope"]) is not bool or not NAME.fullmatch(row["state"])
+                or len(row["state"]) > 32):
+            raise ValueError("invalid inventory row")
+        rows[pid] = row
+        if pid not in declared:
+            yield f"{pid}=undeclared"
+    for item in manifest:
+        if host not in item.get("host_scope", [host]):
+            continue
+        pid = item["id"]
+        row = rows.get(pid)
+        if not row or not row["in_scope"]:
+            yield f"{pid}=unverified"
+        elif row["state"] != "ok":
+            yield f"{pid}={row['state']}"
+        elif item["enabled"] and item["source"] == "git" and not item["ref"]:
+            # Reconcile accepts the default branch at install time. Audit its tip too.
+            tip = tip_for(item["url"]) if time.monotonic() < deadline else None
+            if tip is None:
+                yield f"{pid}=unknown_ref"
+            elif row["actual"].get("commit") != tip:
+                yield f"{pid}=outdated"
+
+
+def main():
+    local = socket.gethostname().split(".")[0].lower()
+    try:
+        raw = MANIFEST.read_bytes()
+        load_manifest(raw)
+    except (OSError, ValueError, TypeError, AttributeError):
+        print("FAILED invalid-fleet-manifest")
+        return 1
+    failed = False
+    for host in ([local, "vps-hub", "dann"] if local == "mac" else [local]):
+        cmd = [str(ROOT / "bin/ade-paseo-plugins"), "verify", "--manifest", str(MANIFEST),
+               "--host", host, "--json"]
+        if host != local:
+            cmd = ["ssh", "-oBatchMode=yes", "-oConnectTimeout=10", host,
+                   'export PATH="$HOME/.local/bin:/run/current-system/sw/bin:$PATH"; '
+                   "~/src/djbclark-ade/bin/ade-paseo-plugins verify --manifest "
+                   f"~/src/djbclark-ade/config/paseo-plugins.toml --host {host} --json"]
+        try:
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  start_new_session=True, stdin=subprocess.DEVNULL) as proc:
+                try:
+                    output, _ = proc.communicate(timeout=110)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    raise
+            if proc.returncode not in (0, 1):
+                print(f"FAILED {host} verification-exit-{proc.returncode}", flush=True)
+                failed = True
+                continue
+            found = list(issues(host, json.loads(output), raw, time.monotonic() + 35))
+            if proc.returncode and not found:
+                found.append("inventory-failed")
+        except subprocess.TimeoutExpired:
+            found = ["verification-timeout"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+            found = ["verification-unavailable"]
+        if found:
+            failed = True
+            print(f"FAILED {host} " + ", ".join(sorted(found, key=lambda x: not x.startswith(
+                ("go-to-session=", "transcript-search=")))), flush=True)
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
