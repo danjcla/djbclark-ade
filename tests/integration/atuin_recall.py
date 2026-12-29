@@ -21,10 +21,13 @@ AGENT = "fc2444fa-b100-42c0-9214-2f57c7a69fba"
 def terminal(env, payload):
     pid, fd = pty.fork()
     if pid == 0:
-        os.chdir(env["HOME"])
-        os.execve(
-            "/bin/bash", ["bash", "--noprofile", "-i"], dict(env, PAYLOAD=payload)
-        )
+        try:
+            os.chdir(env["HOME"])
+            os.execve(
+                "/bin/bash", ["bash", "--noprofile", "-i"], dict(env, PAYLOAD=payload)
+            )
+        finally:
+            os._exit(127)
     transcript = bytearray()
 
     def expect(marker):
@@ -51,7 +54,11 @@ def terminal(env, payload):
     finally:
         try:
             deadline = time.monotonic() + 8
-            while not os.waitpid(pid, os.WNOHANG)[0]:
+            while True:
+                child, status = os.waitpid(pid, os.WNOHANG)
+                if child:
+                    assert os.waitstatus_to_exitcode(status) == 0, status
+                    break
                 if time.monotonic() > deadline:
                     os.kill(pid, 9)
                     os.waitpid(pid, 0)

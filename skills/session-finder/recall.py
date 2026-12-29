@@ -35,32 +35,38 @@ def messages(db, query, limit):
     return [dict(row) for row in db.execute(sql, (phrase, limit))]
 
 
+def read_output(output):
+    records = []
+    total = 0
+    for index, line in enumerate(iter(lambda: output.readline(2_000_001), "")):
+        total += len(line)
+        if total > 8_000_000 or index >= 100 or len(line) > 2_000_000:
+            raise ValueError("output exceeds prototype limits")
+        record = json.loads(line)
+        if not isinstance(record, dict) or not isinstance(record.get("output"), str):
+            raise ValueError("expected Atuin output search NDJSON")
+        records.append(record)
+    return records
+
+
 def history(db, query, limit, output):
     columns = {r["name"] for r in db.execute("PRAGMA table_info(history)")}
     author = "author" if "author" in columns else "NULL"
     fields = f"""SELECT 'atuin' source, id, timestamp timestamp_unix_ns, hostname,
                 session, cwd, command, exit, {author} AS recorded_author, NULL paseo_id FROM history WHERE deleted_at IS NULL"""
     hits = {}
-    if output is not None:
-        for index, line in enumerate(iter(lambda: output.readline(2_000_001), "")):
-            if index >= 100 or len(line) > 2_000_000:
-                raise ValueError("output exceeds prototype limits")
-            record = json.loads(line)
-            if not isinstance(record, dict) or not isinstance(
-                record.get("output"), str
-            ):
-                raise ValueError("expected Atuin output search NDJSON")
-            row = db.execute(fields + " AND id=?", (record["id"],)).fetchone()
-            if not row or any(
-                row[k] != record[k]
-                for k in ("command", "session", "timestamp_unix_ns", "cwd", "exit")
-            ):
-                continue
-            if (
-                query.casefold() in record["output"].casefold()
-                or query.casefold() in row["command"].casefold()
-            ):
-                hits[row["id"]] = dict(row, output=record["output"])
+    for record in output:
+        row = db.execute(fields + " AND id=?", (record["id"],)).fetchone()
+        if not row or any(
+            row[k] != record[k]
+            for k in ("command", "session", "timestamp_unix_ns", "cwd", "exit")
+        ):
+            continue
+        if (
+            query.casefold() in record["output"].casefold()
+            or query.casefold() in row["command"].casefold()
+        ):
+            hits[row["id"]] = dict(row, output=record["output"])
     for row in db.execute(
         fields
         + " AND instr(lower(command),lower(?))>0 ORDER BY timestamp DESC LIMIT ?",
@@ -87,11 +93,14 @@ def main():
     if not args.query.strip() or not 1 <= args.limit <= 100:
         parser.error("provide a nonempty phrase and a limit of 1–100 per source")
     result = {"errors": {}, "output_supplied": args.output_stdin}
-    for name, path, search, extra in [
-        ("ade", args.ade, messages, ()),
-        ("atuin", args.atuin, history, (sys.stdin if args.output_stdin else None,)),
+    for name, path, search in [
+        ("ade", args.ade, messages),
+        ("atuin", args.atuin, history),
     ]:
         try:
+            extra = ()
+            if name == "atuin":
+                extra = (read_output(sys.stdin) if args.output_stdin else [],)
             with closing(connect(path, time.monotonic() + 3)) as db:
                 db.execute("BEGIN")
                 result[name] = search(db, args.query, args.limit, *extra)

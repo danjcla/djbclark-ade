@@ -85,7 +85,10 @@ Null output means no matching excerpt was supplied. A recorded author
 does not identify a Paseo tab. Only ADE session mappings supply Paseo IDs.
 Exit 2 indicates incomplete results or invalid arguments. SQLite queries have
 a three-second budget per source. The upstream output producer has its own
-runtime. Input is limited to 100 lines of two million characters each.
+runtime. Input is limited to 100 lines of two million characters each and eight million total.
+Input is collected before opening Atuin history. Live SQLite readers can
+coordinate through WAL sidecars even in read-only mode. For zero filesystem
+side effects on the original, use a consistent detached backup.
 
 ### Disposable compatibility test
 

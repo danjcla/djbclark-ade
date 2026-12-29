@@ -95,3 +95,51 @@ def test_recorded_author_is_separate_from_paseo(tmp_path):
     assert proc.returncode == 2
     hit = json.loads(proc.stdout)["atuin"][0]
     assert hit["recorded_author"] == "codex" and hit["paseo_id"] is None
+
+
+def test_deletion_before_pipe_eof(tmp_path, monkeypatch, capsys):
+    import io
+    import runpy
+    from contextlib import closing
+
+    history = tmp_path / "history"
+    with closing(sqlite3.connect(history)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.executescript("""
+        CREATE TABLE history(id TEXT PRIMARY KEY,timestamp,hostname,session,cwd,command,exit,deleted_at);
+        INSERT INTO history VALUES('1',2,'h','s','/','run',0,NULL);
+        """)
+
+        class SlowPipe(io.StringIO):
+            def readline(self, size=-1):
+                line = super().readline(size)
+                if not line:
+                    writer.execute("UPDATE history SET deleted_at=3")
+                    writer.commit()
+                return line
+
+        hit = dict(
+            id="1",
+            timestamp_unix_ns=2,
+            session="s",
+            cwd="/",
+            command="run",
+            exit=0,
+            output="fix",
+        )
+        monkeypatch.setattr(sys, "stdin", SlowPipe(json.dumps(hit) + "\n"))
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                str(SCRIPT),
+                "--ade",
+                str(tmp_path / "absent"),
+                "--atuin",
+                str(history),
+                "--output-stdin",
+                "fix",
+            ],
+        )
+        assert runpy.run_path(str(SCRIPT))["main"]() == 2
+        assert json.loads(capsys.readouterr().out)["atuin"] == []
