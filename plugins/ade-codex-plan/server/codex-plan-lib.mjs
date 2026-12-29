@@ -1,3 +1,4 @@
+import { decision, explicitChoice, pendingPlans, proposal, turnProposals } from "../shared/decisions.mjs";
 import {
   CODEX_PROVIDER,
   EXIT_PLAN_SUMMARY_MAX_LENGTH,
@@ -85,7 +86,7 @@ export function createExitPlanModeExecutor(state) {
         structuredContent: { changed: false, reason: "pending_turn" },
       };
     }
-    if (hasPendingQuestionOrPlan(refreshed)) {
+    if (!refreshed || pendingPlans(meta).length || hasPendingQuestionOrPlan(refreshed)) {
       return {
         isError: true,
         text: "Refused: pending question or plan approval cards must be resolved before exiting Plan Mode.",
@@ -212,6 +213,21 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
     log(`ade-codex-plan: agent.prompt.before unavailable (${err?.message ?? err}); using client slash commands only`);
   }
 
+  // Permission hooks are notifications. Never answer a permission here.
+  // An automatic denial on prompt submission has no selected action.
+  cleanups.push(
+    server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
+      if (agent?.provider !== CODEX_PROVIDER || request?.kind !== "plan" ||
+          request.name !== "CodexPlanApproval" || !request.id) return;
+      await paseo.agents.ref(agent.id).setMetadata(proposal(request.id));
+    }),
+    server.addHook("agent.permission.after", async ({ agent, requestId, resolution }, { paseo }) => {
+      if (agent?.provider !== CODEX_PROVIDER || !requestId?.startsWith("permission-")) return;
+      const choice = explicitChoice(resolution);
+      if (choice) await paseo.agents.ref(agent.id).setMetadata(decision(requestId, choice));
+    }),
+  );
+
   // 3. Turn-end transition: auto-continue into implementation or turn off plugin-owned plan_mode.
   cleanups.push(
     server.addHook("agent.turn.after", async (event, { paseo }) => {
@@ -229,6 +245,31 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
       const wantsContinue = state.pendingContinue.has(agentId) || meta[META_CONTINUE] === true;
       const summary = state.pendingContinue.get(agentId) ?? (typeof meta[META_CONTINUE_SUMMARY] === "string" ? meta[META_CONTINUE_SUMMARY] : "");
 
+      // Also capture final proposals that did not generate a native card
+      // (e.g. Plan Mode switched off before turn/completed). Never infer
+      // the turn from the latest message or scan another turn after a race.
+      let pending = !refreshed || pendingPlans(meta).length > 0;
+      if (event.turnId && event.outcome?.kind === "completed" && !agent.background) {
+        try {
+          const page = await handle.timeline.refetch({
+            direction: "tail", limit: 32, projection: "canonical",
+          });
+          if (page.agentId !== agentId || page.error || page.reset || page.staleCursor) {
+            throw new Error("Timeline unavailable");
+          }
+          for (const id of turnProposals(page.entries, event.turnId)) {
+            const patch = proposal(id);
+            if (pendingPlans({ ...meta, ...patch }).includes(id)) {
+              pending = true;
+              await handle.setMetadata(patch);
+            }
+          }
+        } catch {
+          pending = true;
+          log("ade-codex-plan: could not verify the completed turn, suppressing automatic mode changes");
+        }
+      }
+
       if (wantsContinue) {
         // Always consume the one-shot continuation flag before sending so we can never loop.
         state.pendingContinue.delete(agentId);
@@ -242,7 +283,7 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
         });
 
         if (event.outcome?.kind !== "completed") return;
-        if (hasAnyPendingPermissions(refreshed)) return;
+        if (pending || hasAnyPendingPermissions(refreshed)) return;
         if (isPlanModeEnabled(refreshed)) {
           await handle.setOptions({ plan_mode: false }).catch(() => {});
         }
@@ -262,7 +303,7 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
       }
 
       // Keep plan_mode active while an async question or plan-approval card awaits the user.
-      if (hasPendingQuestionOrPlan(refreshed)) return;
+      if (pending || hasPendingQuestionOrPlan(refreshed)) return;
 
       // Turn completed with no remaining questions/plans, or was canceled/failed: restore normal mode.
       state.active.delete(agentId);
