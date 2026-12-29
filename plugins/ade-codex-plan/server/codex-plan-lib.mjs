@@ -1,4 +1,4 @@
-import { decision, explicitChoice, pendingPlans, proposal, completedTurn, turnProposals } from "../shared/decisions.mjs";
+import { decision, explicitChoice, knownPlan, pendingPlans, proposal, completedTurn, turnProposals } from "../shared/decisions.mjs";
 import {
   CODEX_PROVIDER,
   EXIT_PLAN_TOOL_NAME,
@@ -206,20 +206,30 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
         await safeSetMetadata(handle, { [META_CONTINUE]: null, [META_CONTINUE_SUMMARY]: null });
       }
 
-      let pending = !refreshed || pendingPlans(meta).length > 0;
+      let inconclusive = !refreshed;
+      const observed = {};
       if (event.outcome?.kind === "completed") {
         try {
           const entries = await completedTurn(handle, agentId, event.turnId);
-          if (!entries) pending = true;
-          for (const id of turnProposals(entries ?? [], event.turnId)) {
-            const patch = proposal(id);
-            if (pendingPlans({ ...meta, ...patch }).includes(id)) {
-              pending = true;
-              await handle.setMetadata(patch);
+          if (!entries) inconclusive = true;
+          const ids = turnProposals(entries ?? [], event.turnId);
+          if (ids.length) {
+            // Decisions may arrive during pagination. Only store reminders
+            // still absent after the read, without rewriting settled keys.
+            const current = (await handle.refresh()).agent;
+            if (current?.id !== agentId) return;
+            const patch = {};
+            for (const id of ids) {
+              const ref = proposal(id);
+              Object.assign(observed, ref);
+              if (!knownPlan(current.metadata, id)) {
+                Object.assign(patch, ref);
+              }
             }
+            if (Object.keys(patch).length) await handle.setMetadata(patch);
           }
         } catch {
-          pending = true;
+          inconclusive = true;
           log("ade-codex-plan: could not verify the completed turn, suppressing automatic mode changes");
         }
       }
@@ -236,11 +246,11 @@ export function registerAdeCodexPlanServer(server, deps = {}) {
       }
 
       // Keep plan_mode active while an async question or plan-approval card awaits the user.
-      if (pending) return;
+      if (inconclusive) return;
       // A newer turn or permission can arrive during timeline pagination.
       const latest = (await handle.refresh().catch(() => null))?.agent;
       if (latest?.id !== agentId || latest.activeTurn || latest.nextTurnPending ||
-          latest.metadata?.[META_PENDING_TURN] || pendingPlans(latest.metadata).length ||
+          latest.metadata?.[META_PENDING_TURN] || pendingPlans({ ...latest.metadata, ...observed }).length ||
           hasPendingQuestionOrPlan(latest)) return;
 
       // Turn completed with no remaining questions/plans, or was canceled/failed: restore normal mode.

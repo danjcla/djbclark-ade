@@ -197,3 +197,18 @@ test("an earlier turn cannot exit Plan Mode under a newer active turn", async ()
   await x.fire("turn.after", { turnId: "t", outcome: { kind: "completed" } });
   assert.deepEqual(x.calls, []);
 });
+
+test("a decision during the timeline read settles only that plan before mode exit", async () => {
+  for (const second of [false, true]) {
+    const x = setup({ [META_ACTIVE]: true });
+    await x.open();
+    x.handle.timeline.refetch = async () => {
+      await x.answer({ behavior: "deny", selectedActionId: "dismiss" });
+      if (second) await x.open({ ...request, id: "permission-other" });
+      return page;
+    };
+    await x.fire("turn.after", { turnId: "t", outcome: { kind: "completed" } });
+    assert.deepEqual(x.ids(), second ? ["permission-other"] : []);
+    assert.deepEqual(x.calls, second ? [] : [{ plan_mode: false }]);
+  }
+});

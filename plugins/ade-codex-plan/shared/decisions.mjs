@@ -10,6 +10,10 @@ export function pendingPlans(metadata = {}) {
     .filter((id) => id && !metadata[CLOSED + id]);
 }
 
+export function knownPlan(metadata, id) {
+  return metadata?.[OPEN + id] === true || Boolean(metadata?.[CLOSED + id]);
+}
+
 export function proposal(id) {
   return { [OPEN + id]: true };
 }
