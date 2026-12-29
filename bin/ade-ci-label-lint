@@ -31,6 +31,7 @@ NPM_TOKEN_SECRET = re.compile(
 )
 GITHUB_PACKAGES_HOST = "npm.pkg.github.com"
 NPMJS_HOST = "registry.npmjs.org"
+INI_SECTION = re.compile(r"^\[([^\]]*)\]\s*$")
 SETUP_NODE_ACTION = re.compile(r"^actions/setup-node@", re.I)
 ENV_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
 SCOPED_ENV_ASSIGN = re.compile(r"^(npm_config_@[^=:\s]+:registry)=(.*)$", re.I | re.S)
@@ -630,6 +631,8 @@ def _parse_npmrc(path):
         line = raw.strip()
         if not line or line.startswith(("#", ";")):
             continue
+        if INI_SECTION.match(raw):
+            break
         if "=" not in line:
             continue
         key, val = line.split("=", 1)
@@ -1752,9 +1755,8 @@ def _job_has_npmjs_publish(job, lines, workflow_env=None, workflow_path=None, wo
                     if open_mode == "subshell":
                         cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled = saved
                     elif open_mode == "lastpipe":
-                        effective_lastpipe = saved_lastpipe or lastpipe_enabled
                         cur_dir, cur_unresolved, cur_explicit, cd_and_conditional, control_flow_depth, lastpipe_enabled = saved
-                        if changed and effective_lastpipe:
+                        if changed and saved_lastpipe:
                             cur_dir = None
                             cur_unresolved = True
                             cur_explicit = True

@@ -2299,3 +2299,73 @@ def test_npm_lint_r5_regressions(tmp_path):
         r = make_pair(label)
         wf = workflow(r, f"jobs:\n  p:\n    runs-on: self-hosted\n    steps:\n      - run: |\n          {script}\n", f"{label}.yml")
         assert run(wf).returncode == expect_rc, label
+
+
+def test_npm_lint_r6_regressions(tmp_path):
+    def make_repo(name, npmrc):
+        root = tmp_path / name
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(json.dumps({"name": "unscoped"}), encoding="utf-8")
+        (root / ".npmrc").write_text(npmrc, encoding="utf-8")
+        return root
+
+    # Finding 1: preserve INI section boundaries; only top-level keys apply.
+    for label, npmrc, expect_rc in [
+        (
+            "section-overrides-npmjs-ignored",
+            "registry=https://registry.npmjs.org\n[other]\nregistry=https://packages.internal.example/ # comment\n",
+            1,
+        ),
+        (
+            "section-only-scope-and-reg-ignored",
+            '[other]\nscope="@myscope"\n@myscope:registry=https://packages.internal.example/\nregistry=https://packages.internal.example/\n',
+            1,
+        ),
+        (
+            "empty-section-stops-top-level",
+            "[]\nregistry=https://packages.internal.example/\n",
+            1,
+        ),
+        (
+            "proto-section-stops-top-level",
+            "[__proto__]\nregistry=https://packages.internal.example/\n",
+            1,
+        ),
+        (
+            "leading-space-not-section",
+            "  [not-a-section]  \nregistry=https://packages.internal.example/\n",
+            0,
+        ),
+        (
+            "trailing-comment-not-section",
+            "[not-a-section] # comment\nregistry=https://packages.internal.example/\n",
+            0,
+        ),
+        (
+            "top-level-tp-section-npmjs-ignored",
+            "registry=https://packages.internal.example/\n[other]\nregistry=https://registry.npmjs.org\n",
+            0,
+        ),
+    ]:
+        root = make_repo(label, npmrc)
+        wf = workflow(root, "jobs:\n  p:\n    runs-on: self-hosted\n    steps:\n      - run: npm publish\n", f"{label}.yml")
+        assert run(wf).returncode == expect_rc, label
+
+    # Finding 2: final-pipeline brace-group parent scope depends on lastpipe at entry.
+    for label, script, expect_rc in [
+        ("lastpipe-enabled-inside-final-group", "echo hi | { shopt -s lastpipe; cd packages/sub; }; npm publish", 0),
+        ("lastpipe-enabled-before-pipeline", "{ shopt -s lastpipe; }; echo hi | { cd packages/sub; }; npm publish", 1),
+    ]:
+        root = tmp_path / label
+        sub = root / "packages" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(
+            json.dumps({"name": "root", "publishConfig": {"registry": "https://packages.internal.example/"}}),
+            encoding="utf-8",
+        )
+        (sub / "package.json").write_text(
+            json.dumps({"name": "sub", "publishConfig": {"registry": "https://registry.npmjs.org"}}),
+            encoding="utf-8",
+        )
+        wf = workflow(root, f"jobs:\n  p:\n    runs-on: self-hosted\n    steps:\n      - run: |\n          {script}\n", f"{label}.yml")
+        assert run(wf).returncode == expect_rc, label
