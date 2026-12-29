@@ -277,8 +277,6 @@ seen = {key for key, _ in items}
 active = {key.partition("|")[2] for key in seen}
 carry.extend(sorted(key for key in told if key.partition("|")[2] in active))
 items += [(key, None) for key in carry if key not in seen]
-with open(pending_path, "w") as fh:
-    json.dump(list(dict.fromkeys(k for k, _ in items)), fh)              # one entry per key, in order
 with open(pending_unread_path, "w") as fh:
     json.dump(next_unread_counts, fh, sort_keys=True)
 # Keep unresolved alerts across quiet ticks, including short-lived findings.
@@ -290,18 +288,37 @@ except FileNotFoundError:
     outstanding = {}
 current = {key.partition("|")[2]: text for key, text in items if text and key not in told}
 outstanding.update(current)
+# Stage a single bounded batch. Keep the complete queue until a receipt
+# confirms that batch, including if this process exits mid-send.
+import tempfile
+def save_queue(path, queue):
+    with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path), delete=False) as fh:
+        json.dump(queue, fh)
+    os.replace(fh.name, path)
 if outstanding:
-    import tempfile
-    with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(outbox), delete=False) as fh:
-        json.dump(outstanding, fh)
-    os.replace(fh.name, outbox)
-new = [text if key in current else "previously observed: " + text
-       for key, text in outstanding.items()]
+    save_queue(outbox, outstanding)
+remaining = outstanding.copy()
+new = []
+budget = 65000  # UTF-8 bytes, leaving room for the header and here-string newline
+for key, text in outstanding.items():
+    text = text if key in current else "previously observed: " + text
+    encoded = text.replace("\x00", "?").encode("utf-8", "replace")
+    if len(encoded) > 64000:
+        encoded = encoded[:63960].decode("utf-8", "ignore").encode() + b"... [truncated]"
+    if len(encoded) + 2 > budget:
+        break
+    budget -= len(encoded) + 2
+    new.append(encoded.decode())
+    del remaining[key]
+if remaining:
+    save_queue(pending_path + ".remaining", remaining)
+with open(pending_path, "w") as fh:
+    json.dump(list(dict.fromkeys(k for k, _ in items if k in told or k.partition("|")[2] not in remaining)), fh)
 if new:
     print("supervisor scan: %d new finding(s) - %s" % (len(new), "; ".join(new)))
 ' "$NOTIFIED" "$pending" "$scan_rc" "${send_to:--}" "$UNREAD_COUNTS" "$pending_unread" 2>>"$LOG")" || {
     ping_operator_once "could not prepare pending findings" pending
-    rm -f "$pending" "$pending_unread" "$pending.plan"
+    rm -f "$pending.remaining" "$pending" "$pending_unread" "$pending.plan"
     exit 0
 }
 
@@ -418,11 +435,16 @@ if [ "$send_failed" -eq 1 ]; then
     else
         printf '%s ade-supervisor-scan: quiet run, nothing lost (%s)\n' "$(now)" "${refused:-send failed}" >>"$LOG"
     fi
-    rm -f "$pending" "$pending_unread"   # keep the old state and retry next run
+    rm -f "$pending.remaining" "$pending" "$pending_unread"   # keep the old state and retry next run
     exit 0
 fi
 if [ "$accepted" -eq 1 ]; then
-    rm -f "$NOTIFIED.pending" "$STATE_DIR"/.lead-unreachable.*      # a delivery proves the lead is reachable for every cause
+    if [ -f "$pending.remaining" ]; then
+        mv -f "$pending.remaining" "$NOTIFIED.pending" || exit 0
+    else
+        rm -f "$NOTIFIED.pending"
+    fi
+    rm -f "$STATE_DIR"/.lead-unreachable.*      # a delivery proves the lead is reachable for every cause
 fi
 [ -f "$pending" ] && mv -f "$pending" "$NOTIFIED"
 [ -f "$pending_unread" ] && mv -f "$pending_unread" "$UNREAD_COUNTS"

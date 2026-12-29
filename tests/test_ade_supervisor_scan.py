@@ -785,3 +785,19 @@ def test_archived_lead_and_transfer_fence_are_distinct(tmp_path):
     assert len(_messages(sent)) == 1
     assert watcher in _messages(sent)[0]
     assert (state / "lead").read_text().strip() == LEAD
+
+
+def test_multibyte_outbox_drains_only_confirmed_batches(tmp_path):
+    bin_dir, home, state, sent = _harness(tmp_path, [])
+    state.mkdir(parents=True, exist_ok=True)
+    queue = state / "notified.pending"
+    queue.write_text(json.dumps({"large": "界" * 25000, "next": "later" * 500}))
+    assert _run(bin_dir, home) == 0
+    assert list(json.loads(queue.read_text())) == ["next"]
+    first = _messages(sent)[0]
+    assert len(first.encode()) < 65536 and "[truncated]" in first and "later" not in first
+    assert _run(bin_dir, home) == 0
+    assert not queue.exists()
+    assert "later" in _messages(sent)[1]
+    assert _run(bin_dir, home) == 0
+    assert len(_messages(sent)) == 2

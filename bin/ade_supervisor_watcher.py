@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -97,8 +97,9 @@ def fleet_target(fleet, target, server):
 def fallback_route():
     if os.environ.get(ENV_DAEMON_URL) or os.environ.get("PASEO_HOST") or os.environ.get(ADE_SEND_ORIGIN_OFF):
         raise ValueError("unverified local daemon")
-    with PaseoClient(timeout=5).websocket() as ws:
+    with ExitStack() as stack:
         try:
+            ws = stack.enter_context(PaseoClient(timeout=5).websocket())
             local = watcher(ws)
         except (DaemonError, OSError, ValueError):
             local = None

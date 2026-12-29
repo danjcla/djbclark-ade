@@ -108,6 +108,11 @@ server, the live recipient and archive-safe system queue support. A transfer
 or unreadable ownership authority defers delivery. The scan repeats validation
 before sending, retains pending findings on failure and escalates through
 Hermes once per outage until a confirmed delivery. Watcher selection leaves the lead file intact.
+The private `notified.pending` file retains transient findings. Each tick
+sends at most one batch, reserving room for the header below 65,536 UTF-8 bytes.
+A single finding over 64,000 bytes is shortened with a truncation notice.
+Only an accepted batch leaves the queue. An uncertain send defers retry to
+the next tick so it cannot also trigger a second send on another route.
 
 `bin/ade-pi-stuck` reads both `available` and schema-1.8 `unavailable` pools (including named
 `opencode:go` and `clinepass:default` sub-accounts) and falls back to reading

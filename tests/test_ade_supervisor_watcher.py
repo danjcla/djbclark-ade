@@ -74,7 +74,7 @@ def test_fleet_watcher_requires_explicit_external_registration(monkeypatch, tmp_
     assert watcher.fleet_registration() == (target, "srv_remote")
 
 
-@pytest.mark.parametrize("change", ["none", "archived", "registration", "daemon", "held", "successor", "transfer"])
+@pytest.mark.parametrize("change", ["none", "archived", "registration", "daemon", "held", "successor", "transfer", "local_down"])
 def test_verify_remote_notice_on_exact_socket(monkeypatch, change):
     from contextlib import nullcontext
     import io
@@ -91,7 +91,15 @@ def test_verify_remote_notice_on_exact_socket(monkeypatch, change):
         send_unarchived_notice=lambda *args, **kw: delivered.append((args, kw)) or {"deliveryStatus": "queued"},
     )
     fleet = SimpleNamespace(local_server="srv_here", connect=lambda sid: nullcontext(ws))
-    monkeypatch.setattr(watcher, "PaseoClient", lambda **kw: SimpleNamespace(websocket=lambda: nullcontext(None)))
+    from contextlib import contextmanager
+
+    @contextmanager
+    def local_socket():
+        if change == "local_down":
+            raise OSError("local probe failed")
+        yield None
+
+    monkeypatch.setattr(watcher, "PaseoClient", lambda **kw: SimpleNamespace(websocket=local_socket))
     monkeypatch.setattr(watcher, "watcher", lambda _: None)
     monkeypatch.setattr(watcher, "Fleet", lambda: nullcontext(fleet))
     monkeypatch.setattr(watcher, "_read_bounded_regular", lambda *_: b"srv_here")
@@ -107,5 +115,5 @@ def test_verify_remote_notice_on_exact_socket(monkeypatch, change):
         monkeypatch.setattr(watcher, "guard_registered", lambda *_: decision)
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(sys, "stdin", io.StringIO("pending"))
-    assert watcher.main() == (0 if change in ("none", "successor") else 1)
-    assert delivered == ([((target, "pending"), {"origin": "ade:supervisor-scan"})] if change in ("none", "successor") else [])
+    assert watcher.main() == (0 if change in ("none", "successor", "local_down") else 1)
+    assert delivered == ([((target, "pending"), {"origin": "ade:supervisor-scan"})] if change in ("none", "successor", "local_down") else [])
