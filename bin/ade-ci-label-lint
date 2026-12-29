@@ -60,6 +60,9 @@ MAX_NODES = 20_000
 STRING = "tag:yaml.org,2002:str"
 BOOLEAN = "tag:yaml.org,2002:bool"
 NULL = "tag:yaml.org,2002:null"
+SYSTEM_ENV_PATHS = frozenset({"env", "/usr/bin/env", "/bin/env"})
+SYSTEM_BASH_PATHS = frozenset({"bash", "/bin/bash", "/usr/bin/bash"})
+SYSTEM_SH_PATHS = frozenset({"sh", "/bin/sh", "/usr/bin/sh"})
 BASH_SAFE_LONG_FLAGS = frozenset({
     "--noprofile",
     "--norc",
@@ -1744,19 +1747,20 @@ def _parse_bash_shell_template(raw_shell):
     if any("$" in tok or "`" in tok for tok in tokens[:placeholder_idx]):
         return None
     idx = 0
-    base = tokens[0].rsplit("/", 1)[-1]
-    if base == "env":
+    exe = tokens[0]
+    if exe in SYSTEM_ENV_PATHS:
         idx = 1
         if idx < placeholder_idx and tokens[idx] == "--":
             idx += 1
         if idx >= placeholder_idx:
             return None
-        if tokens[idx].startswith("-") or "=" in tokens[idx]:
-            return None
-        base = tokens[idx].rsplit("/", 1)[-1]
-    if base not in ("bash", "sh"):
+        exe = tokens[idx]
+    if exe in SYSTEM_BASH_PATHS:
+        is_sh = False
+    elif exe in SYSTEM_SH_PATHS:
+        is_sh = True
+    else:
         return None
-    is_sh = base == "sh"
     arg_tokens = tokens[idx + 1 : placeholder_idx]
     cli_lastpipe = False
     privileged = False

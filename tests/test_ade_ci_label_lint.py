@@ -3052,3 +3052,264 @@ def test_npm_lint_r8_regressions(tmp_path):
     ]:
         r = make_pair(label)
         assert run(workflow(r, body, f"{label}.yml")).returncode == expect_rc, label
+
+
+def test_npm_lint_r9_regressions(tmp_path):
+    def make_pair(name):
+        root = tmp_path / name
+        sub = root / "packages" / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        (root / "package.json").write_text(
+            json.dumps({"name": "root", "publishConfig": {"registry": "https://packages.internal.example/"}}),
+            encoding="utf-8",
+        )
+        (sub / "package.json").write_text(
+            json.dumps({"name": "sub", "publishConfig": {"registry": "https://registry.npmjs.org"}}),
+            encoding="utf-8",
+        )
+        return root
+
+    for label, body, expect_rc in [
+        (
+            "bin-bash-e",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /bin/bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "env-bash-e-bare",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: env bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bin-env-dd-bin-bash-e",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /bin/env -- /bin/bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "bin-sh-e-skips-bash-env",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /bin/sh -e {0}
+                    env:
+                      BASH_ENV: ./init.sh
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "usr-bin-env-sh-p-ignores-bashopts",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /usr/bin/env sh -p -e {0}
+                    env:
+                      BASHOPTS: lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            0,
+        ),
+        (
+            "rel-dot-scripts-bash",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: ./scripts/bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "rel-scripts-bash",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: scripts/bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "usr-bin-env-rel-dot-scripts-bash",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /usr/bin/env ./scripts/bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "env-rel-scripts-bash",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: env scripts/bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "env-tmp-custom-bash",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: env /tmp/custom/bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "tmp-custom-bash",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /tmp/custom/bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "usr-local-bin-bash",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /usr/local/bin/bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "dotdot-traversal-bash",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /usr/bin/../tmp/bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "rel-bin-env-bash",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: ./bin/env bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "tmp-env-bash",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /tmp/env bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "chained-env-bash",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /usr/bin/env env bash -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "rel-dot-scripts-sh",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: ./scripts/sh -e {0}
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+        (
+            "usr-bin-env-rel-dot-scripts-sh-p",
+            """
+            jobs:
+              p:
+                runs-on: self-hosted
+                steps:
+                  - shell: /usr/bin/env ./scripts/sh -p -e {0}
+                    env:
+                      BASHOPTS: lastpipe
+                    run: |
+                      echo hi | { cd packages/sub; }; npm publish
+            """,
+            1,
+        ),
+    ]:
+        r = make_pair(label)
+        assert run(workflow(r, body, f"{label}.yml")).returncode == expect_rc, label
