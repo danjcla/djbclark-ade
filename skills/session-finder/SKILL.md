@@ -86,3 +86,24 @@ does not identify a Paseo tab. Only ADE session mappings supply Paseo IDs.
 Exit 2 indicates incomplete results or invalid arguments. SQLite queries have
 a three-second budget per source. The upstream output producer has its own
 runtime. Input is limited to 100 lines of two million characters each.
+
+### Disposable compatibility test
+
+Supply a trusted CI-built Linux executable named `atuin` and an already
+available Podman image with Bash, Python 3.12+, SQLite FTS5 and compatible
+system libraries. Use the same architecture as the binary. The
+[reference CI build](https://github.com/frdminc/djbclark-ade/actions/runs/52541714058)
+used the frdminc fork with client, daemon and pty-proxy features. Run the
+following targeted test from the ADE worktree with both variables set.
+
+```sh
+export ADE_TEST_ATUIN_BIN ADE_TEST_ATUIN_IMAGE
+~/.local/bin/bgrun uv run --no-project --with pytest python -m pytest -qs tests/integration/test_atuin_container.py
+```
+
+The test mounts only the binary and two scripts read-only, with networking
+disabled and disposable storage. It starts a private daemon and two Bash PTYs.
+First-query timing includes waiting for the synthetic output to become
+searchable. Both timings include the native output search and Python recall
+process. These are small-sample compatibility checks. Production latency
+requires a representative corpus.
