@@ -20,8 +20,8 @@ import time
 import uuid
 
 class CoordinationError(ValueError):
-    def __init__(self, code, *, role_id=None, message_id=None):
-        super().__init__(code)
+    def __init__(self, *args, role_id=None, message_id=None):
+        super().__init__(*args)
         self.role_id = role_id
         self.message_id = message_id
 

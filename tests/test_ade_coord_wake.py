@@ -67,7 +67,10 @@ class WakeTests(unittest.TestCase):
 
     def _ws_factory(self,state):
         class FakeWs:
-            def __enter__(self):return self
+            def __enter__(self):
+                # Mirror real WsClient.__enter__(), which performs the connect/handshake on entry.
+                self.connect()
+                return self
             def __exit__(self,*_):return None
             def connect(self):
                 if state["mode"]=="daemon-down":raise OSError("ws down")

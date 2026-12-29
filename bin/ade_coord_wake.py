@@ -247,7 +247,7 @@ def wake(cfg,role,*,protocol=call,native_call=native,ws_factory=None,host_admitt
                 return _finish({"status":"coalesced","processed":False,"handled":False})
             target=record["owner"]["agent"]
             use_peer_ws=peers_need_wake
-            ws_ctx=contextlib.nullcontext(None)
+            ws_obj=None
             if use_peer_ws:
                 if host_admitted is None and _selector_override_present():
                     if reports_need_wake:
@@ -272,13 +272,13 @@ def wake(cfg,role,*,protocol=call,native_call=native,ws_factory=None,host_admitt
                             peer_wake_deferred=True
                         else:
                             return _finish({"status":"refused-daemon","processed":False,"handled":False})
-                    else:
-                        ws_ctx=ws_obj
-            with ws_ctx as ws:
+            with contextlib.ExitStack() as stack:
+                ws=None
                 if use_peer_ws:
                     try:
+                        ws=stack.enter_context(ws_obj)
                         refused,allow_report_fallback=_peer_ws_preflight(ws,record,host_admitted=host_admitted)
-                    except Exception:  # noqa: BLE001 - daemon WS handshake/probe failure before any wake intent
+                    except Exception:  # noqa: BLE001 - WS __enter__/connect/handshake failure before any wake intent
                         if reports_need_wake:
                             use_peer_ws=False
                             peer_wake_deferred=True
