@@ -341,7 +341,9 @@ closed (`STALE`), and broker outages fail closed without false acceptance.
   explicit `peer-message ack` commits `ade.v1.peer_receipt.<role_id>.<message_id>.handled`
   (`disposition`: `"handled"` or `"rejected"`, optional bounded `note`) under an atomic
   role-revision guard-batch. Unhandled peer messages survive handoff, block premature
-  voluntary/non-abandoning retirement (`UNPROCESSED_INBOX_BLOCKS_RETIRE`), and can be queried
+  voluntary/non-abandoning retirement (`UNPROCESSED_INBOX_BLOCKS_RETIRE`, guarded by a
+  pre-scan stream `lastSequence` fence on all non-abandoning retirements so a peer message
+  accepted during a drain cannot race past an empty-inbox observation), and can be queried
   metadata-only by senders via `peer-message status` (never echoing message body).
 - **Opt-in wake and delayed recovery (`CoordDaemon` + `bin/ade_coord_wake.py`):**
   `CoordDaemon` tails `ade.v1.peer_message.>` alongside `ade.v1.report.>` and `ade.v1.role.>`
