@@ -70,6 +70,8 @@ progress or completion report. `ade-update` links the CLI onto PATH, and
 
 Paseo fork rollouts use the [fleet plugin manifest and reconciler](docs/paseo-plugins.md) to verify plugin sources and enablement across the four hosts.
 
+[Generative UI](https://paseo.sh/plugins/anh-chu/genui) renders interactive charts, diagrams, tables and forms in Paseo chat. Use `/genui` in an existing conversation to give the agent the component reference, or `/genui-demo` to see an example. See [GenUI setup and verification](docs/paseo-plugins.md#generative-ui).
+
 [`ade-paseo-progress`](skills/ade-paseo-progress/SKILL.md) is linked by
 `skill-everywhere`. The plugin's **Install command** action owns the launcher
 on PATH (`~/.local/bin/paseo-progress` on Linux and macOS). It resolves the

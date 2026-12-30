@@ -24,6 +24,14 @@ Owned Git installs use explicit HTTPS remotes under `github.com/frdminc/`. Any `
 
 `ade-coord` uses the installed `coord/current` plugin directory when present. `go-to-session` installs from the operator-approved public frdminc repository on every host. The 2026-12-18 four-host audit found 14 plugins off everywhere. The manifest also excludes herdr-sleeper. An enabled plugin missing from the manifest blocks verification and requires an inventory decision.
 
+## Generative UI
+
+ADE tracks the [Generative UI plugin](https://paseo.sh/plugins/anh-chu/genui) as `genui` on mac, bigmac and vps-hub. It follows the Paseo registry. Dann manages its own installation. To install just this plugin on a host with plugins enabled, run `paseo plugin install --id genui -- plugins.paseo.sh/anh-chu/genui` there. Check that `paseo plugin ls genui` shows `running` and the registry source `anh-chu/genui`.
+
+New agents receive component instructions by default. In an existing chat, use `/genui` for the reference or `/genui-demo` to render a sample. The Gen-UI Gallery includes an interactive playground. If a client cannot display a card, provide the same information as text. Use the existing ADE decision and approval flows for operator choices.
+
+Under **Settings → Plugins → Generative UI**, the host controls automatic instructions, web lookups and additional folders. The plugin enables web lookups by default. ADE grants no extra folders and does not override saved preferences.
+
 ## Plugin settings
 
 Paseo keeps a plugin's saved settings in `<paseo home>/plugin-settings/<id>/<settings id>.json` (envelope `{"version": 1, "values": {...}}`) and reads them on every call, so a file write takes effect with no daemon restart.
