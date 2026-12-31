@@ -129,15 +129,25 @@ ID on the first line of `~/.local/state/djbclark-ade/supervisor/lead`. Manual in
 also use `ADE_SUPERVISOR_LEAD`. The supervisor follows a completed self-handoff, updates the
 lead file, and logs the redirect once on first resolution (deferring the `ADE_SUPERVISOR_LEAD`
 "still names" hint until a notice is actually delivered so quiet runs add no per-tick lines).
-If the configured UUID is unknown to Paseo, the scan sends findings to the
-registered watcher only when it verifies that watcher on the same daemon
-and the host has an admitted archive-safe system queue. Human-origin queue
-acceptance does not establish delivery through a later Stop. The scan
-rechecks the registration
-and status before queuing the notice.
-It keeps the configured UUID so normal lead succession can restore the
-primary route. If the watcher is unavailable, the scan sends one Hermes
-notice and retains pending findings for a later run.
+If the pointer is absent or the recipient is missing or archived, the scan
+tries the registered local watcher, then the explicit fleet registration in
+`~/.local/state/djbclark-ade/supervisor/fleet-watcher.json`. Store a private JSON
+object with `channel` set to `paseo`, `target` set to the current watcher UUID
+and `server_id` set to its registered daemon. The host name must be unique
+and admitted for system origins. The authenticated route must confirm that
+server, the live recipient and archive-safe system queue support. A transfer
+or unreadable ownership authority defers delivery. The scan repeats validation
+before sending, retains pending findings on failure and escalates through
+Hermes once per outage until a confirmed delivery. Watcher selection leaves the lead file intact.
+Manual and scheduled scans serialize on `.scan.lock` from pointer lookup
+through receipt handling. If the lock stays busy for 60 seconds, the tick
+exits without touching the queue.
+The private `notified.pending` file retains transient findings. Each tick
+sends at most one batch, reserving room for the header below 65,536 UTF-8 bytes.
+A single finding over 64,000 bytes is shortened with a truncation notice.
+Only an accepted batch leaves the queue. An uncertain send defers retry to
+the next tick so it cannot also trigger a second send on another route.
+
 `bin/ade-pi-stuck` reads both `available` and schema-1.8 `unavailable` pools (including named
 `opencode:go` and `clinepass:default` sub-accounts) and falls back to reading
 `~/.cache/aiuse/snapshots/latest.json` (overridable via `AIUSE_SNAPSHOT`) marked stale if

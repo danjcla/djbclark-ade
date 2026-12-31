@@ -229,16 +229,15 @@ def test_an_archived_lead_is_not_messaged_and_the_operator_is_pinged_once(tmp_pa
     assert not (state / "notified").exists()          # nothing was told, so the notice is still pending
 
 
-def test_a_paseo_outage_escalates_after_the_guard_fails_open(tmp_path: Path) -> None:
-    """The guard fails open when Paseo cannot answer (a documented choice, as in ade-progress): the send then fails
-    and the operator is pinged once, rather than the notice vanishing."""
+def test_a_paseo_outage_defers_unverified_delivery(tmp_path: Path) -> None:
+    """Unverifiable targets must never receive a supervisor alert."""
     bin_dir, home, state, sent = _harness(tmp_path, [_agent("a1")])
     _script(bin_dir / "paseo", "#!/bin/sh",
             'case "$1" in', '  send) echo "$*" >> ' + str(sent) + "; exit 2;;", "  *) exit 4;;", "esac")
     assert _run(bin_dir, home) == 0
-    assert len(_messages(sent)) == 1                                     # attempted, and it failed
+    assert not _messages(sent)
     assert len((tmp_path / "hermes.log").read_text().splitlines()) == 1
-    assert (state / ".lead-unreachable.send-failed").exists()
+    assert (state / ".lead-unreachable.refused").exists()
 
 
 def test_a_failed_escalation_is_retried_next_run(tmp_path: Path) -> None:
@@ -258,6 +257,10 @@ def test_a_replaced_lead_redirects_the_notice_to_its_successor(tmp_path: Path) -
     bin_dir, home, state, sent = _harness(tmp_path, [_agent("a1")])
     (bin_dir / "ade_send_guard.py").unlink()          # stands in for the guard's redirect decision
     _script(bin_dir / "ade_send_guard.py", "#!/usr/bin/env python3", "import json",
+            "import sys",
+            'if sys.argv[1] == "SUCCESSOR-ID":',
+            '    print(json.dumps({"action": "pass", "target": sys.argv[1], "reason": ""}))',
+            '    raise SystemExit(0)',
             'print(json.dumps({"action": "redirect", "target": "SUCCESSOR-ID", "reason": "replaced by a handoff"}))',
             "raise SystemExit(3)")
     (state / "lead").write_text(LEAD + NL)               # the lead comes from the file, so the redirect rewrites it
@@ -338,19 +341,21 @@ def test_only_a_delivery_clears_the_escalation_marker(tmp_path: Path) -> None:
     (bin_dir / "feed.json").write_text(json.dumps({"stuck": []}))        # nothing to send: no proof either
     _paseo(bin_dir, tmp_path, sent, rc=5)
     assert _run(bin_dir, home) == 0
-    assert (state / ".lead-unreachable.send-failed").exists()
+    assert "previously observed" in _messages(sent)[-1]
+    assert not (state / ".lead-unreachable.send-failed").exists()
+    assert not (state / "notified.pending").exists()
 
 
-def test_each_cause_gets_its_own_escalation(tmp_path: Path) -> None:
-    """One marker per cause: a bad lead during the same outage is still reported, not swallowed by the first."""
+def test_bad_and_missing_lead_share_an_escalation(tmp_path: Path) -> None:
+    """A change in cause does not start a new outage."""
     bin_dir, home, state, sent = _harness(tmp_path, [_agent("a1")])
     assert _run(bin_dir, home, lead=None) == 0                                 # no lead at all
     assert _run(bin_dir, home, lead="--nope") == 0                             # a lead that is not an id
     assert _run(bin_dir, home, lead="not an id") == 0
     pings = (tmp_path / "hermes.log").read_text().splitlines()
-    assert len(pings) == 2                                                     # one per distinct cause
+    assert len(pings) == 1
     assert (state / ".lead-unreachable.no-lead").exists()
-    assert (state / ".lead-unreachable.bad-lead").exists()
+    assert not (state / ".lead-unreachable.bad-lead").exists()
 
 
 def test_an_unreadable_stuck_list_alerts_instead_of_dying(tmp_path: Path) -> None:
@@ -380,6 +385,10 @@ def test_a_redirect_that_fails_is_retried_to_the_successor(tmp_path: Path) -> No
     bin_dir, home, state, sent = _harness(tmp_path, [_agent("a1")], paseo_rc=2)   # the send fails
     (bin_dir / "ade_send_guard.py").unlink()
     _script(bin_dir / "ade_send_guard.py", "#!/usr/bin/env python3", "import json",
+            "import sys",
+            'if sys.argv[1] == "SUCCESSOR-ID":',
+            '    print(json.dumps({"action": "pass", "target": sys.argv[1], "reason": ""}))',
+            '    raise SystemExit(0)',
             'print(json.dumps({"action": "redirect", "target": "SUCCESSOR-ID", "reason": "replaced"}))',
             "raise SystemExit(3)")
     assert _run(bin_dir, home) == 0
@@ -396,6 +405,10 @@ def test_an_env_lead_that_keeps_naming_a_replaced_lead_is_told_once(tmp_path: Pa
     bin_dir, home, state, sent = _harness(tmp_path, [_agent("a1")])
     (bin_dir / "ade_send_guard.py").unlink()
     _script(bin_dir / "ade_send_guard.py", "#!/usr/bin/env python3", "import json",
+            "import sys",
+            'if sys.argv[1] == "SUCCESSOR-ID":',
+            '    print(json.dumps({"action": "pass", "target": sys.argv[1], "reason": ""}))',
+            '    raise SystemExit(0)',
             'print(json.dumps({"action": "redirect", "target": "SUCCESSOR-ID", "reason": "replaced"}))',
             "raise SystemExit(3)")
     for _ in range(3):
@@ -413,6 +426,10 @@ def test_quiet_runs_do_not_repeat_redirect_or_still_names_lines(tmp_path: Path) 
     bin_dir, home, state, sent = _harness(tmp_path, [])
     (bin_dir / "ade_send_guard.py").unlink()
     _script(bin_dir / "ade_send_guard.py", "#!/usr/bin/env python3", "import json",
+            "import sys",
+            'if sys.argv[1] == "SUCCESSOR-ID":',
+            '    print(json.dumps({"action": "pass", "target": sys.argv[1], "reason": ""}))',
+            '    raise SystemExit(0)',
             'print(json.dumps({"action": "redirect", "target": "SUCCESSOR-ID", "reason": "replaced"}))',
             "raise SystemExit(3)")
     for _ in range(4):
@@ -438,6 +455,10 @@ def test_redirect_still_names_hint_waits_for_successful_delivery(tmp_path: Path)
     bin_dir, home, state, sent = _harness(tmp_path, [_agent("a1")], paseo_rc=2)
     (bin_dir / "ade_send_guard.py").unlink()
     _script(bin_dir / "ade_send_guard.py", "#!/usr/bin/env python3", "import json",
+            "import sys",
+            'if sys.argv[1] == "SUCCESSOR-ID":',
+            '    print(json.dumps({"action": "pass", "target": sys.argv[1], "reason": ""}))',
+            '    raise SystemExit(0)',
             'print(json.dumps({"action": "redirect", "target": "SUCCESSOR-ID", "reason": "replaced"}))',
             "raise SystemExit(3)")
     assert _run(bin_dir, home) == 0
@@ -452,16 +473,16 @@ def test_redirect_still_names_hint_waits_for_successful_delivery(tmp_path: Path)
     assert log.count("still names") == 1
 
 
-def test_a_refused_lead_and_a_failed_send_are_separate_causes(tmp_path: Path) -> None:
+def test_a_refused_lead_and_a_failed_send_share_an_outage(tmp_path: Path) -> None:
     bin_dir, home, state, sent = _harness(tmp_path, [_agent("a1")])
     _paseo(bin_dir, tmp_path, sent, archived=True)                  # the guard refuses
     assert _run(bin_dir, home) == 0
     _paseo(bin_dir, tmp_path, sent, rc=2)                           # now the send itself fails
     assert _run(bin_dir, home) == 0
     pings = (tmp_path / "hermes.log").read_text().splitlines()
-    assert len(pings) == 2                                          # one per cause, same outage
+    assert len(pings) == 1
     assert (state / ".lead-unreachable.refused").exists()
-    assert (state / ".lead-unreachable.send-failed").exists()
+    assert not (state / ".lead-unreachable.send-failed").exists()
 
 
 def _plan_lines(state: Path) -> list[str]:
@@ -739,3 +760,76 @@ def test_quiet_missing_lead_scan_retains_unread_account_observation(tmp_path):
     assert _run(bin_dir, home, lead=None) == 0
     assert not _messages(sent)
     assert json.loads((state / "unread-counts").read_text()) == {"openai": 1}
+
+
+def test_missing_pointer_falls_back_without_installing_a_new_lead(tmp_path):
+    bin_dir, home, state, sent, watcher = _unknown_lead_with_watcher(tmp_path)
+    (state / "lead").unlink()
+    assert _run(bin_dir, home, lead=None) == 0
+    assert watcher in _messages(sent)[0]
+    assert not (state / "lead").exists()
+
+
+def test_archived_lead_and_transfer_fence_are_distinct(tmp_path):
+    bin_dir, home, state, sent, watcher = _unknown_lead_with_watcher(tmp_path)
+    guard = bin_dir / "ade_send_guard.py"
+    for reason in ("lead transferring", f"{LEAD} is archived and no completed handoff replaced it: a send would un-archive"):
+        _script(guard, "#!/usr/bin/env python3", "import json, sys",
+                f"blocked = sys.argv[1] == {LEAD!r}",
+                f"reason = {reason!r} if blocked else ''",
+                'print(json.dumps({"action": "refuse" if blocked else "pass", "target": sys.argv[1], "reason": reason}))',
+                'raise SystemExit(4 if blocked else 0)')
+        assert _run(bin_dir, home) == 0
+        if reason == "lead transferring":
+            assert not _messages(sent)
+    assert len(_messages(sent)) == 1
+    assert watcher in _messages(sent)[0]
+    assert (state / "lead").read_text().strip() == LEAD
+
+
+def test_multibyte_outbox_drains_only_confirmed_batches(tmp_path):
+    bin_dir, home, state, sent = _harness(tmp_path, [])
+    state.mkdir(parents=True, exist_ok=True)
+    queue = state / "notified.pending"
+    queue.write_text(json.dumps({"large": "界" * 25000, "next": "later" * 500}))
+    assert _run(bin_dir, home) == 0
+    assert list(json.loads(queue.read_text())) == ["next"]
+    first = _messages(sent)[0]
+    assert len(first.encode()) < 65536 and "[truncated]" in first and "later" not in first
+    assert _run(bin_dir, home) == 0
+    assert not queue.exists()
+    assert "later" in _messages(sent)[1]
+    assert _run(bin_dir, home) == 0
+    assert len(_messages(sent)) == 2
+
+
+def test_receipt_serializes_with_second_scan(tmp_path):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    bin_dir, home, state, sent = _harness(tmp_path, [_agent("first")])
+    ready, release = tmp_path / "ready", tmp_path / "release"
+    (bin_dir / "paseo").rename(bin_dir / "paseo-stub")
+    _script(bin_dir / "paseo", "#!/bin/sh",
+            'if [ "$1" = send ]; then',
+            f'  if [ -e "{ready}" ]; then exit 2; fi',
+            f'  touch "{ready}"',
+            f'  while [ ! -e "{release}" ]; do sleep 0.05; done',
+            'fi', f'exec "{bin_dir}/paseo-stub" "$@"')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(_run, bin_dir, home)
+        try:
+            deadline = time.monotonic() + 20
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert ready.exists()
+            (bin_dir / "feed.json").write_text(json.dumps({"stuck": [_agent("second")]}))
+            second = pool.submit(_run, bin_dir, home)
+            time.sleep(0.25)
+            assert not second.done()
+            assert "second" not in (state / "notified.pending").read_text()
+        finally:
+            release.touch()
+        assert first.result() == second.result() == 0
+    assert "second" in (state / "notified.pending").read_text()
+    assert len(_messages(sent)) == 1
