@@ -210,9 +210,11 @@ bin/ade-sched install config/launchd/com.djbclark.ade-pin-sweep.plist --ade ~/sr
 ```
 
 The `com.djbclark.ade-net-resume` template runs a one-shot network and quota scan
-every minute with `--quota --apply` and preventive requests enabled. Installation enables sends. After merge, the lead must reinstall the updated template from the
-canonical checkout, replacing `LEAD_UUID` with the intended lead UUID. A source
-change alone does not update the installed job:
+every minute with `--quota --apply` and preventive requests enabled. New jobs
+use `--repo REPO` to resolve the current local, verified ADE project lead.
+Set `RESUME_REPO` to the intended repository and set
+`TRANSITION_REMAINING_PERCENT` to an approved measured margin. Installation
+enables sends.
 
 ```sh
 python3 - <<'PYTHON'
@@ -221,25 +223,33 @@ value = os.environ["TRANSITION_REMAINING_PERCENT"]
 threshold = float(value)
 if not math.isfinite(threshold) or not 0 < threshold <= 100:
     raise SystemExit("TRANSITION_REMAINING_PERCENT must be finite and in (0,100]")
-subprocess.run(["bin/ade-sched", "--set", "__LEAD__=LEAD_UUID", "--set",
+subprocess.run(["bin/ade-sched", "--set", "__OWNER_SELECTOR__=--repo", "--set",
+                "__OWNER__=" + os.environ["RESUME_REPO"], "--set",
                 "__STATE__=" + os.path.expanduser("~/.local/state/ade/net-resume"),
                 "--set", "__TRANSITION__=" + value, "install",
                 "config/launchd/com.djbclark.ade-net-resume.plist"], check=True)
 PYTHON
 ```
 
-A `--lead` that is later replaced by an acknowledged self-handoff needs no reinstall: the job follows the completed
-`ade-self-session` chain ([self-session.md](self-session.md) C0a), and since 2026-11-23 `ade-self-session finish`
-also automatically rewrites and reloads a legacy `~/Library/LaunchAgents/com.djbclark.ade-net-resume.plist` that
-pins `--lead <predecessor>` (leaving `--lead-file` plists and other chains untouched). Alternatively, `bin/ade-net-resume`
-accepts `--lead-file PATH` (mutually exclusive with `--lead`, e.g. `~/.local/state/djbclark-ade/supervisor/lead`,
-the same file the agent sweep supervisor uses), re-reading the file each tick and still following completed handoff
-chains with zero plist churn. A lead retired without a completed handoff (or lead-file update) logs one
-`skip-lead-retired` row and exits 0 on every run until the lead file is updated or the job is reinstalled with a live lead.
+If ownership cannot be verified locally, the job defers resumes and sends
+one Hermes alert per outage. When creation is allowed, an apply job can ask
+`ade-lead-of ensure` to recover a recorded local lead confirmed archived or gone, or to open the first lead when no owner or candidate
+exists and the repo record is absent. Ensure checks these conditions under
+the existing per-repo lock. A verified closed, unarchived owner remains the
+resume root. The job rechecks authority after ensure and
+defers sends until a later verified scan. An enrolled owner that ensure
+cannot replace, a fleet ownership fence, an unverified candidate, or a watcher
+registration defers recovery. A broken daemon, unreadable authority, or
+invalid runtime configuration returns exit 2 without a missing-owner alert.
 
-Set `TRANSITION_REMAINING_PERCENT` explicitly to an approved measured margin before this command.
-There is no default; missing or invalid input refuses installation. This command activates sends. See
-[net-resume.md](net-resume.md) for quota eligibility and ledger behavior.
+For a file-managed installation, set `__OWNER_SELECTOR__=--lead-file` and
+`__OWNER__` to the dedicated path `~/.local/state/ade/net-resume/lead` with
+the home directory expanded. The new template accepts repository names
+and that fixed file path. Maintain
+that file separately from supervisor alert routing. Existing explicit
+`--lead UUID` and `--lead-file PATH` calls continue to follow their recorded
+handoffs. See [net-resume.md](net-resume.md) for quota eligibility and ledger
+behavior.
 
 | option | meaning |
 | --- | --- |
