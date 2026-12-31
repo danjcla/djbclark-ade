@@ -39,10 +39,10 @@ Nickel `6.0+` renders `nickel_browser:modal` in Chromium WebEngine. Baseline eve
     <form method="POST" action="/submit">
       <input type="hidden" name="request_id" value="req_opaque_id">
       <input type="hidden" name="revision" value="1">
-      <label class="opt"><input type="radio" name="choice" value="1"> 1. Option A (Recommended)</label>
+      <label class="opt"><input type="radio" name="choice" value="1" required> 1. Option A (Recommended)</label>
       <label class="opt"><input type="radio" name="choice" value="2"> 2. Option B</label>
       <label class="opt"><input type="radio" name="choice" value="other"> 3. Other</label>
-      <input type="text" name="other" aria-label="Other answer" placeholder="Type your answer">
+      <input type="text" name="other" aria-label="Other answer" placeholder="Select Other, then type your answer">
       <p><button type="submit" class="btn">Submit</button></p>
     </form>
   </div>
@@ -53,6 +53,7 @@ Nickel `6.0+` renders `nickel_browser:modal` in Chromium WebEngine. Baseline eve
 **Design checklist:**
 - Pure `#000` on `#fff`, 2–3px solid borders, >=48px tap targets, pagination instead of scrollbars, and zero animations, shadows, or gradients that ghost on Kaleido 3 / e-ink.
 - Require explicit `POST` **Submit** (never auto-submit on tap or preselect a destructive default) and reject stale/duplicate `request_id`/`revision` tokens on the server.
+- Use the `other` text only when `choice` is `other`; reject a missing choice and an empty or whitespace-only Other answer on the server.
 - Optional `Nickelite` CSS injection (`nickel_browser:modal:<url> <css>`) hides extraneous browser chrome while preserving the modal close button (verify per firmware build before hiding controls).
 
 ## 3. Host Paseo Bridge (`djbclark-ade`)
