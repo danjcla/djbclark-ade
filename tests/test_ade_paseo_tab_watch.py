@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 import plistlib
+import stat
 import subprocess
 import sys
 import tomllib
@@ -33,6 +34,7 @@ class FakeWs:
         fresh_map=None,
         clock=None,
         queues=None,
+        queue_errors=None,
         promote_responses=None,
     ):
         self._agents = agents
@@ -42,6 +44,7 @@ class FakeWs:
         self._fresh_map = fresh_map or {}
         self._clock = clock
         self._queues = queues or {}
+        self._queue_errors = queue_errors or {}
         self._promote_responses = promote_responses or {}
         self.server_info = {"features": {"agentMessageQueue": True}}
         self.probed_timelines: list[str] = []
@@ -53,6 +56,9 @@ class FakeWs:
         rtype = msg.get("type")
         if rtype == "agent.queue.sync.request":
             aid = msg["args"]["agentId"]
+            err = self._queue_errors.get(aid)
+            if err is not None:
+                raise err
             q = self._queues.get(aid) or {"held": False, "readiness": None, "items": []}
             return {
                 "type": "agent.queue.sync.response",
@@ -68,6 +74,8 @@ class FakeWs:
             beh = msg["activeTurnBehavior"]
             self.promotions.append((aid, mid, beh))
             resp = self._promote_responses.get((aid, mid), {"promoted": True, "dispatchedIds": [mid], "reason": None, "error": None})
+            if isinstance(resp, Exception):
+                raise resp
             return {"type": "agent.queue.promote.response", **resp}, None
         raise AssertionError(f"unexpected rpc: {rtype}")
 
@@ -162,7 +170,8 @@ def test_healthy_multibox_skips_closed_and_never_calls_list_commands(tmp_path):
     assert all(not ws.list_commands_called for ws in sockets.values())
 
 
-def test_detects_all_five_failure_classes(tmp_path, capsys):
+def test_detects_all_five_failure_classes(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(W.sys, "platform", "linux")
     clock = [0.0]
     sockets = {
         "srv_hub": FakeWs(
@@ -220,7 +229,7 @@ def test_detects_all_five_failure_classes(tmp_path, capsys):
     assert ("vps-hub", "daemon_delivery_storm") in kinds
 
 
-def test_apply_respects_dann_self_permissions_and_cooldown(tmp_path, monkeypatch, capsys):
+def test_apply_respects_dann_self_permissions_unstick_and_cooldown(tmp_path, monkeypatch, capsys):
     unstick = tmp_path / "ade-unstick-ask"
     unstick.write_text("#!/bin/sh\nexit 0\n")
     unstick.chmod(0o755)
@@ -233,19 +242,23 @@ def test_apply_respects_dann_self_permissions_and_cooldown(tmp_path, monkeypatch
         if argv[0] == str(unstick):
             return 0, '{"ok": true}', ""
         if argv[:3] == ["paseo", "agent", "stop"]:
-            return 0, '{"stoppedCount": 1}', ""
+            return 0, '{"stoppedCount": 1, "agentIds": ["stuck-ok"]}', ""
         return 0, "", ""
 
     fresh = {
-        "stuck-ok": {"id": "stuck-ok", "status": "initializing", "pendingPermissions": []},
-        "dann-init": {"id": "dann-init", "status": "initializing", "pendingPermissions": []},
-        "self-id": {"id": "self-id", "status": "initializing", "pendingPermissions": []},
-        "perm-init": {"id": "perm-init", "status": "initializing", "pendingPermissions": [{"id": "p1"}]},
+        "stuck-ok": {"id": "stuck-ok", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "pendingPermissions": []},
+        "stuck-fresh": {"id": "stuck-fresh", "status": "initializing", "updatedAt": "2026-12-31T21:59:30Z", "pendingPermissions": []},
+        "dann-init": {"id": "dann-init", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "pendingPermissions": []},
+        "self-id": {"id": "self-id", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "pendingPermissions": []},
+        "perm-init": {"id": "perm-init", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "pendingPermissions": [{"id": "p1"}]},
     }
     sockets = {
         "srv_hub": FakeWs(
             [
+                {"id": "agy-ok", "status": "running", "provider": "antigravity/gemini-4-neon", "cwd": "/home/djbclark/src/paseo"},
+                {"id": "agy-dann", "status": "running", "provider": "antigravity/gemini-4-neon", "cwd": "/home/djbclark/src/techno-euphora"},
                 {"id": "stuck-ok", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "cwd": "/home/djbclark/src/paseo"},
+                {"id": "stuck-fresh", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "cwd": "/home/djbclark/src/paseo"},
                 {"id": "dann-init", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "cwd": "/home/djbclark/src/techno-euphora"},
                 {"id": "self-id", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "cwd": "/home/djbclark/src/paseo"},
                 {"id": "perm-init", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "cwd": "/home/djbclark/src/paseo", "pendingPermissions": [{"id": "p1"}]},
@@ -265,12 +278,21 @@ def test_apply_respects_dann_self_permissions_and_cooldown(tmp_path, monkeypatch
             sockets,
         )
 
+    # After stop, stuck-ok transitions to idle so post-stop recovery is verified honestly.
+    orig_stop = fake_run
+
+    def stateful_run(argv, timeout):
+        res = orig_stop(argv, timeout)
+        if argv[:4] == ["paseo", "agent", "stop", "stuck-ok"]:
+            fresh["stuck-ok"] = {"id": "stuck-ok", "status": "idle", "pendingPermissions": []}
+        return res
+
     state_file = tmp_path / "state.json"
     now_ts = 1798754400.0
     rc = W.main(
         ["--apply", "--no-daemon-logs", "--json", "--paseo", "paseo", "--unstick-bin", str(unstick), "--state-file", str(state_file)],
         fleet_factory=make_fleet,
-        run=fake_run,
+        run=stateful_run,
         sleep=lambda _s: None,
         now=lambda: now_ts,
     )
@@ -278,15 +300,19 @@ def test_apply_respects_dann_self_permissions_and_cooldown(tmp_path, monkeypatch
     out = json.loads(capsys.readouterr().out)
     rem = {f["agent_id"]: f["remediation"] for f in out["findings"] if f["kind"] == "tab_stuck_initializing"}
     assert rem["stuck-ok"] == "recovered_in_place"
+    assert rem["stuck-fresh"] == "skipped-fresh-updated"
     assert rem["dann-init"] == "skipped-dann-self-sufficient"
     assert rem["dann-host-init"] == "skipped-dann-self-sufficient"
     assert rem["self-id"] == "skipped-self"
     assert rem["perm-init"] == "skipped-pending-permissions"
-    assert [str(unstick), "--apply", "--json"] in calls
+    # ade-unstick-ask MUST be called with --only-agent for non-Dann local Antigravity only.
+    assert [str(unstick), "--apply", "--only-agent", "agy-ok", "--json"] in calls
+    assert not any("agy-dann" in c for c in calls)
     assert ["paseo", "agent", "stop", "stuck-ok", "--json"] in calls
 
     # Second run inside cooldown skips stopping stuck-ok again.
     calls.clear()
+    fresh["stuck-ok"] = {"id": "stuck-ok", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "pendingPermissions": []}
     rc2 = W.main(
         ["--apply", "--no-daemon-logs", "--json", "--paseo", "paseo", "--unstick-bin", str(unstick), "--state-file", str(state_file)],
         fleet_factory=make_fleet,
@@ -301,12 +327,57 @@ def test_apply_respects_dann_self_permissions_and_cooldown(tmp_path, monkeypatch
     assert not any(c[:3] == ["paseo", "agent", "stop"] for c in calls)
 
 
-def test_notify_dedups_and_dry_run_is_side_effect_free(tmp_path, capsys):
+def test_stop_unconfirmed_closed_reprobe_and_still_initializing(tmp_path, capsys):
+    now_ts = 1798754400.0
+    ws_local = FakeWs(
+        [{"id": "s-zero", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "cwd": "/home/djbclark/src/paseo"}],
+        fresh_map={"s-zero": {"id": "s-zero", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "pendingPermissions": []}},
+    )
+    ws_remote = FakeWs(
+        [
+            {"id": "r-closed", "status": "error", "cwd": "/Users/djbclark/src/paseo"},
+            {"id": "r-init", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "cwd": "/Users/djbclark/src/paseo"},
+        ],
+        fresh_map={
+            "r-closed": {"id": "r-closed", "status": "closed", "pendingPermissions": []},
+            "r-init": {"id": "r-init", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "pendingPermissions": []},
+        },
+    )
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub", "srv_mac": "mac"}, {"srv_mac": {"status": "online"}}, {"srv_hub": ws_local, "srv_mac": ws_remote})
+
+    def fake_run(argv, _timeout):
+        if argv[:3] == ["paseo", "agent", "stop"]:
+            return 0, '{"stoppedCount": 0, "agentIds": []}', ""
+        return 0, "", ""
+
+    state_file = tmp_path / "state.json"
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--paseo", "paseo", "--unstick-bin", "", "--state-file", str(state_file)],
+        fleet_factory=lambda: fleet,
+        run=fake_run,
+        sleep=lambda _s: None,
+        now=lambda: now_ts,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    rem = {f["agent_id"]: f["remediation"] for f in out["findings"] if f.get("agent_id")}
+    assert rem["s-zero"] == "stop-failed:unconfirmed"
+    assert rem["r-closed"] == "skipped-closed"
+    assert rem["r-init"] == "needs_assisted_handoff"
+    # Cooldown must NOT be stamped for failed stop.
+    saved = json.loads(state_file.read_text())
+    assert "vps-hub|s-zero|tab_stuck_initializing" not in saved["remediated"]
+    # Closed fresh snapshot must NOT be timeline-probed again during remediation.
+    assert ws_remote.probed_timelines.count("r-closed") == 1
+
+
+def test_notify_dedups_retries_partial_channel_and_daemon_unreachable(tmp_path, capsys):
     calls: list[list[str]] = []
+    fail_hermes = [True]
 
     def fake_run(argv, _timeout):
         calls.append(argv)
-        return 0, "", ""
+        return (1, "", "down") if fail_hermes[0] else (0, "", "")
 
     def make_fleet():
         ws = FakeWs([{"id": "bad", "status": "error", "cwd": "/home/djbclark/src/paseo"}])
@@ -327,7 +398,7 @@ def test_notify_dedups_and_dry_run_is_side_effect_free(tmp_path, capsys):
     assert calls == []
     assert not state_file.exists()
 
-    # Live run notifies watcher and hermes-ping once.
+    # Live run 1: watcher succeeds, hermes fails.
     f1 = make_fleet()
     rc1 = W.main(
         ["--notify", "--no-daemon-logs", "--json", "--hermes-ping", "hp", "--state-file", str(state_file)],
@@ -338,13 +409,11 @@ def test_notify_dedups_and_dry_run_is_side_effect_free(tmp_path, capsys):
     )
     assert rc1 == 1
     assert len(f1.root.sent_notices) == 1
-    assert f1.root.sent_notices[0][0] == "watch-1"
-    assert f1.root.sent_notices[0][2] == "ade:paseo-tab-watch"
-    assert len(calls) == 1 and calls[0][0] == "hp"
-    assert state_file.exists()
+    assert len(calls) == 1
     capsys.readouterr()
 
-    # Immediate rerun suppresses duplicate notifications.
+    # Live run 2 inside cooldown: retries ONLY hermes, does NOT duplicate watcher notice.
+    fail_hermes[0] = False
     f2 = make_fleet()
     calls.clear()
     rc2 = W.main(
@@ -356,14 +425,62 @@ def test_notify_dedups_and_dry_run_is_side_effect_free(tmp_path, capsys):
     )
     assert rc2 == 1
     assert f2.root.sent_notices == []
+    assert len(calls) == 1 and calls[0][0] == "hp"
+
+    # Live run 3 inside cooldown: both channels satisfied -> silent.
+    f3 = make_fleet()
+    calls.clear()
+    rc3 = W.main(
+        ["--notify", "--no-daemon-logs", "--json", "--hermes-ping", "hp", "--state-file", str(state_file)],
+        fleet_factory=lambda: f3,
+        run=fake_run,
+        now=lambda: 1200.0,
+        watcher_lookup=lambda _ws: "watch-1",
+    )
+    assert rc3 == 1
+    assert f3.root.sent_notices == []
     assert calls == []
+
+    # Local daemon unreachable with --notify sends out-of-band hermes-ping and exits 2.
+    def broken_fleet():
+        raise DaemonError("connection refused")
+
+    calls.clear()
+    rc4 = W.main(
+        ["--notify", "--no-daemon-logs", "--hermes-ping", "hp", "--state-file", str(state_file)],
+        fleet_factory=broken_fleet,
+        run=fake_run,
+        now=lambda: 1300.0,
+    )
+    assert rc4 == 2
+    assert len(calls) == 1 and "local Paseo daemon unreachable" in calls[0][1]
+
+
+def test_save_state_prunes_and_preserves_existing_parent_mode(tmp_path):
+    custom_dir = tmp_path / "existing-dir"
+    custom_dir.mkdir(mode=0o755)
+    state_file = custom_dir / "state.json"
+    state = {
+        "notified": {
+            "old": {"ts": 100.0, "severity": "alert", "watcher": True, "hermes": True},
+            "new": {"ts": 10000000.0, "severity": "alert", "watcher": True, "hermes": True},
+        },
+        "remediated": {"old-r": 100.0, "new-r": 10000000.0},
+        "promoted": {"old-p": 100.0, "new-p": 10000000.0},
+    }
+    W._save_state(state_file, state, ts_now=10000000.0)
+    assert stat.S_IMODE(custom_dir.stat().st_mode) == 0o755
+    saved = json.loads(state_file.read_text())
+    assert list(saved["notified"].keys()) == ["new"]
+    assert list(saved["remediated"].keys()) == ["new-r"]
+    assert list(saved["promoted"].keys()) == ["new-p"]
 
 
 def test_import_failure_exits_2(tmp_path):
     copy = tmp_path / SCRIPT.name
     copy.write_bytes(SCRIPT.read_bytes())
     copy.chmod(0o755)
-    proc = subprocess.run([sys.executable, "-I", str(copy)], capture_output=True, text=True, timeout=10)
+    proc = subprocess.run([sys.executable, "-I", str(copy)], capture_output=True, text=True, timeout=10, check=False)
     assert proc.returncode == 2
     assert "runtime error" in proc.stderr
 
@@ -394,12 +511,13 @@ def test_plist_catalog_and_render_launchd_and_systemd(tmp_path):
     assert LABEL in rendered_launchd
 
 
-def test_queue_drain_running_steerable_and_idle_held_stay_quiet(tmp_path, capsys):
+def test_queue_drain_batch_prefix_idle_held_and_sync_errors(tmp_path, capsys):
     now_ts = 1798754400.0  # 2026-12-31T22:00:00Z
     agents = [
         {"id": "mac-run", "status": "running", "cwd": "/Users/djbclark/src/paseo"},
         {"id": "mac-idle", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
         {"id": "mac-user", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
+        {"id": "mac-qerr", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
     ]
     queues = {
         "mac-run": {
@@ -413,13 +531,29 @@ def test_queue_drain_running_steerable_and_idle_held_stay_quiet(tmp_path, capsys
             },
             "items": [
                 {
-                    "id": "msg-run-old",
+                    "id": "msg-run-1",
                     "seq": 10,
-                    "enqueuedAt": "2026-12-31T21:55:00Z",  # 300s >= 180s
+                    "enqueuedAt": "2026-12-31T21:54:00Z",  # 360s
                     "sender": {"kind": "agent_message", "agentId": "peer-1"},
                     "held": False,
                     "state": "queued",
-                }
+                },
+                {
+                    "id": "msg-run-2",
+                    "seq": 11,
+                    "enqueuedAt": "2026-12-31T21:55:00Z",  # 300s -> contiguous batch target!
+                    "sender": {"kind": "agent_message", "agentId": "peer-2"},
+                    "held": False,
+                    "state": "queued",
+                },
+                {
+                    "id": "msg-user-after",
+                    "seq": 12,
+                    "enqueuedAt": "2026-12-31T21:55:10Z",
+                    "sender": {"kind": "user"},
+                    "held": False,
+                    "state": "queued",
+                },
             ],
         },
         "mac-idle": {
@@ -463,7 +597,7 @@ def test_queue_drain_running_steerable_and_idle_held_stay_quiet(tmp_path, capsys
             ],
         },
     }
-    ws = FakeWs(agents, queues=queues)
+    ws = FakeWs(agents, queues=queues, queue_errors={"mac-qerr": DaemonError("sync boom")})
     fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
     calls: list[list[str]] = []
 
@@ -481,15 +615,17 @@ def test_queue_drain_running_steerable_and_idle_held_stay_quiet(tmp_path, capsys
     )
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
+    # Contiguous eligible batch promotes msg-run-2 (stopping before msg-user-after).
     assert sorted(ws.promotions) == [
         ("mac-idle", "msg-idle-held", "steer"),
-        ("mac-run", "msg-run-old", "steer"),
+        ("mac-run", "msg-run-2", "steer"),
     ]
-    assert all(f["remediation"] == "promoted_in_place" for f in out["findings"])
-    assert calls == []
-    assert ws.sent_notices == []
+    q_err = next(f for f in out["findings"] if f["kind"] == "queue_sync_failed")
+    assert q_err["extra"]["failed_count"] == 1
+    # Only queue_sync_failed notifies (clean drains stay silent).
+    assert len(calls) == 1 and "queue_sync_failed" in calls[0][1]
 
-    # Second run inside promote cooldown skips re-promoting the same message ID.
+    # Second run inside promote cooldown skips re-promoting msg-run-2 / msg-idle-held.
     ws.promotions.clear()
     rc2 = W.main(
         ["--apply", "--notify", "--no-daemon-logs", "--json", "--unstick-bin", "", "--hermes-ping", "hp", "--state-file", str(state_file)],
@@ -502,10 +638,10 @@ def test_queue_drain_running_steerable_and_idle_held_stay_quiet(tmp_path, capsys
     assert ws.promotions == []
 
 
-def test_queue_blockers_self_and_failed_promote_notify_user(tmp_path, monkeypatch, capsys):
+def test_queue_blockers_self_and_failed_promote_set_cooldown_and_notify(tmp_path, monkeypatch, capsys):
     now_ts = 1798754400.0
     monkeypatch.setenv("PASEO_AGENT_ID", "self-agent")
-    old_ts = "2026-12-31T21:50:00Z"  # 600s >= 180s
+    old_ts = "2026-12-31T21:50:00Z"
     base_ready = {
         "isRunning": True,
         "isCompacting": False,
@@ -524,8 +660,9 @@ def test_queue_blockers_self_and_failed_promote_notify_user(tmp_path, monkeypatc
         {"id": "a-human-ahead", "status": "running", "cwd": "/home/djbclark/src/paseo"},
         {"id": "a-switch", "status": "running", "cwd": "/home/djbclark/src/paseo"},
         {"id": "a-dann", "status": "running", "cwd": "/home/djbclark/src/techno-euphora"},
-        {"id": "a-fail", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-exc", "status": "running", "cwd": "/home/djbclark/src/paseo"},
     ]
+
     def item(mid, seq=5, kind="agent_message", **extra):
         return {"id": mid, "seq": seq, "enqueuedAt": old_ts, "sender": {"kind": kind}, "held": False, "state": "queued", **extra}
 
@@ -540,12 +677,12 @@ def test_queue_blockers_self_and_failed_promote_notify_user(tmp_path, monkeypatc
         "a-human-ahead": {"readiness": base_ready, "items": [item("m-u", seq=1, kind="user"), item("m-a", seq=2)]},
         "a-switch": {"readiness": base_ready, "items": [item("m-sw", seq=2, providerSwitch={"provider": "claude"})]},
         "a-dann": {"readiness": base_ready, "items": [item("m-dann")]},
-        "a-fail": {"readiness": base_ready, "items": [item("m-fail")]},
+        "a-exc": {"readiness": base_ready, "items": [item("m-exc")]},
     }
     ws = FakeWs(
         agents,
         queues=queues,
-        promote_responses={("a-fail", "m-fail"): {"promoted": False, "reason": None, "error": "boom"}},
+        promote_responses={("a-exc", "m-exc"): DaemonError("rpc timeout")},
     )
     fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
     calls: list[list[str]] = []
@@ -554,8 +691,9 @@ def test_queue_blockers_self_and_failed_promote_notify_user(tmp_path, monkeypatc
         calls.append(argv)
         return 0, "", ""
 
+    state_file = tmp_path / "state.json"
     rc = W.main(
-        ["--apply", "--notify", "--no-daemon-logs", "--json", "--unstick-bin", "", "--hermes-ping", "hp", "--state-file", str(tmp_path / "state.json")],
+        ["--apply", "--notify", "--no-daemon-logs", "--json", "--unstick-bin", "", "--hermes-ping", "hp", "--state-file", str(state_file)],
         fleet_factory=lambda: fleet,
         run=fake_run,
         now=lambda: now_ts,
@@ -563,7 +701,7 @@ def test_queue_blockers_self_and_failed_promote_notify_user(tmp_path, monkeypatc
     )
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
-    assert ws.promotions == [("a-fail", "m-fail", "steer")]
+    assert ws.promotions == [("a-exc", "m-exc", "steer")]
     blockers = {f["agent_id"]: f["extra"].get("blocker") for f in out["findings"] if f["kind"] == "queue_cross_agent_blocked"}
     assert "self-agent" not in {f["agent_id"] for f in out["findings"]}
     assert blockers == {
@@ -577,8 +715,11 @@ def test_queue_blockers_self_and_failed_promote_notify_user(tmp_path, monkeypatc
         "a-switch": "provider_or_mode_switch",
         "a-dann": "dann_self_sufficient",
     }
-    fail_f = next(f for f in out["findings"] if f["agent_id"] == "a-fail")
+    fail_f = next(f for f in out["findings"] if f["agent_id"] == "a-exc")
     assert fail_f["severity"] == "alert"
-    assert fail_f["remediation"] == "promote_failed:boom"
+    assert fail_f["remediation"] == "promote_failed:rpc timeout"
     assert len(calls) == 1 and calls[0][0] == "hp"
     assert len(ws.sent_notices) == 1
+    # Promotion RPC exception MUST still stamp promoted cooldown so next sweep doesn't tight-loop.
+    saved = json.loads(state_file.read_text())
+    assert "vps-hub|a-exc|m-exc" in saved["promoted"]
