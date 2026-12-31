@@ -779,6 +779,8 @@ def policy_public() -> dict[str, Any]:
         "services": [svc_row(s) for s in SERVICES],
         "opencode_go": json.loads((Path(__file__).resolve().parents[1] / "config/go-model-policy.json").read_text()),
         "lead": dict(POLICY["lead"]) if POLICY.get("lead") else None,
+        "pools_per_kind": {k: sorted(v) for k, v in kind_pool_counts().items()},
+        "kinds_below_min_pools": kinds_below_min_pools(),
         # Roles → concrete ids (config/model-tiers.toml); promote shifts these without a code change.
         "model_tiers": _model_tiers.public_dict(MODEL_TIERS),
     }
@@ -7218,10 +7220,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.md:
             sys.stdout.write(policy_markdown())
         else:
-            data = policy_public()
-            data["pools_per_kind"] = {k: sorted(v) for k, v in kind_pool_counts().items()}
-            data["kinds_below_min_pools"] = short
-            print(json.dumps(data, indent=2))
+            print(json.dumps(policy_public(), indent=2))
         if short:
             # Flag only: `policy` keeps exit 0 because tests and tools read it on fixture policies.
             print(f"policy: kind(s) with fewer than {MIN_POOLS_PER_KIND} separate quota pools: {', '.join(short)}",
