@@ -5,6 +5,12 @@ internal reviewers, request unattended permissions. Only an explicit operator
 restriction or external-security-critical work stays restricted. No trust
 classifier is added here. `defaultMode` and display labels never prove YOLO.
 
+On resume, an enabled Antigravity catalog in the error state gets one
+workspace-scoped refresh when the host supports it. The hook waits up to
+three seconds for acknowledgement and requires a fresh, unique, ready row
+and the usual saved-mode checks. A successful provider diagnostic alone
+does not authorize a resume. A missing workspace never triggers global refresh.
+
 The awaited `agent.create.before` hook reads the exact native provider catalog.
 Claude `bypassPermissions`, Codex/Antigravity `full-access`, and native Copilot
 `allow-all` require membership in that catalog. The latter adds no router row and
