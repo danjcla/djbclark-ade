@@ -57,6 +57,9 @@ sys.dont_write_bytecode = True
 # Model id prefix -> (base input $/MTok, cache-read multiplier)
 # Source: platform.claude.com/docs/en/about-claude/pricing (snapshot 2026-10-18, matching bin/claude-cost-mix)
 PRICES = {
+    # Anthropic standard input and cache reads, verified 2026-12-31.
+    "claude-opus-5-6": (4.0, 0.05),
+    "claude-sonnet-5-6": (2.0, 0.05),
     "claude-opus-5-5": (4.0, 0.05),
     "claude-sonnet-5-5": (2.0, 0.05),
     "claude-fable-5-2": (8.0, 0.025),  # pricing page, verified 2026-11-13

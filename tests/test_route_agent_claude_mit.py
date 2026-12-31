@@ -118,8 +118,8 @@ def test_unknown_active_login_does_not_let_named_quota_fund_default(monkeypatch,
 
 
 @pytest.mark.parametrize(("kind", "model"), [
-    ("code", "claude-sonnet-5-5"),
-    ("judgment", "claude-opus-5-5"),
+    ("code", "claude-sonnet-5-6"),
+    ("judgment", "claude-opus-5-6"),
     ("bulk", "claude-haiku-5-5"),
 ])
 def test_explicit_mit_selects_verified_exact_model(quota, kind, model):

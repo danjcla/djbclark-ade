@@ -1873,7 +1873,7 @@ class TestOmpCreditsTier(RestorableTransportPolicyCase):
         drained = self.quota(claude={"remaining": 0.0})
         c = r.route("judgment", quota=drained)
         self.assertEqual(c.service.name, "anthropic")
-        self.assertEqual(c.model, "anthropic/claude-opus-5-5 --effort high")
+        self.assertEqual(c.model, "anthropic/claude-opus-5-6 --effort high")
         self.assertNotIn("anthropic", {s.name for s in r.SERVICES if s.eligible("frontier", any_headroom=True)})
         self.assertEqual(r.route("judgment", quota=self.quota(anthropic={"remaining": 0.0, "age_s": 0}), role="keeper").service.name, "claude")
 
@@ -1898,7 +1898,7 @@ class TestOmpCreditsTier(RestorableTransportPolicyCase):
         q = self.quota(**{k: v for k, v in q.items()})
         c = r.route("code", quota=q)
         self.assertEqual(c.service.name, "anthropic")
-        self.assertEqual(c.model, "anthropic/claude-sonnet-5-5 --effort high")
+        self.assertEqual(c.model, "anthropic/claude-sonnet-5-6 --effort high")
 
     def test_unspent_grant_far_ahead_of_an_even_spend_earns_the_burn_bonus(self):
         # 16 days of 30 left means an even spend leaves 53.3%; 99.7% is about 46 points ahead.

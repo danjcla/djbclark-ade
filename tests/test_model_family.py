@@ -202,6 +202,19 @@ class TestRouteAgentResolution:
         catalog({"codex": ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.1-sol"]})
         assert r.suggest_model(svc("codex"), "frontier", {}).startswith("gpt-6.2-astra ")
 
+    def test_native_claude_stale_picker_and_future_versions(self, catalog):
+        catalog({"claude": ["claude-opus-5-5"]})
+        stale = r.resolve_family("claude", "claude-opus-*")
+        assert (stale.model, stale.newest) == ("opus", "claude-opus-5-5")
+        catalog({"claude": ["claude-opus-5-6", "claude-opus-5-10", "claude-opus-6-preview"]})
+        assert r.resolve_family("claude", "claude-opus-*").model == "claude-opus-5-10"
+
+    def test_native_claude_hold_wins_over_alias(self, catalog, monkeypatch):
+        catalog({"claude": ["claude-opus-5-5"]})
+        hold = mf.Hold("claude-opus-5-5", date(2999, 1, 1), "compatibility")
+        monkeypatch.setattr(r, "model_holds", lambda: {"claude-opus-*": hold})
+        assert r.resolve_family("claude", "claude-opus-*").source == "hold"
+
     def test_literal_ids_pass_through(self, catalog):
         catalog({"codex": CODEX})
         assert r.resolve_spec("claude", "opus --effort high") == ("opus --effort high", None)
@@ -209,7 +222,7 @@ class TestRouteAgentResolution:
     def test_claude_and_pi_each_use_their_own_catalog(self, catalog):
         catalog({"claude": ["claude-sonnet-5-5"], "claude-mit": ["claude-sonnet-5"],
                  "pi": ["anthropic/claude-sonnet-5-6", "zai/glm-5.4", "zai/glm-5.3-flash"]})
-        assert r.suggest_model(svc("claude"), "code", {}) == "claude-sonnet-5-5 --effort high"
+        assert r.suggest_model(svc("claude"), "code", {}) == "sonnet --effort high"
         assert r.suggest_model(svc("claude-mit"), "code", {}) == "claude-sonnet-5 --effort high"
         assert r.suggest_model(svc("anthropic"), "code", {}) == "anthropic/claude-sonnet-5-6 --effort high"
         assert r.suggest_model(svc("zai"), "bulk", {}) == "zai/glm-5.3-flash --effort high"
@@ -221,7 +234,7 @@ class TestRouteAgentResolution:
         saved = r.resolve_family("claude-mit", "claude-opus-*")
         assert (saved.source, saved.model) == ("state", "claude-opus-5-5")
         fallback = r.resolve_family("claude-mit", "claude-sonnet-*")
-        assert (fallback.source, fallback.model) == ("fallback", "claude-sonnet-5-5")
+        assert (fallback.source, fallback.model) == ("fallback", "claude-sonnet-5-6")
         assert mf.last_id("claude-mit", "claude-sonnet-*") is None
         catalog({"claude-mit": []})
         assert r.resolve_family("claude-mit", "claude-sonnet-*").source == "unresolved"

@@ -284,3 +284,9 @@ def test_text_report_output(tmp_path, capsys):
     assert "A. Cache TTL What-If" in captured
     assert "B. Compaction Threshold What-If" in captured
     assert "C. Fresh Handoff vs Compaction What-If" in captured
+
+
+def test_claude_56_standard_rates():
+    mod = load_module()
+    assert mod.price("claude-opus-5-6") == (4e-6, 0.05)
+    assert mod.price("claude-sonnet-5-6") == (2e-6, 0.05)

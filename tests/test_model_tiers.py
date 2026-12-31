@@ -69,7 +69,7 @@ def test_missing_file_falls_back_to_defaults(tmp_path, monkeypatch):
     mt.clear_cache()
     tiers = mt.load(missing, use_cache=False)
     assert tiers.source == "code" and tiers.error
-    assert tiers.role_id("claude", "judgment") == "claude-opus-5-5"
+    assert tiers.role_id("claude", "judgment") == "claude-opus-5-6"
 
 
 def test_classify_aliases_prefixes_and_former():
@@ -194,7 +194,8 @@ def test_promote_rejects_family_mismatch(tmp_path):
 
 def test_cli_show_validate_promote_dry_run(tmp_path):
     path = tmp_path / "model-tiers.toml"
-    path.write_text((LEGACY_CONFIG / "model-tiers.toml").read_text())
+    path.write_text(mt.dump_toml(mt.load(REPO / "config/ade.toml").data))
+    original = path.read_bytes()
     env = {**os.environ, "MODEL_TIERS_TOML": str(path)}
 
     r = subprocess.run(
@@ -223,7 +224,7 @@ def test_cli_show_validate_promote_dry_run(tmp_path):
     out = json.loads(r.stdout)
     assert out["dry_run"] is True and out["changed"] is True
     assert out["after_roles"]["frontier"] == "claude-fable-6"
-    assert path.read_text().startswith("# Model tiers")
+    assert path.read_bytes() == original
 
 
 def test_route_agent_reads_tiers():

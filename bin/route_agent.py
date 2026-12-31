@@ -2411,6 +2411,17 @@ def resolve_family(provider: str, family: str, *, effort: str | None = None) -> 
                               thinking_options=thinking, last_thinking=last_think, fallback=fallback)
         if res.newest:
             _family.record(provider, family, res.newest, thinking=res.newest_thinking)
+        # Fork 13/15 filters unknown Claude releases. Native Claude Code
+        # can resolve its configured aliases even when the picker lags.
+        role = {"claude-opus-*": "judgment", "claude-sonnet-*": "everyday"}.get(family)
+        if (provider == "claude" and role and fallback == family.split("-")[1]
+                and res.source in ("catalog", "state")):
+            baseline = MODEL_TIERS.role_id("claude", role)
+            versions = dict((mid, key_) for key_, mid in _family.matches(family, [baseline, res.model]))
+            if (baseline in versions and res.model in versions
+                    and versions[res.model] < versions[baseline]):
+                res = replace(res, model=fallback, source="fallback",
+                              note=f"{res.model} predates {baseline}, using native Claude alias {fallback}")
         MODEL_RESOLUTIONS[key] = res
     base = MODEL_RESOLUTIONS[key]
     if effort:
