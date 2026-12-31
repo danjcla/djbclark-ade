@@ -108,6 +108,146 @@ def test_secrets_only_check_machine_exit_codes(monkeypatch):
     assert sum("--machine" in argv for argv, _ in commands) == 2
 
 
+def test_run_distinguishes_timeout_from_oserror(monkeypatch):
+    def raise_timeout(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(doctor.subprocess, "run", raise_timeout)
+    assert doctor.run(["probe"]).returncode == doctor.TIMEOUT_RC == 124
+
+    def raise_oserror(argv, **kwargs):
+        raise OSError("missing")
+
+    monkeypatch.setattr(doctor.subprocess, "run", raise_oserror)
+    assert doctor.run(["probe"]).returncode == 125
+
+
+@pytest.mark.parametrize("target", ["version", "machine", "presence"])
+def test_secrets_transient_timeout_recovers_on_retry(monkeypatch, target):
+    calls = []
+    seen_target = False
+
+    def fake_run(argv, **kwargs):
+        nonlocal seen_target
+        calls.append((argv, kwargs))
+        is_target = (
+            (target == "version" and argv[1] == "--version")
+            or (target == "machine" and "ADE_NATS_URL" in argv and "--machine" in argv)
+            or (target == "presence" and "ADE_NATS_URL" in argv and "--machine" not in argv)
+        )
+        if is_target and not seen_target:
+            seen_target = True
+            return subprocess.CompletedProcess(argv, doctor.TIMEOUT_RC, "")
+        if argv[1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "sudo-secretspec 0.21.1-sudo.17")
+        return subprocess.CompletedProcess(argv, 0, "")
+
+    monkeypatch.setattr(doctor, "credential_boundary", lambda _: "/pinned")
+    monkeypatch.setattr(doctor, "latest_release", lambda: doctor.version("v0.21.1-sudo.17"))
+    monkeypatch.setattr(doctor, "run", fake_run)
+    found = []
+    doctor.check_secrets(lambda *args: found.append(args), {"secretspec_pool": "fleet"})
+    assert found == []
+    assert len(calls) == 6
+    retried = [
+        (argv, kwargs) for argv, kwargs in calls
+        if kwargs.get("timeout") == doctor.SECRETSPEC_RETRY_TIMEOUT_S
+    ]
+    assert len(retried) == 1
+    retry_argv, retry_kwargs = retried[0]
+    if target == "version":
+        assert retry_argv == ["/pinned", "--version"]
+        assert retry_kwargs["discard"] is False
+    else:
+        assert retry_kwargs["discard"] is True
+        assert retry_kwargs["cwd"] == "/"
+        assert retry_kwargs["env"] == {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin"}
+        assert ("--machine" in retry_argv) == (target == "machine")
+
+
+def test_secrets_persistent_key_timeout_reports_timeout_only(monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "sudo-secretspec 0.21.1-sudo.17")
+        if "ADE_NATS_URL" in argv and "--machine" in argv:
+            return subprocess.CompletedProcess(argv, doctor.TIMEOUT_RC, "")
+        return subprocess.CompletedProcess(argv, 0, "")
+
+    monkeypatch.setattr(doctor, "credential_boundary", lambda _: "/pinned")
+    monkeypatch.setattr(doctor, "latest_release", lambda: doctor.version("v0.21.1-sudo.17"))
+    monkeypatch.setattr(doctor, "run", fake_run)
+    found = []
+    doctor.check_secrets(lambda *args: found.append(args), {"secretspec_pool": "fleet"})
+    assert len(found) == 1
+    kind, fix_class, detail, _step, magnitude = found[0]
+    assert kind == "secretspec_check_timeout"
+    assert fix_class == "operator"
+    assert "ADE_NATS_URL" in detail
+    assert f"exit {doctor.TIMEOUT_RC}" in detail
+    assert magnitude == 1
+    assert sum("ADE_NATS_URL" in argv and "--machine" in argv for argv, _ in calls) == 2
+    assert not any("ADE_NATS_URL" in argv and "--machine" not in argv for argv, _ in calls)
+
+
+def test_secrets_persistent_version_and_key_timeout_combined(monkeypatch):
+    def fake_run(argv, **kwargs):
+        if argv[1] == "--version":
+            return subprocess.CompletedProcess(argv, doctor.TIMEOUT_RC, "")
+        if "ADE_NATS_TOKEN" in argv and "--machine" not in argv:
+            return subprocess.CompletedProcess(argv, doctor.TIMEOUT_RC, "")
+        return subprocess.CompletedProcess(argv, 0, "")
+
+    monkeypatch.setattr(doctor, "credential_boundary", lambda _: "/pinned")
+    monkeypatch.setattr(doctor, "latest_release", lambda: doctor.version("v0.21.1-sudo.17"))
+    monkeypatch.setattr(doctor, "run", fake_run)
+    found = []
+    doctor.check_secrets(lambda *args: found.append(args), {})
+    assert len(found) == 1
+    kind, fix_class, detail, _step, magnitude = found[0]
+    assert kind == "secretspec_check_timeout"
+    assert fix_class == "operator"
+    assert "--version, ADE_NATS_TOKEN" in detail
+    assert magnitude == 2
+
+
+def test_secrets_persistent_version_timeout_kept_when_pool_invalid(monkeypatch):
+    def fake_run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, doctor.TIMEOUT_RC, "")
+
+    monkeypatch.setattr(doctor, "credential_boundary", lambda _: "/pinned")
+    monkeypatch.setattr(doctor, "latest_release", lambda: doctor.version("v0.21.1-sudo.17"))
+    monkeypatch.setattr(doctor, "run", fake_run)
+    found = []
+    doctor.check_secrets(lambda *args: found.append(args), {"secretspec_pool": "bad pool"})
+    assert [row[0] for row in found] == ["secretspec_check_timeout", "secretspec_pool_invalid"]
+
+
+@pytest.mark.parametrize("code", [125, 2])
+def test_secrets_non_timeout_machine_failure_not_retried(monkeypatch, code):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "sudo-secretspec 0.21.1-sudo.17")
+        if "ADE_NATS_URL" in argv and "--machine" in argv:
+            return subprocess.CompletedProcess(argv, code, "")
+        return subprocess.CompletedProcess(argv, 0, "")
+
+    monkeypatch.setattr(doctor, "credential_boundary", lambda _: "/pinned")
+    monkeypatch.setattr(doctor, "latest_release", lambda: doctor.version("v0.21.1-sudo.17"))
+    monkeypatch.setattr(doctor, "run", fake_run)
+    found = []
+    doctor.check_secrets(lambda *args: found.append(args), {"secretspec_pool": "fleet"})
+    assert [row[0] for row in found] == ["secretspec_machine_unverified", "ade_nats_url_unavailable"]
+    assert f"exit {code}" in found[1][2]
+    assert sum("ADE_NATS_URL" in argv for argv, _ in calls) == 1
+    assert not any("timeout" in kwargs for _, kwargs in calls)
+
+
 @pytest.mark.parametrize("dirty,counts,fix_class", [(0, "0 8", "auto"), (2, "0 8", "operator"),
                                                     (0, "1 8", "operator")])
 def test_checkout_detects_dirty_diverged_and_missing_commits(monkeypatch, tmp_path, dirty, counts, fix_class):
