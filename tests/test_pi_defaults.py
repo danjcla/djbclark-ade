@@ -32,6 +32,11 @@ def isolate(monkeypatch, tmp_path):
     monkeypatch.setattr(router, "AIUSE_CONFIG", tmp_path / "no-config.toml")
     monkeypatch.setattr(router, "paseo_providers", lambda: {"pi", "claude", "codex", "cursor"})
     monkeypatch.setattr(router, "kind_rows", lambda *_: [])
+    # zai is off (retired, no plan) since 2026-12-31; these tests still use it as the eligible Pi pool
+    import dataclasses
+    live = dataclasses.replace(router.BY_NAME["zai"], retired=False)
+    monkeypatch.setattr(router, "SERVICES", [live if x.name == "zai" else x for x in router.SERVICES])
+    monkeypatch.setattr(router, "BY_NAME", {**router.BY_NAME, "zai": live})
 
 
 def select(quota, **kwargs):
@@ -113,6 +118,7 @@ def test_pi_anthropic_pool_routes_accepted_kinds_with_native_tools_and_never_fro
     anth_models = [
         *MODELS,
         "anthropic/claude-opus-5-5",
+        "anthropic/claude-opus-5-6",
         "anthropic/claude-sonnet-5-5",
         "anthropic/claude-sonnet-5-6",
         "anthropic/claude-haiku-5-5",
@@ -121,7 +127,7 @@ def test_pi_anthropic_pool_routes_accepted_kinds_with_native_tools_and_never_fro
     api = defaults.choose("api-only", anth_models, quota=quota, native_tools=True)
     assert (api["service"], api["model_id"], api["thinking"]) == ("anthropic", "anthropic/claude-sonnet-5-6", "high")
     judg = defaults.choose("judgment", anth_models, quota=quota, native_tools=True)
-    assert (judg["service"], judg["model_id"], judg["thinking"]) == ("anthropic", "anthropic/claude-opus-5-5", "high")
+    assert (judg["service"], judg["model_id"], judg["thinking"]) == ("anthropic", "anthropic/claude-opus-5-6", "medium")
     code = defaults.choose("code", anth_models, quota=quota, native_tools=True)
     assert (code["service"], code["model_id"], code["thinking"]) == ("anthropic", "anthropic/claude-sonnet-5-6", "high")
     bulk = defaults.choose("bulk", anth_models, quota={"anthropic": reading(99)}, native_tools=True)
@@ -221,7 +227,7 @@ def test_no_pi_pool_resolves_to_an_antigravity_model():
             for model in svc.models.values():
                 assert not router.pi_excluded(model.split()[0]), (svc.name, model)      # the one case-insensitive check
     # the native provider rows are the antigravity pools
-    assert {s.name for s in router.SERVICES if s.acp_agent == "antigravity"} == {"antigravity-neon", "antigravity-carbon"}
+    assert {s.name for s in router.SERVICES if s.acp_agent == "antigravity"} == {"antigravity-neon", "antigravity-carbon", "antigravity-claude-gpt"}
 
 
 def test_pi_defaults_skips_a_pool_whose_model_is_antigravity_even_when_pi_lists_it(monkeypatch):

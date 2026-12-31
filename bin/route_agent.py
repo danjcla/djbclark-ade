@@ -784,6 +784,64 @@ def policy_public() -> dict[str, Any]:
     }
 
 
+MIN_POOLS_PER_KIND = 2
+
+
+def quota_pool_key(svc: Service) -> str:
+    """The quota pool a service draws on, for counting SEPARATE quotas (operator 2026-12-31).
+
+    A `shares_pool` peer (antigravity-carbon on antigravity-neon) is its parent's pool, so Antigravity
+    Neon and Carbon count once. Otherwise the explicit `pool = [provider, family]`, else the service name."""
+    seen: set[str] = set()
+    while svc.shares_pool and svc.shares_pool in BY_NAME and svc.name not in seen:
+        seen.add(svc.name)
+        svc = BY_NAME[svc.shares_pool]
+    if svc.pool:
+        return f"{svc.pool[0]}:{svc.pool[1]}"
+    return svc.name
+
+
+def kind_pool_counts(disabled: set[str] | None = None) -> dict[str, dict[str, list[str]]]:
+    """kind -> quota pool key -> the services of that pool that can take the kind.
+
+    Not counted: retired services (claude-mit since 2026-12-31), services switched off by the operator
+    (aiuse `[disabled_services]`, e.g. zai with no plan), `never_route` names outside their repo scope,
+    operator-gated names, and Hermes-only services. Profile only: quota readings do not change the count."""
+    off = operator_disabled() if disabled is None else set(disabled)
+    gated = set((POLICY.get("dispatch") or {}).get("operator_gated") or [])
+    out: dict[str, dict[str, list[str]]] = {k: {} for k in KINDS}
+    for svc in SERVICES:
+        if svc.retired or svc.hermes_only or svc.name in off or svc.name in gated:
+            continue
+        if svc.name in NEVER_ROUTE and svc.name not in REPO_SCOPED:
+            continue
+        if svc.name in REPO_SCOPED:
+            continue
+        for kind in KINDS:
+            if kind in svc.good_at and kind in svc.models:
+                out[kind].setdefault(quota_pool_key(svc), []).append(svc.name)
+    return out
+
+
+def kinds_below_min_pools(disabled: set[str] | None = None) -> list[str]:
+    return [k for k, pools in kind_pool_counts(disabled).items() if len(pools) < MIN_POOLS_PER_KIND]
+
+
+def pool_count_markdown(disabled: set[str] | None = None) -> str:
+    counts = kind_pool_counts(disabled)
+    lines = ["## Pools per kind", "",
+             f"Separate quota pools per kind (operator 2026-12-31: every kind needs at least {MIN_POOLS_PER_KIND}). "
+             "Antigravity Neon and Carbon are one pool; retired, switched-off, `never_route` and operator-gated "
+             "services are not counted. `api-only` is the Claude API credit grant by definition.", "",
+             "| kind | pools | separate quota pools (services) | status |", "|---|---|---|---|"]
+    for kind, pools in counts.items():
+        desc = "; ".join(f"{key} ({', '.join(names)})" if names != [key] else key
+                         for key, names in sorted(pools.items())) or "(none)"
+        status = "ok" if len(pools) >= MIN_POOLS_PER_KIND else f"FEWER THAN {MIN_POOLS_PER_KIND}"
+        lines.append(f"| {kind} | {len(pools)} | {desc} | {status} |")
+    return "\n".join(lines) + "\n"
+
+
 def policy_markdown() -> str:
     """Markdown tables: services × kinds (rank, model), gates, caps."""
     lines = ["# Routing policy", "", f"Source: `{POLICY_PATH}`", ""]
@@ -812,7 +870,7 @@ def policy_markdown() -> str:
                 f"{s.acp_agent} (fallback: {s.fallback_agent})" if s.fallback_agent else s.acp_agent))
         state = " (retired)" if s.retired else ""
         lines.append(f"| {s.name}{state} | {agent} | {s.billing} | {s.note.replace('|', '/')} |")
-    lines += ["", "## Gates and caps", ""]
+    lines += ["", pool_count_markdown().rstrip("\n"), "", "## Gates and caps", ""]
     lines.append("| key | value |")
     lines.append("|---|---|")
     if KEEPER_RESERVE:
@@ -868,6 +926,14 @@ def pool_service(provider: str, family: str | None) -> str | None:
     """Match an explicit quota family; never credit an unrelated provider window."""
     if (provider, family) in {("pi", "codex_api"), ("openai", "openai_api"), ("codex", "codex_api")}:
         return "pi"  # measured OpenAI API credits, never a dispatch service
+    # Antigravity's Claude & GPT quota (service `antigravity-claude-gpt`, 2026-12-31): aiuse names it `claude_gpt`
+    # nominally, but `--available` reports it as pool_family `default` (pool_id google:default) and the snapshot file
+    # leaves its "Claude 5-hour"/"Claude weekly" windows unlabelled (None). All three spellings are that one pool;
+    # the Gemini windows carry `gemini`, so they never land here.
+    if provider == "antigravity" and family in ("default", "claude_gpt"):
+        svc = next((s for s in SERVICES if s.pool == ("antigravity", "claude_gpt")), None)
+        if svc is not None:
+            return svc.name
     for svc in SERVICES:
         if svc.pool == (provider, family):
             return svc.name
@@ -1864,6 +1930,9 @@ def _providers_from_accounts(accounts: list[Any], age: float | None) -> dict[str
         sub_resets: dict[str, dict[str, Any]] = {}      # pool key -> {model sublimit family: its resets_at}
         for w in acct.get("windows") or []:
             family = reported_pool_family(name, w, acct)
+            if (name == "antigravity" and family is None
+                    and str(w.get("label") or "").lower().startswith("claude")):
+                family = "claude_gpt"   # snapshot file: the Claude & GPT windows carry no pool_family (2026-12-31)
             key = pool_service(name, family)
             if key is None:
                 continue
@@ -5684,6 +5753,9 @@ def map_agent_to_provider(agent: str, model: str | None) -> tuple[str, str | Non
         m = (model or "").lower()
         if re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-(?:neon|carbon)(?:-(?:low|medium|high|xhigh))?(?:$|\s)", m):
             return "antigravity", "gemini"
+        # Claude models on Antigravity draw the separate Claude & GPT quota (2026-12-31, mechanical pool).
+        if re.match(r"claude-(?:opus|sonnet)-[0-9]", m):
+            return "antigravity", "claude_gpt"
         return None
     if agent == "opencode":
         if model and model.startswith("opencode-go/"):
@@ -7142,10 +7214,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "policy":
+        short = kinds_below_min_pools()
         if args.md:
             sys.stdout.write(policy_markdown())
         else:
-            print(json.dumps(policy_public(), indent=2))
+            data = policy_public()
+            data["pools_per_kind"] = {k: sorted(v) for k, v in kind_pool_counts().items()}
+            data["kinds_below_min_pools"] = short
+            print(json.dumps(data, indent=2))
+        if short:
+            # Flag only: `policy` keeps exit 0 because tests and tools read it on fixture policies.
+            print(f"policy: kind(s) with fewer than {MIN_POOLS_PER_KIND} separate quota pools: {', '.join(short)}",
+                  file=sys.stderr)
         return 0
 
     if args.command == "services":

@@ -7,6 +7,7 @@ would starve Hindsight and hermes of inference.
 """
 from __future__ import annotations
 
+import dataclasses
 import contextlib
 import io
 import json
@@ -94,7 +95,7 @@ class TestStandingRules(unittest.TestCase):
         self.assertEqual(r.route("judgment", quota=q).service.name, "claude")
         q = dict(IDLE, claude={"remaining": 5.0})
         c = r.route("judgment", quota=q)
-        self.assertEqual((c.service.name, c.model), ("codex", "gpt-6.1-sol --effort high"))
+        self.assertEqual((c.service.name, c.model), ("codex", "gpt-6.1-sol --effort medium"))
         q = dict(IDLE, claude={"remaining": 5.0}, codex={"remaining": r.PLENTY_MIN - 1})
         self.assertIsNone(r.route("judgment", quota=q))
 
@@ -204,9 +205,7 @@ class TestDegradation(RestorableTransportPolicyCase):
         q = {**IDLE, "anthropic": {"remaining": 99.0, "age_s": 0}}
         with mock.patch.object(r, "paseo_providers", return_value={"pi", "claude", "codex", "cursor"}):
             for kind in r.KINDS:
-                if kind in ("github", "realtime-web"):      # copilot (2026-11-06) and the grok CLI (2026-11-07), their pools, retired
-                    self.assertIsNone(r.route(kind, quota=q), kind)
-                    continue
+                # github and realtime-web route again since 2026-12-31 (claude, codex, antigravity-neon)
                 self.assertIsNotNone(r.route(kind, quota=q), kind)
 
     def test_alternatives_exclude_the_winner(self):
@@ -442,7 +441,7 @@ class TestDiscoverySources(unittest.TestCase):
                 for model in svc.models.values():
                     self.assertNotEqual(model.split()[0].partition("/")[0], "antigravity", (svc.name, model))
         self.assertEqual({s.name for s in r.SERVICES if s.acp_agent == "antigravity"},
-                         {"antigravity-neon", "antigravity-carbon"})
+                         {"antigravity-neon", "antigravity-carbon", "antigravity-claude-gpt"})
 
     def test_pi_models_do_not_touch_other_providers(self):
         with fake_paseo(FAKE_PASEO_MODELS=json.dumps({"codex": ["gpt-6-luna"]}), FAKE_PI_LIST=self.PI_TABLE):
@@ -496,7 +495,10 @@ class TestDiscoverySources(unittest.TestCase):
         def without_mit(provider):
             return None if provider == "claude-mit" else read_models(provider)
 
+        # claude-mit is retired since 2026-12-31 and retired rows are skipped by --check-models; un-retire it here
+        live_mit = dataclasses.replace(r.BY_NAME["claude-mit"], retired=False)
         with (fake_paseo(FAKE_PASEO_MODELS=json.dumps(listed)),
+              mock.patch.object(r, "SERVICES", [live_mit if s.name == "claude-mit" else s for s in r.SERVICES]),
               mock.patch.object(r, "provider_models", side_effect=without_mit), contextlib.redirect_stdout(out)):
             self.assertEqual(r.main(["services", "--check-models"]), 2, out.getvalue())
         self.assertIn("? claude-mit code: claude-sonnet-*", out.getvalue())
@@ -597,8 +599,9 @@ class TestQuotaFamilyIsolation(unittest.TestCase):
         self.assertEqual(r.dispatch_service_name("antigravity", "gemini-4-neon-high"), "antigravity-neon")
         self.assertEqual(r.dispatch_service_name("antigravity", "gemini-4-carbon-high"), "antigravity-carbon")
         for unrouted in ("gemini-4-argon-high", "gemini-4-hydrogen-high", "gemini-3.8-flash",
-                         "gemini-pro-orchestrator-neon", "claude-opus-5-5"):
+                         "gemini-pro-orchestrator-neon"):
             self.assertIsNone(r.map_agent_to_provider("antigravity", unrouted), unrouted)
+        self.assertEqual(r.map_agent_to_provider("antigravity", "claude-opus-5-5"), ("antigravity", "claude_gpt"))
         self.assertEqual(r.dispatch_service_name("codex", "gpt-6-luna"), "codex")
         self.assertEqual(r.dispatch_service_name("codex", "gpt-6.1-sol"), "codex")
 
@@ -897,7 +900,7 @@ class TestRoutingPolicy2026_10_15(unittest.TestCase):
 
     def test_judgment_is_opus_high_and_never_fable(self):
         q = {**IDLE, "claude": {"remaining": 90.0, "sublimits": {"fable": 97.0}}}
-        self.assertEqual(r.route("judgment", quota=q, role="keeper").model, "opus --effort high")
+        self.assertEqual(r.route("judgment", quota=q, role="keeper").model, "opus --effort medium")
 
     def test_frontier_suggests_fable_high_and_never_falls_back_to_opus(self):
         """Operator 2026-11-13: out of Fable for a window means wait, not degrade (the old test pinned the Opus fallback)."""
@@ -933,7 +936,9 @@ class TestFrontierConservative2026_10_18(unittest.TestCase):
         q["codex"] = {"remaining": 100.0}
         for kind in r.KINDS:
             c = r.route(kind, quota=q)
-            if kind not in ("frontier", "judgment", "code", "bulk", "mechanical", "research", "ui-automation"):
+            # writing, github and realtime-web joined codex's everyday kinds on 2026-12-31
+            if kind not in ("frontier", "judgment", "code", "bulk", "mechanical", "research", "ui-automation",
+                            "writing", "writing-important", "github", "realtime-web"):
                 self.assertNotEqual(c.service.name if c else None, "codex", kind)
 
     def test_judged_allowance_does_not_limit_frontier_wave_size(self):
@@ -1585,7 +1590,7 @@ class TestAntigravityGeminiNeonAndCarbonOnly(unittest.TestCase):
 
     def test_only_neon_and_carbon_exist_for_antigravity(self):
         self.assertEqual({s.name for s in r.SERVICES if s.acp_agent == "antigravity"},
-                         {"antigravity-neon", "antigravity-carbon"})
+                         {"antigravity-neon", "antigravity-carbon", "antigravity-claude-gpt"})
 
     def test_neon_ranks_ahead_of_carbon_for_research(self):
         neon = r.BY_NAME["antigravity-neon"].rank_for("research")
@@ -1659,8 +1664,9 @@ class TestCodexEverydayKinds(unittest.TestCase):
         q = {"codex": {"remaining": 100.0}}
         for kind in self.EVERYDAY:
             self.assertTrue(self.codex().eligible(kind, q), kind)
-        for kind in ("github", "api-only", "realtime-web"):
-            self.assertFalse(self.codex().eligible(kind, q), kind)
+        for kind in ("github", "realtime-web", "writing"):    # codex is their backup since 2026-12-31
+            self.assertTrue(self.codex().eligible(kind, q), kind)
+        self.assertFalse(self.codex().eligible("api-only", q), "api-only")
         self.assertTrue(self.codex().eligible("frontier", q))
 
     def test_ineligible_below_the_constant_and_without_a_reading_but_frontier_stays(self):
@@ -1733,8 +1739,12 @@ class TestCodexEverydayKinds(unittest.TestCase):
         self.assertEqual((c.service.name, c.model), ("codex", "gpt-6-luna --effort low"))
 
     def test_codex_competes_on_rank_it_is_not_forced_first(self):
+        # zai is off (retired) since 2026-12-31; un-retire it here to keep testing rank competition
+        live = dataclasses.replace(r.BY_NAME["zai"], retired=False)
         q = self.drained(codex={"remaining": 80.0}, zai={"remaining": 100.0, "age_s": 0})
-        with mock.patch.object(r, "paseo_providers", return_value={"pi", "codex"}):
+        with mock.patch.object(r, "paseo_providers", return_value={"pi", "codex"}), \
+                mock.patch.object(r, "SERVICES", [live if s.name == "zai" else s for s in r.SERVICES]), \
+                mock.patch.object(r, "BY_NAME", {**r.BY_NAME, "zai": live}):
             for kind in self.SUBSCRIPTION:
                 self.assertEqual(r.route(kind, quota=q).service.name, "zai")
         q["antigravity-neon"] = {"remaining": 100.0}
@@ -1780,7 +1790,9 @@ class TestCodexEverydayKinds(unittest.TestCase):
         pub = r.policy_public()
         self.assertEqual(pub["routing"]["plenty_min"], 20.0)
         row = next(s for s in pub["services"] if s["name"] == "codex")
-        self.assertEqual(sorted(row["plenty_kinds"]), ["bulk", "code", "judgment", "mechanical", "research", "ui-automation"])
+        self.assertEqual(sorted(row["plenty_kinds"]), ["bulk", "code", "github", "judgment", "mechanical", "realtime-web",
+                                                     "research", "ui-automation", "writing",
+                                                     "writing-important"])
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             self.assertEqual(r.main(["policy", "--md"]), 0)
@@ -1873,7 +1885,7 @@ class TestOmpCreditsTier(RestorableTransportPolicyCase):
         drained = self.quota(claude={"remaining": 0.0})
         c = r.route("judgment", quota=drained)
         self.assertEqual(c.service.name, "anthropic")
-        self.assertEqual(c.model, "anthropic/claude-opus-5-5 --effort high")
+        self.assertEqual(c.model, "anthropic/claude-opus-5-6 --effort medium")
         self.assertNotIn("anthropic", {s.name for s in r.SERVICES if s.eligible("frontier", any_headroom=True)})
         self.assertEqual(r.route("judgment", quota=self.quota(anthropic={"remaining": 0.0, "age_s": 0}), role="keeper").service.name, "claude")
 
@@ -1898,7 +1910,7 @@ class TestOmpCreditsTier(RestorableTransportPolicyCase):
         q = self.quota(**{k: v for k, v in q.items()})
         c = r.route("code", quota=q)
         self.assertEqual(c.service.name, "anthropic")
-        self.assertEqual(c.model, "anthropic/claude-sonnet-5-5 --effort high")
+        self.assertEqual(c.model, "anthropic/claude-sonnet-5-6 --effort high")
 
     def test_unspent_grant_far_ahead_of_an_even_spend_earns_the_burn_bonus(self):
         # 16 days of 30 left means an even spend leaves 53.3%; 99.7% is about 46 points ahead.
@@ -3385,7 +3397,8 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
         self.assertIsNone(r.map_agent_to_provider("antigravity", "gemini-4-hydrogen"))
         self.assertIsNone(r.map_agent_to_provider("antigravity", "gemini-3.8-flash"))
         self.assertIsNone(r.map_agent_to_provider("antigravity", "gemini-pro-orchestrator-neon"))
-        self.assertIsNone(r.map_agent_to_provider("antigravity", "claude-opus-5-5"))
+        self.assertEqual(r.map_agent_to_provider("antigravity", "claude-opus-5-5"), ("antigravity", "claude_gpt"))
+        self.assertEqual(r.dispatch_service_name("antigravity", "claude-sonnet-5-5-low"), "antigravity-claude-gpt")
         self.assertNotIn("gemini-*-argon", r.POLICY["dispatch"]["frontier_models"])
         self.assertNotIn("antigravity", {s.name for s in r.discover(IDLE)})      # the provider's other pools stay unrouted
 
@@ -3439,8 +3452,10 @@ class TestAntigravityNeonAndCarbonFrontierSlices(unittest.TestCase):
                              {"antigravity-neon", "antigravity-carbon"})
             self.assertEqual(r.shared_pool_peers({"antigravity:gemini"}, strict=True),
                              {"antigravity-neon", "antigravity-carbon"})
-            self.assertEqual(r.shared_pool_peers({"antigravity"}, strict=True),
-                             {"antigravity-neon", "antigravity-carbon"})
+            # since 2026-12-31 `antigravity` spans two quota pools (Gemini, and the Claude & GPT pool), so it is ambiguous
+            with self.assertRaises(ValueError):
+                r.shared_pool_peers({"antigravity"}, strict=True)
+            self.assertEqual(r.shared_pool_peers({"antigravity:claude_gpt"}, strict=True), {"antigravity-claude-gpt"})
             self.assertEqual(r.shared_pool_peers({"openai:codex"}, strict=True), {"codex"})
             self.assertEqual(r.shared_pool_peers({"codex:default"}, strict=True), {"codex"})
             self.assertEqual(r.shared_pool_peers({"anthropic:subscription"}, strict=True), {"claude"})
@@ -3561,7 +3576,7 @@ class TestFableWaitsNeverDegrades2026_11_13(unittest.TestCase):
         self.assertEqual([c for k, c in r.plan(["frontier", "frontier"], quota=q, role="keeper")], [None, None])
         # judgment still goes to Opus: that is the judgment role, not a degraded frontier slice
         self.assertEqual(r.route("judgment", quota={**q, "claude": {"remaining": 90.0, "sublimits": {"fable": 4.0}}}, role="keeper").model,
-                         "opus --effort high")
+                         "opus --effort medium")
 
     def test_another_frontier_family_still_takes_the_slice(self):
         q = {**IDLE, "claude": dict(self.SHORT)}                    # codex has room
