@@ -163,6 +163,12 @@ When a finishing session has no live owning lead (for example a top-level lead f
    - If it **still handles other ongoing watch functions**, do not archive it — rename its tab to briefly describe its remaining ongoing function(s).
 3. **Dann (`techno-euphora`) self-sufficiency boundary:** Dann should be self-sufficient and run its own watchers even if global watchers partially watch the same thing. Global watchers should step in on Dann agents **only** if Dann's own watchers cannot fix the problem or complete what they are trying to do, and when stepping in should coordinate with Dann's watchers/lead to fix the underlying issue.
 
+### 3c. Auto-fix clear issues, `/steps` on open decisions, and cross-box watcher collaboration (operator ruling, 2026-12-31)
+
+1. **Auto-fix when clear, `/steps` otherwise:** When the cause, fix, and standing authority are clear (within Step 4 and host safety boundaries), apply the fix automatically and report what you did instead of stopping at a passive alert summary. When a decision is genuinely open, ambiguous, or outside standing authority, immediately run `/steps` (`skills/steps/SKILL.md`) rather than listing prose options.
+2. **Collaborate with watchers on other Paseo boxes:** Standing watchers across hosts (`mac`, `bigmac`, `vps-hub` `WATCH all`, and Dann's self-sufficient watchers per 3b.3) proactively coordinate on cross-box drift, coordination runtime skew, missing host watcher registrations, and shared incidents so issues are resolved once without duplicate or orphaned work.
+3. **Failsafe self-healing coverage:** Standing watcher registration and local supervisor pointer recovery should always converge automatically in a failsafe manner with zero manual user action required.
+
 ## 4. GUI-hog Freeze: never run it yourself
 
 `bin/gui-hog freeze` SIGSTOPs a GUI app's whole process tree and is an **operator click** (docs/gui-hog-dialog.md B6, F8-16): an agent never runs `gui-hog freeze`, never
