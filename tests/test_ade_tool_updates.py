@@ -99,8 +99,10 @@ def test_fork_guards_for_pi_paseo_claude_and_apps() -> None:
         {"id": "better-paseo", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/RoundRedDot/better-paseo.git"}}},
         cat,
     )[0] is True
+    # Matched by runtime ID (`genui` in config/paseo-plugins.toml and config/forks.toml);
+    # is_fork_paseo_plugin does not yet check catalog.npm_packages against identity.packageName.
     assert ade_fork_guard.is_fork_paseo_plugin(
-        {"id": "genui", "outcome": "update", "current": {"identity": {"kind": "npm", "package": "paseo-plugin-genui"}}},
+        {"id": "genui", "outcome": "update", "current": {"identity": {"kind": "npm", "packageName": "paseo-plugin-genui"}}},
         cat,
     )[0] is True
     assert ade_fork_guard.is_fork_paseo_plugin(
