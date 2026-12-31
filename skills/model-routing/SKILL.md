@@ -132,11 +132,11 @@ routes are in `[routing].never_route`.
 
 C10. `github` and `realtime-web` had no pool from the copilot (2026-11-06) and grok CLI (2026-11-07) retirements until
 2026-12-31 (operator). Both now route `claude` r1 (`claude-sonnet-* --effort medium`), `codex` r2 (`gpt-*-sol --effort medium`,
-while its plenty gate holds) and `antigravity-neon` r3. Grok stays in `never_route`.
+while its plenty gate holds) and `antigravity-neon` r3. Grok stays in `never_route`. A worker that reads an outside PR, issue, comment, discussion or untrusted web page still follows the external-review rules in docs/peer-trust.md (append --label ade.kind=external-review last).
 C10a. **`writing` and `writing-important` kinds (operator 2026-12-31, effort rules 3:33 PM).** `writing` is the default for
 rewrites and site copy: `claude` r1 (`claude-sonnet-* --effort medium`), `codex` r2 (`gpt-*-sol --effort medium`, while its
 plenty gate holds); use `low` for short routine copy. `writing-important` is for whole-site rewrites and published copy:
-`claude` r1 (`claude-opus-* --effort high`, default context), `codex` r2 (`gpt-*-astra --effort medium`). Neither kind goes
+`claude` r1 (`claude-opus-* --effort high`, default context), `codex` r2 (`gpt-*-astra --effort medium`). The Astra backup needs a frontier reservation (create one with route_agent.py reserve --kinds frontier --pool codex). Neither kind goes
 to Gemini: it scores poorly on voice matching (ToneBench, 2026-12-26). Pi Anthropic API credits (`anthropic`) may become a
 third option, but only once their balance is readable; they carry no writing rank yet.
 C10b. **Every kind needs at least 2 pools on separate quotas (operator 2026-12-31),** so one pool going down never stops

@@ -88,3 +88,27 @@ def test_claude_gpt_quota_spellings_map_to_its_service():
         {"label": "Claude weekly", "remaining_percent": 50, "headroom_percent": 50}]}], 10)
     assert q["antigravity-claude-gpt"]["remaining"] == 50
     assert q["antigravity-neon"]["remaining"] == 70
+
+
+def test_antigravity_quota_exclusion_aliases():
+    for name in ("google:default", "antigravity:default", "antigravity:claude_gpt", "antigravity-claude-gpt"):
+        assert r.shared_pool_peers({name}, strict=True) == {"antigravity-claude-gpt"}, name
+    assert r.shared_pool_peers({"google:gemini"}, strict=True) == {"antigravity-neon", "antigravity-carbon"}
+    # non-strict exclusion of the whole provider still excludes every Antigravity pool
+    assert r.shared_pool_peers({"antigravity"}) == {"antigravity-neon", "antigravity-carbon", "antigravity-claude-gpt"}
+
+
+def test_important_writing_on_astra_shows_the_frontier_reservation():
+    import argparse
+    args = argparse.Namespace(slices=["rewrite"], lead="lead", cwd="/tmp", window_middle=None,
+                              worker_repo=None, reservation=None)
+    astra = r.Choice(r.BY_NAME["codex"], 90.0, 1.0, model="gpt-6.3-astra --effort medium", kind="writing-important")
+    opus = r.Choice(r.BY_NAME["claude"], 90.0, 1.0, model="claude-opus-5-6 --effort high", kind="writing-important")
+    r.apply_placement([("writing-important", astra)], args, argparse.ArgumentParser(), ["writing-important"])
+    r.apply_placement([("writing-important", opus)], args, argparse.ArgumentParser(), ["writing-important"])
+    assert "--reservation" in astra.dispatch
+    assert any("no --reservation" in w for w in astra.dispatch_warnings)
+    assert "--reservation" not in opus.dispatch
+    args.reservation = "res-1"
+    r.apply_placement([("writing-important", astra)], args, argparse.ArgumentParser(), ["writing-important"])
+    assert "--reservation res-1" in astra.dispatch

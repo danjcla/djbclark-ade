@@ -40,8 +40,8 @@ ToneBench, vendor effort docs, Antigravity quota docs).
    2203.0, below `xhigh`, at 5.870 USD per task. Vendor docs: <https://platform.claude.com/docs/en/build-with-claude/effort>,
    <https://developers.openai.com/api/docs/guides/reasoning>.
 8. **Other kinds** keep their pools apart from versions; efforts follow the 3:33 PM rules: judgment Opus 5.6 medium,
-   backup Sol medium; code Sonnet 5.6 high where verification matters (medium for a clear brief), backup Sol medium, Neon
-   third; research Opus 5.6 medium, backup Sol medium, Neon third; bulk Luna low, backup Haiku 5.5 low; ui-automation
+   then Neon medium and Sol medium; code Sonnet 5.6 high where verification matters (medium for a clear brief), backup Sol medium, Neon
+   third; research Opus 5.6 medium, then Neon medium and Sol medium; bulk Luna low, backup Haiku 5.5 low; ui-automation
    Sonnet 5.6 medium, backup Neon medium. judgment, research and ui-automation go to high only for hard decisions, deep or
    conflicting research, or after a failed attempt. Frontier stays high.
 9. **`api-only`** still has one pool, `anthropic`, the Claude Max monthly API credit grant. It is flagged below; no second

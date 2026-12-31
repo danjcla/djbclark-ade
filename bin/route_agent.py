@@ -1318,6 +1318,8 @@ def _known_services(quota: dict[str, Any] | None = None) -> tuple[Service, ...]:
 
 AIUSE_POOL_ID_ALIASES: dict[tuple[str, str], tuple[str, str | None]] = {
     ("google", "gemini"): ("antigravity", "gemini"),
+    ("google", "default"): ("antigravity", "claude_gpt"),
+    ("antigravity", "default"): ("antigravity", "claude_gpt"),
     ("openai", "codex"): ("codex", "default"),
     ("anthropic", "subscription"): ("claude", "default"),
     ("anthropic", "claude_api"): ("omp", "claude"),
@@ -1369,6 +1371,12 @@ def shared_pool_peers(names: set[str] | frozenset[str],
         prov_svcs = [s for s in svcs if not s.retired and ((s.pool and s.pool[0] == raw) or s.acp_agent == raw)]
         prov_roots = {(s.shares_pool or s.name) for s in prov_svcs}
         if len(prov_roots) == 1:
+            seed.update(s.name for s in prov_svcs)
+            continue
+        # A non-strict exclusion or reservation naming the whole Antigravity provider covers every one of its pools,
+        # as it did before the separate Claude & GPT pool was added (2026-12-31). Strict --exclude-pool still asks
+        # the caller to name the pool.
+        if not strict and raw == "antigravity" and len(prov_roots) > 1:
             seed.update(s.name for s in prov_svcs)
             continue
         if strict:
@@ -4132,6 +4140,11 @@ class Choice:
         return self.dispatch_agent or self.service.acp_agent
 
     @property
+    def needs_reservation(self) -> bool:
+        # Frontier slices, and important writing on a frontier model (the Astra backup), need a frontier reservation.
+        return self.kind == "frontier" or (self.kind == "writing-important" and is_frontier_model(self.model))
+
+    @property
     def dispatch_warnings(self) -> list[str]:
         """What the `dispatch` line still lacks before it places the worker correctly (stderr and `dispatch_warnings` in --json)."""
         if self.effective_agent == "cursor-cloud":
@@ -4179,7 +4192,7 @@ class Choice:
         if not pl.cwd:
             out.append("no --cwd: a lead's first launch opens its WORKER box in ade-worker-run's current directory; "
                        "pass --cwd <the window's directory, ~/src/<repo>> (a later launch uses the existing window's own)")
-        if self.kind == "frontier" and not pl.reservation:
+        if self.needs_reservation and not pl.reservation:
             out.append(
                 f"no --reservation: {RESERVATION_PLACEHOLDER} stays before `--`; reserve a slot with "
                 f"`route_agent.py reserve --kinds frontier --pool {self.service.name} ...` and replace "
@@ -4207,7 +4220,7 @@ class Choice:
         for flag, value in (("--window-middle", pl.window_middle), ("--repo", pl.repo), ("--cwd", pl.cwd)):
             if value:
                 head += [flag, shlex.quote(value)]
-        if self.kind == "frontier":
+        if self.needs_reservation:
             head += ["--reservation", shlex.quote(pl.reservation or RESERVATION_PLACEHOLDER)]
         elif pl.reservation:
             head += ["--reservation", shlex.quote(pl.reservation)]
@@ -6118,6 +6131,8 @@ def apply_placement(rows: list[tuple[Any, ...]], args: argparse.Namespace, parse
     reservation = getattr(args, "reservation", None)
     if reservation:
         frontier_count = sum(1 for k in kinds if k == "frontier")
+        frontier_count += sum(1 for row in rows if row[0] == "writing-important" and row[1] is not None
+                              and row[1].needs_reservation)
         if frontier_count != 1:
             parser.error(
                 "--reservation binds a single-use frontier slot and requires exactly one `frontier` slice in --kinds "
@@ -6129,7 +6144,7 @@ def apply_placement(rows: list[tuple[Any, ...]], args: argparse.Namespace, parse
             choice.placement = Placement(lead=lead, slice=args.slices[i] if args.slices else None, cwd=args.cwd,
                                          window_middle=args.window_middle, repo=args.worker_repo,
                                          caller=os.environ.get("PASEO_AGENT_ID") or None,
-                                         reservation=reservation if row[0] == "frontier" else None)
+                                         reservation=reservation if choice.needs_reservation else None)
 
 
 def warn_dispatch(rows: list[tuple[Any, ...]]) -> None:
@@ -6162,7 +6177,9 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
         parser.error(f"unknown kind(s) {bad}; choose from {KINDS}")
     if args.slices and len(args.slices) != len(kinds):
         parser.error("--slice must be given once per kind, in --kinds order")   # before the locked write below
-    if getattr(args, "reservation", None) and sum(1 for k in kinds if k == "frontier") != 1:
+    if getattr(args, "reservation", None) and (
+            sum(1 for k in kinds if k == "frontier") > 1
+            or not any(k in ("frontier", "writing-important") for k in kinds)):
         parser.error(
             "--reservation binds a single-use frontier slot and requires exactly one `frontier` slice in --kinds "
             "(omit --reservation and substitute each dispatch's --reservation '<reservation>' separately)"
