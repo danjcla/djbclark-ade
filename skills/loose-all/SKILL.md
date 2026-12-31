@@ -36,7 +36,8 @@ or `--non-worker` when the operator asks for that narrower sweep.
    Follow ~/src/djbclark-ade/skills/loose/SKILL.md for this session.'
    ```
    - Each box has its own stagger (`--delay 10` seconds by default, plus optional
-     randomized `--jitter SECS` in `[0, SECS]` per send to avoid synchronized
+     randomized `--jitter SECS` in `[0, SECS]` before the first send on each box
+     and on top of `--delay` between subsequent sends to avoid synchronized
      provider bursts). The sweep rechecks eligibility before each send. Reports
      identify each box by its registered server ID and show unavailable boxes.
    - The sweep checks the model's exact account or quota family before each

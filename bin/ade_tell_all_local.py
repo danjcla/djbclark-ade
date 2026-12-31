@@ -294,7 +294,12 @@ class Snapshot:
 
 def permissions_by_agent(client, server):
     permissions = defaultdict(list)
-    for row in client.list_pending_permissions():
+    rows = (
+        client.list_pending_permissions(include_archived=False)
+        if isinstance(PaseoClient, type) and isinstance(client, PaseoClient)
+        else client.list_pending_permissions()
+    )
+    for row in rows:
         if not local_row(row, server):
             continue
         ident = agent_id(row.get("agentId"))
@@ -1202,7 +1207,7 @@ class RemoteIdleClient:
 
     def list_pending_permissions(self):
         with self.connect() as remote:
-            return remote.list_pending_permissions()
+            return remote.list_pending_permissions(include_archived=False)
 
     def inspect_agent(self, ident, *, cli_shape=True):
         with self.connect() as remote:
@@ -3374,12 +3379,11 @@ class Monitor:
                 continue
             if max_running and self.in_flight(refresh_settled=True) >= max_running:
                 break
-            if sent_in_pass > 0:
-                stagger = self._stagger_delay(delay)
-                if stagger > 0:
-                    self.sleep(stagger)
-                    if max_running and self.in_flight(refresh_settled=True) >= max_running:
-                        break
+            stagger = self._stagger_delay(delay if sent_in_pass > 0 else 0.0)
+            if stagger > 0:
+                self.sleep(stagger)
+                if max_running and self.in_flight(refresh_settled=True) >= max_running:
+                    break
             if self.remote:
                 try:
                     self.client.verify_server()
@@ -3584,12 +3588,11 @@ class Monitor:
                 continue
             if max_running and self.in_flight(refresh_settled=True) >= max_running:
                 break  # the rest stay pending; a later poll sends them as slots free up
-            if sent_in_pass > 0:
-                stagger = self._stagger_delay(delay)
-                if stagger > 0:
-                    self.sleep(stagger)
-                    if max_running and self.in_flight(refresh_settled=True) >= max_running:
-                        break
+            stagger = self._stagger_delay(delay if sent_in_pass > 0 else 0.0)
+            if stagger > 0:
+                self.sleep(stagger)
+                if max_running and self.in_flight(refresh_settled=True) >= max_running:
+                    break
             if self.remote:
                 self.client.verify_server()
             info, fail_reason, fresh_status = self._final_eligibility_check(
@@ -3730,7 +3733,7 @@ class Monitor:
                 for target in sorted(self.groups):
                     collected = self.collected(target)
                     orig_wid = self.snapshot.agents.get(target, {}).get("workspaceId")
-                    expected_ws = orig_wid if isinstance(orig_wid, str) else None
+                    expected_ws = orig_wid if collected and isinstance(orig_wid, str) else None
                     info, _, _ = self._final_eligibility_check(
                         target, self.args.non_worker,
                         allow_closed=collected,

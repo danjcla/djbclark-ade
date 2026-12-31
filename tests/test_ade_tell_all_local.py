@@ -2007,7 +2007,7 @@ def test_fleet_idle_sweep_keeps_host_boundaries_and_staggers_each_box(monkeypatc
         def fetch_workspaces(self, **_kwargs):
             return [{"workspaceId": WORKSPACE, "name": "Remote Window"}]
 
-        def list_pending_permissions(self):
+        def list_pending_permissions(self, *, include_archived=True):
             return []
 
         def fetch_agent(self, ident):
@@ -2111,7 +2111,7 @@ def test_remote_endpoint_reassignment_fails_closed_before_inventory_and_before_s
         def fetch_workspaces(self, **_kwargs):
             return []
 
-        def list_pending_permissions(self):
+        def list_pending_permissions(self, *, include_archived=True):
             return []
 
     class Local:
@@ -4013,7 +4013,7 @@ def test_fleet_restart_with_malformed_sent_at_reserves_settling_slots(tmp_path, 
         def fetch_workspaces(self, **_kw):
             return [{"workspaceId": WORKSPACE, "serverId": "remote-daemon", "name": "Remote"}]
 
-        def list_pending_permissions(self):
+        def list_pending_permissions(self, *, include_archived=True):
             return []
 
         def fetch_agent(self, ident):
@@ -4066,7 +4066,7 @@ def test_fleet_offline_restart_preserves_ambiguous_receipt_and_reconciles_ack(tm
         def fetch_workspaces(self, **_kw):
             return [{"workspaceId": WORKSPACE, "serverId": "remote-daemon", "name": "Remote"}]
 
-        def list_pending_permissions(self):
+        def list_pending_permissions(self, *, include_archived=True):
             return []
 
         def fetch_agent(self, ident):
@@ -4415,7 +4415,7 @@ def test_per_delivery_ack_sender_survives_offline_and_local_rewrites(tmp_path, m
         def fetch_workspaces(self, **_kw):
             return [{"workspaceId": WORKSPACE, "serverId": "remote-daemon", "name": "Remote"}]
 
-        def list_pending_permissions(self):
+        def list_pending_permissions(self, *, include_archived=True):
             return []
 
         def fetch_agent(self, agent):
@@ -4560,7 +4560,7 @@ def test_malformed_unhashable_inventory_status_does_not_crash_fleet_sweep(monkey
             return [{"workspaceId": WORKSPACE, "serverId": "remote-daemon", "name": "Remote"},
                     {"workspaceId": "wks_bad", "serverId": "remote-daemon", "status": []}]
 
-        def list_pending_permissions(self):
+        def list_pending_permissions(self, *, include_archived=True):
             return []
 
         def fetch_agent(self, agent):
@@ -5009,6 +5009,55 @@ def test_include_collected_dry_run_previews_quota_and_skips_archived_workspace(q
     assert SECOND not in checks
     assert events == []
 
+    # Ordinary idle target whose workspace changed after refresh() still gets a quota preview;
+    # collected closed target whose workspace changed is omitted.
+    client.agents[LEAD] = row(LEAD, "closed", provider="pi", model=OPENAI, workspaceId=WORKSPACE)
+    client.agents[SECOND] = row(SECOND, "idle", provider="pi", model=OPENAI, workspaceId=WORKSPACE)
+    session2 = monitor(client, command=("idle", "--delay", "0", "--include-collected", "--dry-run", "/loose"))
+    session2.refresh()
+    client.agents[LEAD]["workspaceId"] = "wks-moved"
+    client.agents[SECOND]["workspaceId"] = "wks-moved"
+    plan_moved = session2.report("plan", 0, 0)
+    moved_checks = {c["id"]: c for c in plan_moved["quota_checks"]}
+    assert LEAD not in moved_checks
+    assert SECOND in moved_checks
+    assert moved_checks[SECOND]["planned_model"] in {ANTHROPIC, ZAI}
+
+
+def test_remote_and_local_sweep_permission_checks_opt_out_of_archived(monkeypatch):
+    from ade_paseo_client import PaseoClient as RealPaseoClient
+
+    seen = []
+
+    class FakeRemote:
+        def list_pending_permissions(self, **kwargs):
+            seen.append(("remote", kwargs))
+            return []
+
+    @tell.contextmanager
+    def connect(_client):
+        yield FakeRemote()
+
+    monkeypatch.setattr(tell.RemoteIdleClient, "connect", connect)
+    rc = tell.RemoteIdleClient("remote-daemon", "wss://remote.example.test:7263", {})
+    assert rc.list_pending_permissions() == []
+
+    monkeypatch.setattr(tell, "PaseoClient", RealPaseoClient)
+
+    class FakePaseo(RealPaseoClient):
+        def __init__(self):
+            pass
+
+        def list_pending_permissions(self, *, cli_rows=False, include_archived=True):
+            seen.append(("local", {"cli_rows": cli_rows, "include_archived": include_archived}))
+            return []
+
+    assert tell.permissions_by_agent(FakePaseo(), "local-daemon") == {}
+    assert seen == [
+        ("remote", {"include_archived": False}),
+        ("local", {"cli_rows": False, "include_archived": False}),
+    ]
+
 
 def test_remote_host_quota_caches_with_ttl_and_fleet_shares_single_read(monkeypatch):
     reads = []
@@ -5109,8 +5158,8 @@ def test_idle_jitter_parses_bounds_and_applies_extra_sleep(monkeypatch):
     )
     session.refresh()
     session.deliver()
-    assert jitter_calls == [(0.0, 3.0)]
-    assert sleeps == [11.75]
+    assert jitter_calls == [(0.0, 3.0), (0.0, 3.0)]
+    assert sleeps == [1.75, 11.75]
 
     sleeps.clear()
     jitter_calls.clear()
