@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import tomllib
 
 import pytest
 import test_route_agent_effective_config as _effective_config
@@ -261,11 +262,12 @@ def test_valid_model_tiers_override_ignores_unified_and_local_tiers(tree, monkey
 def test_explicit_legacy_apis_stay_isolated_from_invalid_overlays(tree, monkeypatch):
     root, home = tree
     selected = root / "config/model-tiers.toml"
+    legacy = tomllib.loads(selected.read_text())
     monkeypatch.setenv("MODEL_TIERS_TOML", str(selected))
     (root / "config/ade.toml").write_text("invalid [ unified")
     local_file(home, "invalid [ local")
-    assert mt.load(selected, use_cache=False).data == mt.DEFAULTS
+    assert mt.load(selected, use_cache=False).data == legacy
     expected = router.load_policy(root / "config/routing.toml")
     assert router.reload_policy(root / "config/routing.toml") == expected
-    assert router.MODEL_TIERS.data == mt.DEFAULTS
+    assert router.MODEL_TIERS.data == legacy
     assert router.MODEL_TIERS.source == "file"
