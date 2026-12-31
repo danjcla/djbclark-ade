@@ -56,7 +56,7 @@ Companion repository for prior art, QA harness (`qa/Justfile`), and Paseo e-ink 
    - Baseline every view in **server-rendered HTML + `<form method="POST">`** so core interactions need zero client JS; progressive JS may target modern `6.0+` Chromium WebEngine cleanly (no `QtWebKit` ES5 compromises).
 2. **E-ink ergonomics & consent safety:**
    - Stark `#000` on `#fff`, 2–3px solid borders, >=48px tap targets, pagination instead of scrollbars, zero animations/shadows/hover states that ghost on Kaleido 3.
-   - Escape all agent/PR/prompt strings as inert text, preserve `1. ... (Recommended)` ordering (`steps` convention), **never auto-submit on option tap** (require an explicit **Submit** button + idempotent `requestId`/`decisionRevision` token), and never ask for secrets in web forms (`sudo-secretspec` only).
+   - Escape all agent/PR/prompt strings as inert text, preserve `1. ... (Recommended)` ordering (`steps` convention), **never auto-submit on option tap** (require an explicit **Submit** button + idempotent `requestId`/`decisionRevision` token), and never ask for secrets in web forms (`sudo-secretspec` only). End every decision picklist with a free-text "Other" after all regular options, and, unless there is a great reason not to, include an option to just do the work and merge or ship it (`steps` section 2 rules 2b and 3).
 3. **Reuse `djbclark-ade` Paseo primitives:** Connect host bridges through `~/src/djbclark-ade/bin/ade_paseo_client.py` (`PaseoClient`, `PaseoClient().mcp.send_agent_prompt(...)`, `WsClient`) and `~/src/djbclark-ade/bin/ade_send_guard.py`.
 
 ## 5. ADE Build, Port & Device QA Discipline

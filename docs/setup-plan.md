@@ -207,7 +207,7 @@ three paths:
    `just doctor hermes` checks each item.
 3. **Install, then set it up with AI help.** The tool is installed, then `just hermes-setup` opens a Claude Code session
    with the checked-in prompt `prompts/setup/hermes.md`.
-   - The session walks the same checklist one step at a time, each as a card with the recommended option first.
+   - The session walks the same checklist one step at a time, each as a card with the recommended option first, and follows [`prompts/setup/hermes.md`](../prompts/setup/hermes.md) for the remaining options.
    - It runs what it can, stops for each secret (the user types it into `sudo-secretspec`, never into the chat) and
      for each choice.
    - It finishes with `just doctor hermes`.

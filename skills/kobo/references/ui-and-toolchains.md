@@ -41,6 +41,8 @@ Nickel `6.0+` renders `nickel_browser:modal` in Chromium WebEngine. Baseline eve
       <input type="hidden" name="revision" value="1">
       <label class="opt"><input type="radio" name="choice" value="1"> 1. Option A (Recommended)</label>
       <label class="opt"><input type="radio" name="choice" value="2"> 2. Option B</label>
+      <label class="opt"><input type="radio" name="choice" value="other"> 3. Other</label>
+      <input type="text" name="other" aria-label="Other answer" placeholder="Type your answer">
       <p><button type="submit" class="btn">Submit</button></p>
     </form>
   </div>

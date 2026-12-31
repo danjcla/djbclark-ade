@@ -78,8 +78,10 @@ P. **Search preflight (nothing else starts until it passes).** Research
       plan, a change in a repo you do not own, or two attempts failed):
       prompt the operator with one AskUserQuestion naming the provider, the
       verbatim error, what you tried and the options (fix together now, use a
-      different provider, proceed without that family, stop). Work through
-      the answer with them.
+      different provider, proceed without that family, stop), and follow
+      [`steps`](../steps/SKILL.md) section 2 rules 2b and 3: include doing the
+      work and shipping it unless there is a great reason not to, and end with
+      a free-text "Other". Work through the answer with them.
    4. **Restart** `/research` at this step once the fix lands, reusing the
       same run folder: slices that already passed and rows already saved stay
       (rule 8); only the failed routes re-probe and re-run.

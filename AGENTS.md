@@ -308,7 +308,7 @@ The weakness is accepted (docs/threat-model.md section 5 item 9; docs/code-revie
     As soon as a question or decision genuinely needs djbclark, start the walk with [skills/steps/SKILL.md](skills/steps/SKILL.md).
     Ask the first question immediately if he has what he needs to choose. Follow the skill's earlier-message
     requirements for material he needs to see first. If the runtime has no working chooser, use the numbered text
-    fallback, recommendation first, and wait for his answer. A worker or sub-agent sends its question to its lead (order 10),
+    fallback, recommendation first, and wait for his answer. Every picklist ends with a free-text "Other" after all regular options (Grok Bot `SendQuestion`: `allowCustom: true`), and, unless there is a great reason not to, offers an option to just do the work and merge or ship it (operator, 2026-12-31; `steps` section 2 rules 2b and 3). A worker or sub-agent sends its question to its lead (order 10),
     who checks standing permissions and runs `/steps` on the rest. A pick authorizes only the action its label names:
     a step that needs the operator's own yes (a daemon restart, a live-boundary swap, a change outside this repo under
     order 11) needs its own explicit option, in every runtime; standing permissions need none, on their
