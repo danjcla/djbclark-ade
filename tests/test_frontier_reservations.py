@@ -633,6 +633,10 @@ def test_named_claude_operator_override_reserve_and_fail_closed_checks(cli, tmp_
     monkeypatch.setattr(r, "frontier_gate", lambda: dict(r.ade_gates.FRONTIER_DEFAULTS))
 
     mit = "claude-mit"
+    # claude-mit is retired since 2026-12-31; this test still covers the named-account mechanism.
+    live = dc_replace(r.BY_NAME[mit], retired=False)
+    monkeypatch.setattr(r, "BY_NAME", {**r.BY_NAME, mit: live})
+    monkeypatch.setattr(r, "SERVICES", tuple(live if s.name == mit else s for s in r.SERVICES))
     acct = r._configured_claude_accounts()[mit]
     providers = {mit: ade_claude_account.provider_entry(acct)}
     svc = dc_replace(

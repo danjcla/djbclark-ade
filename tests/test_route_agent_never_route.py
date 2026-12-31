@@ -221,7 +221,15 @@ def pi_ready():
         yield
 
 
-def test_an_unaccepted_pi_pool_is_not_chosen(accept, monkeypatch):
+@pytest.fixture
+def zai_not_retired(monkeypatch):
+    """zai is off (retired, no plan) since 2026-12-31; these tests still cover the Pi acceptance gate through it."""
+    live = dataclasses.replace(r.BY_NAME["zai"], retired=False)
+    monkeypatch.setattr(r, "SERVICES", [live if s.name == "zai" else s for s in r.SERVICES])
+    monkeypatch.setattr(r, "BY_NAME", {**r.BY_NAME, "zai": live})
+
+
+def test_an_unaccepted_pi_pool_is_not_chosen(accept, monkeypatch, zai_not_retired):
     quota = drained(zai=100.0)
     quota["zai"]["age_s"] = 10.0
     monkeypatch.setattr(r, "paseo_providers", lambda: {"pi"})
@@ -232,7 +240,7 @@ def test_an_unaccepted_pi_pool_is_not_chosen(accept, monkeypatch):
     assert chosen("mechanical", quota, "any") is None
 
 
-def test_a_missing_or_unreadable_acceptance_file_fails_closed(accept, monkeypatch):
+def test_a_missing_or_unreadable_acceptance_file_fails_closed(accept, monkeypatch, zai_not_retired):
     quota = drained(zai=100.0)
     quota["zai"]["age_s"] = 10.0
     monkeypatch.setattr(r, "paseo_providers", lambda: {"pi"})

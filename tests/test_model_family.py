@@ -17,6 +17,8 @@ AGY = {
     "antigravity": [
         {"id": "gemini-4-neon", "thinkingOptionIds": ["low", "medium", "high", "xhigh"]},
         {"id": "gemini-4-carbon", "thinkingOptionIds": ["low", "medium", "high"]},
+        # Antigravity's Claude & GPT quota models (agy 1.6.7, 2026-12-31); `antigravity-claude-gpt` routes claude-sonnet-*-low
+        *({"id": f"claude-{m}-5-5-{e}"} for m in ("opus", "sonnet") for e in ("low", "medium", "high")),
     ]
 }
 AGY_LEGACY = {"antigravity": ["gemini-4-neon-high", "gemini-4-carbon-high"]}
@@ -190,7 +192,7 @@ class TestRouteAgentResolution:
     def test_roster_families_resolve_to_the_newest_catalog_id(self, catalog):
         catalog({"codex": CODEX, **AGY})
         assert r.suggest_model(svc("codex"), "frontier", {}) == "gpt-6.2-astra --effort high"
-        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.2-sol --effort high"
+        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.2-sol --effort medium"
         assert r.suggest_model(svc("codex"), "code", {}) == "gpt-6.2-sol --effort medium"
         assert r.suggest_model(svc("codex"), "bulk", {}) == "gpt-6-luna --effort low"
         assert r.suggest_model(svc("antigravity-neon"), "frontier", {}) == "gemini-4-neon --effort high"
@@ -270,11 +272,11 @@ class TestRouteAgentResolution:
         routing = dict(r.POLICY["routing"])
         monkeypatch.setitem(r.POLICY, "routing", routing)
         routing["model_holds"] = {"gpt-*-sol": {"model": "gpt-6.1-sol", "until": "2999-01-01", "reason": "test"}}
-        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.1-sol --effort high"
+        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.1-sol --effort medium"
         assert "held at gpt-6.1-sol" in r.model_note(svc("codex"), "judgment")
         r.MODEL_RESOLUTIONS.clear()
         routing["model_holds"] = {"gpt-*-sol": {"model": "gpt-6.1-sol", "until": "2000-01-01", "reason": "test"}}
-        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.2-sol --effort high"
+        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.2-sol --effort medium"
         assert "expired 2000-01-01" in r.model_note(svc("codex"), "judgment")
 
     def test_models_command_reports_a_changed_family(self, catalog, capsys):
@@ -386,8 +388,10 @@ class TestLowRepairs:
                       "gemini-4-carbon --effort high"):
             assert r.map_agent_to_provider("antigravity", model) == ("antigravity", "gemini"), model
         for unrouted in ("gemini-4-argon-high", "gemini-4-hydrogen-high", "gemini-5-flash-high",
-                         "gemini-pro-orchestrator-neon", "gemini-4-neon-high-preview", "claude-opus-5-5"):
+                         "gemini-pro-orchestrator-neon", "gemini-4-neon-high-preview"):
             assert r.map_agent_to_provider("antigravity", unrouted) is None, unrouted
+        # Claude models on Antigravity draw the separate Claude & GPT quota (routed for mechanical since 2026-12-31)
+        assert r.map_agent_to_provider("antigravity", "claude-opus-5-5") == ("antigravity", "claude_gpt")
 
     def test_unresolved_family_warns_on_a_placement_less_route_too(self, catalog):
         catalog({})

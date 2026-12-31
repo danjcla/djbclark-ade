@@ -6,6 +6,70 @@ reachable through which pool on this machine, which budget each spends, and rout
 effort × context window. The method is the `model-routing` skill (`skills/model-routing/SKILL.md`); this page is the
 record of what feeds it and why. Percentages drift constantly: re-probe, never trust a page for balances.
 
+**2026-12-31 model-routing research and operator decisions (approved 2:46 and 3:18 PM ET; effort rules replaced at
+3:33 PM ET; relayed by Chess).** Sources are the research notes gathered that day (Artificial Analysis, LMArena,
+ToneBench, vendor effort docs, Antigravity quota docs).
+
+1. **Two pools per kind.** Every kind must have at least 2 pools on separate quotas, so one pool going down never stops
+   work. Antigravity Neon and Carbon count as one pool (shared `google:gemini`). Retired pools and switched-off pools do
+   not count. `bin/route_agent.py policy` prints the table below and warns on stderr when a kind has fewer than 2.
+2. **`writing` kind** (default rewrites and site copy): `claude` r1 (`claude-sonnet-* --effort medium`), `codex` r2
+   (`gpt-*-sol --effort medium`); `low` for short routine copy. **`writing-important` kind** (whole-site rewrites,
+   published copy): `claude` r1 (`claude-opus-* --effort high`, default context), `codex` r2 (`gpt-*-astra --effort medium`).
+   The config schema has one model per kind per service, so the important profile is a second kind. Not Gemini, which scores poorly on voice matching (ToneBench, 2026-12-26). Pi Anthropic
+   API credits (`anthropic`) are a conditional third option only once their balance is readable; aiuse reported on
+   2026-12-31 that the Claude Platform usage did not include a recognizable subscription API credit grant.
+3. **`github` and `realtime-web`** route again: `claude` r1 (`claude-sonnet-* --effort medium`), `codex` r2
+   (`gpt-*-sol --effort medium`), `antigravity-neon` r3. Grok stays in `never_route`.
+4. **mechanical** gains `antigravity-claude-gpt` r14 (`claude-sonnet-*-low`) on Antigravity's separate Claude & GPT quota,
+   beside `codex` Luna low r12. `agy models` (agy 1.6.7, read 2026-12-31) lists `claude-opus-5-5-low`,
+   `claude-opus-5-5-medium`, `claude-opus-5-5-high`, `claude-sonnet-5-5-low`, `claude-sonnet-5-5-medium` and
+   `claude-sonnet-5-5-high`; no GPT model is listed (GPT-OSS 120B was removed 2026-11-30). The pool drained within minutes
+   on 2026-11-12, so it has `reserve_floor = 40` and fails closed when unmeasured. aiuse `--available` reports this pool as
+   `google:default` (`pool_family` `default`), and the snapshot file leaves its "Claude 5-hour"/"Claude weekly" windows
+   unlabelled; the router maps `default`, `claude_gpt` and the unlabelled windows to this service.
+5. **Retired and off:** `claude-mit` is retired (the MIT account is gone). `zai` is off (no plan; aiuse
+   `disabled_services`), so its bulk, mechanical and research ranks are not counted.
+6. **Versions:** Opus 5.6 and Sonnet 5.6 (released 2026-12-21); Haiku stays 5.5. `[routing.model_fallbacks.pi]` now falls
+   back to `anthropic/claude-opus-5-6` and `anthropic/claude-sonnet-5-6`. Codex catalog: `gpt-6.3-astra`, `gpt-6.2-sol`,
+   `gpt-6-luna`.
+7. **Effort:** never `max` unless we are really sure it is needed, and `xhigh` only with measured evidence of a gain. No
+   suggested model line uses `xhigh` or `max`. Evidence: in ToneBench (2026-12-26; `/workspace/model-routing-research/f2_tone.py`,
+   output `f2_tone_out.txt`), Opus 5.6 `high` scores Elo 2244.6 [2200.0-2283.1] and `xhigh` 2292.3 [2247.0-2341.6]: the
+   confidence intervals overlap, and `xhigh` costs 2.08x as much (0.539 vs 0.260 USD per task). Opus 5.6 `max` scores Elo
+   2203.0, below `xhigh`, at 5.870 USD per task. Vendor docs: <https://platform.claude.com/docs/en/build-with-claude/effort>,
+   <https://developers.openai.com/api/docs/guides/reasoning>.
+8. **Other kinds** keep their pools apart from versions; efforts follow the 3:33 PM rules: judgment Opus 5.6 medium,
+   then Neon medium and Sol medium; code Sonnet 5.6 high where verification matters (medium for a clear brief), backup Sol medium, Neon
+   third; research Opus 5.6 medium, then Neon medium and Sol medium; bulk Luna low, backup Haiku 5.5 low; ui-automation
+   Sonnet 5.6 medium, backup Neon medium. judgment, research and ui-automation go to high only for hard decisions, deep or
+   conflicting research, or after a failed attempt. Frontier stays high.
+9. **`api-only`** still has one pool, `anthropic`, the Claude Max monthly API credit grant. It is flagged below; no second
+   API pool was approved.
+
+Pool count from `bin/route_agent.py policy --md` on this change:
+
+**Pools per kind**
+
+Separate quota pools per kind (operator 2026-12-31: every kind needs at least 2). Antigravity Neon and Carbon are one pool; retired, switched-off, `never_route` and operator-gated services are not counted. `api-only` is the Claude API credit grant by definition.
+
+| kind | pools | separate quota pools (services) | status |
+|---|---|---|---|
+| judgment | 4 | antigravity:gemini (antigravity-neon, antigravity-carbon); claude; codex:default (codex); omp:claude (anthropic) | ok |
+| frontier | 3 | antigravity:gemini (antigravity-neon, antigravity-carbon); claude; codex:default (codex) | ok |
+| code | 4 | antigravity:gemini (antigravity-neon); claude; codex:default (codex); omp:claude (anthropic) | ok |
+| bulk | 3 | claude; codex:default (codex); omp:claude (anthropic) | ok |
+| research | 3 | antigravity:gemini (antigravity-neon, antigravity-carbon); claude; codex:default (codex) | ok |
+| mechanical | 3 | antigravity:claude_gpt (antigravity-claude-gpt); claude; codex:default (codex) | ok |
+| github | 3 | antigravity:gemini (antigravity-neon); claude; codex:default (codex) | ok |
+| realtime-web | 3 | antigravity:gemini (antigravity-neon); claude; codex:default (codex) | ok |
+| api-only | 1 | omp:claude (anthropic) | FEWER THAN 2 |
+| ui-automation | 3 | antigravity:gemini (antigravity-neon); claude; codex:default (codex) | ok |
+| writing | 2 | claude; codex:default (codex) | ok |
+| writing-important | 2 | claude; codex:default (codex) | ok |
+
+## Gates and caps
+
 **2026-12-06 operator ruling, Mythos replaces Fable on every verified Claude account:** the router's `claude` service (the
 default `djbclark@gmail.com` login, which has Mythos access) takes `frontier` slices on **Mythos 5.2** (`claude-mythos-5-2`)
 instead of Fable 5.2: same model, no safeguard interventions, same price. `[model_tiers.vendor.claude].roles.frontier`, the
@@ -16,7 +80,7 @@ elsewhere.** Trade-off the operator accepted: Mythos use requires 30-day data re
 Verification customers who already had it). Open pick, reversible: Mythos is assumed to bill the same `fable` sublimit
 (`pools.frontier`) and the `fable-wait` list; change `pool_family`/`label_has` once aiuse shows a Mythos window of its own.
 
-**2026-12-10 MIT Claude profile:** `claude-mit` routes to the separate MIT Pro subscription in
+**2026-12-10 MIT Claude profile (retired 2026-12-31: the MIT account is gone, `retired = true`):** `claude-mit` routed to the separate MIT Pro subscription in
 [`config/claude-accounts.toml`](../config/claude-accounts.toml), with a 20% quota floor. An authenticated probe
 served Opus, Sonnet, and Haiku 5.5 from that profile. Mythos 5.2 was rejected. Fable 5.2 appeared in the
 catalog, and both its full model ID and its alias returned an out-of-usage-credits error on an authenticated turn.
@@ -167,7 +231,7 @@ B10. Retired from the router: agy (the agy TUI; Google's plan is the antigravity
 Copilot provider replaces it, no router row), zai/zcode, alibaba/qwen, devin, crush, kiro, cline, goose, muse, aider,
 venicecode, pi (bare transport / OpenAI PAYG, 2026-11-06; curated `agent = "pi"` services route by their own service names),
 omp (retired binary, 2026-11-08; replaced by Pi `anthropic` on 2026-12-19), and the unified Grok pool and retired Cursor routes (section B). They are `never_route`, so an aiuse account or a Paseo
-provider row with their name never becomes an unprofiled service. `github` and `realtime-web` remain kinds with no pool,
+provider row with their name never becomes an unprofiled service. `github` and `realtime-web` had no pool until 2026-12-31 (see the dated note above); before that,
 while `api-only` routes to `anthropic` (the newest `anthropic/claude-sonnet-*` on Pi).
 
 **Frontier order is a cost ordering.** `codex` carries `frontier = 1` and `claude = 2`, so a frontier slice usually
@@ -177,9 +241,9 @@ family, and the Fable gate plus `[dispatch.repo_overrides.REPO].frontier_order` 
 scores worse than a fresh Claude one, so Fable can win. The config says both, because an unexplained inversion reads
 as a bug.
 
-**An unprofiled kind says so.** `bin/route_agent.py route --kind github` answers `no pool profiles github: declared
-kind, no live pool ranks it`, not "no pool has room": those kinds lost their only pools with copilot and the Grok CLI
-(2026-11-06/07). The diagnostic names the reason rather than claiming a pool was busy.
+**An unprofiled kind says so.** A kind that no live pool ranks gets `no pool profiles <kind>: declared
+kind, no live pool ranks it`, not "no pool has room". `github` and `realtime-web` answered that from the copilot and Grok CLI
+retirements (2026-11-06/07) until they were routed again on 2026-12-31. The diagnostic names the reason rather than claiming a pool was busy.
 
 ## C. The registry: `paseo provider ls --json` (2026-11-07)
 

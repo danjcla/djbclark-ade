@@ -46,7 +46,7 @@ def tier_text(raw):
 def modified_tiers(root):
     raw = mt.load(root / "config/model-tiers.toml", use_cache=False).data
     raw["vendor"]["claude"]["roles"].update(
-        frontier="claude-fable-99", judgment="claude-sonnet-5-5",
+        frontier="claude-fable-99", judgment="claude-sonnet-5-6",
     )
     raw["vendor"]["claude"]["pools"]["frontier"]["pool_family"] = "future_cap"
     raw["model"]["claude-fable-99"] = {"vendor": "claude", "alias": "future-frontier"}
@@ -98,7 +98,7 @@ def test_overlays_affect_router_tokens_sublimits_and_fallback(tree, monkeypatch,
     result = cli(tree, "policy")
     assert result.returncode == 0, result.stderr
     printed = json.loads(result.stdout)["model_tiers"]
-    assert printed["vendor"]["claude"]["roles"]["judgment"] == "claude-sonnet-5-5"
+    assert printed["vendor"]["claude"]["roles"]["judgment"] == "claude-sonnet-5-6"
     assert printed["sublimit_families"] == ["future_cap"]
     assert "future-frontier" in printed["frontier_tokens"]
     assert printed["source"] == "effective"
