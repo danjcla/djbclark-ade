@@ -1,5 +1,7 @@
 # S9 cloud agents ↔ Paseo: updated plan & architecture
 
+**2026-12-31 update.** See the [transport evidence ledger](peer-transport-status.md) before choosing a route. The dated rollout and vendor matrix below describe different tests. Verify each execution environment separately.
+
 Snapshot **2026-12-10** (initial paper slice 2026-11-10; **unpaused by operator
 ruling on 2026-12-06** after a Gemini 4 Carbon frontier architecture/security
 consult and a 4-item `/steps` decision walk; live `vps-hub` cutover on
@@ -46,14 +48,13 @@ S9.4b in-container Paseo daemon pairing).
 ## B. Transport architecture: NATS WSS/443 primary + GitHub fallback (Holepunch/Keet rejected)
 
 1. **Why Holepunch / Keet is explicitly rejected for vendor cloud sandboxes:**
-   Consistent with the 2026-12-04 `holepunch-keet-slice.md` consult, Hyperswarm
-   / HyperDHT depend on UDP hole punching (`libudx`), which managed cloud
-   sandboxes drop at TCP/443 egress proxies; ephemeral containers pay cold DHT
-   joins, require JS/Bare native addons (`libudx`/`libsodium`), and still need
-   an always-on `blind-peer` on `vps-hub` when `bigmac` sleeps. If direct P2P
-   sync between persistent, unrestricted-UDP hosts is ever wanted in Phase 4+,
-   **iroh** (native Rust QUIC with HTTPS/443 relay fallback) goes ahead of a
-   `hyper:` `blind-peer` adapter, and `Autobase` is permanently off the table.
+   Stock interface discovery failed in the managed fixture. Local UDP still
+   worked. Neither that result nor HTTP proxy settings establish WAN UDP
+   behavior for other seats. Ephemeral storage and uncertain bootstrap and
+   relay access make this unsuitable as a default. Keep Iroh and Holepunch
+   as candidates only for a separately approved persistent-host comparison.
+   The [historical pilot](../experiments/holepunch-inbox/README.md) does not
+   establish cloud reachability. Autobase remains excluded.
 2. **Why `ade-nats-cloud` MUST be separate from `ade-nats` (`ADE_COORD_V1`):**
    - `ade-nats` (`100.82.208.87:4222`) enforces a strict single-token `jq -e`
      gate (`site-public-djbclark/nixos/modules/ade-nats.nix`) and runs
@@ -117,7 +118,7 @@ S9.4b in-container Paseo daemon pairing).
    `gate_verdict: "unverified_s5a_deferred"` so `bin/ade-injection-gate` drops
    in cleanly with zero wire migration when S5a reader adoption resumes.
 
-## D. Active vendor bidirectional matrix (updated 2026-12-10)
+## D. Historical vendor bidirectional matrix (2026-12-10)
 
 Prepaid API-credit surfaces (`Claude Managed Agents API` per Carried #16,
 `OpenAI Responses/Agents API` at `$0`, and `Google Gemini Interactions API` per

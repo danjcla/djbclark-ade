@@ -443,16 +443,20 @@ Ordinary stalls and hangs follow this section.
     another lead that has the same gap.
     (1) **Paseo agent:** `paseo send --json --no-wait --behavior queue <id> --prompt '…'` with a named ack (items 1-2).
     (2) **Local Claude Code session outside Paseo:** `ListAgents` + `SendMessage` (item 6).
-    (3a) **Cloud agent reachable via Signed Cloud Inbox (`ade-nats-cloud` WSS, S9 Phase 2+):** Once S9 Phase 2 lands and
-    `ade-nats-cloud` is live, for a cloud session with no Paseo id and no `ListAgents` row, send and receive item-24
+    (3a) **Cloud agent reachable via Signed Cloud Inbox (`ade-nats-cloud` WSS, S9 Phase 2+):** For a cloud session with no
+    Paseo id and no `ListAgents` row, first check [environment-specific delivery evidence](peer-transport-status.md).
+    A broker greeting alone is insufficient. On a verified route, send and receive item-24
     Ed25519-signed envelopes over TLS 1.3 WebSocket (`bin/ade-cloud-client` on the cloud side; `bin/ade-cloud-inbox ingest` +
     `bin/ade-cloud-intake` on the Mac). Every incoming envelope is verified before parse in one ACID SQLite transaction
     (`inbox.db` + replay nonce) and returned strictly inside `<untrusted-cloud-message provenance="cloud" operator_approval="false" ...>`
     fences (never peer or operator approval; `gate_verdict="unverified_s5a_deferred"`). Mac wakeups are constant-template,
     payload-free notifications gated on an idle, unarchived target with zero pending permissions (`docs/s9-cloud-paseo.md` §C).
-    (3b) **Cloud agent reachable only through GitHub (`bin/ade-cloud-relay`):** Fallback when `ade-nats-cloud` WSS egress is
-    unavailable or the cloud session only reads a PR or issue. `bin/ade-cloud-relay send --pr N|--issue N --file MSG` posts a comment with a
-    message id and the exact reply it wants (when a session key is bound, prefer adding `--signed --to ID --sign-key-id KEY_ID` to embed a trailing top-level `ade-signed-message-v1` item-24 Ed25519
+    (3b) **Cloud fallback through GitHub (`bin/ade-cloud-relay`).** Use a permitted issue or PR when
+    WSS is unavailable, signed delivery is unverified, or the agent reads only GitHub. For the S9
+    fallback require a bound session key and recipient verification. Defer authenticated delivery if
+    either is unavailable. Ordinary unsigned issue discussion remains evidence only.
+    `bin/ade-cloud-relay send --pr N|--issue N --file MSG` posts a comment with a
+    message id and the exact reply it wants (for S9 add `--signed --to ID --sign-key-id KEY_ID` to embed a trailing top-level `ade-signed-message-v1` item-24 Ed25519
     envelope under an explicit transport framing grammar — skipping supported closed HTML spans while rejecting unclosed fences,
     unclosed outside-fence HTML blocks, trailing content, and duplicate header keys — bound to `(repo, kind, number, msg_id, header)` while scrubbing signing-key env vars
     including `ADE_SIGN_PRIVATE_KEY_PEM` from `gh` and `git` child processes),
