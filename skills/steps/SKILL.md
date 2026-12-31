@@ -236,8 +236,8 @@ Shared rules for every prompt, whichever tool:
    (a PR or issue body, a draft message, a quoted document): a blockquote or
    plain prose, never `cat` output. Tool-output blocks do not word-wrap
    (Paseo shows a horizontal scrollbar); reply markdown does (djbclark,
-   2026-10-20: "you should always do it that way"). Fixed-width only for
-   diffs, commands and transcripts. The file stays the source of truth for
+   2026-10-20: "you should always do it that way"). Fixed-width only for text he must
+   copy and paste himself (rule 6b). The file stays the source of truth for
    `--body-file`. Memory: `feedback_long_text_as_wrapped_prose.md`.
 6a. **Show it in a message before the card, never only promise it.** If the choice
     is "post/apply this text", write the full text in a reply message first, then
@@ -246,6 +246,10 @@ Shared rules for every prompt, whichever tool:
     void and nothing is posted (2026-12-03: three cards on a PR comment went out
     with no draft shown, so "as written" answered nothing). After the card, read
     back what the pick authorizes before acting if the text was long or changed.
+6b. **Every draft gets a picklist (operator, 2026-12-31, 11:23 AM ET).** Put
+    drafts and other items needing Daniel's decision (for example, a reply ready
+    to post) in a picklist, not only as prose. Use code blocks only for text he
+    must copy and paste himself, never for things the agent can post or do itself.
 
 ### 2a. `AskUserQuestion` (arrow keys)
 

@@ -81,7 +81,8 @@ P. **Search preflight (nothing else starts until it passes).** Research
       different provider, proceed without that family, stop), and follow
       [`steps`](../steps/SKILL.md) section 2 rules 2b and 3: include doing the
       work and shipping it unless there is a great reason not to, and end with
-      a free-text "Other". Work through the answer with them.
+      a free-text "Other".
+      Put drafts and other items needing Daniel's decision (for example, a reply ready to post) in a picklist, not only as prose. Use code blocks only for text he must copy and paste himself, never for things the agent can post or do itself. Work through the answer with them.
    4. **Restart** `/research` at this step once the fix lands, reusing the
       same run folder: slices that already passed and rows already saved stay
       (rule 8); only the failed routes re-probe and re-run.

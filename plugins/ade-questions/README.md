@@ -90,7 +90,7 @@ echoed) and rejects unknown fields. The store's per-item records are the contrac
 
 ## Central screen
 
-Producers building a multiple-choice question set `allow_free_text: true`, which shows a free-text field after the regular options without replacing any of them. Unless there is a great reason not to, include an option to just do the work and merge or ship it, within this pilot's existing limits (see [`steps`](../../skills/steps/SKILL.md) section 2 rules 2b and 3).
+Producers building a multiple-choice question set `allow_free_text: true`, which shows a free-text field after the regular options without replacing any of them. Unless there is a great reason not to, include an option to just do the work and merge or ship it, within this pilot's existing limits (see [`steps`](../../skills/steps/SKILL.md) section 2 rules 2b and 3). Put drafts and other items needing Daniel's decision (for example, a reply ready to post) in a picklist, not only as prose. Use code blocks only for text he must copy and paste himself, never for things the agent can post or do itself (`steps` section 2 rule 6b).
 
 One sidebar entry, two views. **Action** (default): inert cards, numbered options, a "(Recommended)" badge that never preselects,
 explicit per-item Submit, no bulk accept, grouping/filtering as a view only, drafts keyed by `(store_id, question_id,

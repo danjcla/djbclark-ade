@@ -53,6 +53,7 @@ Nickel `6.0+` renders `nickel_browser:modal` in Chromium WebEngine. Baseline eve
 **Design checklist:**
 - Pure `#000` on `#fff`, 2–3px solid borders, >=48px tap targets, pagination instead of scrollbars, and zero animations, shadows, or gradients that ghost on Kaleido 3 / e-ink.
 - Require explicit `POST` **Submit** (never auto-submit on tap or preselect a destructive default) and reject stale/duplicate `request_id`/`revision` tokens on the server.
+- Put drafts and other items needing Daniel's decision (for example, a reply ready to post) in a picklist, not only as prose. Use code blocks only for text he must copy and paste himself, never for things the agent can post or do itself.
 - Use the `other` text only when `choice` is `other`; reject a missing choice and an empty or whitespace-only Other answer on the server.
 - Optional `Nickelite` CSS injection (`nickel_browser:modal:<url> <css>`) hides extraneous browser chrome while preserving the modal close button (verify per firmware build before hiding controls).
 
