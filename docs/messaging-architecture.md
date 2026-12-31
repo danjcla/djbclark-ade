@@ -7,7 +7,7 @@ Ratified 2026-12-07; amended 2026-12-10 (operator `/steps`: 4-class `max_queue_w
 | Transport | Responsibility |
 |---|---|
 | NATS JetStream | Authoritative coordination, ownership and operation receipts for enrolled roles. S9 uses its isolated `ade-nats-cloud` broker. |
-| Local disk, Holepunch and GitHub | Local request and receipt files anchor ordinary unenrolled messages. Holepunch can carry ordinary messages between peers. GitHub provides the Tier 2 fallback. |
+| Local disk and GitHub | Local request and receipt files anchor ordinary unenrolled messages. Signed GitHub relay is the authorized Tier 2 fallback where accessible. Holepunch remains a [historical ordinary-inbox experiment](peer-transport-status.md). |
 | Paseo | Runs local turns. An explicit queued prompt wakes the recipient to work. A small set of local control requests can qualify for native steer. |
 
 Store the request and its receipt location before sending an ordinary wake

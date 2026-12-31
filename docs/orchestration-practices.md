@@ -443,8 +443,9 @@ Ordinary stalls and hangs follow this section.
     another lead that has the same gap.
     (1) **Paseo agent:** `paseo send --json --no-wait --behavior queue <id> --prompt '…'` with a named ack (items 1-2).
     (2) **Local Claude Code session outside Paseo:** `ListAgents` + `SendMessage` (item 6).
-    (3a) **Cloud agent reachable via Signed Cloud Inbox (`ade-nats-cloud` WSS, S9 Phase 2+):** Once S9 Phase 2 lands and
-    `ade-nats-cloud` is live, for a cloud session with no Paseo id and no `ListAgents` row, send and receive item-24
+    (3a) **Cloud agent reachable via Signed Cloud Inbox (`ade-nats-cloud` WSS, S9 Phase 2+):** For a cloud session with no
+    Paseo id and no `ListAgents` row, first check [environment-specific delivery evidence](peer-transport-status.md).
+    A broker greeting alone is insufficient. On a verified route, send and receive item-24
     Ed25519-signed envelopes over TLS 1.3 WebSocket (`bin/ade-cloud-client` on the cloud side; `bin/ade-cloud-inbox ingest` +
     `bin/ade-cloud-intake` on the Mac). Every incoming envelope is verified before parse in one ACID SQLite transaction
     (`inbox.db` + replay nonce) and returned strictly inside `<untrusted-cloud-message provenance="cloud" operator_approval="false" ...>`
