@@ -871,9 +871,17 @@ def test_manifest_rejects_settings_on_a_disabled_plugin(fleet):
         ade_paseo_plugins.load_manifest(manifest.read_bytes())
 
 
-def test_genui_registry_install_on_operator_hosts_only():
+def test_genui_fork_install_on_operator_hosts_only():
     rows = ade_paseo_plugins.load_manifest((ROOT / "config/paseo-plugins.toml").read_bytes())
     plugin = next(p for p in rows if p["id"] == "genui")
+    assert plugin["kind"] == "owned"
+    assert plugin["source"] == "git"
+    assert plugin["fork"] is True
+    assert plugin["url"] == "https://github.com/frdminc/paseo-plugin-genui.git"
+    expected_cmd = [
+        "install", "--id", "genui", "--pin", "--",
+        "git:https://github.com/frdminc/paseo-plugin-genui.git",
+    ]
     for host in ("mac", "bigmac", "vps-hub", "dann"):
         row, = ade_paseo_plugins.inventory([plugin], {}, host, pin_capable=True)
         action, commands = ade_paseo_plugins.plan(plugin, row, pin_capable=True)
@@ -881,7 +889,15 @@ def test_genui_registry_install_on_operator_hosts_only():
             assert not row["in_scope"] and action == "none" and not commands
         else:
             assert row["in_scope"] and action == "installed"
-            assert commands == [["install", "--id", "genui", "--", "plugins.paseo.sh/anh-chu/genui"]]
+            assert commands == [expected_cmd]
+    upstream = ade_paseo_plugins.observed(
+        {"id": "genui", "enabled": True, "status": "running", "installation": {"identity": {"kind": "npm", "packageName": "paseo-plugin-genui", "pluginPath": "."}}},
+        {"kind": "npm", "registry": {"url": "https://plugins.paseo.sh", "id": "anh-chu/genui"}},
+    )
+    row, = ade_paseo_plugins.inventory([plugin], {"genui": upstream}, "vps-hub", pin_capable=True)
+    action, commands = ade_paseo_plugins.plan(plugin, row, pin_capable=True)
+    assert row["state"] == "upstream_binding" and action == "migrated"
+    assert commands == [["remove", "genui"], expected_cmd]
 
 
 def test_repo_manifest_declares_better_paseo_turn_references():
