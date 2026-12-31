@@ -24,16 +24,52 @@ SCRIPT = BIN / "ade-paseo-tab-watch"
 
 
 class FakeWs:
-    def __init__(self, agents, timeline_err=None, timeline_delay=0.0, list_delay=0.0, fresh_map=None, clock=None):
+    def __init__(
+        self,
+        agents,
+        timeline_err=None,
+        timeline_delay=0.0,
+        list_delay=0.0,
+        fresh_map=None,
+        clock=None,
+        queues=None,
+        promote_responses=None,
+    ):
         self._agents = agents
         self._timeline_err = timeline_err or {}
         self._timeline_delay = timeline_delay
         self._list_delay = list_delay
         self._fresh_map = fresh_map or {}
         self._clock = clock
+        self._queues = queues or {}
+        self._promote_responses = promote_responses or {}
+        self.server_info = {"features": {"agentMessageQueue": True}}
         self.probed_timelines: list[str] = []
         self.sent_notices: list[tuple[str, str, str]] = []
+        self.promotions: list[tuple[str, str, str]] = []
         self.list_commands_called = False
+
+    def rpc(self, msg, expected_type=None, timeout=None):
+        rtype = msg.get("type")
+        if rtype == "agent.queue.sync.request":
+            aid = msg["args"]["agentId"]
+            q = self._queues.get(aid) or {"held": False, "readiness": None, "items": []}
+            return {
+                "type": "agent.queue.sync.response",
+                "snapshot": {
+                    "meta": {"held": q.get("held", False), "readiness": q.get("readiness")},
+                    "items": [{"seq": i, "value": it} for i, it in enumerate(q.get("items", []))],
+                },
+                "error": None,
+            }, None
+        if rtype == "agent.queue.promote.request":
+            aid = msg["agentId"]
+            mid = msg["messageId"]
+            beh = msg["activeTurnBehavior"]
+            self.promotions.append((aid, mid, beh))
+            resp = self._promote_responses.get((aid, mid), {"promoted": True, "dispatchedIds": [mid], "reason": None, "error": None})
+            return {"type": "agent.queue.promote.response", **resp}, None
+        raise AssertionError(f"unexpected rpc: {rtype}")
 
     def fetch_agents(self, **_kwargs):
         if self._clock is not None:
@@ -337,7 +373,7 @@ def test_plist_catalog_and_render_launchd_and_systemd(tmp_path):
         plist = plistlib.load(fh)
     assert plist["Label"] == LABEL
     assert plist["SuccessExitStatus"] == [1]
-    assert plist["StartInterval"] == 300
+    assert plist["StartInterval"] == 120
 
     inventory = tomllib.loads((ROOT / "config" / "ade.toml").read_text())["install"]
     row = next(j for j in inventory["jobs"] if j["name"] == "ade-paseo-tab-watch")
@@ -356,3 +392,193 @@ def test_plist_catalog_and_render_launchd_and_systemd(tmp_path):
     assert "SuccessExitStatus=1" in svc
     rendered_launchd = S.render_launchd(job)
     assert LABEL in rendered_launchd
+
+
+def test_queue_drain_running_steerable_and_idle_held_stay_quiet(tmp_path, capsys):
+    now_ts = 1798754400.0  # 2026-12-31T22:00:00Z
+    agents = [
+        {"id": "mac-run", "status": "running", "cwd": "/Users/djbclark/src/paseo"},
+        {"id": "mac-idle", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
+        {"id": "mac-user", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
+    ]
+    queues = {
+        "mac-run": {
+            "held": False,
+            "readiness": {
+                "isRunning": True,
+                "isCompacting": False,
+                "canSteer": True,
+                "pendingPermissionsCount": 0,
+                "steerBlockedReason": None,
+            },
+            "items": [
+                {
+                    "id": "msg-run-old",
+                    "seq": 10,
+                    "enqueuedAt": "2026-12-31T21:55:00Z",  # 300s >= 180s
+                    "sender": {"kind": "agent_message", "agentId": "peer-1"},
+                    "held": False,
+                    "state": "queued",
+                }
+            ],
+        },
+        "mac-idle": {
+            "held": True,
+            "readiness": {
+                "isRunning": False,
+                "isCompacting": False,
+                "canSteer": True,
+                "pendingPermissionsCount": 0,
+                "steerBlockedReason": None,
+            },
+            "items": [
+                {
+                    "id": "msg-idle-held",
+                    "seq": 2,
+                    "enqueuedAt": "2026-12-31T21:59:30Z",  # 30s >= 15s
+                    "sender": {"kind": "system", "label": "ade:test"},
+                    "held": True,
+                    "state": "queued",
+                }
+            ],
+        },
+        "mac-user": {
+            "held": True,
+            "readiness": {
+                "isRunning": False,
+                "isCompacting": False,
+                "canSteer": True,
+                "pendingPermissionsCount": 0,
+                "steerBlockedReason": None,
+            },
+            "items": [
+                {
+                    "id": "msg-human",
+                    "seq": 1,
+                    "enqueuedAt": "2026-12-31T21:40:00Z",
+                    "sender": {"kind": "user"},
+                    "held": True,
+                    "state": "queued",
+                }
+            ],
+        },
+    }
+    ws = FakeWs(agents, queues=queues)
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    calls: list[list[str]] = []
+
+    def fake_run(argv, _timeout):
+        calls.append(argv)
+        return 0, "", ""
+
+    state_file = tmp_path / "state.json"
+    rc = W.main(
+        ["--apply", "--notify", "--no-daemon-logs", "--json", "--unstick-bin", "", "--hermes-ping", "hp", "--state-file", str(state_file)],
+        fleet_factory=lambda: fleet,
+        run=fake_run,
+        now=lambda: now_ts,
+        watcher_lookup=lambda _ws: "watch-1",
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert sorted(ws.promotions) == [
+        ("mac-idle", "msg-idle-held", "steer"),
+        ("mac-run", "msg-run-old", "steer"),
+    ]
+    assert all(f["remediation"] == "promoted_in_place" for f in out["findings"])
+    assert calls == []
+    assert ws.sent_notices == []
+
+    # Second run inside promote cooldown skips re-promoting the same message ID.
+    ws.promotions.clear()
+    rc2 = W.main(
+        ["--apply", "--notify", "--no-daemon-logs", "--json", "--unstick-bin", "", "--hermes-ping", "hp", "--state-file", str(state_file)],
+        fleet_factory=lambda: fleet,
+        run=fake_run,
+        now=lambda: now_ts + 60.0,
+        watcher_lookup=lambda _ws: "watch-1",
+    )
+    assert rc2 == 1
+    assert ws.promotions == []
+
+
+def test_queue_blockers_self_and_failed_promote_notify_user(tmp_path, monkeypatch, capsys):
+    now_ts = 1798754400.0
+    monkeypatch.setenv("PASEO_AGENT_ID", "self-agent")
+    old_ts = "2026-12-31T21:50:00Z"  # 600s >= 180s
+    base_ready = {
+        "isRunning": True,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+    agents = [
+        {"id": "self-agent", "status": "running", "cwd": "/home/djbclark"},
+        {"id": "a-perm", "status": "running", "cwd": "/home/djbclark/src/paseo", "pendingPermissions": [{"id": "p"}]},
+        {"id": "a-compact", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-nosteer", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-blocked", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-closed", "status": "closed", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-error", "status": "error", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-human-ahead", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-switch", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-dann", "status": "running", "cwd": "/home/djbclark/src/techno-euphora"},
+        {"id": "a-fail", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+    ]
+    def item(mid, seq=5, kind="agent_message", **extra):
+        return {"id": mid, "seq": seq, "enqueuedAt": old_ts, "sender": {"kind": kind}, "held": False, "state": "queued", **extra}
+
+    queues = {
+        "self-agent": {"readiness": base_ready, "items": [item("m-self")]},
+        "a-perm": {"readiness": {**base_ready, "pendingPermissionsCount": 1}, "items": [item("m-perm")]},
+        "a-compact": {"readiness": {**base_ready, "isCompacting": True}, "items": [item("m-comp")]},
+        "a-nosteer": {"readiness": {**base_ready, "canSteer": False}, "items": [item("m-ns")]},
+        "a-blocked": {"readiness": {**base_ready, "steerBlockedReason": "nosteer_until"}, "items": [item("m-blk")]},
+        "a-closed": {"readiness": {**base_ready, "isRunning": False}, "items": [item("m-cls")]},
+        "a-error": {"readiness": {**base_ready, "isRunning": False}, "items": [item("m-err")]},
+        "a-human-ahead": {"readiness": base_ready, "items": [item("m-u", seq=1, kind="user"), item("m-a", seq=2)]},
+        "a-switch": {"readiness": base_ready, "items": [item("m-sw", seq=2, providerSwitch={"provider": "claude"})]},
+        "a-dann": {"readiness": base_ready, "items": [item("m-dann")]},
+        "a-fail": {"readiness": base_ready, "items": [item("m-fail")]},
+    }
+    ws = FakeWs(
+        agents,
+        queues=queues,
+        promote_responses={("a-fail", "m-fail"): {"promoted": False, "reason": None, "error": "boom"}},
+    )
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    calls: list[list[str]] = []
+
+    def fake_run(argv, _timeout):
+        calls.append(argv)
+        return 0, "", ""
+
+    rc = W.main(
+        ["--apply", "--notify", "--no-daemon-logs", "--json", "--unstick-bin", "", "--hermes-ping", "hp", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        run=fake_run,
+        now=lambda: now_ts,
+        watcher_lookup=lambda _ws: "watch-1",
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert ws.promotions == [("a-fail", "m-fail", "steer")]
+    blockers = {f["agent_id"]: f["extra"].get("blocker") for f in out["findings"] if f["kind"] == "queue_cross_agent_blocked"}
+    assert "self-agent" not in {f["agent_id"] for f in out["findings"]}
+    assert blockers == {
+        "a-perm": "pending_permissions",
+        "a-compact": "agent_compacting",
+        "a-nosteer": "running_cannot_steer",
+        "a-blocked": "steer_blocked:nosteer_until",
+        "a-closed": "agent_closed",
+        "a-error": "agent_error",
+        "a-human-ahead": "human_item_ahead",
+        "a-switch": "provider_or_mode_switch",
+        "a-dann": "dann_self_sufficient",
+    }
+    fail_f = next(f for f in out["findings"] if f["agent_id"] == "a-fail")
+    assert fail_f["severity"] == "alert"
+    assert fail_f["remediation"] == "promote_failed:boom"
+    assert len(calls) == 1 and calls[0][0] == "hp"
+    assert len(ws.sent_notices) == 1

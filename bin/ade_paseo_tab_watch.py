@@ -8,6 +8,11 @@ macOS and Linux. Inspects every enabled registered Paseo box via ``ade_paseo_fle
   3. tab_error_state                    non-archived agent with status == "error"
   4. tab_stuck_initializing             initializing/starting agent stale past --init-stuck-s
   5. daemon_delivery_storm              local systemd journalctl burst of delivery errors or ws_slow_request
+  6. queue_cross_agent_drainable /      cross-agent messages (agent_message / agent_notification / system)
+     queue_cross_agent_blocked          queued past threshold (--queue-drain-after-s, default 180 s; paired
+                                        with StartInterval 120 s => <= 5 min). Promotes via
+                                        agent.queue.promote.request ("steer") only when every safety guard
+                                        passes; otherwise skips promotion and notifies the user.
 
 Dann (`host == "dann"` or `techno-euphora` repo/cwd) is observe-only (skills/watch/SKILL.md §3b).
 Never restarts paseo.service, never answers permission cards, never stops running paid work, and
@@ -54,11 +59,21 @@ DEFAULT_DELIVERY_ERR_THRESHOLD = 20
 DEFAULT_SLOW_REQ_THRESHOLD = 15
 DEFAULT_RENOTIFY_AFTER_S = 3600.0
 DEFAULT_REMEDIATE_COOLDOWN_S = 1800.0
+DEFAULT_QUEUE_DRAIN_AFTER_S = 180.0
+DEFAULT_QUEUE_IDLE_HELD_AFTER_S = 15.0
+DEFAULT_QUEUE_IDLE_STUCK_AFTER_S = 60.0
+DEFAULT_PROMOTE_COOLDOWN_S = 300.0
 DEFAULT_REPROBE_BACKOFF_S = 2.0
 DEFAULT_CLI_TIMEOUT_S = 20.0
 STATE_DEFAULT = Path("~/.local/state/djbclark-ade/paseo-tab-watch/state.json")
 ORIGIN = "ade:paseo-tab-watch"
 PROBED_STATUSES = frozenset({"idle", "running", "initializing", "starting", "error"})
+CROSS_AGENT_SENDER_KINDS = frozenset({"agent_message", "agent_notification", "system"})
+CLEAN_DRAIN_REMEDIATIONS = frozenset({
+    "promoted_in_place",
+    "already_drained:not_found",
+    "already_drained:already_dispatching",
+})
 SEVERITY_RANK = {"warn": 1, "alert": 2}
 MAX_STATE_BYTES = 8 * 1024 * 1024
 MAX_NOTIFY_FINDINGS = 12
@@ -168,7 +183,7 @@ def _default_unstick_bin() -> str:
 
 
 def _load_state(path: Path) -> dict[str, Any]:
-    empty: dict[str, Any] = {"notified": {}, "remediated": {}}
+    empty: dict[str, Any] = {"notified": {}, "remediated": {}, "promoted": {}}
     if not path.exists():
         return empty
     try:
@@ -180,7 +195,8 @@ def _load_state(path: Path) -> dict[str, Any]:
             return empty
         notified = data.get("notified") if isinstance(data.get("notified"), dict) else {}
         remediated = data.get("remediated") if isinstance(data.get("remediated"), dict) else {}
-        return {"notified": notified, "remediated": remediated}
+        promoted = data.get("promoted") if isinstance(data.get("promoted"), dict) else {}
+        return {"notified": notified, "remediated": remediated, "promoted": promoted}
     except (OSError, ValueError):
         return empty
 
@@ -271,6 +287,253 @@ def _check_daemon_logs(
     return findings, meta
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def sync_agent_queue(ws: Any, agent_id: str, *, timeout: float = DEFAULT_RPC_TIMEOUT_S) -> Optional[dict[str, Any]]:
+    """Read an agent's queue via agent.queue.sync.request without waking closed agents."""
+    rpc = getattr(ws, "rpc", None)
+    if not callable(rpc):
+        return None
+    server_info = getattr(ws, "server_info", None)
+    if isinstance(server_info, Mapping):
+        features = server_info.get("features")
+        if isinstance(features, Mapping) and features.get("agentMessageQueue") is not True:
+            return None
+    payload, _ = rpc(
+        {"type": "agent.queue.sync.request", "args": {"agentId": agent_id}},
+        expected_type="agent.queue.sync.response",
+        timeout=timeout,
+    )
+    if not isinstance(payload, Mapping) or payload.get("error"):
+        raise DaemonError(str((payload or {}).get("error") or "invalid queue sync response"))
+    snap = payload.get("snapshot") if isinstance(payload.get("snapshot"), Mapping) else {}
+    meta = snap.get("meta") if isinstance(snap.get("meta"), Mapping) else {}
+    raw_items = snap.get("items") if isinstance(snap.get("items"), list) else []
+    items: list[dict[str, Any]] = []
+    for entry in raw_items:
+        if isinstance(entry, Mapping) and isinstance(entry.get("value"), Mapping):
+            items.append(dict(entry["value"]))
+    readiness = meta.get("readiness") if isinstance(meta.get("readiness"), Mapping) else None
+    return {
+        "held": bool(meta.get("held")),
+        "readiness": dict(readiness) if readiness is not None else None,
+        "items": items,
+    }
+
+
+def promote_agent_queue_item(
+    ws: Any,
+    agent_id: str,
+    message_id: str,
+    *,
+    timeout: float = DEFAULT_RPC_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Promote one queued item via agent.queue.promote.request with activeTurnBehavior='steer'."""
+    rpc = getattr(ws, "rpc", None)
+    if not callable(rpc):
+        return {"promoted": False, "dispatched_ids": [], "reason": None, "error": "rpc-unavailable"}
+    payload, _ = rpc(
+        {
+            "type": "agent.queue.promote.request",
+            "agentId": agent_id,
+            "messageId": message_id,
+            "activeTurnBehavior": "steer",
+        },
+        expected_type="agent.queue.promote.response",
+        timeout=max(timeout, 20.0),
+    )
+    if not isinstance(payload, Mapping):
+        return {"promoted": False, "dispatched_ids": [], "reason": None, "error": "malformed-response"}
+    dispatched = payload.get("dispatchedIds")
+    dispatched_ids = [str(x) for x in dispatched] if isinstance(dispatched, list) else []
+    return {
+        "promoted": payload.get("promoted") is True,
+        "dispatched_ids": dispatched_ids,
+        "reason": payload.get("reason") if isinstance(payload.get("reason"), str) else None,
+        "error": payload.get("error") if isinstance(payload.get("error"), str) else None,
+    }
+
+
+def _queue_readiness_flags(agent: Mapping[str, Any], queue_data: Mapping[str, Any]) -> tuple[bool, bool, bool, Optional[str], bool]:
+    """Return (is_running, is_compacting, can_steer, steer_blocked_reason, perms_ok)."""
+    status = str(agent.get("status") or "").lower()
+    readiness = queue_data.get("readiness") if isinstance(queue_data.get("readiness"), Mapping) else None
+    pending_ok = len(_pending_permissions(agent)) == 0
+    if readiness is not None:
+        ppc = readiness.get("pendingPermissionsCount")
+        if ppc is not None and (not _is_int(ppc) or ppc != 0):
+            pending_ok = False
+        is_running = bool(readiness.get("isRunning"))
+        is_compacting = bool(readiness.get("isCompacting"))
+        can_steer = bool(readiness.get("canSteer"))
+        raw_blocked = readiness.get("steerBlockedReason")
+        steer_blocked = str(raw_blocked).strip() if raw_blocked else None
+        return is_running, is_compacting, can_steer, steer_blocked, pending_ok
+    return status == "running", False, False, None, pending_ok
+
+
+def _evaluate_queue_blocker(
+    agent: Mapping[str, Any],
+    queue_data: Mapping[str, Any],
+    item: Mapping[str, Any],
+    items_sorted: list[dict[str, Any]],
+    *,
+    dann_agent: bool,
+    self_agent_id: str,
+) -> Optional[str]:
+    """Return a blocker reason if promoting `item` would be unsafe, else None."""
+    if dann_agent:
+        return "dann_self_sufficient"
+    agent_id = str(agent.get("id") or "")
+    if self_agent_id and agent_id == self_agent_id:
+        return "self_agent"
+    if agent.get("archivedAt") is not None or agent.get("archived") is True:
+        return "agent_archived"
+    status = str(agent.get("status") or "").lower()
+    if status == "closed":
+        return "agent_closed"
+    if status == "error":
+        return "agent_error"
+    is_running, is_compacting, can_steer, steer_blocked, perms_ok = _queue_readiness_flags(agent, queue_data)
+    readiness = queue_data.get("readiness")
+    if status in {"initializing", "starting"} and not (isinstance(readiness, Mapping) and not is_running and not is_compacting):
+        return "agent_initializing"
+    if not perms_ok:
+        return "pending_permissions"
+    if is_compacting:
+        return "agent_compacting"
+    if is_running and not can_steer:
+        return "running_cannot_steer"
+    if is_running and steer_blocked:
+        return f"steer_blocked:{steer_blocked}"
+
+    item_seq = item.get("seq")
+    for other in items_sorted:
+        if str(other.get("state") or "queued").lower() != "queued":
+            continue
+        other_seq = other.get("seq")
+        sender = other.get("sender") if isinstance(other.get("sender"), Mapping) else {}
+        sender_kind = str(sender.get("kind") or "").lower()
+        if _is_int(item_seq) and _is_int(other_seq):
+            if other_seq < item_seq and sender_kind == "user":
+                return "human_item_ahead"
+            if is_running and other_seq <= item_seq and (other.get("providerSwitch") or other.get("sessionMode") is not None):
+                return "provider_or_mode_switch"
+        elif other is item and is_running and (other.get("providerSwitch") or other.get("sessionMode") is not None):
+            return "provider_or_mode_switch"
+    return None
+
+
+def _sort_queue_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        items,
+        key=lambda it: (0, int(it["seq"])) if _is_int(it.get("seq")) else (1, 0),
+    )
+
+
+def _check_agent_queue_findings(
+    ws: Any,
+    agent: Mapping[str, Any],
+    *,
+    host_name: str,
+    server_id: str,
+    dann_agent: bool,
+    self_agent_id: str,
+    ts_now: float,
+    queue_drain_after_s: float,
+    queue_idle_drain_after_s: float,
+    rpc_timeout_s: float,
+) -> tuple[list[Finding], int]:
+    agent_id = str(agent.get("id") or "")
+    status = str(agent.get("status") or "").lower()
+    queue_data = sync_agent_queue(ws, agent_id, timeout=rpc_timeout_s)
+    if queue_data is None:
+        return [], 0
+    items_sorted = _sort_queue_items(queue_data["items"])
+    if not items_sorted:
+        return [], 0
+    is_running, is_compacting, _can_steer, _steer_blocked, _perms_ok = _queue_readiness_flags(agent, queue_data)
+    findings: list[Finding] = []
+    emitted_drainable = False
+    for item in items_sorted:
+        if str(item.get("state") or "queued").lower() != "queued":
+            continue
+        item_id = str(item.get("id") or "")
+        if not item_id:
+            continue
+        sender = item.get("sender") if isinstance(item.get("sender"), Mapping) else {}
+        sender_kind = str(sender.get("kind") or "").lower()
+        if sender_kind not in CROSS_AGENT_SENDER_KINDS:
+            continue
+        enqueued_ts = _parse_iso_ts(item.get("enqueuedAt"))
+        if enqueued_ts is None:
+            continue
+        age_s = ts_now - enqueued_ts
+        item_held = bool(item.get("held") or queue_data.get("held"))
+        if not is_running and not is_compacting and status == "idle":
+            threshold = queue_idle_drain_after_s if item_held else min(DEFAULT_QUEUE_IDLE_STUCK_AFTER_S, queue_drain_after_s)
+        else:
+            threshold = queue_drain_after_s
+        if age_s < threshold:
+            continue
+        blocker = _evaluate_queue_blocker(
+            agent,
+            queue_data,
+            item,
+            items_sorted,
+            dann_agent=dann_agent,
+            self_agent_id=self_agent_id,
+        )
+        if blocker == "self_agent":
+            continue
+        if blocker is not None:
+            findings.append(
+                Finding(
+                    key=f"{host_name}|{agent_id}|{item_id}|queue_cross_agent_blocked",
+                    kind="queue_cross_agent_blocked",
+                    severity="alert",
+                    host=host_name,
+                    server_id=server_id,
+                    agent_id=agent_id,
+                    status=status,
+                    detail=f"cross-agent msg {item_id[:7]} queued {int(age_s)}s on {agent_id[:7]} NOT drained ({blocker})",
+                    dann_self_sufficient=dann_agent,
+                    extra={
+                        "message_id": item_id,
+                        "age_s": round(age_s, 1),
+                        "blocker": blocker,
+                        "sender_kind": sender_kind,
+                        "held": item_held,
+                    },
+                )
+            )
+        elif not emitted_drainable:
+            emitted_drainable = True
+            findings.append(
+                Finding(
+                    key=f"{host_name}|{agent_id}|{item_id}|queue_cross_agent_drainable",
+                    kind="queue_cross_agent_drainable",
+                    severity="warn",
+                    host=host_name,
+                    server_id=server_id,
+                    agent_id=agent_id,
+                    status=status,
+                    detail=f"cross-agent msg {item_id[:7]} queued {int(age_s)}s on {agent_id[:7]} ({status}, held={item_held}) ready to drain",
+                    dann_self_sufficient=dann_agent,
+                    extra={
+                        "message_id": item_id,
+                        "age_s": round(age_s, 1),
+                        "sender_kind": sender_kind,
+                        "held": item_held,
+                        "seq": item.get("seq"),
+                    },
+                )
+            )
+    return findings, len(items_sorted)
+
+
 def scan_fleet(
     fleet: Any,
     *,
@@ -279,6 +542,10 @@ def scan_fleet(
     rpc_timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
     init_stuck_s: float = DEFAULT_INIT_STUCK_S,
     check_daemon_logs: bool = True,
+    check_queue_drain: bool = True,
+    queue_drain_after_s: float = DEFAULT_QUEUE_DRAIN_AFTER_S,
+    queue_idle_drain_after_s: float = DEFAULT_QUEUE_IDLE_HELD_AFTER_S,
+    self_agent_id: str = "",
     log_window_s: float = DEFAULT_LOG_WINDOW_S,
     delivery_err_threshold: int = DEFAULT_DELIVERY_ERR_THRESHOLD,
     slow_req_threshold: int = DEFAULT_SLOW_REQ_THRESHOLD,
@@ -293,6 +560,8 @@ def scan_fleet(
     hosts_summary: list[dict[str, Any]] = []
     skipped_closed = 0
     probed_tabs = 0
+    queues_checked = 0
+    queued_items_seen = 0
 
     for server_id in servers:
         host_name = fleet.host_name(server_id) or server_id
@@ -366,6 +635,25 @@ def scan_fleet(
                         continue
                     status = str(agent.get("status") or "").lower()
                     dann_agent = _is_dann_agent(host_name, agent)
+                    if check_queue_drain:
+                        try:
+                            q_findings, q_count = _check_agent_queue_findings(
+                                ws,
+                                agent,
+                                host_name=host_name,
+                                server_id=server_id,
+                                dann_agent=dann_agent,
+                                self_agent_id=self_agent_id,
+                                ts_now=ts_now,
+                                queue_drain_after_s=queue_drain_after_s,
+                                queue_idle_drain_after_s=queue_idle_drain_after_s,
+                                rpc_timeout_s=rpc_timeout_s,
+                            )
+                            queues_checked += 1
+                            queued_items_seen += q_count
+                            findings.extend(q_findings)
+                        except (DaemonError, OSError, TimeoutError):
+                            pass
                     if status == "closed":
                         row_summary["skipped_closed"] += 1
                         skipped_closed += 1
@@ -481,6 +769,8 @@ def scan_fleet(
         "hosts": hosts_summary,
         "probed_tabs": probed_tabs,
         "skipped_closed": skipped_closed,
+        "queues_checked": queues_checked,
+        "queued_items_seen": queued_items_seen,
         "daemon_logs": daemon_logs_meta,
     }
     return findings, meta
@@ -494,6 +784,7 @@ def remediate_findings(
     dry_run: bool = False,
     self_agent_id: str = "",
     remediate_cooldown_s: float = DEFAULT_REMEDIATE_COOLDOWN_S,
+    promote_cooldown_s: float = DEFAULT_PROMOTE_COOLDOWN_S,
     reprobe_backoff_s: float = DEFAULT_REPROBE_BACKOFF_S,
     rpc_timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
     allow_handoff: bool = False,
@@ -519,10 +810,81 @@ def remediate_findings(
         actions.append({"action": "ade-unstick-ask", "status": "would-run"})
 
     remediated_map: dict[str, Any] = state.setdefault("remediated", {})
+    promoted_map: dict[str, Any] = state.setdefault("promoted", {})
     local_server = fleet.local_server
     ts_now = now()
 
     for f in findings:
+        if f.kind == "queue_cross_agent_drainable":
+            msg_id = str(f.extra.get("message_id") or "")
+            if not f.agent_id or not msg_id:
+                continue
+            if f.dann_self_sufficient:
+                f.remediation = "skipped-dann-self-sufficient"
+                continue
+            if self_agent_id and f.agent_id == self_agent_id:
+                f.remediation = "skipped-self"
+                continue
+            promo_key = f"{f.host}|{f.agent_id}|{msg_id}"
+            last_promo = promoted_map.get(promo_key)
+            if isinstance(last_promo, (int, float)) and (ts_now - float(last_promo)) < promote_cooldown_s:
+                f.remediation = "skipped-cooldown"
+                continue
+            if dry_run:
+                f.remediation = "would-promote"
+                continue
+            try:
+                with fleet.connect(f.server_id) as ws:
+                    fresh_agent = ws.fetch_agent(f.agent_id, timeout=rpc_timeout_s)
+                    fresh_queue = sync_agent_queue(ws, f.agent_id, timeout=rpc_timeout_s)
+                    if fresh_queue is None:
+                        f.severity = "alert"
+                        f.remediation = "promote_failed:queue-api-unavailable"
+                        actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
+                        continue
+                    items_sorted = _sort_queue_items(fresh_queue["items"])
+                    target_item = next(
+                        (it for it in items_sorted if str(it.get("id") or "") == msg_id and str(it.get("state") or "queued").lower() == "queued"),
+                        None,
+                    )
+                    if target_item is None:
+                        f.remediation = "already_drained:not_found"
+                        actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
+                        continue
+                    blocker = _evaluate_queue_blocker(
+                        fresh_agent,
+                        fresh_queue,
+                        target_item,
+                        items_sorted,
+                        dann_agent=_is_dann_agent(f.host, fresh_agent),
+                        self_agent_id=self_agent_id,
+                    )
+                    if blocker is not None:
+                        f.kind = "queue_cross_agent_blocked"
+                        f.severity = "alert"
+                        f.remediation = f"blocked:{blocker}"
+                        f.extra["blocker"] = blocker
+                        f.detail = f"cross-agent msg {msg_id[:7]} on {f.agent_id[:7]} NOT drained on recheck ({blocker})"
+                        actions.append({"action": "promote-blocked", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "blocker": blocker})
+                        continue
+                    res = promote_agent_queue_item(ws, f.agent_id, msg_id, timeout=rpc_timeout_s)
+            except (DaemonError, OSError, TimeoutError) as exc:
+                f.severity = "alert"
+                f.remediation = f"promote_failed:{_clean(exc, 80)}"
+                actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
+                continue
+            promoted_map[promo_key] = ts_now
+            if res["promoted"]:
+                f.remediation = "promoted_in_place"
+                f.extra["dispatched_ids"] = res["dispatched_ids"]
+            elif res["reason"] in {"not_found", "already_dispatching"}:
+                f.remediation = f"already_drained:{res['reason']}"
+            else:
+                f.severity = "alert"
+                f.remediation = f"promote_failed:{_clean(res.get('error') or res.get('reason') or 'unknown', 80)}"
+            actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
+            continue
+
         if f.kind not in {"tab_stuck_initializing", "tab_error_state", "tab_timeline_unresponsive"}:
             continue
         if not f.agent_id:
@@ -612,6 +974,8 @@ def select_notifiable(
     ts_now = now()
     out: list[Finding] = []
     for f in findings:
+        if f.kind == "queue_cross_agent_drainable" and f.remediation in CLEAN_DRAIN_REMEDIATIONS:
+            continue
         prev = notified.get(f.key)
         sev = SEVERITY_RANK.get(f.severity, 1)
         if isinstance(prev, dict):
@@ -699,6 +1063,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--delivery-error-threshold", type=int, default=DEFAULT_DELIVERY_ERR_THRESHOLD)
     p.add_argument("--slow-request-threshold", type=int, default=DEFAULT_SLOW_REQ_THRESHOLD)
     p.add_argument("--no-daemon-logs", action="store_true", help="skip local journalctl delivery/slow-request checks")
+    p.add_argument("--no-queue-drain", action="store_true", help="skip cross-agent queue inspection and auto-draining")
+    p.add_argument("--queue-drain-after-s", type=float, default=DEFAULT_QUEUE_DRAIN_AFTER_S)
+    p.add_argument("--queue-idle-drain-after-s", type=float, default=DEFAULT_QUEUE_IDLE_HELD_AFTER_S)
+    p.add_argument("--promote-cooldown", type=float, default=DEFAULT_PROMOTE_COOLDOWN_S)
     p.add_argument("--renotify-after", type=float, default=DEFAULT_RENOTIFY_AFTER_S)
     p.add_argument("--remediate-cooldown", type=float, default=DEFAULT_REMEDIATE_COOLDOWN_S)
     p.add_argument("--allow-handoff", action="store_true", help="reserved for interactive caller with PASEO_AGENT_ID")
@@ -720,7 +1088,17 @@ def main(
     watcher_lookup: Callable[[Any], Optional[str]] = local_watcher_target,
 ) -> int:
     args = build_parser().parse_args(argv)
-    for field_name in ("rpc_slow_s", "rpc_timeout_s", "init_stuck_s", "log_window_s", "renotify_after", "remediate_cooldown"):
+    for field_name in (
+        "rpc_slow_s",
+        "rpc_timeout_s",
+        "init_stuck_s",
+        "log_window_s",
+        "queue_drain_after_s",
+        "queue_idle_drain_after_s",
+        "promote_cooldown",
+        "renotify_after",
+        "remediate_cooldown",
+    ):
         val = getattr(args, field_name)
         if not math.isfinite(val) or val < 0:
             print(f"ade-paseo-tab-watch: invalid --{field_name.replace('_', '-')}: {val}", file=sys.stderr)
@@ -747,6 +1125,10 @@ def main(
                 rpc_timeout_s=args.rpc_timeout_s,
                 init_stuck_s=args.init_stuck_s,
                 check_daemon_logs=not args.no_daemon_logs,
+                check_queue_drain=not args.no_queue_drain,
+                queue_drain_after_s=args.queue_drain_after_s,
+                queue_idle_drain_after_s=args.queue_idle_drain_after_s,
+                self_agent_id=self_agent_id,
                 log_window_s=args.log_window_s,
                 delivery_err_threshold=args.delivery_error_threshold,
                 slow_req_threshold=args.slow_request_threshold,
@@ -764,6 +1146,7 @@ def main(
                     dry_run=args.dry_run,
                     self_agent_id=self_agent_id,
                     remediate_cooldown_s=args.remediate_cooldown,
+                    promote_cooldown_s=args.promote_cooldown,
                     rpc_timeout_s=args.rpc_timeout_s,
                     allow_handoff=args.allow_handoff,
                     paseo_bin=paseo_bin,
