@@ -49,6 +49,8 @@ def test_fork_catalog_loads_repo_forks_and_fails_closed_when_missing(tmp_path: P
     assert "paseo" in cat.component_ids
     assert "pr-radar" in cat.component_ids
     assert "baton" in cat.component_ids
+    assert "genui" in cat.component_ids
+    assert "paseo-plugin-genui" in cat.npm_packages
     assert "session-recovery" in cat.component_ids
     assert "paseo-plugin-pr-radar" in cat.catalog_ids
     assert "frdminc/paseo-plugins-omercnet" in cat.github_slugs
@@ -95,6 +97,10 @@ def test_fork_guards_for_pi_paseo_claude_and_apps() -> None:
     )[0] is True
     assert ade_fork_guard.is_fork_paseo_plugin(
         {"id": "better-paseo", "outcome": "update", "current": {"identity": {"kind": "git", "remote": "https://github.com/RoundRedDot/better-paseo.git"}}},
+        cat,
+    )[0] is True
+    assert ade_fork_guard.is_fork_paseo_plugin(
+        {"id": "genui", "outcome": "update", "current": {"identity": {"kind": "npm", "package": "paseo-plugin-genui"}}},
         cat,
     )[0] is True
     assert ade_fork_guard.is_fork_paseo_plugin(

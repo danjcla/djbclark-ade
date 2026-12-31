@@ -106,3 +106,15 @@ strategy = "merge"
 compatibility_group = "paseo-runtime"
 catalog_ids = ["paseo-plugin-better-paseo"]
 required_features = ["turn-reference-ids"]
+
+[[component]]
+id = "genui"
+owner = "djbclark-ade"
+upstream = "https://github.com/anh-chu/paseo-plugin-genui"
+fork = "https://github.com/frdminc/paseo-plugin-genui"
+channel = "stable"
+strategy = "merge"
+compatibility_group = "paseo-runtime"
+catalog_ids = []
+npm_packages = ["paseo-plugin-genui"]
+required_features = ["narrow-button-wrap"]

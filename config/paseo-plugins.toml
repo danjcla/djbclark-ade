@@ -213,12 +213,12 @@ enabled = true
 
 [[plugin]]
 id = "genui"
-kind = "upstream"
-source = "registry"
-url = "https://plugins.paseo.sh/anh-chu/genui"
+kind = "owned"
+source = "git"
+url = "https://github.com/frdminc/paseo-plugin-genui.git"
 ref = ""
 path = "."
-fork = false
+fork = true
 enabled = true
 host_scope = ["mac", "bigmac", "vps-hub"]
 
