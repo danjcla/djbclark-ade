@@ -4993,3 +4993,135 @@ def test_malformed_string_statuses_stay_unknown_and_keep_cap1_slot_reserved(monk
     assert session.in_flight(refresh_settled=True) == 1
     client.agents[LEAD]["status"] = "idle"
     assert session.in_flight(refresh_settled=True) == 0
+
+
+def test_include_collected_dry_run_previews_quota_and_skips_archived_workspace(quota_sweep):
+    session, client, quota, events = quota_sweep
+    client.agents[LEAD] = row(LEAD, "closed", provider="pi", model=OPENAI, workspaceId=WORKSPACE)
+    client.agents[SECOND] = row(SECOND, "closed", provider="pi", model=OPENAI, workspaceId="wks-gone")
+    client.workspaces = [{"workspaceId": WORKSPACE, "name": "Live", "isolation": "local"}]
+    session.args = tell.parse_args(["idle", "--delay", "0", "--include-collected", "--dry-run", "/loose"])
+    session.refresh()
+    plan = session.report("plan", 0, 0)
+    checks = {c["id"]: c for c in plan["quota_checks"]}
+    assert LEAD in checks
+    assert checks[LEAD]["planned_model"] in {ANTHROPIC, ZAI}
+    assert SECOND not in checks
+    assert events == []
+
+
+def test_remote_host_quota_caches_with_ttl_and_fleet_shares_single_read(monkeypatch):
+    reads = []
+    quota = {"pi": {"remaining": 0, "age_s": 1},
+             "anthropic": {"remaining": 75.0, "age_s": 1},
+             "zai": {"remaining": 80.0, "age_s": 1},
+             "codex": {"remaining": 80.0, "age_s": 1}}
+
+    def load(*, bypass_memo):
+        reads.append(bypass_memo)
+        return quota, 1
+
+    monkeypatch.setattr(tell.router, "load_snapshot", load)
+    clock = Clock()
+    remote_client = Daemon(row(REMOTE, "idle", provider="pi", model=OPENAI))
+    remote_client.verify_server = lambda: None
+    m_remote = tell.Monitor(
+        tell.parse_args(["idle", "/loose"]), remote_client, CALLER, clock=clock, server="remote-daemon"
+    )
+    assert m_remote.host_quota() is quota
+    assert m_remote.host_quota() is quota
+    assert reads == [True]
+    clock.now += tell.QUOTA_CACHE_TTL_SECONDS - 1
+    m_remote.refresh()
+    assert m_remote.host_quota() is quota
+    assert reads == [True]
+    clock.now += 2
+    m_remote.refresh()
+    assert m_remote.host_quota() is quota
+    assert reads == [True, True]
+
+    # FleetIdleSweep shares a single coordinator quota read across local + remote boxes.
+    reads.clear()
+    local_client = Daemon(row(LEAD, "idle", provider="codex", model="gpt-6-luna"))
+    monkeypatch.setattr(
+        tell, "connected_idle_hosts",
+        lambda _env: [{"label": "mac", "serverId": "remote-daemon", "enabled": True,
+                       "status": "online", "targetDescription": "wss://mac.example.test:7263"}],
+    )
+    monkeypatch.setattr(tell.RemoteIdleClient, "verify_server", lambda _c: None)
+    monkeypatch.setattr(tell.RemoteIdleClient, "list_agents", lambda _c, **kw: [row(REMOTE, "idle")])
+    monkeypatch.setattr(tell.RemoteIdleClient, "list_workspaces", lambda _c, **kw: [])
+    monkeypatch.setattr(tell.RemoteIdleClient, "list_pending_permissions", lambda _c: [])
+    monkeypatch.setattr(tell, "local_host_name", lambda: "vps-hub")
+    local_mon = tell.Monitor(tell.parse_args(["idle", "/loose"]), local_client, CALLER, clock=clock)
+    sweep = tell.FleetIdleSweep(local_mon)
+    _, remote_mon = sweep.monitors["remote-daemon"]
+    assert local_mon.host_quota() is quota
+    assert remote_mon.host_quota() is quota
+    assert reads == [True]
+    clock.now += tell.QUOTA_CACHE_TTL_SECONDS + 1
+    sweep.refresh()
+    assert local_mon.host_quota() is quota
+    assert remote_mon.host_quota() is quota
+    assert reads == [True, True]
+
+
+def test_fleet_report_isolates_box_daemon_error(monkeypatch):
+    local_client = Daemon(row(LEAD, "idle"))
+    monkeypatch.setattr(
+        tell, "connected_idle_hosts",
+        lambda _env: [{"label": "mac", "serverId": "remote-daemon", "enabled": True,
+                       "status": "online", "targetDescription": "wss://mac.example.test:7263"}],
+    )
+    monkeypatch.setattr(tell, "local_host_name", lambda: "vps-hub")
+    sweep = tell.FleetIdleSweep(monitor(local_client, command=("idle", "--no-quota-switch", "/loose")))
+    _, remote_mon = sweep.monitors["remote-daemon"]
+    sweep.monitors["local-daemon"][1].refresh()
+    remote_mon.groups = {REMOTE: {REMOTE}}
+    remote_mon.deliveries = [tell.Delivery(REMOTE, {REMOTE}, "m-keep", "queued", ack_sender=CALLER)]
+
+    def boom(*_args, **_kwargs):
+        raise tell.DaemonError("connection dropped")
+
+    monkeypatch.setattr(remote_mon, "report", boom)
+    report = sweep.report("plan", 0, 0)
+    assert any(p["target"]["id"] == LEAD for p in report["plan"])
+    assert {"server_id": "remote-daemon", "host": "mac", "reason": "plan report failed"} in report["unavailable_hosts"]
+    assert any(d["message_id"] == "m-keep" and d["server_id"] == "remote-daemon" for d in report["deliveries"])
+
+
+def test_idle_jitter_parses_bounds_and_applies_extra_sleep(monkeypatch):
+    with pytest.raises(SystemExit):
+        tell.parse_args(["idle", "--jitter", "-1", "/loose"])
+    with pytest.raises(SystemExit):
+        tell.parse_args(["idle", "--jitter", "nan", "/loose"])
+
+    sleeps = []
+    jitter_calls = []
+    client = Daemon(row(CALLER), row(LEAD, "idle"), row(SECOND, "idle"))
+    monkeypatch.setattr(tell, "queue_message", lambda *a: "queued")
+    args = tell.parse_args(["idle", "--delay", "10", "--jitter", "3", "--no-quota-switch", "/loose"])
+    session = tell.Monitor(
+        args, client, CALLER,
+        clock=Clock(),
+        sleep=sleeps.append,
+        jitter_fn=lambda lo, hi: jitter_calls.append((lo, hi)) or 1.75,
+    )
+    session.refresh()
+    session.deliver()
+    assert jitter_calls == [(0.0, 3.0)]
+    assert sleeps == [11.75]
+
+    sleeps.clear()
+    jitter_calls.clear()
+    args_zero = tell.parse_args(["idle", "--delay", "10", "--jitter", "0", "--no-quota-switch", "/loose"])
+    session_zero = tell.Monitor(
+        args_zero, client, CALLER,
+        clock=Clock(),
+        sleep=sleeps.append,
+        jitter_fn=lambda lo, hi: jitter_calls.append((lo, hi)) or 2.0,
+    )
+    session_zero.refresh()
+    session_zero.deliver()
+    assert jitter_calls == []
+    assert sleeps == [10.0]

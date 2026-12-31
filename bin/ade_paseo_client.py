@@ -1399,9 +1399,14 @@ class WsClient:
             raise DaemonError("invalid workspace pin response")
         return pinned_at
 
-    def list_pending_permissions(self, *, timeout: Optional[float] = None) -> List[Dict[str, Any]]:
+    def list_pending_permissions(
+        self,
+        *,
+        timeout: Optional[float] = None,
+        include_archived: bool = False,
+    ) -> List[Dict[str, Any]]:
         """Derive pending permission items from `fetch_agents` snapshots (works with localCredential auth)."""
-        agents = self.fetch_agents(include_background=True, include_archived=True, timeout=timeout)
+        agents = self.fetch_agents(include_background=True, include_archived=include_archived, timeout=timeout)
         items: List[Dict[str, Any]] = []
         for a in agents:
             for p in a.get("pendingPermissions") or []:

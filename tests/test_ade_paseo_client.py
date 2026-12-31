@@ -1734,3 +1734,19 @@ def test_sourceless_watcher_notice_requires_atomic_archive_guard(monkeypatch):
     assert calls[0]["sourceOrigin"] == "ade:supervisor-scan"
     assert calls[0]["activeTurnBehavior"] == "queue"
     assert "sourceAgentId" not in calls[0]
+
+
+def test_ws_list_pending_permissions_skips_archived_by_default():
+    ws = pc.WsClient("ws://127.0.0.1:7263/ws")
+    seen = []
+
+    def fake_fetch_agents(*, include_background=False, include_archived=False, timeout=None):
+        seen.append((include_background, include_archived, timeout))
+        return [{"id": "a1", "status": "running", "pendingPermissions": [{"id": "p1"}]}]
+
+    ws.fetch_agents = fake_fetch_agents
+    assert ws.list_pending_permissions(timeout=7.0) == [
+        {"agentId": "a1", "status": "running", "request": {"id": "p1"}}
+    ]
+    ws.list_pending_permissions(timeout=7.0, include_archived=True)
+    assert seen == [(True, False, 7.0), (True, True, 7.0)]
