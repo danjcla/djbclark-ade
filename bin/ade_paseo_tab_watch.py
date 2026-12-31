@@ -438,6 +438,7 @@ def _is_explicit_queue_only_item(item: Mapping[str, Any]) -> bool:
     return False
 
 
+STEERABLE_PROVIDERS = frozenset({"claude", "codex", "pi"})
 ALLOWED_STEER_TRANSPORTS = frozenset({"local", "paseo", "paired", "paired-host", "paired_host"})
 BLOCKED_STEER_ORIGIN_LABELS = frozenset({
     "ade:coord-wake",
@@ -451,6 +452,13 @@ BLOCKED_STEER_ORIGIN_LABELS = frozenset({
     "ade:bridge",
 })
 BLOCKED_STEER_ORIGIN_TOKENS = frozenset({"nats", "cloud", "holepunch", "github", "bridge", "relay"})
+
+
+def _provider_base(agent: Mapping[str, Any]) -> str:
+    raw = str(agent.get("provider") or "").strip().lower()
+    if not raw:
+        return ""
+    return re.split(r"[/:-]", raw, maxsplit=1)[0]
 
 
 def _is_blocked_steer_origin_label(label: str) -> bool:
@@ -612,6 +620,10 @@ def _evaluate_queue_blocker(
         return "agent_compacting"
     if is_running and not can_steer:
         return "running_cannot_steer"
+    if is_running:
+        base_prov = _provider_base(agent)
+        if base_prov not in STEERABLE_PROVIDERS:
+            return f"provider_not_steerable:{base_prov or 'unknown'}"
     if is_running and steer_blocked:
         return f"steer_blocked:{steer_blocked}"
 

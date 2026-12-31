@@ -516,7 +516,7 @@ def test_plist_catalog_and_render_launchd_and_systemd(tmp_path):
 def test_queue_drain_batch_prefix_idle_held_and_sync_errors(tmp_path, capsys):
     now_ts = 1798754400.0  # 2026-12-31T22:00:00Z
     agents = [
-        {"id": "mac-run", "status": "running", "cwd": "/Users/djbclark/src/paseo"},
+        {"id": "mac-run", "status": "running", "provider": "claude", "cwd": "/Users/djbclark/src/paseo"},
         {"id": "mac-idle", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
         {"id": "mac-user", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
         {"id": "mac-qerr", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
@@ -661,16 +661,16 @@ def test_queue_blockers_self_and_failed_promote_set_cooldown_and_notify(tmp_path
     }
     agents = [
         {"id": "self-agent", "status": "running", "cwd": "/home/djbclark"},
-        {"id": "a-perm", "status": "running", "cwd": "/home/djbclark/src/paseo", "pendingPermissions": [{"id": "p"}]},
-        {"id": "a-compact", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-nosteer", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-blocked", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-closed", "status": "closed", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-error", "status": "error", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-human-ahead", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-switch", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-dann", "status": "running", "cwd": "/home/djbclark/src/techno-euphora"},
-        {"id": "a-exc", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-perm", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "pendingPermissions": [{"id": "p"}]},
+        {"id": "a-compact", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-nosteer", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-blocked", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-closed", "status": "closed", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-error", "status": "error", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-human-ahead", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-switch", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-dann", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/techno-euphora"},
+        {"id": "a-exc", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
     ]
 
     def item(mid, seq=5, kind="agent_message", **extra):
@@ -1073,12 +1073,12 @@ def test_queue_guards_nosteer_external_review_and_queue_only(tmp_path, capsys):
     agents = [
         {"id": "a-ns-active", "status": "running", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "2026-12-31T22:10:00Z"}},
         {"id": "a-ns-bad", "status": "running", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "not-a-timestamp"}},
-        {"id": "a-ns-expired", "status": "running", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "2026-12-31T21:55:00Z"}},
-        {"id": "a-ext-run", "status": "running", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
+        {"id": "a-ns-expired", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "2026-12-31T21:55:00Z"}},
+        {"id": "a-ext-run", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
         {"id": "a-ext-idle", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
-        {"id": "a-qo-null", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-qo-cls", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-qo-ms", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-qo-null", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-qo-cls", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-qo-ms", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
         {"id": "a-qo-idle", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
     ]
     queues = {
@@ -1163,10 +1163,10 @@ def test_sender_external_review_and_unavailable_sender_labels_block_batch(tmp_pa
     agents = [
         {"id": "ext-sender", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
         {"id": "ok-sender", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
-        {"id": "r-ext-solo", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-ext-batch", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-missing", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-nolabels", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-ext-solo", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-ext-batch", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-missing", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-nolabels", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
         {"id": "r-idle-missing", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
     ]
     queues = {
@@ -1230,15 +1230,15 @@ def test_system_and_bridge_origins_blocked_while_running_allowed_on_idle(tmp_pat
 
     agents = [
         {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
-        {"id": "r-wake", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-cloud", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-unattr", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-nats", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-gh", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-hp", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-c", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-br", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-local-ok", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-wake", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-cloud", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-unattr", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-nats", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-gh", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-hp", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-c", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-br", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-local-ok", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
         {"id": "i-wake", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
         {"id": "i-nats", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
     ]
@@ -1305,13 +1305,13 @@ def test_numeric_delivery_class_thresholds_while_running(tmp_path, capsys):
     def run_at(age_s, idx):
         agents = [
             {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
-            {"id": "a-c0-local", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-c0-xhost", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-c1", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-c2", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-c3", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-omit", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-wait600", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-c0-local", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-c0-xhost", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-c1", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-c2", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-c3", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-omit", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-wait600", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
         ]
 
         def it(mid, *, server_id=None, **extra):
@@ -1359,3 +1359,83 @@ def test_numeric_delivery_class_thresholds_while_running(tmp_path, capsys):
         ("a-c3", "m-c3", "steer"),
         ("a-omit", "m-omit", "steer"),
     ]
+
+
+def test_non_steerable_provider_blocked_while_running_allowed_on_idle(tmp_path, capsys):
+    now_ts = 1798754400.0
+    old_ts = "2026-12-31T21:50:00Z"
+    run_ready = {
+        "isRunning": True,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+    idle_ready = {
+        "isRunning": False,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+
+    def item(mid, held=False):
+        return {
+            "id": mid,
+            "seq": 1,
+            "enqueuedAt": old_ts,
+            "sender": {"kind": "agent_message", "agentId": "ok-peer"},
+            "held": held,
+            "state": "queued",
+        }
+
+    agents = [
+        {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p-agy", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "p-agy-m", "status": "running", "provider": "antigravity/gemini-4-neon", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "p-hermes", "status": "running", "provider": "hermes-djbclark-ade", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "p-grok", "status": "running", "provider": "grok", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "p-none", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "p-claude", "status": "running", "provider": "claude-mit", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "p-codex", "status": "running", "provider": "codex", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "p-pi", "status": "running", "provider": "pi", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "p-agy-idle", "status": "idle", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo"},
+    ]
+    queues = {
+        "p-agy": {"readiness": run_ready, "items": [item("m-agy")]},
+        "p-agy-m": {"readiness": run_ready, "items": [item("m-agy-m")]},
+        "p-hermes": {"readiness": run_ready, "items": [item("m-hermes")]},
+        "p-grok": {"readiness": run_ready, "items": [item("m-grok")]},
+        "p-none": {"readiness": run_ready, "items": [item("m-none")]},
+        "p-claude": {"readiness": run_ready, "items": [item("m-claude")]},
+        "p-codex": {"readiness": run_ready, "items": [item("m-codex")]},
+        "p-pi": {"readiness": run_ready, "items": [item("m-pi")]},
+        "p-agy-idle": {"held": True, "readiness": idle_ready, "items": [item("m-agy-idle", held=True)]},
+    }
+    ws = FakeWs(agents, queues=queues)
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        now=lambda: now_ts,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert sorted(ws.promotions) == [
+        ("p-agy-idle", "m-agy-idle", "steer"),
+        ("p-claude", "m-claude", "steer"),
+        ("p-codex", "m-codex", "steer"),
+        ("p-pi", "m-pi", "steer"),
+    ]
+    blockers = {
+        (f["agent_id"], f["extra"]["message_id"]): f["extra"]["blocker"]
+        for f in out["findings"]
+        if f["kind"] == "queue_cross_agent_blocked"
+    }
+    assert blockers == {
+        ("p-agy", "m-agy"): "provider_not_steerable:antigravity",
+        ("p-agy-m", "m-agy-m"): "provider_not_steerable:antigravity",
+        ("p-hermes", "m-hermes"): "provider_not_steerable:hermes",
+        ("p-grok", "m-grok"): "provider_not_steerable:grok",
+        ("p-none", "m-none"): "provider_not_steerable:unknown",
+    }
