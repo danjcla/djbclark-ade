@@ -409,6 +409,32 @@ def _queue_readiness_flags(agent: Mapping[str, Any], queue_data: Mapping[str, An
     return status == "running", False, False, None, pending_ok
 
 
+QUEUE_ONLY_WAIT_KEYS = ("max_queue_wait_s", "maxQueueWaitMs", "maxQueueWait")
+QUEUE_ONLY_WAIT_STRINGS = frozenset({"null", "none", "inf", "infinity", "queue-only", "queue_only"})
+QUEUE_ONLY_CLASS_STRINGS = frozenset({"queue-only", "queue_only", "queueonly"})
+
+
+def _is_explicit_queue_only_item(item: Mapping[str, Any]) -> bool:
+    """Return True only when explicit queue-only metadata is present on `item`."""
+    if item.get("queueOnly") is True or item.get("queue_only") is True:
+        return True
+    for key in QUEUE_ONLY_WAIT_KEYS:
+        if key not in item:
+            continue
+        val = item[key]
+        if val is None:
+            return True
+        if isinstance(val, float) and math.isinf(val) and val > 0:
+            return True
+        if isinstance(val, str) and val.strip().lower() in QUEUE_ONLY_WAIT_STRINGS:
+            return True
+    for key in ("deliveryClass", "delivery_class", "deliveryPolicy", "deliveryMode"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip().lower() in QUEUE_ONLY_CLASS_STRINGS:
+            return True
+    return False
+
+
 def _evaluate_queue_blocker(
     agent: Mapping[str, Any],
     queue_data: Mapping[str, Any],
@@ -417,6 +443,7 @@ def _evaluate_queue_blocker(
     *,
     dann_agent: bool,
     self_agent_id: str,
+    ts_now: Optional[float] = None,
 ) -> Optional[str]:
     """Return a blocker reason if promoting `item` would be unsafe, else None."""
     if dann_agent:
@@ -431,6 +458,19 @@ def _evaluate_queue_blocker(
         return "agent_closed"
     if status == "error":
         return "agent_error"
+    raw_labels = agent.get("labels")
+    if raw_labels is not None and not isinstance(raw_labels, Mapping):
+        return "invalid_labels"
+    labels = raw_labels if isinstance(raw_labels, Mapping) else {}
+    if str(labels.get("ade.kind") or "").strip().lower() == "external-review":
+        return "external_review"
+    if "ade.nosteer_until" in labels:
+        until_ts = _parse_iso_ts(labels.get("ade.nosteer_until"))
+        if until_ts is None:
+            return "invalid_nosteer_until"
+        check_ts = ts_now if ts_now is not None else time.time()
+        if until_ts > check_ts:
+            return "nosteer_until"
     is_running, is_compacting, can_steer, steer_blocked, perms_ok = _queue_readiness_flags(agent, queue_data)
     readiness = queue_data.get("readiness")
     if status in {"initializing", "starting"} and not (isinstance(readiness, Mapping) and not is_running and not is_compacting):
@@ -456,8 +496,12 @@ def _evaluate_queue_blocker(
                 return "human_item_ahead"
             if is_running and other_seq <= item_seq and (other.get("providerSwitch") or other.get("sessionMode") is not None):
                 return "provider_or_mode_switch"
+            if is_running and other_seq <= item_seq and _is_explicit_queue_only_item(other):
+                return "queue_only"
         elif other is item and is_running and (other.get("providerSwitch") or other.get("sessionMode") is not None):
             return "provider_or_mode_switch"
+        elif other is item and is_running and _is_explicit_queue_only_item(other):
+            return "queue_only"
     return None
 
 
@@ -541,6 +585,7 @@ def _check_agent_queue_findings(
             items_sorted,
             dann_agent=dann_agent,
             self_agent_id=self_agent_id,
+            ts_now=ts_now,
         )
         if blocker == "self_agent":
             prefix_closed = True
@@ -1137,6 +1182,7 @@ def remediate_findings(
                         items_sorted,
                         dann_agent=_is_dann_agent(f.host, fresh_agent),
                         self_agent_id=self_agent_id,
+                        ts_now=now(),
                     )
                     if blocker is not None:
                         f.kind = "queue_cross_agent_blocked"

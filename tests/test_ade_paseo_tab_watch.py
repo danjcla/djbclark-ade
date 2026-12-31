@@ -1030,3 +1030,90 @@ def test_state_persisted_in_finally_on_escaping_exception(tmp_path):
     assert rc == 2
     saved = json.loads(state_file.read_text())
     assert "vps-hub|a-one|m-one" in saved["promoted"]
+
+
+def test_queue_guards_nosteer_external_review_and_queue_only(tmp_path, capsys):
+    now_ts = 1798754400.0  # 2026-12-31T22:00:00Z
+    old_ts = "2026-12-31T21:50:00Z"
+    run_ready = {
+        "isRunning": True,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+    idle_ready = {
+        "isRunning": False,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+
+    def item(mid, seq=1, held=False, **extra):
+        return {
+            "id": mid,
+            "seq": seq,
+            "enqueuedAt": old_ts,
+            "sender": {"kind": "agent_message", "agentId": "peer-1"},
+            "held": held,
+            "state": "queued",
+            **extra,
+        }
+
+    agents = [
+        {"id": "a-ns-active", "status": "running", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "2026-12-31T22:10:00Z"}},
+        {"id": "a-ns-bad", "status": "running", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "not-a-timestamp"}},
+        {"id": "a-ns-expired", "status": "running", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "2026-12-31T21:55:00Z"}},
+        {"id": "a-ext-run", "status": "running", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
+        {"id": "a-ext-idle", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
+        {"id": "a-qo-null", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-qo-cls", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-qo-ms", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-qo-idle", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
+    ]
+    queues = {
+        "a-ns-active": {"readiness": run_ready, "items": [item("m-ns-active")]},
+        "a-ns-bad": {"readiness": run_ready, "items": [item("m-ns-bad")]},
+        "a-ns-expired": {"readiness": run_ready, "items": [item("m-ns-expired")]},
+        "a-ext-run": {"readiness": run_ready, "items": [item("m-ext-run")]},
+        "a-ext-idle": {"held": True, "readiness": idle_ready, "items": [item("m-ext-idle", held=True)]},
+        "a-qo-null": {
+            "readiness": run_ready,
+            "items": [
+                item("m-qo-1", seq=1, max_queue_wait_s=None),
+                item("m-after-qo", seq=2),
+            ],
+        },
+        "a-qo-cls": {"readiness": run_ready, "items": [item("m-qo-cls", deliveryClass="queue-only")]},
+        "a-qo-ms": {"readiness": run_ready, "items": [item("m-qo-ms", maxQueueWaitMs=None)]},
+        "a-qo-idle": {"held": True, "readiness": idle_ready, "items": [item("m-qo-idle", held=True, max_queue_wait_s=None)]},
+    }
+    ws = FakeWs(agents, queues=queues)
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        now=lambda: now_ts,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert sorted(ws.promotions) == [
+        ("a-ns-expired", "m-ns-expired", "steer"),
+        ("a-qo-idle", "m-qo-idle", "steer"),
+    ]
+    blockers = {
+        (f["agent_id"], f["extra"]["message_id"]): f["extra"]["blocker"]
+        for f in out["findings"]
+        if f["kind"] == "queue_cross_agent_blocked"
+    }
+    assert blockers == {
+        ("a-ns-active", "m-ns-active"): "nosteer_until",
+        ("a-ns-bad", "m-ns-bad"): "invalid_nosteer_until",
+        ("a-ext-run", "m-ext-run"): "external_review",
+        ("a-ext-idle", "m-ext-idle"): "external_review",
+        ("a-qo-null", "m-qo-1"): "queue_only",
+        ("a-qo-null", "m-after-qo"): "queue_only",
+        ("a-qo-cls", "m-qo-cls"): "queue_only",
+        ("a-qo-ms", "m-qo-ms"): "queue_only",
+    }
