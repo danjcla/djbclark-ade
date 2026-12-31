@@ -599,7 +599,15 @@ def test_queue_drain_batch_prefix_idle_held_and_sync_errors(tmp_path, capsys):
             ],
         },
     }
-    ws = FakeWs(agents, queues=queues, queue_errors={"mac-qerr": DaemonError("sync boom")})
+    ws = FakeWs(
+        agents,
+        queues=queues,
+        queue_errors={"mac-qerr": DaemonError("sync boom")},
+        fresh_map={
+            "peer-1": {"id": "peer-1", "status": "idle", "labels": {}},
+            "peer-2": {"id": "peer-2", "status": "idle", "labels": {}},
+        },
+    )
     fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
     calls: list[list[str]] = []
 
@@ -679,12 +687,13 @@ def test_queue_blockers_self_and_failed_promote_set_cooldown_and_notify(tmp_path
         "a-human-ahead": {"readiness": base_ready, "items": [item("m-u", seq=1, kind="user"), item("m-a", seq=2)]},
         "a-switch": {"readiness": base_ready, "items": [item("m-sw", seq=2, providerSwitch={"provider": "claude"})]},
         "a-dann": {"readiness": base_ready, "items": [item("m-dann")]},
-        "a-exc": {"readiness": base_ready, "items": [item("m-exc")]},
+        "a-exc": {"readiness": base_ready, "items": [item("m-exc", sender={"kind": "agent_message", "agentId": "peer-1"})]},
     }
     ws = FakeWs(
         agents,
         queues=queues,
         promote_responses={("a-exc", "m-exc"): DaemonError("rpc timeout")},
+        fresh_map={"peer-1": {"id": "peer-1", "status": "idle", "labels": {}}},
     )
     fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
     calls: list[list[str]] = []
@@ -1089,7 +1098,11 @@ def test_queue_guards_nosteer_external_review_and_queue_only(tmp_path, capsys):
         "a-qo-ms": {"readiness": run_ready, "items": [item("m-qo-ms", maxQueueWaitMs=None)]},
         "a-qo-idle": {"held": True, "readiness": idle_ready, "items": [item("m-qo-idle", held=True, max_queue_wait_s=None)]},
     }
-    ws = FakeWs(agents, queues=queues)
+    ws = FakeWs(
+        agents,
+        queues=queues,
+        fresh_map={"peer-1": {"id": "peer-1", "status": "idle", "labels": {}}},
+    )
     fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
     rc = W.main(
         ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
@@ -1117,3 +1130,232 @@ def test_queue_guards_nosteer_external_review_and_queue_only(tmp_path, capsys):
         ("a-qo-cls", "m-qo-cls"): "queue_only",
         ("a-qo-ms", "m-qo-ms"): "queue_only",
     }
+
+
+def test_sender_external_review_and_unavailable_sender_labels_block_batch(tmp_path, capsys):
+    now_ts = 1798754400.0  # 2026-12-31T22:00:00Z
+    old_ts = "2026-12-31T21:50:00Z"
+    run_ready = {
+        "isRunning": True,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+    idle_ready = {
+        "isRunning": False,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+
+    def item(mid, sender_id, seq=1, held=False):
+        return {
+            "id": mid,
+            "seq": seq,
+            "enqueuedAt": old_ts,
+            "sender": {"kind": "agent_message", "agentId": sender_id},
+            "held": held,
+            "state": "queued",
+        }
+
+    agents = [
+        {"id": "ext-sender", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
+        {"id": "ok-sender", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-ext-solo", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-ext-batch", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-missing", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-nolabels", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-idle-missing", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
+    ]
+    queues = {
+        "r-ext-solo": {"readiness": run_ready, "items": [item("m-ext-solo", "ext-sender")]},
+        "r-ext-batch": {"readiness": run_ready, "items": [item("m-ext-1", "ext-sender", seq=1), item("m-ok-2", "ok-sender", seq=2)]},
+        "r-missing": {"readiness": run_ready, "items": [item("m-missing", "missing-peer")]},
+        "r-nolabels": {"readiness": run_ready, "items": [item("m-nolabels", "nolabels-peer")]},
+        "r-idle-missing": {"held": True, "readiness": idle_ready, "items": [item("m-idle-ok", "missing-peer", held=True)]},
+    }
+    ws = FakeWs(
+        agents,
+        queues=queues,
+        fresh_map={"nolabels-peer": {"id": "nolabels-peer", "status": "idle"}},
+    )
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        now=lambda: now_ts,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert ws.promotions == [("r-idle-missing", "m-idle-ok", "steer")]
+    blockers = {
+        (f["agent_id"], f["extra"]["message_id"]): f["extra"]["blocker"]
+        for f in out["findings"]
+        if f["kind"] == "queue_cross_agent_blocked"
+    }
+    assert blockers == {
+        ("r-ext-solo", "m-ext-solo"): "sender_external_review",
+        ("r-ext-batch", "m-ext-1"): "sender_external_review",
+        ("r-ext-batch", "m-ok-2"): "sender_external_review",
+        ("r-missing", "m-missing"): "sender_labels_unavailable",
+        ("r-nolabels", "m-nolabels"): "sender_labels_unavailable",
+    }
+
+
+def test_system_and_bridge_origins_blocked_while_running_allowed_on_idle(tmp_path, capsys):
+    now_ts = 1798754400.0
+    old_ts = "2026-12-31T21:50:00Z"
+    run_ready = {
+        "isRunning": True,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+    idle_ready = {
+        "isRunning": False,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+
+    def sys_item(mid, label=None, seq=1, held=False, **extra):
+        sender = {"kind": "system"}
+        if label is not None:
+            sender["label"] = label
+        return {"id": mid, "seq": seq, "enqueuedAt": old_ts, "sender": sender, "held": held, "state": "queued", **extra}
+
+    agents = [
+        {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-wake", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-cloud", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-unattr", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-nats", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-gh", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-hp", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-c", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-br", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-local-ok", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "i-wake", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "i-nats", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
+    ]
+    queues = {
+        "r-wake": {
+            "readiness": run_ready,
+            "items": [
+                sys_item("m-wake", "ade:coord-wake", seq=1),
+                {"id": "m-behind-wake", "seq": 2, "enqueuedAt": old_ts, "sender": {"kind": "agent_message", "agentId": "ok-peer"}, "held": False, "state": "queued"},
+            ],
+        },
+        "r-cloud": {"readiness": run_ready, "items": [sys_item("m-cloud", "ade:cloud-intake")]},
+        "r-unattr": {"readiness": run_ready, "items": [sys_item("m-unattr", None)]},
+        "r-nats": {"readiness": run_ready, "items": [sys_item("m-nats", "ade:load-watch", originTransport="nats")]},
+        "r-gh": {"readiness": run_ready, "items": [sys_item("m-gh", "ade:load-watch", originTransport="github")]},
+        "r-hp": {"readiness": run_ready, "items": [sys_item("m-hp", "ade:load-watch", originTransport="holepunch")]},
+        "r-c": {"readiness": run_ready, "items": [sys_item("m-c", "ade:load-watch", originTransport="cloud")]},
+        "r-br": {"readiness": run_ready, "items": [sys_item("m-br", "ade:load-watch", originTransport="bridge")]},
+        "r-local-ok": {"readiness": run_ready, "items": [sys_item("m-local-ok", "ade:load-watch", originTransport="local")]},
+        "i-wake": {"held": True, "readiness": idle_ready, "items": [sys_item("m-i-wake", "ade:coord-wake", held=True)]},
+        "i-nats": {"held": True, "readiness": idle_ready, "items": [sys_item("m-i-nats", "ade:load-watch", held=True, originTransport="nats")]},
+    }
+    ws = FakeWs(agents, queues=queues)
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        now=lambda: now_ts,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert sorted(ws.promotions) == [
+        ("i-nats", "m-i-nats", "steer"),
+        ("i-wake", "m-i-wake", "steer"),
+        ("r-local-ok", "m-local-ok", "steer"),
+    ]
+    blockers = {
+        (f["agent_id"], f["extra"]["message_id"]): f["extra"]["blocker"]
+        for f in out["findings"]
+        if f["kind"] == "queue_cross_agent_blocked"
+    }
+    assert blockers[("r-wake", "m-wake")] == "disallowed_steer_origin:ade:coord-wake"
+    assert blockers[("r-wake", "m-behind-wake")] == "disallowed_steer_origin:ade:coord-wake"
+    assert blockers[("r-cloud", "m-cloud")] == "disallowed_steer_origin:ade:cloud-intake"
+    assert blockers[("r-unattr", "m-unattr")] == "unattributed_system_origin"
+    assert blockers[("r-nats", "m-nats")] == "disallowed_origin_transport:nats"
+    assert blockers[("r-gh", "m-gh")] == "disallowed_origin_transport:github"
+    assert blockers[("r-hp", "m-hp")] == "disallowed_origin_transport:holepunch"
+    assert blockers[("r-c", "m-c")] == "disallowed_origin_transport:cloud"
+    assert blockers[("r-br", "m-br")] == "disallowed_origin_transport:bridge"
+
+
+def test_numeric_delivery_class_thresholds_while_running(tmp_path, capsys):
+    base_ts = 1798754400.0  # 2026-12-31T22:00:00Z
+    enq_ts = "2026-12-31T22:00:00Z"
+    run_ready = {
+        "isRunning": True,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+
+    def run_at(age_s, idx):
+        agents = [
+            {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+            {"id": "a-c0-local", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-c0-xhost", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-c1", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-c2", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-c3", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-omit", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-wait600", "status": "running", "cwd": "/home/djbclark/src/paseo"},
+        ]
+
+        def it(mid, *, server_id=None, **extra):
+            sender = {"kind": "agent_message", "agentId": "ok-peer"}
+            if server_id is not None:
+                sender["serverId"] = server_id
+            return {"id": mid, "seq": 1, "enqueuedAt": enq_ts, "sender": sender, "held": False, "state": "queued", **extra}
+
+        queues = {
+            "a-c0-local": {"readiness": run_ready, "items": [it("m-c0-local", deliveryClass=0)]},
+            "a-c0-xhost": {"readiness": run_ready, "items": [it("m-c0-xhost", server_id="srv_mac", deliveryClass=0)]},
+            "a-c1": {"readiness": run_ready, "items": [it("m-c1", deliveryClass=1)]},
+            "a-c2": {"readiness": run_ready, "items": [it("m-c2", deliveryClass=2)]},
+            "a-c3": {"readiness": run_ready, "items": [it("m-c3", deliveryClass=3)]},
+            "a-omit": {"readiness": run_ready, "items": [it("m-omit")]},
+            "a-wait600": {"readiness": run_ready, "items": [it("m-wait600", deliveryClass=3, max_queue_wait_s=600)]},
+        }
+        ws_local = FakeWs(agents, queues=queues)
+        ws_mac = FakeWs([], fresh_map={"ok-peer": {"id": "ok-peer", "status": "idle", "labels": {}}})
+        fleet = FakeFleet(
+            "srv_hub",
+            {"srv_hub": "vps-hub", "srv_mac": "mac"},
+            {"srv_mac": {"status": "online"}},
+            {"srv_hub": ws_local, "srv_mac": ws_mac},
+        )
+        W.main(
+            ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(tmp_path / f"s{idx}.json")],
+            fleet_factory=lambda: fleet,
+            now=lambda: base_ts + age_s,
+        )
+        capsys.readouterr()
+        return sorted(ws_local.promotions)
+
+    assert run_at(45.0, 1) == [("a-c0-local", "m-c0-local", "steer")]
+    assert run_at(140.0, 2) == [
+        ("a-c0-local", "m-c0-local", "steer"),
+        ("a-c0-xhost", "m-c0-xhost", "steer"),
+        ("a-c1", "m-c1", "steer"),
+    ]
+    assert run_at(200.0, 3) == [
+        ("a-c0-local", "m-c0-local", "steer"),
+        ("a-c0-xhost", "m-c0-xhost", "steer"),
+        ("a-c1", "m-c1", "steer"),
+        ("a-c2", "m-c2", "steer"),
+        ("a-c3", "m-c3", "steer"),
+        ("a-omit", "m-omit", "steer"),
+    ]

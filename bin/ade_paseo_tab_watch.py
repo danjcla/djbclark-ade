@@ -29,6 +29,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -62,6 +63,8 @@ DEFAULT_SLOW_REQ_THRESHOLD = 15
 DEFAULT_RENOTIFY_AFTER_S = 3600.0
 DEFAULT_REMEDIATE_COOLDOWN_S = 1800.0
 DEFAULT_QUEUE_DRAIN_AFTER_S = 180.0
+DEFAULT_CLASS0_DRAIN_AFTER_S = 30.0
+DEFAULT_CLASS1_DRAIN_AFTER_S = 120.0
 DEFAULT_QUEUE_IDLE_HELD_AFTER_S = 15.0
 DEFAULT_QUEUE_IDLE_STUCK_AFTER_S = 60.0
 DEFAULT_PROMOTE_COOLDOWN_S = 300.0
@@ -435,6 +438,133 @@ def _is_explicit_queue_only_item(item: Mapping[str, Any]) -> bool:
     return False
 
 
+ALLOWED_STEER_TRANSPORTS = frozenset({"local", "paseo", "paired", "paired-host", "paired_host"})
+BLOCKED_STEER_ORIGIN_LABELS = frozenset({
+    "ade:coord-wake",
+    "ade:cloud-intake",
+    "ade:cloud-relay",
+    "ade:clip-recv",
+    "ade:nats",
+    "ade:cloud",
+    "ade:holepunch",
+    "ade:github",
+    "ade:bridge",
+})
+BLOCKED_STEER_ORIGIN_TOKENS = frozenset({"nats", "cloud", "holepunch", "github", "bridge", "relay"})
+
+
+def _is_blocked_steer_origin_label(label: str) -> bool:
+    s = label.strip().lower()
+    if s in BLOCKED_STEER_ORIGIN_LABELS or "coord-wake" in s or "coord_wake" in s:
+        return True
+    return bool(set(re.split(r"[^a-z0-9]+", s)) & BLOCKED_STEER_ORIGIN_TOKENS)
+
+
+def _disallowed_running_origin_blocker(item: Mapping[str, Any]) -> Optional[str]:
+    """Block bridge/Cloud/NATS/Holepunch/GitHub/ade:coord-wake and unattributed system origins while running."""
+    sender = item.get("sender") if isinstance(item.get("sender"), Mapping) else {}
+    for container in (item, sender):
+        for key in ("originTransport", "origin_transport"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                norm = val.strip().lower()
+                if norm not in ALLOWED_STEER_TRANSPORTS:
+                    return f"disallowed_origin_transport:{_clean(norm, 40)}"
+    sender_kind = str(sender.get("kind") or "").lower()
+    if sender_kind == "system":
+        labels = [
+            str(val).strip()
+            for val in (sender.get("label"), sender.get("origin"), item.get("sourceOrigin"), item.get("origin"))
+            if isinstance(val, str) and val.strip()
+        ]
+        if not labels:
+            return "unattributed_system_origin"
+        for lbl in labels:
+            if _is_blocked_steer_origin_label(lbl):
+                return f"disallowed_steer_origin:{_clean(lbl.lower(), 40)}"
+        return None
+    for val in (item.get("sourceOrigin"), item.get("origin"), sender.get("origin")):
+        if isinstance(val, str) and val.strip() and _is_blocked_steer_origin_label(val):
+            return f"disallowed_steer_origin:{_clean(val.strip().lower(), 40)}"
+    return None
+
+
+def _delivery_class_of(item: Mapping[str, Any]) -> Optional[int]:
+    raw_dc = item["deliveryClass"] if "deliveryClass" in item else item.get("delivery_class")
+    return int(raw_dc) if _is_int(raw_dc) and raw_dc in {0, 1, 2, 3} else None
+
+
+def _running_drain_threshold_s(
+    item: Mapping[str, Any],
+    *,
+    host_server_id: str,
+    default_drain_after_s: float,
+) -> tuple[float, Optional[int]]:
+    """Return (threshold_s, delivery_class) for promoting a queued item while the recipient runs."""
+    delivery_class = _delivery_class_of(item)
+    sender = item.get("sender") if isinstance(item.get("sender"), Mapping) else {}
+    sender_srv = str(sender.get("serverId") or "").strip()
+    is_cross_host = bool(sender_srv and sender_srv != host_server_id)
+    if delivery_class == 0 and not is_cross_host:
+        base = min(DEFAULT_CLASS0_DRAIN_AFTER_S, default_drain_after_s)
+    elif delivery_class == 1 or (delivery_class == 0 and is_cross_host):
+        base = min(DEFAULT_CLASS1_DRAIN_AFTER_S, default_drain_after_s)
+    else:
+        base = default_drain_after_s
+    if "max_queue_wait_s" in item:
+        val = item["max_queue_wait_s"]
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
+            base = max(base, float(val))
+    if "maxQueueWaitMs" in item:
+        val = item["maxQueueWaitMs"]
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
+            base = max(base, float(val) / 1000.0)
+    return base, delivery_class
+
+
+def _make_sender_labels_resolver(
+    fleet: Any,
+    *,
+    host_server_id: str,
+    ws: Any,
+    rpc_timeout_s: float,
+    cache: dict[tuple[str, str], Optional[dict[str, Any]]],
+) -> Callable[[Mapping[str, Any]], Optional[Mapping[str, Any]]]:
+    def _resolve(item: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
+        sender = item.get("sender") if isinstance(item.get("sender"), Mapping) else {}
+        if isinstance(sender.get("labels"), Mapping):
+            return dict(sender["labels"])
+        sender_id = str(sender.get("agentId") or sender.get("id") or "").strip()
+        if not sender_id:
+            return None
+        sender_server = str(sender.get("serverId") or "").strip() or host_server_id
+        cache_key = (sender_server, sender_id)
+        if cache_key in cache:
+            return cache[cache_key]
+        rec: Any = None
+        try:
+            if sender_server == host_server_id:
+                rec = ws.fetch_agent(sender_id, timeout=rpc_timeout_s)
+            elif sender_server in fleet.hosts and str(fleet.hosts[sender_server].get("status") or "").lower() not in {"offline", "error", "connecting"}:
+                with fleet.connect(sender_server) as sws:
+                    rec = sws.fetch_agent(sender_id, timeout=rpc_timeout_s)
+            else:
+                cache[cache_key] = None
+                return None
+        except (DaemonError, OSError, TimeoutError):
+            cache[cache_key] = None
+            return None
+        raw_labels = rec.get("labels") if isinstance(rec, Mapping) else None
+        if not isinstance(raw_labels, Mapping):
+            cache[cache_key] = None
+            return None
+        resolved = dict(raw_labels)
+        cache[cache_key] = resolved
+        return resolved
+
+    return _resolve
+
+
 def _evaluate_queue_blocker(
     agent: Mapping[str, Any],
     queue_data: Mapping[str, Any],
@@ -444,6 +574,7 @@ def _evaluate_queue_blocker(
     dann_agent: bool,
     self_agent_id: str,
     ts_now: Optional[float] = None,
+    sender_labels_fn: Optional[Callable[[Mapping[str, Any]], Optional[Mapping[str, Any]]]] = None,
 ) -> Optional[str]:
     """Return a blocker reason if promoting `item` would be unsafe, else None."""
     if dann_agent:
@@ -491,6 +622,7 @@ def _evaluate_queue_blocker(
         other_seq = other.get("seq")
         sender = other.get("sender") if isinstance(other.get("sender"), Mapping) else {}
         sender_kind = str(sender.get("kind") or "").lower()
+        in_batch = False
         if _is_int(item_seq) and _is_int(other_seq):
             if other_seq < item_seq and sender_kind == "user":
                 return "human_item_ahead"
@@ -498,10 +630,29 @@ def _evaluate_queue_blocker(
                 return "provider_or_mode_switch"
             if is_running and other_seq <= item_seq and _is_explicit_queue_only_item(other):
                 return "queue_only"
-        elif other is item and is_running and (other.get("providerSwitch") or other.get("sessionMode") is not None):
-            return "provider_or_mode_switch"
-        elif other is item and is_running and _is_explicit_queue_only_item(other):
-            return "queue_only"
+            in_batch = other_seq <= item_seq
+        elif other is item:
+            if is_running and (other.get("providerSwitch") or other.get("sessionMode") is not None):
+                return "provider_or_mode_switch"
+            if is_running and _is_explicit_queue_only_item(other):
+                return "queue_only"
+            in_batch = True
+        if not in_batch:
+            continue
+        if is_running:
+            origin_blocker = _disallowed_running_origin_blocker(other)
+            if origin_blocker is not None:
+                return origin_blocker
+        if sender_kind in {"agent_message", "agent_notification"}:
+            s_labels = (
+                sender_labels_fn(other)
+                if sender_labels_fn is not None
+                else (sender.get("labels") if isinstance(sender.get("labels"), Mapping) else None)
+            )
+            if s_labels is not None and str(s_labels.get("ade.kind") or "").strip().lower() == "external-review":
+                return "sender_external_review"
+            if s_labels is None and is_running:
+                return "sender_labels_unavailable"
     return None
 
 
@@ -533,6 +684,7 @@ def _check_agent_queue_findings(
     queue_drain_after_s: float,
     queue_idle_drain_after_s: float,
     rpc_timeout_s: float,
+    sender_labels_fn: Optional[Callable[[Mapping[str, Any]], Optional[Mapping[str, Any]]]] = None,
 ) -> tuple[list[Finding], int]:
     agent_id = str(agent.get("id") or "")
     status = str(agent.get("status") or "").lower()
@@ -547,7 +699,7 @@ def _check_agent_queue_findings(
     # Collect the contiguous eligible prefix of aged cross-agent items so one promote
     # drains the entire eligible batch in FIFO order without crossing any user item,
     # provider/mode switch, or un-aged item.
-    eligible_prefix: list[tuple[dict[str, Any], float, str, bool]] = []
+    eligible_prefix: list[tuple[dict[str, Any], float, str, bool, Optional[int], float]] = []
     prefix_closed = False
 
     for item in items_sorted:
@@ -573,8 +725,11 @@ def _check_agent_queue_findings(
         item_held = bool(item.get("held") or queue_data.get("held"))
         if not is_running and not is_compacting and status == "idle":
             threshold = queue_idle_drain_after_s if item_held else min(DEFAULT_QUEUE_IDLE_STUCK_AFTER_S, queue_drain_after_s)
+            delivery_class = _delivery_class_of(item)
         else:
-            threshold = queue_drain_after_s
+            threshold, delivery_class = _running_drain_threshold_s(
+                item, host_server_id=server_id, default_drain_after_s=queue_drain_after_s
+            )
         if age_s < threshold:
             prefix_closed = True
             continue
@@ -586,6 +741,7 @@ def _check_agent_queue_findings(
             dann_agent=dann_agent,
             self_agent_id=self_agent_id,
             ts_now=ts_now,
+            sender_labels_fn=sender_labels_fn,
         )
         if blocker == "self_agent":
             prefix_closed = True
@@ -609,14 +765,16 @@ def _check_agent_queue_findings(
                         "blocker": blocker,
                         "sender_kind": sender_kind,
                         "held": item_held,
+                        "delivery_class": delivery_class,
+                        "threshold_s": threshold,
                     },
                 )
             )
         elif not prefix_closed:
-            eligible_prefix.append((item, age_s, sender_kind, item_held))
+            eligible_prefix.append((item, age_s, sender_kind, item_held, delivery_class, threshold))
 
     if eligible_prefix:
-        last_item, age_s, sender_kind, item_held = eligible_prefix[-1]
+        last_item, age_s, sender_kind, item_held, delivery_class, threshold = eligible_prefix[-1]
         last_id = str(last_item.get("id") or "")
         batch_n = len(eligible_prefix)
         batch_note = f", batch={batch_n}" if batch_n > 1 else ""
@@ -638,6 +796,8 @@ def _check_agent_queue_findings(
                     "held": item_held,
                     "seq": last_item.get("seq"),
                     "batch_count": batch_n,
+                    "delivery_class": delivery_class,
+                    "threshold_s": threshold,
                 },
             )
         )
@@ -692,6 +852,7 @@ def scan_fleet(
     hosts_summary: list[dict[str, Any]] = []
     local_unstick_candidates: list[str] = []
     timeline_hosts: list[tuple[str, str, bool, dict[str, Any], list[tuple[Mapping[str, Any], str, str, bool]]]] = []
+    sender_labels_cache: dict[tuple[str, str], Optional[dict[str, Any]]] = {}
     skipped_closed = 0
     probed_tabs = 0
     queues_checked = 0
@@ -783,6 +944,18 @@ def scan_fleet(
                     dann_agent = _is_dann_agent(host_name, agent)
                     live_agents.append((agent, agent_id, status, dann_agent))
 
+                for agent, agent_id, _status, _dann_agent in live_agents:
+                    raw_labels = agent.get("labels")
+                    if isinstance(raw_labels, Mapping):
+                        sender_labels_cache[(server_id, agent_id)] = dict(raw_labels)
+                sender_labels_fn = _make_sender_labels_resolver(
+                    fleet,
+                    host_server_id=server_id,
+                    ws=ws,
+                    rpc_timeout_s=rpc_timeout_s,
+                    cache=sender_labels_cache,
+                )
+
                 host_q_errors = 0
                 for agent, agent_id, status, dann_agent in live_agents:
                     if monotonic() >= deadline:
@@ -802,6 +975,7 @@ def scan_fleet(
                                 queue_drain_after_s=queue_drain_after_s,
                                 queue_idle_drain_after_s=queue_idle_drain_after_s,
                                 rpc_timeout_s=rpc_timeout_s,
+                                sender_labels_fn=sender_labels_fn,
                             )
                             queues_checked += 1
                             queued_items_seen += q_count
@@ -1175,6 +1349,13 @@ def remediate_findings(
                         f.remediation = "already_drained:not_found"
                         actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
                         continue
+                    recheck_sender_labels = _make_sender_labels_resolver(
+                        fleet,
+                        host_server_id=f.server_id,
+                        ws=ws,
+                        rpc_timeout_s=rpc_timeout_s,
+                        cache={},
+                    )
                     blocker = _evaluate_queue_blocker(
                         fresh_agent,
                         fresh_queue,
@@ -1183,6 +1364,7 @@ def remediate_findings(
                         dann_agent=_is_dann_agent(f.host, fresh_agent),
                         self_agent_id=self_agent_id,
                         ts_now=now(),
+                        sender_labels_fn=recheck_sender_labels,
                     )
                     if blocker is not None:
                         f.kind = "queue_cross_agent_blocked"
