@@ -4311,7 +4311,7 @@ def test_cross_provider_claude_to_antigravity_full_lifecycle(setup, tmp_path, ca
 @pytest.mark.parametrize(('pred_provider', 'pred_model', 'pred_mode', 'target', 'expected_mode', 'succ_modes'), [
     ('claude', 'claude-opus-5-5', 'bypassPermissions', 'codex/gpt-6-astra', 'full-access',
      [{'id': 'default'}, {'id': 'full-access'}]),
-    ('antigravity', 'gemini-4-neon', 'full-access', 'claude/claude-opus-5-5', 'bypassPermissions',
+    ('antigravity', 'gemini-4-neon', 'full-access', 'claude/claude-opus-5-6', 'bypassPermissions',
      [{'id': 'auto'}, {'id': 'plan'}, {'id': 'bypassPermissions'}]),
 ])
 def test_cross_provider_codex_and_antigravity_to_claude(setup, pred_provider, pred_model, pred_mode, target, expected_mode, succ_modes):
@@ -4335,8 +4335,8 @@ def test_cross_provider_codex_and_antigravity_to_claude(setup, pred_provider, pr
 
 def test_same_provider_model_override_uses_predecessor_modes_and_records_predecessor_model(setup):
     service, native, checkpoint = _cross_setup(setup)
-    record = service.handoff(checkpoint, quiesced=True, requested_provider='claude/claude-sonnet-5-5')
-    assert record['provider'] == 'claude' and record['model'] == 'claude-sonnet-5-5'
+    record = service.handoff(checkpoint, quiesced=True, requested_provider='claude/claude-sonnet-5-6')
+    assert record['provider'] == 'claude' and record['model'] == 'claude-sonnet-5-6'
     assert record['mode_plan']['mode_id'] == 'bypassPermissions'
     assert record['mode_plan']['evidence'] == 'source-and-catalog'
     assert record['predecessor_provider'] == 'claude' and record['predecessor_model'] == 'claude-opus-5-5'
