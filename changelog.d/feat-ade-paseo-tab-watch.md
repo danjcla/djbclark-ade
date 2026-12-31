@@ -1,0 +1,2 @@
+### Added
+- Multi-box Paseo tab and daemon responsiveness monitor (`bin/ade-paseo-tab-watch`, `bin/ade_paseo_tab_watch.py`) with `ade-sched` template `config/launchd/com.djbclark.ade-paseo-tab-watch.plist` for macOS and Linux. Probes active/idle/initializing/error tabs across registered boxes without waking `closed` Codex processes, detects `daemon_delivery_storm` bursts in `paseo.service` logs, keeps `dann` / `techno-euphora` observe-only, performs safe in-place remediation under `--apply`, and sends deduplicated passive alerts to the standing watcher and `hermes-ping`.
