@@ -491,12 +491,14 @@ def test_plist_catalog_and_render_launchd_and_systemd(tmp_path):
     assert plist["Label"] == LABEL
     assert plist["SuccessExitStatus"] == [1]
     assert plist["StartInterval"] == 120
+    assert "--local-only" in plist["ProgramArguments"]
 
     inventory = tomllib.loads((ROOT / "config" / "ade.toml").read_text())["install"]
     row = next(j for j in inventory["jobs"] if j["name"] == "ade-paseo-tab-watch")
     assert row["label"] == LABEL
     assert row["platforms"] == ["mac", "linux"]
     assert ROOT / row["plist"] == PLIST
+    assert "--local-only" in row["command"]
 
     subst = {
         "__ADE__": str(ROOT),
@@ -723,3 +725,308 @@ def test_queue_blockers_self_and_failed_promote_set_cooldown_and_notify(tmp_path
     # Promotion RPC exception MUST still stamp promoted cooldown so next sweep doesn't tight-loop.
     saved = json.loads(state_file.read_text())
     assert "vps-hub|a-exc|m-exc" in saved["promoted"]
+
+
+def test_self_notice_ignored_no_alert_loop(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
+    now_ts = 1798754400.0
+    old_ts = "2026-12-31T21:50:00Z"
+    agents = [
+        {"id": "watch-1", "status": "running", "cwd": "/home/djbclark", "pendingPermissions": [{"id": "p1"}]},
+        {"id": "watch-2", "status": "running", "cwd": "/home/djbclark", "pendingPermissions": [{"id": "p2"}]},
+    ]
+    queues = {
+        "watch-1": {
+            "readiness": {
+                "isRunning": True,
+                "isCompacting": False,
+                "canSteer": False,
+                "pendingPermissionsCount": 1,
+                "steerBlockedReason": None,
+            },
+            "items": [
+                {
+                    "id": "self-origin",
+                    "seq": 1,
+                    "enqueuedAt": old_ts,
+                    "sender": {"kind": "system", "label": W.ORIGIN},
+                    "text": "something else",
+                    "held": False,
+                    "state": "queued",
+                },
+                {
+                    "id": "self-prefix",
+                    "seq": 2,
+                    "enqueuedAt": old_ts,
+                    "sender": {"kind": "system", "label": "other"},
+                    "text": f"  {W.NOTICE_MARKER} 1 finding(s):\n- [alert] vps-hub tab_error_state: x",
+                    "held": False,
+                    "state": "queued",
+                },
+            ],
+        },
+        "watch-2": {
+            "readiness": {
+                "isRunning": True,
+                "isCompacting": False,
+                "canSteer": False,
+                "pendingPermissionsCount": 1,
+                "steerBlockedReason": None,
+            },
+            "items": [
+                {
+                    "id": "self-behind",
+                    "seq": 1,
+                    "enqueuedAt": old_ts,
+                    "sender": {"kind": "system", "label": W.ORIGIN},
+                    "text": f"{W.NOTICE_MARKER} 1 finding(s):",
+                    "held": False,
+                    "state": "queued",
+                },
+                {
+                    "id": "peer-real",
+                    "seq": 2,
+                    "enqueuedAt": old_ts,
+                    "sender": {"kind": "agent_message", "agentId": "peer-1"},
+                    "text": "hello",
+                    "held": False,
+                    "state": "queued",
+                },
+            ],
+        },
+    }
+    ws_clean = FakeWs([agents[0]], queues={"watch-1": queues["watch-1"]})
+    fleet_clean = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws_clean})
+    calls: list[list[str]] = []
+    rc_clean = W.main(
+        ["--apply", "--notify", "--no-daemon-logs", "--json", "--unstick-bin", "", "--hermes-ping", "hp", "--state-file", str(tmp_path / "s1.json")],
+        fleet_factory=lambda: fleet_clean,
+        run=lambda argv, _t: (calls.append(argv) or (0, "", "")),
+        now=lambda: now_ts,
+        watcher_lookup=lambda _ws: "watch-1",
+    )
+    assert rc_clean == 0
+    assert ws_clean.sent_notices == []
+    assert calls == []
+    capsys.readouterr()
+
+    # A real peer agent_message behind a system self-notice MUST still be detected.
+    ws_mixed = FakeWs([agents[1]], queues={"watch-2": queues["watch-2"]})
+    fleet_mixed = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws_mixed})
+    rc_mixed = W.main(
+        ["--check", "--no-daemon-logs", "--json", "--state-file", str(tmp_path / "s2.json")],
+        fleet_factory=lambda: fleet_mixed,
+        now=lambda: now_ts,
+    )
+    assert rc_mixed == 1
+    mixed = json.loads(capsys.readouterr().out)
+    assert [(f["kind"], f["extra"]["message_id"]) for f in mixed["findings"]] == [("queue_cross_agent_blocked", "peer-real")]
+
+
+def test_two_phase_queue_first_across_hosts_and_budget_exceeded_finding(tmp_path, capsys):
+    now_ts = 1798754400.0
+    clock = [0.0]
+    events: list[str] = []
+
+    class TrackingWs(FakeWs):
+        def __init__(self, tag, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._tag = tag
+
+        def rpc(self, msg, expected_type=None, timeout=None):
+            if msg.get("type") == "agent.queue.sync.request":
+                events.append(f"queue:{self._tag}:{msg['args']['agentId']}")
+            return super().rpc(msg, expected_type=expected_type, timeout=timeout)
+
+        def fetch_agent_timeline(self, agent_id, **kwargs):
+            events.append(f"timeline:{self._tag}:{agent_id}")
+            return super().fetch_agent_timeline(agent_id, **kwargs)
+
+    ws_local = TrackingWs(
+        "hub",
+        [{"id": "hub-slow", "status": "idle", "cwd": "/home/djbclark/src/paseo"}],
+        timeline_delay=50.0,
+        clock=clock,
+    )
+    ws_remote = TrackingWs(
+        "mac",
+        [{"id": "mac-q", "status": "idle", "cwd": "/Users/djbclark/src/paseo"}],
+        queues={
+            "mac-q": {
+                "held": True,
+                "readiness": {
+                    "isRunning": False,
+                    "isCompacting": False,
+                    "canSteer": True,
+                    "pendingPermissionsCount": 0,
+                    "steerBlockedReason": None,
+                },
+                "items": [
+                    {
+                        "id": "mac-msg-1",
+                        "seq": 1,
+                        "enqueuedAt": "2026-12-31T21:55:00Z",
+                        "sender": {"kind": "agent_message", "agentId": "peer-1"},
+                        "held": True,
+                        "state": "queued",
+                    }
+                ],
+            }
+        },
+        clock=clock,
+    )
+    fleet = FakeFleet(
+        "srv_hub",
+        {"srv_hub": "vps-hub", "srv_mac": "mac"},
+        {"srv_mac": {"status": "online"}},
+        {"srv_hub": ws_local, "srv_mac": ws_remote},
+    )
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--max-runtime-s", "10", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        now=lambda: now_ts,
+        monotonic=lambda: clock[0],
+    )
+    assert rc == 1
+    out_text = capsys.readouterr().out
+    assert "scan_budget_exceeded" in out_text
+    assert events.index("queue:mac:mac-q") < events.index("timeline:hub:hub-slow")
+    assert ws_remote.promotions == [("mac-q", "mac-msg-1", "steer")]
+
+
+def test_local_only_skips_remote_hosts_and_rejects_host_combo(tmp_path, capsys):
+    ws_local = FakeWs([{"id": "hub-ok", "status": "idle", "cwd": "/home/djbclark/src/paseo"}])
+    ws_mac = FakeWs([{"id": "mac-err", "status": "error", "cwd": "/Users/djbclark/src/paseo"}])
+    fleet = FakeFleet(
+        "srv_hub",
+        {"srv_hub": "vps-hub", "srv_mac": "mac", "srv_bigmac": "bigmac"},
+        {"srv_mac": {"status": "online"}, "srv_bigmac": {"status": "offline"}},
+        {"srv_hub": ws_local, "srv_mac": ws_mac, "srv_bigmac": DaemonError("should not connect")},
+    )
+    rc = W.main(
+        ["--local-only", "--check", "--no-daemon-logs", "--json", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        now=lambda: 1000.0,
+    )
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [h["host"] for h in report["hosts"]] == ["vps-hub"]
+    assert ws_mac.probed_timelines == []
+
+    rc_bad = W.main(
+        ["--local-only", "--host", "mac", "--check", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+    )
+    assert rc_bad == 2
+    assert "--local-only cannot be combined with --host" in capsys.readouterr().err
+
+
+def test_unstick_ask_stop_and_failures_emit_findings_and_notify_without_json(tmp_path, capsys):
+    unstick = tmp_path / "ade-unstick-ask"
+    unstick.write_text("#!/bin/sh\nexit 0\n")
+    unstick.chmod(0o755)
+    cases = [
+        (
+            "cancel",
+            (0, json.dumps({"results": [{"agent_id": "agy-1", "action": "recovered-by-cancel", "stuck_seconds": 350.0}], "errors": []}), ""),
+            "unstick_ask_action",
+            "recovered-by-cancel",
+        ),
+        (
+            "rc1",
+            (1, json.dumps({"results": [{"agent_id": "agy-1", "action": "cancel-failed"}], "errors": [{"agent_id": "agy-1", "action": "cancel-failed", "error": "boom"}]}), "boom"),
+            "unstick_ask_failed",
+            "unstick-failed:rc=1",
+        ),
+        (
+            "timeout",
+            (124, "", "timed out after 90s"),
+            "unstick_ask_failed",
+            "unstick-failed:rc=124",
+        ),
+    ]
+    for label, unstick_resp, expected_kind, expected_rem in cases:
+        ws = FakeWs([{"id": "agy-1", "status": "running", "provider": "antigravity/gemini-4-neon", "cwd": "/home/djbclark/src/paseo"}])
+        fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+        hp_calls: list[list[str]] = []
+
+        def fake_run(argv, _timeout, _resp=unstick_resp, _hp=hp_calls):
+            if argv[0] == str(unstick):
+                return _resp
+            _hp.append(argv)
+            return 0, "", ""
+
+        rc = W.main(
+            ["--apply", "--notify", "--no-daemon-logs", "--unstick-bin", str(unstick), "--hermes-ping", "hp", "--state-file", str(tmp_path / f"{label}.json")],
+            fleet_factory=lambda _f=fleet: _f,
+            run=fake_run,
+            now=lambda: 1000.0,
+            watcher_lookup=lambda _ws: "watch-1",
+        )
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert expected_kind in captured.out
+        assert expected_rem in captured.out
+        assert "ade-unstick-ask" in captured.err
+        assert len(ws.sent_notices) == 1
+        assert expected_kind in ws.sent_notices[0][1]
+        assert len(hp_calls) == 1 and hp_calls[0][0] == "hp"
+
+
+def test_default_run_replaces_invalid_utf8():
+    rc, out, err = W._default_run(
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\xff\\xfe\\n')"],
+        5.0,
+    )
+    assert rc == 0
+    assert "ok" in out
+    assert "\ufffd" in out
+    assert err == ""
+
+
+def test_state_persisted_in_finally_on_escaping_exception(tmp_path):
+    now_ts = 1798754400.0
+    ws = FakeWs(
+        [
+            {"id": "a-one", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-err", "status": "error", "cwd": "/home/djbclark/src/paseo"},
+        ],
+        queues={
+            "a-one": {
+                "held": True,
+                "readiness": {
+                    "isRunning": False,
+                    "isCompacting": False,
+                    "canSteer": True,
+                    "pendingPermissionsCount": 0,
+                    "steerBlockedReason": None,
+                },
+                "items": [
+                    {
+                        "id": "m-one",
+                        "seq": 1,
+                        "enqueuedAt": "2026-12-31T21:55:00Z",
+                        "sender": {"kind": "agent_message", "agentId": "peer-1"},
+                        "held": True,
+                        "state": "queued",
+                    }
+                ],
+            }
+        },
+    )
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    state_file = tmp_path / "state.json"
+
+    def exploding_watcher(_ws):
+        raise RuntimeError("boom")
+
+    rc = W.main(
+        ["--apply", "--notify", "--no-daemon-logs", "--unstick-bin", "", "--hermes-ping", "hp", "--state-file", str(state_file)],
+        fleet_factory=lambda: fleet,
+        run=lambda _argv, _t: (0, "", ""),
+        now=lambda: now_ts,
+        watcher_lookup=exploding_watcher,
+    )
+    assert rc == 2
+    saved = json.loads(state_file.read_text())
+    assert "vps-hub|a-one|m-one" in saved["promoted"]

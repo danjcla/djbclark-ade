@@ -456,6 +456,7 @@ def test_sched_help_mentions_success_exit_status():
 
 @pytest.mark.parametrize("script,module", [
     ("ade-queue-age", "ade_queue_age"),
+    ("ade-paseo-tab-watch", "ade_paseo_tab_watch"),
     ("ade-vm-reaper", "ade_vm_reaper"),
     ("ade-fleet", "ade_claims"),
 ])
@@ -481,7 +482,7 @@ def test_success_exit_status_rejects_bad_values(bad):
 
 
 @pytest.mark.parametrize("name", ["com.djbclark.ade-fleet-doctor", "com.djbclark.ade-queue-age",
-                                   "com.djbclark.ade-vm-reaper"])
+                                   "com.djbclark.ade-paseo-tab-watch", "com.djbclark.ade-vm-reaper"])
 def test_findings_jobs_declare_exit_1_success(name, tmp_path):
     j = S.Job.from_plist(REPO / "config/launchd" / f"{name}.plist", SUBST, ade=tmp_path)
     assert j.success_exit_status == (1,)

@@ -1736,10 +1736,11 @@ class = "hard"
 label = "com.djbclark.ade-paseo-tab-watch"
 plist = "config/launchd/com.djbclark.ade-paseo-tab-watch.plist"
 schedule = "StartInterval 120"
-command = "bin/ade-paseo-tab-watch --apply --notify"
+command = "bin/ade-paseo-tab-watch --local-only --apply --notify"
 set = ["__STATE__={home}/.local/state/djbclark-ade/paseo-tab-watch-job"]
 platforms = ["mac", "linux"]
-# Multi-box Paseo tab & daemon responsiveness monitor with <=5m cross-agent queue draining (agent.queue.promote.request steer),
+# Scheduled per host with --local-only to prevent Nx duplicate alerts and concurrent remote promotes (matching ade-queue-age);
+# manual CLI runs scan all registered boxes by default. Provides <=5m cross-agent queue draining (agent.queue.promote.request steer),
 # safe in-place remediation (skips closed Codex tabs; Dann observe-only per skills/watch/SKILL.md §3b), and deduplicated alerts.
 
 [[install.jobs]]

@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Template: `ade-sched install` replaces __ADE__ (the djbclark-ade checkout), __HOME__, __ADMISSION__ and __STATE__ (the job log dir, `paseo-tab-watch-job`).
-     Every 120 s: `ade-paseo-tab-watch` (with apply and notify flags) probes all registered Paseo boxes (skipping closed Codex tabs;
-     Dann self-sufficiency observe-only), drains aged cross-agent queue items within 5 min (notifying on any safety blocker),
-     runs safe in-place remediations, and sends deduplicated passive alerts to the
+     Every 120 s: `ade-paseo-tab-watch` (with local-only, apply, and notify flags) monitors this host's Paseo daemon
+     (preventing duplicate alerts and concurrent remote promotes across boxes; manual CLI runs still scan all boxes),
+     skips closed Codex tabs, keeps Dann observe-only, drains aged cross-agent queue items within 5 min (notifying on
+     any safety blocker), runs safe in-place remediations, and sends deduplicated passive alerts to the
      standing watcher and hermes-ping. Exit 1 (findings) is normal, not a failure: SuccessExitStatus tells ade-sched to
      treat 1 as success on systemd and cron. Exit 2 stays a failure. -->
 <plist version="1.0">
@@ -13,6 +14,7 @@
   <array>
     <string>__ADE__/bin/ade-job-run</string><string>--lock-dir</string><string>__ADMISSION__</string><string>com.djbclark.ade-paseo-tab-watch</string><string>--</string>
     <string>__ADE__/bin/ade-paseo-tab-watch</string>
+    <string>--local-only</string>
     <string>--apply</string>
     <string>--notify</string>
   </array>
