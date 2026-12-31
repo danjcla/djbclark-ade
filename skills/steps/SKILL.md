@@ -38,8 +38,9 @@ call**, so each answer can change the next question.
 
 **Always a picklist (operator, 2026-12-20).** Every `/steps` item, every
 automatic `/steps` question, and every operator request for a `/steps` picklist
-is a multiple-choice picklist: 2–4 distinct options, recommended option first
-and marked `(Recommended)` (Hermes `clarify` marks the first choice itself).
+is a multiple-choice picklist: two or more distinct options, recommended option first
+and marked `(Recommended)` (Hermes `clarify` marks the first choice itself),
+ending with the free-text "Other" of section 2 rule 3. Longer picklists are fine.
 Use the runtime's native chooser. Prose may give the queue titles, links, the
 text he must read, and why that option is recommended. Prose never replaces the
 picklist. Do not end a `/steps` turn with a status recap and "re-run `/steps`"
@@ -65,7 +66,9 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
    `ask_user_question` (the rpiv package, docs/pi-services.md), not
    `AskUserQuestion`: follow section 2a, with `header` at most 16 characters,
    labels at most 60, 2–4 options, and no option labelled `Other`,
-   `Type something.` or `Next`. Without that tool, use rule 4.
+   `Type something.` or `Next`: Pi adds its own free-text choice, as does
+   `AskUserQuestion`. If there are more options than that chooser holds, use
+   rule 4 and keep every option. Without that tool, use rule 4.
 2. **Hermes:** `clarify`. On Telegram that is a native card: the **question**
    in the message, and **one full-width button per choice whose label is the
    choice text** (not `1`/`2`/`3`), plus "✏️ Other (type answer)".
@@ -145,7 +148,8 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
    item per message, still recommendation first. Do NOT refuse with a one-line
    "I cannot prompt" and stop. Instead:
    1. Number the options `1.`–`n.` with the recommendation first (labelled),
-      recommendation-first ordering preserved, each numbered once. Numbering
+      recommendation-first ordering preserved, each numbered once. End with
+      `n+1. Other — type your answer`. Numbering
       here is the fallback transport for a runtime that has no picker — it is
       NOT the "numbered prose dump" banned in section 1, which bans dumping
       the whole queue at once and skipping the one-per-call pacing.
@@ -160,7 +164,7 @@ Use the native chooser your runtime actually has. Do not invent a second UX.
       becomes available between items, use it for the next item. Keep the
       current question pending until there is an explicit answer or `stop`.
 5. **Grok Bot** (djbclark's cloud assistant on its own Linux box, 2026-10-23):
-   the question widget, `SendToUser` with type `"widget"`. It is a native
+   `SendQuestion`, or the question widget (`SendToUser` with type `"widget"`) where `SendQuestion` is absent. It is a native
    chooser, not the rule 4 fallback: one question per widget, the widget ends
    the turn, and his pick comes back as his next message. Shape and limits in
    section 2d.
@@ -189,7 +193,8 @@ Shared rules for every prompt, whichever tool:
 
 1. **One question per call.** Never batch.
 2. **Recommended option first.** Distinct outcomes. Include "Leave it as is"
-   or "Skip for now" where that is a real choice. 2–4 options. Mark the first
+   or "Skip for now" where that is a real choice. Two or more distinct options;
+   longer picklists are fine (operator, 2026-12-31). Mark the first
    option `(Recommended)` on every chooser except Hermes `clarify`, which marks
    the first choice itself (section 2b).
 2a. **Every option label starts with its number** — `1. Client swap only`,
@@ -199,7 +204,20 @@ Shared rules for every prompt, whichever tool:
    the tool shows, not something you add only in the prose; keep the numbering
    stable if you re-ask the same item, and in your reply refer back by the
    same number.
-3. **"Other" is added by the tool.** He can type `stop` there to end the walk.
+2b. **Offer to do the work and ship it (operator, 2026-12-31).** Don't be overly
+   deferential. Unless there is a great reason not to, every decision card
+   includes an option to just do the work and merge or ship it (for example
+   `1. Do it and merge`). The label names exactly what that pick authorizes
+   (section 3 rule 1, 2d.5). Offer that option alongside the other real choices;
+   it need not be the recommendation.
+3. **End with "Other" (operator, 2026-12-31, 10:36 AM ET).** Every picklist ends
+   with an "Other" option he can type into, placed after all the regular options
+   and never replacing any of them. On Grok Bot, set `SendQuestion`
+   `allowCustom: true`. On other harnesses, use the equivalent free-text option:
+   the built-in one that `AskUserQuestion`, Pi and Hermes `clarify` add
+   themselves, or another tool's equivalent setting. If the chooser adds none,
+   add the final free-text "Other" yourself, or use Prompt tool rule 4. He can
+   type `stop` there to end the walk.
 4. **Say what it is.** The question is not a title. Lead with position (`2/4`),
    then one or two sentences: what the item is, what it does, and why a choice
    is needed. Longer background is a short prose line *before* the call.
@@ -218,8 +236,8 @@ Shared rules for every prompt, whichever tool:
    (a PR or issue body, a draft message, a quoted document): a blockquote or
    plain prose, never `cat` output. Tool-output blocks do not word-wrap
    (Paseo shows a horizontal scrollbar); reply markdown does (djbclark,
-   2026-10-20: "you should always do it that way"). Fixed-width only for
-   diffs, commands and transcripts. The file stays the source of truth for
+   2026-10-20: "you should always do it that way"). Fixed-width only for text he must
+   copy and paste himself (rule 6b). The file stays the source of truth for
    `--body-file`. Memory: `feedback_long_text_as_wrapped_prose.md`.
 6a. **Show it in a message before the card, never only promise it.** If the choice
     is "post/apply this text", write the full text in a reply message first, then
@@ -228,6 +246,10 @@ Shared rules for every prompt, whichever tool:
     void and nothing is posted (2026-12-03: three cards on a PR comment went out
     with no draft shown, so "as written" answered nothing). After the card, read
     back what the pick authorizes before acting if the text was long or changed.
+6b. **Every draft gets a picklist (operator, 2026-12-31, 11:23 AM ET).** Put
+    drafts and other items needing Daniel's decision (for example, a reply ready
+    to post) in a picklist, not only as prose. Use code blocks only for text he
+    must copy and paste himself, never for things the agent can post or do itself.
 
 ### 2a. `AskUserQuestion` (arrow keys)
 
@@ -246,7 +268,9 @@ strings **are** the Telegram button labels.
    `1/2 — landing-health pager: hourly Jobber job on this Mac that pages
    Telegram Inbox if a must-be-up listener is down. Investigate the last
    page and fix it?`
-2. Pass 2–4 strings in `choices`. First string is the recommendation; Hermes
+2. Pass two or more strings in `choices`; Hermes adds "Other (type answer)" last.
+   If the chooser rejects a longer list, use Prompt tool rule 4 with every option.
+   First string is the recommendation; Hermes
    marks it `(Recommended)` in CLI — do not write that label yourself.
 3. Keep each choice under ~60 characters, self-contained (he should not need
    the message body to know what tapping the button does). Section 2b
@@ -279,15 +303,17 @@ The card has no header chip, no per-option description, no `helpText` and no
    item, the queue list from section 1 goes here too.
 2. **Then the widget**, holding only the decision:
    1. `prompt`: the short question, one line (`Investigate the last pager alert and fix it?`).
-   2. `options`: 2–4, same as rule 2 (the widget takes up to 6). One-line labels,
+   2. `options`: two or more, same as rule 2 (the widget takes up to 6; if there
+      are more, use `SendQuestion` if it holds them, else Prompt tool rule 4). One-line labels,
       no descriptions. Each label starts with its number (rule 2a):
       `1. Fix the pager (Recommended)`, `2. Skip — leave it as is`.
    3. Recommended option first with `style: "primary"`; a destructive one
       (delete, force-push, revert, close, cancel) gets `style: "danger"`.
    4. `value`: a short stable id per option (`fix`, `skip`), so the reply that
       comes back maps to one option without parsing the label.
-   5. `allowCustom: true`: that is the free-text "Other" of rule 3, where he
-      types `stop`. `multiSelect: false`. One question per widget, never two.
+   5. `allowCustom: true`, always, on `SendQuestion` and on the widget: that is
+      the final free-text "Other" of rule 3, where he can also type `stop`.
+      `multiSelect: false`. One question per widget, never two.
 3. **The widget ends the turn.** His pick (or typed text) arrives as his next
    message. Act on it (section 3), then send the next item's text and widget.
 4. **A dismissed widget is not a decision.** Leave the item pending. Do not

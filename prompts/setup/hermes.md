@@ -25,7 +25,11 @@ install. This is setup-plan **S3a path 3** (`just hermes-setup`).
    `setup.sh`) at a real terminal. Never accept a secret pasted into this
    session, never put one on argv, and never write one into a tracked file.
 4. **One card at a time.** For each checklist item below, present a short card
-   with the **recommended option first**, then alternatives, then wait for the
+   with the **recommended option first**, then alternatives, and end with a
+   free-text "Other" that never replaces an option. Unless there is a great
+   reason not to, include an option to do the work and ship it (keeping rule 5).
+   Put drafts and other items needing Daniel's decision (for example, a reply ready to post) in a picklist, not only as prose. Use code blocks only for text he must copy and paste himself, never for things the agent can post or do itself.
+   Then wait for the
    user's choice before running anything.
 5. **Ask before the first change** on each card. Show the exact command or file
    edit you would run; wait for yes.

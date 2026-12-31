@@ -322,6 +322,20 @@ order of consequence, each with the finding and the recommendation you already
 worked out, so it doesn't redo the audit. Include a genuine "leave it as is"
 option where that is a real choice, and spell out the consequence.
 
+Every picklist, including a `SendQuestion` card posted directly from this audit
+on Grok Bot, follows `steps` section 2 rules 2b, 3 and 6b (operator, 2026-12-31):
+
+1. Unless there is a great reason not to, include an option to just do the work
+   and merge or ship it. Don't be overly deferential.
+2. End with an "Other" option he can type into: `allowCustom: true` on Grok Bot
+   `SendQuestion`, or the equivalent free-text option on other harnesses. It goes
+   after the regular options and never replaces any of them. Longer picklists
+   are fine.
+3. Put drafts and other items needing Daniel's decision (for example, a reply
+   ready to post) in a picklist, not only as prose. Use code blocks only for text
+   he must copy and paste himself, never for things the agent can post or do
+   itself (operator, 2026-12-31, 11:23 AM ET).
+
 Prose is for the context he needs to choose *with* — the numbers, the risk, what
 you found. Not for the choosing.
 
