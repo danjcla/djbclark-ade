@@ -565,3 +565,47 @@ test("modeless grok resume (currentModeId null) reaches listControls without nul
   assert.equal(drafts[0].provider, "grok/grok-4.7");
   assert.equal("modeId" in drafts[0], false);
 });
+
+test("Antigravity resume refreshes a failed workspace once and rechecks native evidence", async () => {
+  const hooks = {};
+  registerAdeYoloHooks({ addHook(name, fn) { hooks[name] = fn; return () => {}; } });
+  const ready = row("antigravity", ["full-access"]);
+  const failed = { ...ready, status: "error", error: "provider unavailable" };
+  const agent = { id: "a", provider: "antigravity", currentModeId: "full-access",
+    metadata: { "ade-yolo.applied": "1" } };
+  const request = { agentId: "a", provider: "antigravity", cwd: "/watch", reason: "resume", purpose: "interactive" };
+  let refreshes, reads;
+  function open(entries, options = {}) {
+    refreshes = reads = 0;
+    const paseo = {
+      agents: { ref: () => ({ refresh: async () => ({ agent }) }) },
+      providers: {
+        snapshot: async () => ({ entries: ++reads === 1 ? [options.initial ?? failed] : entries }),
+        refresh: async args => {
+          refreshes++;
+          assert.deepEqual(args, { cwd: "/watch", providers: ["antigravity"] });
+          if (options.throws) throw new Error("private diagnostic");
+          return { acknowledged: !options.nack };
+        },
+      },
+    };
+    return hooks["agent.open.before"]({ request: { ...request, ...options.request } }, { paseo });
+  }
+  await open([ready]);
+  assert.equal(refreshes, 1);
+  assert.equal(reads, 2);
+  for (const entries of [[failed], [], [ready, ready], [{ ...ready, enabled: false }],
+    [{ ...ready, status: "loading" }], [{ ...ready, error: "failed" }], [row("antigravity", ["other"])]]) {
+    await assert.rejects(open(entries), /ade-yolo/);
+    assert.equal(refreshes, 1);
+  }
+  for (const options of [{ throws: true }, { nack: true }]) {
+    await assert.rejects(open([ready], options), /workspace catalog refresh failed/);
+    assert.equal(reads, 1);
+  }
+  for (const options of [{ request: { cwd: "" } }, { request: { reason: "refresh" } },
+    { initial: { ...failed, enabled: false } }]) {
+    await assert.rejects(open([ready], options), /not enabled\/ready/);
+    assert.equal(refreshes, 0);
+  }
+});

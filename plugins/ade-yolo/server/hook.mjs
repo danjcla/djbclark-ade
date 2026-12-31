@@ -7,7 +7,30 @@ const DEFAULT_HYDRATION_DELAY_MS = 200;
 const MAX_HYDRATION_DELAY_MS = 1000;
 const defaultSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function nativeEvidence(paseo, config, retry = {}) {
+// A diagnostic can succeed while the workspace still has a cached failure.
+// Refresh only that workspace and provider. An ACK alone proves no mode.
+async function refreshAntigravity(paseo, cwd) {
+  let timer;
+  try {
+    const result = await Promise.race([
+      paseo.providers.refresh({ cwd, providers: ["antigravity"] }),
+      new Promise(resolve => { timer = setTimeout(resolve, 3000); }),
+    ]);
+    if (result?.acknowledged !== true || result.error) throw new Error();
+    const snapshot = await paseo.providers.snapshot({ cwd });
+    const rows = snapshot?.entries?.filter(e => e?.provider === "antigravity");
+    const row = rows?.[0];
+    if (snapshot?.error || rows?.length !== 1 || row.enabled !== true ||
+        row.status !== "ready" || row.error) throw new Error();
+    return row;
+  } catch {
+    throw new Error("ade-yolo: antigravity: workspace catalog refresh failed or not ready");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function nativeEvidence(paseo, config, retry = {}, reason) {
   if (!paseo?.providers?.snapshot) throw new Error("ade-yolo: native catalog API unavailable; update host");
   const provider = providerId(config.provider);
   const maxAttempts = Number.isSafeInteger(retry.maxHydrationAttempts) && retry.maxHydrationAttempts >= 1
@@ -27,6 +50,11 @@ async function nativeEvidence(paseo, config, retry = {}) {
     catalog = matches[0];
     if (!isTransientCatalogHydrating(catalog, provider) || attempt === maxAttempts) break;
     if (delayMs > 0) await sleep(delayMs);
+  }
+  if (reason === "resume" && provider === "antigravity" && catalog.enabled === true &&
+      catalog.status === "error" && typeof config.cwd === "string" && config.cwd.trim() &&
+      typeof paseo.providers.refresh === "function") {
+    catalog = await refreshAntigravity(paseo, config.cwd);
   }
   let controls;
   if (usesAutoAcceptControl(provider) && catalog.status === "ready") {
@@ -87,7 +115,7 @@ export function registerAdeYoloHooks(server, options = {}) {
     }
     const config = { provider: request.provider, cwd: request.cwd,
       model: snapshot?.model, modeId: snapshot?.currentModeId, providerOptions: snapshot?.options };
-    const { catalog, controls } = await nativeEvidence(paseo, config, options);
+    const { catalog, controls } = await nativeEvidence(paseo, config, options, request.reason);
     assertResumeConfig(snapshot, request, catalog, controls, log);
     return applyRefBotEnv(request, snapshot);
   });
