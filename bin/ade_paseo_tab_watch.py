@@ -2081,7 +2081,10 @@ def remediate_findings(
                         f.remediation = f"skipped-changed:{fresh_status or 'archived'}"
                         continue
                     fresh_updated = _parse_iso_ts(fresh.get("updatedAt"))
-                    if fresh_updated is not None and (now() - fresh_updated) < init_stuck_s:
+                    if fresh_updated is None:
+                        f.remediation = "skipped-missing-updated-at"
+                        continue
+                    if (now() - fresh_updated) < init_stuck_s:
                         f.remediation = "skipped-fresh-updated"
                         continue
                     label_skip = _stop_label_guard(fresh, now())

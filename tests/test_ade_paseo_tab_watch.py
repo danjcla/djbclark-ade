@@ -2477,3 +2477,38 @@ def test_queue_api_capability_gate_accepts_readiness_and_warns_when_unsupported(
     unsup = [f for f in out["findings"] if f["kind"] == "queue_api_unsupported"]
     assert len(unsup) == 1
     assert unsup[0]["server_id"] == "srv_mac" and unsup[0]["severity"] == "warn"
+
+
+def test_stuck_initializing_stop_skips_missing_or_invalid_fresh_updated_at(tmp_path, capsys):
+    now_ts = 1798754400.0
+    old_ts = "2026-12-31T21:50:00Z"
+    agents = [
+        {"id": "s-no-ts", "status": "initializing", "updatedAt": old_ts, "cwd": "/home/djbclark/src/paseo"},
+        {"id": "s-bad-ts", "status": "initializing", "updatedAt": old_ts, "cwd": "/home/djbclark/src/paseo"},
+    ]
+    fresh_map = {
+        "s-no-ts": {"id": "s-no-ts", "status": "initializing", "pendingPermissions": []},
+        "s-bad-ts": {"id": "s-bad-ts", "status": "initializing", "updatedAt": "not-a-timestamp", "pendingPermissions": []},
+    }
+    ws = FakeWs(agents, fresh_map=fresh_map)
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    stop_calls: list[list[str]] = []
+
+    def fake_run(argv, _timeout):
+        stop_calls.append(argv)
+        return 0, '{"stoppedCount": 1}', ""
+
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--paseo", "paseo", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        run=fake_run,
+        now=lambda: now_ts,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    rem = {f["agent_id"]: f["remediation"] for f in out["findings"] if f["kind"] == "tab_stuck_initializing"}
+    assert rem == {
+        "s-no-ts": "skipped-missing-updated-at",
+        "s-bad-ts": "skipped-missing-updated-at",
+    }
+    assert stop_calls == []
