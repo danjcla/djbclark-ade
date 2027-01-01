@@ -217,6 +217,13 @@ class TestRouteAgentResolution:
         monkeypatch.setattr(r, "model_holds", lambda: {"claude-opus-*": hold})
         assert r.resolve_family("claude", "claude-opus-*").source == "hold"
 
+    def test_native_claude_stale_saved_state_falls_back_to_alias(self, catalog):
+        mf.record("claude", "claude-opus-*", "claude-opus-5-5")
+        catalog({"claude": None})
+        res = r.resolve_family("claude", "claude-opus-*")
+        assert (res.source, res.model) == ("fallback", "opus")
+        assert "predates" in res.note
+
     def test_literal_ids_pass_through(self, catalog):
         catalog({"codex": CODEX})
         assert r.resolve_spec("claude", "opus --effort high") == ("opus --effort high", None)

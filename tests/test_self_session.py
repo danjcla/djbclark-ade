@@ -4340,6 +4340,20 @@ def test_same_provider_model_override_uses_predecessor_modes_and_records_predece
     assert record['mode_plan']['mode_id'] == 'bypassPermissions'
     assert record['mode_plan']['evidence'] == 'source-and-catalog'
     assert record['predecessor_provider'] == 'claude' and record['predecessor_model'] == 'claude-opus-5-5'
+
+
+def test_handoff_accepts_native_claude_alias_when_picker_trails_tier(setup):
+    service, native, checkpoint = _cross_setup(setup)
+    native.model_catalogs['claude'] = ['claude-opus-5-5', 'claude-sonnet-5-5']
+    service.validate_target_model('claude', 'opus')
+    service.validate_target_model('claude', 'sonnet')
+    with pytest.raises(ss.SessionError, match='unknown model claude/nosuchalias'):
+        service.validate_target_model('claude', 'nosuchalias')
+    with pytest.raises(ss.SessionError, match='unknown model claude/claude-opus-9-9'):
+        service.validate_target_model('claude', 'claude-opus-9-9')
+    record = service.handoff(checkpoint, quiesced=True, requested_provider='claude/opus')
+    assert record['provider'] == 'claude' and record['model'] == 'opus'
+    assert record['resolved_model'] == 'claude-opus-5-6'
     assert 'cross_provider' not in record
 
 

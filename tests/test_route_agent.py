@@ -501,6 +501,15 @@ class TestDiscoverySources(unittest.TestCase):
         self.assertIn("native alias opus, effective version and effort unverified", out.getvalue())
         self.assertNotIn("every suggested model is listed", out.getvalue())
         self.assertNotIn("MISSING claude", out.getvalue())
+        # An active hold whose pinned ID is missing from a readable catalog reports MISSING (exit 1).
+        out = io.StringIO()
+        held_missing = {"claude-opus-*": r._family.Hold("claude-opus-5-4", datetime(2999, 1, 1).date(), "pin test")}
+        with (fake_paseo(FAKE_PASEO_MODELS=json.dumps(listed)),
+              mock.patch.object(r, "model_holds", return_value=held_missing),
+              contextlib.redirect_stdout(out)):
+            self.assertEqual(r.main(["services", "--check-models"]), 1, out.getvalue())
+        self.assertIn("MISSING claude", out.getvalue())
+        self.assertIn("held model claude-opus-5-4 is not listed", out.getvalue())
         # A missing Claude account profile remains an unreadable catalog, even with a launch fallback.
         out = io.StringIO()
         read_models = r.provider_models

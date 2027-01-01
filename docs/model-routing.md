@@ -257,7 +257,8 @@ row reads `loading`: the call is repeated twice, 3 s apart, and a row still load
 stderr. Names pass through `[routing].aliases` (Paseo's `opencode` provider is the `opencode-go` pool) and
 `never_route`. It replaced the deleted acp-run's agent table, the non-ACP headless list and Orca's roster.
 C2. `paseo provider models <provider> --json` gives the provider's model ids; `route_agent.py services --check-models`
-checks the selected launch ID and requested effort. A missing ID or incompatible effort returns 1.
+checks the selected launch ID and requested effort. A missing ID, a held model not listed by a readable catalog,
+or an incompatible effort returns 1.
 An unreadable catalog or native Opus/Sonnet alias fallback returns 2 unless another check failed with 1.
 The picker cannot verify the alias's effective version or effort. An older ID's effort options do not apply.
 
