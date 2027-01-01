@@ -417,6 +417,9 @@ jobs:
       - name: Instruction-file lint (errors block, warnings report)
         if: steps.ci_trees.outputs.match != 'true'
         run: uv run python bin/instruction-lint --root .
+      - name: Runtime recipient literal lint (bin/ade-recipient-lint)
+        if: steps.ci_trees.outputs.match != 'true'
+        run: python3 bin/ade-recipient-lint --root .
       - name: Correctness lint (bin/ade-lint, docs/lint-gate.md; zero-findings baseline)
         if: steps.ci_trees.outputs.match != 'true'
         # Keep the local-action syntax supported by actionlint (docs/lint-gate.md).

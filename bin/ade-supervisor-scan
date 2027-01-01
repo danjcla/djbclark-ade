@@ -18,22 +18,28 @@
 # exits 0, so launchd stays quiet.
 set -uo pipefail
 STATE_DIR="${ADE_SUPERVISOR_STATE_DIR:-${HOME}/.local/state/djbclark-ade/supervisor}"
+# Hold the same open file description from pointer lookup through outbox
+# retirement. Manual and scheduled invocations share this lock on macOS too.
+mkdir -p "$STATE_DIR" || exit 0
+exec 9>>"$STATE_DIR/.scan.lock" || exit 0
+python3 -c 'import fcntl, signal
+signal.alarm(60)
+fcntl.flock(9, fcntl.LOCK_EX)' || exit 0
 LEAD="${ADE_SUPERVISOR_LEAD:-}"
 lead_from_env=1
 if [ -z "$LEAD" ]; then
     lead_from_env=0
     LEAD="$(head -1 "$STATE_DIR/lead" 2>/dev/null || true)"
 fi
-mkdir -p "$STATE_DIR"
 LOG="$STATE_DIR/supervisor.log"
 NOTIFIED="$STATE_DIR/notified"
 UNREAD_COUNTS="$STATE_DIR/unread-counts"
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
-ping_operator_once() {   # once per cause per outage; only a successful ping marks it as reported
+ping_operator_once() {   # once per outage; only a successful ping marks it as reported
     local cause="$1" slug="$2" hint="${3:-check the lead and Paseo, then docs/scheduling.md}"
     local marker="$STATE_DIR/.lead-unreachable.$slug"
-    [ -f "$marker" ] && return 0
+    compgen -G "$STATE_DIR/.lead-unreachable.*" >/dev/null && return 0
     if hermes-ping "djbclark-ade: supervisor Pi-stuck scan cannot notify anyone ($cause); $hint" >>"$LOG" 2>&1; then
         : >"$marker"
     else
@@ -41,29 +47,30 @@ ping_operator_once() {   # once per cause per outage; only a successful ping mar
     fi
 }
 
-case "$LEAD" in
-    "") # nothing configured
-        printf '%s ade-supervisor-scan: no lead (neither ADE_SUPERVISOR_LEAD nor %s/lead); docs/scheduling.md\n' \
-            "$(now)" "$STATE_DIR" >>"$LOG"
-        ping_operator_once "no lead is configured" no-lead "write the lead id to $STATE_DIR/lead (docs/scheduling.md)"
-        exit 0
-        ;;
-    -*) LEAD="" ;;                                       # a value starting with "-" would be read as an option
-    *[!A-Za-z0-9._:-]*) LEAD="" ;;                       # Paseo ids are UUIDs: nothing else is a target
-esac
-if [ -z "$LEAD" ]; then
-    printf '%s ade-supervisor-scan: the lead value in ADE_SUPERVISOR_LEAD or %s/lead is not an agent id\n' \
-        "$(now)" "$STATE_DIR" >>"$LOG"
-    ping_operator_once "the configured lead is not an agent id" bad-lead \
-        "write a Paseo agent id to $STATE_DIR/lead (docs/scheduling.md)"
-    exit 0
-fi
-
-# Who gets the notice? The guard refuses an archived lead and reports a replacement.
 GUARD="$(cd "$(dirname "$0")" && pwd)/ade_send_guard.py"
 [ -f "$GUARD" ] || GUARD="$HOME/src/djbclark-ade/bin/ade_send_guard.py"
-guard_json="$(python3 "$GUARD" "$LEAD" 2>>"$LOG")"
-guard_rc=$?
+WATCHER="$(dirname "$GUARD")/ade_supervisor_watcher.py"
+check_target() {
+    env -u ADE_ALLOW_ARCHIVED_SEND -u ADE_ALLOW_REPLACED_SEND -u PASEO_AGENT_ID python3 "$GUARD" "$1" 2>>"$LOG"
+}
+
+case "$LEAD" in
+    "")
+        printf '%s ade-supervisor-scan: no lead (neither ADE_SUPERVISOR_LEAD nor %s/lead)\n' "$(now)" "$STATE_DIR" >>"$LOG"
+        guard_json='{"reason":"unknown to paseo: not guarded"}'
+        guard_rc=0
+        ;;
+    -*|*[!A-Za-z0-9._:-]*)
+        printf '%s ade-supervisor-scan: the lead value is not an agent id\n' "$(now)" >>"$LOG"
+        LEAD=""
+        guard_json='{"reason":"unknown to paseo: not guarded"}'
+        guard_rc=0
+        ;;
+    *)
+        guard_json="$(check_target "$LEAD")"
+        guard_rc=$?
+        ;;
+esac
 field() {   # one field of the guard's JSON decision
     printf '%s' "$guard_json" | python3 -c '
 import json, sys
@@ -75,36 +82,48 @@ print(d.get(sys.argv[1]) or "")' "$1" 2>>"$LOG"
 }
 guard_target="$(field target)"
 guard_reason="$(field reason)"
+remote_server=""
+if [ -n "$(field target_endpoint)$(field target_via_registry)" ]; then
+    remote_server="$(field target_server_id)"
+fi
 lead_missing=0
 case "$guard_reason" in
     "unknown to paseo: not guarded"|"authoritative stable role owner (not known to this Paseo: another host or gone; state not checked here)")
         lead_missing=1 ;;
 esac
-WATCHER="$(dirname "$GUARD")/ade_supervisor_watcher.py"
 send_to=""
 fallback=""
 refused=""
 marker=""
 env_hint_marker=""
-case "$guard_rc" in
-    0)
-        if [ "$lead_missing" -eq 1 ]; then
-            fallback="$(python3 "$WATCHER" 2>>"$LOG")"
-            if [ -n "$fallback" ] && [ "$fallback" != "$LEAD" ]; then
-                send_to="$fallback"
-                fallback_marker="$STATE_DIR/.watcher-fallback.$LEAD.$fallback"
-                if [ ! -f "$fallback_marker" ]; then
-                    printf '%s ade-supervisor-scan: lead %s is unknown; routing findings to local watcher %s\n' \
-                        "$(now)" "$LEAD" "$fallback" >>"$LOG"
-                    : >"$fallback_marker"
-                fi
-            else
-                refused="configured lead $LEAD is unknown and no local watcher could be verified"
-            fi
-        else
-            send_to="$LEAD"
+if [ "$guard_rc" -eq 4 ]; then
+    case "$guard_reason" in
+        "$LEAD is archived and no completed handoff replaced it:"*|"enrolled owner $LEAD is archived: a send would"*|"$LEAD was replaced by "*"which is archived too:"*)
+            lead_missing=1 ;;
+    esac
+fi
+if [ "$lead_missing" -eq 1 ]; then
+    fallback="$(python3 "$WATCHER" 2>>"$LOG")"
+    if [ -n "$fallback" ] && [ "${fallback##*/}" != "$LEAD" ]; then
+        send_to="$fallback"
+        fallback_marker="$STATE_DIR/.watcher-fallback.$LEAD.${fallback//\//_}"
+        if [ ! -f "$fallback_marker" ]; then
+            printf '%s ade-supervisor-scan: lead %s unavailable; routing findings to watcher %s\n' \
+                "$(now)" "$LEAD" "$fallback" >>"$LOG"
+            : >"$fallback_marker"
         fi
-        ;;
+    elif [ -z "$LEAD" ]; then
+        refused="no lead is configured"
+    else
+        refused="configured lead $LEAD unavailable and no watcher could be verified"
+    fi
+else
+case "$guard_rc" in
+    0) if [ -z "$guard_reason" ] || [ "$guard_reason" = "authoritative stable role owner" ]; then
+           send_to="$LEAD"
+       else
+           refused="$guard_reason"
+       fi ;;
     3) case "$guard_target" in
            ''|-*|*[!A-Za-z0-9._:-]*) refused="the replacement lead id \"$guard_target\" is unusable" ;;
            *) send_to="$guard_target"
@@ -120,7 +139,7 @@ case "$guard_rc" in
               if [ ! -f "$marker" ]; then
                   printf '%s ade-supervisor-scan: lead %s was replaced; following the handoff to %s (%s)\n' \
                       "$(now)" "$LEAD" "$send_to" "$guard_reason" >>"$LOG"
-                  if [ "$lead_from_env" -eq 0 ]; then
+                  if [ "$lead_from_env" -eq 0 ] && [ -z "$remote_server" ] && [ "$(head -1 "$STATE_DIR/lead")" = "$LEAD" ]; then
                       if printf '%s\n' "$send_to" >"$STATE_DIR/.lead.$$" && mv -f "$STATE_DIR/.lead.$$" "$STATE_DIR/lead"; then
                           : >"$marker"
                       fi
@@ -132,6 +151,11 @@ case "$guard_rc" in
        esac ;;
     *) refused="${guard_reason:-the guard refused}" ;;
 esac
+fi
+
+if [ -n "$remote_server" ] && [ -z "$fallback" ] && [ -n "$send_to" ]; then
+    send_to="$remote_server/$send_to"
+fi
 
 SCAN="$(cd "$(dirname "$0")" && pwd)/ade-pi-stuck"
 [ -x "$SCAN" ] || SCAN="$HOME/src/djbclark-ade/bin/ade-pi-stuck"
@@ -150,6 +174,7 @@ rm -f "$err"
 # the keys it already had.
 pending="$STATE_DIR/.notified.$$"
 pending_unread="$STATE_DIR/.unread-counts.$$"
+# shellcheck disable=SC2016  # Python source is literal.
 msg="$(printf '%s' "$json" | python3 -c '
 import json, os, sys
 notified_path, pending_path, scan_rc, recipient = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
@@ -258,14 +283,50 @@ seen = {key for key, _ in items}
 active = {key.partition("|")[2] for key in seen}
 carry.extend(sorted(key for key in told if key.partition("|")[2] in active))
 items += [(key, None) for key in carry if key not in seen]
-with open(pending_path, "w") as fh:
-    json.dump(list(dict.fromkeys(k for k, _ in items)), fh)              # one entry per key, in order
 with open(pending_unread_path, "w") as fh:
     json.dump(next_unread_counts, fh, sort_keys=True)
-new = [text for key, text in items if text and key not in told]
+# Keep unresolved alerts across quiet ticks, including short-lived findings.
+outbox = notified_path + ".pending"
+try:
+    with open(outbox) as fh:
+        outstanding = json.load(fh)
+except FileNotFoundError:
+    outstanding = {}
+current = {key.partition("|")[2]: text for key, text in items if text and key not in told}
+outstanding.update(current)
+# Stage a single bounded batch. Keep the complete queue until a receipt
+# confirms that batch, including if this process exits mid-send.
+import tempfile
+def save_queue(path, queue):
+    with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path), delete=False) as fh:
+        json.dump(queue, fh)
+    os.replace(fh.name, path)
+if outstanding:
+    save_queue(outbox, outstanding)
+remaining = outstanding.copy()
+new = []
+budget = 65000  # UTF-8 bytes, leaving room for the header and here-string newline
+for key, text in outstanding.items():
+    text = text if key in current else "previously observed: " + text
+    encoded = text.replace("\x00", "?").encode("utf-8", "replace")
+    if len(encoded) > 64000:
+        encoded = encoded[:63960].decode("utf-8", "ignore").encode() + b"... [truncated]"
+    if len(encoded) + 2 > budget:
+        break
+    budget -= len(encoded) + 2
+    new.append(encoded.decode())
+    del remaining[key]
+if remaining:
+    save_queue(pending_path + ".remaining", remaining)
+with open(pending_path, "w") as fh:
+    json.dump(list(dict.fromkeys(k for k, _ in items if k in told or k.partition("|")[2] not in remaining)), fh)
 if new:
     print("supervisor scan: %d new finding(s) - %s" % (len(new), "; ".join(new)))
-' "$NOTIFIED" "$pending" "$scan_rc" "${send_to:--}" "$UNREAD_COUNTS" "$pending_unread" 2>>"$LOG")"
+' "$NOTIFIED" "$pending" "$scan_rc" "${send_to:--}" "$UNREAD_COUNTS" "$pending_unread" 2>>"$LOG")" || {
+    ping_operator_once "could not prepare pending findings" pending
+    rm -f "$pending.remaining" "$pending" "$pending_unread" "$pending.plan"
+    exit 0
+}
 
 # Re-handoff stays a dry run by default (operator, 2026-11-19; live executor updated 2026-11-26, Carried 70): log what
 # this scan would move and where, and do not archive or relaunch anything. ADE_SUPERVISOR_REHANDOFF=live invokes
@@ -293,11 +354,10 @@ if [ -f "$pending.plan" ]; then
     rm -f "$pending.plan"
 fi
 
-# Recheck watcher authority immediately before a send. A fail-open PASS is
-# insufficient here because this is a fallback selected by the scan itself.
-if [ -n "$fallback" ] && [ -n "$msg" ]; then
-    fallback_guard_json="$(env -u ADE_ALLOW_ARCHIVED_SEND -u ADE_ALLOW_REPLACED_SEND -u PASEO_AGENT_ID \
-        python3 "$GUARD" "$fallback" 2>>"$LOG")"
+# Verify the resolved recipient again after the scan. Fleet recipients
+# are checked on their authenticated socket by the watcher helper.
+if [ -n "$msg" ] && [ -n "$send_to" ] && [[ "$send_to" != */* ]]; then
+    fallback_guard_json="$(check_target "$send_to")"
     fallback_guard_rc=$?
     if [ "$fallback_guard_rc" -ne 0 ] || ! python3 -c '
 import json, sys
@@ -308,8 +368,8 @@ except ValueError:
 sys.exit(0 if isinstance(d, dict) and d.get("action") == "pass"
          and d.get("target") == sys.argv[1]
          and d.get("reason") in ("", "authoritative stable role owner") else 1)
-' "$fallback" <<<"$fallback_guard_json"; then
-        refused="local watcher $fallback no longer verified by the send guard"
+' "$send_to" <<<"$fallback_guard_json"; then
+        refused="recipient $send_to no longer verified by the send guard"
     fi
 fi
 
@@ -325,6 +385,9 @@ elif [ -n "$msg" ] && [ -n "$send_to" ]; then
     # Fork 15+: no sending agent here, so mark the send as an ADE system message (never Stop-held); empty on an older daemon
     if [ -n "$fallback" ]; then
         send_json="$(python3 "$WATCHER" --send "$fallback" <<<"$msg" 2>>"$LOG")"
+        rc=$?
+    elif [ -n "$remote_server" ]; then
+        send_json="$(python3 "$WATCHER" --supervisor "$LEAD" --send "$send_to" <<<"$msg" 2>>"$LOG")"
         rc=$?
     else
         origin="$(python3 "$(cd "$(dirname "$0")" && pwd)/ade_send_origin.py" value ade:supervisor-scan 2>/dev/null || true)"
@@ -358,25 +421,35 @@ fi
 
 if [ "$send_failed" -eq 1 ]; then
     if [ -n "$msg" ]; then
-        # Something wanted saying and it could not be said: tell the operator once per cause per outage.
+        # Something wanted saying and it could not be said: tell the operator once per outage.
         if [ -n "$refused" ]; then cause_slug=refused; else cause_slug=send-failed; fi
+        if [ -z "$LEAD" ]; then cause_slug=no-lead; fi
         if [ "$lead_missing" -eq 1 ]; then
             ping_operator_once "${refused:-send failed}" "$cause_slug" "${msg:0:1600}"
         else
             ping_operator_once "${refused:-send failed}" "$cause_slug"
         fi
     elif [ "$lead_missing" -eq 1 ]; then
-        ping_operator_once "$refused" refused
+        if [ -z "$LEAD" ]; then
+            ping_operator_once "$refused" no-lead
+        else
+            ping_operator_once "$refused" refused
+        fi
         # A quiet scan still measured unread accounts. No proposed delivery
         # depends on retaining the old count in this branch.
         [ ! -f "$pending_unread" ] || mv -f "$pending_unread" "$UNREAD_COUNTS"
     else
         printf '%s ade-supervisor-scan: quiet run, nothing lost (%s)\n' "$(now)" "${refused:-send failed}" >>"$LOG"
     fi
-    rm -f "$pending" "$pending_unread"   # keep the old state and retry next run
+    rm -f "$pending.remaining" "$pending" "$pending_unread"   # keep the old state and retry next run
     exit 0
 fi
 if [ "$accepted" -eq 1 ]; then
+    if [ -f "$pending.remaining" ]; then
+        mv -f "$pending.remaining" "$NOTIFIED.pending" || exit 0
+    else
+        rm -f "$NOTIFIED.pending"
+    fi
     rm -f "$STATE_DIR"/.lead-unreachable.*      # a delivery proves the lead is reachable for every cause
 fi
 [ -f "$pending" ] && mv -f "$pending" "$NOTIFIED"

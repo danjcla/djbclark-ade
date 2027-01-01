@@ -54,13 +54,19 @@ def test_shipped_file_accepts_only_the_live_zai_and_anthropic_shortlist():
     assert not (rows.get("openai") or {}).get("accepted")
     # clinepass and go dispatch through Pi (`agent = "pi"`) with per-role grants only,
     # staying globally unaccepted (`accepted = false`) so the fail-closed gate reports them.
-    assert set(pools.routing_pi_services()) == {"anthropic", "clinepass", "go", "zai"}
+    assert set(pools.routing_pi_services()) == {"anthropic", "clinepass", "go"}  # zai is off since 2026-12-31
     code, status, blocking = pools.check_auto(REPO / "config" / "pi-pool-acceptance.toml")
     assert not any(row["blocks_auto"] for row in status if row["pool"] in {"venice", "rfab"})
     assert code == 2 and blocking == ["clinepass", "go"]
 
 
 def test_unaccepted_routing_pi_service_blocks_check_and_auto_choose(monkeypatch, tmp_path):
+    # zai is off since 2026-12-31; this test still covers the Pi acceptance gate through a live zai profile.
+    import dataclasses
+    live = dataclasses.replace(router.BY_NAME["zai"], retired=False)
+    monkeypatch.setattr(router, "SERVICES", [live if s.name == "zai" else s for s in router.SERVICES])
+    monkeypatch.setattr(router, "BY_NAME", {**router.BY_NAME, "zai": live})
+
     path = write_acceptance(tmp_path, """
 [pools.anthropic]
 accepted = false
@@ -93,7 +99,7 @@ accepted = true
 
 def test_missing_acceptance_file_blocks_every_routing_pi_service(monkeypatch, tmp_path):
     monkeypatch.setenv("PI_POOL_ACCEPTANCE", str(tmp_path / "absent.toml"))
-    assert pools.unaccepted_auto_services() == {"anthropic", "clinepass", "go", "zai"}
+    assert pools.unaccepted_auto_services() == {"anthropic", "clinepass", "go"}
     assert pools.check_auto()[0] == 2
     assert defaults.choose("research", MODELS, quota={"zai": reading(90)})["service"] is None
 
@@ -102,7 +108,7 @@ def test_cli_check_and_ls_exit_codes(tmp_path):
     import os
     path = write_acceptance(tmp_path, """
 [pools.anthropic]
-accepted = true
+accepted = false
 
 [pools.zai]
 accepted = false
@@ -112,7 +118,8 @@ accepted = false
                            capture_output=True, text=True, env=env, cwd=str(REPO))
     assert check.returncode == 2, check.stderr
     payload = json.loads(check.stdout)
-    assert payload["ready"] is False and "zai" in payload["blocking"]
+    assert payload["ready"] is False and "anthropic" in payload["blocking"]
+    assert "zai" not in payload["blocking"]  # retired 2026-12-31
     ls = subprocess.run([sys.executable, str(BIN / "ade-pi-pools"), "ls", "--json"],
                         capture_output=True, text=True, env=env, cwd=str(REPO))
     assert ls.returncode == 0

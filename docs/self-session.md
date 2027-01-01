@@ -1033,47 +1033,69 @@ action before ending its turn:
    `paseo agent inspect <self> --json`, and refuses if missing, invalid, already
    archived, or if the caller holds the registered standing watch/unstick role
    (`bin/load-watch watcher show --json`, mirroring `skills/loose/SKILL.md` Rule 4).
-2. **Deterministic target resolution.** Resolves the archiver in order:
-   1. Explicit `--to <id>` (validated UUID; never self; fails closed if archived
-      or unreachable).
-   2. Owning lead: `--lead <id>`, else `ade.lead` label from
-      `${PASEO_HOME:-~/.paseo}/agents/*/<self>.json`, else `ParentAgentId` from
-      `paseo agent inspect <self> --json`, followed through
-      `ade_lead_succession.effective_lead()` and fresh live `ACKNOWLEDGED`
-      handoffs (as `ade_send_guard._follow` does) so a handed-off or
-      handing-off lead forwards to its live successor (never self).
-   3. When the caller has no live owning lead (for example a top-level lead
-      finishing), the standing watch/unstick agent from
-      `bin/load-watch watcher show --json` (or `$LW_STATE_DIR/watcher.json`
-      fallback), falling back to
-      `${ADE_SUPERVISOR_STATE_DIR:-~/.local/state/djbclark-ade/supervisor}/lead`
-      only when the watcher is absent/archived and `supervisor/lead` is not
-      `<self>`.
+2. **Verified archive authority & deterministic target resolution (hardened 2026-12-29).**
+   Archive requests require verified archive authority over `<self>`: only `<self>`'s
+   verified owning lead (via `ade.lead` label in `${PASEO_HOME:-~/.paseo}/agents/*/<self>.json`
+   or `ParentAgentId` from `paseo agent inspect <self> --json`, followed through
+   `ade_lead_succession.effective_lead()` and fresh live `ACKNOWLEDGED` handoffs) or the
+   verified standing watch/unstick agent (`bin/load-watch watcher show --json` /
+   `$LW_STATE_DIR/watcher.json`, followed through the same validated succession) may receive
+   archive requests. The `supervisor/lead` alert pointer
+   (`${ADE_SUPERVISOR_STATE_DIR:-~/.local/state/djbclark-ade/supervisor}/lead`) alone **never**
+   confers archive rights (no fallback, and rejected if passed explicitly or found on stale
+   pending requests). Target resolution order:
+   1. Explicit `--to <id>` (validated UUID; never self; **verified** to match the current
+      validated holder of `<self>`'s owning lead or the verified standing watcher; superseded
+      predecessors, unverified agents, and `supervisor/lead`-only IDs are refused fail-closed).
+   2. Owning lead: `--lead <id>` (followed through validated succession and **verified** to
+      match `<self>`'s `ade.lead` or `ParentAgentId` current holder), else `ade.lead` label
+      from `${PASEO_HOME:-~/.paseo}/agents/*/<self>.json`, else `ParentAgentId` from
+      `paseo agent inspect <self> --json`, followed through validated succession (never self).
+   3. When the caller has no live owning lead (for example a top-level lead finishing), the
+      verified standing watch/unstick agent from `bin/load-watch watcher show --json` (or
+      `$LW_STATE_DIR/watcher.json` fallback) and its validated successors. If neither a live
+      owning lead nor a live verified standing watcher exists, the command refuses (exit 4).
    The resolved target must read `Archived: false` from
    `paseo agent inspect <target> --json` (fail closed; never un-archives a
    retired agent).
 3. **Durable request & send.** Atomically writes (`0o600`, temp + `fsync` +
    `os.replace`, `schema_version: 1`) a request record under
    `${ADE_ARCHIVE_REQUEST_DIR:-~/.local/state/djbclark-ade/archive-requests}/<self-id>.json`
-   (`agent_id`, `target_id`, `target_kind`, `request_id`, `reason`,
+   (`agent_id`, `target_id`, `target_kind`, `authority_kind`, `request_id`, `reason`,
    `requested_at`, `home`, `status`), then sends the request via
    `paseo send --json --no-wait --behavior queue -- <target> "<message>"`,
    asking the target to archive `<self-id>` without `--force` once idle with no
    pending permissions and ending `Please reply: ack <self-id> <request-id>`.
    End the turn immediately afterwards so the session goes idle.
-4. **Fulfillment (`sweep`).** The target lead or standing watcher runs:
+4. **Fulfillment (`sweep`).** The owning lead or verified standing watcher runs:
    ```bash
    ~/src/djbclark-ade/bin/ade-request-archive sweep [--apply] [--all] [--state-dir DIR] [--paseo-home DIR] [--json]
    ```
-   Observe-only unless `--apply`. Enforces `target_id` ownership (including
-   completed-handoff lineage) unless `--all` is passed by the standing watch
-   lead. For each pending request, verifies exact presence in
-   `paseo ls -g --json` (guards against `getpaseo/paseo#9668`), checks
-   `paseo agent inspect <id> --json` reads `Status` in (`idle`, `closed`),
-   `Archived: false`, and `PendingPermissions == []`, runs
-   `paseo agent archive <id> --json` (never `--force`, never workspace archive),
-   verifies `Archived: true` readback, and atomically updates the record to
-   `status: "archived"`.
+   Observe-only unless `--apply`. Re-reads live watcher registration, protected watcher IDs,
+   and caller liveness/succession per pending request; immediately before each
+   `paseo agent archive` apply, refreshes the requester inspect snapshot and target-authority
+   proofs first and then rechecks caller authority and watcher registration/protected IDs
+   after those blocking reads finish (deferring fail-closed to the next sweep as
+   `watcher-state-changed` if watcher state shifted during validation rather than repeating
+   blocking target reads; this keeps the remaining non-atomic boundary strictly between the
+   final check and the Paseo archive RPC because `watcher.json` and Paseo share no
+   cross-daemon transaction lock).
+   Verifies the sweeping caller is a live (`Archived: false`), unreplaced Paseo agent
+   (`sweep --all` by a Paseo agent requires the verified live standing watcher, and
+   `sweep --all --apply` refuses an unauthenticated shell with no verified watcher identity;
+   observe-only `sweep --all` remains usable from a plain operator/Herdr shell). Enforces
+   current-holder `target_id` ownership via validated succession (blocking replaced
+   predecessors) unless `--all` is passed by the verified standing watcher. For every pending
+   request (including under `--all`), re-verifies that the request's resolved owning lead or
+   standing watcher is **live** (`Archived: false`) and still holds verified archive authority
+   over the requester — skipping stale or unauthorized requests (`target_kind: "supervisor"`,
+   unverified targets, dead/missing owning leads with no live validated successor, drifted
+   owning leads, or old watchers replaced out-of-band without validated succession). Then
+   verifies exact presence in `paseo ls -g --json` (guards against `getpaseo/paseo#9668`),
+   checks `paseo agent inspect <id> --json` reads `Status` in (`idle`, `closed`),
+   `Archived: false`, and `PendingPermissions == []`, runs `paseo agent archive <id> --json`
+   (never `--force`, never workspace archive), verifies `Archived: true` readback, and
+   atomically updates the record to `status: "archived"`.
 5. **Exit codes.** `0` request sent / sweep clean; `1` operational, Paseo, send
    or sweep error; `2` usage or UUID validation error; `4` refused/blocked.
 

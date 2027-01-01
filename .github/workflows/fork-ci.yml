@@ -115,6 +115,8 @@ jobs:
           tests/test_instruction_lint.py -q
       - name: Instruction-file lint (errors block, warnings report)
         run: uv run python bin/instruction-lint --root .
+      - name: Runtime recipient literal lint (bin/ade-recipient-lint)
+        run: python3 bin/ade-recipient-lint --root .
       - name: Correctness lint (bin/ade-lint, docs/lint-gate.md; zero-findings baseline)
         # Keep the local-action syntax supported by actionlint (docs/lint-gate.md).
         uses: ./.github/actions/ade-lint # zizmor: ignore[self-repository]

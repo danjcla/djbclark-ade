@@ -2685,6 +2685,11 @@ SPEND_CAP = ('HTTP 400 {"error":{"type":"invalid_request_error","message":'
 @pytest.fixture
 def quota_sweep(monkeypatch, tmp_path):
     r = tell.router
+    # zai is off since 2026-12-31 (no plan); these tests still cover the fallback mechanism through a live zai profile.
+    from dataclasses import replace
+    live = replace(r.BY_NAME["zai"], retired=False)
+    monkeypatch.setattr(r, "SERVICES", type(r.SERVICES)(live if s.name == "zai" else s for s in r.SERVICES))
+    monkeypatch.setattr(r, "BY_NAME", {**r.BY_NAME, "zai": live})
     monkeypatch.setenv("ADE_PI_DEFAULTS_BLOCKS", str(tmp_path / "blocks.json"))
     monkeypatch.setenv("LW_STATE_DIR", str(tmp_path / "load-watch"))
     monkeypatch.setattr(tell, "local_host_name", lambda: "test-host")

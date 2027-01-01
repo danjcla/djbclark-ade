@@ -1445,3 +1445,26 @@ _STALE_HERMES_HOST_CLAIM = re.compile(r"Hermes runs on `?bigmac|runs on the Herm
 def test_current_docs_do_not_hardcode_the_old_hermes_host(rel):
     text = (ROOT / rel).read_text(encoding="utf-8")
     assert not _STALE_HERMES_HOST_CLAIM.search(text), f"{rel} still says Hermes runs on bigmac"
+
+
+def test_strict_ensure_opens_once_from_clean_absence(world):
+    paseo = Paseo({})
+    first = paseo.ensure(world, require_valid_record=True)
+    again = paseo.ensure(world, require_valid_record=True)
+    assert first["status"] == "opened"
+    assert again["status"] == "live" and again["lead"] == first["lead"]
+    assert len(paseo.launches) == 1
+
+
+@pytest.mark.parametrize("record_kind", ["malformed", "dangling-symlink"])
+def test_strict_ensure_refuses_invalid_existing_record(world, record_kind):
+    paseo = Paseo({})
+    path = world["rdir"] / "secretspec-all.json"
+    path.parent.mkdir(parents=True)
+    if record_kind == "malformed":
+        path.write_text("{bad")
+    else:
+        path.symlink_to(path.with_name("absent.json"))
+    with pytest.raises(lead_of.EnsureError, match="exists but is not valid"):
+        paseo.ensure(world, require_valid_record=True)
+    assert not paseo.launches
