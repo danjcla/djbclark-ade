@@ -75,6 +75,7 @@ MIN_POLL = 0.5          # a floor: each sample spawns `paseo agent inspect`
 MAX_POLL = 3600.0       # caps keep `time.sleep` far from OverflowError and the wait from being unbounded in practice
 MAX_TIMEOUT = 86400.0
 AGENT_RUNNING = 'AGENT_RUNNING'  # Paseo's structured archive refusal for an agent mid-turn; nothing archived
+AGENT_QUEUE_NONEMPTY = 'AGENT_QUEUE_NONEMPTY'  # Paseo Milestone 1 archive refusal: undelivered queue items with no bound successor
 # An AGENT_RUNNING refusal whose message names a different agent: not a wait. Recorded under this code so the send guard
 # (ade_lead_succession.ACK_WAIT_CODES does not list it) stops redirecting at once (sr-43 a, rv-736r B1).
 ARCHIVE_RESOLVED_OTHER_AGENT = 'ARCHIVE_RESOLVED_OTHER_AGENT'
@@ -91,6 +92,8 @@ DEFAULT_NET_RESUME_PLIST = Path('Library/LaunchAgents/com.djbclark.ade-net-resum
 DEFAULT_QUOTA_FLOOR = 15.0  # matches route_agent.py default min_headroom
 MAX_AUTO_ROUTE_ATTEMPTS = 6
 SESSION_RECORD_MAX_BYTES = 256 * 1024
+MAX_BIND_MIGRATED_IDS = 512
+DEFINITE_BIND_REFUSAL_CODES = frozenset({'HANDOFF_CONFLICT', 'HANDOFF_CYCLE', 'AGENT_NOT_FOUND', 'INVALID_HANDOFF'})
 MAX_ROUTE_CHANGES = 8
 _QUOTA_ENV_KEYS = (
     'ROUTE_AGENT_AIUSE', 'ROUTE_AGENT_AIUSE_JSON', 'ROUTE_AGENT_AIUSE_BIN', 'ROUTE_AGENT_AIUSE_TIMEOUT',
@@ -166,6 +169,28 @@ def valid_code(code):
     """
     return bool(_CODE_CHARS.fullmatch(code) and bounded(code, 64) == code
                 and not any(re.search(r'\d', run) for run in _ALNUM_RUN.findall(code)))
+
+
+def parse_envelope_undelivered(*streams):
+    """Extract optional non-negative integer `undeliveredCount` from a Paseo JSON error envelope."""
+    for text in streams:
+        text = (text or '').strip()
+        if not text:
+            continue
+        for candidate in (text, *reversed([x for x in text.splitlines() if x.lstrip().startswith('{')])):
+            try:
+                data = json.loads(candidate)
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            error = data.get('error')
+            raw = error.get('undeliveredCount') if isinstance(error, dict) else None
+            if raw is None:
+                raw = data.get('undeliveredCount')
+            if type(raw) is int and raw >= 0:
+                return raw
+    return None
 
 
 def parse_envelope(*streams):
@@ -1209,14 +1234,15 @@ class Service:
     def __init__(self, state: Path, home: Path, *, env=None, runner=None,
                  planner=None, verifier=None, clock=None, sleep=None, progress=None, evidence_reader=None,
                  quota_checker=None, net_resume_plist=None, net_resume_reloader=None, identity_resolver=None,
-                 transcript_capturer=None, fleet_lead_client=None, fleet_host_selector=None,
-                 fleet_now_ms=None, fleet_claims_dir=None, fleet_reports_dir=None, fleet_handoffs_dir=None,
-                 fleet_artifact_stager=None, host_resolver=None):
+                 transcript_capturer=None, daemon_handoff_binder=None, fleet_lead_client=None,
+                 fleet_host_selector=None, fleet_now_ms=None, fleet_claims_dir=None, fleet_reports_dir=None,
+                 fleet_handoffs_dir=None, fleet_artifact_stager=None, host_resolver=None):
         self.state = state.resolve()
         self.home = home.resolve()
         self._own_env = env is None
         self.identity_resolver = identity_resolver
         self.transcript_capturer = transcript_capturer
+        self.daemon_handoff_binder = daemon_handoff_binder
         self.fleet_lead_client = fleet_lead_client
         self.fleet_host_selector = fleet_host_selector
         self.fleet_now_ms = fleet_now_ms
@@ -1278,9 +1304,13 @@ class Service:
                 raise failure('unknown', f'native {op} exited {rc} with no parseable output; '
                               'outcome unknown; inspect before retry', None, None, rc, tail)
             code, message = envelope
+            undelivered = parse_envelope_undelivered(stderr, stdout)
             detail = ': '.join(x for x in (code, message) if x)
-            raise failure('refused', f'native {op} refused (rc {rc})' + (f': {detail}' if detail else '')
+            err = failure('refused', f'native {op} refused (rc {rc})' + (f': {detail}' if detail else '')
                           + '; inspect before retry', code, message, rc, tail)
+            if undelivered is not None:
+                err.info['undelivered_count'] = undelivered
+            raise err
         try:
             return json.loads(stdout)
         except ValueError:
@@ -3783,7 +3813,219 @@ class Service:
                 if first_ack:
                     self.request_predecessor_goal_clear(record)
             self.save(target, record)
+            if not is_cross_host_ft and not record.get('requires_first_turn'):
+                self.bind_daemon_handoff(record, target, stage='accept')
             return record
+
+    def bind_daemon_handoff(self, record, target, *, stage):
+        """Invoke Paseo's same-host daemon-owned successor binding (`agent.handoff.bind.request`).
+
+        Feature-gated on `server_info.features.agentHandoffBind`: degrades cleanly on pre-Fork-16
+        daemons without that capability, and fails closed on conflicts, cycles, or RPC errors
+        when the daemon advertises the capability (or an explicit binder is injected).
+        """
+        if isinstance(record.get('fleet_transfer'), dict):
+            return None
+        prior_epoch = record.get('coord_prior_epoch')
+        epoch = (
+            prior_epoch + 1
+            if record.get('coord_role') and type(prior_epoch) is int and prior_epoch >= 0
+            else None
+        )
+        prev_bind = record.get('daemon_handoff_bind')
+        prev_ever_bound = bool(
+            isinstance(prev_bind, dict)
+            and (prev_bind.get('status') == 'bound' or prev_bind.get('ever_bound') is True)
+        )
+        prev_outcome_unknown = bool(
+            isinstance(prev_bind, dict) and prev_bind.get('outcome_unknown') is True
+        )
+        prev_ids = (
+            list(prev_bind.get('migrated_message_ids'))
+            if isinstance(prev_bind, dict) and isinstance(prev_bind.get('migrated_message_ids'), list)
+            else []
+        )
+        prev_count = (
+            prev_bind.get('migrated_count')
+            if isinstance(prev_bind, dict) and type(prev_bind.get('migrated_count')) is int
+            and prev_bind.get('migrated_count') >= len(prev_ids)
+            else len(prev_ids)
+        )
+        prev_truncated = bool(
+            isinstance(prev_bind, dict) and prev_bind.get('migrated_message_ids_truncated') is True
+        )
+        prev_approx = bool(
+            isinstance(prev_bind, dict) and prev_bind.get('migrated_count_approximate') is True
+        )
+        def _persist_bind_error(err_code, msg, *, already_bound=None, outcome_unknown=False):
+            sticky_unknown = prev_outcome_unknown or bool(outcome_unknown)
+            err_info = {
+                'status': 'error',
+                'stage': stage,
+                'error_code': str(err_code),
+                'message': bounded(str(msg), 240),
+                **({'ever_bound': True} if prev_ever_bound else {}),
+                **({'outcome_unknown': True} if sticky_unknown else {}),
+                **({'already_bound_to': already_bound} if isinstance(already_bound, str) and already_bound else {}),
+                **(
+                    {
+                        'migrated_count': prev_count,
+                        'migrated_message_ids': list(prev_ids[:MAX_BIND_MIGRATED_IDS]),
+                        **(
+                            {'migrated_message_ids_truncated': True}
+                            if prev_truncated or len(prev_ids) > MAX_BIND_MIGRATED_IDS
+                            else {}
+                        ),
+                        **({'migrated_count_approximate': True} if prev_approx else {}),
+                    }
+                    if prev_count or prev_ids
+                    else {}
+                ),
+            }
+            record['daemon_handoff_bind'] = err_info
+            self.save(target, record)
+
+        if self.daemon_handoff_binder is not None or self.runner is subprocess.run:
+            # Persist in-flight intent BEFORE contacting the daemon so a crash/SIGKILL mid-RPC
+            # leaves `outcome_unknown: True` on disk and blocks blind candidate replacement.
+            record['daemon_handoff_bind'] = {
+                'status': 'binding',
+                'stage': stage,
+                'outcome_unknown': True,
+                **({'ever_bound': True} if prev_ever_bound else {}),
+                **(
+                    {
+                        'migrated_count': prev_count,
+                        'migrated_message_ids': list(prev_ids[:MAX_BIND_MIGRATED_IDS]),
+                        **(
+                            {'migrated_message_ids_truncated': True}
+                            if prev_truncated or len(prev_ids) > MAX_BIND_MIGRATED_IDS
+                            else {}
+                        ),
+                        **({'migrated_count_approximate': True} if prev_approx else {}),
+                    }
+                    if prev_count or prev_ids
+                    else {}
+                ),
+            }
+            self.save(target, record)
+
+        try:
+            if self.daemon_handoff_binder is not None:
+                res = self.daemon_handoff_binder(
+                    predecessor_agent_id=record['predecessor'],
+                    successor_agent_id=record['successor'],
+                    handoff_id=record['token'],
+                    epoch=epoch,
+                )
+            elif self.runner is not subprocess.run:
+                return {'status': 'skipped-stub-runner', 'stage': stage}
+            else:
+                pc = _load_sibling('ade_paseo_client')
+                bind_env = {k: v for k, v in self.env.items() if k != 'ADE_PASEO_URL'}
+                client = pc.PaseoClient(paseo_home=self.home, env=bind_env, timeout=10.0)
+                res = client.bind_agent_handoff(
+                    record['predecessor'],
+                    record['successor'],
+                    record['token'],
+                    epoch=epoch,
+                )
+        except Exception as error:  # noqa: BLE001 - fail closed and persist error details
+            err_code = getattr(error, 'error_code', None) or getattr(error, 'code', None) or type(error).__name__
+            already_bound = getattr(error, 'already_bound_to', None)
+            is_definite = str(err_code) in DEFINITE_BIND_REFUSAL_CODES
+            _persist_bind_error(err_code, error, already_bound=already_bound, outcome_unknown=not is_definite)
+            extra = f' (alreadyBoundTo={already_bound})' if already_bound else ''
+            raise SessionError(
+                f'daemon handoff bind failed at {stage} ({err_code}{extra}): {bounded(str(error), 200)}; '
+                'predecessor preserved; resolve conflict or daemon issue before retiring'
+            ) from None
+
+        if not isinstance(res, dict):
+            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff binder returned non-dict', outcome_unknown=True)
+            raise SessionError(f'daemon handoff bind returned malformed response at {stage}; predecessor preserved')
+
+        if res.get('supported') is False:
+            info = {
+                'status': 'unsupported',
+                'capability': str(res.get('capability') or 'agentHandoffBind'),
+                'stage': stage,
+                **({'ever_bound': True} if prev_ever_bound else {}),
+                **({'outcome_unknown': True} if prev_outcome_unknown else {}),
+            }
+            record['daemon_handoff_bind'] = info
+            self.save(target, record)
+            return info
+
+        if res.get('ok') is not True:
+            raw_code = res.get('errorCode')
+            err_code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else 'MALFORMED_RESPONSE'
+            already_bound = res.get('alreadyBoundTo')
+            msg = bounded(str(res.get('error') or err_code), 240)
+            is_definite = err_code in DEFINITE_BIND_REFUSAL_CODES
+            _persist_bind_error(err_code, msg, already_bound=already_bound, outcome_unknown=not is_definite)
+            raise SessionError(
+                f'daemon handoff bind refused at {stage} ({err_code}): {msg}; predecessor preserved'
+            )
+
+        new_ids = res.get('migratedMessageIds')
+        if not isinstance(new_ids, list) or any(not isinstance(mid, str) or not mid for mid in new_ids):
+            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff bind missing valid migratedMessageIds', outcome_unknown=True)
+            raise SessionError(f'daemon handoff bind returned malformed migratedMessageIds at {stage}; predecessor preserved')
+        raw_count = res.get('migratedCount')
+        if type(raw_count) is not int or raw_count < 0 or raw_count != len(new_ids):
+            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff bind migratedCount mismatch', outcome_unknown=True)
+            raise SessionError(f'daemon handoff bind migratedCount mismatch at {stage}; predecessor preserved')
+        prev_seen = set(prev_ids)
+        unique_new_ids = list(dict.fromkeys(new_ids))
+        added_ids = [mid for mid in unique_new_ids if mid not in prev_seen]
+        merged_ids = [*prev_ids, *added_ids]
+        count_approximate = prev_approx
+        if not prev_truncated:
+            total_migrated_count = len(merged_ids)
+        elif len(unique_new_ids) >= len(prev_ids) and unique_new_ids[:len(prev_ids)] == prev_ids:
+            # Cumulative replay or cumulative extension starting with the exact stored prefix.
+            total_migrated_count = max(prev_count, len(unique_new_ids))
+        elif not any(mid in prev_seen for mid in unique_new_ids):
+            # Disjoint delta of newly arrived messages since the prior bind.
+            total_migrated_count = prev_count + len(unique_new_ids)
+        else:
+            # Partial overlap with truncated history: exact union size is unknowable without storing all IDs.
+            total_migrated_count = max(prev_count, len(unique_new_ids))
+            count_approximate = True
+        truncated = prev_truncated or len(merged_ids) > MAX_BIND_MIGRATED_IDS
+        stored_ids = merged_ids[:MAX_BIND_MIGRATED_IDS]
+        info = {
+            'status': 'bound',
+            'ever_bound': True,
+            'stage': stage,
+            'handoff_id': str(res.get('handoffId') or record['token']),
+            'epoch': res.get('epoch'),
+            'bound_at': res.get('boundAt'),
+            'idempotent': bool(res.get('idempotent', False)),
+            'migrated_count': total_migrated_count,
+            'last_migrated_count': raw_count,
+            'migrated_message_ids': stored_ids,
+            **({'migrated_message_ids_truncated': True} if truncated else {}),
+            **({'migrated_count_approximate': True} if count_approximate else {}),
+        }
+        record['daemon_handoff_bind'] = info
+        self.save(target, record)
+        return info
+
+    @staticmethod
+    def _daemon_handoff_blocks_replacement(record):
+        """Return a reason string when `record` has a bound or possibly-bound daemon handoff link."""
+        bind = record.get('daemon_handoff_bind')
+        if not isinstance(bind, dict):
+            return None
+        if bind.get('status') == 'bound' or bind.get('ever_bound') is True:
+            return 'already bound'
+        if bind.get('outcome_unknown') is True:
+            return 'possibly bound (ambiguous prior bind outcome)'
+        if bind.get('error_code') == 'HANDOFF_CONFLICT':
+            return 'already bound (HANDOFF_CONFLICT)'
+        return None
 
     def rollback_fleet_transfer(self, path, *, now_ms=None):
         """Step 3 fenced rollback (`docs/fleet-load-distribution.md` §XII.E.3): after `fence_deadline_ms` elapses,
@@ -3871,6 +4113,14 @@ class Service:
             if old.get('status') not in ('archived', 'awaiting-ack', 'ack-pending-turn', 'acknowledged', 'first-turn-failed'):
                 raise SessionError('ambiguous native lifecycle outcome must be reconciled before appointment')
             completed = old['status'] == 'archived'
+            if not completed:
+                block_reason = self._daemon_handoff_blocks_replacement(old)
+                if block_reason:
+                    raise SessionError(
+                        f'cannot replace candidate via appoint while daemon handoff link '
+                        f'{old["predecessor"]}->{old["successor"]} is {block_reason}; '
+                        'reconcile daemon handoff link first'
+                    )
             key = 'handoff-' + incumbent if completed else self.load_record(path)
             # For completed custody, a separate record preserves the old chain and
             # rebinds incumbent-owned claims once. Never rewrite completed ownership.
@@ -4012,6 +4262,12 @@ class Service:
                 raise SessionError('only predecessor or cross-agent requester retries a failed first turn')
             if record.get('status') != 'first-turn-failed' or not record.get('route_kind') or not record.get('pool'):
                 raise SessionError('only a routed failed first turn may be retried')
+            block_reason = self._daemon_handoff_blocks_replacement(record)
+            if block_reason:
+                raise SessionError(
+                    f'cannot retry while daemon handoff link {record["predecessor"]}->{record["successor"]} is '
+                    f'{block_reason}; reconcile daemon handoff link before launching a replacement successor'
+                )
             failed = self.inspect(record['successor'])
             if failed.get('Status') not in ('idle', 'error', 'closed') or failed.get('PendingPermissions') != []:
                 raise SessionError('failed successor is not quiescent; no replacement launched')
@@ -4256,7 +4512,10 @@ class Service:
                 except (SessionError, OSError, ValueError, KeyError, TypeError) as error:
                     # also a deleted checkpoint (OSError) or a hand-edited record (KeyError): the CLI prints only a
                     # generic line for those, so the record must carry the reason
-                    record['native_error'] = native_error_record('finish', error)
+                    attached_err = getattr(error, '_ade_native_error', None)
+                    record['native_error'] = (
+                        dict(attached_err) if isinstance(attached_err, dict) else native_error_record('finish', error)
+                    )
                     self.save(target, record)
                     raise
 
@@ -4323,6 +4582,7 @@ class Service:
                             'archive_agent, verify with `paseo agent inspect`, then re-run finish')
                     if not is_cross_host_ft:
                         self.snapshot_claims(record, target)  # M2: the last look before the archive the ade-claim plugin may react to
+                        guarded(self.bind_daemon_handoff, record, target, stage='finish')
                 record['status'] = 'archive-unknown'
                 self.save(target, record)
                 if coord_role is not None:
@@ -4338,6 +4598,16 @@ class Service:
                             if args == ('daemon-status',):
                                 return self.native('daemon', 'status')
                             return self.native('agent', *args)
+                        except NativeError as err:
+                            ce = coord_mod.CoordinationError(str(err))
+                            if err.info.get('code') == AGENT_QUEUE_NONEMPTY:
+                                err_rec = native_error_record('agent archive', err)
+                                if 'undelivered_count' in err.info:
+                                    err_rec['undelivered_count'] = err.info['undelivered_count']
+                                record['native_error'] = err_rec
+                                self.save(target, record)
+                                ce._ade_native_error = err_rec
+                            raise ce from None
                         except SessionError as err:
                             raise coord_mod.CoordinationError(str(err)) from None
 
@@ -4457,7 +4727,8 @@ class Service:
                     receipt = self.native('agent', 'archive', record['predecessor'], remote_host=pred_remote)  # never --force/workspace archive
                 except SessionError as error:
                     if is_cross_host_ft and pred_remote is not None and not (
-                        isinstance(error, NativeError) and error.info.get('code') == AGENT_RUNNING
+                        isinstance(error, NativeError)
+                        and error.info.get('code') in (AGENT_RUNNING, AGENT_QUEUE_NONEMPTY)
                     ):
                         ft['predecessor_retirement'] = 'deferred_to_predecessor_reconciler'
                         ft['predecessor_retirement_error'] = bounded(str(error), 200)
@@ -4465,16 +4736,29 @@ class Service:
                         break
                     other = self.archive_other_agent(error, record['predecessor'])  # also for AGENT_RUNNING: its message names the agent
                     record['native_error'] = native_error_record('agent archive', error)
+                    if isinstance(error, NativeError) and 'undelivered_count' in error.info:
+                        record['native_error']['undelivered_count'] = error.info['undelivered_count']
                     if other and record['native_error'].get('code') == AGENT_RUNNING:
                         record['native_error']['code'] = ARCHIVE_RESOLVED_OTHER_AGENT  # not a wait: ends the guard's redirect
                     is_running_refusal = (
                         not other and isinstance(error, NativeError) and error.info.get('code') == AGENT_RUNNING
+                    )
+                    is_queue_nonempty = (
+                        not other and isinstance(error, NativeError) and error.info.get('code') == AGENT_QUEUE_NONEMPTY
                     )
                     if is_running_refusal and isinstance(record.get('transcript_capture'), dict):
                         # Persist stale invalidation atomically in the SAME save as the refusal so a crash
                         # between saves can never leave a stale capture looking current on restart.
                         record['transcript_capture'] = {**record['transcript_capture'], 'stale': True}
                     self.save(target, record)  # one save: a kill between two would leave the waiting code
+                    if is_queue_nonempty:
+                        uc = error.info.get('undelivered_count')
+                        count_note = f' ({uc} undelivered item(s))' if type(uc) is int else ''
+                        raise SessionError(
+                            f'Paseo refused to archive {record["predecessor"]} ({AGENT_QUEUE_NONEMPTY}{count_note}): '
+                            'undelivered queued messages remain without an active successor binding; nothing forced or '
+                            'archived; both sessions preserved; bind the successor or drain the queue before re-running finish'
+                        ) from None
                     if is_running_refusal:
                         # The predecessor started a turn after our last sample (peer messages wake it); Paseo
                         # archived nothing. Wait for stable idle again inside the same overall bound; the

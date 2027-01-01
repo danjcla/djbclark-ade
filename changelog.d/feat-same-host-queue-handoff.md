@@ -1,0 +1,2 @@
+### Added
+- Added feature-gated Milestone 1 same-host daemon-owned successor binding (`agent.handoff.bind.request` / `agent.handoff.bind.response` gated on `server_info.features.agentHandoffBind`) in `bin/ade_paseo_client.py` and invoked it from `bin/ade_self_session.py` after `accept` and idempotently before retirement in `finish`, surfaced optional forwarding receipt fields (`resolved_agent_id`, `forwarded_from_agent_id`, `hop_count`) in `bin/ade_send_guard.py`, and handled `AGENT_QUEUE_NONEMPTY` archive refusals fail-closed without `--force` (#2022)
