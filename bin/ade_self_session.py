@@ -92,6 +92,7 @@ DEFAULT_NET_RESUME_PLIST = Path('Library/LaunchAgents/com.djbclark.ade-net-resum
 DEFAULT_QUOTA_FLOOR = 15.0  # matches route_agent.py default min_headroom
 MAX_AUTO_ROUTE_ATTEMPTS = 6
 SESSION_RECORD_MAX_BYTES = 256 * 1024
+MAX_BIND_MIGRATED_IDS = 512
 MAX_ROUTE_CHANGES = 8
 _QUOTA_ENV_KEYS = (
     'ROUTE_AGENT_AIUSE', 'ROUTE_AGENT_AIUSE_JSON', 'ROUTE_AGENT_AIUSE_BIN', 'ROUTE_AGENT_AIUSE_TIMEOUT',
@@ -3825,6 +3826,15 @@ class Service:
             if isinstance(prev_bind, dict) and isinstance(prev_bind.get('migrated_message_ids'), list)
             else []
         )
+        prev_count = (
+            prev_bind.get('migrated_count')
+            if isinstance(prev_bind, dict) and type(prev_bind.get('migrated_count')) is int
+            and prev_bind.get('migrated_count') >= len(prev_ids)
+            else len(prev_ids)
+        )
+        prev_truncated = bool(
+            isinstance(prev_bind, dict) and prev_bind.get('migrated_message_ids_truncated') is True
+        )
         def _persist_bind_error(err_code, msg, *, already_bound=None):
             err_info = {
                 'status': 'error',
@@ -3832,7 +3842,19 @@ class Service:
                 'error_code': str(err_code),
                 'message': bounded(str(msg), 240),
                 **({'already_bound_to': already_bound} if isinstance(already_bound, str) and already_bound else {}),
-                **({'migrated_count': len(prev_ids), 'migrated_message_ids': list(prev_ids)} if prev_ids else {}),
+                **(
+                    {
+                        'migrated_count': prev_count,
+                        'migrated_message_ids': list(prev_ids[:MAX_BIND_MIGRATED_IDS]),
+                        **(
+                            {'migrated_message_ids_truncated': True}
+                            if prev_truncated or len(prev_ids) > MAX_BIND_MIGRATED_IDS
+                            else {}
+                        ),
+                    }
+                    if prev_count or prev_ids
+                    else {}
+                ),
             }
             record['daemon_handoff_bind'] = err_info
             self.save(target, record)
@@ -3849,7 +3871,8 @@ class Service:
                 return {'status': 'skipped-stub-runner', 'stage': stage}
             else:
                 pc = _load_sibling('ade_paseo_client')
-                client = pc.PaseoClient(paseo_home=self.home, env=self.env, timeout=10.0)
+                bind_env = {k: v for k, v in self.env.items() if k != 'ADE_PASEO_URL'}
+                client = pc.PaseoClient(paseo_home=self.home, env=bind_env, timeout=10.0)
                 res = client.bind_agent_handoff(
                     record['predecessor'],
                     record['successor'],
@@ -3893,11 +3916,20 @@ class Service:
         if not isinstance(new_ids, list) or any(not isinstance(mid, str) or not mid for mid in new_ids):
             _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff bind missing valid migratedMessageIds')
             raise SessionError(f'daemon handoff bind returned malformed migratedMessageIds at {stage}; predecessor preserved')
-        merged_ids = list(dict.fromkeys([*prev_ids, *new_ids]))
         raw_count = res.get('migratedCount')
         if type(raw_count) is not int or raw_count < 0 or raw_count != len(new_ids):
             _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff bind migratedCount mismatch')
             raise SessionError(f'daemon handoff bind migratedCount mismatch at {stage}; predecessor preserved')
+        prev_seen = set(prev_ids)
+        added_ids = list(dict.fromkeys(mid for mid in new_ids if mid not in prev_seen))
+        merged_ids = [*prev_ids, *added_ids]
+        total_migrated_count = (
+            prev_count + len(added_ids)
+            if prev_truncated
+            else len(merged_ids)
+        )
+        truncated = prev_truncated or len(merged_ids) > MAX_BIND_MIGRATED_IDS
+        stored_ids = merged_ids[:MAX_BIND_MIGRATED_IDS]
         info = {
             'status': 'bound',
             'stage': stage,
@@ -3905,9 +3937,10 @@ class Service:
             'epoch': res.get('epoch'),
             'bound_at': res.get('boundAt'),
             'idempotent': bool(res.get('idempotent', False)),
-            'migrated_count': len(merged_ids),
+            'migrated_count': total_migrated_count,
             'last_migrated_count': raw_count,
-            'migrated_message_ids': merged_ids,
+            'migrated_message_ids': stored_ids,
+            **({'migrated_message_ids_truncated': True} if truncated else {}),
         }
         record['daemon_handoff_bind'] = info
         self.save(target, record)
@@ -4131,6 +4164,8 @@ class Service:
             except EvidenceError as error:
                 record['first_turn_pending'] = str(error)
             self.save(target, record)
+            if record.get('status') == 'acknowledged' and not isinstance(record.get('fleet_transfer'), dict):
+                self.bind_daemon_handoff(record, target, stage='accept')
             return record
 
     def retry(self, path):
@@ -4384,7 +4419,10 @@ class Service:
                 except (SessionError, OSError, ValueError, KeyError, TypeError) as error:
                     # also a deleted checkpoint (OSError) or a hand-edited record (KeyError): the CLI prints only a
                     # generic line for those, so the record must carry the reason
-                    record['native_error'] = native_error_record('finish', error)
+                    attached_err = getattr(error, '_ade_native_error', None)
+                    record['native_error'] = (
+                        dict(attached_err) if isinstance(attached_err, dict) else native_error_record('finish', error)
+                    )
                     self.save(target, record)
                     raise
 
@@ -4468,13 +4506,15 @@ class Service:
                                 return self.native('daemon', 'status')
                             return self.native('agent', *args)
                         except NativeError as err:
+                            ce = coord_mod.CoordinationError(str(err))
                             if err.info.get('code') == AGENT_QUEUE_NONEMPTY:
                                 err_rec = native_error_record('agent archive', err)
                                 if 'undelivered_count' in err.info:
                                     err_rec['undelivered_count'] = err.info['undelivered_count']
                                 record['native_error'] = err_rec
                                 self.save(target, record)
-                            raise coord_mod.CoordinationError(str(err)) from None
+                                ce._ade_native_error = err_rec
+                            raise ce from None
                         except SessionError as err:
                             raise coord_mod.CoordinationError(str(err)) from None
 

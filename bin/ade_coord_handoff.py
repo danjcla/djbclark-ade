@@ -502,7 +502,17 @@ def transfer(request, *, cfg=None, native_call=native, inspect=process_identity,
                 if evidence.get("archive_attempted") and not evidence.get("archive_completed"):
                     raise CoordinationError("ARCHIVE_OUTCOME_UNKNOWN_RECONCILE_ENDPOINT")
                 evidence["archive_attempted"] = True; save()
-                native_call("archive",prior["owner"]["agent"])
+                try:
+                    native_call("archive",prior["owner"]["agent"])
+                except CoordinationError as err:
+                    native_err = getattr(err, "_ade_native_error", None)
+                    is_definite_queue_refusal = (
+                        (isinstance(native_err, dict) and native_err.get("code") == "AGENT_QUEUE_NONEMPTY")
+                        or "AGENT_QUEUE_NONEMPTY" in str(err)
+                    )
+                    if is_definite_queue_refusal:
+                        evidence["archive_attempted"] = False; save()
+                    raise
                 evidence["archive_completed"] = True; save()
             retired = native_call("inspect",prior["owner"]["agent"])
             if retired.get("Archived") is not True:

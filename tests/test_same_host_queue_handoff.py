@@ -649,3 +649,164 @@ def test_self_session_preserves_accept_migrated_ids_across_transient_finish_bind
     assert finished["status"] == "archived"
     assert finished["daemon_handoff_bind"]["migrated_message_ids"] == ["m1", "m2", "m3"]
     assert finished["daemon_handoff_bind"]["migrated_count"] == 3
+
+
+def test_self_session_caps_persisted_migrated_message_ids(tmp_path):
+    big_ids = [f"msg-{i}" for i in range(ss.MAX_BIND_MIGRATED_IDS + 25)]
+
+    def binder(**kwargs):
+        return {
+            "supported": True,
+            "ok": True,
+            "predecessorAgentId": kwargs["predecessor_agent_id"],
+            "successorAgentId": kwargs["successor_agent_id"],
+            "handoffId": kwargs["handoff_id"],
+            "epoch": kwargs["epoch"],
+            "boundAt": "2027-01-01T01:55:00Z",
+            "idempotent": False,
+            "migratedCount": len(big_ids),
+            "migratedMessageIds": big_ids,
+        }
+
+    service, rec_path, ack_path, _rows = _make_self_session_fixture(tmp_path, binder=binder)
+    accepted = service.accept(rec_path, ack_path)
+    bind = accepted["daemon_handoff_bind"]
+    assert bind["migrated_count"] == ss.MAX_BIND_MIGRATED_IDS + 25
+    assert len(bind["migrated_message_ids"]) == ss.MAX_BIND_MIGRATED_IDS
+    assert bind["migrated_message_ids_truncated"] is True
+
+
+def test_self_session_verify_turn_binds_daemon_handoff_on_requires_first_turn(tmp_path):
+    calls: list[dict] = []
+
+    def binder(**kwargs):
+        calls.append(kwargs)
+        return {
+            "supported": True,
+            "ok": True,
+            "predecessorAgentId": kwargs["predecessor_agent_id"],
+            "successorAgentId": kwargs["successor_agent_id"],
+            "handoffId": kwargs["handoff_id"],
+            "epoch": kwargs["epoch"],
+            "boundAt": "2027-01-01T01:56:00Z",
+            "idempotent": False,
+            "migratedCount": 1,
+            "migratedMessageIds": ["m-turn-1"],
+        }
+
+    service, rec_path, ack_path, rows = _make_self_session_fixture(tmp_path, binder=binder)
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["requires_first_turn"] = True
+    rec_path.write_text(json.dumps(rec), encoding="utf-8")
+
+    accepted = service.accept(rec_path, ack_path)
+    assert accepted["status"] == "ack-pending-turn"
+    assert calls == []  # deferred until first real turn completes
+
+    rows[SUCC]["Status"] = "idle"
+    pred_service = ss.Service(
+        service.state,
+        service.home,
+        env={"PASEO_AGENT_ID": PRED, "HOME": str(tmp_path), "PATH": os.environ.get("PATH", "")},
+        runner=service.runner,
+        verifier=service.verifier,
+        evidence_reader=lambda _h, _r, _row, **kw: {"state": "complete", "turn_id": "t-1"},
+        clock=service.clock,
+        sleep=service.sleep,
+        daemon_handoff_binder=binder,
+    )
+    verified = pred_service.verify_turn(rec_path)
+    assert verified["status"] == "acknowledged"
+    assert len(calls) == 1
+    assert verified["daemon_handoff_bind"]["status"] == "bound"
+    assert verified["daemon_handoff_bind"]["migrated_message_ids"] == ["m-turn-1"]
+
+
+def test_self_session_enrolled_finish_preserves_agent_queue_nonempty_through_guarded(tmp_path, monkeypatch):
+    def unsupported_binder(**kwargs):
+        return {"supported": False, "capability": "agentHandoffBind"}
+
+    service, rec_path, ack_path, rows = _make_self_session_fixture(
+        tmp_path,
+        binder=unsupported_binder,
+        coord_role="lead_demo",
+        prior_epoch=8,
+        archive_error={
+            "error": {
+                "code": "AGENT_QUEUE_NONEMPTY",
+                "message": "4 undelivered messages remain",
+                "undeliveredCount": 4,
+            },
+        },
+    )
+    service.accept(rec_path, ack_path)
+
+    class _FakeCoordError(ValueError):
+        pass
+
+    class _FakeHandoffMod:
+        def transfer(self, req, *, cfg, native_call, _authorized_self_handoff):
+            native_call("archive", PRED)
+
+    class _FakeResMod:
+        def process_identity(self, pid):
+            return {"pid": pid}
+
+    class _FakeCoordMod:
+        CoordinationError = _FakeCoordError
+
+        def config(self):
+            return {
+                "identity": {"host": "vps-hub", "server": "srv_local123"},
+                "roles": {
+                    "lead_demo": {
+                        "runtime": {
+                            "owner": {"host": "vps-hub", "server": "srv_local123", "agent": PRED},
+                            "ownership_epoch": 8,
+                            "processes": [],
+                        },
+                    },
+                },
+            }
+
+        def role_for(self, agent):
+            return "lead_demo" if agent in (PRED, SUCC) else None
+
+        def _sibling(self, name):
+            return _FakeHandoffMod() if name == "ade_coord_handoff" else _FakeResMod()
+
+    monkeypatch.setattr(ss, "_coord", lambda: _FakeCoordMod())
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["coord_prior_owner"] = {"host": "vps-hub", "server": "srv_local123", "agent": PRED}
+    rec_path.write_text(json.dumps(rec), encoding="utf-8")
+
+    with pytest.raises(_FakeCoordError, match="AGENT_QUEUE_NONEMPTY"):
+        service.finish(rec_path, stable=0, timeout=60, poll=1)
+    saved = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert saved["native_error"]["code"] == "AGENT_QUEUE_NONEMPTY"
+    assert saved["native_error"]["undelivered_count"] == 4
+    assert rows[PRED]["Archived"] is False
+
+
+def test_self_session_bind_strips_unrelated_ade_paseo_url(tmp_path, monkeypatch):
+    seen_env: dict = {}
+
+    class _FakePaseoClient:
+        def __init__(self, *, paseo_home, env, timeout):
+            seen_env["home"] = paseo_home
+            seen_env["env"] = dict(env)
+
+        def bind_agent_handoff(self, pred, succ, hid, *, epoch=None):
+            return {"supported": False, "capability": "agentHandoffBind"}
+
+    fake_pc = type("_FakePC", (), {"PaseoClient": _FakePaseoClient})()
+    monkeypatch.setattr(ss, "_load_sibling", lambda name: fake_pc if name == "ade_paseo_client" else ss._load_sibling(name))
+
+    service, rec_path, _ack_path, _rows = _make_self_session_fixture(tmp_path)
+    service.runner = subprocess.run
+    service.env["ADE_PASEO_URL"] = "http://127.0.0.1:9999/mcp/agents"
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    res = service.bind_daemon_handoff(rec, rec_path, stage="accept")
+    assert res["status"] == "unsupported"
+    assert seen_env["home"] == service.home
+    assert "ADE_PASEO_URL" not in seen_env["env"]
