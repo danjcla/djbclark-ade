@@ -86,3 +86,9 @@ def test_per_model_price(tmp_path, capsys):
     assert load().main(["--root", str(tmp_path), "--json"]) == 0
     # Opus 5.5: $4/MTok base, reads 0.05x -> 1M read tokens cost $0.20
     assert abs(json.loads(capsys.readouterr().out)["total_usd"] - 0.20) < 1e-9
+
+
+def test_claude_56_standard_rates():
+    mod = load()
+    assert mod.price("claude-opus-5-6", {"read": None}) == (4e-6, 0.05)
+    assert mod.price("claude-sonnet-5-6", {"read": None}) == (2e-6, 0.05)

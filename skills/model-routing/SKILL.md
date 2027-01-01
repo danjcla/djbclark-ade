@@ -28,8 +28,8 @@ Native `paseo run` accepts brief text as one final positional argv item. Read a 
 | Tier | Roles | Effort |
 |---|---|---|
 | A1. **Fable 5.2** | the lead of a planned multi-slice project, architects, adversaries | `high` (its default); `xhigh` only for a synthesis the operator asked for; never `max` |
-| A2. **Opus 5.5** | rewrites, reviewers, judgment slices, the next rung after a failed Sonnet check | `high` |
-| A3. **Sonnet 5.5** | audits, deletions, inventories, everyday code from a clear brief, a pipeline-only lead | `medium` (`high` where verification matters) |
+| A2. **Opus 5.6** | important rewrites (whole-site rewrites, published copy: the `writing-important` kind), reviewers, judgment slices, the next rung after a failed Sonnet check | `medium` by default for judgment and research; `high` for important rewrites, hard decisions, deep or conflicting research, or after a failed attempt |
+| A3. **Sonnet 5.6** | rewrites and site copy by default (the `writing` kind, `low` for short routine copy), `ui-automation`, `github`, `realtime-web`, audits, deletions, inventories, everyday code from a clear brief, a pipeline-only lead | `medium` (`high` where verification matters) |
 | A4. **Haiku 5.5** | mechanical work: lookups, classification, extraction, reformatting | `low` |
 
 A5. Fable is a frontier model: a dispatched Fable slice is a `frontier` kind (judged use, section D), an advisor
@@ -54,7 +54,7 @@ makes an unpinned one Sonnet (`bin/claude-settings-env`); pass `model: "opus"` f
 ## B. Effort
 
 B1. Levels `low`, `medium`, `high`, `xhigh`, `max`. Precedence: `CLAUDE_CODE_EFFORT_LEVEL` > `/effort` > `--effort` >
-settings `effortLevel` > the model default (`high` on Fable 5.2, `medium` on Opus, Sonnet and Haiku 5.5). **Set a
+settings `effortLevel` > the model default (`high` on Fable 5.2, `medium` on Opus, Sonnet and Haiku). **Set a
 sub-agent's effort explicitly**; `CLAUDE_CODE_SUBAGENT_EFFORT` pins it for every sub-agent, and a sub-agent on another
 model uses that model's effort.
 B2. Classify the next several actions, not the last one: applying a decision already made (edits, commits, docs, known
@@ -70,6 +70,20 @@ shorter conversation: clear between unrelated tasks; let auto-compaction and the
 send verbose work (test runs, logs, fetches) to a sub-agent that returns a summary. An effort change keeps the cache.
 B5. The context window is a choice next to model and effort: the agent's default unless the slice reads a whole corpus
 or a long log. Bigger windows can cost more and run slower.
+B6. **Never use `max` effort unless we are really sure it is needed (operator 2026-12-31):** "pretty much never use max
+unless we really really really are sure we need it... most vendors even say it is almost never worth it". **`xhigh` needs
+measured evidence of a gain** before it is used. No suggested model line in `route_agent.py policy --md` uses `xhigh` or
+`max`. Evidence (ToneBench, 2026-12-26, `/workspace/model-routing-research/f2_tone_out.txt`): Opus 5.6 `xhigh` beats `high`
+by 47.7 Elo but the confidence intervals overlap (high 2244.6 [2200.0-2283.1], xhigh 2292.3 [2247.0-2341.6]) while `xhigh`
+costs 2.08x; Opus 5.6 `max` scores below `xhigh` at 5.870 vs 0.539 USD per task. Vendor docs:
+[Claude effort](https://platform.claude.com/docs/en/build-with-claude/effort),
+[OpenAI reasoning](https://developers.openai.com/api/docs/guides/reasoning).
+B7. **Effort defaults by kind (operator 2026-12-31 3:33 PM).** `writing` (default rewrites and site copy): Sonnet 5.6
+`medium`, backup Sol `medium`; `low` for short routine copy. `writing-important` (whole-site rewrites, published copy):
+Opus 5.6 `high`, backup Astra `medium`. `judgment`, `research` and `ui-automation`: `medium` on every pool by default;
+`high` only for hard decisions, deep or conflicting research, or after a failed attempt. `code`: `high` where verification
+matters, `medium` for a clear brief. `frontier`: `high`. `bulk` and `mechanical`: `low`. `github` and `realtime-web`:
+`medium`.
 
 ## C. Pools (J2 audit 2026-11-06; Pi migration update 2026-11-08)
 
@@ -90,11 +104,12 @@ startup and dispatched tasks; known quota/billing latches require explicit recov
 | C2. Anthropic API credits (historical service `omp`) | Pi after funded API/pool acceptance; old service retired | select the newest namespaced Sonnet, Opus or Haiku from the Pi catalog and keep this pool separate from Claude subscription windows | archived omp fallback; inferring API entitlement from subscription quota |
 | C3. `codex` | codex | frontier (the newest `gpt-*-astra`); the newest `gpt-*-sol` (a family, resolved to the newest id the codex provider lists, `docs/model-routing.md` A5) for judgment, code (rank 13), research and `ui-automation`, and `gpt-*-luna` for bulk and mechanical, all on the ChatGPT/Codex monthly subscription (`openai:codex`, pool family `default`, isolated from OpenAI API prepaid credits) while the subscription window is fresh and at least `plenty_min` (the 2026-11-17 `codex-subscription` split row was merged back on 2026-11-28) | astra for an everyday kind |
 | C6. Go and Zen free (historical OpenCode service IDs) | Pi for separately accepted routes; old services retired | Go basic route passed (not automatic-routing acceptance); retain `config/go-model-policy.json` cost/task constraints; Zen free hit its quota and is not accepted | archived OpenCode fallback; Go "Use balance"; treating Go and Zen balances as interchangeable |
-| C7. `antigravity-neon` (Google AI Ultra 20x since 2026-11-21) | antigravity | Gemini Neon at high (`gemini-*-neon --effort high`, separated `--thinking high` via `thinkingOptionIds`, 2026-11-23; never `xhigh`), **promoted 2026-11-21** (operator): a normal pool for frontier r3, judgment r2, `ui-automation` r2, research r11, code r13, with no `fallback_after` and no last-resort research rule; draws the shared `google:gemini` 5-hour + weekly pool on Ultra; `docs/model-routing.md` B7, B9a | unrouted Gemini models (`antigravity-argon` retired 2026-11-30, Hydrogen, Flash, Orchestrator); an API key path (bills separately); its `claude-*`/`gpt-*` models: a separate, unrouted Claude/GPT weekly pool (`claude_gpt`, untouched) that ran out within minutes on 2026-11-12 (reset 141 h) while `aiuse` still showed 36% left; its context is up to 512K in Antigravity (the 1M is the API) |
+| C7. `antigravity-neon` (Google AI Ultra 20x since 2026-11-21) | antigravity | Gemini Neon at high (`gemini-*-neon --effort high`, separated `--thinking high` via `thinkingOptionIds`, 2026-11-23; never `xhigh`), **promoted 2026-11-21** (operator): a normal pool for frontier r3, judgment r2, `ui-automation` r2, research r11, code r13, with no `fallback_after` and no last-resort research rule; draws the shared `google:gemini` 5-hour + weekly pool on Ultra; `docs/model-routing.md` B7, B9a | unrouted Gemini models (`antigravity-argon` retired 2026-11-30, Hydrogen, Flash, Orchestrator); an API key path (bills separately); its `claude-*`/`gpt-*` models: a separate Claude/GPT pool (`claude_gpt`), routed since 2026-12-31 only as `antigravity-claude-gpt` for mechanical (C7b) that ran out within minutes on 2026-11-12 (reset 141 h) while `aiuse` still showed 36% left; its context is up to 512K in Antigravity (the 1M is the API) |
+| C7b. `antigravity-claude-gpt` (added 2026-12-31) | antigravity | Antigravity's separate Claude & GPT quota (aiuse `google:default`, nominally `claude_gpt`; separate from the shared `google:gemini` window of Neon and Carbon): mechanical r14, `claude-sonnet-*-low`, the second mechanical pool beside codex Luna low. `agy models` (1.6.7, 2026-12-31) lists `claude-opus-5-5-{low,medium,high}` and `claude-sonnet-5-5-{low,medium,high}` and no GPT model. Floor 40% left (`reserve_floor = 40`, unmeasured fails closed): on 2026-11-12 this pool drained within minutes of a "41% left" reading | Gemini models; `max` effort |
 | C7a. `antigravity-carbon` (Google AI Ultra 20x since 2026-11-21; added 2026-11-30) | antigravity | Gemini Carbon at high (`gemini-*-carbon --effort high`, separated `--thinking high` via `thinkingOptionIds`), `shares_pool = "antigravity-neon"` on the shared `google:gemini` pool: frontier r4, judgment r5, research r15 (ranked behind Neon for everyday efficiency; selectable for deep architecture, security and research slices); only Neon and Carbon remain in Antigravity Gemini pool routing (`2026-11-30`); `docs/model-routing.md` B7a, B9a | the same as C7; Hydrogen, Flash, Orchestrator and retired Argon stay unrouted; `claude_gpt` remains separate and unaffected |
 | C8. `hermes`, `clinepass` | hermes; none | Hermes is the operator's assistant; ClinePass is the Hermes/Dann lifeline (`route_agent.py substrate`, `hermes-chain`) | a delegation target, ever (`never_route` binds the curated `clinepass` row too, since 2026-11-22). Sole exception: a slice whose `--cwd` is the techno-euphora repository, at 40% headroom or more and with `accepted = true` for `clinepass` in `config/pi-pool-acceptance.toml` (`[routing.repo_scoped.clinepass]`, operator 2026-11-02; `docs/model-routing.md` B8a, B8b). Any other pi pool that is not accepted there is not routed either |
 
-C8b. **`ui-automation` kind (operator 2026-11-21).** Three kinds of "drive an interface" work, three routes: **deterministic test code** (a Playwright or UI test suite you write and run) is `code`; **a local GUI or a headless Playwright browser** (clicking through an app, a dev-server page, a screenshot check) is `ui-automation`, routed `claude` r1 (Sonnet 5.5 at `high`; re-plan onto Opus when an attempt fails), `antigravity-neon` r2, then `codex` r4 while its plenty gate holds (`plan --kinds ui-automation`); **a real, logged-in browser** is the Grok Bot "Coding" case of C8a, which has no working route today. `[routing].quality_max_rank_gap` for the kind is 6.
+C8b. **`ui-automation` kind (operator 2026-11-21).** Three kinds of "drive an interface" work, three routes: **deterministic test code** (a Playwright or UI test suite you write and run) is `code`; **a local GUI or a headless Playwright browser** (clicking through an app, a dev-server page, a screenshot check) is `ui-automation`, routed `claude` r1 (Sonnet 5.6 at `medium` by default since 2026-12-31, `high` after a failed attempt; re-plan onto Opus when an attempt fails), `antigravity-neon` r2, then `codex` r4 while its plenty gate holds (`plan --kinds ui-automation`); **a real, logged-in browser** is the Grok Bot "Coding" case of C8a, which has no working route today. `[routing].quality_max_rank_gap` for the kind is 6.
 
 C8a. **Grok Bot "Coding" (`coding-bot` / `@Coding` / `tell-coding-bot`) is not an ordinary delegation target** (operator, 2026-11-21): take the work yourself (in sub-agents where appropriate). Its one role is tasks that need real UI/browser interaction when the operator explicitly requests it and the Grok hold has ended. The route is not working today: nothing exists at `~/.local/bin/coding-bot` (no file, not even a dangling link; checked 2026-11-21; `bin/coding-bot` left in slim-down E6), so do not claim a task was sent to it; a working route is a precondition for even the UI-interaction case.
 
@@ -115,8 +130,19 @@ manual UI selection only, and the operator hold bars Grok use through
 routes are in `[routing].never_route`.
 [The X Subscription pricing](https://docs.x.ai/x-subscription/pricing)
 
-C10. `github` and `realtime-web` are kinds with no pool since copilot (2026-11-06) and the grok CLI (2026-11-07)
-retired: `plan` leaves them queued.
+C10. `github` and `realtime-web` had no pool from the copilot (2026-11-06) and grok CLI (2026-11-07) retirements until
+2026-12-31 (operator). Both now route `claude` r1 (`claude-sonnet-* --effort medium`), `codex` r2 (`gpt-*-sol --effort medium`,
+while its plenty gate holds) and `antigravity-neon` r3. Grok stays in `never_route`. A worker that reads an outside PR, issue, comment, discussion or untrusted web page still follows the external-review rules in docs/peer-trust.md (append --label ade.kind=external-review last).
+C10a. **`writing` and `writing-important` kinds (operator 2026-12-31, effort rules 3:33 PM).** `writing` is the default for
+rewrites and site copy: `claude` r1 (`claude-sonnet-* --effort medium`), `codex` r2 (`gpt-*-sol --effort medium`, while its
+plenty gate holds); use `low` for short routine copy. `writing-important` is for whole-site rewrites and published copy:
+`claude` r1 (`claude-opus-* --effort high`, default context), `codex` r2 (`gpt-*-astra --effort medium`). The Astra backup needs a frontier reservation (create one with route_agent.py reserve --kinds frontier --pool codex). Neither kind goes
+to Gemini: it scores poorly on voice matching (ToneBench, 2026-12-26). Pi Anthropic API credits (`anthropic`) may become a
+third option, but only once their balance is readable; they carry no writing rank yet.
+C10b. **Every kind needs at least 2 pools on separate quotas (operator 2026-12-31),** so one pool going down never stops
+work. Antigravity Neon and Carbon count as one pool. Retired pools (`claude-mit`, the MIT account is gone) and switched-off
+pools (`zai`, off: no plan) do not count. `route_agent.py policy --md` prints a "Pools per kind" table and a stderr warning when a
+kind has fewer than 2.
 C11. **Named-model consults (operator, 2026-12-24: "It should just work via Pi").** Never hand-roll a vendor API call
 for an opinion, second opinion or advisor request. Run it as an in-harness sub-agent, or as a one-shot through
 `ade-worker-run` (never a bare `paseo run`, section D). A Claude model goes through Pi (`pi/anthropic/*`, which spends

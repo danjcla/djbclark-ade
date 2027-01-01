@@ -68,6 +68,17 @@ hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 mean
 `ade-sched reconcile --yes` from `config/ade.toml [install.jobs]`; `--origin queue-age` is added once a fork build with
 `frdminc/paseo#35` runs.
 
+`com.djbclark.ade-paseo-tab-watch` (Mac and Linux) runs `bin/ade-paseo-tab-watch --local-only --apply --notify` every
+120 s through `ade-job-run`: each host monitors its own Paseo daemon (avoiding duplicate alerts and concurrent remote
+promotes across hosts, while manual CLI runs scan all registered boxes by default), skips `closed` Codex tabs, keeps
+`dann` / `techno-euphora` observe-only, drains aged cross-agent queue items within 5 min via `agent.queue.promote.request`
+(`steer`), runs safe in-place remediation (running `ade-unstick-ask --check` read-only unless `--allow-unstick-stop` is
+explicitly passed manually, alerting on hung `ask_question` without unattended stops), and sends deduplicated passive
+alerts (ignoring its own `ade-paseo-tab-watch:` notices). Exit 1 means findings; `SuccessExitStatus` is 1, while exit 2
+still fails the unit. The job log is in
+`~/.local/state/djbclark-ade/paseo-tab-watch-job/run.log`, apart from the tool's own 0700 state file
+`~/.local/state/djbclark-ade/paseo-tab-watch/state.json`.
+
 `com.djbclark.ade-lead-liveness` (Mac and Linux, opt in per host) runs
 [`bin/ade-lead-liveness --notify`](../bin/ade-lead-liveness) every five minutes.
 It watches local agents named by repo-lead records, agents labeled
@@ -129,15 +140,25 @@ ID on the first line of `~/.local/state/djbclark-ade/supervisor/lead`. Manual in
 also use `ADE_SUPERVISOR_LEAD`. The supervisor follows a completed self-handoff, updates the
 lead file, and logs the redirect once on first resolution (deferring the `ADE_SUPERVISOR_LEAD`
 "still names" hint until a notice is actually delivered so quiet runs add no per-tick lines).
-If the configured UUID is unknown to Paseo, the scan sends findings to the
-registered watcher only when it verifies that watcher on the same daemon
-and the host has an admitted archive-safe system queue. Human-origin queue
-acceptance does not establish delivery through a later Stop. The scan
-rechecks the registration
-and status before queuing the notice.
-It keeps the configured UUID so normal lead succession can restore the
-primary route. If the watcher is unavailable, the scan sends one Hermes
-notice and retains pending findings for a later run.
+If the pointer is absent or the recipient is missing or archived, the scan
+tries the registered local watcher, then the explicit fleet registration in
+`~/.local/state/djbclark-ade/supervisor/fleet-watcher.json`. Store a private JSON
+object with `channel` set to `paseo`, `target` set to the current watcher UUID
+and `server_id` set to its registered daemon. The host name must be unique
+and admitted for system origins. The authenticated route must confirm that
+server, the live recipient and archive-safe system queue support. A transfer
+or unreadable ownership authority defers delivery. The scan repeats validation
+before sending, retains pending findings on failure and escalates through
+Hermes once per outage until a confirmed delivery. Watcher selection leaves the lead file intact.
+Manual and scheduled scans serialize on `.scan.lock` from pointer lookup
+through receipt handling. If the lock stays busy for 60 seconds, the tick
+exits without touching the queue.
+The private `notified.pending` file retains transient findings. Each tick
+sends at most one batch, reserving room for the header below 65,536 UTF-8 bytes.
+A single finding over 64,000 bytes is shortened with a truncation notice.
+Only an accepted batch leaves the queue. An uncertain send defers retry to
+the next tick so it cannot also trigger a second send on another route.
+
 `bin/ade-pi-stuck` reads both `available` and schema-1.8 `unavailable` pools (including named
 `opencode:go` and `clinepass:default` sub-accounts) and falls back to reading
 `~/.cache/aiuse/snapshots/latest.json` (overridable via `AIUSE_SNAPSHOT`) marked stale if
@@ -200,9 +221,11 @@ bin/ade-sched install config/launchd/com.djbclark.ade-pin-sweep.plist --ade ~/sr
 ```
 
 The `com.djbclark.ade-net-resume` template runs a one-shot network and quota scan
-every minute with `--quota --apply` and preventive requests enabled. Installation enables sends. After merge, the lead must reinstall the updated template from the
-canonical checkout, replacing `LEAD_UUID` with the intended lead UUID. A source
-change alone does not update the installed job:
+every minute with `--quota --apply` and preventive requests enabled. New jobs
+use `--repo REPO` to resolve the current local, verified ADE project lead.
+Set `RESUME_REPO` to the intended repository and set
+`TRANSITION_REMAINING_PERCENT` to an approved measured margin. Installation
+enables sends.
 
 ```sh
 python3 - <<'PYTHON'
@@ -211,25 +234,33 @@ value = os.environ["TRANSITION_REMAINING_PERCENT"]
 threshold = float(value)
 if not math.isfinite(threshold) or not 0 < threshold <= 100:
     raise SystemExit("TRANSITION_REMAINING_PERCENT must be finite and in (0,100]")
-subprocess.run(["bin/ade-sched", "--set", "__LEAD__=LEAD_UUID", "--set",
+subprocess.run(["bin/ade-sched", "--set", "__OWNER_SELECTOR__=--repo", "--set",
+                "__OWNER__=" + os.environ["RESUME_REPO"], "--set",
                 "__STATE__=" + os.path.expanduser("~/.local/state/ade/net-resume"),
                 "--set", "__TRANSITION__=" + value, "install",
                 "config/launchd/com.djbclark.ade-net-resume.plist"], check=True)
 PYTHON
 ```
 
-A `--lead` that is later replaced by an acknowledged self-handoff needs no reinstall: the job follows the completed
-`ade-self-session` chain ([self-session.md](self-session.md) C0a), and since 2026-11-23 `ade-self-session finish`
-also automatically rewrites and reloads a legacy `~/Library/LaunchAgents/com.djbclark.ade-net-resume.plist` that
-pins `--lead <predecessor>` (leaving `--lead-file` plists and other chains untouched). Alternatively, `bin/ade-net-resume`
-accepts `--lead-file PATH` (mutually exclusive with `--lead`, e.g. `~/.local/state/djbclark-ade/supervisor/lead`,
-the same file the agent sweep supervisor uses), re-reading the file each tick and still following completed handoff
-chains with zero plist churn. A lead retired without a completed handoff (or lead-file update) logs one
-`skip-lead-retired` row and exits 0 on every run until the lead file is updated or the job is reinstalled with a live lead.
+If ownership cannot be verified locally, the job defers resumes and sends
+one Hermes alert per outage. When creation is allowed, an apply job can ask
+`ade-lead-of ensure` to recover a recorded local lead confirmed archived or gone, or to open the first lead when no owner or candidate
+exists and the repo record is absent. Ensure checks these conditions under
+the existing per-repo lock. A verified closed, unarchived owner remains the
+resume root. The job rechecks authority after ensure and
+defers sends until a later verified scan. An enrolled owner that ensure
+cannot replace, a fleet ownership fence, an unverified candidate, or a watcher
+registration defers recovery. A broken daemon, unreadable authority, or
+invalid runtime configuration returns exit 2 without a missing-owner alert.
 
-Set `TRANSITION_REMAINING_PERCENT` explicitly to an approved measured margin before this command.
-There is no default; missing or invalid input refuses installation. This command activates sends. See
-[net-resume.md](net-resume.md) for quota eligibility and ledger behavior.
+For a file-managed installation, set `__OWNER_SELECTOR__=--lead-file` and
+`__OWNER__` to the dedicated path `~/.local/state/ade/net-resume/lead` with
+the home directory expanded. The new template accepts repository names
+and that fixed file path. Maintain
+that file separately from supervisor alert routing. Existing explicit
+`--lead UUID` and `--lead-file PATH` calls continue to follow their recorded
+handoffs. See [net-resume.md](net-resume.md) for quota eligibility and ledger
+behavior.
 
 | option | meaning |
 | --- | --- |
@@ -536,8 +567,8 @@ has no such key, and ade-sched leaves it out of the launchd copy. The API takes 
 mean success in addition to 0. 0 is always success and is not listed. 126 and 127 are the shell's "cannot run" codes,
 and 128+N is death by signal N; those are rejected so cron's wrapper cannot treat a signal death as success.
 Checked-in jobs set the key where the tool's own docs define that code as findings or another
-normal non-failure: `com.djbclark.ade-fleet-doctor` and `com.djbclark.ade-queue-age` use 1 for findings;
-`com.djbclark.ade-vm-reaper` uses 1 for a successful stop. systemd renders `SuccessExitStatus=` on the service,
+normal non-failure: `com.djbclark.ade-fleet-doctor`, `com.djbclark.ade-queue-age`, and `com.djbclark.ade-paseo-tab-watch`
+use 1 for findings; `com.djbclark.ade-vm-reaper` uses 1 for a successful stop. systemd renders `SuccessExitStatus=` on the service,
 so the unit result is success while `ExecMainStatus` stays the real code. cron wraps
 the program in `/bin/sh -c` so those codes exit 0. The wrapper is the command `flock -n` runs, so a busy lock still
 exits 1. launchd: Apple's `launchd.plist(5)` has no such key. `KeepAlive`'s `SuccessfulExit` only decides whether a
@@ -546,8 +577,8 @@ clean exit for `Restart=on-success` and `Restart=on-failure`. No checked-in job 
 `SuccessExitStatus`. A `StartInterval` or calendar job stays loaded and runs again on its schedule; `launchctl`
 records `last exit code` and does not put the job in a failed state the way systemd does. ade-sched therefore drops
 the key from the launchd copy and does not rewrite the program, so that last exit code stays the program's. A code
-that is not listed (the doctor's exit 2, queue-age's 2 and 3, the reaper's 2 and 3) still fails the systemd unit and
-stays non-zero on cron. An unexpected exception in those three tools is exit 2, one line on stderr, never Python's
+that is not listed (the doctor's exit 2, queue-age's 2 and 3, paseo-tab-watch's 2, the reaper's 2 and 3) still fails the systemd unit and
+stays non-zero on cron. An unexpected exception in those four tools is exit 2, one line on stderr, never Python's
 own exit 1. Their entry scripts do the same when the module fails to import.
 
 ## Detection (`--backend auto`)

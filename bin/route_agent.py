@@ -779,9 +779,69 @@ def policy_public() -> dict[str, Any]:
         "services": [svc_row(s) for s in SERVICES],
         "opencode_go": json.loads((Path(__file__).resolve().parents[1] / "config/go-model-policy.json").read_text()),
         "lead": dict(POLICY["lead"]) if POLICY.get("lead") else None,
+        "pools_per_kind": {k: sorted(v) for k, v in kind_pool_counts().items()},
+        "kinds_below_min_pools": kinds_below_min_pools(),
         # Roles → concrete ids (config/model-tiers.toml); promote shifts these without a code change.
         "model_tiers": _model_tiers.public_dict(MODEL_TIERS),
     }
+
+
+MIN_POOLS_PER_KIND = 2
+
+
+def quota_pool_key(svc: Service) -> str:
+    """The quota pool a service draws on, for counting SEPARATE quotas (operator 2026-12-31).
+
+    A `shares_pool` peer (antigravity-carbon on antigravity-neon) is its parent's pool, so Antigravity
+    Neon and Carbon count once. Otherwise the explicit `pool = [provider, family]`, else the service name."""
+    seen: set[str] = set()
+    while svc.shares_pool and svc.shares_pool in BY_NAME and svc.name not in seen:
+        seen.add(svc.name)
+        svc = BY_NAME[svc.shares_pool]
+    if svc.pool:
+        return f"{svc.pool[0]}:{svc.pool[1]}"
+    return svc.name
+
+
+def kind_pool_counts(disabled: set[str] | None = None) -> dict[str, dict[str, list[str]]]:
+    """kind -> quota pool key -> the services of that pool that can take the kind.
+
+    Not counted: retired services (claude-mit since 2026-12-31), services switched off by the operator
+    (aiuse `[disabled_services]`, e.g. zai with no plan), `never_route` names outside their repo scope,
+    operator-gated names, and Hermes-only services. Profile only: quota readings do not change the count."""
+    off = operator_disabled() if disabled is None else set(disabled)
+    gated = set((POLICY.get("dispatch") or {}).get("operator_gated") or [])
+    out: dict[str, dict[str, list[str]]] = {k: {} for k in KINDS}
+    for svc in SERVICES:
+        if svc.retired or svc.hermes_only or svc.name in off or svc.name in gated:
+            continue
+        if svc.name in NEVER_ROUTE and svc.name not in REPO_SCOPED:
+            continue
+        if svc.name in REPO_SCOPED:
+            continue
+        for kind in KINDS:
+            if kind in svc.good_at and kind in svc.models:
+                out[kind].setdefault(quota_pool_key(svc), []).append(svc.name)
+    return out
+
+
+def kinds_below_min_pools(disabled: set[str] | None = None) -> list[str]:
+    return [k for k, pools in kind_pool_counts(disabled).items() if len(pools) < MIN_POOLS_PER_KIND]
+
+
+def pool_count_markdown(disabled: set[str] | None = None) -> str:
+    counts = kind_pool_counts(disabled)
+    lines = ["## Pools per kind", "",
+             f"Separate quota pools per kind (operator 2026-12-31: every kind needs at least {MIN_POOLS_PER_KIND}). "
+             "Antigravity Neon and Carbon are one pool; retired, switched-off, `never_route` and operator-gated "
+             "services are not counted. `api-only` is the Claude API credit grant by definition.", "",
+             "| kind | pools | separate quota pools (services) | status |", "|---|---|---|---|"]
+    for kind, pools in counts.items():
+        desc = "; ".join(f"{key} ({', '.join(names)})" if names != [key] else key
+                         for key, names in sorted(pools.items())) or "(none)"
+        status = "ok" if len(pools) >= MIN_POOLS_PER_KIND else f"FEWER THAN {MIN_POOLS_PER_KIND}"
+        lines.append(f"| {kind} | {len(pools)} | {desc} | {status} |")
+    return "\n".join(lines) + "\n"
 
 
 def policy_markdown() -> str:
@@ -812,7 +872,7 @@ def policy_markdown() -> str:
                 f"{s.acp_agent} (fallback: {s.fallback_agent})" if s.fallback_agent else s.acp_agent))
         state = " (retired)" if s.retired else ""
         lines.append(f"| {s.name}{state} | {agent} | {s.billing} | {s.note.replace('|', '/')} |")
-    lines += ["", "## Gates and caps", ""]
+    lines += ["", pool_count_markdown().rstrip("\n"), "", "## Gates and caps", ""]
     lines.append("| key | value |")
     lines.append("|---|---|")
     if KEEPER_RESERVE:
@@ -868,6 +928,14 @@ def pool_service(provider: str, family: str | None) -> str | None:
     """Match an explicit quota family; never credit an unrelated provider window."""
     if (provider, family) in {("pi", "codex_api"), ("openai", "openai_api"), ("codex", "codex_api")}:
         return "pi"  # measured OpenAI API credits, never a dispatch service
+    # Antigravity's Claude & GPT quota (service `antigravity-claude-gpt`, 2026-12-31): aiuse names it `claude_gpt`
+    # nominally, but `--available` reports it as pool_family `default` (pool_id google:default) and the snapshot file
+    # leaves its "Claude 5-hour"/"Claude weekly" windows unlabelled (None). All three spellings are that one pool;
+    # the Gemini windows carry `gemini`, so they never land here.
+    if provider == "antigravity" and family in ("default", "claude_gpt"):
+        svc = next((s for s in SERVICES if s.pool == ("antigravity", "claude_gpt")), None)
+        if svc is not None:
+            return svc.name
     for svc in SERVICES:
         if svc.pool == (provider, family):
             return svc.name
@@ -1250,6 +1318,8 @@ def _known_services(quota: dict[str, Any] | None = None) -> tuple[Service, ...]:
 
 AIUSE_POOL_ID_ALIASES: dict[tuple[str, str], tuple[str, str | None]] = {
     ("google", "gemini"): ("antigravity", "gemini"),
+    ("google", "default"): ("antigravity", "claude_gpt"),
+    ("antigravity", "default"): ("antigravity", "claude_gpt"),
     ("openai", "codex"): ("codex", "default"),
     ("anthropic", "subscription"): ("claude", "default"),
     ("anthropic", "claude_api"): ("omp", "claude"),
@@ -1301,6 +1371,12 @@ def shared_pool_peers(names: set[str] | frozenset[str],
         prov_svcs = [s for s in svcs if not s.retired and ((s.pool and s.pool[0] == raw) or s.acp_agent == raw)]
         prov_roots = {(s.shares_pool or s.name) for s in prov_svcs}
         if len(prov_roots) == 1:
+            seed.update(s.name for s in prov_svcs)
+            continue
+        # A non-strict exclusion or reservation naming the whole Antigravity provider covers every one of its pools,
+        # as it did before the separate Claude & GPT pool was added (2026-12-31). Strict --exclude-pool still asks
+        # the caller to name the pool.
+        if not strict and raw == "antigravity" and len(prov_roots) > 1:
             seed.update(s.name for s in prov_svcs)
             continue
         if strict:
@@ -1864,6 +1940,9 @@ def _providers_from_accounts(accounts: list[Any], age: float | None) -> dict[str
         sub_resets: dict[str, dict[str, Any]] = {}      # pool key -> {model sublimit family: its resets_at}
         for w in acct.get("windows") or []:
             family = reported_pool_family(name, w, acct)
+            if (name == "antigravity" and family is None
+                    and str(w.get("label") or "").lower().startswith("claude")):
+                family = "claude_gpt"   # snapshot file: the Claude & GPT windows carry no pool_family (2026-12-31)
             key = pool_service(name, family)
             if key is None:
                 continue
@@ -2397,6 +2476,28 @@ def model_holds() -> dict[str, _family.Hold]:
     return _family.parse_holds((POLICY.get("routing") or {}).get("model_holds"))
 
 
+def _resolve_from_catalog(provider: str, family: str, ids: list[str] | None,
+                          thinking: dict[str, tuple[str, ...]]) -> _family.Resolution:
+    """Use launch policy without updating the saved resolution during diagnostics."""
+    last_mid, last_think = _family.last_entry(provider, family)
+    fallback = (POLICY.get("routing") or {}).get("model_fallbacks", {}).get(provider, {}).get(family)
+    res = _family.resolve(family, ids, holds=model_holds(), last=last_mid,
+                          thinking_options=thinking, last_thinking=last_think, fallback=fallback)
+    # Fork 13/15 filters unknown Claude releases. Native Claude Code
+    # can resolve its configured aliases even when the picker lags.
+    role = {"claude-opus-*": "judgment", "claude-sonnet-*": "everyday"}.get(family)
+    if (provider == "claude" and role and fallback == family.split("-")[1]
+            and res.source in ("catalog", "state")):
+        baseline = MODEL_TIERS.role_id("claude", role)
+        versions = dict((mid, key_) for key_, mid in _family.matches(family, [baseline, res.model]))
+        if (baseline in versions and res.model in versions
+                and versions[res.model] < versions[baseline]):
+            alias_note = f"{res.model} predates {baseline}, using native Claude alias {fallback}"
+            note = f"{res.note}; {alias_note}" if res.note else alias_note
+            res = replace(res, model=fallback, source="fallback", note=note)
+    return res
+
+
 def resolve_family(provider: str, family: str, *, effort: str | None = None) -> _family.Resolution:
     """The newest catalog id of `family` for `provider` (operator 2026-11-21: newest version always, no eval gate), once per
     process. A readable catalog's newest id is recorded in state so a change is reported (`route_agent.py models`);
@@ -2405,10 +2506,7 @@ def resolve_family(provider: str, family: str, *, effort: str | None = None) -> 
     key = (provider, family)
     ids, thinking = family_catalog_info(provider)
     if key not in MODEL_RESOLUTIONS:
-        last_mid, last_think = _family.last_entry(provider, family)
-        fallback = (POLICY.get("routing") or {}).get("model_fallbacks", {}).get(provider, {}).get(family)
-        res = _family.resolve(family, ids, holds=model_holds(), last=last_mid,
-                              thinking_options=thinking, last_thinking=last_think, fallback=fallback)
+        res = _resolve_from_catalog(provider, family, ids, thinking)
         if res.newest:
             _family.record(provider, family, res.newest, thinking=res.newest_thinking)
         MODEL_RESOLUTIONS[key] = res
@@ -4061,6 +4159,11 @@ class Choice:
         return self.dispatch_agent or self.service.acp_agent
 
     @property
+    def needs_reservation(self) -> bool:
+        # Frontier slices, and important writing on a frontier model (the Astra backup), need a frontier reservation.
+        return self.kind == "frontier" or (self.kind == "writing-important" and is_frontier_model(self.model))
+
+    @property
     def dispatch_warnings(self) -> list[str]:
         """What the `dispatch` line still lacks before it places the worker correctly (stderr and `dispatch_warnings` in --json)."""
         if self.effective_agent == "cursor-cloud":
@@ -4108,7 +4211,7 @@ class Choice:
         if not pl.cwd:
             out.append("no --cwd: a lead's first launch opens its WORKER box in ade-worker-run's current directory; "
                        "pass --cwd <the window's directory, ~/src/<repo>> (a later launch uses the existing window's own)")
-        if self.kind == "frontier" and not pl.reservation:
+        if self.needs_reservation and not pl.reservation:
             out.append(
                 f"no --reservation: {RESERVATION_PLACEHOLDER} stays before `--`; reserve a slot with "
                 f"`route_agent.py reserve --kinds frontier --pool {self.service.name} ...` and replace "
@@ -4136,7 +4239,7 @@ class Choice:
         for flag, value in (("--window-middle", pl.window_middle), ("--repo", pl.repo), ("--cwd", pl.cwd)):
             if value:
                 head += [flag, shlex.quote(value)]
-        if self.kind == "frontier":
+        if self.needs_reservation:
             head += ["--reservation", shlex.quote(pl.reservation or RESERVATION_PLACEHOLDER)]
         elif pl.reservation:
             head += ["--reservation", shlex.quote(pl.reservation)]
@@ -5684,6 +5787,9 @@ def map_agent_to_provider(agent: str, model: str | None) -> tuple[str, str | Non
         m = (model or "").lower()
         if re.match(r"gemini-[0-9]+(?:\.[0-9]+)*-(?:neon|carbon)(?:-(?:low|medium|high|xhigh))?(?:$|\s)", m):
             return "antigravity", "gemini"
+        # Claude models on Antigravity draw the separate Claude & GPT quota (2026-12-31, mechanical pool).
+        if re.match(r"claude-(?:opus|sonnet)-[0-9]", m):
+            return "antigravity", "claude_gpt"
         return None
     if agent == "opencode":
         if model and model.startswith("opencode-go/"):
@@ -6044,6 +6150,8 @@ def apply_placement(rows: list[tuple[Any, ...]], args: argparse.Namespace, parse
     reservation = getattr(args, "reservation", None)
     if reservation:
         frontier_count = sum(1 for k in kinds if k == "frontier")
+        frontier_count += sum(1 for row in rows if row[0] == "writing-important" and row[1] is not None
+                              and row[1].needs_reservation)
         if frontier_count != 1:
             parser.error(
                 "--reservation binds a single-use frontier slot and requires exactly one `frontier` slice in --kinds "
@@ -6055,7 +6163,7 @@ def apply_placement(rows: list[tuple[Any, ...]], args: argparse.Namespace, parse
             choice.placement = Placement(lead=lead, slice=args.slices[i] if args.slices else None, cwd=args.cwd,
                                          window_middle=args.window_middle, repo=args.worker_repo,
                                          caller=os.environ.get("PASEO_AGENT_ID") or None,
-                                         reservation=reservation if row[0] == "frontier" else None)
+                                         reservation=reservation if choice.needs_reservation else None)
 
 
 def warn_dispatch(rows: list[tuple[Any, ...]]) -> None:
@@ -6088,7 +6196,9 @@ def _adjust_command(args: argparse.Namespace, parser: argparse.ArgumentParser,
         parser.error(f"unknown kind(s) {bad}; choose from {KINDS}")
     if args.slices and len(args.slices) != len(kinds):
         parser.error("--slice must be given once per kind, in --kinds order")   # before the locked write below
-    if getattr(args, "reservation", None) and sum(1 for k in kinds if k == "frontier") != 1:
+    if getattr(args, "reservation", None) and (
+            sum(1 for k in kinds if k == "frontier") > 1
+            or not any(k in ("frontier", "writing-important") for k in kinds)):
         parser.error(
             "--reservation binds a single-use frontier slot and requires exactly one `frontier` slice in --kinds "
             "(omit --reservation and substitute each dispatch's --reservation '<reservation>' separately)"
@@ -7142,10 +7252,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "policy":
+        short = kinds_below_min_pools()
         if args.md:
             sys.stdout.write(policy_markdown())
         else:
             print(json.dumps(policy_public(), indent=2))
+        if short:
+            # Flag only: `policy` keeps exit 0 because tests and tools read it on fixture policies.
+            print(f"policy: kind(s) with fewer than {MIN_POOLS_PER_KIND} separate quota pools: {', '.join(short)}",
+                  file=sys.stderr)
         return 0
 
     if args.command == "services":
@@ -7180,18 +7295,26 @@ def main(argv: list[str] | None = None) -> int:
                 model = spec.split()[0]
                 effort = _spec_effort(spec)
                 if _family.is_family(model):
+                    res = _resolve_from_catalog(eff_agent, model, listed, thinking)
+                    if eff_agent == "claude" and res.source == "fallback" and res.model in ("opus", "sonnet"):
+                        print(f"  ? {svc.name} {kind}: {model} (native alias {res.model}, "
+                              f"effective version and effort unverified, {res.note})")
+                        unreadable = True
+                        continue
                     if listed is None:
-                        res = resolve_family(eff_agent, model)
                         detail = f"; {res.source} {res.model}" if res.source in ("state", "fallback", "hold") else ""
                         print(f"  ? {svc.name} {kind}: {model} (paseo provider models {eff_agent} unreadable{detail})")
                         unreadable = True
                         continue
-                    matched, inferred = _family.newest_with_thinking(model, listed, thinking)
-                    if matched is None:
+                    if res.source == "hold" and res.model not in listed:
+                        print(f"  MISSING {svc.name} {kind}: held model {res.model} is not listed")
+                        missing = True
+                        continue
+                    if res.model not in listed or not res.resolved:
                         print(f"  MISSING {svc.name} {kind}: no id in `paseo provider models {eff_agent}` matches family {model}")
                         missing = True
                         continue
-                    warn = _family.check_effort(matched, effort or inferred, thinking)
+                    warn = _family.check_effort(res.model, effort or res.thinking, thinking)
                     if warn:
                         print(f"  MISSING {svc.name} {kind}: {warn}")
                         missing = True

@@ -4413,6 +4413,12 @@ def test_ordinary_named_claude_launch_with_reservation_requires_verified_pool(
     # identities so no credentials or installed account are needed in this test.
     monkeypatch.setattr(router, "active_claude_account", lambda: "default@example.com")
     monkeypatch.setattr(ade_claude_account, "status_row", lambda *args, **kwargs: {"ready": True})
+    # claude-mit is retired since 2026-12-31 (the MIT account is gone); this test still covers the binding check
+    if "claude-mit" in router.BY_NAME:
+        from dataclasses import replace
+        live = replace(router.BY_NAME["claude-mit"], retired=False)
+        monkeypatch.setattr(router, "SERVICES", [live if x.name == "claude-mit" else x for x in router.SERVICES])
+        monkeypatch.setattr(router, "BY_NAME", {**router.BY_NAME, "claude-mit": live})
     rc = mod.main(["--lead", LEAD, "--slice", "code", "--cwd", "/repo", "--reservation", "fr-ordinary", "--",
                    "--provider", provider, "--model", "claude-sonnet-5-5", "--no-wait", "Write code"])
     streams = capsys.readouterr()

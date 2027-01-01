@@ -1,7 +1,8 @@
 # Network recovery for a lead's agents
 
 `bin/ade-net-resume` (2026-11-12) scans `paseo ls -g --background --json` for error-status
-descendants of an explicit full `--lead` UUID or a `--lead-file` path (2026-11-23). Background workspaces are included. Unresolvable unrelated agents are skipped. Ancestry uses inspect's
+descendants of a repository owner selected by `--repo`, an explicit full
+`--lead` UUID, or a `--lead-file` path. Background workspaces are included. Unresolvable unrelated agents are skipped. Ancestry uses inspect's
 `ParentAgentId` and verified completed self-session links from eligible workers (whose successors
 are top-level too); missing records, cycles, archived agents and unknown providers
 cannot authorize a resume. PR 585's auto-permit helper was not on master when
@@ -9,7 +10,7 @@ this tool was built, so this command has its own small ancestry walk.
 
 ```
 bin/ade-net-resume --lead LEAD_UUID
-bin/ade-net-resume --lead-file ~/.local/state/djbclark-ade/supervisor/lead --apply
+bin/ade-net-resume --lead-file ~/.local/state/ade/net-resume/lead --apply
 bin/ade-net-resume --lead LEAD_UUID --apply
 bin/ade-net-resume --lead LEAD_UUID --apply --watch 600 --interval 30
 ```
@@ -85,16 +86,14 @@ Exit codes: 0 completed scan/watch, 2 invalid usage or unreadable CLI/state,
 3 lock held for a one-shot (watch retries at the next interval). The unloaded template
 `config/launchd/com.djbclark.ade-net-resume.plist` runs a one-shot `--quota --apply` scan
 every minute (sends enabled by operator decision, 2026-11-16). Render it with
-`ade-sched --set __LEAD__=UUID --set __STATE__=/absolute/log/dir --set __TRANSITION__=40 render config/launchd/com.djbclark.ade-net-resume.plist` (40 is a render-only illustration, not an approved deployment margin); installing still requires a
+`ade-sched --set __OWNER_SELECTOR__=--repo --set __OWNER__=djbclark-ade --set __STATE__=/absolute/log/dir --set __TRANSITION__=40 render config/launchd/com.djbclark.ade-net-resume.plist` (40 is a render-only illustration, not an approved deployment margin); installing still requires a
 deliberate operator action. `--apply` is bounded by the reservation, the per-pool gap and the
 re-reads below, so a scan resumes at most one session per pool per gap and never repeats a delivery.
-The scheduler render fixtures supply `__LEAD__` using the same substitution
-contract as the merged auto-permit template (2026-11-12); unfilled placeholders
-are still refused. This PR installs or loads nothing.
+Unfilled owner placeholders are refused. This PR installs or loads nothing.
 
-**Lead handoff and automatic lead tracking (2026-11-14; `--lead-file` and plist sync 2026-11-23).** Two complementary layers keep `ade-net-resume` pointed at the active lead without manual plist edits:
+**Lead handoff and automatic lead tracking (2026-11-14; `--lead-file` and plist sync 2026-11-23).** New jobs resolve `--repo REPO` through the authoritative local ADE lead record. Existing explicit selectors still follow completed handoffs:
 
-1. **File-backed lead (`--lead-file PATH`, mutually exclusive with `--lead`).** Reads the first non-empty line of a bounded (<= 4 KiB) regular file (no symlinks; missing, non-regular, oversized, non-UTF-8 or non-UUID contents fail closed with exit 2) on **every scan tick**, then still runs `ade_lead_succession.effective_lead()` and `lineage()`. Pointing `--lead-file` at `~/.local/state/djbclark-ade/supervisor/lead` follows both `ade-self-session finish` updates and manual lead takeovers with zero plist edits and zero `launchctl` churn.
+1. **File-backed lead (`--lead-file PATH`, mutually exclusive with `--lead`).** Reads the first non-empty line of a bounded (<= 4 KiB) regular file (no symlinks; missing, non-regular, oversized, non-UTF-8 or non-UUID contents fail closed with exit 2) on **every scan tick**, then still runs `ade_lead_succession.effective_lead()` and `lineage()`. For a file-managed installation, use the dedicated resume owner file `~/.local/state/ade/net-resume/lead` with an expanded absolute path. Update it when the intended project owner changes.
 2. **Legacy `--lead <UUID>` installs.** When the pinned lead is replaced through `ade-self-session finish`, each scan follows the completed chain to the current lead and also resumes the descendants of the archived predecessors, AND `ade-self-session finish` automatically rewrites a legacy `~/Library/LaunchAgents/com.djbclark.ade-net-resume.plist` carrying `--lead <predecessor>` to `--lead <successor>` (reloading via `launchctl bootout` + `bootstrap` on macOS; leaving `--lead-file` plists and other chains untouched).
 
 If the resolved chain ends at an archived or unknown lead the scan appends a
@@ -133,7 +132,7 @@ reservation. A conditional-send race remains because Paseo has no atomic inspect
 Render-only example (finite 40 is illustrative, not a deployment recommendation):
 
 ```sh
-bin/ade-sched --set __LEAD__=LEAD_UUID --set __STATE__=/absolute/log/dir --set __TRANSITION__=40 render config/launchd/com.djbclark.ade-net-resume.plist
+bin/ade-sched --set __OWNER_SELECTOR__=--repo --set __OWNER__=djbclark-ade --set __STATE__=/absolute/log/dir --set __TRANSITION__=40 render config/launchd/com.djbclark.ade-net-resume.plist
 ```
 
 For installation, follow the validated explicit `TRANSITION_REMAINING_PERCENT` recipe in

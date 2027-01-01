@@ -46,7 +46,7 @@ BOARDS = {
     "intelligence": "https://artificialanalysis.ai/leaderboards/intelligence",
 }
 
-# The models we route, current as of 2026-11-30 (docs/model-rankings.md section B). `frontier=True` is
+# The models we route, current as of 2026-12-31 (docs/model-rankings.md section B). `frontier=True` is
 # the apex/allowance tier; False is the near-frontier everyday band. Names must match the board's
 # display label (case-insensitive substring). A name added here that nothing routes to anymore is
 # pruned only when routing truth drops it (section C), so keep this table in step with
@@ -55,8 +55,8 @@ MODELS = [
     {"name": "Gemini 4 Neon",            "vendor": "google",    "frontier": True},
     {"name": "Gemini 4 Carbon",          "vendor": "google",    "frontier": True},
     {"name": "Claude Fable 5.2",         "vendor": "anthropic", "frontier": True},
-    {"name": "Claude Opus 5.5",          "vendor": "anthropic", "frontier": False},
-    {"name": "Claude Sonnet 5.5",        "vendor": "anthropic", "frontier": False},
+    {"name": "Claude Opus 5.6",          "vendor": "anthropic", "frontier": False},
+    {"name": "Claude Sonnet 5.6",        "vendor": "anthropic", "frontier": False},
     {"name": "GPT-6.2 Astra",            "vendor": "openai",    "frontier": True},
     {"name": "GPT-6.2 Sol",              "vendor": "openai",    "frontier": False},
 ]

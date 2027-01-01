@@ -32,6 +32,11 @@ def isolate(monkeypatch, tmp_path):
     monkeypatch.setattr(router, "AIUSE_CONFIG", tmp_path / "no-config.toml")
     monkeypatch.setattr(router, "paseo_providers", lambda: {"pi", "claude", "codex", "cursor"})
     monkeypatch.setattr(router, "kind_rows", lambda *_: [])
+    # zai is off (retired, no plan) since 2026-12-31; these tests still use it as the eligible Pi pool
+    import dataclasses
+    live = dataclasses.replace(router.BY_NAME["zai"], retired=False)
+    monkeypatch.setattr(router, "SERVICES", [live if x.name == "zai" else x for x in router.SERVICES])
+    monkeypatch.setattr(router, "BY_NAME", {**router.BY_NAME, "zai": live})
 
 
 def select(quota, **kwargs):
@@ -113,6 +118,7 @@ def test_pi_anthropic_pool_routes_accepted_kinds_with_native_tools_and_never_fro
     anth_models = [
         *MODELS,
         "anthropic/claude-opus-5-5",
+        "anthropic/claude-opus-5-6",
         "anthropic/claude-sonnet-5-5",
         "anthropic/claude-sonnet-5-6",
         "anthropic/claude-haiku-5-5",
@@ -121,7 +127,7 @@ def test_pi_anthropic_pool_routes_accepted_kinds_with_native_tools_and_never_fro
     api = defaults.choose("api-only", anth_models, quota=quota, native_tools=True)
     assert (api["service"], api["model_id"], api["thinking"]) == ("anthropic", "anthropic/claude-sonnet-5-6", "high")
     judg = defaults.choose("judgment", anth_models, quota=quota, native_tools=True)
-    assert (judg["service"], judg["model_id"], judg["thinking"]) == ("anthropic", "anthropic/claude-opus-5-5", "high")
+    assert (judg["service"], judg["model_id"], judg["thinking"]) == ("anthropic", "anthropic/claude-opus-5-6", "medium")
     code = defaults.choose("code", anth_models, quota=quota, native_tools=True)
     assert (code["service"], code["model_id"], code["thinking"]) == ("anthropic", "anthropic/claude-sonnet-5-6", "high")
     bulk = defaults.choose("bulk", anth_models, quota={"anthropic": reading(99)}, native_tools=True)
@@ -221,7 +227,7 @@ def test_no_pi_pool_resolves_to_an_antigravity_model():
             for model in svc.models.values():
                 assert not router.pi_excluded(model.split()[0]), (svc.name, model)      # the one case-insensitive check
     # the native provider rows are the antigravity pools
-    assert {s.name for s in router.SERVICES if s.acp_agent == "antigravity"} == {"antigravity-neon", "antigravity-carbon"}
+    assert {s.name for s in router.SERVICES if s.acp_agent == "antigravity"} == {"antigravity-neon", "antigravity-carbon", "antigravity-claude-gpt"}
 
 
 def test_pi_defaults_skips_a_pool_whose_model_is_antigravity_even_when_pi_lists_it(monkeypatch):
@@ -477,6 +483,8 @@ def test_missing_timestamp_is_for_current_error_only_and_cannot_cross_clear():
 def test_active_latch_publishes_the_stored_expiry_not_a_later_observation(monkeypatch):
     observed = datetime.now(timezone.utc).replace(microsecond=0)
     local_until = observed + timedelta(hours=1)
+    later_until = (observed + timedelta(days=2)).replace(second=0, microsecond=0)
+    later_spend_cap = SPEND_CAP.replace("2027-01-01 at 00:00", f"{later_until:%Y-%m-%d at %H:%M}")
     defaults.update_block("anthropic", "billing", until=local_until, observed_at=observed)
     state = {"key": defaults.FLEET_LATCH_KEY, "seq": 3, "record": {"schema_version": 1, "blocked": {}}}
 
@@ -490,13 +498,13 @@ def test_active_latch_publishes_the_stored_expiry_not_a_later_observation(monkey
 
     monkeypatch.setattr(defaults.ade_coord, "call", fake_coord)
     snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": ANTHROPIC_MODEL,
-                "updatedAt": observed.isoformat(), "lastError": SPEND_CAP}
+                "updatedAt": observed.isoformat(), "lastError": later_spend_cap}
     result = defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)
     assert result["outcome"] == "latched"
     assert result["fleet_published"] is True
     published = defaults.fleet_latch_records()[1]["anthropic"]
     assert published["until"] == local_until.isoformat()
-    assert published["until"] != "2027-01-01T00:00:00+00:00"
+    assert published["until"] != later_until.isoformat()
     assert defaults.local_latch_records()["anthropic"] == published
 
 

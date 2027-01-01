@@ -1784,3 +1784,283 @@ def test_lead_file_retired_lead_skips_with_lead_file_hint(handed_off, tmp_path, 
     assert not sent.exists()
     err = capsys.readouterr().err
     assert "update lead file" in err and str(lead_file) in err
+
+
+@pytest.fixture
+def repo_scanner(monkeypatch, tmp_path):
+    scope = Scanner.repo_owner.__globals__
+    lead_of = scope["lead_of"]
+    (tmp_path / "server-id").write_text("srv_local\n")
+    for key in ("PASEO_HOST", "ADE_PASEO_URL", "ADE_LOCAL_SERVER_ID"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LW_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(scope["paseo_client"], "resolve_paseo_home", lambda: tmp_path)
+    scanner = Scanner(state=tmp_path / "resume", repo="example", apply=True)
+    monkeypatch.setattr(scanner, "_use_daemon", False)
+    monkeypatch.setattr(scanner, "_list_agents", lambda **_: [])
+    monkeypatch.setattr(lead_of, "paseo_list_workspaces_fn", lambda *_a, **_kw: lambda: [])
+    monkeypatch.setattr(scanner, "cli", lambda *_: '{"serverId":"srv_local"}')
+    record = {"Id": LEAD, "Status": "running", "Archived": False}
+    discovery = {"lead": LEAD, "verified": True, "server_id": "srv_local", "record": {"lead": LEAD}}
+    monkeypatch.setattr(lead_of, "resolve_repo_lead", lambda *_a, **_kw: discovery)
+    monkeypatch.setattr(lead_of, "paseo_inspect_fn", lambda *_a, **_kw: lambda _: record)
+    monkeypatch.setattr(lead_of, "_probe_fleet_lead_client", lambda *_a, **_kw: (None, None))
+    monkeypatch.setattr(scope["coord"], "message_owner_address", lambda *_a, **_kw: None)
+    monkeypatch.setattr(scope["succ"], "lineage", lambda aid, **_kw: {aid})
+    return scanner, discovery, record, lead_of
+
+
+@pytest.mark.parametrize("override", [None, "PASEO_HOST", "ADE_PASEO_URL", "ADE_LOCAL_SERVER_ID"])
+def test_repo_selector_requires_local_authority(repo_scanner, monkeypatch, override):
+    scanner, discovery, record, _ = repo_scanner
+    if override is not None:
+        monkeypatch.setenv(override, "other")
+        with pytest.raises(M["ScanError"]):
+            scanner.resolve_lead()
+        return
+    assert scanner.resolve_lead() == record
+    assert scanner.lead == LEAD
+    discovery["server_id"] = "srv_remote"
+    assert scanner.resolve_lead() is None
+
+
+def test_repo_selector_rejects_provisional_candidates_and_registered_watcher(repo_scanner, tmp_path):
+    scanner, discovery, record, _ = repo_scanner
+    discovery["verified"] = False
+    assert scanner.resolve_lead() is None
+    discovery["verified"] = True
+    (tmp_path / "watcher.json").write_text(json.dumps({"channel": "paseo", "target": LEAD}))
+    assert scanner.resolve_lead() is None
+    (tmp_path / "watcher.json").unlink()
+    record["Labels"] = {"ade.box": "WATCH"}
+    assert scanner.resolve_lead() is None
+
+
+def test_repo_selector_rejects_conflicting_project_authority(repo_scanner, monkeypatch):
+    scanner, _, _, lead_of = repo_scanner
+    scope = Scanner.repo_owner.__globals__
+    monkeypatch.setattr(scope["coord"], "message_owner_address",
+                        lambda *_a, **_kw: {"agent": LEAD, "server": "srv_remote"})
+    assert scanner.resolve_lead() is None
+    monkeypatch.setattr(scope["coord"], "message_owner_address", lambda *_a, **_kw: None)
+    monkeypatch.setattr(lead_of, "_probe_fleet_lead_client", lambda *_a, **_kw: (object(), (1, {
+        "state": "transferring",
+    }, None)))
+    assert scanner.resolve_lead() is None
+
+
+def test_repo_selector_only_ensures_recorded_dead_owner_in_apply_scan(repo_scanner, monkeypatch):
+    scanner, _, record, lead_of = repo_scanner
+    calls = []
+    monkeypatch.setattr(lead_of, "ensure_repo_lead", lambda repo, **_: calls.append(repo) or {"status": "enrolled"})
+    record["Status"] = "error"
+    assert scanner.resolve_lead(ensure=True) == record
+    record.update(Status="closed", Archived=True)
+    assert scanner.resolve_lead() is None
+    scanner.apply = False
+    assert scanner.resolve_lead(ensure=True) is None
+    assert not calls
+    scanner.apply = True
+    assert scanner.resolve_lead(ensure=True) is None
+    assert calls == ["example"]
+
+
+def test_repo_owner_outage_alert_deduplicates_and_rearms(repo_scanner, monkeypatch):
+    scanner, discovery, _, _ = repo_scanner
+    calls = []
+    scope = Scanner.repo_owner.__globals__
+    monkeypatch.setattr(scope["subprocess"], "run",
+                        lambda argv, **_: (calls.append(argv), type("Receipt", (), {"returncode": 0})())[1])
+    monkeypatch.setattr(scanner, "_list_agents", lambda **_: [])
+    discovery["server_id"] = "srv_remote"
+    assert scanner.scan() == scanner.scan() == 0
+    assert len(calls) == 1
+    assert calls[0][0] == "hermes-ping"
+    discovery["server_id"] = "srv_local"
+    assert scanner.scan() == 0
+    discovery["server_id"] = "srv_remote"
+    assert scanner.scan() == 0
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("fleet", [None, (0, None, None)])
+def test_repo_selector_ensures_clean_absence_only_with_apply(repo_scanner, monkeypatch, fleet):
+    scanner, discovery, _, lead_of = repo_scanner
+    discovery.clear()
+    discovery.update(source="none", verified=False, candidates=[])
+    monkeypatch.setattr(lead_of, "_probe_fleet_lead_client", lambda *_a, **_kw: (None, fleet))
+    monkeypatch.setattr(lead_of, "read_repo_lead", lambda *_a, **_kw: None)
+    calls = []
+    monkeypatch.setattr(lead_of, "ensure_repo_lead", lambda repo, **kw: calls.append((repo, kw)) or {"status": "candidate"})
+
+    assert scanner.resolve_lead() is None
+    scanner.apply = False
+    assert scanner.resolve_lead(ensure=True) is None
+    scanner.apply = True
+    discovery.update(source="ambiguous", candidates=[{"id": CHILD}])
+    assert scanner.resolve_lead(ensure=True) is None
+    assert not calls
+
+    discovery.update(source="none", candidates=[])
+    assert scanner.resolve_lead(ensure=True) is None
+    assert len(calls) == 1
+    assert calls[0][0] == "example" and calls[0][1]["require_valid_record"] is True
+
+
+@pytest.mark.parametrize("failure", ["override", "outage", "unknown-authority"])
+def test_repo_owner_operational_failure_exits_two_without_missing_alert(repo_scanner, monkeypatch, failure):
+    scanner, discovery, _, _ = repo_scanner
+    scope = Scanner.repo_owner.__globals__
+
+    def unavailable(*_):
+        raise M["ScanError"]("daemon unavailable")
+
+    if failure == "override":
+        monkeypatch.setenv("PASEO_HOST", "elsewhere")
+    elif failure == "outage":
+        monkeypatch.setattr(scanner, "cli", unavailable)
+    else:
+        discovery["source"] = "record-unconfirmed"
+    monkeypatch.setitem(scope, "Scanner", lambda *_a, **_kw: scanner)
+    monkeypatch.setattr(scanner, "report_missing_owner", lambda *_: pytest.fail("false missing-owner alert"))
+    assert M["main"](["--repo", "example", "--apply"]) == 2
+
+
+@pytest.mark.parametrize("authority", ["fleet-empty", "fleet-local", "enrolled-local", "enrolled-remote"])
+def test_repo_selector_delegates_dead_owner_only_when_authority_is_local(repo_scanner, monkeypatch, authority):
+    scanner, discovery, record, lead_of = repo_scanner
+    scope = Scanner.repo_owner.__globals__
+    discovery.update(lead=None, verified=False, stale_record=LEAD, source="none")
+    record.update(Archived=True, Status="closed")
+    if authority.startswith("fleet"):
+        fleet_record = ({"state": "active", "owner": {"agent_id": LEAD, "server_id": "srv_local"}}
+                        if authority == "fleet-local" else None)
+        monkeypatch.setattr(lead_of, "_probe_fleet_lead_client",
+                            lambda *_a, **_kw: (object(), (1, fleet_record, None)))
+    else:
+        server = "srv_local" if authority == "enrolled-local" else "srv_remote"
+        monkeypatch.setattr(scope["coord"], "message_owner_address",
+                            lambda *_a, **_kw: {"agent": LEAD, "server": server})
+    calls = []
+
+    def ensure(repo, **kw):
+        calls.append(repo)
+        assert callable(kw["list_workspaces"])
+        assert kw["fleet_host_selector"](repo, "/repo")[1] == "srv_local"
+        # The scanner must accept the existing ensure fence without retrying or launching.
+        return {"status": "enrolled"}
+
+    monkeypatch.setattr(lead_of, "ensure_repo_lead", ensure)
+    assert scanner.resolve_lead(ensure=True) is None
+    assert calls == ([] if authority == "enrolled-remote" else ["example"])
+
+
+def test_repo_owner_create_rechecks_and_defers_without_missing_alert(repo_scanner, monkeypatch):
+    scanner, discovery, record, lead_of = repo_scanner
+    record.update(Status="closed", Archived=True)
+    calls = []
+
+    def discover(*_a, **kw):
+        assert callable(kw["list_workspaces"])
+        calls.append("discover")
+        return discovery
+
+    def ensure(*_a, **kw):
+        assert callable(kw["list_workspaces"])
+        calls.append("ensure")
+        record.update(Status="idle", Archived=False)
+        return {"status": "opened", "lead": LEAD}
+
+    monkeypatch.setattr(lead_of, "resolve_repo_lead", discover)
+    monkeypatch.setattr(lead_of, "ensure_repo_lead", ensure)
+    monkeypatch.setattr(scanner, "report_missing_owner", lambda *_: pytest.fail("false missing-owner alert"))
+    assert scanner.scan() == 0
+    assert calls == ["discover", "ensure", "discover"]
+    assert scanner.lead == LEAD
+
+
+@pytest.mark.parametrize("kind", ["malformed", "bad-channel", "symlink", "intermediate"])
+def test_repo_selector_checks_watcher_registration_and_full_chain(repo_scanner, monkeypatch, tmp_path, kind):
+    scanner, _, _, _ = repo_scanner
+    scope = Scanner.repo_owner.__globals__
+    path = tmp_path / "watcher.json"
+    if kind == "intermediate":
+        path.write_text(json.dumps({"channel": "paseo", "target": CHILD, "server_id": "srv_local",
+                                    "paseo_home": str(tmp_path)}))
+        monkeypatch.setattr(scope["succ"], "chain", lambda *_a, **_kw: [LEAD, MIDDLE])
+        assert scanner.resolve_lead() is None
+        return
+    if kind == "malformed":
+        path.write_text("{bad")
+    elif kind == "bad-channel":
+        path.write_text(json.dumps({"channel": "invalid", "target": CHILD}))
+    else:
+        path.symlink_to(tmp_path / "absent")
+    with pytest.raises((ValueError, M["ScanError"])):
+        scanner.resolve_lead()
+
+
+@pytest.mark.parametrize("change", ["transfer", "outage"])
+def test_repo_owner_change_before_network_send_does_not_reserve_or_send(repo_scanner, monkeypatch, change):
+    scanner, discovery, _, _ = repo_scanner
+    error = {"Id": CHILD, "Status": "error", "Provider": "antigravity", "Archived": False,
+             "PendingPermissions": [], "ParentAgentId": LEAD, "UpdatedAt": "2026-12-29T11:00:00Z"}
+    monkeypatch.setattr(scanner, "_list_agents", lambda **_: [{"id": CHILD, "status": "error"}])
+    monkeypatch.setattr(scanner, "inspect", lambda _: error)
+    monkeypatch.setattr(scanner, "recent_error", lambda _: True)
+    monkeypatch.setattr(scanner, "delivered", lambda *_: False)
+
+    def cli(*args, **_kw):
+        if args[0] == "daemon":
+            return '{"serverId":"srv_local"}'
+        if args[0] == "logs":
+            return ERROR
+        pytest.fail(f"unexpected command: {args}")
+
+    def healthy(_):
+        if change == "transfer":
+            discovery["server_id"] = "srv_remote"
+        else:
+            discovery["source"] = "record-unconfirmed"
+        return True
+
+    monkeypatch.setattr(scanner, "cli", cli)
+    monkeypatch.setattr(scanner, "healthy", healthy)
+    if change == "outage":
+        with pytest.raises(M["ScanError"], match="cannot confirm"):
+            scanner.scan()
+    else:
+        assert scanner.scan() == 0
+    events = [json.loads(line) for line in (scanner.state / "events.jsonl").read_text().splitlines()]
+    assert not any(event["action"] == "reserved" for event in events)
+    if change == "transfer":
+        assert any(event["action"] == "changed" for event in events)
+
+
+def test_repo_selector_keeps_verified_closed_enrolled_owner(repo_scanner, monkeypatch):
+    scanner, _, record, lead_of = repo_scanner
+    scope = Scanner.repo_owner.__globals__
+    record["Status"] = "closed"
+    monkeypatch.setattr(scope["coord"], "message_owner_address",
+                        lambda *_a, **_kw: {"agent": LEAD, "server": "srv_local"})
+    monkeypatch.setattr(lead_of, "ensure_repo_lead", lambda *_a, **_kw: pytest.fail("replace closed owner"))
+    monkeypatch.setattr(scanner, "report_missing_owner", lambda *_: pytest.fail("alert on closed owner"))
+
+    assert scanner.scan() == 0
+    assert scanner.lead == LEAD
+
+
+def test_repo_owner_defers_when_alert_budget_is_exhausted(repo_scanner, monkeypatch, capsys):
+    scanner, _, _, _ = repo_scanner
+    scope = Scanner.repo_owner.__globals__
+
+    def declined_owner(*, ensure=False):
+        assert ensure
+        scanner.deadline = 0
+        return None
+
+    monkeypatch.setattr(scanner, "resolve_lead", declined_owner)
+    monkeypatch.setattr(scope["subprocess"], "run", lambda *_a, **_kw: pytest.fail("alert exceeded deadline"))
+    assert scanner.scan() == 0
+    assert "resume deferred" in capsys.readouterr().err
+    assert not (scanner.state / "events.jsonl").read_text()

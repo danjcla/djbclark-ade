@@ -19,6 +19,11 @@ MAX_EMAIL = "active-max@example.test"
 
 @pytest.fixture
 def account(monkeypatch):
+    # claude-mit is retired since 2026-12-31 (the MIT account is gone); these tests still cover the named-account
+    # binding mechanism, so they run it un-retired.
+    live = replace(ra.BY_NAME[MIT], retired=False)
+    monkeypatch.setattr(ra, "SERVICES", [live if s.name == MIT else s for s in ra.SERVICES])
+    monkeypatch.setattr(ra, "BY_NAME", {**ra.BY_NAME, MIT: live})
     acct = ra._configured_claude_accounts()[MIT]
     providers = {MIT: ade_claude_account.provider_entry(acct)}
     monkeypatch.setattr(ra, "active_claude_account", lambda: MAX_EMAIL)
@@ -118,8 +123,8 @@ def test_unknown_active_login_does_not_let_named_quota_fund_default(monkeypatch,
 
 
 @pytest.mark.parametrize(("kind", "model"), [
-    ("code", "claude-sonnet-5-5"),
-    ("judgment", "claude-opus-5-5"),
+    ("code", "claude-sonnet-5-6"),
+    ("judgment", "claude-opus-5-6"),
     ("bulk", "claude-haiku-5-5"),
 ])
 def test_explicit_mit_selects_verified_exact_model(quota, kind, model):

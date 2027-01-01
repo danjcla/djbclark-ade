@@ -6,6 +6,74 @@ reachable through which pool on this machine, which budget each spends, and rout
 effort × context window. The method is the `model-routing` skill (`skills/model-routing/SKILL.md`); this page is the
 record of what feeds it and why. Percentages drift constantly: re-probe, never trust a page for balances.
 
+**2026-12-31 model-routing research and operator decisions (approved 2:46 and 3:18 PM ET; effort rules replaced at
+3:33 PM ET; relayed by Chess).** Sources are the research notes gathered that day (Artificial Analysis, LMArena,
+ToneBench, vendor effort docs, Antigravity quota docs).
+
+1. **Two pools per kind.** Every kind must have at least 2 pools on separate quotas, so one pool going down never stops
+   work. Antigravity Neon and Carbon count as one pool (shared `google:gemini`). Retired pools and switched-off pools do
+   not count. `bin/route_agent.py policy` prints the table below and warns on stderr when a kind has fewer than 2.
+2. **`writing` kind** (default rewrites and site copy): `claude` r1 (`claude-sonnet-* --effort medium`), `codex` r2
+   (`gpt-*-sol --effort medium`); `low` for short routine copy. **`writing-important` kind** (whole-site rewrites,
+   published copy): `claude` r1 (`claude-opus-* --effort high`, default context), `codex` r2 (`gpt-*-astra --effort medium`).
+   The config schema has one model per kind per service, so the important profile is a second kind. Not Gemini, which scores poorly on voice matching (ToneBench, 2026-12-26). Pi Anthropic
+   API credits (`anthropic`) are a conditional third option only once their balance is readable; aiuse reported on
+   2026-12-31 that the Claude Platform usage did not include a recognizable subscription API credit grant.
+3. **`github` and `realtime-web`** route again: `claude` r1 (`claude-sonnet-* --effort medium`), `codex` r2
+   (`gpt-*-sol --effort medium`), `antigravity-neon` r3. Grok stays in `never_route`.
+4. **mechanical** gains `antigravity-claude-gpt` r14 (`claude-sonnet-*-low`) on Antigravity's separate Claude & GPT quota,
+   beside `codex` Luna low r12. `agy models` (agy 1.6.7, read 2026-12-31) lists `claude-opus-5-5-low`,
+   `claude-opus-5-5-medium`, `claude-opus-5-5-high`, `claude-sonnet-5-5-low`, `claude-sonnet-5-5-medium` and
+   `claude-sonnet-5-5-high`; no GPT model is listed (GPT-OSS 120B was removed 2026-11-30). The pool drained within minutes
+   on 2026-11-12, so it has `reserve_floor = 40` and fails closed when unmeasured. aiuse `--available` reports this pool as
+   `google:default` (`pool_family` `default`), and the snapshot file leaves its "Claude 5-hour"/"Claude weekly" windows
+   unlabelled; the router maps `default`, `claude_gpt` and the unlabelled windows to this service.
+5. **Retired and off:** `claude-mit` is retired (the MIT account is gone). `zai` is off (no plan; aiuse
+   `disabled_services`), so its bulk, mechanical and research ranks are not counted.
+6. **Versions:** Opus 5.6 and Sonnet 5.6 (released 2026-12-21); Haiku stays 5.5. `[routing.model_fallbacks.pi]` now falls
+   back to `anthropic/claude-opus-5-6` and `anthropic/claude-sonnet-5-6`. Codex catalog: `gpt-6.3-astra`, `gpt-6.2-sol`,
+   `gpt-6-luna`.
+7. **Effort:** never `max` unless we are really sure it is needed, and `xhigh` only with measured evidence of a gain. No
+   suggested model line uses `xhigh` or `max`. Evidence: in ToneBench (2026-12-26; `/workspace/model-routing-research/f2_tone.py`,
+   output `f2_tone_out.txt`), Opus 5.6 `high` scores Elo 2244.6 [2200.0-2283.1] and `xhigh` 2292.3 [2247.0-2341.6]: the
+   confidence intervals overlap, and `xhigh` costs 2.08x as much (0.539 vs 0.260 USD per task). Opus 5.6 `max` scores Elo
+   2203.0, below `xhigh`, at 5.870 USD per task. Vendor docs: <https://platform.claude.com/docs/en/build-with-claude/effort>,
+   <https://developers.openai.com/api/docs/guides/reasoning>.
+8. **Other kinds** keep their pools apart from versions; efforts follow the 3:33 PM rules: judgment Opus 5.6 medium,
+   then Neon medium and Sol medium; code Sonnet 5.6 high where verification matters (medium for a clear brief), backup Sol medium, Neon
+   third; research Opus 5.6 medium, then Neon medium and Sol medium; bulk Luna low, backup Haiku 5.5 low; ui-automation
+   Sonnet 5.6 medium, backup Neon medium. judgment, research and ui-automation go to high only for hard decisions, deep or
+   conflicting research, or after a failed attempt. Frontier stays high.
+9. **`api-only`** still has one pool, `anthropic`, the Claude Max monthly API credit grant, and the check keeps flagging it.
+   This kind is for work that needs the Claude API directly and cannot run through a TUI or ACP (operator 2026-10-19), so the
+   `claude`, `codex` and Antigravity subscription pools do not fit. No other accepted API pool exists: the Pi OpenAI API pool was
+   retired on 2026-11-06 and remains pay-as-you-go and unaccepted (aiuse reported it exhausted on 2026-12-31), Venice and rfab
+   need explicit operator approval, and OpenRouter and the other disabled APIs are switched off. Adding a second pool needs an
+   operator decision to accept another API pool.
+
+Pool count from `bin/route_agent.py policy --md` on this change:
+
+**Pools per kind**
+
+Separate quota pools per kind (operator 2026-12-31: every kind needs at least 2). Antigravity Neon and Carbon are one pool; retired, switched-off, `never_route` and operator-gated services are not counted. `api-only` is the Claude API credit grant by definition.
+
+| kind | pools | separate quota pools (services) | status |
+|---|---|---|---|
+| judgment | 4 | antigravity:gemini (antigravity-neon, antigravity-carbon); claude; codex:default (codex); omp:claude (anthropic) | ok |
+| frontier | 3 | antigravity:gemini (antigravity-neon, antigravity-carbon); claude; codex:default (codex) | ok |
+| code | 4 | antigravity:gemini (antigravity-neon); claude; codex:default (codex); omp:claude (anthropic) | ok |
+| bulk | 3 | claude; codex:default (codex); omp:claude (anthropic) | ok |
+| research | 3 | antigravity:gemini (antigravity-neon, antigravity-carbon); claude; codex:default (codex) | ok |
+| mechanical | 3 | antigravity:claude_gpt (antigravity-claude-gpt); claude; codex:default (codex) | ok |
+| github | 3 | antigravity:gemini (antigravity-neon); claude; codex:default (codex) | ok |
+| realtime-web | 3 | antigravity:gemini (antigravity-neon); claude; codex:default (codex) | ok |
+| api-only | 1 | omp:claude (anthropic) | FEWER THAN 2 |
+| ui-automation | 3 | antigravity:gemini (antigravity-neon); claude; codex:default (codex) | ok |
+| writing | 2 | claude; codex:default (codex) | ok |
+| writing-important | 2 | claude; codex:default (codex) | ok |
+
+## Gates and caps
+
 **2026-12-06 operator ruling, Mythos replaces Fable on every verified Claude account:** the router's `claude` service (the
 default `djbclark@gmail.com` login, which has Mythos access) takes `frontier` slices on **Mythos 5.2** (`claude-mythos-5-2`)
 instead of Fable 5.2: same model, no safeguard interventions, same price. `[model_tiers.vendor.claude].roles.frontier`, the
@@ -16,7 +84,7 @@ elsewhere.** Trade-off the operator accepted: Mythos use requires 30-day data re
 Verification customers who already had it). Open pick, reversible: Mythos is assumed to bill the same `fable` sublimit
 (`pools.frontier`) and the `fable-wait` list; change `pool_family`/`label_has` once aiuse shows a Mythos window of its own.
 
-**2026-12-10 MIT Claude profile:** `claude-mit` routes to the separate MIT Pro subscription in
+**2026-12-10 MIT Claude profile (retired 2026-12-31: the MIT account is gone, `retired = true`):** `claude-mit` routed to the separate MIT Pro subscription in
 [`config/claude-accounts.toml`](../config/claude-accounts.toml), with a 20% quota floor. An authenticated probe
 served Opus, Sonnet, and Haiku 5.5 from that profile. Mythos 5.2 was rejected. Fable 5.2 appeared in the
 catalog, and both its full model ID and its alias returned an out-of-usage-credits error on an authenticated turn.
@@ -102,7 +170,11 @@ A5. **Model families: the newest catalog version automatically** (operator 2026-
 
 The wildcard matches numeric version components separated by dots or hyphens. Versions compare numerically, so `6.10` follows `6.9` and `5-6` follows `5-5`. The match covers the whole ID, including any provider namespace. A dated ID, preview variant, different model line or `[1m]` suffix needs an explicit pattern. `?` matches one digit. A newer release needs no canary or eval gate. Catalog `thinkingOptionIds` validate the requested `--effort`, which dispatch translates to `--thinking`. Legacy patterns such as `gemini-*-neon-high` may match the base family when the catalog advertises the named effort. Frontier classification still recognizes the Astra family and the Mythos and Fable tokens.
 
-Optional `[routing.model_holds."gpt-*-sol"]` entries take precedence through the inclusive `until` date. If there is no catalog match, the router checks the last resolved ID in `~/.local/state/djbclark-ade/route-model-resolved.json` (`ROUTE_AGENT_MODEL_STATE`). When the catalog is unreadable and no saved ID exists, configured `[routing.model_fallbacks.<provider>]` entries preserve the previous launch choice. The default Claude provider uses the native aliases for Opus, Sonnet and Haiku in that case. An unresolved pattern still gets a dispatch warning. `models` reports the resolution source and `services --check-models` reports unreadable catalogs separately from actual missing IDs.
+Optional `[routing.model_holds."gpt-*-sol"]` entries take precedence through the inclusive `until` date. If there is no catalog match, the router checks the last resolved ID in `~/.local/state/djbclark-ade/route-model-resolved.json` (`ROUTE_AGENT_MODEL_STATE`). When the catalog is unreadable and no saved ID exists, configured `[routing.model_fallbacks.<provider>]` entries preserve the previous launch choice. The default Claude provider uses the native aliases for Opus, Sonnet and Haiku in that case.
+
+As of 2026-12-31, if the native Claude picker or saved result trails the configured Opus or Sonnet tier, ADE passes the corresponding [Claude Code alias](https://code.claude.com/docs/en/model-config). Fork 13 and 15 can omit releases the CLI supports. The alias delegates selection to the installed CLI and account, so the launch argument alone cannot prove the executed version. Check the resulting session. Numeric catalog releases at or above the tier continue to advance automatically. Explicit IDs and active holds take precedence. Pi and Claude MIT use their own catalogs.
+
+An unresolved pattern still gets a dispatch warning. `models` reports the resolution source and `services --check-models` reports unreadable catalogs separately from actual missing IDs.
 
 Literal IDs remain valid. The `[lead]` alias settings are Claude Code launch inputs, and `[lead_launch]` passes a concrete Hermes ID. The named Claude account still needs its own registered Paseo profile. Its catalog and saved resolutions stay separate from the default account.
 
@@ -123,7 +195,7 @@ routes are in `[routing].never_route`.
 | Pool (router service) | Paseo provider | Billing | Notes |
 |---|---|---|---|
 | B1. `claude` | claude | subscription (5-hour and weekly windows; Fable a <=50% sublimit of the weekly) | the lead's own pool; Opus judgment, Sonnet code, Fable frontier (Fable short: wait for the window, never Opus; 2026-11-13, `bin/fable-wait`) |
-| B2. `anthropic` (replaces retired `omp`, 2026-12-19) | `pi` (`pi/anthropic/claude-*`) | the Claude Max plan's monthly API credits (`aiuse` `omp`/`claude`, `anthropic:claude_api`, expiring grant) | `api-only` first (r1, Sonnet 5.5 high), then judgment (r2, Opus 5.5 high), code (r13, Sonnet 5.5 high), bulk (r35, Haiku 5.5 low); no frontier row; `pool = ["omp", "claude"]` isolates it from familyless `paseo usage` `omp:opencode-go.*` reports; `measured_only = true`, `ready_probe = "pi"`, globally accepted in `config/pi-pool-acceptance.toml` |
+| B2. `anthropic` (replaces retired `omp`, 2026-12-19) | `pi` (`pi/anthropic/claude-*`) | the Claude Max plan's monthly API credits (`aiuse` `omp`/`claude`, `anthropic:claude_api`, expiring grant) | `api-only` first (r1, latest Sonnet high), then judgment (r2, latest Opus high), code (r13, latest Sonnet high), bulk (r35, Haiku 5.5 low); no frontier row; `pool = ["omp", "claude"]` isolates it from familyless `paseo usage` `omp:opencode-go.*` reports; `measured_only = true`, `ready_probe = "pi"`, globally accepted in `config/pi-pool-acceptance.toml` |
 | B3. `codex` | codex | subscription: ChatGPT/Codex monthly plan windows (aiuse `openai:codex`, pool family `default`), isolated from the separate `openai_api` prepaid credits (operator ruling + live proof 2026-11-28: `gpt-6.2-astra` runs on the monthly plan while API credits are $0; supersedes the 2026-11-17 split) | the newest `gpt-*-astra` for frontier only; the newest `gpt-*-sol` (family, A5; gpt-6.2-sol today) for judgment, code (rank 13), research and `ui-automation` (rank 4), and `gpt-*-luna` for bulk/mechanical, only while the subscription window is fresh and at least `plenty_min` |
 | B3a. `codex-subscription` (merged into B3, 2026-11-28) | codex | retired split row | merged back into B3 (`codex`, `pool = ["codex", "default"]`) once live verification confirmed `gpt-*-astra` and `gpt-*-sol` bill the monthly Codex subscription rather than OpenAI API prepaid credits |
 | B4b. Cursor ACP headless workspace trust (`--trust`, 2026-12-21) | `cursor` (`cursor-agent --trust acp`) | trust-boundary note | On headless Linux (`vps-hub`), `cursor-agent` `2026.12.15-99da7c2` rejects `session/new` with `-32600 Workspace Trust Required` for untrusted `cwd`s. Because Paseo spawns `cursor-agent` from `$HOME` (`/home/djbclark`), `agents.providers.cursor.command = ["cursor-agent", "--trust", "acp"]` (a root option before `acp`, not `acp --trust`) populates `trustedWorkspaceDirectories` with `$HOME`, whose descendant check trusts **all of `$HOME`** for every Cursor ACP session — including third-party clones and external forks under `~/src`. **What workspace trust gates in `2026.12.15-99da7c2`:** (1) ACP session admission (`workspace-trust.ts`); (2) project `.cursor/cli.json` config overrides (`FileBasedConfigProvider.loadProjectConfigsFor`, including `permissions.allow`/`deny`, `approvalMode`, and `sandbox`); (3) project hooks (`.cursor/hooks.json`, `.claude/settings.json`, `.claude/settings.local.json`, including command hooks); (4) project rules, skills, and subagent definitions (`cursorRulesService`, `mergedAgentSkillsService`, `subagentsService`), which run under Paseo's `options.auto_accept: true`; and (5) `.cursor/worktrees.json` `setup-worktree` scripts (gated on persisted trust or `-f`/`--yolo`). Project `.cursor/mcp.json` servers keep a separate per-server approval ledger (`mcp-approvals.json`, requiring `--approve-mcps` or explicit approval), though Paseo-passed `session/new.mcpServers` and user `~/.cursor/mcp.json` remain reachable in a trusted session. **Narrower options and recommendation (proposal only; live `vps-hub` keeps `--trust` until built):** `approval.tsx:C(dir)` excludes `$HOME` and shallow paths (`< 3` path segments) from persisted ancestor inheritance, whereas `/home/djbclark/src` (3 segments) does inherit — so trusting `~/src` still trusts third-party clones under `~/src` and still needs a `$HOME` marker for Paseo's global `fetchCatalog` probe (`cwd = homedir()`). **Recommended narrower path:** return to stock `["cursor-agent", "acp"]` without `--trust`, keep the non-inheriting `$HOME` `.workspace-trusted` marker solely for Paseo's global catalog probe, and stamp per-worktree `.workspace-trusted` markers only when creating worktrees/claims for owned repositories (`frdminc`/`djbclark`); until implemented, do not launch Cursor ACP agents inside untrusted third-party repos under `~/src` |
@@ -163,7 +235,7 @@ B10. Retired from the router: agy (the agy TUI; Google's plan is the antigravity
 Copilot provider replaces it, no router row), zai/zcode, alibaba/qwen, devin, crush, kiro, cline, goose, muse, aider,
 venicecode, pi (bare transport / OpenAI PAYG, 2026-11-06; curated `agent = "pi"` services route by their own service names),
 omp (retired binary, 2026-11-08; replaced by Pi `anthropic` on 2026-12-19), and the unified Grok pool and retired Cursor routes (section B). They are `never_route`, so an aiuse account or a Paseo
-provider row with their name never becomes an unprofiled service. `github` and `realtime-web` remain kinds with no pool,
+provider row with their name never becomes an unprofiled service. `github` and `realtime-web` had no pool until 2026-12-31 (see the dated note above); before that,
 while `api-only` routes to `anthropic` (the newest `anthropic/claude-sonnet-*` on Pi).
 
 **Frontier order is a cost ordering.** `codex` carries `frontier = 1` and `claude = 2`, so a frontier slice usually
@@ -173,9 +245,9 @@ family, and the Fable gate plus `[dispatch.repo_overrides.REPO].frontier_order` 
 scores worse than a fresh Claude one, so Fable can win. The config says both, because an unexplained inversion reads
 as a bug.
 
-**An unprofiled kind says so.** `bin/route_agent.py route --kind github` answers `no pool profiles github: declared
-kind, no live pool ranks it`, not "no pool has room": those kinds lost their only pools with copilot and the Grok CLI
-(2026-11-06/07). The diagnostic names the reason rather than claiming a pool was busy.
+**An unprofiled kind says so.** A kind that no live pool ranks gets `no pool profiles <kind>: declared
+kind, no live pool ranks it`, not "no pool has room". `github` and `realtime-web` answered that from the copilot and Grok CLI
+retirements (2026-11-06/07) until they were routed again on 2026-12-31. The diagnostic names the reason rather than claiming a pool was busy.
 
 ## C. The registry: `paseo provider ls --json` (2026-11-07)
 
@@ -185,8 +257,10 @@ row reads `loading`: the call is repeated twice, 3 s apart, and a row still load
 stderr. Names pass through `[routing].aliases` (Paseo's `opencode` provider is the `opencode-go` pool) and
 `never_route`. It replaced the deleted acp-run's agent table, the non-ACP headless list and Orca's roster.
 C2. `paseo provider models <provider> --json` gives the provider's model ids; `route_agent.py services --check-models`
-checks every suggested model against it (exit 1 when one is not listed, 2 when Paseo cannot list a provider). Not yet run
-against the Mac's daemon: run it there after the merge.
+checks the selected launch ID and requested effort. A missing ID, a held model not listed by a readable catalog,
+or an incompatible effort returns 1.
+An unreadable catalog or native Opus/Sonnet alias fallback returns 2 unless another check failed with 1.
+The picker cannot verify the alias's effective version or effort. An older ID's effort options do not apply.
 
 ## D. Quota: aiuse first, `paseo usage ls --json` second
 
@@ -281,8 +355,8 @@ G2. Baseline model-tier metadata (re-check with `bin/ade-model-tiers show`). For
 | role | claude (rank 1) | codex (rank 2) |
 | --- | --- | --- |
 | frontier | `claude-mythos-5-2` | `gpt-6-astra` |
-| judgment | `claude-opus-5-5` (`opus`) | `gpt-6.1-sol` |
-| everyday | `claude-sonnet-5-5` (`sonnet`) | `gpt-6.1-sol` |
+| judgment | `claude-opus-5-6` (`opus`) | `gpt-6.1-sol` |
+| everyday | `claude-sonnet-5-6` (`sonnet`) | `gpt-6.1-sol` |
 | bulk | `claude-haiku-5-5` (`haiku`) | `gpt-6-luna` |
 
 G3. Succession: `ade-model-tiers promote --vendor V --new ID --reason TEXT [--cascade N] [--dry-run]` shifts the ladder

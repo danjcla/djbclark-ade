@@ -32,7 +32,7 @@ Simulates what-if cache and compaction scenarios on local Claude Code transcript
      and subsequent reads carry preamble P rather than floor F (saving ~57.5k read tokens).
 
 Prices are API list-price dollars per model (PRICES, from platform.claude.com/docs/en/about-claude/pricing,
-2026-10-18; Fable 5.2 2026-11-13): Opus 5.5 $4/MTok base, Sonnet 5.5 $2/MTok base, Fable 5.2 $8/MTok base (5.1 $10); unknown models $1/MTok default;
+snapshot 2026-10-18, Fable 5.2 verified 2026-11-13, updated for 5.6 on 2026-12-31): Opus 5.5/5.6 $4/MTok base, Sonnet 5.5/5.6 $2/MTok base, Fable 5.2 $8/MTok base (5.1 $10); unknown models $1/MTok default;
 1h write 2.0x, 5m write 1.25x, output 5.0x.
 
 Exit codes:
@@ -57,6 +57,9 @@ sys.dont_write_bytecode = True
 # Model id prefix -> (base input $/MTok, cache-read multiplier)
 # Source: platform.claude.com/docs/en/about-claude/pricing (snapshot 2026-10-18, matching bin/claude-cost-mix)
 PRICES = {
+    # Anthropic standard input and cache reads, verified 2026-12-31.
+    "claude-opus-5-6": (4.0, 0.05),
+    "claude-sonnet-5-6": (2.0, 0.05),
     "claude-opus-5-5": (4.0, 0.05),
     "claude-sonnet-5-5": (2.0, 0.05),
     "claude-fable-5-2": (8.0, 0.025),  # pricing page, verified 2026-11-13

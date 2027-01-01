@@ -75,7 +75,7 @@ class Native:
         self.rename_ignored = False     # an `agent update` of the predecessor answers ok but changes nothing
         self.providers = None           # optional full `provider ls` list for cross-provider tests
         self.model_catalogs = {
-            'claude': ['sonnet', 'claude-opus-5-5', 'claude-sonnet-5-5'],
+            'claude': ['sonnet', 'claude-opus-5-6', 'claude-sonnet-5-6'],
             'antigravity': ['gemini-4-neon', 'gemini-4-carbon'],
             'codex': ['gpt-6-astra'],
             'pi': [
@@ -435,8 +435,8 @@ def _alias_record(setup, readback, model='sonnet'):
 
 
 def test_verify_successor_accepts_configured_alias_resolved_by_readback(setup):
-    service, record = _alias_record(setup, 'claude-sonnet-5-5')
-    assert service.verify_successor(record)['Model'] == 'claude-sonnet-5-5'
+    service, record = _alias_record(setup, 'claude-sonnet-5-6')
+    assert service.verify_successor(record)['Model'] == 'claude-sonnet-5-6'
 
 
 def test_verify_successor_exact_model_match_still_passes(setup):
@@ -445,19 +445,19 @@ def test_verify_successor_exact_model_match_still_passes(setup):
 
 
 def test_verify_successor_alias_to_different_concrete_fails(setup):
-    service, record = _alias_record(setup, 'claude-opus-5-5')
+    service, record = _alias_record(setup, 'claude-opus-5-6')
     with pytest.raises(ss.SessionError, match='readback mismatch'):
         service.verify_successor(record)
 
 
 def test_verify_successor_unknown_alias_fails(setup):
-    service, record = _alias_record(setup, 'claude-sonnet-5-5', model='nosuchalias')
+    service, record = _alias_record(setup, 'claude-sonnet-5-6', model='nosuchalias')
     with pytest.raises(ss.SessionError, match='readback mismatch'):
         service.verify_successor(record)
 
 
 def test_verify_successor_alias_for_another_provider_fails(setup):
-    service, record = _alias_record(setup, 'claude-sonnet-5-5')
+    service, record = _alias_record(setup, 'claude-sonnet-5-6')
     record['provider'] = 'codex'
     native = setup[1]
     native.rows[SUCC]['Provider'] = 'codex'
@@ -467,7 +467,7 @@ def test_verify_successor_alias_for_another_provider_fails(setup):
 
 def test_verify_successor_fails_closed_when_tiers_unreadable(setup, monkeypatch, tmp_path):
     monkeypatch.setenv('MODEL_TIERS_TOML', str(tmp_path / 'missing.toml'))
-    service, record = _alias_record(setup, 'claude-sonnet-5-5')
+    service, record = _alias_record(setup, 'claude-sonnet-5-6')
     with pytest.raises(ss.SessionError, match='readback mismatch'):
         service.verify_successor(record)
 
@@ -484,13 +484,13 @@ def _tiers_copy(tmp_path, extra=''):
 def test_verify_successor_duplicate_alias_same_vendor_fails_closed(setup, monkeypatch, tmp_path):
     dst = _tiers_copy(tmp_path, '\n[model_tiers.model.claude-sonnet-9-9]\nvendor = "claude"\nalias = "sonnet"\n')
     monkeypatch.setenv('MODEL_TIERS_TOML', str(dst))
-    service, record = _alias_record(setup, 'claude-sonnet-5-5')
+    service, record = _alias_record(setup, 'claude-sonnet-5-6')
     with pytest.raises(ss.SessionError, match='readback mismatch'):
         service.verify_successor(record)
 
 
 def test_verify_successor_alias_match_is_case_sensitive(setup):
-    service, record = _alias_record(setup, 'claude-sonnet-5-5', model='SONNET')
+    service, record = _alias_record(setup, 'claude-sonnet-5-6', model='SONNET')
     with pytest.raises(ss.SessionError, match='readback mismatch'):
         service.verify_successor(record)
 
@@ -499,7 +499,7 @@ def test_handoff_records_resolved_model_for_alias(setup):
     service, native, record, path = start(setup)
     assert record['model'] == native.rows[PRED]['Model']
     assert record['model'] == 'sonnet'
-    assert record['resolved_model'] == 'claude-sonnet-5-5'
+    assert record['resolved_model'] == 'claude-sonnet-5-6'
 
 
 def test_checkpoint_head_and_ack_identity_must_agree(setup):
@@ -4311,7 +4311,7 @@ def test_cross_provider_claude_to_antigravity_full_lifecycle(setup, tmp_path, ca
 @pytest.mark.parametrize(('pred_provider', 'pred_model', 'pred_mode', 'target', 'expected_mode', 'succ_modes'), [
     ('claude', 'claude-opus-5-5', 'bypassPermissions', 'codex/gpt-6-astra', 'full-access',
      [{'id': 'default'}, {'id': 'full-access'}]),
-    ('antigravity', 'gemini-4-neon', 'full-access', 'claude/claude-opus-5-5', 'bypassPermissions',
+    ('antigravity', 'gemini-4-neon', 'full-access', 'claude/claude-opus-5-6', 'bypassPermissions',
      [{'id': 'auto'}, {'id': 'plan'}, {'id': 'bypassPermissions'}]),
 ])
 def test_cross_provider_codex_and_antigravity_to_claude(setup, pred_provider, pred_model, pred_mode, target, expected_mode, succ_modes):
@@ -4335,11 +4335,26 @@ def test_cross_provider_codex_and_antigravity_to_claude(setup, pred_provider, pr
 
 def test_same_provider_model_override_uses_predecessor_modes_and_records_predecessor_model(setup):
     service, native, checkpoint = _cross_setup(setup)
-    record = service.handoff(checkpoint, quiesced=True, requested_provider='claude/claude-sonnet-5-5')
-    assert record['provider'] == 'claude' and record['model'] == 'claude-sonnet-5-5'
+    record = service.handoff(checkpoint, quiesced=True, requested_provider='claude/claude-sonnet-5-6')
+    assert record['provider'] == 'claude' and record['model'] == 'claude-sonnet-5-6'
     assert record['mode_plan']['mode_id'] == 'bypassPermissions'
     assert record['mode_plan']['evidence'] == 'source-and-catalog'
     assert record['predecessor_provider'] == 'claude' and record['predecessor_model'] == 'claude-opus-5-5'
+    assert 'cross_provider' not in record
+
+
+def test_handoff_accepts_native_claude_alias_when_picker_trails_tier(setup):
+    service, native, checkpoint = _cross_setup(setup)
+    native.model_catalogs['claude'] = ['claude-opus-5-5', 'claude-sonnet-5-5']
+    service.validate_target_model('claude', 'opus')
+    service.validate_target_model('claude', 'sonnet')
+    with pytest.raises(ss.SessionError, match='unknown model claude/nosuchalias'):
+        service.validate_target_model('claude', 'nosuchalias')
+    with pytest.raises(ss.SessionError, match='unknown model claude/claude-opus-9-9'):
+        service.validate_target_model('claude', 'claude-opus-9-9')
+    record = service.handoff(checkpoint, quiesced=True, requested_provider='claude/opus')
+    assert record['provider'] == 'claude' and record['model'] == 'opus'
+    assert record['resolved_model'] == 'claude-opus-5-6'
     assert 'cross_provider' not in record
 
 

@@ -17,6 +17,8 @@ AGY = {
     "antigravity": [
         {"id": "gemini-4-neon", "thinkingOptionIds": ["low", "medium", "high", "xhigh"]},
         {"id": "gemini-4-carbon", "thinkingOptionIds": ["low", "medium", "high"]},
+        # Antigravity's Claude & GPT quota models (agy 1.6.7, 2026-12-31); `antigravity-claude-gpt` routes claude-sonnet-*-low
+        *({"id": f"claude-{m}-5-5-{e}"} for m in ("opus", "sonnet") for e in ("low", "medium", "high")),
     ]
 }
 AGY_LEGACY = {"antigravity": ["gemini-4-neon-high", "gemini-4-carbon-high"]}
@@ -190,7 +192,7 @@ class TestRouteAgentResolution:
     def test_roster_families_resolve_to_the_newest_catalog_id(self, catalog):
         catalog({"codex": CODEX, **AGY})
         assert r.suggest_model(svc("codex"), "frontier", {}) == "gpt-6.2-astra --effort high"
-        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.2-sol --effort high"
+        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.2-sol --effort medium"
         assert r.suggest_model(svc("codex"), "code", {}) == "gpt-6.2-sol --effort medium"
         assert r.suggest_model(svc("codex"), "bulk", {}) == "gpt-6-luna --effort low"
         assert r.suggest_model(svc("antigravity-neon"), "frontier", {}) == "gemini-4-neon --effort high"
@@ -202,6 +204,35 @@ class TestRouteAgentResolution:
         catalog({"codex": ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.1-sol"]})
         assert r.suggest_model(svc("codex"), "frontier", {}).startswith("gpt-6.2-astra ")
 
+    def test_native_claude_stale_picker_and_future_versions(self, catalog):
+        catalog({"claude": ["claude-opus-5-5"]})
+        stale = r.resolve_family("claude", "claude-opus-*")
+        assert (stale.model, stale.newest) == ("opus", "claude-opus-5-5")
+        catalog({"claude": ["claude-opus-5-6", "claude-opus-5-10", "claude-opus-6-preview"]})
+        assert r.resolve_family("claude", "claude-opus-*").model == "claude-opus-5-10"
+
+    def test_native_claude_hold_wins_over_alias(self, catalog, monkeypatch):
+        catalog({"claude": ["claude-opus-5-5"]})
+        hold = mf.Hold("claude-opus-5-5", date(2999, 1, 1), "compatibility")
+        monkeypatch.setattr(r, "model_holds", lambda: {"claude-opus-*": hold})
+        assert r.resolve_family("claude", "claude-opus-*").source == "hold"
+
+    def test_native_claude_stale_saved_state_falls_back_to_alias(self, catalog, monkeypatch):
+        mf.record("claude", "claude-opus-*", "claude-opus-5-5")
+        catalog({"claude": None})
+        res = r.resolve_family("claude", "claude-opus-*")
+        assert (res.source, res.model) == ("fallback", "opus")
+        assert "predates" in res.note
+        assert "unreadable" in res.note
+        # Expired hold note is preserved when falling back to native Claude alias
+        expired = mf.Hold("claude-opus-5-4", date(2020, 1, 1), "old pin")
+        monkeypatch.setattr(r, "model_holds", lambda: {"claude-opus-*": expired})
+        catalog({"claude": ["claude-opus-5-5"]})
+        res_exp = r.resolve_family("claude", "claude-opus-*")
+        assert (res_exp.source, res_exp.model) == ("fallback", "opus")
+        assert "expired" in res_exp.note
+        assert "predates" in res_exp.note
+
     def test_literal_ids_pass_through(self, catalog):
         catalog({"codex": CODEX})
         assert r.resolve_spec("claude", "opus --effort high") == ("opus --effort high", None)
@@ -209,7 +240,7 @@ class TestRouteAgentResolution:
     def test_claude_and_pi_each_use_their_own_catalog(self, catalog):
         catalog({"claude": ["claude-sonnet-5-5"], "claude-mit": ["claude-sonnet-5"],
                  "pi": ["anthropic/claude-sonnet-5-6", "zai/glm-5.4", "zai/glm-5.3-flash"]})
-        assert r.suggest_model(svc("claude"), "code", {}) == "claude-sonnet-5-5 --effort high"
+        assert r.suggest_model(svc("claude"), "code", {}) == "sonnet --effort high"
         assert r.suggest_model(svc("claude-mit"), "code", {}) == "claude-sonnet-5 --effort high"
         assert r.suggest_model(svc("anthropic"), "code", {}) == "anthropic/claude-sonnet-5-6 --effort high"
         assert r.suggest_model(svc("zai"), "bulk", {}) == "zai/glm-5.3-flash --effort high"
@@ -221,7 +252,7 @@ class TestRouteAgentResolution:
         saved = r.resolve_family("claude-mit", "claude-opus-*")
         assert (saved.source, saved.model) == ("state", "claude-opus-5-5")
         fallback = r.resolve_family("claude-mit", "claude-sonnet-*")
-        assert (fallback.source, fallback.model) == ("fallback", "claude-sonnet-5-5")
+        assert (fallback.source, fallback.model) == ("fallback", "claude-sonnet-5-6")
         assert mf.last_id("claude-mit", "claude-sonnet-*") is None
         catalog({"claude-mit": []})
         assert r.resolve_family("claude-mit", "claude-sonnet-*").source == "unresolved"
@@ -257,11 +288,11 @@ class TestRouteAgentResolution:
         routing = dict(r.POLICY["routing"])
         monkeypatch.setitem(r.POLICY, "routing", routing)
         routing["model_holds"] = {"gpt-*-sol": {"model": "gpt-6.1-sol", "until": "2999-01-01", "reason": "test"}}
-        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.1-sol --effort high"
+        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.1-sol --effort medium"
         assert "held at gpt-6.1-sol" in r.model_note(svc("codex"), "judgment")
         r.MODEL_RESOLUTIONS.clear()
         routing["model_holds"] = {"gpt-*-sol": {"model": "gpt-6.1-sol", "until": "2000-01-01", "reason": "test"}}
-        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.2-sol --effort high"
+        assert r.suggest_model(svc("codex"), "judgment", {}) == "gpt-6.2-sol --effort medium"
         assert "expired 2000-01-01" in r.model_note(svc("codex"), "judgment")
 
     def test_models_command_reports_a_changed_family(self, catalog, capsys):
@@ -373,8 +404,10 @@ class TestLowRepairs:
                       "gemini-4-carbon --effort high"):
             assert r.map_agent_to_provider("antigravity", model) == ("antigravity", "gemini"), model
         for unrouted in ("gemini-4-argon-high", "gemini-4-hydrogen-high", "gemini-5-flash-high",
-                         "gemini-pro-orchestrator-neon", "gemini-4-neon-high-preview", "claude-opus-5-5"):
+                         "gemini-pro-orchestrator-neon", "gemini-4-neon-high-preview"):
             assert r.map_agent_to_provider("antigravity", unrouted) is None, unrouted
+        # Claude models on Antigravity draw the separate Claude & GPT quota (routed for mechanical since 2026-12-31)
+        assert r.map_agent_to_provider("antigravity", "claude-opus-5-5") == ("antigravity", "claude_gpt")
 
     def test_unresolved_family_warns_on_a_placement_less_route_too(self, catalog):
         catalog({})

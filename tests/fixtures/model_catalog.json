@@ -9,19 +9,56 @@
   "antigravity": [
     {
       "id": "gemini-4-neon",
-      "thinkingOptionIds": ["low", "medium", "high", "xhigh"]
+      "thinkingOptionIds": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
     },
     {
       "id": "gemini-4-carbon",
-      "thinkingOptionIds": ["low", "medium", "high"]
+      "thinkingOptionIds": [
+        "low",
+        "medium",
+        "high"
+      ]
     },
     {
       "id": "gemini-3.8-flash",
-      "thinkingOptionIds": ["low", "medium", "high", "xhigh"]
+      "thinkingOptionIds": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
     },
     {
       "id": "gemini-pro-orchestrator-neon",
-      "thinkingOptionIds": ["low", "medium", "high", "xhigh"]
+      "thinkingOptionIds": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    },
+    {
+      "id": "claude-opus-5-5-low"
+    },
+    {
+      "id": "claude-opus-5-5-medium"
+    },
+    {
+      "id": "claude-opus-5-5-high"
+    },
+    {
+      "id": "claude-sonnet-5-5-low"
+    },
+    {
+      "id": "claude-sonnet-5-5-medium"
+    },
+    {
+      "id": "claude-sonnet-5-5-high"
     }
   ],
   "cursor": [

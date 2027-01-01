@@ -58,8 +58,8 @@ DEFAULTS: dict[str, Any] = {
             ),
             "roles": {
                 "frontier": "claude-mythos-5-2",
-                "judgment": "claude-opus-5-5",
-                "everyday": "claude-sonnet-5-5",
+                "judgment": "claude-opus-5-6",
+                "everyday": "claude-sonnet-5-6",
                 "bulk": "claude-haiku-5-5",
             },
             "spell": {
@@ -103,16 +103,16 @@ DEFAULTS: dict[str, Any] = {
             "alias": "fable",
             "display": "Fable 5.2",
         },
-        "claude-opus-5-5": {
+        "claude-opus-5-6": {
             "vendor": "claude",
             "alias": "opus",
-            "display": "Opus 5.5",
+            "display": "Opus 5.6",
         },
-        "claude-sonnet-5-5": {
+        "claude-sonnet-5-6": {
             "vendor": "claude",
             "alias": "sonnet",
-            "display": "Sonnet 5.5",
-            "spellings": {"copilot": "claude-sonnet-5.5"},
+            "display": "Sonnet 5.6",
+            "spellings": {"copilot": "claude-sonnet-5.6"},
         },
         "claude-haiku-5-5": {
             "vendor": "claude",
@@ -124,6 +124,8 @@ DEFAULTS: dict[str, Any] = {
         "gpt-6-luna": {"vendor": "codex", "display": "GPT-6 Luna"},
     },
     "former": {
+        "claude-sonnet-5-5": {"vendor": "claude", "last_role": "everyday", "until": "2026-12-31"},
+        "claude-opus-5-5": {"vendor": "claude", "last_role": "judgment", "until": "2026-12-31"},
         "claude-fable-5-2": {"vendor": "claude", "last_role": "frontier", "until": "2026-12-06"},
         # Fable 5.1 held `frontier` until Fable 5.2 replaced it (operator 2026-11-13); classify() still knows the id.
         "claude-fable-5-1": {"vendor": "claude", "last_role": "frontier", "until": "2026-11-13"},
