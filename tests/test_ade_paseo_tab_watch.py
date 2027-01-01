@@ -1398,6 +1398,7 @@ def test_numeric_delivery_class_thresholds_while_running(tmp_path, capsys):
             {"id": "a-c3", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
             {"id": "a-omit", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
             {"id": "a-wait600", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+            {"id": "a-wait600-camel", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
         ]
 
         def it(mid, *, server_id=None, **extra):
@@ -1414,6 +1415,7 @@ def test_numeric_delivery_class_thresholds_while_running(tmp_path, capsys):
             "a-c3": {"readiness": run_ready, "items": [it("m-c3", deliveryClass=3)]},
             "a-omit": {"readiness": run_ready, "items": [it("m-omit")]},
             "a-wait600": {"readiness": run_ready, "items": [it("m-wait600", deliveryClass=3, max_queue_wait_s=600)]},
+            "a-wait600-camel": {"readiness": run_ready, "items": [it("m-wait600-camel", deliveryClass=3, maxQueueWait=600)]},
         }
         ws_local = FakeWs(agents, queues=queues)
         ws_mac = FakeWs([], fresh_map={"ok-peer": {"id": "ok-peer", "status": "idle", "labels": {}}})
@@ -1797,3 +1799,207 @@ def test_hermes_names_multiple_findings_and_only_stamps_named_batch():
     W.notify_findings(fleet, [], h_due, state, hermes_ping="hp", run=fake_run, now=lambda: 1100.0)
     assert len(hp_calls) == 1 and "kind_6" in hp_calls[0][1] and "kind_7" in hp_calls[0][1]
     assert sorted(state["notified"].keys()) == [f"vps-hub|k{i}" for i in range(8)]
+
+
+def test_dead_socket_mid_scan_emits_single_host_unreachable_no_cascade(tmp_path, capsys):
+    class DroppingWs(FakeWs):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.dead = False
+            self.closed_calls = 0
+
+        def close(self):
+            self.closed_calls += 1
+
+        def connect(self):
+            if self.dead:
+                raise ConnectionResetError("daemon gone")
+
+        def fetch_agent_timeline(self, agent_id, **kwargs):
+            if agent_id == "t2":
+                self.probed_timelines.append(agent_id)
+                self.dead = True
+                raise ConnectionResetError("peer reset")
+            return super().fetch_agent_timeline(agent_id, **kwargs)
+
+    ws = DroppingWs(
+        [
+            {"id": "t1", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "t2", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "t3", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "t4", "status": "error", "cwd": "/home/djbclark/src/paseo"},
+        ]
+    )
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    state_file = tmp_path / "state.json"
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(state_file)],
+        fleet_factory=lambda: fleet,
+        now=lambda: 1000.0,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    unreach = [f for f in out["findings"] if f["kind"] == "host_unreachable"]
+    assert len(unreach) == 1
+    assert [f for f in out["findings"] if f["kind"] == "tab_timeline_unresponsive"] == []
+    assert ws.probed_timelines == ["t1", "t2"]
+    assert ws.closed_calls == 1
+    assert out["unreachable_servers"] == ["srv_hub"]
+    t4_f = next(f for f in out["findings"] if f["agent_id"] == "t4")
+    assert t4_f["remediation"] == "skipped-host-unreachable"
+    saved = json.loads(state_file.read_text())
+    assert saved["remediated"] == {}
+
+
+def test_aged_item_behind_silent_prefix_closer_emits_blocked_finding(tmp_path, capsys):
+    now_ts = 1798754400.0  # 2026-12-31T22:00:00Z
+    old_ts = "2026-12-31T21:56:40Z"  # 200s old (>= 180s, < 600s)
+    run_ready = {
+        "isRunning": True,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+    agents = [
+        {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-bad-ts", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-custom", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-wait", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+    ]
+
+    def peer(mid, seq=2, enq=old_ts, **extra):
+        return {
+            "id": mid,
+            "seq": seq,
+            "enqueuedAt": enq,
+            "sender": {"kind": "agent_message", "agentId": "ok-peer"},
+            "held": False,
+            "state": "queued",
+            **extra,
+        }
+
+    queues = {
+        "a-bad-ts": {
+            "readiness": run_ready,
+            "items": [peer("p-bad", seq=1, enq=""), peer("m-after-bad", seq=2)],
+        },
+        "a-custom": {
+            "readiness": run_ready,
+            "items": [
+                {"id": "p-cust", "seq": 1, "enqueuedAt": old_ts, "sender": {"kind": "custom"}, "held": False, "state": "queued"},
+                peer("m-after-cust", seq=2),
+            ],
+        },
+        "a-wait": {
+            "readiness": run_ready,
+            "items": [peer("p-wait", seq=1, maxQueueWaitMs=600000), peer("m-after-wait", seq=2)],
+        },
+    }
+    ws = FakeWs(agents, queues=queues)
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        now=lambda: now_ts,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert ws.promotions == []
+    blockers = {
+        (f["agent_id"], f["extra"]["message_id"]): f["extra"]["blocker"]
+        for f in out["findings"]
+        if f["kind"] == "queue_cross_agent_blocked"
+    }
+    assert blockers == {
+        ("a-bad-ts", "m-after-bad"): "preceding_invalid_enqueued_at",
+        ("a-custom", "m-after-cust"): "preceding_sender:custom",
+        ("a-wait", "m-after-wait"): "preceding_not_yet_aged",
+    }
+
+
+def test_remediate_budget_exceeded_stops_remaining_unstick_and_reprobes(tmp_path, capsys):
+    clock = [0.0]
+    unstick = tmp_path / "ade-unstick-ask"
+    unstick.write_text("#!/bin/sh\nexit 0\n")
+    unstick.chmod(0o755)
+    ws = FakeWs(
+        [
+            {"id": "agy-1", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "agy-2", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "err-1", "status": "error", "cwd": "/home/djbclark/src/paseo"},
+        ]
+    )
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    unstick_seen: list[str] = []
+
+    def fake_run(argv, _timeout):
+        if argv[0] == str(unstick):
+            unstick_seen.append(argv[3])
+            clock[0] += 10.0
+            return 0, '{"results": [], "errors": []}', ""
+        return 0, "", ""
+
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--max-remediate-s", "5", "--unstick-bin", str(unstick), "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        run=fake_run,
+        now=lambda: 1000.0,
+        monotonic=lambda: clock[0],
+        sleep=lambda _s: None,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert unstick_seen == ["agy-1"]
+    assert any(f["kind"] == "remediate_budget_exceeded" for f in out["findings"])
+    err_f = next(f for f in out["findings"] if f["agent_id"] == "err-1")
+    assert err_f["remediation"] == "skipped-remediate-budget"
+
+
+def test_promote_aligns_and_restores_ws_and_routed_socket_timeout():
+    class Sock:
+        def __init__(self, timeout):
+            self.timeout = timeout
+
+    class ParentWs:
+        def __init__(self, timeout):
+            self.timeout = timeout
+            self._ws = Sock(timeout)
+
+    class Route:
+        def __init__(self, parent):
+            self.parent = parent
+
+    class TimeoutWs:
+        def __init__(self, timeout, *, routed=False, fail=False):
+            self.timeout = timeout
+            self._parent = ParentWs(timeout) if routed else None
+            self._ws = Route(self._parent) if routed else Sock(timeout)
+            self._fail = fail
+            self.observed: list[tuple[float, ...]] = []
+
+        def rpc(self, _msg, expected_type=None, timeout=None):
+            if self._parent is not None:
+                self.observed.append((timeout, self.timeout, self._parent.timeout, self._parent._ws.timeout))
+            else:
+                self.observed.append((timeout, self.timeout, self._ws.timeout))
+            if self._fail:
+                raise DaemonError("boom")
+            return {"type": expected_type, "promoted": True, "dispatchedIds": ["m1"]}, None
+
+    local_ws = TimeoutWs(10.0)
+    res = W.promote_agent_queue_item(local_ws, "a1", "m1", timeout=10.0)
+    assert res["promoted"] is True
+    assert local_ws.observed == [(20.0, 20.0, 20.0)]
+    assert local_ws.timeout == 10.0 and local_ws._ws.timeout == 10.0
+
+    routed_fail = TimeoutWs(10.0, routed=True, fail=True)
+    try:
+        W.promote_agent_queue_item(routed_fail, "a1", "m1", timeout=10.0)
+        raise AssertionError("expected DaemonError")
+    except DaemonError:
+        pass
+    assert routed_fail.observed == [(20.0, 20.0, 20.0, 20.0)]
+    assert routed_fail.timeout == 10.0
+    assert routed_fail._parent.timeout == 10.0
+    assert routed_fail._parent._ws.timeout == 10.0

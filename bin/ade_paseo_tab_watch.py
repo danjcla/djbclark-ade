@@ -23,6 +23,7 @@ never remediates self or agents with pendingPermissions.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
@@ -72,6 +73,7 @@ DEFAULT_REPROBE_BACKOFF_S = 2.0
 DEFAULT_CLI_TIMEOUT_S = 20.0
 DEFAULT_UNSTICK_TIMEOUT_S = 90.0
 DEFAULT_MAX_RUNTIME_S = 90.0
+DEFAULT_MAX_REMEDIATE_S = 90.0
 STATE_TTL_S = 30.0 * 86400.0
 STATE_DEFAULT = Path("~/.local/state/djbclark-ade/paseo-tab-watch/state.json")
 ORIGIN = "ade:paseo-tab-watch"
@@ -387,6 +389,113 @@ def sync_agent_queue(ws: Any, agent_id: str, *, timeout: float = DEFAULT_RPC_TIM
     }
 
 
+@contextmanager
+def _temporary_ws_timeout(ws: Any, effective_timeout: float):
+    """Temporarily raise WsClient / _StdlibWebSocket / routed parent timeouts to match `effective_timeout`."""
+    saved: list[tuple[Any, float]] = []
+    seen: set[int] = set()
+    queue: list[Any] = [ws]
+    while queue:
+        obj = queue.pop(0)
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        cur = getattr(obj, "timeout", None)
+        if isinstance(cur, (int, float)) and not isinstance(cur, bool) and cur < effective_timeout:
+            try:
+                obj.timeout = effective_timeout
+                saved.append((obj, cur))
+            except (AttributeError, TypeError):
+                pass
+        inner = getattr(obj, "_ws", None)
+        if inner is not None:
+            queue.append(inner)
+        parent = getattr(obj, "parent", None)
+        if parent is not None:
+            queue.append(parent)
+    try:
+        yield
+    finally:
+        for obj, orig in reversed(saved):
+            try:
+                obj.timeout = orig
+            except (AttributeError, TypeError):
+                pass
+
+
+_SOCKET_DROP_TOKENS = (
+    "closed",
+    "broken pipe",
+    "connection reset",
+    "eof",
+    "disconnected",
+    "socket",
+    "not connected",
+    "connection refused",
+    "transport",
+)
+
+
+def _is_socket_dropped_error(exc: BaseException) -> bool:
+    if isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, DaemonError):
+        low = str(exc).lower()
+        return any(tok in low for tok in _SOCKET_DROP_TOKENS)
+    return False
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, DaemonError):
+        low = str(exc).lower()
+        return "timeout" in low or "timed out" in low
+    return False
+
+
+def _try_reopen_ws(ws: Any) -> Optional[bool]:
+    """Close and reconnect a real WsClient; return None when ws lacks close/connect hooks."""
+    close_fn = getattr(ws, "close", None)
+    connect_fn = getattr(ws, "connect", None)
+    if not callable(close_fn) or not callable(connect_fn):
+        return None
+    try:
+        close_fn()
+    except Exception:  # noqa: BLE001 - best-effort cleanup before reconnect
+        pass
+    try:
+        connect_fn()
+        return True
+    except (DaemonError, OSError, TimeoutError):
+        return False
+
+
+def _add_host_unreachable(
+    findings: list[Finding],
+    *,
+    host_name: str,
+    server_id: str,
+    is_dann: bool,
+    detail: str,
+    status: Optional[str] = None,
+) -> None:
+    if any(f.kind == "host_unreachable" and f.server_id == server_id for f in findings):
+        return
+    findings.append(
+        Finding(
+            key=f"{host_name}|host_unreachable",
+            kind="host_unreachable",
+            severity="alert",
+            host=host_name,
+            server_id=server_id,
+            status=status,
+            detail=detail,
+            dann_self_sufficient=is_dann,
+        )
+    )
+
+
 def promote_agent_queue_item(
     ws: Any,
     agent_id: str,
@@ -398,16 +507,18 @@ def promote_agent_queue_item(
     rpc = getattr(ws, "rpc", None)
     if not callable(rpc):
         return {"promoted": False, "dispatched_ids": [], "reason": None, "error": "rpc-unavailable"}
-    payload, _ = rpc(
-        {
-            "type": "agent.queue.promote.request",
-            "agentId": agent_id,
-            "messageId": message_id,
-            "activeTurnBehavior": "steer",
-        },
-        expected_type="agent.queue.promote.response",
-        timeout=max(timeout, 20.0),
-    )
+    effective_timeout = max(timeout, 20.0)
+    with _temporary_ws_timeout(ws, effective_timeout):
+        payload, _ = rpc(
+            {
+                "type": "agent.queue.promote.request",
+                "agentId": agent_id,
+                "messageId": message_id,
+                "activeTurnBehavior": "steer",
+            },
+            expected_type="agent.queue.promote.response",
+            timeout=effective_timeout,
+        )
     if not isinstance(payload, Mapping):
         return {"promoted": False, "dispatched_ids": [], "reason": None, "error": "malformed-response"}
     dispatched = payload.get("dispatchedIds")
@@ -545,10 +656,11 @@ def _running_drain_threshold_s(
         base = min(DEFAULT_CLASS1_DRAIN_AFTER_S, default_drain_after_s)
     else:
         base = default_drain_after_s
-    if "max_queue_wait_s" in item:
-        val = item["max_queue_wait_s"]
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
-            base = max(base, float(val))
+    for sec_key in ("max_queue_wait_s", "maxQueueWait"):
+        if sec_key in item:
+            val = item[sec_key]
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
+                base = max(base, float(val))
     if "maxQueueWaitMs" in item:
         val = item["maxQueueWaitMs"]
         if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0:
@@ -776,6 +888,13 @@ def _check_agent_queue_findings(
     # provider/mode switch, or un-aged item.
     eligible_prefix: list[tuple[dict[str, Any], float, str, bool, Optional[int], float]] = []
     prefix_closed = False
+    prefix_close_reason: Optional[str] = None
+
+    def _close_prefix(reason: str) -> None:
+        nonlocal prefix_closed, prefix_close_reason
+        if not prefix_closed:
+            prefix_close_reason = reason
+        prefix_closed = True
 
     for item in items_sorted:
         if str(item.get("state") or "queued").lower() != "queued":
@@ -787,14 +906,14 @@ def _check_agent_queue_findings(
         sender_kind = str(sender.get("kind") or "").lower()
         if _is_self_notice_item(item):
             if sender_kind not in CROSS_AGENT_SENDER_KINDS:
-                prefix_closed = True
+                _close_prefix(f"preceding_sender:{sender_kind or 'unknown'}")
             continue
         if sender_kind not in CROSS_AGENT_SENDER_KINDS:
-            prefix_closed = True
+            _close_prefix(f"preceding_sender:{sender_kind or 'unknown'}")
             continue
         enqueued_ts = _parse_iso_ts(item.get("enqueuedAt"))
         if enqueued_ts is None:
-            prefix_closed = True
+            _close_prefix("preceding_invalid_enqueued_at")
             continue
         age_s = ts_now - enqueued_ts
         item_held = bool(item.get("held") or queue_data.get("held"))
@@ -806,7 +925,7 @@ def _check_agent_queue_findings(
                 item, host_server_id=server_id, default_drain_after_s=queue_drain_after_s
             )
         if age_s < threshold:
-            prefix_closed = True
+            _close_prefix("preceding_not_yet_aged")
             continue
         blocker = _evaluate_queue_blocker(
             agent,
@@ -819,10 +938,10 @@ def _check_agent_queue_findings(
             sender_labels_fn=sender_labels_fn,
         )
         if blocker == "self_agent":
-            prefix_closed = True
+            _close_prefix("self_agent")
             continue
         if blocker is not None:
-            prefix_closed = True
+            _close_prefix(f"preceding_blocked:{blocker}")
             findings.append(
                 Finding(
                     key=f"{host_name}|{agent_id}|{item_id}|queue_cross_agent_blocked",
@@ -847,6 +966,30 @@ def _check_agent_queue_findings(
             )
         elif not prefix_closed:
             eligible_prefix.append((item, age_s, sender_kind, item_held, delivery_class, threshold))
+        elif prefix_close_reason != "self_agent":
+            reason = prefix_close_reason or "preceding_item_blocked"
+            findings.append(
+                Finding(
+                    key=f"{host_name}|{agent_id}|{item_id}|queue_cross_agent_blocked",
+                    kind="queue_cross_agent_blocked",
+                    severity="alert",
+                    host=host_name,
+                    server_id=server_id,
+                    agent_id=agent_id,
+                    status=status,
+                    detail=f"cross-agent msg {item_id[:7]} queued {int(age_s)}s on {agent_id[:7]} NOT drained ({reason})",
+                    dann_self_sufficient=dann_agent,
+                    extra={
+                        "message_id": item_id,
+                        "age_s": round(age_s, 1),
+                        "blocker": reason,
+                        "sender_kind": sender_kind,
+                        "held": item_held,
+                        "delivery_class": delivery_class,
+                        "threshold_s": threshold,
+                    },
+                )
+            )
 
     if eligible_prefix:
         last_item, age_s, sender_kind, item_held, delivery_class, threshold = eligible_prefix[-1]
@@ -920,10 +1063,12 @@ def scan_fleet(
     monotonic: Callable[[], float] = time.monotonic,
     cli_timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
     on_phase1_complete: Optional[Callable[[list[Finding]], None]] = None,
+    unreachable_servers: Optional[set[str]] = None,
 ) -> tuple[list[Finding], dict[str, Any]]:
     local_server = fleet.local_server
     local_name = fleet.host_name(local_server) or local_server
     servers = [local_server] if local_only else [local_server, *fleet.hosts.keys()]
+    dead_servers: set[str] = unreachable_servers if unreachable_servers is not None else set()
     if hosts_filter:
         known = set(servers) | {fleet.host_name(s) for s in servers if fleet.host_name(s)}
         unknown = sorted(h for h in hosts_filter if h not in known)
@@ -972,17 +1117,14 @@ def scan_fleet(
             reg_status = str(fleet.hosts.get(server_id, {}).get("status") or "").lower()
             if reg_status in {"offline", "error", "connecting"}:
                 row_summary["status"] = reg_status
-                findings.append(
-                    Finding(
-                        key=f"{host_name}|host_unreachable",
-                        kind="host_unreachable",
-                        severity="alert",
-                        host=host_name,
-                        server_id=server_id,
-                        status=reg_status,
-                        detail=f"registered host status is {reg_status}",
-                        dann_self_sufficient=is_dann,
-                    )
+                dead_servers.add(server_id)
+                _add_host_unreachable(
+                    findings,
+                    host_name=host_name,
+                    server_id=server_id,
+                    is_dann=is_dann,
+                    status=reg_status,
+                    detail=f"registered host status is {reg_status}",
                 )
                 continue
 
@@ -1038,6 +1180,7 @@ def scan_fleet(
                 )
 
                 host_q_errors = 0
+                host_dead = False
                 for agent, agent_id, status, dann_agent in live_agents:
                     if monotonic() >= deadline:
                         budget_exceeded = True
@@ -1061,9 +1204,59 @@ def scan_fleet(
                             queues_checked += 1
                             queued_items_seen += q_count
                             findings.extend(q_findings)
-                        except (DaemonError, OSError, TimeoutError):
+                        except (DaemonError, OSError, TimeoutError) as exc:
+                            if _is_socket_dropped_error(exc):
+                                reopened = _try_reopen_ws(ws)
+                                if reopened is True:
+                                    try:
+                                        q_findings, q_count = _check_agent_queue_findings(
+                                            ws,
+                                            agent,
+                                            host_name=host_name,
+                                            server_id=server_id,
+                                            dann_agent=dann_agent,
+                                            self_agent_id=self_agent_id,
+                                            ts_now=ts_now,
+                                            queue_drain_after_s=queue_drain_after_s,
+                                            queue_idle_drain_after_s=queue_idle_drain_after_s,
+                                            rpc_timeout_s=rpc_timeout_s,
+                                            sender_labels_fn=sender_labels_fn,
+                                        )
+                                        queues_checked += 1
+                                        queued_items_seen += q_count
+                                        findings.extend(q_findings)
+                                        continue
+                                    except (DaemonError, OSError, TimeoutError) as retry_exc:
+                                        if not _is_socket_dropped_error(retry_exc):
+                                            host_q_errors += 1
+                                            queue_sync_errors_total += 1
+                                            continue
+                                        exc = retry_exc
+                                dead_servers.add(server_id)
+                                row_summary["status"] = "unreachable"
+                                _add_host_unreachable(
+                                    findings,
+                                    host_name=host_name,
+                                    server_id=server_id,
+                                    is_dann=is_dann,
+                                    detail=f"host socket dropped during queue sync: {_clean(exc, 120)}",
+                                )
+                                host_dead = True
+                                break
                             host_q_errors += 1
                             queue_sync_errors_total += 1
+                            if _is_timeout_error(exc) and _try_reopen_ws(ws) is False:
+                                dead_servers.add(server_id)
+                                row_summary["status"] = "unreachable"
+                                _add_host_unreachable(
+                                    findings,
+                                    host_name=host_name,
+                                    server_id=server_id,
+                                    is_dann=is_dann,
+                                    detail=f"host reconnect failed after queue timeout: {_clean(exc, 120)}",
+                                )
+                                host_dead = True
+                                break
                     if _is_unstick_candidate(
                         agent,
                         is_local=is_local,
@@ -1125,27 +1318,25 @@ def scan_fleet(
                         )
                     )
 
-                probe_targets: list[tuple[Mapping[str, Any], str, str, bool]] = []
-                for agent, agent_id, status, dann_agent in live_agents:
-                    if status == "closed":
-                        row_summary["skipped_closed"] += 1
-                        skipped_closed += 1
-                        continue
-                    if status in PROBED_STATUSES:
-                        probe_targets.append((agent, agent_id, status, dann_agent))
-                timeline_hosts.append((server_id, host_name, is_dann, row_summary, probe_targets))
+                if not host_dead:
+                    probe_targets: list[tuple[Mapping[str, Any], str, str, bool]] = []
+                    for agent, agent_id, status, dann_agent in live_agents:
+                        if status == "closed":
+                            row_summary["skipped_closed"] += 1
+                            skipped_closed += 1
+                            continue
+                        if status in PROBED_STATUSES:
+                            probe_targets.append((agent, agent_id, status, dann_agent))
+                    timeline_hosts.append((server_id, host_name, is_dann, row_summary, probe_targets))
         except (DaemonError, OSError, TimeoutError) as exc:
             row_summary["status"] = "unreachable"
-            findings.append(
-                Finding(
-                    key=f"{host_name}|host_unreachable",
-                    kind="host_unreachable",
-                    severity="alert",
-                    host=host_name,
-                    server_id=server_id,
-                    detail=f"host probe failed: {_clean(exc, 120)}",
-                    dann_self_sufficient=is_dann,
-                )
+            dead_servers.add(server_id)
+            _add_host_unreachable(
+                findings,
+                host_name=host_name,
+                server_id=server_id,
+                is_dann=is_dann,
+                detail=f"host probe failed: {_clean(exc, 120)}",
             )
         if budget_exceeded:
             break
@@ -1178,6 +1369,65 @@ def scan_fleet(
                         try:
                             ws.fetch_agent_timeline(agent_id, limit=5, timeout=rpc_timeout_s)
                         except (DaemonError, OSError, TimeoutError) as exc:
+                            if _is_socket_dropped_error(exc):
+                                reopened = _try_reopen_ws(ws)
+                                if reopened is True:
+                                    try:
+                                        ws.fetch_agent_timeline(agent_id, limit=5, timeout=rpc_timeout_s)
+                                    except (DaemonError, OSError, TimeoutError) as retry_exc:
+                                        if _is_socket_dropped_error(retry_exc):
+                                            dead_servers.add(server_id)
+                                            row_summary["status"] = "unreachable"
+                                            _add_host_unreachable(
+                                                findings,
+                                                host_name=host_name,
+                                                server_id=server_id,
+                                                is_dann=is_dann,
+                                                detail=f"host socket dropped during timeline probe: {_clean(retry_exc, 120)}",
+                                            )
+                                            break
+                                        findings.append(
+                                            Finding(
+                                                key=f"{host_name}|{agent_id}|tab_timeline_unresponsive",
+                                                kind="tab_timeline_unresponsive",
+                                                severity="alert",
+                                                host=host_name,
+                                                server_id=server_id,
+                                                agent_id=agent_id,
+                                                status=status,
+                                                detail=f"timeline probe failed for {agent_id[:7]}: {_clean(retry_exc, 120)}",
+                                                dann_self_sufficient=dann_agent,
+                                                extra={"pending_permissions": len(_pending_permissions(_agent))},
+                                            )
+                                        )
+                                    else:
+                                        tl_rtt = monotonic() - tp0
+                                        if tl_rtt > rpc_slow_s:
+                                            findings.append(
+                                                Finding(
+                                                    key=f"{host_name}|{agent_id}|tab_timeline_slow",
+                                                    kind="tab_timeline_slow",
+                                                    severity="warn",
+                                                    host=host_name,
+                                                    server_id=server_id,
+                                                    agent_id=agent_id,
+                                                    status=status,
+                                                    detail=f"timeline probe for {agent_id[:7]} took {tl_rtt:.2f}s (> {rpc_slow_s:.1f}s)",
+                                                    dann_self_sufficient=dann_agent,
+                                                    extra={"rtt_s": round(tl_rtt, 3)},
+                                                )
+                                            )
+                                    continue
+                                dead_servers.add(server_id)
+                                row_summary["status"] = "unreachable"
+                                _add_host_unreachable(
+                                    findings,
+                                    host_name=host_name,
+                                    server_id=server_id,
+                                    is_dann=is_dann,
+                                    detail=f"host socket dropped during timeline probe: {_clean(exc, 120)}",
+                                )
+                                break
                             findings.append(
                                 Finding(
                                     key=f"{host_name}|{agent_id}|tab_timeline_unresponsive",
@@ -1192,6 +1442,17 @@ def scan_fleet(
                                     extra={"pending_permissions": len(_pending_permissions(_agent))},
                                 )
                             )
+                            if _is_timeout_error(exc) and _try_reopen_ws(ws) is False:
+                                dead_servers.add(server_id)
+                                row_summary["status"] = "unreachable"
+                                _add_host_unreachable(
+                                    findings,
+                                    host_name=host_name,
+                                    server_id=server_id,
+                                    is_dann=is_dann,
+                                    detail=f"host reconnect failed after timeline timeout: {_clean(exc, 120)}",
+                                )
+                                break
                         else:
                             tl_rtt = monotonic() - tp0
                             if tl_rtt > rpc_slow_s:
@@ -1271,6 +1532,7 @@ def scan_fleet(
         "queued_items_seen": queued_items_seen,
         "queue_sync_errors": queue_sync_errors_total,
         "scan_budget_exceeded": budget_exceeded,
+        "unreachable_servers": sorted(dead_servers),
         "local_unstick_candidates": local_unstick_candidates,
         "daemon_logs": daemon_logs_meta,
     }
@@ -1304,16 +1566,21 @@ def promote_queue_findings(
     promote_cooldown_s: float = DEFAULT_PROMOTE_COOLDOWN_S,
     rpc_timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
     now: Callable[[], float] = time.time,
+    unreachable_servers: Optional[set[str]] = None,
 ) -> list[dict[str, Any]]:
     """Promote eligible un-remediated queue_cross_agent_drainable findings in place."""
     actions: list[dict[str, Any]] = []
     promoted_map: dict[str, Any] = state.setdefault("promoted", {})
+    dead_servers: set[str] = unreachable_servers if unreachable_servers is not None else set()
     ts_now = now()
     for f in findings:
         if f.kind != "queue_cross_agent_drainable" or f.remediation is not None:
             continue
         msg_id = str(f.extra.get("message_id") or "")
         if not f.agent_id or not msg_id:
+            continue
+        if f.server_id in dead_servers:
+            f.remediation = "skipped-host-unreachable"
             continue
         if f.dann_self_sufficient:
             f.remediation = "skipped-dann-self-sufficient"
@@ -1406,14 +1673,18 @@ def remediate_findings(
     rpc_timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
     unstick_candidates: Optional[list[str]] = None,
     unstick_timeout_s: float = DEFAULT_UNSTICK_TIMEOUT_S,
+    max_remediate_s: float = DEFAULT_MAX_REMEDIATE_S,
     allow_unstick_stop: bool = False,
     paseo_bin: str = "paseo",
     unstick_bin: str = "",
     run: Runner = _default_run,
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], float] = time.time,
+    monotonic: Callable[[], float] = time.monotonic,
     cli_timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+    unreachable_servers: Optional[set[str]] = None,
 ) -> list[dict[str, Any]]:
+    dead_servers: set[str] = unreachable_servers if unreachable_servers is not None else set()
     actions = promote_queue_findings(
         fleet,
         findings,
@@ -1423,19 +1694,28 @@ def remediate_findings(
         promote_cooldown_s=promote_cooldown_s,
         rpc_timeout_s=rpc_timeout_s,
         now=now,
+        unreachable_servers=dead_servers,
     )
     local_host = fleet.host_name(fleet.local_server) or fleet.local_server
+    rem_deadline = (monotonic() + max_remediate_s) if max_remediate_s > 0 else math.inf
+    rem_budget_exceeded = False
+    rem_budget_phase = ""
     # Never invoke ade-unstick-ask without --only-agent: it scans all local Antigravity
     # agents without checking Dann exclusions or --host filters. Default to --check unless
     # --allow-unstick-stop is explicitly opted in (avoids unattended agent stops).
     unstick_flag = "--apply" if allow_unstick_stop else "--check"
-    for aid in unstick_candidates or []:
+    for aid in ([] if fleet.local_server in dead_servers else (unstick_candidates or [])):
         if not unstick_bin or not Path(unstick_bin).is_file():
+            break
+        if monotonic() >= rem_deadline:
+            rem_budget_exceeded = True
+            rem_budget_phase = "unstick"
             break
         if dry_run:
             actions.append({"action": "ade-unstick-ask", "mode": unstick_flag.lstrip("-"), "host": local_host, "agent_id": aid, "status": "would-run"})
             continue
-        rc, out, err = run([unstick_bin, unstick_flag, "--only-agent", aid, "--json"], unstick_timeout_s)
+        call_timeout = unstick_timeout_s if math.isinf(rem_deadline) else min(unstick_timeout_s, max(1.0, rem_deadline - monotonic()))
+        rc, out, err = run([unstick_bin, unstick_flag, "--only-agent", aid, "--json"], call_timeout)
         parsed_dict: Optional[Mapping[str, Any]] = None
         if out.strip():
             try:
@@ -1557,6 +1837,9 @@ def remediate_findings(
             continue
         if not f.agent_id:
             continue
+        if f.server_id in dead_servers:
+            f.remediation = "skipped-host-unreachable"
+            continue
         if f.dann_self_sufficient:
             f.remediation = "skipped-dann-self-sufficient"
             continue
@@ -1573,6 +1856,11 @@ def remediate_findings(
             continue
         if dry_run:
             f.remediation = f"would-remediate:{f.kind}"
+            continue
+        if rem_budget_exceeded or monotonic() >= rem_deadline:
+            rem_budget_exceeded = True
+            rem_budget_phase = rem_budget_phase or "remediate"
+            f.remediation = "skipped-remediate-budget"
             continue
 
         is_local = f.server_id == local_server
@@ -1597,6 +1885,17 @@ def remediate_findings(
                         f.remediation = label_skip
                         continue
             except (DaemonError, OSError, TimeoutError) as exc:
+                if _is_socket_dropped_error(exc):
+                    dead_servers.add(f.server_id)
+                    _add_host_unreachable(
+                        findings,
+                        host_name=f.host,
+                        server_id=f.server_id,
+                        is_dann=f.dann_self_sufficient,
+                        detail=f"host socket dropped during reverify: {_clean(exc, 120)}",
+                    )
+                    f.remediation = "skipped-host-unreachable"
+                    continue
                 f.remediation = f"reverify-failed:{_clean(exc, 80)}"
                 continue
             rc, out, err = run([paseo_bin, "agent", "stop", f.agent_id, "--json"], cli_timeout_s)
@@ -1643,10 +1942,34 @@ def remediate_findings(
                     f.remediation = "recovered_transient"
                 else:
                     f.remediation = "needs_assisted_handoff"
-        except (DaemonError, OSError, TimeoutError):
+        except (DaemonError, OSError, TimeoutError) as exc:
+            if _is_socket_dropped_error(exc):
+                dead_servers.add(f.server_id)
+                _add_host_unreachable(
+                    findings,
+                    host_name=f.host,
+                    server_id=f.server_id,
+                    is_dann=f.dann_self_sufficient,
+                    detail=f"host socket dropped during reprobe: {_clean(exc, 120)}",
+                )
+                f.remediation = "skipped-host-unreachable"
+                continue
             f.remediation = "needs_assisted_handoff"
         remediated_map[rem_key] = ts_now
         actions.append({"action": "reprobe", "agent_id": f.agent_id, "host": f.host, "result": f.remediation})
+
+    if rem_budget_exceeded:
+        findings.append(
+            Finding(
+                key=f"{local_host}|remediate_budget_exceeded",
+                kind="remediate_budget_exceeded",
+                severity="warn",
+                host=local_host,
+                server_id=fleet.local_server,
+                detail=f"remediation stopped early after {max_remediate_s:.0f}s budget during {rem_budget_phase or 'remediate'}",
+                extra={"max_remediate_s": max_remediate_s, "phase": rem_budget_phase or "remediate"},
+            )
+        )
 
     return actions
 
@@ -1851,6 +2174,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rpc-slow-s", type=float, default=DEFAULT_RPC_SLOW_S)
     p.add_argument("--rpc-timeout-s", type=float, default=DEFAULT_RPC_TIMEOUT_S)
     p.add_argument("--max-runtime-s", type=float, default=DEFAULT_MAX_RUNTIME_S, help="soft budget for scan phase (default 90s)")
+    p.add_argument("--max-remediate-s", type=float, default=DEFAULT_MAX_REMEDIATE_S, help="soft budget for post-scan unstick and remediation checks (default 90s)")
     p.add_argument("--init-stuck-s", type=float, default=DEFAULT_INIT_STUCK_S)
     p.add_argument("--log-window-s", type=float, default=DEFAULT_LOG_WINDOW_S)
     p.add_argument("--delivery-error-threshold", type=int, default=DEFAULT_DELIVERY_ERR_THRESHOLD)
@@ -1889,6 +2213,7 @@ def main(
         "rpc_slow_s",
         "rpc_timeout_s",
         "max_runtime_s",
+        "max_remediate_s",
         "init_stuck_s",
         "log_window_s",
         "queue_drain_after_s",
@@ -1925,6 +2250,7 @@ def main(
         with make_fleet() as fleet:
             daemon_connected = True
             actions: list[dict[str, Any]] = []
+            dead_servers: set[str] = set()
 
             def _early_promote(phase1_findings: list[Finding]) -> None:
                 nonlocal state_touched
@@ -1941,6 +2267,7 @@ def main(
                         promote_cooldown_s=args.promote_cooldown,
                         rpc_timeout_s=args.rpc_timeout_s,
                         now=now,
+                        unreachable_servers=dead_servers,
                     )
                 )
 
@@ -1964,6 +2291,7 @@ def main(
                 now=now,
                 monotonic=monotonic,
                 on_phase1_complete=_early_promote if args.apply else None,
+                unreachable_servers=dead_servers,
             )
 
             if args.apply:
@@ -1980,12 +2308,15 @@ def main(
                         promote_cooldown_s=args.promote_cooldown,
                         rpc_timeout_s=args.rpc_timeout_s,
                         unstick_candidates=meta.get("local_unstick_candidates"),
+                        max_remediate_s=args.max_remediate_s,
                         allow_unstick_stop=args.allow_unstick_stop,
                         paseo_bin=paseo_bin,
                         unstick_bin=unstick_bin,
                         run=run,
                         sleep=sleep,
                         now=now,
+                        monotonic=monotonic,
+                        unreachable_servers=dead_servers,
                     )
                 )
 
