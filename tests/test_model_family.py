@@ -217,12 +217,21 @@ class TestRouteAgentResolution:
         monkeypatch.setattr(r, "model_holds", lambda: {"claude-opus-*": hold})
         assert r.resolve_family("claude", "claude-opus-*").source == "hold"
 
-    def test_native_claude_stale_saved_state_falls_back_to_alias(self, catalog):
+    def test_native_claude_stale_saved_state_falls_back_to_alias(self, catalog, monkeypatch):
         mf.record("claude", "claude-opus-*", "claude-opus-5-5")
         catalog({"claude": None})
         res = r.resolve_family("claude", "claude-opus-*")
         assert (res.source, res.model) == ("fallback", "opus")
         assert "predates" in res.note
+        assert "unreadable" in res.note
+        # Expired hold note is preserved when falling back to native Claude alias
+        expired = mf.Hold("claude-opus-5-4", date(2020, 1, 1), "old pin")
+        monkeypatch.setattr(r, "model_holds", lambda: {"claude-opus-*": expired})
+        catalog({"claude": ["claude-opus-5-5"]})
+        res_exp = r.resolve_family("claude", "claude-opus-*")
+        assert (res_exp.source, res_exp.model) == ("fallback", "opus")
+        assert "expired" in res_exp.note
+        assert "predates" in res_exp.note
 
     def test_literal_ids_pass_through(self, catalog):
         catalog({"codex": CODEX})

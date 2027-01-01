@@ -4340,6 +4340,7 @@ def test_same_provider_model_override_uses_predecessor_modes_and_records_predece
     assert record['mode_plan']['mode_id'] == 'bypassPermissions'
     assert record['mode_plan']['evidence'] == 'source-and-catalog'
     assert record['predecessor_provider'] == 'claude' and record['predecessor_model'] == 'claude-opus-5-5'
+    assert 'cross_provider' not in record
 
 
 def test_handoff_accepts_native_claude_alias_when_picker_trails_tier(setup):

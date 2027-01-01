@@ -2492,8 +2492,9 @@ def _resolve_from_catalog(provider: str, family: str, ids: list[str] | None,
         versions = dict((mid, key_) for key_, mid in _family.matches(family, [baseline, res.model]))
         if (baseline in versions and res.model in versions
                 and versions[res.model] < versions[baseline]):
-            res = replace(res, model=fallback, source="fallback",
-                          note=f"{res.model} predates {baseline}, using native Claude alias {fallback}")
+            alias_note = f"{res.model} predates {baseline}, using native Claude alias {fallback}"
+            note = f"{res.note}; {alias_note}" if res.note else alias_note
+            res = replace(res, model=fallback, source="fallback", note=note)
     return res
 
 
