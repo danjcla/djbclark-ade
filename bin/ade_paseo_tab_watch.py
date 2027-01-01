@@ -97,6 +97,10 @@ RunResult = tuple[int, str, str]
 Runner = Callable[[list[str], float], RunResult]
 
 
+class UnknownHostError(ValueError):
+    """Raised when --host specifies a host or server ID not present in the scan target set."""
+
+
 @dataclass
 class Finding:
     key: str
@@ -227,7 +231,25 @@ def _prune_state(state: dict[str, Any], ts_now: float, ttl_s: float = STATE_TTL_
     if isinstance(notified, dict):
         for key in list(notified):
             entry = notified[key]
-            ts = entry.get("ts") if isinstance(entry, dict) else None
+            if not isinstance(entry, dict):
+                del notified[key]
+                continue
+            has_channel_dict = False
+            kept_channel = False
+            for ch in ("watcher", "hermes"):
+                ch_val = entry.get(ch)
+                if isinstance(ch_val, dict):
+                    has_channel_dict = True
+                    ch_ts = ch_val.get("ts")
+                    if isinstance(ch_ts, (int, float)) and not isinstance(ch_ts, bool) and float(ch_ts) >= cutoff:
+                        kept_channel = True
+                    else:
+                        del entry[ch]
+            if has_channel_dict:
+                if not kept_channel:
+                    del notified[key]
+                continue
+            ts = entry.get("ts")
             if not isinstance(ts, (int, float)) or isinstance(ts, bool) or float(ts) < cutoff:
                 del notified[key]
     for section in ("remediated", "promoted"):
@@ -677,11 +699,42 @@ def _sort_queue_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _is_self_notice_item(item: Mapping[str, Any]) -> bool:
     sender = item.get("sender") if isinstance(item.get("sender"), Mapping) else {}
-    sender_kind = str(sender.get("kind") or "").lower()
-    if sender_kind == "system" and str(sender.get("label") or "").strip() == ORIGIN:
+    if str(sender.get("kind") or "").lower() != "system":
+        return False
+    if str(sender.get("label") or "").strip() == ORIGIN:
         return True
     text = item.get("text")
     return isinstance(text, str) and text.lstrip().startswith(NOTICE_MARKER)
+
+
+def _is_unstick_candidate(
+    agent: Mapping[str, Any],
+    *,
+    is_local: bool,
+    dann_agent: bool,
+    self_agent_id: str,
+    ts_now: float,
+) -> bool:
+    if not is_local or dann_agent:
+        return False
+    agent_id = str(agent.get("id") or "")
+    if not agent_id or (self_agent_id and agent_id == self_agent_id):
+        return False
+    if str(agent.get("status") or "").lower() != "running" or not _is_antigravity_agent(agent):
+        return False
+    if _pending_permissions(agent):
+        return False
+    raw_labels = agent.get("labels")
+    if raw_labels is not None and not isinstance(raw_labels, Mapping):
+        return False
+    labels = raw_labels if isinstance(raw_labels, Mapping) else {}
+    if str(labels.get("ade.kind") or "").strip().lower() == "external-review":
+        return False
+    if "ade.nosteer_until" in labels:
+        until_ts = _parse_iso_ts(labels.get("ade.nosteer_until"))
+        if until_ts is None or until_ts > ts_now:
+            return False
+    return True
 
 
 def _check_agent_queue_findings(
@@ -860,6 +913,11 @@ def scan_fleet(
     local_server = fleet.local_server
     local_name = fleet.host_name(local_server) or local_server
     servers = [local_server] if local_only else [local_server, *fleet.hosts.keys()]
+    if hosts_filter:
+        known = set(servers) | {fleet.host_name(s) for s in servers if fleet.host_name(s)}
+        unknown = sorted(h for h in hosts_filter if h not in known)
+        if unknown:
+            raise UnknownHostError(f"unknown --host value(s): {', '.join(unknown)}")
     findings: list[Finding] = []
     hosts_summary: list[dict[str, Any]] = []
     local_unstick_candidates: list[str] = []
@@ -995,7 +1053,13 @@ def scan_fleet(
                         except (DaemonError, OSError, TimeoutError):
                             host_q_errors += 1
                             queue_sync_errors_total += 1
-                    if is_local and not dann_agent and agent_id != self_agent_id and status == "running" and _is_antigravity_agent(agent):
+                    if _is_unstick_candidate(
+                        agent,
+                        is_local=is_local,
+                        dann_agent=dann_agent,
+                        self_agent_id=self_agent_id,
+                        ts_now=ts_now,
+                    ):
                         local_unstick_candidates.append(agent_id)
                     if status == "error":
                         findings.append(
@@ -1211,6 +1275,7 @@ def remediate_findings(
     rpc_timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
     unstick_candidates: Optional[list[str]] = None,
     unstick_timeout_s: float = DEFAULT_UNSTICK_TIMEOUT_S,
+    allow_unstick_stop: bool = False,
     paseo_bin: str = "paseo",
     unstick_bin: str = "",
     run: Runner = _default_run,
@@ -1221,14 +1286,16 @@ def remediate_findings(
     actions: list[dict[str, Any]] = []
     local_host = fleet.host_name(fleet.local_server) or fleet.local_server
     # Never invoke ade-unstick-ask without --only-agent: it scans all local Antigravity
-    # agents without checking Dann exclusions or --host filters.
+    # agents without checking Dann exclusions or --host filters. Default to --check unless
+    # --allow-unstick-stop is explicitly opted in (avoids unattended agent stops).
+    unstick_flag = "--apply" if allow_unstick_stop else "--check"
     for aid in unstick_candidates or []:
         if not unstick_bin or not Path(unstick_bin).is_file():
             break
         if dry_run:
-            actions.append({"action": "ade-unstick-ask", "host": local_host, "agent_id": aid, "status": "would-run"})
+            actions.append({"action": "ade-unstick-ask", "mode": unstick_flag.lstrip("-"), "host": local_host, "agent_id": aid, "status": "would-run"})
             continue
-        rc, out, err = run([unstick_bin, "--apply", "--only-agent", aid, "--json"], unstick_timeout_s)
+        rc, out, err = run([unstick_bin, unstick_flag, "--only-agent", aid, "--json"], unstick_timeout_s)
         parsed_dict: Optional[Mapping[str, Any]] = None
         if out.strip():
             try:
@@ -1297,6 +1364,28 @@ def remediate_findings(
                     continue
                 res_action = str(res.get("action") or "acted")
                 reason = _clean(res.get("reason"), 80)
+                if res_action == "would-recover":
+                    msg = f"ade-unstick-ask detected hung ask_question on {aid[:7]} (read-only check; pass --allow-unstick-stop or authorize stop)"
+                    print(f"ade-paseo-tab-watch: {msg}", file=sys.stderr)
+                    findings.append(
+                        Finding(
+                            key=f"{local_host}|{aid}|unstick_ask_detected",
+                            kind="unstick_ask_detected",
+                            severity="alert",
+                            host=local_host,
+                            server_id=fleet.local_server,
+                            agent_id=aid,
+                            status="running",
+                            remediation="needs_operator_unstick",
+                            detail=msg,
+                            extra={
+                                "rc": rc,
+                                "unstick_action": res_action,
+                                "stuck_seconds": res.get("stuck_seconds"),
+                            },
+                        )
+                    )
+                    continue
                 sev = "alert" if (res_action == "recovered-by-cancel" or "failed" in res_action) else "warn"
                 msg = f"ade-unstick-ask {res_action} on {aid[:7]}" + (f" ({reason})" if reason else "")
                 print(f"ade-paseo-tab-watch: {msg}", file=sys.stderr)
@@ -1499,28 +1588,70 @@ def remediate_findings(
     return actions
 
 
+def _channel_record(prev: Any, channel: str) -> Optional[tuple[float, str]]:
+    """Return (ts, severity) for `channel`, supporting per-channel dicts and legacy flat entries."""
+    if not isinstance(prev, dict):
+        return None
+    ch_val = prev.get(channel)
+    if isinstance(ch_val, dict):
+        ch_ts = ch_val.get("ts")
+        if isinstance(ch_ts, (int, float)) and not isinstance(ch_ts, bool):
+            return float(ch_ts), str(ch_val.get("severity") or "")
+        return None
+    if ch_val is True:
+        legacy_ts = prev.get("ts")
+        if isinstance(legacy_ts, (int, float)) and not isinstance(legacy_ts, bool):
+            return float(legacy_ts), str(prev.get("severity") or "")
+    return None
+
+
+def _channel_due(
+    prev: Any,
+    channel: str,
+    severity: str,
+    ts_now: float,
+    renotify_after_s: float,
+) -> bool:
+    rec = _channel_record(prev, channel)
+    if rec is None:
+        return True
+    ch_ts, ch_sev = rec
+    prev_sev = SEVERITY_RANK.get(ch_sev, 0)
+    sev = SEVERITY_RANK.get(severity, 1)
+    if renotify_after_s > 0 and (ts_now - ch_ts) < renotify_after_s and sev <= prev_sev:
+        return False
+    return True
+
+
 def _notified_channels_due(
     prev: Any,
     severity: str,
     ts_now: float,
     renotify_after_s: float,
 ) -> tuple[bool, bool]:
-    """Return (need_watcher, need_hermes) allowing independent per-channel retries."""
-    if not isinstance(prev, dict):
-        return True, True
-    prev_ts = prev.get("ts")
-    prev_sev = SEVERITY_RANK.get(str(prev.get("severity") or ""), 0)
-    sev = SEVERITY_RANK.get(severity, 1)
-    within_cooldown = (
-        renotify_after_s > 0
-        and isinstance(prev_ts, (int, float))
-        and not isinstance(prev_ts, bool)
-        and (ts_now - float(prev_ts)) < renotify_after_s
-        and sev <= prev_sev
+    """Return (need_watcher, need_hermes) tracking each channel independently."""
+    return (
+        _channel_due(prev, "watcher", severity, ts_now, renotify_after_s),
+        _channel_due(prev, "hermes", severity, ts_now, renotify_after_s),
     )
-    if not within_cooldown:
-        return True, True
-    return not bool(prev.get("watcher")), not bool(prev.get("hermes"))
+
+
+def _record_channel_sent(
+    notified: dict[str, Any],
+    key: str,
+    channel: str,
+    ts_now: float,
+    severity: str,
+) -> None:
+    """Record delivery for `channel` without copying stale True flags for the other channel."""
+    prev = notified.get(key)
+    entry: dict[str, Any] = {}
+    other = "hermes" if channel == "watcher" else "watcher"
+    other_rec = _channel_record(prev, other)
+    if other_rec is not None:
+        entry[other] = {"ts": other_rec[0], "severity": other_rec[1]}
+    entry[channel] = {"ts": ts_now, "severity": severity}
+    notified[key] = entry
 
 
 def select_notifiable_channels(
@@ -1599,13 +1730,7 @@ def notify_findings(
                 info["watcher_notified"] = True
                 info["watcher_target"] = target
                 for f in watcher_due:
-                    prev = notified.get(f.key) if isinstance(notified.get(f.key), dict) else {}
-                    notified[f.key] = {
-                        "ts": ts_now,
-                        "severity": f.severity,
-                        "watcher": True,
-                        "hermes": bool(prev.get("hermes")),
-                    }
+                    _record_channel_sent(notified, f.key, "watcher", ts_now, f.severity)
         except (DaemonError, OSError, ValueError) as exc:
             info["watcher_error"] = _clean(exc, 100)
 
@@ -1614,21 +1739,17 @@ def notify_findings(
         if rc == 0:
             info["hermes_notified"] = True
             for f in hermes_due:
-                prev = notified.get(f.key) if isinstance(notified.get(f.key), dict) else {}
-                notified[f.key] = {
-                    "ts": ts_now,
-                    "severity": f.severity,
-                    "watcher": bool(prev.get("watcher")),
-                    "hermes": True,
-                }
+                _record_channel_sent(notified, f.key, "hermes", ts_now, f.severity)
         else:
             info["hermes_error"] = f"rc={rc}: {_clean(err, 100)}"
     return info
 
 
-def _notify_daemon_unreachable(
+def _notify_out_of_band_error(
     state: dict[str, Any],
     *,
+    dedup_key: str,
+    headline: str,
     err_detail: str,
     hermes_ping: str,
     renotify_after_s: float,
@@ -1636,15 +1757,15 @@ def _notify_daemon_unreachable(
     now: Callable[[], float],
     state_path: Path,
 ) -> None:
-    key = "local|daemon_unreachable"
     ts_now = now()
-    _need_w, need_h = _notified_channels_due(state.setdefault("notified", {}).get(key), "alert", ts_now, renotify_after_s)
+    notified = state.setdefault("notified", {})
+    _need_w, need_h = _notified_channels_due(notified.get(dedup_key), "alert", ts_now, renotify_after_s)
     if not need_h:
         return
-    msg = f"paseo-tab-watch: local Paseo daemon unreachable | {_clean(err_detail, 120)}"
+    msg = f"{headline} | {_clean(err_detail, 120)}"
     rc, _out, _err = run([hermes_ping, msg], DEFAULT_CLI_TIMEOUT_S)
     if rc == 0:
-        state["notified"][key] = {"ts": ts_now, "severity": "alert", "watcher": False, "hermes": True}
+        _record_channel_sent(notified, dedup_key, "hermes", ts_now, "alert")
         try:
             _save_state(state_path, state, ts_now=ts_now)
         except OSError:
@@ -1678,6 +1799,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--state-file", default=None, help=f"state file (default {STATE_DEFAULT})")
     p.add_argument("--paseo", default=None, help="paseo CLI binary")
     p.add_argument("--unstick-bin", default=None, help="ade-unstick-ask binary")
+    p.add_argument(
+        "--allow-unstick-stop",
+        action="store_true",
+        help="opt in to passing --apply (steer then stop fallback) to ade-unstick-ask; default --apply runs ade-unstick-ask --check read-only",
+    )
     p.add_argument("--hermes-ping", default=None, help="hermes-ping binary")
     return p
 
@@ -1726,10 +1852,12 @@ def main(
 
     make_fleet = fleet_factory or (lambda: Fleet(PaseoClient(timeout=args.rpc_timeout_s)))
     state_touched = False
+    daemon_connected = False
     runtime_error = False
     state_save_failed = False
     try:
         with make_fleet() as fleet:
+            daemon_connected = True
             findings, meta = scan_fleet(
                 fleet,
                 hosts_filter=hosts_filter,
@@ -1765,6 +1893,7 @@ def main(
                     promote_cooldown_s=args.promote_cooldown,
                     rpc_timeout_s=args.rpc_timeout_s,
                     unstick_candidates=meta.get("local_unstick_candidates"),
+                    allow_unstick_stop=args.allow_unstick_stop,
                     paseo_bin=paseo_bin,
                     unstick_bin=unstick_bin,
                     run=run,
@@ -1795,20 +1924,38 @@ def main(
                         watcher_lookup=watcher_lookup,
                     )
                     notify_info.update(res)
+    except UnknownHostError as exc:
+        runtime_error = True
+        print(f"ade-paseo-tab-watch: {exc}", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001 - runtime failure exits 2, never 1 (findings)
         runtime_error = True
         detail = f"{type(exc).__name__}: {_clean(exc, 160)}"
         print(f"ade-paseo-tab-watch: runtime error: {detail}", file=sys.stderr)
         if args.notify and not args.dry_run:
-            _notify_daemon_unreachable(
-                state,
-                err_detail=detail,
-                hermes_ping=hermes_ping,
-                renotify_after_s=args.renotify_after,
-                run=run,
-                now=now,
-                state_path=state_path,
-            )
+            if not daemon_connected:
+                _notify_out_of_band_error(
+                    state,
+                    dedup_key="local|daemon_unreachable",
+                    headline="paseo-tab-watch: local Paseo daemon unreachable",
+                    err_detail=detail,
+                    hermes_ping=hermes_ping,
+                    renotify_after_s=args.renotify_after,
+                    run=run,
+                    now=now,
+                    state_path=state_path,
+                )
+            else:
+                _notify_out_of_band_error(
+                    state,
+                    dedup_key="local|runtime_error",
+                    headline="paseo-tab-watch: tab-watch runtime error",
+                    err_detail=detail,
+                    hermes_ping=hermes_ping,
+                    renotify_after_s=args.renotify_after,
+                    run=run,
+                    now=now,
+                    state_path=state_path,
+                )
     finally:
         if state_touched and not args.dry_run:
             try:

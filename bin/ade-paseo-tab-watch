@@ -2,7 +2,7 @@
 """ade-paseo-tab-watch: multi-box Paseo tab & daemon responsiveness monitor and safe auto-remediator.
 
   ade-paseo-tab-watch [--check | --apply] [--notify] [--dry-run] [--json] [--local-only | --host NAME ...]
-                      [--rpc-slow-s 5] [--rpc-timeout-s 10] [--init-stuck-s 180]
+                      [--rpc-slow-s 5] [--rpc-timeout-s 10] [--init-stuck-s 180] [--allow-unstick-stop]
                       [--renotify-after 3600] [--remediate-cooldown 1800] [--no-daemon-logs]
                       [--state-file PATH]
 

@@ -256,6 +256,12 @@ def test_apply_respects_dann_self_permissions_unstick_and_cooldown(tmp_path, mon
         "srv_hub": FakeWs(
             [
                 {"id": "agy-ok", "status": "running", "provider": "antigravity/gemini-4-neon", "cwd": "/home/djbclark/src/paseo"},
+                {"id": "agy-expired-ns", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "2026-12-31T21:55:00Z"}},
+                {"id": "agy-active-ns", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "2026-12-31T22:10:00Z"}},
+                {"id": "agy-bad-ns", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "not-a-timestamp"}},
+                {"id": "agy-ext", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
+                {"id": "agy-bad-labels", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo", "labels": "bad"},
+                {"id": "agy-perm", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo", "pendingPermissions": [{"id": "p1"}]},
                 {"id": "agy-dann", "status": "running", "provider": "antigravity/gemini-4-neon", "cwd": "/home/djbclark/src/techno-euphora"},
                 {"id": "stuck-ok", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "cwd": "/home/djbclark/src/paseo"},
                 {"id": "stuck-fresh", "status": "initializing", "updatedAt": "2026-12-31T21:50:00Z", "cwd": "/home/djbclark/src/paseo"},
@@ -305,9 +311,12 @@ def test_apply_respects_dann_self_permissions_unstick_and_cooldown(tmp_path, mon
     assert rem["dann-host-init"] == "skipped-dann-self-sufficient"
     assert rem["self-id"] == "skipped-self"
     assert rem["perm-init"] == "skipped-pending-permissions"
-    # ade-unstick-ask MUST be called with --only-agent for non-Dann local Antigravity only.
-    assert [str(unstick), "--apply", "--only-agent", "agy-ok", "--json"] in calls
-    assert not any("agy-dann" in c for c in calls)
+    # Default --apply MUST invoke ade-unstick-ask with --check (no unattended stops)
+    # and skip Dann, unexpired/malformed nosteer_until, external-review, bad labels, and pending perms.
+    assert [str(unstick), "--check", "--only-agent", "agy-ok", "--json"] in calls
+    assert [str(unstick), "--check", "--only-agent", "agy-expired-ns", "--json"] in calls
+    for skipped_id in ("agy-dann", "agy-active-ns", "agy-bad-ns", "agy-ext", "agy-bad-labels", "agy-perm"):
+        assert not any(skipped_id in c for c in calls)
     assert ["paseo", "agent", "stop", "stuck-ok", "--json"] in calls
 
     # Second run inside cooldown skips stopping stuck-ok again.
@@ -464,6 +473,8 @@ def test_save_state_prunes_and_preserves_existing_parent_mode(tmp_path):
         "notified": {
             "old": {"ts": 100.0, "severity": "alert", "watcher": True, "hermes": True},
             "new": {"ts": 10000000.0, "severity": "alert", "watcher": True, "hermes": True},
+            "old-ch": {"watcher": {"ts": 100.0, "severity": "warn"}, "hermes": {"ts": 200.0, "severity": "alert"}},
+            "mixed-ch": {"watcher": {"ts": 100.0, "severity": "warn"}, "hermes": {"ts": 10000000.0, "severity": "alert"}},
         },
         "remediated": {"old-r": 100.0, "new-r": 10000000.0},
         "promoted": {"old-p": 100.0, "new-p": 10000000.0},
@@ -471,7 +482,8 @@ def test_save_state_prunes_and_preserves_existing_parent_mode(tmp_path):
     W._save_state(state_file, state, ts_now=10000000.0)
     assert stat.S_IMODE(custom_dir.stat().st_mode) == 0o755
     saved = json.loads(state_file.read_text())
-    assert list(saved["notified"].keys()) == ["new"]
+    assert sorted(saved["notified"].keys()) == ["mixed-ch", "new"]
+    assert list(saved["notified"]["mixed-ch"].keys()) == ["hermes"]
     assert list(saved["remediated"].keys()) == ["new-r"]
     assert list(saved["promoted"].keys()) == ["new-p"]
 
@@ -492,6 +504,7 @@ def test_plist_catalog_and_render_launchd_and_systemd(tmp_path):
     assert plist["SuccessExitStatus"] == [1]
     assert plist["StartInterval"] == 120
     assert "--local-only" in plist["ProgramArguments"]
+    assert "--allow-unstick-stop" not in plist["ProgramArguments"]
 
     inventory = tomllib.loads((ROOT / "config" / "ade.toml").read_text())["install"]
     row = next(j for j in inventory["jobs"] if j["name"] == "ade-paseo-tab-watch")
@@ -499,6 +512,7 @@ def test_plist_catalog_and_render_launchd_and_systemd(tmp_path):
     assert row["platforms"] == ["mac", "linux"]
     assert ROOT / row["plist"] == PLIST
     assert "--local-only" in row["command"]
+    assert "--allow-unstick-stop" not in row["command"]
 
     subst = {
         "__ADE__": str(ROOT),
@@ -797,7 +811,7 @@ def test_self_notice_ignored_no_alert_loop(tmp_path, monkeypatch, capsys):
                     "seq": 2,
                     "enqueuedAt": old_ts,
                     "sender": {"kind": "agent_message", "agentId": "peer-1"},
-                    "text": "hello",
+                    "text": f"{W.NOTICE_MARKER} forwarded notice from peer",
                     "held": False,
                     "state": "queued",
                 },
@@ -934,6 +948,34 @@ def test_unstick_ask_stop_and_failures_emit_findings_and_notify_without_json(tmp
     unstick = tmp_path / "ade-unstick-ask"
     unstick.write_text("#!/bin/sh\nexit 0\n")
     unstick.chmod(0o755)
+    # Default --apply (without --allow-unstick-stop) runs read-only --check and alerts on would-recover.
+    ws_chk = FakeWs([{"id": "agy-1", "status": "running", "provider": "antigravity/gemini-4-neon", "cwd": "/home/djbclark/src/paseo"}])
+    fleet_chk = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws_chk})
+    chk_calls: list[list[str]] = []
+
+    def chk_run(argv, _timeout):
+        chk_calls.append(argv)
+        if argv[0] == str(unstick):
+            return 0, json.dumps({"results": [{"agent_id": "agy-1", "action": "would-recover", "stuck_seconds": 350.0}], "errors": []}), ""
+        return 0, "", ""
+
+    rc_chk = W.main(
+        ["--apply", "--notify", "--no-daemon-logs", "--unstick-bin", str(unstick), "--hermes-ping", "hp", "--state-file", str(tmp_path / "check.json")],
+        fleet_factory=lambda: fleet_chk,
+        run=chk_run,
+        now=lambda: 1000.0,
+        watcher_lookup=lambda _ws: "watch-1",
+    )
+    cap_chk = capsys.readouterr()
+    assert rc_chk == 1
+    assert [str(unstick), "--check", "--only-agent", "agy-1", "--json"] in chk_calls
+    assert "unstick_ask_detected" in cap_chk.out
+    assert "needs_operator_unstick" in cap_chk.out
+    assert "ade-unstick-ask" in cap_chk.err
+    assert len(ws_chk.sent_notices) == 1
+    assert any(c[0] == "hp" for c in chk_calls)
+
+    # Explicit --allow-unstick-stop passes --apply and reports actions, rc=1, and rc=124 timeouts.
     cases = [
         (
             "cancel",
@@ -957,16 +999,18 @@ def test_unstick_ask_stop_and_failures_emit_findings_and_notify_without_json(tmp
     for label, unstick_resp, expected_kind, expected_rem in cases:
         ws = FakeWs([{"id": "agy-1", "status": "running", "provider": "antigravity/gemini-4-neon", "cwd": "/home/djbclark/src/paseo"}])
         fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+        seen_unstick: list[list[str]] = []
         hp_calls: list[list[str]] = []
 
-        def fake_run(argv, _timeout, _resp=unstick_resp, _hp=hp_calls):
+        def fake_run(argv, _timeout, _resp=unstick_resp, _hp=hp_calls, _su=seen_unstick):
             if argv[0] == str(unstick):
+                _su.append(argv)
                 return _resp
             _hp.append(argv)
             return 0, "", ""
 
         rc = W.main(
-            ["--apply", "--notify", "--no-daemon-logs", "--unstick-bin", str(unstick), "--hermes-ping", "hp", "--state-file", str(tmp_path / f"{label}.json")],
+            ["--apply", "--allow-unstick-stop", "--notify", "--no-daemon-logs", "--unstick-bin", str(unstick), "--hermes-ping", "hp", "--state-file", str(tmp_path / f"{label}.json")],
             fleet_factory=lambda _f=fleet: _f,
             run=fake_run,
             now=lambda: 1000.0,
@@ -974,6 +1018,7 @@ def test_unstick_ask_stop_and_failures_emit_findings_and_notify_without_json(tmp
         )
         captured = capsys.readouterr()
         assert rc == 1
+        assert [str(unstick), "--apply", "--only-agent", "agy-1", "--json"] in seen_unstick
         assert expected_kind in captured.out
         assert expected_rem in captured.out
         assert "ade-unstick-ask" in captured.err
@@ -1439,3 +1484,111 @@ def test_non_steerable_provider_blocked_while_running_allowed_on_idle(tmp_path, 
         ("p-grok", "m-grok"): "provider_not_steerable:grok",
         ("p-none", "m-none"): "provider_not_steerable:unknown",
     }
+
+
+def test_notify_escalation_and_renotify_retry_failed_channel_independently():
+    state: dict[str, dict] = {"notified": {}}
+    f_warn = W.Finding(key="vps-hub|k1", kind="tab_timeline_slow", severity="warn", host="vps-hub", server_id="srv_hub", detail="slow")
+    f_alert = W.Finding(key="vps-hub|k1", kind="tab_timeline_slow", severity="alert", host="vps-hub", server_id="srv_hub", detail="worse")
+    hp_fail = [False]
+    hp_calls: list[list[str]] = []
+
+    def fake_run(argv, _timeout):
+        hp_calls.append(argv)
+        return (1, "", "down") if hp_fail[0] else (0, "", "")
+
+    ws1 = FakeWs([])
+    fleet1 = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws1})
+    w_due, h_due = W.select_notifiable_channels([f_warn], state, renotify_after_s=3600.0, now=lambda: 1000.0)
+    assert len(w_due) == 1 and len(h_due) == 1
+    W.notify_findings(fleet1, w_due, h_due, state, hermes_ping="hp", run=fake_run, now=lambda: 1000.0, watcher_lookup=lambda _ws: "watch-1")
+    assert len(ws1.sent_notices) == 1 and len(hp_calls) == 1
+
+    # Escalation warn -> alert: watcher succeeds, hermes fails.
+    hp_fail[0] = True
+    hp_calls.clear()
+    ws2 = FakeWs([])
+    fleet2 = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws2})
+    w_due, h_due = W.select_notifiable_channels([f_alert], state, renotify_after_s=3600.0, now=lambda: 1100.0)
+    assert len(w_due) == 1 and len(h_due) == 1
+    W.notify_findings(fleet2, w_due, h_due, state, hermes_ping="hp", run=fake_run, now=lambda: 1100.0, watcher_lookup=lambda _ws: "watch-1")
+    assert len(ws2.sent_notices) == 1 and len(hp_calls) == 1
+
+    # Next tick inside cooldown: MUST retry ONLY hermes (NOT drop it, NOT duplicate watcher).
+    hp_fail[0] = False
+    hp_calls.clear()
+    ws3 = FakeWs([])
+    fleet3 = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws3})
+    w_due, h_due = W.select_notifiable_channels([f_alert], state, renotify_after_s=3600.0, now=lambda: 1200.0)
+    assert w_due == [] and len(h_due) == 1
+    W.notify_findings(fleet3, w_due, h_due, state, hermes_ping="hp", run=fake_run, now=lambda: 1200.0, watcher_lookup=lambda _ws: "watch-1")
+    assert ws3.sent_notices == [] and len(hp_calls) == 1
+
+    # Renotify expiry at t=5000: watcher succeeds, hermes fails -> t=5100 retries ONLY hermes.
+    hp_fail[0] = True
+    hp_calls.clear()
+    ws4 = FakeWs([])
+    fleet4 = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws4})
+    w_due, h_due = W.select_notifiable_channels([f_alert], state, renotify_after_s=3600.0, now=lambda: 5000.0)
+    assert len(w_due) == 1 and len(h_due) == 1
+    W.notify_findings(fleet4, w_due, h_due, state, hermes_ping="hp", run=fake_run, now=lambda: 5000.0, watcher_lookup=lambda _ws: "watch-1")
+    hp_fail[0] = False
+    hp_calls.clear()
+    ws5 = FakeWs([])
+    fleet5 = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws5})
+    w_due, h_due = W.select_notifiable_channels([f_alert], state, renotify_after_s=3600.0, now=lambda: 5100.0)
+    assert w_due == [] and len(h_due) == 1
+    W.notify_findings(fleet5, w_due, h_due, state, hermes_ping="hp", run=fake_run, now=lambda: 5100.0, watcher_lookup=lambda _ws: "watch-1")
+    assert ws5.sent_notices == [] and len(hp_calls) == 1
+
+
+def test_unknown_host_exits_2_without_notify_and_runtime_error_separate_from_daemon_unreachable(tmp_path, capsys):
+    state_file = tmp_path / "state.json"
+    hp_calls: list[list[str]] = []
+
+    def fake_run(argv, _timeout):
+        hp_calls.append(argv)
+        return 0, "", ""
+
+    ws = FakeWs([{"id": "a-err", "status": "error", "cwd": "/home/djbclark/src/paseo"}])
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    rc_unk = W.main(
+        ["--host", "bogus", "--notify", "--no-daemon-logs", "--hermes-ping", "hp", "--state-file", str(state_file)],
+        fleet_factory=lambda: fleet,
+        run=fake_run,
+        now=lambda: 1000.0,
+    )
+    assert rc_unk == 2
+    assert "unknown --host value(s): bogus" in capsys.readouterr().err
+    assert hp_calls == []
+
+    # Runtime error AFTER Fleet.__enter__ uses local|runtime_error, separate from local|daemon_unreachable.
+    def boom(_ws):
+        raise RuntimeError("boom")
+
+    rc_rt = W.main(
+        ["--notify", "--no-daemon-logs", "--hermes-ping", "hp", "--state-file", str(state_file)],
+        fleet_factory=lambda: fleet,
+        run=fake_run,
+        now=lambda: 1000.0,
+        watcher_lookup=boom,
+    )
+    assert rc_rt == 2
+    assert len(hp_calls) == 1 and "tab-watch runtime error" in hp_calls[0][1]
+
+    # Subsequent Fleet.__enter__ failure MUST still send local|daemon_unreachable!
+    def broken_fleet():
+        raise DaemonError("connection refused")
+
+    hp_calls.clear()
+    rc_down = W.main(
+        ["--notify", "--no-daemon-logs", "--hermes-ping", "hp", "--state-file", str(state_file)],
+        fleet_factory=broken_fleet,
+        run=fake_run,
+        now=lambda: 1100.0,
+    )
+    assert rc_down == 2
+    assert len(hp_calls) == 1 and "local Paseo daemon unreachable" in hp_calls[0][1]
+    saved = json.loads(state_file.read_text())
+    assert "local|runtime_error" in saved["notified"]
+    assert "local|daemon_unreachable" in saved["notified"]

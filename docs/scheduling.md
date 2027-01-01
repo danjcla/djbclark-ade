@@ -72,8 +72,10 @@ hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 mean
 120 s through `ade-job-run`: each host monitors its own Paseo daemon (avoiding duplicate alerts and concurrent remote
 promotes across hosts, while manual CLI runs scan all registered boxes by default), skips `closed` Codex tabs, keeps
 `dann` / `techno-euphora` observe-only, drains aged cross-agent queue items within 5 min via `agent.queue.promote.request`
-(`steer`), runs safe in-place remediation, and sends deduplicated passive alerts (ignoring its own `ade-paseo-tab-watch:`
-notices). Exit 1 means findings; `SuccessExitStatus` is 1, while exit 2 still fails the unit. The job log is in
+(`steer`), runs safe in-place remediation (running `ade-unstick-ask --check` read-only unless `--allow-unstick-stop` is
+explicitly passed manually, alerting on hung `ask_question` without unattended stops), and sends deduplicated passive
+alerts (ignoring its own `ade-paseo-tab-watch:` notices). Exit 1 means findings; `SuccessExitStatus` is 1, while exit 2
+still fails the unit. The job log is in
 `~/.local/state/djbclark-ade/paseo-tab-watch-job/run.log`, apart from the tool's own 0700 state file
 `~/.local/state/djbclark-ade/paseo-tab-watch/state.json`.
 
