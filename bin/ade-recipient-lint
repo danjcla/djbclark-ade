@@ -1,0 +1,1430 @@
+#!/usr/bin/env python3
+"""bin/ade-recipient-lint — CI regression check for hardcoded runtime recipient literals.
+
+Solves: fail CI when a hardcoded agent UUID, short hex agent ID, Paseo server/workspace ID,
+or static recipient literal enters ADE executable code, defaults, templates, scripts,
+schedules, or plugins, while keeping narrow, auditable exceptions for test fixtures,
+protocol constants, and inert historical records.
+
+USAGE
+  ade-recipient-lint [--root DIR] [--json] [--list] [FILE ...]
+
+EXIT CODES
+  0  clean (zero findings)
+  1  findings detected
+  2  could not run (usage, git error, symlinked/unsafe path, unreadable or malformed file)
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import stat
+import subprocess
+import sys
+import tomllib
+import unicodedata
+from typing import Any
+
+MAX_FILE_BYTES = 2 * 1024 * 1024
+GIT_TIMEOUT = 60
+GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+)
+
+# Narrow protocol-constant exceptions (RFC/standard fixed GUIDs, never recipients).
+PROTOCOL_UUIDS: frozenset[str] = frozenset({
+    "258eafa5-e914-47da-95ca-c5ab0dc85b11",  # RFC 6455 §1.3 WebSocket handshake magic GUID
+})
+
+# Narrow sentinel/placeholder UUIDs permitted ONLY in executable source code (never in
+# schedules, installer templates, or config defaults).
+CODE_NIL_UUIDS: frozenset[str] = frozenset({
+    "00000000-0000-0000-0000-000000000000",  # RFC 4122 / RFC 9562 Nil UUID
+    "00000000-0000-4000-8000-000000000000",  # v4-shaped Nil placeholder (e.g. NIL_UUID)
+    "ffffffff-ffff-ffff-ffff-ffffffffffff",  # RFC 9562 Max UUID sentinel
+})
+
+# Narrow inert historical data fields inside active config/example TOML files.
+# Each entry is (repo_relative_path, dotted_pattern) where '*' matches list indices.
+HISTORICAL_TOML_FIELDS: frozenset[tuple[str, str]] = frozenset({
+    ("config/fork-picks.toml", "pick.*.notes"),
+    ("skills/rollout/examples/paseo.rollout.toml", "quiet.allow.*.ruling"),
+})
+
+# Top-level directories strictly excluded as inert documentation, history, or test suites.
+EXCLUDED_TOP_DIRS: frozenset[str] = frozenset({
+    "tests",
+    "docs",
+    "changelog.d",
+    "research",
+    "experiments",
+})
+
+# Any path containing one of these directory segments is a test suite or fixture.
+TEST_DIR_SEGMENTS: frozenset[str] = frozenset({
+    "test",
+    "tests",
+    "__tests__",
+    "fixtures",
+})
+
+# Exact repo-relative files excluded as inert metadata/docs.
+EXCLUDED_EXACT_FILES: frozenset[str] = frozenset({
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "LICENSE",
+    "README.md",
+    "skills-lock.json",
+    ".gitignore",
+    ".gitleaksignore",
+    ".gnu-tools-check-ignore",
+    ".ignore",
+    ".worktreeinclude",
+})
+
+# Inert prose/license/ignore filenames excluded anywhere in the tree.
+EXCLUDED_BASENAMES: frozenset[str] = frozenset({
+    "LICENSE",
+    "README.md",
+    "UPSTREAM.md",
+    ".gitignore",
+})
+
+# Inert prose extensions (Markdown docs, skill instructions, prompt prose, Cursor rules).
+PROSE_EXTENSIONS: frozenset[str] = frozenset({
+    ".md",
+    ".mdc",
+})
+
+BINARY_EXTENSIONS: frozenset[str] = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".icns", ".pdf",
+    ".woff", ".woff2", ".ttf", ".otf", ".zip", ".gz", ".tar", ".tgz",
+    ".sqlite", ".db", ".pyc", ".so", ".dylib", ".bin",
+})
+
+UUID_RE = re.compile(
+    r"(?<![0-9a-fA-F-])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F-])"
+)
+SERVER_ID_RE = re.compile(r"(?<![A-Za-z0-9_-])srv_[A-Za-z0-9_-]{8,}\b")
+WORKSPACE_ID_RE = re.compile(r"(?<![0-9a-fA-F_])wks_[0-9a-fA-F]{12,}\b")
+
+# Short hex agent ID (7-8 lowercase hex chars with at least one digit to avoid English hex words).
+SHORT_HEX_TOKEN_RE = re.compile(r"^[0-9a-f]{7,8}\Z")
+
+
+def is_short_hex_id(token: str) -> bool:
+    """True when `token` is a 7-8 char lowercase hex ID containing at least one digit."""
+    return bool(SHORT_HEX_TOKEN_RE.fullmatch(token)) and any("0" <= c <= "9" for c in token)
+
+
+RECIPIENT_FLAGS: frozenset[str] = frozenset({
+    "--lead",
+    "--requester",
+    "--to",
+    "--watcher",
+    "--worker",
+    "--target",
+    "--agent",
+    "--agent-id",
+    "--recipient",
+})
+
+RECIPIENT_ENV_NAMES: frozenset[str] = frozenset({
+    "ADE_SUPERVISOR_LEAD",
+    "PASEO_AGENT_ID",
+    "ADE_ALLOW_ARCHIVED_SEND",
+    "ADE_ALLOW_REPLACED_SEND",
+    "ADE_ALLOW_RETIRED_OPEN",
+    "ADE_RECIPIENT",
+    "ADE_WATCHER_ID",
+})
+
+RECIPIENT_FIELD_NAMES: frozenset[str] = frozenset({
+    "lead",
+    "lead_id",
+    "requester",
+    "requester_id",
+    "recipient",
+    "recipient_id",
+    "watcher",
+    "watcher_id",
+    "target_agent",
+    "target_agent_id",
+    "default_lead",
+    "default_watcher",
+    "default_recipient",
+    "supervisor_lead",
+})
+
+EMAIL_FIELD_NAMES: frozenset[str] = frozenset({
+    "recipient",
+    "recipient_email",
+    "default_recipient",
+    "notify_to",
+    "notify_email",
+    "to_email",
+    "mail_to",
+    "escalation_to",
+    "alert_email",
+    "chief_email",
+})
+
+SHORT_FLAG_TARGET_RE = re.compile(
+    r"(?:--lead|--requester|--to|--watcher|--worker|--target|--agent-id|--agent|--recipient)"
+    r"(?:[ \t]*=[ \t]*|[ \t]+)['\"]?([0-9a-f]{7,8})\b"
+)
+
+SHORT_ENV_TARGET_RE = re.compile(
+    r"\b(?:ADE_SUPERVISOR_LEAD|PASEO_AGENT_ID|ADE_ALLOW_ARCHIVED_SEND|ADE_ALLOW_REPLACED_SEND"
+    r"|ADE_ALLOW_RETIRED_OPEN|ADE_RECIPIENT|ADE_WATCHER_ID)['\"]?[ \t]*[:=][ \t]*['\"]?([0-9a-f]{7,8})\b"
+)
+
+SHORT_FIELD_ASSIGN_RE = re.compile(
+    r"(?i)\b(?:"
+    + "|".join(sorted(RECIPIENT_FIELD_NAMES, key=len, reverse=True))
+    + r")['\"]?[ \t]*[:=][ \t]*['\"]?([0-9a-f]{7,8})\b"
+)
+
+PASEO_GLOBAL_VALUE_OPTS: frozenset[str] = frozenset({
+    "--host",
+    "-H",
+    "--home",
+    "--url",
+    "--server",
+    "--server-id",
+    "--config",
+    "--timeout",
+    "-o",
+    "--format",
+})
+PASEO_SEND_VALUE_OPTS: frozenset[str] = frozenset({
+    "--behavior",
+    "--prompt",
+    "--prompt-file",
+    "--image",
+    "--host",
+    "-H",
+    "--home",
+    "--origin",
+    "--delivery-class",
+    "--max-queue-wait",
+    "--ack",
+    "--check-ack",
+    "--peer-server",
+    "-o",
+    "--format",
+})
+
+
+def _find_paseo_send_arg_start(items: list[tuple[str | None, int]], start: int) -> tuple[int | None, int]:
+    """Return `(arg_start, stop_pos)` after `[global-opts] [agent] send`, or `(None, stop_pos)`."""
+    skip_val = False
+    seen_agent = False
+    pos = start
+    while pos < len(items):
+        val, _ = items[pos]
+        if skip_val:
+            skip_val = False
+            pos += 1
+            continue
+        if val is None:
+            return None, pos
+        sval = val.strip()
+        if sval in PASEO_GLOBAL_VALUE_OPTS:
+            skip_val = True
+            pos += 1
+            continue
+        if sval.startswith("-"):
+            pos += 1
+            continue
+        if sval == "agent" and not seen_agent:
+            seen_agent = True
+            pos += 1
+            continue
+        if sval == "send":
+            return pos + 1, pos + 1
+        return None, pos
+    return None, pos
+
+
+MAX_SUBSHELL_DEPTH = 16
+
+
+def _tokenize_shell_commands(text: str) -> list[list[tuple[str, bool]]]:
+    """Single-pass O(N) quote- and substitution-aware command segmentation.
+
+    Splits segments on unquoted `\\n`, `;`, `|`, `&`, and pushes bounded frames for `$(...)`
+    and backtick command substitutions (both unquoted and inside double quotes) so embedded
+    `paseo send` commands are tokenized cleanly while occupying a single slot in the outer command.
+    """
+    segments: list[list[tuple[str, bool]]] = []
+    # Each frame: [tokens, cur_chars, has_token, had_quotes, quote, close_kind, paren_depth]
+    stack: list[list[Any]] = [[[], [], False, False, None, None, 0]]
+
+    def flush_token(frame: list[Any]) -> None:
+        if frame[2]:
+            frame[0].append(("".join(frame[1]), frame[3]))
+            frame[1] = []
+            frame[2] = False
+            frame[3] = False
+
+    def flush_segment(frame: list[Any]) -> None:
+        flush_token(frame)
+        if frame[0]:
+            segments.append(frame[0])
+            frame[0] = []
+
+    n = len(text)
+    i = 0
+    while i < n:
+        frame = stack[-1]
+        quote: str | None = frame[4]
+        close_kind: str | None = frame[5]
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if quote == "'":
+            if ch == "'":
+                frame[4] = None
+            else:
+                frame[1].append(ch)
+            i += 1
+            continue
+
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                frame[1].append(nxt)
+                i += 2
+                continue
+            if ch == "$" and nxt == "(" and len(stack) < MAX_SUBSHELL_DEPTH:
+                frame[2] = True
+                stack.append([[], [], False, False, None, ")", 0])
+                i += 2
+                continue
+            if ch == "`" and close_kind != "`" and len(stack) < MAX_SUBSHELL_DEPTH:
+                frame[2] = True
+                stack.append([[], [], False, False, None, "`", 0])
+                i += 1
+                continue
+            if ch == '"':
+                frame[4] = None
+            else:
+                frame[1].append(ch)
+            i += 1
+            continue
+
+        # Unquoted state in current frame.
+        if ch == "\\" and i + 1 < n:
+            frame[1].append(nxt)
+            frame[2] = True
+            i += 2
+            continue
+        if ch == "$" and nxt == "(" and len(stack) < MAX_SUBSHELL_DEPTH:
+            frame[2] = True
+            stack.append([[], [], False, False, None, ")", 0])
+            i += 2
+            continue
+        if ch == "`":
+            if close_kind == "`":
+                flush_segment(frame)
+                stack.pop()
+                i += 1
+                continue
+            if len(stack) < MAX_SUBSHELL_DEPTH:
+                frame[2] = True
+                stack.append([[], [], False, False, None, "`", 0])
+                i += 1
+                continue
+        if ch == "(" and close_kind == ")":
+            frame[6] += 1
+            flush_segment(frame)
+            i += 1
+            continue
+        if ch == ")" and close_kind == ")":
+            if frame[6] > 0:
+                frame[6] -= 1
+                flush_segment(frame)
+            else:
+                flush_segment(frame)
+                stack.pop()
+            i += 1
+            continue
+        if ch in "\n;|&":
+            flush_segment(frame)
+            i += 1
+            continue
+        if ch in " \t\r":
+            flush_token(frame)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            frame[4] = ch
+            frame[2] = True
+            frame[3] = True
+            i += 1
+            continue
+        frame[1].append(ch)
+        frame[2] = True
+        i += 1
+
+    while stack:
+        flush_segment(stack.pop())
+    return segments
+
+
+def _scan_shell_segment(tokens: list[tuple[str, bool]], hits: list[str], depth: int) -> None:
+    """Single-pass O(K) scan of one tokenized command segment for short Paseo send recipients."""
+    argv: list[tuple[str | None, int]] = [(tok.strip("`,()"), 1) for tok, _ in tokens]
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx][0]
+        assert tok is not None
+        base = _argv_basename(tok)
+        arg_start: int | None = None
+        next_idx = idx + 1
+        if base == "ade-send-registered":
+            arg_start = idx + 1
+        elif base == "paseo":
+            arg_start, stop_pos = _find_paseo_send_arg_start(argv, idx + 1)
+            next_idx = max(idx + 1, stop_pos)
+        else:
+            if (
+                depth == 0
+                and tokens[idx][1]
+                and "send" in tok
+                and ("paseo" in tok or "ade-send-registered" in tok)
+            ):
+                for inner in _tokenize_shell_commands(tok):
+                    _scan_shell_segment(inner, hits, depth + 1)
+            idx += 1
+            continue
+
+        if arg_start is None:
+            idx = next_idx
+            continue
+
+        skip_next = False
+        after_dd = False
+        pos = arg_start
+        while pos < len(argv):
+            sval = argv[pos][0]
+            assert sval is not None
+            pos += 1
+            if skip_next:
+                skip_next = False
+                continue
+            if not after_dd:
+                if sval == "--":
+                    after_dd = True
+                    continue
+                if sval in PASEO_SEND_VALUE_OPTS:
+                    skip_next = True
+                    continue
+                if sval.startswith("-"):
+                    continue
+            if is_short_hex_id(sval):
+                hits.append(sval)
+            # First non-option positional argument occupies the target slot; stop once seen.
+            break
+        idx = max(idx + 1, pos)
+
+
+def _find_paseo_send_short_ids(text: str) -> list[str]:
+    """Linear O(N) quote-aware scan for 7-8 hex short agent IDs in direct Paseo send commands."""
+    if "send" not in text or ("paseo" not in text and "ade-send-registered" not in text):
+        return []
+    hits: list[str] = []
+    for segment in _tokenize_shell_commands(text):
+        _scan_shell_segment(segment, hits, depth=0)
+    return hits
+
+
+EMAIL_SEARCH_RE = re.compile(r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,}))(?![A-Za-z0-9.-])")
+EMAIL_ASSIGN_RE = re.compile(
+    r"(?i)\b(?:"
+    + "|".join(sorted(EMAIL_FIELD_NAMES, key=len, reverse=True))
+    + r")['\"]?[ \t]*[:=][ \t]*([^\n#;]+)"
+)
+SAFE_EXAMPLE_DOMAINS: frozenset[str] = frozenset({
+    "example.com",
+    "example.org",
+    "example.net",
+    "invalid",
+    "localhost",
+})
+
+TEST_FILE_RE = re.compile(
+    r"(?:^test_.*\.py$|_test\.(?:py|go)$|\.(?:test|spec)\.(?:js|mjs|cjs|ts|mts|cts|jsx|tsx)$)"
+)
+
+
+class LintError(Exception):
+    """Fail-closed operational or input validation error."""
+
+
+def sanitize(text: str, limit: int = 240) -> str:
+    """Strip control, format, and line-separator characters for safe diagnostics."""
+    out: list[str] = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if ch in "\r\n\t" or cat in ("Cc", "Cf", "Zl", "Zp"):
+            out.append(" ")
+        else:
+            out.append(ch)
+    cleaned = " ".join("".join(out).split())
+    return cleaned[:limit]
+
+
+def is_excluded_path(rel: str) -> str | None:
+    """Return an exclusion reason if `rel` is outside runtime coverage, else None."""
+    parts = Path(rel).parts
+    if not parts:
+        return "empty"
+    if rel in EXCLUDED_EXACT_FILES:
+        return "inert-doc"
+    if parts[0] in EXCLUDED_TOP_DIRS:
+        return "test-fixture" if parts[0] == "tests" else "inert-doc"
+    if any(seg in TEST_DIR_SEGMENTS for seg in parts[:-1]):
+        return "test-fixture"
+    name = parts[-1]
+    if TEST_FILE_RE.search(name):
+        return "test-fixture"
+    if name in EXCLUDED_BASENAMES:
+        return "inert-doc"
+    suffix = Path(name).suffix.lower()
+    if suffix in PROSE_EXTENSIONS:
+        return "inert-doc"
+    if suffix in BINARY_EXTENSIONS:
+        return "binary"
+    return None
+
+
+def _check_safe_rel(root: Path, rel: str, checked_dirs: set[str]) -> Path | None:
+    """Validate that `rel` is a UTF-8 relative regular file with no symlinked ancestors."""
+    try:
+        rel.encode("utf-8")
+    except UnicodeEncodeError:
+        raise LintError(f"non-UTF-8 tracked path refused: {rel.encode('utf-8', 'surrogateescape')!r}") from None
+    parts = rel.split("/")
+    if os.path.isabs(rel) or any(part in ("", ".", "..") or part.casefold() == ".git" for part in parts):
+        raise LintError(f"unsafe path refused: {sanitize(rel)}")
+    for depth in range(1, len(parts)):
+        parent = "/".join(parts[:depth])
+        if parent not in checked_dirs:
+            if os.path.islink(root / parent):
+                raise LintError(f"refusing symlinked directory {sanitize(parent)} for {sanitize(rel)}")
+            checked_dirs.add(parent)
+    target = root / rel
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise LintError(f"cannot stat {sanitize(rel)}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return target
+
+
+def discover_files(root: Path, explicit: list[str] | None = None) -> list[str]:
+    """Return sorted repo-relative paths of tracked regular files (or walked files if not a git repo)."""
+    checked_dirs: set[str] = set()
+    if explicit:
+        out: list[str] = []
+        for raw in explicit:
+            rel = raw.replace("\\", "/")
+            while rel.startswith("./"):
+                rel = rel[2:]
+            target = _check_safe_rel(root, rel, checked_dirs)
+            if target is None:
+                raise LintError(f"explicit path is missing or not a regular file: {sanitize(raw)}")
+            out.append(rel)
+        return sorted(set(out))
+
+    if (root / ".git").exists():
+        env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), "-c", "core.fsmonitor=false", "ls-files", "-z"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=GIT_TIMEOUT,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise LintError(f"git ls-files failed: {exc}") from exc
+        if proc.returncode != 0:
+            detail = sanitize(proc.stderr.decode("utf-8", "replace"))
+            raise LintError(f"git ls-files exited {proc.returncode}: {detail}")
+        files: list[str] = []
+        for raw in proc.stdout.split(b"\0"):
+            if not raw:
+                continue
+            rel = os.fsdecode(raw)
+            if _check_safe_rel(root, rel, checked_dirs) is not None:
+                files.append(rel)
+        return sorted(set(files))
+
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git" and not os.path.islink(os.path.join(dirpath, d)))
+        for fn in sorted(filenames):
+            full = Path(dirpath) / fn
+            rel = full.relative_to(root).as_posix()
+            if _check_safe_rel(root, rel, checked_dirs) is not None:
+                files.append(rel)
+    return sorted(set(files))
+
+
+def read_text_bounded(path: Path, rel: str) -> str | None:
+    """Read UTF-8 file text up to MAX_FILE_BYTES without following symlinks; None for binary."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise LintError(f"cannot open {sanitize(rel)}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_size > MAX_FILE_BYTES:
+            raise LintError(f"{sanitize(rel)} exceeds {MAX_FILE_BYTES} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise LintError(f"{sanitize(rel)} exceeded {MAX_FILE_BYTES} bytes during read")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if b"\x00" in raw:
+        raise LintError(f"{sanitize(rel)} contains NUL bytes (binary/UTF-16 runtime file refused)")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise LintError(f"{sanitize(rel)} is not valid UTF-8: {exc}") from exc
+
+
+def _is_code_file(rel: str, kind: str) -> bool:
+    """True for executable source code where RFC Nil/placeholder UUID constants may appear."""
+    if rel.startswith(("config/", "launchd/", "agents/", "companion/", "secrets/")):
+        return False
+    return kind in ("python", "js", "swift", "shell")
+
+
+def _check_uuid_allowed(value: str, rel: str, kind: str) -> bool:
+    low = value.lower()
+    if low in PROTOCOL_UUIDS:
+        return True
+    if low in CODE_NIL_UUIDS and _is_code_file(rel, kind):
+        return True
+    return False
+
+
+def _find_unsafe_emails(value: str) -> list[str]:
+    """Return non-example email addresses embedded in a recipient field value."""
+    if "@" not in value:
+        return []
+    bad: list[str] = []
+    for m in EMAIL_SEARCH_RE.finditer(value):
+        addr = m.group(1)
+        domain = m.group(2).lower()
+        if domain in SAFE_EXAMPLE_DOMAINS or domain.endswith(".example"):
+            continue
+        bad.append(addr)
+    return bad
+
+
+def _make_finding(rel: str, line: int, rule: str, value: str, detail: str) -> dict[str, Any]:
+    return {
+        "file": sanitize(rel),
+        "line": line,
+        "rule": rule,
+        "value": sanitize(value, 80),
+        "detail": sanitize(detail, 180),
+    }
+
+
+def _scan_string_value(
+    rel: str,
+    line: int,
+    text: str,
+    kind: str,
+    findings: list[dict[str, Any]],
+    *,
+    field_name: str | None = None,
+) -> None:
+    """Check one runtime string literal for hardcoded UUIDs, Paseo IDs, or recipient targets."""
+    if len(text) < 7:
+        return
+
+    if len(text) >= 36 and "-" in text:
+        for m in UUID_RE.finditer(text):
+            u = m.group(0)
+            if not _check_uuid_allowed(u, rel, kind):
+                findings.append(_make_finding(rel, line, "hardcoded-uuid", u, "hardcoded UUID literal in runtime file"))
+
+    if "srv_" in text:
+        for m in SERVER_ID_RE.finditer(text):
+            findings.append(_make_finding(rel, line, "hardcoded-paseo-id", m.group(0), "hardcoded Paseo server ID literal"))
+
+    if "wks_" in text:
+        for m in WORKSPACE_ID_RE.finditer(text):
+            findings.append(_make_finding(rel, line, "hardcoded-paseo-id", m.group(0), "hardcoded Paseo workspace ID literal"))
+
+    if "--" in text:
+        for m in SHORT_FLAG_TARGET_RE.finditer(text):
+            if is_short_hex_id(m.group(1)):
+                findings.append(_make_finding(rel, line, "hardcoded-short-recipient", m.group(1), "hardcoded short agent ID in recipient flag"))
+
+    if "=" in text or ":" in text:
+        for m in SHORT_ENV_TARGET_RE.finditer(text):
+            if is_short_hex_id(m.group(1)):
+                findings.append(_make_finding(rel, line, "hardcoded-short-recipient", m.group(1), "hardcoded short agent ID in recipient env assignment"))
+
+    if "send" in text:
+        for short_id in _find_paseo_send_short_ids(text):
+            findings.append(_make_finding(rel, line, "hardcoded-short-recipient", short_id, "hardcoded short agent ID in Paseo send command"))
+
+    if field_name:
+        raw_field = field_name.strip()
+        low_field = raw_field.lower()
+        stripped = text.strip()
+        if raw_field in RECIPIENT_ENV_NAMES and is_short_hex_id(stripped):
+            findings.append(_make_finding(rel, line, "hardcoded-short-recipient", stripped, f"hardcoded short agent ID in `{raw_field}`"))
+        if low_field in RECIPIENT_FIELD_NAMES and is_short_hex_id(stripped):
+            findings.append(_make_finding(rel, line, "hardcoded-short-recipient", stripped, f"hardcoded short agent ID in `{low_field}`"))
+        if low_field in EMAIL_FIELD_NAMES:
+            for email in _find_unsafe_emails(stripped):
+                findings.append(_make_finding(rel, line, "hardcoded-email-recipient", email, f"hardcoded email recipient in `{low_field}`"))
+
+
+def _argv_basename(token: str) -> str:
+    return token.strip().replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _scan_argv(
+    rel: str,
+    items: list[tuple[str | None, int]],
+    *,
+    context: str,
+) -> list[dict[str, Any]]:
+    """Scan an argv-like sequence of `(literal_or_None, lineno)` items for short recipients.
+
+    `None` represents an unknown/dynamic element (Python AST expression, `*starred` unpack,
+    or non-string JSON/plist entry): when an option value is expected it consumes that value
+    slot; otherwise it occupies the positional recipient slot so a following hex-shaped
+    prompt string is never misclassified as the recipient.
+    """
+    findings: list[dict[str, Any]] = []
+    for idx, (tok, _line) in enumerate(items):
+        if tok is None:
+            continue
+        stripped = tok.strip()
+        if stripped in RECIPIENT_FLAGS and idx + 1 < len(items):
+            nxt_val, nxt_line = items[idx + 1]
+            if nxt_val is not None and is_short_hex_id(nxt_val.strip()):
+                findings.append(_make_finding(
+                    rel, nxt_line, "hardcoded-short-recipient", nxt_val.strip(),
+                    f"hardcoded short agent ID after `{stripped}` in {context}",
+                ))
+            continue
+
+        base = _argv_basename(stripped)
+        arg_start: int | None = None
+        if base == "ade-send-registered":
+            arg_start = idx + 1
+        elif base == "paseo":
+            arg_start, _ = _find_paseo_send_arg_start(items, idx + 1)
+
+        if arg_start is not None:
+            skip_next = False
+            after_dd = False
+            for aval, arg_line in items[arg_start:]:
+                if aval is None:
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    # Dynamic/unknown positional item occupies the recipient slot.
+                    break
+                sval = aval.strip()
+                if skip_next:
+                    skip_next = False
+                    continue
+                if not after_dd:
+                    if sval == "--":
+                        after_dd = True
+                        continue
+                    if sval in PASEO_SEND_VALUE_OPTS:
+                        skip_next = True
+                        continue
+                    if sval.startswith("-"):
+                        continue
+                if is_short_hex_id(sval):
+                    findings.append(_make_finding(
+                        rel, arg_line, "hardcoded-short-recipient", sval,
+                        f"hardcoded short agent ID in Paseo send {context}",
+                    ))
+                break
+    return findings
+
+
+def _docstring_nodes(tree: ast.AST) -> set[int]:
+    """Return `id(node)` for true module, class, and function docstring Constant nodes."""
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.body and isinstance(node.body[0], ast.Expr):
+                val = node.body[0].value
+                if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                    ids.add(id(val))
+    return ids
+
+
+def _scan_python(rel: str, text: str) -> list[dict[str, Any]]:
+    try:
+        tree = ast.parse(text, filename=rel)
+    except SyntaxError as exc:
+        raise LintError(f"cannot parse Python file {sanitize(rel)}: {exc.msg} (line {exc.lineno})") from exc
+
+    doc_ids = _docstring_nodes(tree)
+    findings: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, str]] = set()
+
+    def add_unique(items: list[dict[str, Any]]) -> None:
+        for f in items:
+            key = (f["line"], f["rule"], f["value"])
+            if key not in seen:
+                seen.add(key)
+                findings.append(f)
+
+    def str_val(node: ast.AST | None, depth: int = 0) -> str | None:
+        if depth > 16 or node is None:
+            return None
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = str_val(node.left, depth + 1)
+            right = str_val(node.right, depth + 1)
+            if left is not None and right is not None and len(left) + len(right) <= 4096:
+                return left + right
+        return None
+
+    for node in ast.walk(tree):
+        # All executable string constants (excluding module/class/function docstrings).
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in doc_ids:
+                continue
+            local: list[dict[str, Any]] = []
+            _scan_string_value(rel, node.lineno, node.value, "python", local)
+            add_unique(local)
+
+        # Folded constant string concatenation (e.g. "15d8178c-" + "9bce-41ea-a6ca-e64a8992cce5").
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            folded = str_val(node)
+            if folded is not None:
+                local = []
+                _scan_string_value(rel, node.lineno, folded, "python", local)
+                add_unique(local)
+
+        # Function default parameters: def notify(lead="15d8178c", recipient="ops@real.example.invalid")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            pos_args = list(node.args.posonlyargs) + list(node.args.args)
+            defaults = list(node.args.defaults)
+            if defaults:
+                for arg_node, def_node in zip(pos_args[-len(defaults):], defaults, strict=True):
+                    val = str_val(def_node)
+                    if val is not None:
+                        local = []
+                        _scan_string_value(rel, def_node.lineno, val, "python", local, field_name=arg_node.arg)
+                        add_unique(local)
+            for arg_node, def_node in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True):
+                val = str_val(def_node)
+                if val is not None and def_node is not None:
+                    local = []
+                    _scan_string_value(rel, def_node.lineno, val, "python", local, field_name=arg_node.arg)
+                    add_unique(local)
+
+        # Named/subscript assignments: recipient = "15d8178c", cfg["lead"] = "15d8178c",
+        # os.environ["PASEO_AGENT_ID"] = "15d8178c", alert_email = "user@domain"
+        elif isinstance(node, ast.Assign):
+            val = str_val(node.value)
+            if val is not None:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        name = tgt.id
+                    elif isinstance(tgt, ast.Attribute):
+                        name = tgt.attr
+                    elif isinstance(tgt, ast.Subscript):
+                        name = str_val(tgt.slice)
+                    else:
+                        name = None
+                    if name:
+                        local = []
+                        _scan_string_value(rel, node.lineno, val, "python", local, field_name=name)
+                        add_unique(local)
+
+        elif isinstance(node, ast.AnnAssign):
+            val = str_val(node.value)
+            if val is not None:
+                tgt = node.target
+                if isinstance(tgt, ast.Name):
+                    name = tgt.id
+                elif isinstance(tgt, ast.Attribute):
+                    name = tgt.attr
+                elif isinstance(tgt, ast.Subscript):
+                    name = str_val(tgt.slice)
+                else:
+                    name = None
+                if name:
+                    local = []
+                    _scan_string_value(rel, node.lineno, val, "python", local, field_name=name)
+                    add_unique(local)
+
+        # Keyword arguments: send(requester="15d8178c", lead="15d8178c", recipient="foo@bar.com")
+        elif isinstance(node, ast.Call):
+            for kw in node.keywords:
+                val = str_val(kw.value)
+                if kw.arg and val is not None:
+                    local = []
+                    _scan_string_value(rel, kw.lineno, val, "python", local, field_name=kw.arg)
+                    add_unique(local)
+
+        # Dict literals: {"lead": "15d8178c", "ADE_SUPERVISOR_LEAD": "15d8178c"}
+        elif isinstance(node, ast.Dict):
+            for k_node, v_node in zip(node.keys, node.values, strict=True):
+                k = str_val(k_node)
+                v = str_val(v_node)
+                if k is not None and v is not None:
+                    local = []
+                    if k in RECIPIENT_ENV_NAMES and is_short_hex_id(v.strip()):
+                        local.append(_make_finding(rel, v_node.lineno, "hardcoded-short-recipient", v.strip(), f"hardcoded short agent ID in `{k}`"))
+                    _scan_string_value(rel, v_node.lineno, v, "python", local, field_name=k)
+                    add_unique(local)
+
+        # Argv list/tuple literals: ["paseo", "send", "--behavior", "queue", "15d8178c", "msg"]
+        # or ["--lead", "15d8178c"]
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            items = [(str_val(elt), elt.lineno) for elt in node.elts]
+            add_unique(_scan_argv(rel, items, context="argv"))
+
+    return findings
+
+
+def _find_line(lines: list[str], needle: str, start: int = 0) -> int:
+    for idx in range(start, len(lines)):
+        if needle in lines[idx]:
+            return idx + 1
+    for idx, line in enumerate(lines):
+        if needle in line:
+            return idx + 1
+    return 1
+
+
+def _scan_toml(rel: str, text: str) -> list[dict[str, Any]]:
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise LintError(f"cannot parse TOML file {sanitize(rel)}: {exc}") from exc
+
+    lines = text.splitlines()
+    findings: list[dict[str, Any]] = []
+
+    def walk(obj: Any, path_parts: list[str], field: str | None = None) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(k, str):
+                    local: list[dict[str, Any]] = []
+                    _scan_string_value(rel, _find_line(lines, k), k, "toml", local)
+                    findings.extend(local)
+                walk(v, [*path_parts, str(k)], str(k))
+        elif isinstance(obj, list):
+            items = [(item, 1) if isinstance(item, str) else (None, 1) for item in obj]
+            for f in _scan_argv(rel, items, context="TOML argv"):
+                f["line"] = _find_line(lines, f["value"])
+                findings.append(f)
+            for item in obj:
+                walk(item, [*path_parts, "*"], field)
+        elif isinstance(obj, str):
+            dotted = ".".join(path_parts)
+            if (rel, dotted) in HISTORICAL_TOML_FIELDS:
+                return
+            local = []
+            _scan_string_value(rel, 1, obj, "toml", local, field_name=field)
+            for f in local:
+                f["line"] = _find_line(lines, f["value"])
+                findings.append(f)
+
+    walk(data, [])
+    dedup: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, str]] = set()
+    for f in findings:
+        key = (f["line"], f["rule"], f["value"])
+        if key not in seen:
+            seen.add(key)
+            dedup.append(f)
+    return dedup
+
+
+def _scan_json(rel: str, text: str) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise LintError(f"cannot parse JSON file {sanitize(rel)}: {exc}") from exc
+
+    lines = text.splitlines()
+    findings: list[dict[str, Any]] = []
+
+    def walk(obj: Any, field: str | None = None) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(k, str):
+                    local: list[dict[str, Any]] = []
+                    _scan_string_value(rel, _find_line(lines, k), k, "json", local)
+                    findings.extend(local)
+                    if isinstance(v, str) and k in RECIPIENT_ENV_NAMES and is_short_hex_id(v.strip()):
+                        findings.append(_make_finding(
+                            rel, _find_line(lines, v.strip()), "hardcoded-short-recipient", v.strip(),
+                            f"hardcoded short agent ID in JSON key `{k}`",
+                        ))
+                walk(v, str(k))
+        elif isinstance(obj, list):
+            items = [(item, 1) if isinstance(item, str) else (None, 1) for item in obj]
+            for f in _scan_argv(rel, items, context="JSON argv"):
+                f["line"] = _find_line(lines, f["value"])
+                findings.append(f)
+            for item in obj:
+                walk(item, field)
+        elif isinstance(obj, str):
+            local = []
+            _scan_string_value(rel, 1, obj, "json", local, field_name=field)
+            for f in local:
+                f["line"] = _find_line(lines, f["value"])
+                findings.append(f)
+
+    walk(data)
+    dedup: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, str]] = set()
+    for f in findings:
+        key = (f["line"], f["rule"], f["value"])
+        if key not in seen:
+            seen.add(key)
+            dedup.append(f)
+    return dedup
+
+
+def _scan_plist(rel: str, text: str) -> list[dict[str, Any]]:
+    # Launchd plist comments often mention CLI flags containing `--` (matching bin/ade_sched.py).
+    stripped = re.sub(r"<!--.*?-->", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
+    try:
+        data = plistlib.loads(stripped.encode("utf-8"))
+    except Exception as exc:  # noqa: BLE001 - plistlib raises InvalidFileException or ExpatError
+        raise LintError(f"cannot parse plist/XML file {sanitize(rel)}: {exc}") from exc
+
+    lines = stripped.splitlines()
+    findings: list[dict[str, Any]] = []
+
+    def add_findings(val: str, field_name: str | None = None) -> None:
+        local: list[dict[str, Any]] = []
+        _scan_string_value(rel, 1, val, "plist", local, field_name=field_name)
+        for f in local:
+            f["line"] = _find_line(lines, f["value"])
+            findings.append(f)
+
+    def walk(obj: Any, field: str | None = None) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(k, str):
+                    add_findings(k)
+                    if isinstance(v, str) and k in RECIPIENT_ENV_NAMES and is_short_hex_id(v.strip()):
+                        findings.append(_make_finding(
+                            rel, _find_line(lines, v.strip()), "hardcoded-short-recipient", v.strip(),
+                            f"hardcoded short agent ID in plist key `{k}`",
+                        ))
+                walk(v, str(k))
+        elif isinstance(obj, list):
+            items = [(item, 1) if isinstance(item, str) else (None, 1) for item in obj]
+            for f in _scan_argv(rel, items, context="plist argv"):
+                f["line"] = _find_line(lines, f["value"])
+                findings.append(f)
+            for item in obj:
+                walk(item, field)
+        elif isinstance(obj, str):
+            add_findings(obj, field_name=field)
+
+    walk(data)
+    dedup: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, str]] = set()
+    for f in findings:
+        key = (f["line"], f["rule"], f["value"])
+        if key not in seen:
+            seen.add(key)
+            dedup.append(f)
+    return dedup
+
+
+def _strip_hash_comments(text: str) -> list[tuple[int, str]]:
+    """Strip `#` comments outside single/double quotes while preserving line numbers."""
+    result: list[tuple[int, str]] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        out: list[str] = []
+        in_sq = False
+        in_dq = False
+        escaped = False
+        for idx, ch in enumerate(line):
+            if escaped:
+                out.append(ch)
+                escaped = False
+                continue
+            if ch == "\\" and in_dq:
+                out.append(ch)
+                escaped = True
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+                out.append(ch)
+                continue
+            if ch == '"' and not in_sq:
+                in_dq = not in_dq
+                out.append(ch)
+                continue
+            if ch == "#" and not in_sq and not in_dq:
+                # Never treat `${#var}` or `${var#pat}` shell expansions as comments.
+                if idx == 0 or line[idx - 1].isspace() or line[idx - 1] in ";,[]()":
+                    break
+            out.append(ch)
+        result.append((lineno, "".join(out)))
+    return result
+
+
+def _join_shell_continuations(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Join physical shell lines ending with an unescaped trailing `\\`, keeping start line numbers."""
+    joined: list[tuple[int, str]] = []
+    cur_line: int | None = None
+    parts: list[str] = []
+    for lineno, text in lines:
+        stripped = text.rstrip(" \t")
+        bs = len(stripped) - len(stripped.rstrip("\\"))
+        if bs % 2 == 1:
+            if cur_line is None:
+                cur_line = lineno
+            parts.append(stripped[:-1])
+        else:
+            if cur_line is not None:
+                parts.append(text)
+                joined.append((cur_line, " ".join(parts)))
+                cur_line = None
+                parts = []
+            else:
+                joined.append((lineno, text))
+    if cur_line is not None:
+        joined.append((cur_line, " ".join(parts)))
+    return joined
+
+
+JS_REGEX_PREFIX_KEYWORDS: frozenset[str] = frozenset({
+    "return", "typeof", "void", "in", "of", "case", "else", "throw", "yield", "await", "delete", "new",
+})
+
+
+def _can_start_js_regex(out: list[str]) -> bool:
+    """Return True when a `/` at the end of `out` can begin a JS regular-expression literal."""
+    j = len(out) - 1
+    while j >= 0 and out[j] in " \t\r\n":
+        j -= 1
+    if j < 0:
+        return True
+    prev = out[j]
+    if prev in "=([{:;,!?&|^~+-*%<>":
+        return True
+    if prev.isalnum() or prev in "_$":
+        end = j + 1
+        while j >= 0 and (out[j].isalnum() or out[j] in "_$"):
+            j -= 1
+        word = "".join(out[j + 1:end])
+        return word in JS_REGEX_PREFIX_KEYWORDS
+    return False
+
+
+def _strip_c_style_comments(text: str, *, js_regex: bool = False) -> list[tuple[int, str]]:
+    """Strip `//` and `/* ... */` comments outside JS/TS/Swift string (and JS regex) literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    state = "code"
+    in_regex_class = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state == "code":
+            if ch == "/" and nxt == "/":
+                state = "line_comment"
+                i += 2
+                continue
+            if ch == "/" and nxt == "*":
+                state = "block_comment"
+                i += 2
+                continue
+            if js_regex and ch == "/" and nxt not in ("/", "*") and _can_start_js_regex(out):
+                state = "regex"
+                in_regex_class = False
+                out.append(ch)
+                i += 1
+                continue
+            if ch in ("'", '"', "`"):
+                state = ch
+                out.append(ch)
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+        elif state == "regex":
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "\n":
+                state = "code"
+                in_regex_class = False
+            elif ch == "[" and not in_regex_class:
+                in_regex_class = True
+            elif ch == "]" and in_regex_class:
+                in_regex_class = False
+            elif ch == "/" and not in_regex_class:
+                state = "code"
+            i += 1
+        elif state == "line_comment":
+            if ch == "\n":
+                out.append("\n")
+                state = "code"
+            i += 1
+        elif state == "block_comment":
+            if ch == "*" and nxt == "/":
+                state = "code"
+                i += 2
+                continue
+            if ch == "\n":
+                out.append("\n")
+            i += 1
+        else:
+            # Inside ', ", or ` string literal
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == state:
+                state = "code"
+            i += 1
+    return list(enumerate("".join(out).splitlines(), 1))
+
+
+def _scan_lines(rel: str, lines: list[tuple[int, str]], kind: str) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, str]] = set()
+    for lineno, line in lines:
+        if not line.strip():
+            continue
+        local: list[dict[str, Any]] = []
+        _scan_string_value(rel, lineno, line, kind, local)
+        if ":" in line or "=" in line:
+            for m in SHORT_FIELD_ASSIGN_RE.finditer(line):
+                if is_short_hex_id(m.group(1)):
+                    local.append(_make_finding(rel, lineno, "hardcoded-short-recipient", m.group(1), "hardcoded short agent ID in recipient field"))
+        if "@" in line:
+            for m in EMAIL_ASSIGN_RE.finditer(line):
+                for email in _find_unsafe_emails(m.group(1)):
+                    local.append(_make_finding(rel, lineno, "hardcoded-email-recipient", email, "hardcoded email recipient literal"))
+        for f in local:
+            key = (f["line"], f["rule"], f["value"])
+            if key not in seen:
+                seen.add(key)
+                findings.append(f)
+    return findings
+
+
+def classify_file(rel: str, text: str) -> str:
+    """Return parser kind for a covered runtime file."""
+    path = Path(rel)
+    name = path.name
+    suffix = path.suffix.lower()
+    if suffix == ".tmpl" or suffix == ".example":
+        return "template"
+    if suffix == ".py":
+        return "python"
+    if suffix == ".toml":
+        return "toml"
+    if suffix == ".json":
+        return "json"
+    if suffix == ".plist":
+        return "plist"
+    if suffix in (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx"):
+        return "js"
+    if suffix == ".swift":
+        return "swift"
+    if suffix in (".sh", ".bash", ".zsh"):
+        return "shell"
+    if suffix in (".yml", ".yaml"):
+        return "yaml"
+    if name == "justfile":
+        return "shell"
+    first_line = text.splitlines()[0] if text else ""
+    if first_line.startswith("#!"):
+        if "python" in first_line:
+            return "python"
+        if "node" in first_line:
+            return "js"
+        if re.search(r"\b(?:bash|zsh|sh)\b", first_line):
+            return "shell"
+    return "text"
+
+
+def scan_file(rel: str, text: str) -> list[dict[str, Any]]:
+    kind = classify_file(rel, text)
+    if kind == "python":
+        return _scan_python(rel, text)
+    if kind == "toml":
+        return _scan_toml(rel, text)
+    if kind == "json":
+        return _scan_json(rel, text)
+    if kind == "plist":
+        return _scan_plist(rel, text)
+    if kind == "js":
+        return _scan_lines(rel, _strip_c_style_comments(text, js_regex=True), kind)
+    if kind == "swift":
+        return _scan_lines(rel, _strip_c_style_comments(text, js_regex=False), kind)
+    # template, shell, yaml, text
+    if kind == "template" and rel.endswith(".json.tmpl"):
+        return _scan_lines(rel, list(enumerate(text.splitlines(), 1)), "template")
+    stripped_lines = _strip_hash_comments(text)
+    if kind == "shell":
+        stripped_lines = _join_shell_continuations(stripped_lines)
+    return _scan_lines(rel, stripped_lines, kind)
+
+
+def run_check(root: Path, explicit_files: list[str] | None = None, *, list_only: bool = False) -> dict[str, Any]:
+    root = root.resolve()
+    if not root.is_dir():
+        raise LintError(f"root is not a directory: {sanitize(str(root))}")
+    all_files = discover_files(root, explicit_files)
+    checked_files: list[str] = []
+    skipped_files: dict[str, str] = {}
+    findings: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for rel in all_files:
+        reason = is_excluded_path(rel)
+        if reason is not None:
+            skipped_files[rel] = reason
+            continue
+        try:
+            text = read_text_bounded(root / rel, rel)
+        except LintError as exc:
+            errors.append(str(exc))
+            continue
+        if text is None:
+            skipped_files[rel] = "binary"
+            continue
+        checked_files.append(rel)
+        if not list_only:
+            try:
+                findings.extend(scan_file(rel, text))
+            except LintError as exc:
+                errors.append(str(exc))
+
+    findings.sort(key=lambda f: (f["file"], f["line"], f["rule"], f["value"]))
+    return {
+        "tool": "ade-recipient-lint",
+        "root": sanitize(str(root)),
+        "checked_count": len(checked_files),
+        "checked_files": checked_files,
+        "skipped_count": len(skipped_files),
+        "findings": findings,
+        "errors": errors,
+        "ok": not findings and not errors,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ade-recipient-lint",
+        description="CI regression check for hardcoded runtime recipient literals in ADE.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--root", type=Path, default=Path("."), help="repository root to scan (default: .)")
+    parser.add_argument("--json", action="store_true", help="emit deterministic JSON report")
+    parser.add_argument("--list", action="store_true", help="list covered runtime files and exit 0")
+    parser.add_argument("files", nargs="*", help="optional repo-relative files to check")
+    args = parser.parse_args(argv)
+
+    try:
+        report = run_check(args.root, args.files or None, list_only=args.list)
+    except LintError as exc:
+        if args.json:
+            print(json.dumps({
+                "tool": "ade-recipient-lint",
+                "ok": False,
+                "findings": [],
+                "errors": [str(exc)],
+            }, indent=2, sort_keys=True))
+        else:
+            print(f"ade-recipient-lint: error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.list:
+        if args.json:
+            print(json.dumps({
+                "checked_files": report["checked_files"],
+                "errors": report["errors"],
+                "ok": not report["errors"],
+            }, indent=2))
+        else:
+            for rel in report["checked_files"]:
+                print(rel)
+            for e in report["errors"]:
+                print(f"ade-recipient-lint: error: {e}", file=sys.stderr)
+        return 2 if report["errors"] else 0
+
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        for f in report["findings"]:
+            print(f"{f['file']}:{f['line']}: {f['rule']}: {f['detail']} ({f['value']})")
+        for e in report["errors"]:
+            print(f"ade-recipient-lint: error: {e}", file=sys.stderr)
+        if report["ok"]:
+            print(
+                f"ade-recipient-lint: clean ({report['checked_count']} runtime files checked, "
+                f"{report['skipped_count']} excluded)"
+            )
+
+    if report["errors"]:
+        return 2
+    if report["findings"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

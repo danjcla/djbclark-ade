@@ -437,7 +437,7 @@ permission prompts. A successor lead labels its own workers with its own id and 
 the predecessor's id needs a hand step (2026-11-14; automatic `ade-net-resume` tracking strengthened
 2026-11-23; repo-keyed lead record + manual `link` added 2026-11-26): `ade-worker-run` adopts its windows and labelled workers, `finish` repoints
 `~/.local/state/djbclark-ade/supervisor/lead`, any legacy `--lead <predecessor>`
-`com.djbclark.ade-net-resume.plist` (and `--lead-file` installs read `supervisor/lead` each tick),
+`com.djbclark.ade-net-resume.plist` (and `--lead-file` installs read their configured resume file each tick),
 and the repo-keyed lead record readable via `~/src/djbclark-ade/bin/ade-lead-of <REPO>`,
 and the installed `ade-net-resume` / `ade-auto-permit` jobs and `fable-wait` follow the completed
 chain (`docs/self-session.md` C0, C0a, C0c). A repo whose recorded lead is closed, archived or gone (a lead that died with no

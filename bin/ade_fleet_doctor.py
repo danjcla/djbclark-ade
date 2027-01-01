@@ -40,6 +40,8 @@ REQUIRED_COMMITS = {
     1420: "d80d8db66cab1e22a327ff50e2b158a1bab3d50a",
     1374: "4f7b5ef97d05200bc8f70b287663d61ee57fd789",
 }
+TIMEOUT_RC = 124
+SECRETSPEC_RETRY_TIMEOUT_S = 15
 
 
 @dataclass(frozen=True)
@@ -65,8 +67,17 @@ def run(argv, *, discard=False, timeout=10, **kwargs):
                               stdout=subprocess.DEVNULL if discard else subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True, errors="replace",
                               timeout=timeout, check=False, **kwargs)
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, TIMEOUT_RC, "")
+    except OSError:
         return subprocess.CompletedProcess(argv, 125, "")
+
+
+def _run_secretspec(argv, *, discard=False, **kwargs):
+    result = run(argv, discard=discard, **kwargs)
+    if result.returncode == TIMEOUT_RC:
+        return run(argv, discard=discard, timeout=SECRETSPEC_RETRY_TIMEOUT_S, **kwargs)
+    return result
 
 
 def read_json(path):
@@ -235,15 +246,29 @@ def check_secrets(add, config):
     if executable is None:
         add("secretspec_missing", "operator", "CoordDaemon has no trusted sudo-secretspec executable", publish)
         return
-    installed = version(run([executable, "--version"]).stdout)
-    if installed is None:
-        add("secretspec_version_unknown", "operator", "Installed version could not be parsed", publish)
-    elif latest and installed < latest:
-        current_tag = "%d.%d.%d-sudo.%d" % installed
-        latest_tag = "%d.%d.%d-sudo.%d" % latest
-        add("secretspec_old", "operator", f"Installed {current_tag}, latest {latest_tag}", publish)
+    timeout_checks = []
+
+    def emit_timeouts():
+        if timeout_checks:
+            add("secretspec_check_timeout", "operator",
+                f"sudo-secretspec checks timed out (exit {TIMEOUT_RC}) for {', '.join(timeout_checks)}",
+                "Check host load/swap pressure and sudo-secretspec broker responsiveness, then rerun doctor",
+                len(timeout_checks))
+
+    version_proc = _run_secretspec([executable, "--version"])
+    if version_proc.returncode == TIMEOUT_RC:
+        timeout_checks.append("--version")
+    else:
+        installed = version(version_proc.stdout)
+        if installed is None:
+            add("secretspec_version_unknown", "operator", "Installed version could not be parsed", publish)
+        elif latest and installed < latest:
+            current_tag = "%d.%d.%d-sudo.%d" % installed
+            latest_tag = "%d.%d.%d-sudo.%d" % latest
+            add("secretspec_old", "operator", f"Installed {current_tag}, latest {latest_tag}", publish)
     pool = config.get("secretspec_pool")
     if pool is not None and (not isinstance(pool, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", pool)):
+        emit_timeouts()
         add("secretspec_pool_invalid", "operator", "CoordDaemon secret pool is invalid",
             "Correct secretspec_pool in the host's CoordDaemon configuration")
         return
@@ -253,7 +278,10 @@ def check_secrets(add, config):
         argv = [executable, *(["--pool", pool] if pool else []), "get", key,
                 "--reason=ade-fleet doctor credential presence check"]
         safe_env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin"}
-        machine = run([*argv, "--machine"], discard=True, cwd="/", env=safe_env)
+        machine = _run_secretspec([*argv, "--machine"], discard=True, cwd="/", env=safe_env)
+        if machine.returncode == TIMEOUT_RC:
+            timeout_checks.append(key)
+            continue
         if machine.returncode:
             machine_failures[key] = machine.returncode
             key_failures[key] = machine.returncode
@@ -261,9 +289,13 @@ def check_secrets(add, config):
         # sudo.17 returns 0 for both M (declared but unset) and V frames.
         # Plain source-get distinguishes absence through its exit code. Neither
         # call's stdout or stderr is captured, interpreted, or inherited.
-        presence = run(argv, discard=True, cwd="/", env=safe_env)
+        presence = _run_secretspec(argv, discard=True, cwd="/", env=safe_env)
+        if presence.returncode == TIMEOUT_RC:
+            timeout_checks.append(key)
+            continue
         if presence.returncode:
             key_failures[key] = presence.returncode
+    emit_timeouts()
     if machine_failures:
         add("secretspec_machine_unverified", "operator",
             f"Daemon machine-mode reads failed for {', '.join(machine_failures)}",

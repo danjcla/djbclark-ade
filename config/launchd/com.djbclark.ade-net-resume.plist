@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Operator-enabled sends (2026-11-16): the quota pass runs with --apply. Explicit lead substitution required; see docs/net-resume.md. -->
+<!-- Operator-enabled sends (2026-11-16): the quota pass runs with --apply. Explicit owner selector and value required; see docs/net-resume.md. -->
 <plist version="1.0"><dict>
   <key>Label</key><string>com.djbclark.ade-net-resume</string>
   <key>ProgramArguments</key><array>
     <string>__ADE__/bin/ade-job-run</string><string>--lock-dir</string><string>__ADMISSION__</string><string>com.djbclark.ade-net-resume</string><string>--</string>
     <string>__ADE__/bin/ade-net-resume</string>
-    <string>--lead</string><string>__LEAD__</string>
+    <string>__OWNER_SELECTOR__</string><string>__OWNER__</string>
     <string>--quota</string>
     <string>--apply</string>
     <string>--transition-below</string><string>__TRANSITION__</string>

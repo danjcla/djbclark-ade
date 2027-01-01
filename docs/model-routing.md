@@ -44,8 +44,12 @@ ToneBench, vendor effort docs, Antigravity quota docs).
    third; research Opus 5.6 medium, then Neon medium and Sol medium; bulk Luna low, backup Haiku 5.5 low; ui-automation
    Sonnet 5.6 medium, backup Neon medium. judgment, research and ui-automation go to high only for hard decisions, deep or
    conflicting research, or after a failed attempt. Frontier stays high.
-9. **`api-only`** still has one pool, `anthropic`, the Claude Max monthly API credit grant. It is flagged below; no second
-   API pool was approved.
+9. **`api-only`** still has one pool, `anthropic`, the Claude Max monthly API credit grant, and the check keeps flagging it.
+   This kind is for work that needs the Claude API directly and cannot run through a TUI or ACP (operator 2026-10-19), so the
+   `claude`, `codex` and Antigravity subscription pools do not fit. No other accepted API pool exists: the Pi OpenAI API pool was
+   retired on 2026-11-06 and remains pay-as-you-go and unaccepted (aiuse reported it exhausted on 2026-12-31), Venice and rfab
+   need explicit operator approval, and OpenRouter and the other disabled APIs are switched off. Adding a second pool needs an
+   operator decision to accept another API pool.
 
 Pool count from `bin/route_agent.py policy --md` on this change:
 

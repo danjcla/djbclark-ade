@@ -57,7 +57,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--paseo-home", type=Path, help="Paseo home directory (default: $PASEO_HOME or ~/.paseo)")
     parser.add_argument("--self-session-state", type=Path, help="ade-self-session state dir for lead succession lookup")
     parser.add_argument("--lw-state-dir", type=Path, help="load-watch state dir (default: $LW_STATE_DIR or ~/.local/state/load-watch)")
-    parser.add_argument("--supervisor-state-dir", type=Path, help="supervisor state dir (default: $ADE_SUPERVISOR_STATE_DIR or ~/.local/state/djbclark-ade/supervisor)")
+    parser.add_argument("--supervisor-state-dir", type=Path, help="deprecated compatibility flag (ignored; supervisor/lead alert pointer never confers archive authority)")
     parser.add_argument("--paseo", default="paseo", help="path to paseo CLI (default: paseo)")
     parser.add_argument("--load-watch", type=Path, help="path to load-watch executable")
     parser.add_argument("--json", action="store_true", dest="as_json", help="emit machine-readable JSON on stdout")
@@ -88,8 +88,8 @@ def _detect_mode(argv: list[str]) -> tuple[str, list[str]]:
 def _build_request_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ade-request-archive", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--reason", default="session finished", help="short reason recorded in the request and sent to the archiver")
-    p.add_argument("--to", dest="to_id", metavar="ID", help="explicit archiver Paseo UUID")
-    p.add_argument("--lead", dest="lead_id", metavar="ID", help="explicit owning lead Paseo UUID")
+    p.add_argument("--to", dest="to_id", metavar="ID", help="explicit archiver Paseo UUID (verified to be caller's owning lead or standing watcher)")
+    p.add_argument("--lead", dest="lead_id", metavar="ID", help="explicit owning lead Paseo UUID (verified against caller's ade.lead / ParentAgentId)")
     _add_common_args(p)
     return p
 
@@ -97,7 +97,7 @@ def _build_request_parser() -> argparse.ArgumentParser:
 def _build_sweep_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ade-request-archive sweep", description="Observe or fulfill pending archive requests after verifying coordination state.")
     p.add_argument("--apply", action="store_true", help="actually run non-forced `paseo agent archive` and update records (default: observe-only)")
-    p.add_argument("--all", action="store_true", dest="all_requests", help="process pending requests regardless of target_id (for the standing watch lead)")
+    p.add_argument("--all", action="store_true", dest="all_requests", help="process verified pending requests regardless of target_id (verified standing watcher only for --apply)")
     _add_common_args(p)
     return p
 

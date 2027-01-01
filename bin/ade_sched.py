@@ -282,6 +282,17 @@ class Job:
         left = {m for s in _strings(raw) for m in PLACEHOLDER_RE.findall(s)}
         if left:
             raise SchedError(EX_USAGE, f"{source}: unfilled placeholder(s) {', '.join(sorted(left))}; pass --set KEY=VALUE")
+        if (d.get("Label") == "com.djbclark.ade-net-resume"
+                and isinstance(d.get("ProgramArguments"), list)
+                and "__OWNER_SELECTOR__" in d["ProgramArguments"]):
+            selector, owner = full["__OWNER_SELECTOR__"], full["__OWNER__"]
+            dedicated_file = str(Path(default_subst(ade)["__HOME__"]) / ".local/state/ade/net-resume/lead")
+            valid_repo = (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", owner)
+                          and not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", owner, re.I))
+            if not ((selector == "--repo" and valid_repo)
+                    or (selector == "--lead-file" and os.path.isabs(owner) and owner == dedicated_file)):
+                raise SchedError(EX_USAGE, f"{source}: choose --repo with a repository name or --lead-file with "
+                                 f"the dedicated resume owner file {dedicated_file}")
         worktree = None
         if uses_ade and not ade and full["__ADE__"] == str(REPO) and is_linked_worktree(REPO):
             worktree = str(REPO)
