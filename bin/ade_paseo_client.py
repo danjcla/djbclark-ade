@@ -1359,7 +1359,7 @@ class WsClient:
         )
         if payload.get("ok") is not True:
             raw_code = payload.get("errorCode")
-            error_code = raw_code if isinstance(raw_code, str) and raw_code.strip() else "INVALID_HANDOFF"
+            error_code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else "MALFORMED_RESPONSE"
             err_msg = str(payload.get("error") or error_code)[:200]
             already_bound = payload.get("alreadyBoundTo")
             already_bound_to = already_bound if isinstance(already_bound, str) and already_bound else None

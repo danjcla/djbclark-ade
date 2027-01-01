@@ -1043,3 +1043,101 @@ def test_self_session_bind_strips_unrelated_ade_paseo_url(tmp_path, monkeypatch)
     assert res["status"] == "unsupported"
     assert seen_env["home"] == service.home
     assert "ADE_PASEO_URL" not in seen_env["env"]
+
+
+def test_ws_bind_missing_ok_and_error_code_is_malformed_response():
+    tr = _FakeWsTransport(
+        features={"agentHandoffBind": True},
+        handler=lambda req: {
+            "type": "agent.handoff.bind.response",
+            "payload": {
+                "requestId": req["requestId"],
+                "predecessorAgentId": PRED,
+                "successorAgentId": SUCC,
+            },
+        },
+    )
+    ws = pc.WsClient("ws://127.0.0.1:7263/ws", ws_factory=lambda _t, _to: tr)
+    with ws, pytest.raises(pc.HandoffBindError) as exc_info:
+        ws.bind_agent_handoff(PRED, SUCC, HANDOFF_ID)
+    assert exc_info.value.error_code == "MALFORMED_RESPONSE"
+
+
+def test_self_session_bind_persists_inflight_intent_before_rpc_and_clears_on_definite_result(tmp_path):
+    observed_on_disk: list[dict] = []
+
+    def binder_definite_refusal(**kwargs):
+        on_disk = json.loads(rec_path.read_text(encoding="utf-8"))
+        observed_on_disk.append(on_disk.get("daemon_handoff_bind"))
+        return {"supported": True, "ok": False, "errorCode": "INVALID_HANDOFF", "error": "bad token"}
+
+    c1 = tmp_path / "c1"
+    c1.mkdir()
+    service, rec_path, ack_path, _rows = _make_self_session_fixture(c1, binder=binder_definite_refusal)
+    with pytest.raises(ss.SessionError, match="INVALID_HANDOFF"):
+        service.accept(rec_path, ack_path)
+    # In-flight marker was durably saved BEFORE binder ran
+    assert observed_on_disk[0]["status"] == "binding"
+    assert observed_on_disk[0]["outcome_unknown"] is True
+    # Definite refusal cleared the in-flight unknown marker so replacement is not blocked
+    saved = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert saved["daemon_handoff_bind"]["status"] == "error"
+    assert "outcome_unknown" not in saved["daemon_handoff_bind"]
+    assert ss.Service._daemon_handoff_blocks_replacement(saved) is None
+
+    # Incomplete response without ok/errorCode keeps outcome_unknown=True and blocks replacement
+    def binder_incomplete(**kwargs):
+        return {"supported": True, "predecessorAgentId": PRED}
+
+    c2 = tmp_path / "c2"
+    c2.mkdir()
+    service2, rec_path2, ack_path2, _rows2 = _make_self_session_fixture(c2, binder=binder_incomplete)
+    with pytest.raises(ss.SessionError, match="MALFORMED_RESPONSE"):
+        service2.accept(rec_path2, ack_path2)
+    saved2 = json.loads(rec_path2.read_text(encoding="utf-8"))
+    assert saved2["daemon_handoff_bind"]["error_code"] == "MALFORMED_RESPONSE"
+    assert saved2["daemon_handoff_bind"]["outcome_unknown"] is True
+    assert ss.Service._daemon_handoff_blocks_replacement(saved2) is not None
+
+    # supported=False clears the in-flight marker cleanly
+    c3 = tmp_path / "c3"
+    c3.mkdir()
+    service3, rec_path3, ack_path3, _rows3 = _make_self_session_fixture(
+        c3, binder=lambda **kw: {"supported": False, "capability": "agentHandoffBind"},
+    )
+    service3.accept(rec_path3, ack_path3)
+    saved3 = json.loads(rec_path3.read_text(encoding="utf-8"))
+    assert saved3["daemon_handoff_bind"]["status"] == "unsupported"
+    assert "outcome_unknown" not in saved3["daemon_handoff_bind"]
+    assert ss.Service._daemon_handoff_blocks_replacement(saved3) is None
+
+
+def test_self_session_cross_host_finish_does_not_defer_remote_agent_queue_nonempty(tmp_path):
+    service, rec_path, ack_path, rows = _make_self_session_fixture(
+        tmp_path,
+        archive_error={
+            "error": {
+                "code": "AGENT_QUEUE_NONEMPTY",
+                "message": "2 remote queued messages remain",
+                "undeliveredCount": 2,
+            },
+        },
+    )
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["fleet_transfer"] = {
+        "repo": "demo",
+        "predecessor_server_id": "srv_remote999",
+        "accepted_epoch": 5,
+    }
+    rec["status"] = "acknowledged"
+    rec["ack"] = {"token": rec["token"], "checkpoint_sha256": rec["checkpoint_sha256"], "head": rec["head"]}
+    rec_path.write_text(json.dumps(rec), encoding="utf-8")
+
+    with pytest.raises(ss.SessionError, match="AGENT_QUEUE_NONEMPTY"):
+        service.finish(rec_path, stable=0, timeout=60, poll=1)
+    saved = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert saved["status"] != "archived"
+    assert saved["native_error"]["code"] == "AGENT_QUEUE_NONEMPTY"
+    assert saved["native_error"]["undelivered_count"] == 2
+    assert "predecessor_retirement" not in saved["fleet_transfer"]
+    assert rows[PRED]["Archived"] is False

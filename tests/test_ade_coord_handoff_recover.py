@@ -1223,3 +1223,109 @@ def test_transfer_clears_archive_attempted_on_agent_queue_nonempty_and_retries_c
             raise AssertionError("expected ARCHIVE_OUTCOME_UNKNOWN_RECONCILE_ENDPOINT")
         except coord.CoordinationError as exc:
             assert "ARCHIVE_OUTCOME_UNKNOWN_RECONCILE_ENDPOINT" in str(exc)
+
+
+def test_default_native_adapter_preserves_agent_queue_nonempty_and_masks_other_errors(tmp_path):
+    import subprocess
+
+    helper = HandoffRecoverTests()
+    root, state_dir, cfg, rec, _prior, next_owner = helper._env_setup(tmp_path, resource_free=True)
+    chk = root / "checkpoint.md"
+    chk.write_text("checkpoint body\n", encoding="utf-8")
+    broker = _FakeProtocol(role_record=rec)
+    state = {"archived": False, "archive_calls": 0}
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["paseo", "daemon", "status"]:
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"daemonVersion": "0.14.0", "serverId": "s1"}), stderr="",
+            )
+        if argv[:3] == ["paseo", "agent", "inspect"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({
+                    "Provider": "claude",
+                    "Status": "closed" if state["archived"] else "idle",
+                    "Archived": state["archived"],
+                    "PendingPermissions": [],
+                }),
+                stderr="",
+            )
+        if argv[:3] == ["paseo", "agent", "archive"]:
+            state["archive_calls"] += 1
+            if state["archive_calls"] == 1:
+                raise subprocess.CalledProcessError(
+                    1,
+                    argv,
+                    output="",
+                    stderr=json.dumps({
+                        "error": {
+                            "code": "AGENT_QUEUE_NONEMPTY",
+                            "message": "2 queued items remain",
+                            "undeliveredCount": 2,
+                        },
+                    }),
+                )
+            state["archived"] = True
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"archived": True}), stderr="")
+        raise AssertionError(f"unexpected subprocess.run: {argv}")
+
+    req = {
+        "role_id": "pilot",
+        "next_owner": next_owner,
+        "attempt_id": "att-default-native-queue",
+        "checkpoint_path": str(chk),
+        "allowed_identities": [],
+    }
+    with patch.dict(os.environ, {"ADE_STATE_DIR": str(root / "claims")}), patch.object(
+        coord, "config", return_value=cfg
+    ), patch.object(coord, "snapshot", side_effect=lambda *a, **kw: broker.current_snap()), patch.object(
+        handoff_mod, "_native_daemon_status_once", return_value={"daemonVersion": "0.14.0", "serverId": "s1"}
+    ), patch.object(
+        handoff_mod.subprocess, "run", side_effect=fake_run
+    ):
+        try:
+            handoff_mod.transfer(
+                req,
+                cfg=cfg,
+                inspect=lambda _pid: None,
+                users=lambda _p: [],
+                protocol=broker,
+                _authorized_self_handoff=True,
+            )
+            raise AssertionError("expected CoordinationError on AGENT_QUEUE_NONEMPTY via default native()")
+        except coord.CoordinationError as exc:
+            assert "AGENT_QUEUE_NONEMPTY" in str(exc)
+            assert getattr(exc, "_ade_native_error", {}).get("undelivered_count") == 2
+
+        with sqlite3.connect(state_dir / "handoff.sqlite") as conn:
+            row = conn.execute(
+                "SELECT evidence FROM handoff_attempts WHERE role=? AND attempt=?",
+                ("pilot", "att-default-native-queue"),
+            ).fetchone()
+        assert row is not None and row[0]
+        assert json.loads(row[0]).get("archive_attempted") is False
+
+        # Retry succeeds cleanly through default native() once queue drains
+        out = handoff_mod.transfer(
+            req,
+            cfg=cfg,
+            inspect=lambda _pid: None,
+            users=lambda _p: [],
+            protocol=broker,
+            _authorized_self_handoff=True,
+        )
+        assert out["status"] == "transferred"
+        assert state["archived"] is True
+
+    # Non-AGENT_QUEUE_NONEMPTY failure in default native() still raises NATIVE_RETIREMENT_UNKNOWN
+    def fake_run_other_err(argv, **kwargs):
+        raise subprocess.CalledProcessError(1, argv, output="", stderr='{"error":{"code":"SOME_OTHER_ERROR"}}')
+
+    with patch.object(handoff_mod.subprocess, "run", side_effect=fake_run_other_err):
+        try:
+            handoff_mod.native("archive", "a_pred")
+            raise AssertionError("expected NATIVE_RETIREMENT_UNKNOWN")
+        except coord.CoordinationError as exc:
+            assert str(exc) == "NATIVE_RETIREMENT_UNKNOWN"

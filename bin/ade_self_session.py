@@ -3874,6 +3874,31 @@ class Service:
             record['daemon_handoff_bind'] = err_info
             self.save(target, record)
 
+        if self.daemon_handoff_binder is not None or self.runner is subprocess.run:
+            # Persist in-flight intent BEFORE contacting the daemon so a crash/SIGKILL mid-RPC
+            # leaves `outcome_unknown: True` on disk and blocks blind candidate replacement.
+            record['daemon_handoff_bind'] = {
+                'status': 'binding',
+                'stage': stage,
+                'outcome_unknown': True,
+                **({'ever_bound': True} if prev_ever_bound else {}),
+                **(
+                    {
+                        'migrated_count': prev_count,
+                        'migrated_message_ids': list(prev_ids[:MAX_BIND_MIGRATED_IDS]),
+                        **(
+                            {'migrated_message_ids_truncated': True}
+                            if prev_truncated or len(prev_ids) > MAX_BIND_MIGRATED_IDS
+                            else {}
+                        ),
+                        **({'migrated_count_approximate': True} if prev_approx else {}),
+                    }
+                    if prev_count or prev_ids
+                    else {}
+                ),
+            }
+            self.save(target, record)
+
         try:
             if self.daemon_handoff_binder is not None:
                 res = self.daemon_handoff_binder(
@@ -3922,7 +3947,8 @@ class Service:
             return info
 
         if res.get('ok') is not True:
-            err_code = str(res.get('errorCode') or 'INVALID_HANDOFF')
+            raw_code = res.get('errorCode')
+            err_code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else 'MALFORMED_RESPONSE'
             already_bound = res.get('alreadyBoundTo')
             msg = bounded(str(res.get('error') or err_code), 240)
             is_definite = err_code in DEFINITE_BIND_REFUSAL_CODES
@@ -4690,7 +4716,8 @@ class Service:
                     receipt = self.native('agent', 'archive', record['predecessor'], remote_host=pred_remote)  # never --force/workspace archive
                 except SessionError as error:
                     if is_cross_host_ft and pred_remote is not None and not (
-                        isinstance(error, NativeError) and error.info.get('code') == AGENT_RUNNING
+                        isinstance(error, NativeError)
+                        and error.info.get('code') in (AGENT_RUNNING, AGENT_QUEUE_NONEMPTY)
                     ):
                         ft['predecessor_retirement'] = 'deferred_to_predecessor_reconciler'
                         ft['predecessor_retirement_error'] = bounded(str(error), 200)

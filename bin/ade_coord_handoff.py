@@ -41,6 +41,29 @@ def _status_complete(status):
     )
 
 
+def _parse_archive_queue_nonempty(exc):
+    """Extract structured AGENT_QUEUE_NONEMPTY metadata from a failed `paseo agent archive --json` call."""
+    for raw in (getattr(exc, "stdout", None), getattr(exc, "stderr", None)):
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        err_obj = data.get("error") if isinstance(data.get("error"), dict) else data
+        if err_obj.get("code") == "AGENT_QUEUE_NONEMPTY":
+            info = {"code": "AGENT_QUEUE_NONEMPTY"}
+            uc = err_obj.get("undeliveredCount")
+            if uc is None:
+                uc = err_obj.get("undelivered_count")
+            if type(uc) is int and uc >= 0:
+                info["undelivered_count"] = uc
+            return info
+    return None
+
+
 def native(*args):
     if args == ("daemon-status",):
         return _native_daemon_status_once()
@@ -50,6 +73,14 @@ def native(*args):
         result = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=True)
         metric("native " + args[0], time.monotonic() - started, len(json.dumps(args)), len(result.stdout))
         return json.loads(result.stdout)
+    except subprocess.CalledProcessError as exc:
+        if args and args[0] == "archive":
+            qinfo = _parse_archive_queue_nonempty(exc)
+            if qinfo is not None:
+                err = CoordinationError("AGENT_QUEUE_NONEMPTY")
+                err._ade_native_error = qinfo
+                raise err from None
+        raise CoordinationError("NATIVE_RETIREMENT_UNKNOWN") from None
     except Exception:  # noqa: BLE001 - fails closed: any native failure is the opaque NATIVE_RETIREMENT_UNKNOWN
         raise CoordinationError("NATIVE_RETIREMENT_UNKNOWN") from None
 
