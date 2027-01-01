@@ -2003,3 +2003,152 @@ def test_promote_aligns_and_restores_ws_and_routed_socket_timeout():
     assert routed_fail.timeout == 10.0
     assert routed_fail._parent.timeout == 10.0
     assert routed_fail._parent._ws.timeout == 10.0
+
+
+def test_rpc_level_daemon_error_does_not_mark_host_dead(tmp_path, capsys):
+    assert W._is_socket_dropped_error(DaemonError("daemon RPC error (INTERNAL): ACP transport closed")) is False
+    assert W._is_socket_dropped_error(DaemonError("daemon RPC failed: socket closed")) is False
+    assert W._is_socket_dropped_error(DaemonError("typeof error")) is False
+    assert W._is_socket_dropped_error(DaemonError("daemon WebSocket timed out")) is False
+    assert W._is_socket_dropped_error(DaemonError("daemon WebSocket frame is not JSON")) is False
+
+    assert W._is_socket_dropped_error(ConnectionResetError("peer reset")) is True
+    assert W._is_socket_dropped_error(DaemonError("daemon WebSocket closed unexpectedly")) is True
+    assert W._is_socket_dropped_error(DaemonError("registered host route closed")) is True
+    assert W._is_socket_dropped_error(DaemonError("unexpected EOF on stream")) is True
+
+    class RpcErrWs(FakeWs):
+        def fetch_agent_timeline(self, agent_id, **kwargs):
+            self.probed_timelines.append(agent_id)
+            if agent_id == "t1":
+                raise DaemonError("daemon RPC error (INTERNAL): ACP transport closed")
+            return {"entries": []}
+
+    ws = RpcErrWs(
+        [
+            {"id": "t1", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "t2", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
+        ]
+    )
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    rc = W.main(
+        ["--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        now=lambda: 1000.0,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["unreachable_servers"] == []
+    assert [f for f in out["findings"] if f["kind"] == "host_unreachable"] == []
+    assert ws.probed_timelines == ["t1", "t2"]
+    unresp = [f for f in out["findings"] if f["kind"] == "tab_timeline_unresponsive"]
+    assert [f["agent_id"] for f in unresp] == ["t1"]
+
+
+def test_phase1_queue_reopen_still_runs_status_and_unstick_checks(tmp_path, capsys):
+    unstick = tmp_path / "ade-unstick-ask"
+    unstick.write_text("#!/bin/sh\nexit 0\n")
+    unstick.chmod(0o755)
+
+    class ReopenQueueWs(FakeWs):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.rpc_calls: dict[str, int] = {}
+            self.closed_calls = 0
+            self.connect_calls = 0
+
+        def close(self):
+            self.closed_calls += 1
+
+        def connect(self):
+            self.connect_calls += 1
+
+        def rpc(self, msg, expected_type=None, timeout=None):
+            if msg.get("type") == "agent.queue.sync.request":
+                aid = msg["args"]["agentId"]
+                n = self.rpc_calls.get(aid, 0) + 1
+                self.rpc_calls[aid] = n
+                if n == 1:
+                    raise ConnectionResetError(f"drop {aid}")
+                if aid == "agy-1":
+                    raise DaemonError("daemon RPC error (INTERNAL): queue busy")
+            return super().rpc(msg, expected_type=expected_type, timeout=timeout)
+
+    ws = ReopenQueueWs(
+        [
+            {"id": "err-1", "status": "error", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "agy-1", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo"},
+            {
+                "id": "init-1",
+                "status": "initializing",
+                "updatedAt": "2026-12-31T21:50:00Z",
+                "cwd": "/home/djbclark/src/paseo",
+            },
+        ]
+    )
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    unstick_seen: list[str] = []
+
+    def fake_run(argv, _timeout):
+        if argv[0] == str(unstick):
+            assert argv[1:3] == ["--check", "--only-agent"]
+            unstick_seen.append(argv[3])
+            return 0, '{"results": [], "errors": []}', ""
+        return 0, "", ""
+
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", str(unstick), "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        run=fake_run,
+        now=lambda: 1798754400.0,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["unreachable_servers"] == []
+    assert [f for f in out["findings"] if f["kind"] == "host_unreachable"] == []
+    assert [f["agent_id"] for f in out["findings"] if f["kind"] == "tab_error_state"] == ["err-1"]
+    assert [f["agent_id"] for f in out["findings"] if f["kind"] == "tab_stuck_initializing"] == ["init-1"]
+    assert unstick_seen == ["agy-1"]
+    q_fail = [f for f in out["findings"] if f["kind"] == "queue_sync_failed"]
+    assert len(q_fail) == 1 and q_fail[0]["extra"]["failed_count"] == 1
+    assert ws.connect_calls == 3
+
+
+def test_phase2_connect_failure_marks_server_unreachable_and_skips_reprobe(tmp_path, capsys):
+    class Phase2FailFleet(FakeFleet):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.mac_connects = 0
+
+        @contextmanager
+        def connect(self, server_id):
+            if server_id == "srv_mac":
+                self.mac_connects += 1
+                if self.mac_connects >= 2:
+                    raise DaemonError("registered host route closed")
+            yield self._sockets[server_id]
+
+    ws_local = FakeWs([])
+    ws_mac = FakeWs([{"id": "err-mac", "status": "error", "cwd": "/Users/djbclark/src/paseo"}])
+    fleet = Phase2FailFleet(
+        "srv_hub",
+        {"srv_hub": "vps-hub", "srv_mac": "mac"},
+        {"srv_mac": {"status": "online"}},
+        {"srv_hub": ws_local, "srv_mac": ws_mac},
+    )
+    state_file = tmp_path / "state.json"
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(state_file)],
+        fleet_factory=lambda: fleet,
+        now=lambda: 1000.0,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert "srv_mac" in out["unreachable_servers"]
+    unreach = [f for f in out["findings"] if f["kind"] == "host_unreachable" and f["server_id"] == "srv_mac"]
+    assert len(unreach) == 1
+    err_f = next(f for f in out["findings"] if f["agent_id"] == "err-mac")
+    assert err_f["remediation"] == "skipped-host-unreachable"
+    assert fleet.mac_connects == 2
+    saved = json.loads(state_file.read_text())
+    assert saved["remediated"] == {}

@@ -423,24 +423,39 @@ def _temporary_ws_timeout(ws: Any, effective_timeout: float):
                 pass
 
 
+_RPC_LEVEL_ERROR_PREFIXES = (
+    "daemon rpc error",
+    "daemon rpc failed",
+)
+
 _SOCKET_DROP_TOKENS = (
     "closed",
     "broken pipe",
     "connection reset",
-    "eof",
     "disconnected",
-    "socket",
     "not connected",
     "connection refused",
     "transport",
+    "websocket unreachable",
+    "websocket read failed",
+    "websocket write failed",
 )
+
+_EOF_WORD_RE = re.compile(r"\beof\b")
+_SOCKET_WORD_RE = re.compile(r"\bsocket\b")
 
 
 def _is_socket_dropped_error(exc: BaseException) -> bool:
-    if isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
+    if _is_timeout_error(exc):
+        return False
+    if isinstance(exc, OSError):
         return True
     if isinstance(exc, DaemonError):
         low = str(exc).lower()
+        if low.startswith(_RPC_LEVEL_ERROR_PREFIXES):
+            return False
+        if _EOF_WORD_RE.search(low) or _SOCKET_WORD_RE.search(low):
+            return True
         return any(tok in low for tok in _SOCKET_DROP_TOKENS)
     return False
 
@@ -1206,6 +1221,7 @@ def scan_fleet(
                             findings.extend(q_findings)
                         except (DaemonError, OSError, TimeoutError) as exc:
                             if _is_socket_dropped_error(exc):
+                                retry_handled = False
                                 reopened = _try_reopen_ws(ws)
                                 if reopened is True:
                                     try:
@@ -1225,38 +1241,44 @@ def scan_fleet(
                                         queues_checked += 1
                                         queued_items_seen += q_count
                                         findings.extend(q_findings)
-                                        continue
+                                        retry_handled = True
                                     except (DaemonError, OSError, TimeoutError) as retry_exc:
                                         if not _is_socket_dropped_error(retry_exc):
                                             host_q_errors += 1
                                             queue_sync_errors_total += 1
-                                            continue
-                                        exc = retry_exc
-                                dead_servers.add(server_id)
-                                row_summary["status"] = "unreachable"
-                                _add_host_unreachable(
-                                    findings,
-                                    host_name=host_name,
-                                    server_id=server_id,
-                                    is_dann=is_dann,
-                                    detail=f"host socket dropped during queue sync: {_clean(exc, 120)}",
-                                )
-                                host_dead = True
-                                break
-                            host_q_errors += 1
-                            queue_sync_errors_total += 1
-                            if _is_timeout_error(exc) and _try_reopen_ws(ws) is False:
-                                dead_servers.add(server_id)
-                                row_summary["status"] = "unreachable"
-                                _add_host_unreachable(
-                                    findings,
-                                    host_name=host_name,
-                                    server_id=server_id,
-                                    is_dann=is_dann,
-                                    detail=f"host reconnect failed after queue timeout: {_clean(exc, 120)}",
-                                )
-                                host_dead = True
-                                break
+                                            if _is_timeout_error(retry_exc) and _try_reopen_ws(ws) is False:
+                                                exc = retry_exc
+                                            else:
+                                                retry_handled = True
+                                        else:
+                                            exc = retry_exc
+                                if not retry_handled:
+                                    dead_servers.add(server_id)
+                                    row_summary["status"] = "unreachable"
+                                    _add_host_unreachable(
+                                        findings,
+                                        host_name=host_name,
+                                        server_id=server_id,
+                                        is_dann=is_dann,
+                                        detail=f"host socket dropped during queue sync: {_clean(exc, 120)}",
+                                    )
+                                    host_dead = True
+                                    break
+                            else:
+                                host_q_errors += 1
+                                queue_sync_errors_total += 1
+                                if _is_timeout_error(exc) and _try_reopen_ws(ws) is False:
+                                    dead_servers.add(server_id)
+                                    row_summary["status"] = "unreachable"
+                                    _add_host_unreachable(
+                                        findings,
+                                        host_name=host_name,
+                                        server_id=server_id,
+                                        is_dann=is_dann,
+                                        detail=f"host reconnect failed after queue timeout: {_clean(exc, 120)}",
+                                    )
+                                    host_dead = True
+                                    break
                     if _is_unstick_candidate(
                         agent,
                         is_local=is_local,
@@ -1471,17 +1493,14 @@ def scan_fleet(
                                     )
                                 )
             except (DaemonError, OSError, TimeoutError) as exc:
+                dead_servers.add(server_id)
                 row_summary["status"] = "unreachable"
-                findings.append(
-                    Finding(
-                        key=f"{host_name}|host_unreachable",
-                        kind="host_unreachable",
-                        severity="alert",
-                        host=host_name,
-                        server_id=server_id,
-                        detail=f"host probe failed: {_clean(exc, 120)}",
-                        dann_self_sufficient=is_dann,
-                    )
+                _add_host_unreachable(
+                    findings,
+                    host_name=host_name,
+                    server_id=server_id,
+                    is_dann=is_dann,
+                    detail=f"host probe failed: {_clean(exc, 120)}",
                 )
             if budget_exceeded:
                 break
