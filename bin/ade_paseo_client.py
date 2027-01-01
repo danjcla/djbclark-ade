@@ -91,6 +91,68 @@ class AgentNotFoundError(DaemonError, LookupError):
     """The daemon explicitly reported that the requested agent ID does not exist."""
 
 
+class AgentQueueNonEmptyError(DaemonError):
+    """The daemon refused archive because undelivered queue items remain with no successor binding."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        undelivered_count: Optional[int] = None,
+        request_type: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = "AGENT_QUEUE_NONEMPTY"
+        self.undelivered_count = undelivered_count
+        self.request_type = request_type
+        self.payload = dict(payload) if isinstance(payload, dict) else {}
+
+
+class HandoffBindError(DaemonError):
+    """The daemon rejected or returned a malformed `agent.handoff.bind.response`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "INVALID_HANDOFF",
+        already_bound_to: Optional[str] = None,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.already_bound_to = already_bound_to
+        self.payload = dict(payload) if isinstance(payload, dict) else {}
+
+
+HANDOFF_BIND_FEATURE = "agentHandoffBind"
+HANDOFF_BIND_ERROR_CODES = frozenset({
+    "HANDOFF_CONFLICT",
+    "HANDOFF_CYCLE",
+    "AGENT_NOT_FOUND",
+    "INVALID_HANDOFF",
+})
+
+
+def _extract_non_negative_int(value: Any) -> Optional[int]:
+    if type(value) is int and value >= 0:
+        return value
+    return None
+
+
+def _validate_send_forwarding_fields(receipt: Mapping[str, Any]) -> None:
+    """Validate optional Milestone 1 forwarding receipt metadata if present."""
+    for key in ("resolvedAgentId", "forwardedFromAgentId"):
+        if key in receipt and receipt[key] is not None:
+            val = receipt[key]
+            if not isinstance(val, str) or not val.strip():
+                raise DaemonError(f"daemon send receipt has malformed {key}")
+    if "hopCount" in receipt and receipt["hopCount"] is not None:
+        if _extract_non_negative_int(receipt["hopCount"]) is None:
+            raise DaemonError("daemon send receipt has malformed hopCount")
+
+
 @dataclass(frozen=True)
 class DaemonTarget:
     """Validated local-only Paseo daemon target (loopback TCP or local Unix socket)."""
@@ -673,6 +735,24 @@ class McpClient:
                 if "error" in msg:
                     err = msg.get("error")
                     emsg = str(err.get("message", "")) if isinstance(err, dict) else str(err)
+                    edata = err.get("data") if isinstance(err, dict) else None
+                    ecode = str(
+                        (edata.get("code") if isinstance(edata, dict) else None)
+                        or (err.get("code") if isinstance(err, dict) else "")
+                        or ""
+                    )
+                    if ecode.upper() == "AGENT_QUEUE_NONEMPTY" or "AGENT_QUEUE_NONEMPTY" in emsg:
+                        undelivered = (
+                            _extract_non_negative_int(edata.get("undeliveredCount"))
+                            if isinstance(edata, dict)
+                            else None
+                        )
+                        raise AgentQueueNonEmptyError(
+                            f"{tool} refused (AGENT_QUEUE_NONEMPTY)",
+                            undelivered_count=undelivered,
+                            request_type=tool,
+                            payload=edata if isinstance(edata, dict) else None,
+                        )
                     if _is_not_found_text(emsg):
                         raise AgentNotFoundError(f"{tool}: not found")
                     raise DaemonError(f"daemon refused {tool}")
@@ -686,6 +766,30 @@ class McpClient:
                         if isinstance(c, dict)
                     ]
                     joined = " ".join(parts)
+                    err_struct = result.get("structuredContent")
+                    err_code = str(err_struct.get("code") or "") if isinstance(err_struct, dict) else ""
+                    if not err_code:
+                        for part in parts:
+                            try:
+                                parsed = json.loads(part)
+                            except ValueError:
+                                continue
+                            if isinstance(parsed, dict) and isinstance(parsed.get("code"), str):
+                                err_struct = parsed
+                                err_code = parsed["code"]
+                                break
+                    if err_code.upper() == "AGENT_QUEUE_NONEMPTY" or "AGENT_QUEUE_NONEMPTY" in joined:
+                        undelivered = (
+                            _extract_non_negative_int(err_struct.get("undeliveredCount"))
+                            if isinstance(err_struct, dict)
+                            else None
+                        )
+                        raise AgentQueueNonEmptyError(
+                            f"{tool} refused (AGENT_QUEUE_NONEMPTY)",
+                            undelivered_count=undelivered,
+                            request_type=tool,
+                            payload=err_struct if isinstance(err_struct, dict) else None,
+                        )
                     if _is_not_found_text(joined):
                         raise AgentNotFoundError(f"{tool}: not found")
                     raise DaemonError(f"{tool} failed")
@@ -862,7 +966,9 @@ class McpClient:
             args["activeTurnBehavior"] = active_turn_behavior
         if notify_on_finish is not None:
             args["notifyOnFinish"] = notify_on_finish
-        return self.call_tool("send_agent_prompt", args)
+        receipt = self.call_tool("send_agent_prompt", args)
+        _validate_send_forwarding_fields(receipt)
+        return receipt
 
 
 # ---------------------------------------------------------------- RFC 6455 loopback WebSocket RPC
@@ -1198,7 +1304,116 @@ class WsClient:
         }, expected_type="send_agent_message_response")
         if receipt.get("agentId") != agent_id or receipt.get("accepted") is not True:
             raise DaemonError("daemon did not confirm the requested agent send")
+        _validate_send_forwarding_fields(receipt)
         return receipt
+
+    def supports_feature(self, feature_name: str) -> bool:
+        """Return True iff `server_info.features.<feature_name>` is explicitly boolean True."""
+        self.connect()
+        features = self.server_info.get("features")
+        return isinstance(features, dict) and features.get(feature_name) is True
+
+    def supports_agent_handoff_bind(self) -> bool:
+        """Return True iff this daemon advertises Milestone 1 `agentHandoffBind`."""
+        return self.supports_feature(HANDOFF_BIND_FEATURE)
+
+    def bind_agent_handoff(
+        self,
+        predecessor_agent_id: str,
+        successor_agent_id: str,
+        handoff_id: str,
+        *,
+        epoch: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Atomically bind predecessor -> successor in the local daemon (`agent.handoff.bind.request`)."""
+        for label, value in (
+            ("predecessor_agent_id", predecessor_agent_id),
+            ("successor_agent_id", successor_agent_id),
+            ("handoff_id", handoff_id),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{label} must be a non-empty string")
+        if predecessor_agent_id == successor_agent_id:
+            raise ValueError("predecessor_agent_id and successor_agent_id must differ")
+        if epoch is not None and _extract_non_negative_int(epoch) is None:
+            raise ValueError("epoch must be None or a non-negative integer")
+        if not self.supports_agent_handoff_bind():
+            raise DaemonError(f"daemon does not advertise {HANDOFF_BIND_FEATURE}")
+        req: Dict[str, Any] = {
+            "type": "agent.handoff.bind.request",
+            "predecessorAgentId": predecessor_agent_id,
+            "successorAgentId": successor_agent_id,
+            "handoffId": handoff_id,
+        }
+        if epoch is not None:
+            req["epoch"] = epoch
+        payload, _ = self.rpc(
+            req,
+            expected_type="agent.handoff.bind.response",
+            timeout=timeout,
+            raise_on_error=False,
+        )
+        if payload.get("ok") is not True:
+            raw_code = payload.get("errorCode")
+            error_code = raw_code if isinstance(raw_code, str) and raw_code.strip() else "INVALID_HANDOFF"
+            err_msg = str(payload.get("error") or error_code)[:200]
+            already_bound = payload.get("alreadyBoundTo")
+            already_bound_to = already_bound if isinstance(already_bound, str) and already_bound else None
+            raise HandoffBindError(
+                f"daemon refused handoff bind ({error_code}): {err_msg}",
+                error_code=error_code,
+                already_bound_to=already_bound_to,
+                payload=payload,
+            )
+        if (
+            payload.get("predecessorAgentId") != predecessor_agent_id
+            or payload.get("successorAgentId") != successor_agent_id
+            or payload.get("handoffId") != handoff_id
+        ):
+            raise HandoffBindError(
+                "daemon handoff bind response identity mismatch",
+                error_code="MALFORMED_RESPONSE",
+                payload=payload,
+            )
+        if epoch is not None:
+            if payload.get("epoch") != epoch:
+                raise HandoffBindError(
+                    "daemon handoff bind response epoch mismatch",
+                    error_code="MALFORMED_RESPONSE",
+                    payload=payload,
+                )
+        elif "epoch" in payload and payload["epoch"] is not None:
+            if _extract_non_negative_int(payload["epoch"]) is None:
+                raise HandoffBindError(
+                    "daemon handoff bind response has malformed epoch",
+                    error_code="MALFORMED_RESPONSE",
+                    payload=payload,
+                )
+        if payload.get("error") or payload.get("errorCode"):
+            raise HandoffBindError(
+                "daemon handoff bind ok=true response unexpectedly carries error fields",
+                error_code="MALFORMED_RESPONSE",
+                payload=payload,
+            )
+        bound_at = payload.get("boundAt")
+        migrated_ids = payload.get("migratedMessageIds")
+        migrated_count = _extract_non_negative_int(payload.get("migratedCount"))
+        if (
+            not isinstance(bound_at, str)
+            or not bound_at.strip()
+            or not isinstance(payload.get("idempotent"), bool)
+            or not isinstance(migrated_ids, list)
+            or any(not isinstance(mid, str) or not mid for mid in migrated_ids)
+            or migrated_count is None
+            or migrated_count != len(migrated_ids)
+        ):
+            raise HandoffBindError(
+                "daemon handoff bind response has malformed fields",
+                error_code="MALFORMED_RESPONSE",
+                payload=payload,
+            )
+        return dict(payload)
 
     def send_unarchived_notice(self, agent_id: str, prompt: str, *, origin: str) -> Dict[str, Any]:
         """Queue a system-origin notice that the daemon will neither unarchive nor Stop-hold."""
@@ -1215,6 +1430,7 @@ class WsClient:
         }, expected_type="send_agent_message_response")
         if receipt.get("agentId") != agent_id or receipt.get("accepted") is not True:
             raise DaemonError("daemon did not confirm the requested guarded notice")
+        _validate_send_forwarding_fields(receipt)
         return receipt
 
     def routed(self, server_id: str) -> "WsClient":
@@ -1253,6 +1469,21 @@ class WsClient:
             if itype == "rpc_error":
                 err = str(payload.get("error") or payload.get("message") or "rpc_error")
                 code = str(payload.get("code") or "")
+                if code.upper() == "AGENT_QUEUE_NONEMPTY":
+                    raise AgentQueueNonEmptyError(
+                        f"daemon RPC error (AGENT_QUEUE_NONEMPTY): {err[:160]}",
+                        undelivered_count=_extract_non_negative_int(payload.get("undeliveredCount")),
+                        request_type=payload.get("requestType") if isinstance(payload.get("requestType"), str) else None,
+                        payload=payload,
+                    )
+                if code.upper() in HANDOFF_BIND_ERROR_CODES:
+                    already_bound = payload.get("alreadyBoundTo")
+                    raise HandoffBindError(
+                        f"daemon RPC error ({code.upper()}): {err[:160]}",
+                        error_code=code.upper(),
+                        already_bound_to=already_bound if isinstance(already_bound, str) and already_bound else None,
+                        payload=payload,
+                    )
                 if code.upper() in ("NOT_FOUND", "AGENT_NOT_FOUND") or _is_not_found_text(err):
                     raise AgentNotFoundError(err)
                 raise DaemonError(f"daemon RPC error ({code or itype}): {err[:160]}")
@@ -2213,6 +2444,28 @@ class PaseoClient:
             lambda: self.mcp.update_agent(agent_id, settings={"features": {feature_id: value}}),
             lambda ws: ws.set_agent_feature(agent_id, feature_id, value, timeout=self.timeout),
         )
+
+    def bind_agent_handoff(
+        self,
+        predecessor_agent_id: str,
+        successor_agent_id: str,
+        handoff_id: str,
+        *,
+        epoch: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Feature-gated Milestone 1 daemon handoff binding (`server_info.features.agentHandoffBind`)."""
+        with self._ws() as ws:
+            if not ws.supports_agent_handoff_bind():
+                return {"supported": False, "capability": HANDOFF_BIND_FEATURE}
+            result = ws.bind_agent_handoff(
+                predecessor_agent_id,
+                successor_agent_id,
+                handoff_id,
+                epoch=epoch,
+                timeout=self.timeout if timeout is None else timeout,
+            )
+            return {"supported": True, **result}
 
     def archive_agent(self, agent_id: str, *, force: bool = False) -> None:
         if not force:

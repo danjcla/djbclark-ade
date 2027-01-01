@@ -300,6 +300,15 @@ def send_registered(fleet, decision, prompt, *, sender, message_id):
         "status": receipt.get("deliveryStatus") or "sent", "agent_id": decision.target,
         "server_id": decision.server_id, "message_id": message_id,
     }
+    resolved_agent_id = receipt.get("resolvedAgentId")
+    if isinstance(resolved_agent_id, str) and resolved_agent_id.strip():
+        out["resolved_agent_id"] = resolved_agent_id
+    forwarded_from = receipt.get("forwardedFromAgentId")
+    if isinstance(forwarded_from, str) and forwarded_from.strip():
+        out["forwarded_from_agent_id"] = forwarded_from
+    hop_count = receipt.get("hopCount")
+    if type(hop_count) is int and hop_count >= 0:
+        out["hop_count"] = hop_count
     host = _valid_host_label(decision.host, server_id=decision.server_id)
     if host is None:
         host, _ = _resolve_host_and_server(

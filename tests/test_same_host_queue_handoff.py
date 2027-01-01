@@ -1,0 +1,577 @@
+"""Tests for Milestone 1 same-host daemon-owned successor binding and durable queue transfer."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+BIN = Path(__file__).resolve().parents[1] / "bin"
+if str(BIN) not in sys.path:
+    sys.path.insert(0, str(BIN))
+
+import ade_paseo_client as pc  # noqa: E402
+import ade_self_session as ss  # noqa: E402
+import ade_send_guard as sg  # noqa: E402
+
+
+PRED = "11111111-1111-4111-8111-111111111111"
+SUCC = "22222222-2222-4222-8222-222222222222"
+OTHER = "33333333-3333-4333-8333-333333333333"
+SENDER = "44444444-4444-4444-8444-444444444444"
+HANDOFF_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+
+class _FakeWsTransport:
+    """In-memory fake WebSocket framing server_info + deterministic RPC replies."""
+
+    def __init__(self, *, features: dict | None = None, handler=None) -> None:
+        self.features = {} if features is None else dict(features)
+        self.handler = handler
+        self.sent: list[dict] = []
+        self._inbox: list[dict] = []
+        self.connected = False
+        self.closed = False
+
+    def connect(self) -> None:
+        self.connected = True
+
+    def close(self) -> None:
+        self.closed = True
+
+    def send_json(self, msg: dict) -> None:
+        self.sent.append(msg)
+        if msg.get("type") == "hello":
+            self._inbox.append({
+                "type": "session",
+                "message": {
+                    "type": "status",
+                    "payload": {
+                        "status": "server_info",
+                        "serverId": "srv_local123",
+                        "features": self.features,
+                    },
+                },
+            })
+            return
+        if msg.get("type") == "session" and self.handler is not None:
+            inner = msg["message"]
+            reply = self.handler(inner)
+            if reply is not None:
+                self._inbox.append({"type": "session", "message": reply})
+
+    def recv_json(self, deadline: float) -> dict:
+        if not self._inbox:
+            raise pc.DaemonError("no queued fake WS reply")
+        return self._inbox.pop(0)
+
+
+# ---------------------------------------------------------------- WsClient & PaseoClient tests
+
+
+def test_ws_bind_agent_handoff_success_enrolled_and_unenrolled():
+    seen_reqs: list[dict] = []
+
+    def handler(req: dict) -> dict:
+        seen_reqs.append(req)
+        assert req["type"] == "agent.handoff.bind.request"
+        return {
+            "type": "agent.handoff.bind.response",
+            "payload": {
+                "requestId": req["requestId"],
+                "ok": True,
+                "predecessorAgentId": req["predecessorAgentId"],
+                "successorAgentId": req["successorAgentId"],
+                "handoffId": req["handoffId"],
+                "epoch": req.get("epoch"),
+                "boundAt": "2027-01-01T01:50:00Z",
+                "idempotent": False,
+                "migratedCount": 2,
+                "migratedMessageIds": ["msg-1", "msg-2"],
+            },
+        }
+
+    transport = _FakeWsTransport(features={"agentHandoffBind": True}, handler=handler)
+    ws = pc.WsClient("ws://127.0.0.1:7263/ws", ws_factory=lambda _t, _to: transport)
+    with ws:
+        assert ws.supports_agent_handoff_bind() is True
+        res1 = ws.bind_agent_handoff(PRED, SUCC, HANDOFF_ID, epoch=9)
+        res2 = ws.bind_agent_handoff(PRED, SUCC, HANDOFF_ID)
+
+    assert res1["migratedMessageIds"] == ["msg-1", "msg-2"]
+    assert res1["epoch"] == 9
+    assert seen_reqs[0]["epoch"] == 9
+    assert "epoch" not in seen_reqs[1]
+    assert res2["epoch"] is None
+
+
+def test_paseo_client_bind_agent_handoff_graceful_when_capability_absent():
+    transport = _FakeWsTransport(features={"queueReadinessApi": True})
+    client = pc.PaseoClient(
+        "http://127.0.0.1:7263",
+        ws_factory=lambda _t, _to: transport,
+    )
+    res = client.bind_agent_handoff(PRED, SUCC, HANDOFF_ID, epoch=9)
+    assert res == {"supported": False, "capability": "agentHandoffBind"}
+    assert all(m.get("type") == "hello" for m in transport.sent)
+
+
+@pytest.mark.parametrize("error_code,already_bound", [
+    ("HANDOFF_CONFLICT", OTHER),
+    ("HANDOFF_CYCLE", None),
+    ("AGENT_NOT_FOUND", None),
+    ("INVALID_HANDOFF", None),
+])
+def test_ws_bind_agent_handoff_refusal_codes_fail_closed(error_code, already_bound):
+    def handler(req: dict) -> dict:
+        payload = {
+            "requestId": req["requestId"],
+            "ok": False,
+            "errorCode": error_code,
+            "error": f"refused: {error_code}",
+        }
+        if already_bound is not None:
+            payload["alreadyBoundTo"] = already_bound
+        return {"type": "agent.handoff.bind.response", "payload": payload}
+
+    transport = _FakeWsTransport(features={"agentHandoffBind": True}, handler=handler)
+    with pc.WsClient("ws://127.0.0.1:7263/ws", ws_factory=lambda _t, _to: transport) as ws:
+        with pytest.raises(pc.HandoffBindError) as exc_info:
+            ws.bind_agent_handoff(PRED, SUCC, HANDOFF_ID)
+    assert exc_info.value.error_code == error_code
+    assert exc_info.value.already_bound_to == already_bound
+
+
+def test_ws_bind_agent_handoff_rejects_mismatched_or_malformed_response():
+    def bad_echo(req: dict) -> dict:
+        return {
+            "type": "agent.handoff.bind.response",
+            "payload": {
+                "requestId": req["requestId"],
+                "ok": True,
+                "predecessorAgentId": PRED,
+                "successorAgentId": OTHER,  # wrong successor!
+                "handoffId": HANDOFF_ID,
+                "epoch": None,
+                "boundAt": "2027-01-01T01:50:00Z",
+                "idempotent": False,
+                "migratedCount": 0,
+                "migratedMessageIds": [],
+            },
+        }
+
+    transport = _FakeWsTransport(features={"agentHandoffBind": True}, handler=bad_echo)
+    with pc.WsClient("ws://127.0.0.1:7263/ws", ws_factory=lambda _t, _to: transport) as ws:
+        with pytest.raises(pc.HandoffBindError) as exc_info:
+            ws.bind_agent_handoff(PRED, SUCC, HANDOFF_ID)
+    assert exc_info.value.error_code == "MALFORMED_RESPONSE"
+
+
+def test_ws_archive_agent_queue_nonempty_raises_typed_error_with_count():
+    def handler(req: dict) -> dict:
+        assert req["type"] == "archive_agent_request"
+        assert "force" not in req
+        return {
+            "type": "rpc_error",
+            "payload": {
+                "requestId": req["requestId"],
+                "code": "AGENT_QUEUE_NONEMPTY",
+                "requestType": "archive_agent_request",
+                "undeliveredCount": 3,
+                "error": "3 undelivered queued messages remain with no bound successor",
+            },
+        }
+
+    transport = _FakeWsTransport(features={"agentHandoffBind": True}, handler=handler)
+    with pc.WsClient("ws://127.0.0.1:7263/ws", ws_factory=lambda _t, _to: transport) as ws:
+        with pytest.raises(pc.AgentQueueNonEmptyError) as exc_info:
+            ws.archive_agent(PRED)
+    assert exc_info.value.code == "AGENT_QUEUE_NONEMPTY"
+    assert exc_info.value.undelivered_count == 3
+    assert exc_info.value.request_type == "archive_agent_request"
+
+
+def test_mcp_archive_agent_queue_nonempty_raises_typed_error():
+    def opener(url, body, headers, timeout):
+        req = json.loads(body.decode("utf-8"))
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": json.dumps({
+                    "code": "AGENT_QUEUE_NONEMPTY",
+                    "undeliveredCount": 2,
+                    "message": "undelivered messages remain",
+                })}],
+            },
+        }
+        return 200, "application/json", json.dumps(resp).encode("utf-8")
+
+    mcp = pc.McpClient("http://127.0.0.1:7263/mcp/agents", opener=opener)
+    with pytest.raises(pc.AgentQueueNonEmptyError) as exc_info:
+        mcp.archive_agent(PRED)
+    assert exc_info.value.undelivered_count == 2
+
+
+def test_send_forwarding_receipt_fields_propagated_and_validated():
+    def handler(req: dict) -> dict:
+        if req["type"] == "fetch_agent_request":
+            return {
+                "type": "fetch_agent_response",
+                "payload": {
+                    "requestId": req["requestId"],
+                    "agent": {"id": PRED, "status": "idle", "archivedAt": None},
+                },
+            }
+        assert req["type"] == "send_agent_message_request"
+        return {
+            "type": "send_agent_message_response",
+            "payload": {
+                "requestId": req["requestId"],
+                "agentId": PRED,
+                "accepted": True,
+                "deliveryStatus": "queued",
+                "resolvedAgentId": SUCC,
+                "forwardedFromAgentId": PRED,
+                "hopCount": 1,
+            },
+        }
+
+    transport = _FakeWsTransport(features={"agentHandoffBind": True}, handler=handler)
+    ws = pc.WsClient("ws://127.0.0.1:7263/ws", ws_factory=lambda _t, _to: transport)
+
+    class _FakeFleet:
+        local_server = "srv_local123"
+
+        def inspect(self, agent_id, server_id):
+            return {"Id": agent_id, "Archived": False}
+
+        def connect(self, server_id):
+            return ws
+
+    decision = sg.Decision(
+        action=sg.PASS, target=PRED, reason="", server_id="srv_local123", host="vps-hub",
+    )
+    out = sg.send_registered(_FakeFleet(), decision, "hello", sender=SENDER, message_id="m-fwd-1")
+    assert out["agent_id"] == PRED
+    assert out["resolved_agent_id"] == SUCC
+    assert out["forwarded_from_agent_id"] == PRED
+    assert out["hop_count"] == 1
+
+
+def test_send_forwarding_receipt_rejects_malformed_fields():
+    def handler(req: dict) -> dict:
+        return {
+            "type": "send_agent_message_response",
+            "payload": {
+                "requestId": req["requestId"],
+                "agentId": PRED,
+                "accepted": True,
+                "deliveryStatus": "queued",
+                "hopCount": True,  # bool is not a valid int hop count
+            },
+        }
+
+    transport = _FakeWsTransport(features={"agentHandoffBind": True}, handler=handler)
+    with pc.WsClient("ws://127.0.0.1:7263/ws", ws_factory=lambda _t, _to: transport) as ws:
+        with pytest.raises(pc.DaemonError, match="malformed hopCount"):
+            ws.send_agent_message(PRED, "hi", sender=SENDER, sender_server="srv_local123", message_id="m-bad")
+
+
+def test_ws_bind_rpc_error_handoff_cycle_raises_handoff_bind_error():
+    def handler(req: dict) -> dict:
+        return {
+            "type": "rpc_error",
+            "payload": {
+                "requestId": req["requestId"],
+                "code": "HANDOFF_CYCLE",
+                "error": "binding would form a cycle",
+            },
+        }
+
+    transport = _FakeWsTransport(features={"agentHandoffBind": True}, handler=handler)
+    with pc.WsClient("ws://127.0.0.1:7263/ws", ws_factory=lambda _t, _to: transport) as ws:
+        with pytest.raises(pc.HandoffBindError) as exc_info:
+            ws.bind_agent_handoff(PRED, SUCC, HANDOFF_ID)
+    assert exc_info.value.error_code == "HANDOFF_CYCLE"
+
+
+# ---------------------------------------------------------------- ade_self_session integration tests
+
+
+def _make_self_session_fixture(tmp_path: Path, *, binder=None, archive_error=None, coord_role=None, prior_epoch=None):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    state = tmp_path / "state"
+    state.mkdir()
+    home = tmp_path / "paseo"
+    home.mkdir()
+    checkpoint = state / f"{HANDOFF_ID}.checkpoint.md"
+    checkpoint.write_text("# checkpoint\n", encoding="utf-8")
+    chk_sha = ss.digest(checkpoint.read_bytes())
+
+    rows = {
+        PRED: {
+            "Id": PRED, "Name": "LEAD demo", "Provider": "codex", "Model": "gpt-6-astra",
+            "Thinking": "high", "Status": "idle", "Archived": False, "Mode": "full-access",
+            "Cwd": str(repo), "PendingPermissions": [], "ParentAgentId": None,
+            "AvailableModes": [{"id": "default"}, {"id": "full-access"}],
+            "Labels": {"ade.chain": PRED}, "WorkspaceId": "wks_demo",
+        },
+        SUCC: {
+            "Id": SUCC, "Name": "LEAD demo", "Provider": "codex", "Model": "gpt-6-astra",
+            "Thinking": "high", "Status": "running", "Archived": False, "Mode": "full-access",
+            "Cwd": str(repo), "PendingPermissions": [], "ParentAgentId": None,
+            "AvailableModes": [{"id": "default"}, {"id": "full-access"}],
+            "Labels": {"ade.chain": PRED, "ade.predecessor": PRED, "ade.handoff": HANDOFF_ID},
+            "WorkspaceId": "wks_demo",
+        },
+    }
+
+    def runner(cmd, **kwargs):
+        if cmd and cmd[0] == "git":
+            return subprocess.run(cmd, **kwargs)
+        args = cmd[cmd.index("--json") + 1:]
+        if args[:2] == ["agent", "inspect"]:
+            aid = args[2]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(rows[aid]), "")
+        if args[:2] == ["agent", "ls"]:
+            listed = [{"id": k, "name": v["Name"], "status": v["Status"]} for k, v in rows.items() if not v["Archived"]]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(listed), "")
+        if args[:2] == ["agent", "update"]:
+            aid = args[2]
+            if "--name" in args:
+                rows[aid]["Name"] = args[args.index("--name") + 1]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"agentId": aid}), "")
+        if args[:2] == ["agent", "archive"]:
+            aid = args[2]
+            if archive_error is not None:
+                return subprocess.CompletedProcess(cmd, 1, "", json.dumps(archive_error))
+            rows[aid]["Archived"] = True
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"agentId": aid}), "")
+        if args[:2] == ["workspace", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps([{"id": "wks_demo", "name": "LEAD demo"}]), "")
+        raise AssertionError(f"unexpected native cmd: {cmd}")
+
+    record = {
+        "schema_version": 1,
+        "kind": "handoff",
+        "token": HANDOFF_ID,
+        "status": "awaiting-ack",
+        "predecessor": PRED,
+        "successor": SUCC,
+        "home": str(home.resolve()),
+        "cwd": str(repo.resolve()),
+        "head": head,
+        "checkpoint": str(checkpoint.resolve()),
+        "checkpoint_sha256": chk_sha,
+        "provider": "codex",
+        "model": "gpt-6-astra",
+        "thinking": "high",
+        "workspace": "wks_demo",
+        "mode_plan": {"status": "ready", "provider": "codex", "mode_id": "full-access"},
+        "identity": {"title": "LEAD demo", "labels": {"ade.chain": PRED, "ade.predecessor": PRED}},
+    }
+    if coord_role is not None:
+        record["coord_role"] = coord_role
+    if prior_epoch is not None:
+        record["coord_prior_epoch"] = prior_epoch
+    rec_path = state / f"handoff-{PRED}.json"
+    rec_path.write_text(json.dumps(record), encoding="utf-8")
+    ack_path = state / f"{HANDOFF_ID}.ack.json"
+    ack_path.write_text(json.dumps({
+        "token": HANDOFF_ID,
+        "checkpoint_sha256": chk_sha,
+        "head": head,
+        "next_action": "continue",
+    }), encoding="utf-8")
+
+    ticks = [0.0]
+
+    def clock():
+        ticks[0] += 10.0
+        return ticks[0]
+
+    service = ss.Service(
+        state,
+        home,
+        env={"PASEO_AGENT_ID": SUCC, "HOME": str(tmp_path), "PATH": os.environ.get("PATH", "")},
+        runner=runner,
+        verifier=lambda _plan, _row: {"ok": True},
+        clock=clock,
+        sleep=lambda _s: None,
+        daemon_handoff_binder=binder,
+    )
+    return service, rec_path, ack_path, rows
+
+
+def test_self_session_accept_and_finish_bind_and_dedup_late_arrivals(tmp_path):
+    calls: list[dict] = []
+
+    def binder(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return {
+                "supported": True,
+                "ok": True,
+                "predecessorAgentId": kwargs["predecessor_agent_id"],
+                "successorAgentId": kwargs["successor_agent_id"],
+                "handoffId": kwargs["handoff_id"],
+                "epoch": kwargs["epoch"],
+                "boundAt": "2027-01-01T01:50:00Z",
+                "idempotent": False,
+                "migratedCount": 2,
+                "migratedMessageIds": ["m1", "m2"],
+            }
+        return {
+            "supported": True,
+            "ok": True,
+            "predecessorAgentId": kwargs["predecessor_agent_id"],
+            "successorAgentId": kwargs["successor_agent_id"],
+            "handoffId": kwargs["handoff_id"],
+            "epoch": kwargs["epoch"],
+            "boundAt": "2027-01-01T01:50:00Z",
+            "idempotent": True,
+            "migratedCount": 2,
+            "migratedMessageIds": ["m2", "m3"],
+        }
+
+    service, rec_path, ack_path, rows = _make_self_session_fixture(tmp_path, binder=binder)
+    accepted = service.accept(rec_path, ack_path)
+    assert accepted["status"] == "acknowledged"
+    assert accepted["daemon_handoff_bind"]["status"] == "bound"
+    assert accepted["daemon_handoff_bind"]["stage"] == "accept"
+    assert accepted["daemon_handoff_bind"]["migrated_message_ids"] == ["m1", "m2"]
+    assert calls[0]["epoch"] is None
+
+    finished = service.finish(rec_path, stable=0, timeout=60, poll=1)
+    assert finished["status"] == "archived"
+    assert rows[PRED]["Archived"] is True
+    assert len(calls) == 2
+    assert finished["daemon_handoff_bind"]["stage"] == "finish"
+    assert finished["daemon_handoff_bind"]["idempotent"] is True
+    assert finished["daemon_handoff_bind"]["migrated_message_ids"] == ["m1", "m2", "m3"]
+    assert finished["daemon_handoff_bind"]["migrated_count"] == 3
+
+
+def test_self_session_bind_conflict_fails_closed_preserving_predecessor(tmp_path):
+    def conflict_binder(**kwargs):
+        raise pc.HandoffBindError(
+            "predecessor already bound to another successor",
+            error_code="HANDOFF_CONFLICT",
+            already_bound_to=OTHER,
+        )
+
+    service, rec_path, ack_path, rows = _make_self_session_fixture(tmp_path, binder=conflict_binder)
+    with pytest.raises(ss.SessionError, match="HANDOFF_CONFLICT"):
+        service.accept(rec_path, ack_path)
+    saved = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert saved["daemon_handoff_bind"]["status"] == "error"
+    assert saved["daemon_handoff_bind"]["error_code"] == "HANDOFF_CONFLICT"
+    assert saved["daemon_handoff_bind"]["already_bound_to"] == OTHER
+    assert rows[PRED]["Archived"] is False
+
+    # Finish must also refuse fail-closed and never archive the predecessor.
+    with pytest.raises(ss.SessionError, match="HANDOFF_CONFLICT"):
+        service.finish(rec_path, stable=0, timeout=60, poll=1)
+    assert rows[PRED]["Archived"] is False
+
+
+def test_self_session_finish_recovers_after_daemon_restart_between_accept_and_finish(tmp_path):
+    attempt = {"n": 0}
+
+    def flaky_then_ok(**kwargs):
+        attempt["n"] += 1
+        if attempt["n"] == 1:
+            raise pc.DaemonError("daemon restarting during accept")
+        return {
+            "supported": True,
+            "ok": True,
+            "predecessorAgentId": kwargs["predecessor_agent_id"],
+            "successorAgentId": kwargs["successor_agent_id"],
+            "handoffId": kwargs["handoff_id"],
+            "epoch": kwargs["epoch"],
+            "boundAt": "2027-01-01T01:51:00Z",
+            "idempotent": False,
+            "migratedCount": 1,
+            "migratedMessageIds": ["m-after-restart"],
+        }
+
+    service, rec_path, ack_path, rows = _make_self_session_fixture(tmp_path, binder=flaky_then_ok)
+    with pytest.raises(ss.SessionError, match="daemon handoff bind failed at accept"):
+        service.accept(rec_path, ack_path)
+    assert rows[PRED]["Archived"] is False
+
+    # Once daemon comes back, finish re-binds before archiving and succeeds cleanly.
+    finished = service.finish(rec_path, stable=0, timeout=60, poll=1)
+    assert finished["status"] == "archived"
+    assert finished["daemon_handoff_bind"]["status"] == "bound"
+    assert finished["daemon_handoff_bind"]["migrated_message_ids"] == ["m-after-restart"]
+    assert rows[PRED]["Archived"] is True
+
+
+def test_self_session_finish_archive_refusal_agent_queue_nonempty_preserves_both(tmp_path):
+    def unsupported_binder(**kwargs):
+        return {"supported": False, "capability": "agentHandoffBind"}
+
+    service, rec_path, ack_path, rows = _make_self_session_fixture(
+        tmp_path,
+        binder=unsupported_binder,
+        archive_error={
+            "error": {
+                "code": "AGENT_QUEUE_NONEMPTY",
+                "message": "2 undelivered messages remain",
+                "undeliveredCount": 2,
+            },
+        },
+    )
+    accepted = service.accept(rec_path, ack_path)
+    assert accepted["daemon_handoff_bind"]["status"] == "unsupported"
+
+    with pytest.raises(ss.SessionError, match="AGENT_QUEUE_NONEMPTY.*2 undelivered"):
+        service.finish(rec_path, stable=0, timeout=60, poll=1)
+    saved = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert saved["status"] != "archived"
+    assert saved["native_error"]["code"] == "AGENT_QUEUE_NONEMPTY"
+    assert saved["native_error"]["undelivered_count"] == 2
+    assert rows[PRED]["Archived"] is False
+
+
+def test_self_session_enrolled_role_passes_target_epoch_to_daemon_binder(tmp_path):
+    seen: list[dict] = []
+
+    def binder(**kwargs):
+        seen.append(kwargs)
+        return {
+            "supported": True,
+            "ok": True,
+            "predecessorAgentId": kwargs["predecessor_agent_id"],
+            "successorAgentId": kwargs["successor_agent_id"],
+            "handoffId": kwargs["handoff_id"],
+            "epoch": kwargs["epoch"],
+            "boundAt": "2027-01-01T01:52:00Z",
+            "idempotent": False,
+            "migratedCount": 0,
+            "migratedMessageIds": [],
+        }
+
+    service, rec_path, ack_path, _rows = _make_self_session_fixture(
+        tmp_path, binder=binder, coord_role="lead_demo", prior_epoch=8,
+    )
+    accepted = service.accept(rec_path, ack_path)
+    assert seen[0]["epoch"] == 9
+    assert accepted["daemon_handoff_bind"]["epoch"] == 9
+    assert accepted["daemon_handoff_bind"]["status"] == "bound"
