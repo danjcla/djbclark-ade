@@ -373,11 +373,35 @@ def test_stop_unconfirmed_closed_reprobe_and_still_initializing(tmp_path, capsys
     assert rem["s-zero"] == "stop-failed:unconfirmed"
     assert rem["r-closed"] == "skipped-closed"
     assert rem["r-init"] == "needs_assisted_handoff"
-    # Cooldown must NOT be stamped for failed stop.
+    # Cooldown MUST be stamped on failed/unconfirmed stop and reprobe exception so runs don't loop every 120s.
     saved = json.loads(state_file.read_text())
-    assert "vps-hub|s-zero|tab_stuck_initializing" not in saved["remediated"]
+    assert "vps-hub|s-zero|tab_stuck_initializing" in saved["remediated"]
     # Closed fresh snapshot must NOT be timeline-probed again during remediation.
     assert ws_remote.probed_timelines.count("r-closed") == 1
+
+    # Verify reprobe exception also stamps remediation cooldown.
+    ws_reprobe_err = FakeWs(
+        [{"id": "r-boom", "status": "error", "cwd": "/home/djbclark/src/paseo"}],
+        fresh_map={},
+    )
+    orig_fetch = ws_reprobe_err.fetch_agent
+
+    def boom_fetch(agent_id, **kwargs):
+        if agent_id == "r-boom":
+            raise DaemonError("reprobe boom")
+        return orig_fetch(agent_id, **kwargs)
+
+    ws_reprobe_err.fetch_agent = boom_fetch
+    fleet_boom = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws_reprobe_err})
+    state_boom = tmp_path / "boom.json"
+    W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--paseo", "paseo", "--unstick-bin", "", "--state-file", str(state_boom)],
+        fleet_factory=lambda: fleet_boom,
+        sleep=lambda _s: None,
+        now=lambda: now_ts,
+    )
+    capsys.readouterr()
+    assert "vps-hub|r-boom|tab_error_state" in json.loads(state_boom.read_text())["remediated"]
 
 
 def test_notify_dedups_retries_partial_channel_and_daemon_unreachable(tmp_path, capsys):
@@ -530,7 +554,7 @@ def test_plist_catalog_and_render_launchd_and_systemd(tmp_path):
 def test_queue_drain_batch_prefix_idle_held_and_sync_errors(tmp_path, capsys):
     now_ts = 1798754400.0  # 2026-12-31T22:00:00Z
     agents = [
-        {"id": "mac-run", "status": "running", "provider": "claude", "cwd": "/Users/djbclark/src/paseo"},
+        {"id": "mac-run", "status": "running", "provider": "claude", "cwd": "/Users/djbclark/src/paseo", "labels": {}},
         {"id": "mac-idle", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
         {"id": "mac-user", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
         {"id": "mac-qerr", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
@@ -675,16 +699,16 @@ def test_queue_blockers_self_and_failed_promote_set_cooldown_and_notify(tmp_path
     }
     agents = [
         {"id": "self-agent", "status": "running", "cwd": "/home/djbclark"},
-        {"id": "a-perm", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "pendingPermissions": [{"id": "p"}]},
-        {"id": "a-compact", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-nosteer", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-blocked", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-closed", "status": "closed", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-error", "status": "error", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-human-ahead", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-switch", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-dann", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/techno-euphora"},
-        {"id": "a-exc", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-perm", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "pendingPermissions": [{"id": "p"}], "labels": {}},
+        {"id": "a-compact", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-nosteer", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-blocked", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-closed", "status": "closed", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-error", "status": "error", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-human-ahead", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-switch", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-dann", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/techno-euphora", "labels": {}},
+        {"id": "a-exc", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
     ]
 
     def item(mid, seq=5, kind="agent_message", **extra):
@@ -755,8 +779,8 @@ def test_self_notice_ignored_no_alert_loop(tmp_path, monkeypatch, capsys):
     now_ts = 1798754400.0
     old_ts = "2026-12-31T21:50:00Z"
     agents = [
-        {"id": "watch-1", "status": "running", "cwd": "/home/djbclark", "pendingPermissions": [{"id": "p1"}]},
-        {"id": "watch-2", "status": "running", "cwd": "/home/djbclark", "pendingPermissions": [{"id": "p2"}]},
+        {"id": "watch-1", "status": "running", "cwd": "/home/djbclark", "pendingPermissions": [{"id": "p1"}], "labels": {}},
+        {"id": "watch-2", "status": "running", "cwd": "/home/djbclark", "pendingPermissions": [{"id": "p2"}], "labels": {}},
     ]
     queues = {
         "watch-1": {
@@ -850,6 +874,9 @@ def test_two_phase_queue_first_across_hosts_and_budget_exceeded_finding(tmp_path
     now_ts = 1798754400.0
     clock = [0.0]
     events: list[str] = []
+    unstick = tmp_path / "ade-unstick-ask"
+    unstick.write_text("#!/bin/sh\nexit 0\n")
+    unstick.chmod(0o755)
 
     class TrackingWs(FakeWs):
         def __init__(self, tag, *args, **kwargs):
@@ -859,6 +886,8 @@ def test_two_phase_queue_first_across_hosts_and_budget_exceeded_finding(tmp_path
         def rpc(self, msg, expected_type=None, timeout=None):
             if msg.get("type") == "agent.queue.sync.request":
                 events.append(f"queue:{self._tag}:{msg['args']['agentId']}")
+            elif msg.get("type") == "agent.queue.promote.request":
+                events.append(f"promote:{self._tag}:{msg['agentId']}")
             return super().rpc(msg, expected_type=expected_type, timeout=timeout)
 
         def fetch_agent_timeline(self, agent_id, **kwargs):
@@ -867,7 +896,10 @@ def test_two_phase_queue_first_across_hosts_and_budget_exceeded_finding(tmp_path
 
     ws_local = TrackingWs(
         "hub",
-        [{"id": "hub-slow", "status": "idle", "cwd": "/home/djbclark/src/paseo"}],
+        [
+            {"id": "hub-slow", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "hub-agy", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo"},
+        ],
         timeline_delay=50.0,
         clock=clock,
     )
@@ -904,16 +936,25 @@ def test_two_phase_queue_first_across_hosts_and_budget_exceeded_finding(tmp_path
         {"srv_mac": {"status": "online"}},
         {"srv_hub": ws_local, "srv_mac": ws_remote},
     )
+
+    def fake_run(argv, _timeout):
+        if argv[0] == str(unstick):
+            events.append(f"unstick:{argv[3]}")
+            return 0, '{"results": [], "errors": []}', ""
+        return 0, "", ""
+
     rc = W.main(
-        ["--apply", "--no-daemon-logs", "--max-runtime-s", "10", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        ["--apply", "--no-daemon-logs", "--max-runtime-s", "10", "--unstick-bin", str(unstick), "--state-file", str(tmp_path / "state.json")],
         fleet_factory=lambda: fleet,
+        run=fake_run,
         now=lambda: now_ts,
         monotonic=lambda: clock[0],
     )
     assert rc == 1
     out_text = capsys.readouterr().out
     assert "scan_budget_exceeded" in out_text
-    assert events.index("queue:mac:mac-q") < events.index("timeline:hub:hub-slow")
+    assert events.index("queue:mac:mac-q") < events.index("promote:mac:mac-q") < events.index("timeline:hub:hub-slow")
+    assert events.index("promote:mac:mac-q") < events.index("unstick:hub-agy")
     assert ws_remote.promotions == [("mac-q", "mac-msg-1", "steer")]
 
 
@@ -1121,9 +1162,9 @@ def test_queue_guards_nosteer_external_review_and_queue_only(tmp_path, capsys):
         {"id": "a-ns-expired", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "2026-12-31T21:55:00Z"}},
         {"id": "a-ext-run", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
         {"id": "a-ext-idle", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
-        {"id": "a-qo-null", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-qo-cls", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "a-qo-ms", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "a-qo-null", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-qo-cls", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a-qo-ms", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
         {"id": "a-qo-idle", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
     ]
     queues = {
@@ -1208,10 +1249,10 @@ def test_sender_external_review_and_unavailable_sender_labels_block_batch(tmp_pa
     agents = [
         {"id": "ext-sender", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
         {"id": "ok-sender", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
-        {"id": "r-ext-solo", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-ext-batch", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-missing", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-nolabels", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-ext-solo", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-ext-batch", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-missing", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-nolabels", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
         {"id": "r-idle-missing", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
     ]
     queues = {
@@ -1275,15 +1316,15 @@ def test_system_and_bridge_origins_blocked_while_running_allowed_on_idle(tmp_pat
 
     agents = [
         {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
-        {"id": "r-wake", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-cloud", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-unattr", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-nats", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-gh", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-hp", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-c", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-br", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "r-local-ok", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "r-wake", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-cloud", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-unattr", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-nats", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-gh", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-hp", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-c", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-br", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-local-ok", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
         {"id": "i-wake", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
         {"id": "i-nats", "status": "idle", "cwd": "/home/djbclark/src/paseo"},
     ]
@@ -1350,13 +1391,13 @@ def test_numeric_delivery_class_thresholds_while_running(tmp_path, capsys):
     def run_at(age_s, idx):
         agents = [
             {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
-            {"id": "a-c0-local", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-c0-xhost", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-c1", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-c2", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-c3", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-omit", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
-            {"id": "a-wait600", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+            {"id": "a-c0-local", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+            {"id": "a-c0-xhost", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+            {"id": "a-c1", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+            {"id": "a-c2", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+            {"id": "a-c3", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+            {"id": "a-omit", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+            {"id": "a-wait600", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
         ]
 
         def it(mid, *, server_id=None, **extra):
@@ -1436,14 +1477,14 @@ def test_non_steerable_provider_blocked_while_running_allowed_on_idle(tmp_path, 
 
     agents = [
         {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
-        {"id": "p-agy", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "p-agy-m", "status": "running", "provider": "antigravity/gemini-4-neon", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "p-hermes", "status": "running", "provider": "hermes-djbclark-ade", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "p-grok", "status": "running", "provider": "grok", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "p-none", "status": "running", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "p-claude", "status": "running", "provider": "claude-mit", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "p-codex", "status": "running", "provider": "codex", "cwd": "/home/djbclark/src/paseo"},
-        {"id": "p-pi", "status": "running", "provider": "pi", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "p-agy", "status": "running", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p-agy-m", "status": "running", "provider": "antigravity/gemini-4-neon", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p-hermes", "status": "running", "provider": "hermes-djbclark-ade", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p-grok", "status": "running", "provider": "grok", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p-none", "status": "running", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p-claude", "status": "running", "provider": "claude-mit", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p-codex", "status": "running", "provider": "codex", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p-pi", "status": "running", "provider": "pi", "cwd": "/home/djbclark/src/paseo", "labels": {}},
         {"id": "p-agy-idle", "status": "idle", "provider": "antigravity", "cwd": "/home/djbclark/src/paseo"},
     ]
     queues = {
@@ -1592,3 +1633,167 @@ def test_unknown_host_exits_2_without_notify_and_runtime_error_separate_from_dae
     saved = json.loads(state_file.read_text())
     assert "local|runtime_error" in saved["notified"]
     assert "local|daemon_unreachable" in saved["notified"]
+
+
+def test_running_recipient_missing_labels_fails_closed(tmp_path, capsys):
+    now_ts = 1798754400.0
+    old_ts = "2026-12-31T21:50:00Z"
+    run_ready = {
+        "isRunning": True,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+    idle_ready = {
+        "isRunning": False,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+    agents = [
+        {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "r-nolabels", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+        {"id": "i-nolabels", "status": "idle", "provider": "claude", "cwd": "/home/djbclark/src/paseo"},
+    ]
+    queues = {
+        "r-nolabels": {"readiness": run_ready, "items": [{"id": "m-r", "seq": 1, "enqueuedAt": old_ts, "sender": {"kind": "agent_message", "agentId": "ok-peer"}, "held": False, "state": "queued"}]},
+        "i-nolabels": {"held": True, "readiness": idle_ready, "items": [{"id": "m-i", "seq": 1, "enqueuedAt": old_ts, "sender": {"kind": "agent_message", "agentId": "ok-peer"}, "held": True, "state": "queued"}]},
+    }
+    ws = FakeWs(agents, queues=queues)
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        now=lambda: now_ts,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert ws.promotions == [("i-nolabels", "m-i", "steer")]
+    blocked = [f for f in out["findings"] if f["agent_id"] == "r-nolabels"]
+    assert blocked[0]["extra"]["blocker"] == "recipient_labels_unavailable"
+
+
+def test_stuck_initializing_stop_respects_nosteer_and_external_review(tmp_path, capsys):
+    now_ts = 1798754400.0
+    old_ts = "2026-12-31T21:50:00Z"
+    agents = [
+        {"id": "s-ns", "status": "initializing", "updatedAt": old_ts, "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "2026-12-31T22:10:00Z"}},
+        {"id": "s-bad-ns", "status": "initializing", "updatedAt": old_ts, "cwd": "/home/djbclark/src/paseo", "labels": {"ade.nosteer_until": "bad"}},
+        {"id": "s-ext", "status": "initializing", "updatedAt": old_ts, "cwd": "/home/djbclark/src/paseo", "labels": {"ade.kind": "external-review"}},
+        {"id": "s-bad-lbl", "status": "initializing", "updatedAt": old_ts, "cwd": "/home/djbclark/src/paseo", "labels": "oops"},
+    ]
+    ws = FakeWs(agents)
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws})
+    stop_calls: list[list[str]] = []
+
+    def fake_run(argv, _timeout):
+        stop_calls.append(argv)
+        return 0, '{"stoppedCount": 1}', ""
+
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--paseo", "paseo", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        run=fake_run,
+        now=lambda: now_ts,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    rem = {f["agent_id"]: f["remediation"] for f in out["findings"] if f["kind"] == "tab_stuck_initializing"}
+    assert rem == {
+        "s-ns": "skipped-nosteer-until",
+        "s-bad-ns": "skipped-invalid-nosteer-until",
+        "s-ext": "skipped-external-review",
+        "s-bad-lbl": "skipped-invalid-labels",
+    }
+    assert stop_calls == []
+
+
+def test_queue_missing_seq_falls_back_to_index_and_preserves_entry_seq():
+    # Entry-level seq is preserved when value omits seq.
+    class EntrySeqWs:
+        server_info = {"features": {"agentMessageQueue": True}}
+
+        def rpc(self, _msg, expected_type=None, timeout=None):
+            return {
+                "type": expected_type,
+                "snapshot": {
+                    "meta": {"held": False, "readiness": None},
+                    "items": [{"seq": 7, "value": {"id": "m7", "state": "queued"}}],
+                },
+                "error": None,
+            }, None
+
+    synced = W.sync_agent_queue(EntrySeqWs(), "a1")
+    assert synced is not None and synced["items"][0]["seq"] == 7
+
+    run_ready = {
+        "isRunning": True,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+    agent = {"id": "a1", "status": "running", "provider": "claude", "labels": {}}
+    qdata = {"held": False, "readiness": run_ready, "items": []}
+
+    user_first = [
+        {"id": "u1", "state": "queued", "sender": {"kind": "user"}},
+        {"id": "p1", "state": "queued", "sender": {"kind": "agent_message", "agentId": "ok"}},
+    ]
+    assert W._evaluate_queue_blocker(
+        agent, qdata, user_first[1], user_first, dann_agent=False, self_agent_id="", sender_labels_fn=lambda _i: {}
+    ) == "human_item_ahead"
+
+    qo_first = [
+        {"id": "q1", "state": "queued", "max_queue_wait_s": None, "sender": {"kind": "agent_message", "agentId": "ok"}},
+        {"id": "p2", "state": "queued", "sender": {"kind": "agent_message", "agentId": "ok"}},
+    ]
+    assert W._evaluate_queue_blocker(
+        agent, qdata, qo_first[1], qo_first, dann_agent=False, self_agent_id="", sender_labels_fn=lambda _i: {}
+    ) == "queue_only"
+
+    ext_first = [
+        {"id": "e1", "state": "queued", "sender": {"kind": "agent_message", "agentId": "ext"}},
+        {"id": "p3", "state": "queued", "sender": {"kind": "agent_message", "agentId": "ok"}},
+    ]
+    assert W._evaluate_queue_blocker(
+        agent,
+        qdata,
+        ext_first[1],
+        ext_first,
+        dann_agent=False,
+        self_agent_id="",
+        sender_labels_fn=lambda it: {"ade.kind": "external-review"} if it["id"] == "e1" else {},
+    ) == "sender_external_review"
+
+
+def test_hermes_names_multiple_findings_and_only_stamps_named_batch():
+    findings = [
+        W.Finding(key=f"vps-hub|k{i}", kind=f"kind_{i}", severity="alert", host="vps-hub", server_id="srv_hub", detail=f"det-{i}")
+        for i in range(8)
+    ]
+    state: dict[str, dict] = {"notified": {}}
+    hp_calls: list[list[str]] = []
+
+    def fake_run(argv, _timeout):
+        hp_calls.append(argv)
+        return 0, "", ""
+
+    fleet = FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": FakeWs([])})
+    W.notify_findings(fleet, [], findings, state, hermes_ping="hp", run=fake_run, now=lambda: 1000.0)
+    assert len(hp_calls) == 1
+    first_msg = hp_calls[0][1]
+    for i in range(6):
+        assert f"kind_{i}" in first_msg
+    assert "+2 more" in first_msg
+    assert sorted(state["notified"].keys()) == [f"vps-hub|k{i}" for i in range(6)]
+
+    # Remaining 2 overflow findings MUST remain due immediately without 1h suppression.
+    hp_calls.clear()
+    _w_due, h_due = W.select_notifiable_channels(findings, state, renotify_after_s=3600.0, now=lambda: 1100.0)
+    assert [f.key for f in h_due] == ["vps-hub|k6", "vps-hub|k7"]
+    W.notify_findings(fleet, [], h_due, state, hermes_ping="hp", run=fake_run, now=lambda: 1100.0)
+    assert len(hp_calls) == 1 and "kind_6" in hp_calls[0][1] and "kind_7" in hp_calls[0][1]
+    assert sorted(state["notified"].keys()) == [f"vps-hub|k{i}" for i in range(8)]

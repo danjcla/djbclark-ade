@@ -86,6 +86,7 @@ CLEAN_DRAIN_REMEDIATIONS = frozenset({
 SEVERITY_RANK = {"warn": 1, "alert": 2}
 MAX_STATE_BYTES = 8 * 1024 * 1024
 MAX_NOTIFY_FINDINGS = 12
+MAX_HERMES_FINDINGS = 6
 
 DELIVERY_ERR_MARKERS = (
     "Source message delivery unavailable",
@@ -374,7 +375,10 @@ def sync_agent_queue(ws: Any, agent_id: str, *, timeout: float = DEFAULT_RPC_TIM
     items: list[dict[str, Any]] = []
     for entry in raw_items:
         if isinstance(entry, Mapping) and isinstance(entry.get("value"), Mapping):
-            items.append(dict(entry["value"]))
+            val = dict(entry["value"])
+            if not _is_int(val.get("seq")) and _is_int(entry.get("seq")):
+                val["seq"] = int(entry["seq"])
+            items.append(val)
     readiness = meta.get("readiness") if isinstance(meta.get("readiness"), Mapping) else None
     return {
         "held": bool(meta.get("held")),
@@ -619,9 +623,12 @@ def _evaluate_queue_blocker(
         return "agent_closed"
     if status == "error":
         return "agent_error"
+    is_running, is_compacting, can_steer, steer_blocked, perms_ok = _queue_readiness_flags(agent, queue_data)
     raw_labels = agent.get("labels")
     if raw_labels is not None and not isinstance(raw_labels, Mapping):
         return "invalid_labels"
+    if raw_labels is None and is_running:
+        return "recipient_labels_unavailable"
     labels = raw_labels if isinstance(raw_labels, Mapping) else {}
     if str(labels.get("ade.kind") or "").strip().lower() == "external-review":
         return "external_review"
@@ -632,7 +639,6 @@ def _evaluate_queue_blocker(
         check_ts = ts_now if ts_now is not None else time.time()
         if until_ts > check_ts:
             return "nosteer_until"
-    is_running, is_compacting, can_steer, steer_blocked, perms_ok = _queue_readiness_flags(agent, queue_data)
     readiness = queue_data.get("readiness")
     if status in {"initializing", "starting"} and not (isinstance(readiness, Mapping) and not is_running and not is_compacting):
         return "agent_initializing"
@@ -650,29 +656,33 @@ def _evaluate_queue_blocker(
         return f"steer_blocked:{steer_blocked}"
 
     item_seq = item.get("seq")
-    for other in items_sorted:
+    item_idx = next((i for i, it in enumerate(items_sorted) if it is item), None)
+    if item_idx is None:
+        item_id = item.get("id")
+        if item_id:
+            item_idx = next((i for i, it in enumerate(items_sorted) if it.get("id") == item_id), None)
+    for other_idx, other in enumerate(items_sorted):
         if str(other.get("state") or "queued").lower() != "queued":
             continue
         other_seq = other.get("seq")
         sender = other.get("sender") if isinstance(other.get("sender"), Mapping) else {}
         sender_kind = str(sender.get("kind") or "").lower()
-        in_batch = False
         if _is_int(item_seq) and _is_int(other_seq):
-            if other_seq < item_seq and sender_kind == "user":
-                return "human_item_ahead"
-            if is_running and other_seq <= item_seq and (other.get("providerSwitch") or other.get("sessionMode") is not None):
-                return "provider_or_mode_switch"
-            if is_running and other_seq <= item_seq and _is_explicit_queue_only_item(other):
-                return "queue_only"
+            is_before = other_seq < item_seq
             in_batch = other_seq <= item_seq
-        elif other is item:
-            if is_running and (other.get("providerSwitch") or other.get("sessionMode") is not None):
-                return "provider_or_mode_switch"
-            if is_running and _is_explicit_queue_only_item(other):
-                return "queue_only"
-            in_batch = True
+        elif item_idx is None:
+            return "queue_order_unknown"
+        else:
+            is_before = other_idx < item_idx
+            in_batch = other_idx <= item_idx
+        if is_before and sender_kind == "user":
+            return "human_item_ahead"
         if not in_batch:
             continue
+        if is_running and (other.get("providerSwitch") or other.get("sessionMode") is not None):
+            return "provider_or_mode_switch"
+        if is_running and _is_explicit_queue_only_item(other):
+            return "queue_only"
         if is_running:
             origin_blocker = _disallowed_running_origin_blocker(other)
             if origin_blocker is not None:
@@ -909,6 +919,7 @@ def scan_fleet(
     now: Callable[[], float] = time.time,
     monotonic: Callable[[], float] = time.monotonic,
     cli_timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+    on_phase1_complete: Optional[Callable[[list[Finding]], None]] = None,
 ) -> tuple[list[Finding], dict[str, Any]]:
     local_server = fleet.local_server
     local_name = fleet.host_name(local_server) or local_server
@@ -1139,6 +1150,11 @@ def scan_fleet(
         if budget_exceeded:
             break
 
+    # Promote eligible queue items right after Phase 1 (before slow Phase 2 timeline probes
+    # or ade-unstick-ask checks) so hung tabs never push queue draining past the 300s SLA.
+    if on_phase1_complete is not None:
+        on_phase1_complete(findings)
+
     # Phase 2: timeline probes across hosts ONLY after every host completed Phase 1.
     # NEVER call fetch_agent_timeline on closed tabs or call list_commands_request.
     if not budget_exceeded:
@@ -1261,6 +1277,121 @@ def scan_fleet(
     return findings, meta
 
 
+def _stop_label_guard(agent: Mapping[str, Any], ts_now: float) -> Optional[str]:
+    """Block unattended agent stop when ade.nosteer_until or external-review labels apply."""
+    raw_labels = agent.get("labels")
+    if raw_labels is not None and not isinstance(raw_labels, Mapping):
+        return "skipped-invalid-labels"
+    labels = raw_labels if isinstance(raw_labels, Mapping) else {}
+    if str(labels.get("ade.kind") or "").strip().lower() == "external-review":
+        return "skipped-external-review"
+    if "ade.nosteer_until" in labels:
+        until_ts = _parse_iso_ts(labels.get("ade.nosteer_until"))
+        if until_ts is None:
+            return "skipped-invalid-nosteer-until"
+        if until_ts > ts_now:
+            return "skipped-nosteer-until"
+    return None
+
+
+def promote_queue_findings(
+    fleet: Any,
+    findings: list[Finding],
+    state: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    self_agent_id: str = "",
+    promote_cooldown_s: float = DEFAULT_PROMOTE_COOLDOWN_S,
+    rpc_timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
+    now: Callable[[], float] = time.time,
+) -> list[dict[str, Any]]:
+    """Promote eligible un-remediated queue_cross_agent_drainable findings in place."""
+    actions: list[dict[str, Any]] = []
+    promoted_map: dict[str, Any] = state.setdefault("promoted", {})
+    ts_now = now()
+    for f in findings:
+        if f.kind != "queue_cross_agent_drainable" or f.remediation is not None:
+            continue
+        msg_id = str(f.extra.get("message_id") or "")
+        if not f.agent_id or not msg_id:
+            continue
+        if f.dann_self_sufficient:
+            f.remediation = "skipped-dann-self-sufficient"
+            continue
+        if self_agent_id and f.agent_id == self_agent_id:
+            f.remediation = "skipped-self"
+            continue
+        promo_key = f"{f.host}|{f.agent_id}|{msg_id}"
+        last_promo = promoted_map.get(promo_key)
+        if isinstance(last_promo, (int, float)) and (ts_now - float(last_promo)) < promote_cooldown_s:
+            f.remediation = "skipped-cooldown"
+            continue
+        if dry_run:
+            f.remediation = "would-promote"
+            continue
+        try:
+            with fleet.connect(f.server_id) as ws:
+                fresh_agent = ws.fetch_agent(f.agent_id, timeout=rpc_timeout_s)
+                fresh_queue = sync_agent_queue(ws, f.agent_id, timeout=rpc_timeout_s)
+                if fresh_queue is None:
+                    f.severity = "alert"
+                    f.remediation = "promote_failed:queue-api-unavailable"
+                    actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
+                    continue
+                items_sorted = _sort_queue_items(fresh_queue["items"])
+                target_item = next(
+                    (it for it in items_sorted if str(it.get("id") or "") == msg_id and str(it.get("state") or "queued").lower() == "queued"),
+                    None,
+                )
+                if target_item is None:
+                    f.remediation = "already_drained:not_found"
+                    actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
+                    continue
+                recheck_sender_labels = _make_sender_labels_resolver(
+                    fleet,
+                    host_server_id=f.server_id,
+                    ws=ws,
+                    rpc_timeout_s=rpc_timeout_s,
+                    cache={},
+                )
+                blocker = _evaluate_queue_blocker(
+                    fresh_agent,
+                    fresh_queue,
+                    target_item,
+                    items_sorted,
+                    dann_agent=_is_dann_agent(f.host, fresh_agent),
+                    self_agent_id=self_agent_id,
+                    ts_now=now(),
+                    sender_labels_fn=recheck_sender_labels,
+                )
+                if blocker is not None:
+                    f.kind = "queue_cross_agent_blocked"
+                    f.severity = "alert"
+                    f.remediation = f"blocked:{blocker}"
+                    f.extra["blocker"] = blocker
+                    f.detail = f"cross-agent msg {msg_id[:7]} on {f.agent_id[:7]} NOT drained on recheck ({blocker})"
+                    actions.append({"action": "promote-blocked", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "blocker": blocker})
+                    continue
+                # Stamp cooldown before calling promote RPC so a timeout/exception cannot tight-loop retries.
+                promoted_map[promo_key] = ts_now
+                res = promote_agent_queue_item(ws, f.agent_id, msg_id, timeout=rpc_timeout_s)
+        except (DaemonError, OSError, TimeoutError) as exc:
+            f.severity = "alert"
+            f.remediation = f"promote_failed:{_clean(exc, 80)}"
+            actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
+            continue
+        if res["promoted"]:
+            f.remediation = "promoted_in_place"
+            f.extra["dispatched_ids"] = res["dispatched_ids"]
+        elif res["reason"] in {"not_found", "already_dispatching"}:
+            f.remediation = f"already_drained:{res['reason']}"
+        else:
+            f.severity = "alert"
+            f.remediation = f"promote_failed:{_clean(res.get('error') or res.get('reason') or 'unknown', 80)}"
+        actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
+    return actions
+
+
 def remediate_findings(
     fleet: Any,
     findings: list[Finding],
@@ -1283,7 +1414,16 @@ def remediate_findings(
     now: Callable[[], float] = time.time,
     cli_timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
 ) -> list[dict[str, Any]]:
-    actions: list[dict[str, Any]] = []
+    actions = promote_queue_findings(
+        fleet,
+        findings,
+        state,
+        dry_run=dry_run,
+        self_agent_id=self_agent_id,
+        promote_cooldown_s=promote_cooldown_s,
+        rpc_timeout_s=rpc_timeout_s,
+        now=now,
+    )
     local_host = fleet.host_name(fleet.local_server) or fleet.local_server
     # Never invoke ade-unstick-ask without --only-agent: it scans all local Antigravity
     # agents without checking Dann exclusions or --host filters. Default to --check unless
@@ -1409,91 +1549,10 @@ def remediate_findings(
                 )
 
     remediated_map: dict[str, Any] = state.setdefault("remediated", {})
-    promoted_map: dict[str, Any] = state.setdefault("promoted", {})
     local_server = fleet.local_server
     ts_now = now()
 
     for f in findings:
-        if f.kind == "queue_cross_agent_drainable":
-            msg_id = str(f.extra.get("message_id") or "")
-            if not f.agent_id or not msg_id:
-                continue
-            if f.dann_self_sufficient:
-                f.remediation = "skipped-dann-self-sufficient"
-                continue
-            if self_agent_id and f.agent_id == self_agent_id:
-                f.remediation = "skipped-self"
-                continue
-            promo_key = f"{f.host}|{f.agent_id}|{msg_id}"
-            last_promo = promoted_map.get(promo_key)
-            if isinstance(last_promo, (int, float)) and (ts_now - float(last_promo)) < promote_cooldown_s:
-                f.remediation = "skipped-cooldown"
-                continue
-            if dry_run:
-                f.remediation = "would-promote"
-                continue
-            try:
-                with fleet.connect(f.server_id) as ws:
-                    fresh_agent = ws.fetch_agent(f.agent_id, timeout=rpc_timeout_s)
-                    fresh_queue = sync_agent_queue(ws, f.agent_id, timeout=rpc_timeout_s)
-                    if fresh_queue is None:
-                        f.severity = "alert"
-                        f.remediation = "promote_failed:queue-api-unavailable"
-                        actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
-                        continue
-                    items_sorted = _sort_queue_items(fresh_queue["items"])
-                    target_item = next(
-                        (it for it in items_sorted if str(it.get("id") or "") == msg_id and str(it.get("state") or "queued").lower() == "queued"),
-                        None,
-                    )
-                    if target_item is None:
-                        f.remediation = "already_drained:not_found"
-                        actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
-                        continue
-                    recheck_sender_labels = _make_sender_labels_resolver(
-                        fleet,
-                        host_server_id=f.server_id,
-                        ws=ws,
-                        rpc_timeout_s=rpc_timeout_s,
-                        cache={},
-                    )
-                    blocker = _evaluate_queue_blocker(
-                        fresh_agent,
-                        fresh_queue,
-                        target_item,
-                        items_sorted,
-                        dann_agent=_is_dann_agent(f.host, fresh_agent),
-                        self_agent_id=self_agent_id,
-                        ts_now=now(),
-                        sender_labels_fn=recheck_sender_labels,
-                    )
-                    if blocker is not None:
-                        f.kind = "queue_cross_agent_blocked"
-                        f.severity = "alert"
-                        f.remediation = f"blocked:{blocker}"
-                        f.extra["blocker"] = blocker
-                        f.detail = f"cross-agent msg {msg_id[:7]} on {f.agent_id[:7]} NOT drained on recheck ({blocker})"
-                        actions.append({"action": "promote-blocked", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "blocker": blocker})
-                        continue
-                    # Stamp cooldown before calling promote RPC so a timeout/exception cannot tight-loop retries.
-                    promoted_map[promo_key] = ts_now
-                    res = promote_agent_queue_item(ws, f.agent_id, msg_id, timeout=rpc_timeout_s)
-            except (DaemonError, OSError, TimeoutError) as exc:
-                f.severity = "alert"
-                f.remediation = f"promote_failed:{_clean(exc, 80)}"
-                actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
-                continue
-            if res["promoted"]:
-                f.remediation = "promoted_in_place"
-                f.extra["dispatched_ids"] = res["dispatched_ids"]
-            elif res["reason"] in {"not_found", "already_dispatching"}:
-                f.remediation = f"already_drained:{res['reason']}"
-            else:
-                f.severity = "alert"
-                f.remediation = f"promote_failed:{_clean(res.get('error') or res.get('reason') or 'unknown', 80)}"
-            actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
-            continue
-
         if f.kind not in {"tab_stuck_initializing", "tab_error_state", "tab_timeline_unresponsive"}:
             continue
         if not f.agent_id:
@@ -1533,16 +1592,20 @@ def remediate_findings(
                     if fresh_updated is not None and (now() - fresh_updated) < init_stuck_s:
                         f.remediation = "skipped-fresh-updated"
                         continue
+                    label_skip = _stop_label_guard(fresh, now())
+                    if label_skip is not None:
+                        f.remediation = label_skip
+                        continue
             except (DaemonError, OSError, TimeoutError) as exc:
                 f.remediation = f"reverify-failed:{_clean(exc, 80)}"
                 continue
             rc, out, err = run([paseo_bin, "agent", "stop", f.agent_id, "--json"], cli_timeout_s)
+            remediated_map[rem_key] = ts_now
             ok_stop, stop_status = _confirm_stop_payload(rc, out, f.agent_id)
             if not ok_stop:
                 f.remediation = stop_status
                 actions.append({"action": "stop", "agent_id": f.agent_id, "host": f.host, "rc": rc, "result": stop_status, "detail": _clean(err or out, 100)})
                 continue
-            remediated_map[rem_key] = ts_now
             if reprobe_backoff_s > 0:
                 sleep(reprobe_backoff_s)
             try:
@@ -1580,9 +1643,9 @@ def remediate_findings(
                     f.remediation = "recovered_transient"
                 else:
                     f.remediation = "needs_assisted_handoff"
-            remediated_map[rem_key] = ts_now
         except (DaemonError, OSError, TimeoutError):
             f.remediation = "needs_assisted_handoff"
+        remediated_map[rem_key] = ts_now
         actions.append({"action": "reprobe", "agent_id": f.agent_id, "host": f.host, "result": f.remediation})
 
     return actions
@@ -1696,8 +1759,11 @@ def format_hermes_line(findings: list[Finding]) -> str:
         parts.append(f"recovered={recovered}")
     if handoffs:
         parts.append(f"needs_handoff={handoffs}")
-    first = findings[0]
-    parts.append(f"top={first.kind}:{_clean(first.detail, 80)}")
+    named = findings[:MAX_HERMES_FINDINGS]
+    summaries = [f"{f.host}/{f.kind}:{_clean(f.detail, 48)}" for f in named]
+    if len(findings) > MAX_HERMES_FINDINGS:
+        summaries.append(f"+{len(findings) - MAX_HERMES_FINDINGS} more")
+    parts.append(f"items={'; '.join(summaries)}")
     return " | ".join(parts)
 
 
@@ -1729,7 +1795,7 @@ def notify_findings(
                 fleet.root.send_unarchived_notice(target, format_notice(watcher_due), origin=ORIGIN)
                 info["watcher_notified"] = True
                 info["watcher_target"] = target
-                for f in watcher_due:
+                for f in watcher_due[:MAX_NOTIFY_FINDINGS]:
                     _record_channel_sent(notified, f.key, "watcher", ts_now, f.severity)
         except (DaemonError, OSError, ValueError) as exc:
             info["watcher_error"] = _clean(exc, 100)
@@ -1738,7 +1804,7 @@ def notify_findings(
         rc, _out, err = run([hermes_ping, format_hermes_line(hermes_due)], cli_timeout_s)
         if rc == 0:
             info["hermes_notified"] = True
-            for f in hermes_due:
+            for f in hermes_due[:MAX_HERMES_FINDINGS]:
                 _record_channel_sent(notified, f.key, "hermes", ts_now, f.severity)
         else:
             info["hermes_error"] = f"rc={rc}: {_clean(err, 100)}"
@@ -1858,6 +1924,26 @@ def main(
     try:
         with make_fleet() as fleet:
             daemon_connected = True
+            actions: list[dict[str, Any]] = []
+
+            def _early_promote(phase1_findings: list[Finding]) -> None:
+                nonlocal state_touched
+                if not args.apply:
+                    return
+                state_touched = True
+                actions.extend(
+                    promote_queue_findings(
+                        fleet,
+                        phase1_findings,
+                        state,
+                        dry_run=args.dry_run,
+                        self_agent_id=self_agent_id,
+                        promote_cooldown_s=args.promote_cooldown,
+                        rpc_timeout_s=args.rpc_timeout_s,
+                        now=now,
+                    )
+                )
+
             findings, meta = scan_fleet(
                 fleet,
                 hosts_filter=hosts_filter,
@@ -1877,28 +1963,30 @@ def main(
                 run=run,
                 now=now,
                 monotonic=monotonic,
+                on_phase1_complete=_early_promote if args.apply else None,
             )
 
-            actions: list[dict[str, Any]] = []
             if args.apply:
                 state_touched = True
-                actions = remediate_findings(
-                    fleet,
-                    findings,
-                    state,
-                    dry_run=args.dry_run,
-                    self_agent_id=self_agent_id,
-                    init_stuck_s=args.init_stuck_s,
-                    remediate_cooldown_s=args.remediate_cooldown,
-                    promote_cooldown_s=args.promote_cooldown,
-                    rpc_timeout_s=args.rpc_timeout_s,
-                    unstick_candidates=meta.get("local_unstick_candidates"),
-                    allow_unstick_stop=args.allow_unstick_stop,
-                    paseo_bin=paseo_bin,
-                    unstick_bin=unstick_bin,
-                    run=run,
-                    sleep=sleep,
-                    now=now,
+                actions.extend(
+                    remediate_findings(
+                        fleet,
+                        findings,
+                        state,
+                        dry_run=args.dry_run,
+                        self_agent_id=self_agent_id,
+                        init_stuck_s=args.init_stuck_s,
+                        remediate_cooldown_s=args.remediate_cooldown,
+                        promote_cooldown_s=args.promote_cooldown,
+                        rpc_timeout_s=args.rpc_timeout_s,
+                        unstick_candidates=meta.get("local_unstick_candidates"),
+                        allow_unstick_stop=args.allow_unstick_stop,
+                        paseo_bin=paseo_bin,
+                        unstick_bin=unstick_bin,
+                        run=run,
+                        sleep=sleep,
+                        now=now,
+                    )
                 )
 
             notify_info: dict[str, Any] = {"enabled": bool(args.notify), "would_send": 0}
