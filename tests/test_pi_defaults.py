@@ -483,6 +483,8 @@ def test_missing_timestamp_is_for_current_error_only_and_cannot_cross_clear():
 def test_active_latch_publishes_the_stored_expiry_not_a_later_observation(monkeypatch):
     observed = datetime.now(timezone.utc).replace(microsecond=0)
     local_until = observed + timedelta(hours=1)
+    later_until = (observed + timedelta(days=2)).replace(second=0, microsecond=0)
+    later_spend_cap = SPEND_CAP.replace("2027-01-01 at 00:00", f"{later_until:%Y-%m-%d at %H:%M}")
     defaults.update_block("anthropic", "billing", until=local_until, observed_at=observed)
     state = {"key": defaults.FLEET_LATCH_KEY, "seq": 3, "record": {"schema_version": 1, "blocked": {}}}
 
@@ -496,13 +498,13 @@ def test_active_latch_publishes_the_stored_expiry_not_a_later_observation(monkey
 
     monkeypatch.setattr(defaults.ade_coord, "call", fake_coord)
     snapshot = {"id": "worker", "provider": "pi", "status": "error", "model": ANTHROPIC_MODEL,
-                "updatedAt": observed.isoformat(), "lastError": SPEND_CAP}
+                "updatedAt": observed.isoformat(), "lastError": later_spend_cap}
     result = defaults.latch_from_snapshot(snapshot, "worker", dry_run=False)
     assert result["outcome"] == "latched"
     assert result["fleet_published"] is True
     published = defaults.fleet_latch_records()[1]["anthropic"]
     assert published["until"] == local_until.isoformat()
-    assert published["until"] != "2027-01-01T00:00:00+00:00"
+    assert published["until"] != later_until.isoformat()
     assert defaults.local_latch_records()["anthropic"] == published
 
 
