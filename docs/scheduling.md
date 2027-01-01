@@ -68,6 +68,17 @@ hermes-ping), never the message text ([queue-age.md](queue-age.md)). Exit 1 mean
 `ade-sched reconcile --yes` from `config/ade.toml [install.jobs]`; `--origin queue-age` is added once a fork build with
 `frdminc/paseo#35` runs.
 
+`com.djbclark.ade-paseo-tab-watch` (Mac and Linux) runs `bin/ade-paseo-tab-watch --local-only --apply --notify` every
+120 s through `ade-job-run`: each host monitors its own Paseo daemon (avoiding duplicate alerts and concurrent remote
+promotes across hosts, while manual CLI runs scan all registered boxes by default), skips `closed` Codex tabs, keeps
+`dann` / `techno-euphora` observe-only, drains aged cross-agent queue items within 5 min via `agent.queue.promote.request`
+(`steer`), runs safe in-place remediation (running `ade-unstick-ask --check` read-only unless `--allow-unstick-stop` is
+explicitly passed manually, alerting on hung `ask_question` without unattended stops), and sends deduplicated passive
+alerts (ignoring its own `ade-paseo-tab-watch:` notices). Exit 1 means findings; `SuccessExitStatus` is 1, while exit 2
+still fails the unit. The job log is in
+`~/.local/state/djbclark-ade/paseo-tab-watch-job/run.log`, apart from the tool's own 0700 state file
+`~/.local/state/djbclark-ade/paseo-tab-watch/state.json`.
+
 `com.djbclark.ade-lead-liveness` (Mac and Linux, opt in per host) runs
 [`bin/ade-lead-liveness --notify`](../bin/ade-lead-liveness) every five minutes.
 It watches local agents named by repo-lead records, agents labeled
@@ -556,8 +567,8 @@ has no such key, and ade-sched leaves it out of the launchd copy. The API takes 
 mean success in addition to 0. 0 is always success and is not listed. 126 and 127 are the shell's "cannot run" codes,
 and 128+N is death by signal N; those are rejected so cron's wrapper cannot treat a signal death as success.
 Checked-in jobs set the key where the tool's own docs define that code as findings or another
-normal non-failure: `com.djbclark.ade-fleet-doctor` and `com.djbclark.ade-queue-age` use 1 for findings;
-`com.djbclark.ade-vm-reaper` uses 1 for a successful stop. systemd renders `SuccessExitStatus=` on the service,
+normal non-failure: `com.djbclark.ade-fleet-doctor`, `com.djbclark.ade-queue-age`, and `com.djbclark.ade-paseo-tab-watch`
+use 1 for findings; `com.djbclark.ade-vm-reaper` uses 1 for a successful stop. systemd renders `SuccessExitStatus=` on the service,
 so the unit result is success while `ExecMainStatus` stays the real code. cron wraps
 the program in `/bin/sh -c` so those codes exit 0. The wrapper is the command `flock -n` runs, so a busy lock still
 exits 1. launchd: Apple's `launchd.plist(5)` has no such key. `KeepAlive`'s `SuccessfulExit` only decides whether a
@@ -566,8 +577,8 @@ clean exit for `Restart=on-success` and `Restart=on-failure`. No checked-in job 
 `SuccessExitStatus`. A `StartInterval` or calendar job stays loaded and runs again on its schedule; `launchctl`
 records `last exit code` and does not put the job in a failed state the way systemd does. ade-sched therefore drops
 the key from the launchd copy and does not rewrite the program, so that last exit code stays the program's. A code
-that is not listed (the doctor's exit 2, queue-age's 2 and 3, the reaper's 2 and 3) still fails the systemd unit and
-stays non-zero on cron. An unexpected exception in those three tools is exit 2, one line on stderr, never Python's
+that is not listed (the doctor's exit 2, queue-age's 2 and 3, paseo-tab-watch's 2, the reaper's 2 and 3) still fails the systemd unit and
+stays non-zero on cron. An unexpected exception in those four tools is exit 2, one line on stderr, never Python's
 own exit 1. Their entry scripts do the same when the module fails to import.
 
 ## Detection (`--backend auto`)

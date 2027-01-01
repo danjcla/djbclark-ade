@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: `ade-sched install` replaces __ADE__ (the djbclark-ade checkout), __HOME__, __ADMISSION__ and __STATE__ (the job log dir, `paseo-tab-watch-job`).
+     Every 120 s: `ade-paseo-tab-watch` (with local-only, apply, and notify flags) monitors this host's Paseo daemon
+     (preventing duplicate alerts and concurrent remote promotes across boxes; manual CLI runs still scan all boxes),
+     skips closed Codex tabs, keeps Dann observe-only, drains aged cross-agent queue items within 5 min (notifying on
+     any safety blocker), runs safe in-place remediations, and sends deduplicated passive alerts to the
+     standing watcher and hermes-ping. Exit 1 (findings) is normal, not a failure: SuccessExitStatus tells ade-sched to
+     treat 1 as success on systemd and cron. Exit 2 stays a failure. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.djbclark.ade-paseo-tab-watch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__ADE__/bin/ade-job-run</string><string>--lock-dir</string><string>__ADMISSION__</string><string>com.djbclark.ade-paseo-tab-watch</string><string>--</string>
+    <string>__ADE__/bin/ade-paseo-tab-watch</string>
+    <string>--local-only</string>
+    <string>--apply</string>
+    <string>--notify</string>
+  </array>
+  <key>StartInterval</key><integer>120</integer>
+  <key>RunAtLoad</key><true/>
+  <key>SuccessExitStatus</key>
+  <array>
+    <integer>1</integer>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>__HOME__/.local/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key><string>__STATE__/run.log</string>
+  <key>StandardErrorPath</key><string>__STATE__/run.log</string>
+</dict>
+</plist>

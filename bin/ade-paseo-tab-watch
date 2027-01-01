@@ -1,0 +1,30 @@
+#!/usr/bin/env -S python3 -I
+"""ade-paseo-tab-watch: multi-box Paseo tab & daemon responsiveness monitor and safe auto-remediator.
+
+  ade-paseo-tab-watch [--check | --apply] [--notify] [--dry-run] [--json] [--local-only | --host NAME ...]
+                      [--rpc-slow-s 5] [--rpc-timeout-s 10] [--init-stuck-s 180] [--allow-unstick-stop]
+                      [--renotify-after 3600] [--remediate-cooldown 1800] [--no-daemon-logs]
+                      [--state-file PATH]
+
+Scans all registered Paseo boxes (respecting Dann self-sufficiency per skills/watch/SKILL.md §3b),
+never wakes closed Codex agents (skips status == "closed", never calls list_commands_request),
+runs safe in-place remediation under --apply, and emits deduplicated passive notifications.
+Exit 0 no findings, 1 findings, 2 usage or runtime error.
+"""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+try:
+    from ade_paseo_tab_watch import main  # noqa: E402
+except Exception as exc:  # noqa: BLE001 - a failed import must exit 2, never 1 (findings)
+    _text = " ".join(str(exc).split())
+    if len(_text) > 200:
+        _text = _text[:197] + "..."
+    print(f"ade-paseo-tab-watch: runtime error: {type(exc).__name__}: {_text}", file=sys.stderr)
+    raise SystemExit(2) from None
+
+if __name__ == "__main__":
+    sys.exit(main())
