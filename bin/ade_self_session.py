@@ -3835,6 +3835,9 @@ class Service:
         prev_truncated = bool(
             isinstance(prev_bind, dict) and prev_bind.get('migrated_message_ids_truncated') is True
         )
+        prev_approx = bool(
+            isinstance(prev_bind, dict) and prev_bind.get('migrated_count_approximate') is True
+        )
         def _persist_bind_error(err_code, msg, *, already_bound=None):
             err_info = {
                 'status': 'error',
@@ -3851,6 +3854,7 @@ class Service:
                             if prev_truncated or len(prev_ids) > MAX_BIND_MIGRATED_IDS
                             else {}
                         ),
+                        **({'migrated_count_approximate': True} if prev_approx else {}),
                     }
                     if prev_count or prev_ids
                     else {}
@@ -3921,13 +3925,22 @@ class Service:
             _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff bind migratedCount mismatch')
             raise SessionError(f'daemon handoff bind migratedCount mismatch at {stage}; predecessor preserved')
         prev_seen = set(prev_ids)
-        added_ids = list(dict.fromkeys(mid for mid in new_ids if mid not in prev_seen))
+        unique_new_ids = list(dict.fromkeys(new_ids))
+        added_ids = [mid for mid in unique_new_ids if mid not in prev_seen]
         merged_ids = [*prev_ids, *added_ids]
-        total_migrated_count = (
-            prev_count + len(added_ids)
-            if prev_truncated
-            else len(merged_ids)
-        )
+        count_approximate = prev_approx
+        if not prev_truncated:
+            total_migrated_count = len(merged_ids)
+        elif len(unique_new_ids) >= len(prev_ids) and unique_new_ids[:len(prev_ids)] == prev_ids:
+            # Cumulative replay or cumulative extension starting with the exact stored prefix.
+            total_migrated_count = max(prev_count, len(unique_new_ids))
+        elif not any(mid in prev_seen for mid in unique_new_ids):
+            # Disjoint delta of newly arrived messages since the prior bind.
+            total_migrated_count = prev_count + len(unique_new_ids)
+        else:
+            # Partial overlap with truncated history: exact union size is unknowable without storing all IDs.
+            total_migrated_count = max(prev_count, len(unique_new_ids))
+            count_approximate = True
         truncated = prev_truncated or len(merged_ids) > MAX_BIND_MIGRATED_IDS
         stored_ids = merged_ids[:MAX_BIND_MIGRATED_IDS]
         info = {
@@ -3941,6 +3954,7 @@ class Service:
             'last_migrated_count': raw_count,
             'migrated_message_ids': stored_ids,
             **({'migrated_message_ids_truncated': True} if truncated else {}),
+            **({'migrated_count_approximate': True} if count_approximate else {}),
         }
         record['daemon_handoff_bind'] = info
         self.save(target, record)
@@ -4164,8 +4178,6 @@ class Service:
             except EvidenceError as error:
                 record['first_turn_pending'] = str(error)
             self.save(target, record)
-            if record.get('status') == 'acknowledged' and not isinstance(record.get('fleet_transfer'), dict):
-                self.bind_daemon_handoff(record, target, stage='accept')
             return record
 
     def retry(self, path):
@@ -4175,6 +4187,12 @@ class Service:
                 raise SessionError('only predecessor or cross-agent requester retries a failed first turn')
             if record.get('status') != 'first-turn-failed' or not record.get('route_kind') or not record.get('pool'):
                 raise SessionError('only a routed failed first turn may be retried')
+            prev_bind = record.get('daemon_handoff_bind')
+            if isinstance(prev_bind, dict) and prev_bind.get('status') == 'bound':
+                raise SessionError(
+                    f'cannot retry after daemon handoff link {record["predecessor"]}->{record["successor"]} is '
+                    'already bound; reconcile daemon handoff link before launching a replacement successor'
+                )
             failed = self.inspect(record['successor'])
             if failed.get('Status') not in ('idle', 'error', 'closed') or failed.get('PendingPermissions') != []:
                 raise SessionError('failed successor is not quiescent; no replacement launched')

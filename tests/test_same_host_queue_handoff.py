@@ -653,8 +653,25 @@ def test_self_session_preserves_accept_migrated_ids_across_transient_finish_bind
 
 def test_self_session_caps_persisted_migrated_message_ids(tmp_path):
     big_ids = [f"msg-{i}" for i in range(ss.MAX_BIND_MIGRATED_IDS + 25)]
+    phase = {"n": 0}
 
     def binder(**kwargs):
+        phase["n"] += 1
+        if phase["n"] == 1:
+            ids = big_ids
+            idem = False
+        elif phase["n"] == 2:
+            # Cumulative idempotent replay of the exact same 537 IDs at finish: must NOT double-count!
+            ids = big_ids
+            idem = True
+        elif phase["n"] == 3:
+            # Disjoint delta of 2 newly arrived messages
+            ids = ["msg-delta-1", "msg-delta-2"]
+            idem = True
+        else:
+            # Partial overlap with truncated history: lower-bound + approximate marker
+            ids = ["msg-0", "msg-partial-new"]
+            idem = True
         return {
             "supported": True,
             "ok": True,
@@ -663,9 +680,9 @@ def test_self_session_caps_persisted_migrated_message_ids(tmp_path):
             "handoffId": kwargs["handoff_id"],
             "epoch": kwargs["epoch"],
             "boundAt": "2027-01-01T01:55:00Z",
-            "idempotent": False,
-            "migratedCount": len(big_ids),
-            "migratedMessageIds": big_ids,
+            "idempotent": idem,
+            "migratedCount": len(ids),
+            "migratedMessageIds": ids,
         }
 
     service, rec_path, ack_path, _rows = _make_self_session_fixture(tmp_path, binder=binder)
@@ -674,18 +691,50 @@ def test_self_session_caps_persisted_migrated_message_ids(tmp_path):
     assert bind["migrated_count"] == ss.MAX_BIND_MIGRATED_IDS + 25
     assert len(bind["migrated_message_ids"]) == ss.MAX_BIND_MIGRATED_IDS
     assert bind["migrated_message_ids_truncated"] is True
+    assert "migrated_count_approximate" not in bind
+
+    # Phase 2: idempotent cumulative replay via finish stays at 537 (not 562)
+    finished = service.finish(rec_path, stable=0, timeout=60, poll=1)
+    bind2 = finished["daemon_handoff_bind"]
+    assert bind2["migrated_count"] == ss.MAX_BIND_MIGRATED_IDS + 25
+    assert len(bind2["migrated_message_ids"]) == ss.MAX_BIND_MIGRATED_IDS
+    assert bind2["migrated_message_ids_truncated"] is True
+    assert "migrated_count_approximate" not in bind2
+
+    # Phase 3: disjoint delta adds cleanly to 539
+    bind3 = service.bind_daemon_handoff(finished, rec_path, stage="finish")
+    assert bind3["migrated_count"] == ss.MAX_BIND_MIGRATED_IDS + 27
+    assert len(bind3["migrated_message_ids"]) == ss.MAX_BIND_MIGRATED_IDS
+    assert "migrated_count_approximate" not in bind3
+
+    # Phase 4: partial overlap marks migrated_count_approximate without double-counting
+    bind4 = service.bind_daemon_handoff(finished, rec_path, stage="finish")
+    assert bind4["migrated_count"] == ss.MAX_BIND_MIGRATED_IDS + 27
+    assert bind4["migrated_count_approximate"] is True
 
 
-def test_self_session_verify_turn_binds_daemon_handoff_on_requires_first_turn(tmp_path):
+def test_self_session_requires_first_turn_defers_bind_for_failed_retry_and_binds_in_finish(tmp_path):
     calls: list[dict] = []
+    bound_pairs: dict[str, str] = {}
 
     def binder(**kwargs):
         calls.append(kwargs)
+        pred = kwargs["predecessor_agent_id"]
+        succ = kwargs["successor_agent_id"]
+        if pred in bound_pairs and bound_pairs[pred] != succ:
+            return {
+                "supported": True,
+                "ok": False,
+                "errorCode": "HANDOFF_CONFLICT",
+                "alreadyBoundTo": bound_pairs[pred],
+                "error": f"already bound to {bound_pairs[pred]}",
+            }
+        bound_pairs[pred] = succ
         return {
             "supported": True,
             "ok": True,
-            "predecessorAgentId": kwargs["predecessor_agent_id"],
-            "successorAgentId": kwargs["successor_agent_id"],
+            "predecessorAgentId": pred,
+            "successorAgentId": succ,
             "handoffId": kwargs["handoff_id"],
             "epoch": kwargs["epoch"],
             "boundAt": "2027-01-01T01:56:00Z",
@@ -697,11 +746,13 @@ def test_self_session_verify_turn_binds_daemon_handoff_on_requires_first_turn(tm
     service, rec_path, ack_path, rows = _make_self_session_fixture(tmp_path, binder=binder)
     rec = json.loads(rec_path.read_text(encoding="utf-8"))
     rec["requires_first_turn"] = True
+    rec["route_kind"] = "code"
+    rec["pool"] = "pool-a"
     rec_path.write_text(json.dumps(rec), encoding="utf-8")
 
     accepted = service.accept(rec_path, ack_path)
     assert accepted["status"] == "ack-pending-turn"
-    assert calls == []  # deferred until first real turn completes
+    assert calls == []
 
     rows[SUCC]["Status"] = "idle"
     pred_service = ss.Service(
@@ -717,9 +768,62 @@ def test_self_session_verify_turn_binds_daemon_handoff_on_requires_first_turn(tm
     )
     verified = pred_service.verify_turn(rec_path)
     assert verified["status"] == "acknowledged"
+    # Bind is intentionally deferred until finish so first-turn-failed -> retry never hits HANDOFF_CONFLICT
+    assert calls == []
+    assert "daemon_handoff_bind" not in verified
+
+    # Simulate S1 failing after verify_turn before finish binds: check_retirement marks first-turn-failed
+    rows[SUCC]["Status"] = "error"
+    service.evidence_reader = lambda _h, _r, _row, **kw: {"state": "complete", "turn_id": "t-1"}
+    with pytest.raises(ss.SessionError, match="successor failed after acceptance"):
+        service.finish(rec_path, stable=0, timeout=60, poll=1)
+    failed_rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert failed_rec["status"] == "first-turn-failed"
+    assert calls == []  # P was never bound to failed S1!
+
+    # Now verify retry() is allowed when unbound (stub handoff so retry launches S2 cleanly)
+    launched: list[dict] = []
+    pred_service.handoff = lambda chk, **kw: (launched.append({"chk": chk, **kw}) or {"status": "awaiting-ack"})
+    pred_service.retry(rec_path)
+    assert len(launched) == 1
+    assert json.loads(rec_path.read_text(encoding="utf-8"))["status"] == "retry-ready"
+
+    # And when S2 reaches finish cleanly, P -> S2 binds once right before archive with no HANDOFF_CONFLICT
+    SUCC2 = "33333333-3333-3333-3333-333333333333"
+    rows[SUCC2] = {**rows[SUCC], "Id": SUCC2, "Status": "idle"}
+    rec2 = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec2.update(
+        {
+            "successor": SUCC2,
+            "status": "acknowledged",
+            "first_real_turn": {"state": "complete", "turn_id": "t-2"},
+            "ack": {"token": rec2["token"], "checkpoint_sha256": rec2["checkpoint_sha256"], "head": rec2["head"]},
+        }
+    )
+    rec_path.write_text(json.dumps(rec2), encoding="utf-8")
+    succ2_service = ss.Service(
+        service.state,
+        service.home,
+        env={"PASEO_AGENT_ID": SUCC2, "HOME": str(tmp_path), "PATH": os.environ.get("PATH", "")},
+        runner=service.runner,
+        verifier=service.verifier,
+        evidence_reader=lambda _h, _r, _row, **kw: {"state": "complete", "turn_id": "t-2"},
+        clock=service.clock,
+        sleep=service.sleep,
+        daemon_handoff_binder=binder,
+    )
+    finished = succ2_service.finish(rec_path, stable=0, timeout=60, poll=1)
+    assert finished["status"] == "archived"
+    assert finished["daemon_handoff_bind"]["status"] == "bound"
+    assert bound_pairs == {PRED: SUCC2}
     assert len(calls) == 1
-    assert verified["daemon_handoff_bind"]["status"] == "bound"
-    assert verified["daemon_handoff_bind"]["migrated_message_ids"] == ["m-turn-1"]
+
+    # Also verify retry() fails closed if a record already has daemon_handoff_bind.status == "bound"
+    rec_bound = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec_bound["status"] = "first-turn-failed"
+    rec_path.write_text(json.dumps(rec_bound), encoding="utf-8")
+    with pytest.raises(ss.SessionError, match="already bound"):
+        pred_service.retry(rec_path)
 
 
 def test_self_session_enrolled_finish_preserves_agent_queue_nonempty_through_guarded(tmp_path, monkeypatch):

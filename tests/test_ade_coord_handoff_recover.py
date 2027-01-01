@@ -1085,3 +1085,141 @@ def test_recover_transfer_and_retire_clear_voluntary_retirement_on_dead_owner(tm
             assert out["status"] == "recovered"
             assert broker.role_record["state"] == "active"
             assert broker.role_record["owner"] == next_owner
+
+
+def test_transfer_clears_archive_attempted_on_agent_queue_nonempty_and_retries_cleanly(tmp_path):
+    helper = HandoffRecoverTests()
+    root, state_dir, cfg, rec, _prior, next_owner = helper._env_setup(tmp_path, resource_free=True)
+    chk = root / "checkpoint.md"
+    chk.write_text("checkpoint body\n", encoding="utf-8")
+    broker = _FakeProtocol(role_record=rec)
+    state = {"archived": False, "attempt": 0}
+
+    def native_call(*args):
+        if args == ("daemon-status",):
+            return {"daemonVersion": "0.14.0", "serverId": "s1"}
+        if args == ("inspect", "a_pred"):
+            return {
+                "Provider": "claude",
+                "Status": "closed" if state["archived"] else "idle",
+                "Archived": state["archived"],
+                "PendingPermissions": [],
+            }
+        if args == ("archive", "a_pred"):
+            state["attempt"] += 1
+            if state["attempt"] == 1:
+                err = coord.CoordinationError("agent archive failed: AGENT_QUEUE_NONEMPTY (3 undelivered)")
+                err._ade_native_error = {"code": "AGENT_QUEUE_NONEMPTY", "undelivered_count": 3}
+                raise err
+            state["archived"] = True
+            return {"archived": True}
+        raise AssertionError(f"unexpected native_call: {args}")
+
+    req = {
+        "role_id": "pilot",
+        "next_owner": next_owner,
+        "attempt_id": "att-queue-nonempty",
+        "checkpoint_path": str(chk),
+        "allowed_identities": [],
+    }
+    with patch.dict(os.environ, {"ADE_STATE_DIR": str(root / "claims")}), patch.object(
+        coord, "config", return_value=cfg
+    ), patch.object(coord, "snapshot", side_effect=lambda *a, **kw: broker.current_snap()):
+        try:
+            handoff_mod.transfer(
+                req,
+                cfg=cfg,
+                native_call=native_call,
+                inspect=lambda _pid: None,
+                users=lambda _p: [],
+                protocol=broker,
+                _authorized_self_handoff=True,
+            )
+            raise AssertionError("expected CoordinationError on AGENT_QUEUE_NONEMPTY")
+        except coord.CoordinationError as exc:
+            assert "AGENT_QUEUE_NONEMPTY" in str(exc)
+
+        with sqlite3.connect(state_dir / "handoff.sqlite") as conn:
+            row = conn.execute(
+                "SELECT evidence FROM handoff_attempts WHERE role=? AND attempt=?",
+                ("pilot", "att-queue-nonempty"),
+            ).fetchone()
+        assert row is not None and row[0]
+        ev = json.loads(row[0])
+        assert ev.get("archive_attempted") is False
+        assert not ev.get("archive_completed")
+
+        # Retry after queue drain/bind succeeds cleanly without ARCHIVE_OUTCOME_UNKNOWN_RECONCILE_ENDPOINT
+        out = handoff_mod.transfer(
+            req,
+            cfg=cfg,
+            native_call=native_call,
+            inspect=lambda _pid: None,
+            users=lambda _p: [],
+            protocol=broker,
+            _authorized_self_handoff=True,
+        )
+        assert out["status"] == "transferred"
+        assert state["archived"] is True
+        assert broker.role_record["owner"] == next_owner
+
+    # Non-AGENT_QUEUE_NONEMPTY archive error still leaves archive_attempted=True and requires reconciliation
+    root2, state_dir2, cfg2, rec2, _prior2, next_owner2 = helper._env_setup(tmp_path / "other", resource_free=True)
+    chk2 = root2 / "checkpoint.md"
+    chk2.write_text("checkpoint body\n", encoding="utf-8")
+    broker2 = _FakeProtocol(role_record=rec2)
+
+    def native_timeout(*args):
+        if args == ("daemon-status",):
+            return {"daemonVersion": "0.14.0", "serverId": "s1"}
+        if args == ("inspect", "a_pred"):
+            return {"Provider": "claude", "Status": "idle", "Archived": False, "PendingPermissions": []}
+        if args == ("archive", "a_pred"):
+            raise coord.CoordinationError("archive rpc timed out")
+        raise AssertionError(f"unexpected native_call: {args}")
+
+    req2 = {
+        "role_id": "pilot",
+        "next_owner": next_owner2,
+        "attempt_id": "att-timeout",
+        "checkpoint_path": str(chk2),
+        "allowed_identities": [],
+    }
+    with patch.dict(os.environ, {"ADE_STATE_DIR": str(root2 / "claims")}), patch.object(
+        coord, "config", return_value=cfg2
+    ), patch.object(coord, "snapshot", side_effect=lambda *a, **kw: broker2.current_snap()):
+        try:
+            handoff_mod.transfer(
+                req2,
+                cfg=cfg2,
+                native_call=native_timeout,
+                inspect=lambda _pid: None,
+                users=lambda _p: [],
+                protocol=broker2,
+                _authorized_self_handoff=True,
+            )
+            raise AssertionError("expected CoordinationError on timeout")
+        except coord.CoordinationError as exc:
+            assert "timed out" in str(exc)
+
+        with sqlite3.connect(state_dir2 / "handoff.sqlite") as conn2:
+            row2 = conn2.execute(
+                "SELECT evidence FROM handoff_attempts WHERE role=? AND attempt=?",
+                ("pilot", "att-timeout"),
+            ).fetchone()
+        assert row2 is not None and row2[0]
+        ev2 = json.loads(row2[0])
+        assert ev2.get("archive_attempted") is True
+        try:
+            handoff_mod.transfer(
+                req2,
+                cfg=cfg2,
+                native_call=native_timeout,
+                inspect=lambda _pid: None,
+                users=lambda _p: [],
+                protocol=broker2,
+                _authorized_self_handoff=True,
+            )
+            raise AssertionError("expected ARCHIVE_OUTCOME_UNKNOWN_RECONCILE_ENDPOINT")
+        except coord.CoordinationError as exc:
+            assert "ARCHIVE_OUTCOME_UNKNOWN_RECONCILE_ENDPOINT" in str(exc)
