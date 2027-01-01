@@ -141,16 +141,21 @@ def _extract_non_negative_int(value: Any) -> Optional[int]:
     return None
 
 
-def _validate_send_forwarding_fields(receipt: Mapping[str, Any]) -> None:
-    """Validate optional Milestone 1 forwarding receipt metadata if present."""
+def _sanitize_send_forwarding_fields(receipt: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep only well-formed optional Milestone 1 forwarding metadata on an already-accepted send receipt.
+
+    Never raise after `accepted=true` so malformed optional metadata cannot misreport an already-queued
+    or delivered message as a send failure and trigger duplicate resends.
+    """
+    cleaned = dict(receipt)
     for key in ("resolvedAgentId", "forwardedFromAgentId"):
-        if key in receipt and receipt[key] is not None:
-            val = receipt[key]
+        if key in cleaned:
+            val = cleaned[key]
             if not isinstance(val, str) or not val.strip():
-                raise DaemonError(f"daemon send receipt has malformed {key}")
-    if "hopCount" in receipt and receipt["hopCount"] is not None:
-        if _extract_non_negative_int(receipt["hopCount"]) is None:
-            raise DaemonError("daemon send receipt has malformed hopCount")
+                cleaned.pop(key, None)
+    if "hopCount" in cleaned and _extract_non_negative_int(cleaned["hopCount"]) is None:
+        cleaned.pop("hopCount", None)
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -967,8 +972,7 @@ class McpClient:
         if notify_on_finish is not None:
             args["notifyOnFinish"] = notify_on_finish
         receipt = self.call_tool("send_agent_prompt", args)
-        _validate_send_forwarding_fields(receipt)
-        return receipt
+        return _sanitize_send_forwarding_fields(receipt)
 
 
 # ---------------------------------------------------------------- RFC 6455 loopback WebSocket RPC
@@ -1304,8 +1308,7 @@ class WsClient:
         }, expected_type="send_agent_message_response")
         if receipt.get("agentId") != agent_id or receipt.get("accepted") is not True:
             raise DaemonError("daemon did not confirm the requested agent send")
-        _validate_send_forwarding_fields(receipt)
-        return receipt
+        return _sanitize_send_forwarding_fields(receipt)
 
     def supports_feature(self, feature_name: str) -> bool:
         """Return True iff `server_info.features.<feature_name>` is explicitly boolean True."""
@@ -1430,8 +1433,7 @@ class WsClient:
         }, expected_type="send_agent_message_response")
         if receipt.get("agentId") != agent_id or receipt.get("accepted") is not True:
             raise DaemonError("daemon did not confirm the requested guarded notice")
-        _validate_send_forwarding_fields(receipt)
-        return receipt
+        return _sanitize_send_forwarding_fields(receipt)
 
     def routed(self, server_id: str) -> "WsClient":
         """A child session routed by the local daemon over a registered host link."""
@@ -1476,7 +1478,7 @@ class WsClient:
                         request_type=payload.get("requestType") if isinstance(payload.get("requestType"), str) else None,
                         payload=payload,
                     )
-                if code.upper() in HANDOFF_BIND_ERROR_CODES:
+                if message.get("type") == "agent.handoff.bind.request" and code.upper() in HANDOFF_BIND_ERROR_CODES:
                     already_bound = payload.get("alreadyBoundTo")
                     raise HandoffBindError(
                         f"daemon RPC error ({code.upper()}): {err[:160]}",

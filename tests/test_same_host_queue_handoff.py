@@ -264,7 +264,7 @@ def test_send_forwarding_receipt_fields_propagated_and_validated():
     assert out["hop_count"] == 1
 
 
-def test_send_forwarding_receipt_rejects_malformed_fields():
+def test_send_forwarding_receipt_sanitizes_malformed_fields_without_failing_accepted_send():
     def handler(req: dict) -> dict:
         return {
             "type": "send_agent_message_response",
@@ -273,32 +273,58 @@ def test_send_forwarding_receipt_rejects_malformed_fields():
                 "agentId": PRED,
                 "accepted": True,
                 "deliveryStatus": "queued",
+                "resolvedAgentId": "",
+                "forwardedFromAgentId": 123,
                 "hopCount": True,  # bool is not a valid int hop count
             },
         }
 
     transport = _FakeWsTransport(features={"agentHandoffBind": True}, handler=handler)
     with pc.WsClient("ws://127.0.0.1:7263/ws", ws_factory=lambda _t, _to: transport) as ws:
-        with pytest.raises(pc.DaemonError, match="malformed hopCount"):
-            ws.send_agent_message(PRED, "hi", sender=SENDER, sender_server="srv_local123", message_id="m-bad")
+        receipt = ws.send_agent_message(PRED, "hi", sender=SENDER, sender_server="srv_local123", message_id="m-bad")
+    assert receipt["accepted"] is True
+    assert receipt["agentId"] == PRED
+    assert "resolvedAgentId" not in receipt
+    assert "forwardedFromAgentId" not in receipt
+    assert "hopCount" not in receipt
 
 
-def test_ws_bind_rpc_error_handoff_cycle_raises_handoff_bind_error():
+def test_ws_non_bind_rpc_error_agent_not_found_still_raises_agent_not_found_error():
     def handler(req: dict) -> dict:
+        assert req["type"] == "fetch_agent_request"
         return {
             "type": "rpc_error",
             "payload": {
                 "requestId": req["requestId"],
-                "code": "HANDOFF_CYCLE",
-                "error": "binding would form a cycle",
+                "code": "AGENT_NOT_FOUND",
+                "error": "agent missing",
             },
         }
 
     transport = _FakeWsTransport(features={"agentHandoffBind": True}, handler=handler)
     with pc.WsClient("ws://127.0.0.1:7263/ws", ws_factory=lambda _t, _to: transport) as ws:
-        with pytest.raises(pc.HandoffBindError) as exc_info:
-            ws.bind_agent_handoff(PRED, SUCC, HANDOFF_ID)
-    assert exc_info.value.error_code == "HANDOFF_CYCLE"
+        with pytest.raises(pc.AgentNotFoundError):
+            ws.fetch_agent(PRED)
+
+
+def test_ws_bind_rpc_error_handoff_cycle_and_not_found_raise_handoff_bind_error():
+    for code in ("HANDOFF_CYCLE", "AGENT_NOT_FOUND"):
+        def handler(req: dict, code=code) -> dict:
+            assert req["type"] == "agent.handoff.bind.request"
+            return {
+                "type": "rpc_error",
+                "payload": {
+                    "requestId": req["requestId"],
+                    "code": code,
+                    "error": f"refused: {code}",
+                },
+            }
+
+        transport = _FakeWsTransport(features={"agentHandoffBind": True}, handler=handler)
+        with pc.WsClient("ws://127.0.0.1:7263/ws", ws_factory=lambda _t, _to, tr=transport: tr) as ws:
+            with pytest.raises(pc.HandoffBindError) as exc_info:
+                ws.bind_agent_handoff(PRED, SUCC, HANDOFF_ID)
+        assert exc_info.value.error_code == code
 
 
 # ---------------------------------------------------------------- ade_self_session integration tests
@@ -575,3 +601,51 @@ def test_self_session_enrolled_role_passes_target_epoch_to_daemon_binder(tmp_pat
     assert seen[0]["epoch"] == 9
     assert accepted["daemon_handoff_bind"]["epoch"] == 9
     assert accepted["daemon_handoff_bind"]["status"] == "bound"
+
+
+def test_self_session_preserves_accept_migrated_ids_across_transient_finish_bind_error(tmp_path):
+    attempt = {"n": 0}
+
+    def binder(**kwargs):
+        attempt["n"] += 1
+        if attempt["n"] == 1:
+            return {
+                "supported": True,
+                "ok": True,
+                "predecessorAgentId": kwargs["predecessor_agent_id"],
+                "successorAgentId": kwargs["successor_agent_id"],
+                "handoffId": kwargs["handoff_id"],
+                "epoch": kwargs["epoch"],
+                "boundAt": "2027-01-01T01:52:00Z",
+                "idempotent": False,
+                "migratedCount": 2,
+                "migratedMessageIds": ["m1", "m2"],
+            }
+        if attempt["n"] == 2:
+            raise pc.DaemonError("transient restart during finish")
+        return {
+            "supported": True,
+            "ok": True,
+            "predecessorAgentId": kwargs["predecessor_agent_id"],
+            "successorAgentId": kwargs["successor_agent_id"],
+            "handoffId": kwargs["handoff_id"],
+            "epoch": kwargs["epoch"],
+            "boundAt": "2027-01-01T01:52:05Z",
+            "idempotent": True,
+            "migratedCount": 1,
+            "migratedMessageIds": ["m3"],
+        }
+
+    service, rec_path, ack_path, rows = _make_self_session_fixture(tmp_path, binder=binder)
+    service.accept(rec_path, ack_path)
+    with pytest.raises(ss.SessionError, match="daemon handoff bind failed at finish"):
+        service.finish(rec_path, stable=0, timeout=60, poll=1)
+    saved = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert saved["daemon_handoff_bind"]["status"] == "error"
+    assert saved["daemon_handoff_bind"]["migrated_message_ids"] == ["m1", "m2"]
+    assert rows[PRED]["Archived"] is False
+
+    finished = service.finish(rec_path, stable=0, timeout=60, poll=1)
+    assert finished["status"] == "archived"
+    assert finished["daemon_handoff_bind"]["migrated_message_ids"] == ["m1", "m2", "m3"]
+    assert finished["daemon_handoff_bind"]["migrated_count"] == 3

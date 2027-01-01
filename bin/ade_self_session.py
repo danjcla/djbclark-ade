@@ -3825,6 +3825,18 @@ class Service:
             if isinstance(prev_bind, dict) and isinstance(prev_bind.get('migrated_message_ids'), list)
             else []
         )
+        def _persist_bind_error(err_code, msg, *, already_bound=None):
+            err_info = {
+                'status': 'error',
+                'stage': stage,
+                'error_code': str(err_code),
+                'message': bounded(str(msg), 240),
+                **({'already_bound_to': already_bound} if isinstance(already_bound, str) and already_bound else {}),
+                **({'migrated_count': len(prev_ids), 'migrated_message_ids': list(prev_ids)} if prev_ids else {}),
+            }
+            record['daemon_handoff_bind'] = err_info
+            self.save(target, record)
+
         try:
             if self.daemon_handoff_binder is not None:
                 res = self.daemon_handoff_binder(
@@ -3847,15 +3859,7 @@ class Service:
         except Exception as error:  # noqa: BLE001 - fail closed and persist error details
             err_code = getattr(error, 'error_code', None) or getattr(error, 'code', None) or type(error).__name__
             already_bound = getattr(error, 'already_bound_to', None)
-            info = {
-                'status': 'error',
-                'stage': stage,
-                'error_code': str(err_code),
-                'message': bounded(str(error), 240),
-                **({'already_bound_to': already_bound} if isinstance(already_bound, str) and already_bound else {}),
-            }
-            record['daemon_handoff_bind'] = info
-            self.save(target, record)
+            _persist_bind_error(err_code, error, already_bound=already_bound)
             extra = f' (alreadyBoundTo={already_bound})' if already_bound else ''
             raise SessionError(
                 f'daemon handoff bind failed at {stage} ({err_code}{extra}): {bounded(str(error), 200)}; '
@@ -3863,11 +3867,7 @@ class Service:
             ) from None
 
         if not isinstance(res, dict):
-            record['daemon_handoff_bind'] = {
-                'status': 'error', 'stage': stage, 'error_code': 'MALFORMED_RESPONSE',
-                'message': 'daemon handoff binder returned non-dict',
-            }
-            self.save(target, record)
+            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff binder returned non-dict')
             raise SessionError(f'daemon handoff bind returned malformed response at {stage}; predecessor preserved')
 
         if res.get('supported') is False:
@@ -3884,34 +3884,19 @@ class Service:
             err_code = str(res.get('errorCode') or 'INVALID_HANDOFF')
             already_bound = res.get('alreadyBoundTo')
             msg = bounded(str(res.get('error') or err_code), 240)
-            record['daemon_handoff_bind'] = {
-                'status': 'error',
-                'stage': stage,
-                'error_code': err_code,
-                'message': msg,
-                **({'already_bound_to': already_bound} if isinstance(already_bound, str) and already_bound else {}),
-            }
-            self.save(target, record)
+            _persist_bind_error(err_code, msg, already_bound=already_bound)
             raise SessionError(
                 f'daemon handoff bind refused at {stage} ({err_code}): {msg}; predecessor preserved'
             )
 
         new_ids = res.get('migratedMessageIds')
         if not isinstance(new_ids, list) or any(not isinstance(mid, str) or not mid for mid in new_ids):
-            record['daemon_handoff_bind'] = {
-                'status': 'error', 'stage': stage, 'error_code': 'MALFORMED_RESPONSE',
-                'message': 'daemon handoff bind missing valid migratedMessageIds',
-            }
-            self.save(target, record)
+            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff bind missing valid migratedMessageIds')
             raise SessionError(f'daemon handoff bind returned malformed migratedMessageIds at {stage}; predecessor preserved')
         merged_ids = list(dict.fromkeys([*prev_ids, *new_ids]))
         raw_count = res.get('migratedCount')
         if type(raw_count) is not int or raw_count < 0 or raw_count != len(new_ids):
-            record['daemon_handoff_bind'] = {
-                'status': 'error', 'stage': stage, 'error_code': 'MALFORMED_RESPONSE',
-                'message': 'daemon handoff bind migratedCount mismatch',
-            }
-            self.save(target, record)
+            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff bind migratedCount mismatch')
             raise SessionError(f'daemon handoff bind migratedCount mismatch at {stage}; predecessor preserved')
         info = {
             'status': 'bound',
@@ -4482,6 +4467,14 @@ class Service:
                             if args == ('daemon-status',):
                                 return self.native('daemon', 'status')
                             return self.native('agent', *args)
+                        except NativeError as err:
+                            if err.info.get('code') == AGENT_QUEUE_NONEMPTY:
+                                err_rec = native_error_record('agent archive', err)
+                                if 'undelivered_count' in err.info:
+                                    err_rec['undelivered_count'] = err.info['undelivered_count']
+                                record['native_error'] = err_rec
+                                self.save(target, record)
+                            raise coord_mod.CoordinationError(str(err)) from None
                         except SessionError as err:
                             raise coord_mod.CoordinationError(str(err)) from None
 
