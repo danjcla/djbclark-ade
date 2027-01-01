@@ -216,7 +216,8 @@ suggest_worse_delta = 5
 suggest_better_above = 15.0
 suggest_better_delta = 3
 
-# Used only when the named provider catalog is unreadable and no resolution is saved.
+# Used when the catalog is unreadable and no resolution is saved. Native Claude also
+# uses opus/sonnet when the picker or saved ID predates its configured tier.
 # Claude Code aliases remain valid launch arguments even when absent from the model picker.
 [routing.model_fallbacks.claude]
 "claude-opus-*" = "opus"
@@ -225,8 +226,8 @@ suggest_better_delta = 3
 "claude-mythos-*" = "claude-mythos-5-2"
 
 [routing.model_fallbacks.claude-mit]
-"claude-opus-*" = "claude-opus-5-5"
-"claude-sonnet-*" = "claude-sonnet-5-5"
+"claude-opus-*" = "claude-opus-5-6"
+"claude-sonnet-*" = "claude-sonnet-5-6"
 "claude-haiku-*" = "claude-haiku-5-5"
 
 [routing.model_fallbacks.pi]

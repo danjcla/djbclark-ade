@@ -223,7 +223,8 @@ suggest_worse_delta = 5
 suggest_better_above = 15.0
 suggest_better_delta = 3
 
-# Used only when the named provider catalog is unreadable and no resolution is saved.
+# Used when the catalog is unreadable and no resolution is saved. Native Claude also
+# uses opus/sonnet when the picker or saved ID predates its configured tier.
 # Claude Code aliases remain valid launch arguments even when absent from the model picker.
 [routing.model_fallbacks.claude]
 "claude-opus-*" = "opus"
@@ -232,8 +233,8 @@ suggest_better_delta = 3
 "claude-mythos-*" = "claude-mythos-5-2"
 
 [routing.model_fallbacks.claude-mit]
-"claude-opus-*" = "claude-opus-5-5"
-"claude-sonnet-*" = "claude-sonnet-5-5"
+"claude-opus-*" = "claude-opus-5-6"
+"claude-sonnet-*" = "claude-sonnet-5-6"
 "claude-haiku-*" = "claude-haiku-5-5"
 
 [routing.model_fallbacks.pi]
@@ -744,7 +745,7 @@ reason = "djbclark 2026-10-26: Fable (Mythos 5.2 from 2026-12-06, same model) is
 # A model string belongs here when it matches; an UNKNOWN id that matches is treated as frontier
 # (strictest) until promote/set names it.
 family = '^(anthropic/|claude/|omp/anthropic/)?(claude-[a-z]+-[0-9][\w.\[\]-]*|opus|sonnet|haiku|fable)$'
-roles = { frontier = "claude-mythos-5-2", judgment = "claude-opus-5-5", everyday = "claude-sonnet-5-5", bulk = "claude-haiku-5-5" }
+roles = { frontier = "claude-mythos-5-2", judgment = "claude-opus-5-6", everyday = "claude-sonnet-5-6", bulk = "claude-haiku-5-5" }
 spell = { claude = "{alias}", claude-code = "{alias}", paseo = "{id}", omp = "anthropic/{id}", agy = "{id}", cursor = "{id}", copilot = "{id_dotted}" }
 cascade = 2
 pools = { frontier = { pool_family = "fable", quota_scope = "model_sublimit", label_has = "Fable" } }
@@ -771,16 +772,16 @@ vendor = "claude"
 alias = "fable"
 display = "Fable 5.2"
 
-[model_tiers.model.claude-opus-5-5]
+[model_tiers.model.claude-opus-5-6]
 vendor = "claude"
 alias = "opus"
-display = "Opus 5.5"
+display = "Opus 5.6"
 
-[model_tiers.model.claude-sonnet-5-5]
+[model_tiers.model.claude-sonnet-5-6]
 vendor = "claude"
 alias = "sonnet"
-display = "Sonnet 5.5"
-spellings = { copilot = "claude-sonnet-5.5" }
+display = "Sonnet 5.6"
+spellings = { copilot = "claude-sonnet-5.6" }
 
 [model_tiers.model.claude-haiku-5-5]
 vendor = "claude"
@@ -801,6 +802,8 @@ display = "GPT-6 Luna"
 
 # Ids that held a role and no longer do. promote appends here.
 [model_tiers.former]
+"claude-sonnet-5-5" = { vendor = "claude", last_role = "everyday", until = "2026-12-31" }
+"claude-opus-5-5" = { vendor = "claude", last_role = "judgment", until = "2026-12-31" }
 "claude-fable-5-2" = { vendor = "claude", last_role = "frontier", until = "2026-12-06" }
 "claude-fable-5-1" = { vendor = "claude", last_role = "frontier", until = "2026-11-13" }
 

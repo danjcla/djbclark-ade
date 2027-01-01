@@ -242,7 +242,7 @@ def workspace_ident(value: str) -> str:
 def resolve_model_alias(provider, model):
     """Concrete id for a configured `[model_tiers.model.*] alias` of `provider`, else None (fail closed).
 
-    Paseo/Claude resolve an alias such as `opus` at launch, so a readback shows `claude-opus-5-5`.
+    Paseo/Claude resolve an alias such as `opus` at launch, so a readback shows `claude-opus-5-6`.
     Only a tiers config that loaded from a file counts; the in-code DEFAULTS fallback and any error give None.
     """
     if not isinstance(provider, str) or not isinstance(model, str) or not model:
@@ -1566,8 +1566,19 @@ class Service:
         ):
             raise SessionError(f'malformed Paseo model catalog for {provider}')
         ids = {row['id'] for row in rows}
-        if model in ids or resolve_model_alias(provider, model) in ids:
+        resolved = resolve_model_alias(provider, model)
+        if model in ids or resolved in ids:
             return
+        # Native Claude Code resolves configured aliases (e.g. opus/sonnet) even when
+        # Fork 13/15's Paseo model picker trails the configured tier (2026-12-31).
+        if provider == 'claude' and resolved is not None:
+            mf = _load_sibling('model_family')
+            family = f'claude-{model}-*'
+            if mf.is_family(family):
+                versions = {mid: key_ for key_, mid in mf.matches(family, [resolved, *ids])}
+                catalog_keys = [key_ for mid, key_ in versions.items() if mid in ids]
+                if resolved in versions and catalog_keys and max(catalog_keys) < versions[resolved]:
+                    return
         if provider == 'pi' and sum(mid.endswith('/' + model) for mid in ids) > 1:
             raise SessionError(f'ambiguous model {provider}/{model}; use an exact ID from paseo provider models {provider}')
         raise SessionError(f'unknown model {provider}/{model}; use an exact ID from paseo provider models {provider}')

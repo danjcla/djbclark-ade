@@ -2476,6 +2476,28 @@ def model_holds() -> dict[str, _family.Hold]:
     return _family.parse_holds((POLICY.get("routing") or {}).get("model_holds"))
 
 
+def _resolve_from_catalog(provider: str, family: str, ids: list[str] | None,
+                          thinking: dict[str, tuple[str, ...]]) -> _family.Resolution:
+    """Use launch policy without updating the saved resolution during diagnostics."""
+    last_mid, last_think = _family.last_entry(provider, family)
+    fallback = (POLICY.get("routing") or {}).get("model_fallbacks", {}).get(provider, {}).get(family)
+    res = _family.resolve(family, ids, holds=model_holds(), last=last_mid,
+                          thinking_options=thinking, last_thinking=last_think, fallback=fallback)
+    # Fork 13/15 filters unknown Claude releases. Native Claude Code
+    # can resolve its configured aliases even when the picker lags.
+    role = {"claude-opus-*": "judgment", "claude-sonnet-*": "everyday"}.get(family)
+    if (provider == "claude" and role and fallback == family.split("-")[1]
+            and res.source in ("catalog", "state")):
+        baseline = MODEL_TIERS.role_id("claude", role)
+        versions = dict((mid, key_) for key_, mid in _family.matches(family, [baseline, res.model]))
+        if (baseline in versions and res.model in versions
+                and versions[res.model] < versions[baseline]):
+            alias_note = f"{res.model} predates {baseline}, using native Claude alias {fallback}"
+            note = f"{res.note}; {alias_note}" if res.note else alias_note
+            res = replace(res, model=fallback, source="fallback", note=note)
+    return res
+
+
 def resolve_family(provider: str, family: str, *, effort: str | None = None) -> _family.Resolution:
     """The newest catalog id of `family` for `provider` (operator 2026-11-21: newest version always, no eval gate), once per
     process. A readable catalog's newest id is recorded in state so a change is reported (`route_agent.py models`);
@@ -2484,10 +2506,7 @@ def resolve_family(provider: str, family: str, *, effort: str | None = None) -> 
     key = (provider, family)
     ids, thinking = family_catalog_info(provider)
     if key not in MODEL_RESOLUTIONS:
-        last_mid, last_think = _family.last_entry(provider, family)
-        fallback = (POLICY.get("routing") or {}).get("model_fallbacks", {}).get(provider, {}).get(family)
-        res = _family.resolve(family, ids, holds=model_holds(), last=last_mid,
-                              thinking_options=thinking, last_thinking=last_think, fallback=fallback)
+        res = _resolve_from_catalog(provider, family, ids, thinking)
         if res.newest:
             _family.record(provider, family, res.newest, thinking=res.newest_thinking)
         MODEL_RESOLUTIONS[key] = res
@@ -7276,18 +7295,26 @@ def main(argv: list[str] | None = None) -> int:
                 model = spec.split()[0]
                 effort = _spec_effort(spec)
                 if _family.is_family(model):
+                    res = _resolve_from_catalog(eff_agent, model, listed, thinking)
+                    if eff_agent == "claude" and res.source == "fallback" and res.model in ("opus", "sonnet"):
+                        print(f"  ? {svc.name} {kind}: {model} (native alias {res.model}, "
+                              f"effective version and effort unverified, {res.note})")
+                        unreadable = True
+                        continue
                     if listed is None:
-                        res = resolve_family(eff_agent, model)
                         detail = f"; {res.source} {res.model}" if res.source in ("state", "fallback", "hold") else ""
                         print(f"  ? {svc.name} {kind}: {model} (paseo provider models {eff_agent} unreadable{detail})")
                         unreadable = True
                         continue
-                    matched, inferred = _family.newest_with_thinking(model, listed, thinking)
-                    if matched is None:
+                    if res.source == "hold" and res.model not in listed:
+                        print(f"  MISSING {svc.name} {kind}: held model {res.model} is not listed")
+                        missing = True
+                        continue
+                    if res.model not in listed or not res.resolved:
                         print(f"  MISSING {svc.name} {kind}: no id in `paseo provider models {eff_agent}` matches family {model}")
                         missing = True
                         continue
-                    warn = _family.check_effort(matched, effort or inferred, thinking)
+                    warn = _family.check_effort(res.model, effort or res.thinking, thinking)
                     if warn:
                         print(f"  MISSING {svc.name} {kind}: {warn}")
                         missing = True

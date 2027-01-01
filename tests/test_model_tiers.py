@@ -69,7 +69,7 @@ def test_missing_file_falls_back_to_defaults(tmp_path, monkeypatch):
     mt.clear_cache()
     tiers = mt.load(missing, use_cache=False)
     assert tiers.source == "code" and tiers.error
-    assert tiers.role_id("claude", "judgment") == "claude-opus-5-5"
+    assert tiers.role_id("claude", "judgment") == "claude-opus-5-6"
 
 
 def test_classify_aliases_prefixes_and_former():
@@ -78,7 +78,7 @@ def test_classify_aliases_prefixes_and_former():
     # unknown-in-family = frontier (strictest), so it stays fail-closed.
     assert mt.classify("fable", tiers) == ("claude", "frontier", "unknown")
     assert mt.classify("opus --effort high", tiers) == ("claude", "judgment", "current")
-    assert mt.classify("anthropic/claude-opus-5-5", tiers) == ("claude", "judgment", "current")
+    assert mt.classify("anthropic/claude-opus-5-6", tiers) == ("claude", "judgment", "current")
     assert mt.classify("claude-fable-5-2[1m]", tiers) == ("claude", "frontier", "former")
     assert mt.classify("claude-mythos-5-2", tiers) == ("claude", "frontier", "current")
     assert mt.classify("gpt-6-astra", tiers) == ("codex", "frontier", "current")
@@ -90,21 +90,21 @@ def test_classify_aliases_prefixes_and_former():
 def test_resolve_spellings():
     tiers = mt.load(LEGACY_CONFIG / "model-tiers.toml", use_cache=False)
     assert mt.resolve("claude", "judgment", "claude", tiers) == "opus"
-    assert mt.resolve("claude", "judgment", "omp", tiers) == "anthropic/claude-opus-5-5"
-    assert mt.resolve("claude", "everyday", "copilot", tiers) == "claude-sonnet-5.5"
+    assert mt.resolve("claude", "judgment", "omp", tiers) == "anthropic/claude-opus-5-6"
+    assert mt.resolve("claude", "everyday", "copilot", tiers) == "claude-sonnet-5.6"
     assert mt.resolve("codex", "frontier", "codex", tiers) == "gpt-6-astra"
 
 
 def test_id_dotted_preserves_name_prefix():
     """Copilot {id_dotted}: only the numeric version suffix becomes dotted."""
-    assert mt._id_dotted("claude-opus-5-5") == "claude-opus-5.5"
+    assert mt._id_dotted("claude-opus-5-6") == "claude-opus-5.6"
     assert mt._id_dotted("claude-fable-5-2") == "claude-fable-5.2"
     assert mt._id_dotted("claude-haiku-5-5") == "claude-haiku-5.5"
     assert mt._id_dotted("claude-fable-6") == "claude-fable-6"
     assert mt._id_dotted("gpt-6-astra") == "gpt-6-astra"
     tiers = mt.load(LEGACY_CONFIG / "model-tiers.toml", use_cache=False)
     # No per-model override → generated spelling, not claude.opus.5-5.
-    assert mt.resolve("claude", "judgment", "copilot", tiers) == "claude-opus-5.5"
+    assert mt.resolve("claude", "judgment", "copilot", tiers) == "claude-opus-5.6"
     assert mt.resolve("claude", "frontier", "copilot", tiers) == "claude-mythos-5.2"
     assert mt.resolve("claude", "bulk", "copilot", tiers) == "claude-haiku-5.5"
 
@@ -134,14 +134,14 @@ def test_promote_cascade_2_claude(tmp_path):
     after = result.after["vendor"]["claude"]["roles"]
     assert after["frontier"] == "claude-fable-6"
     assert after["judgment"] == "claude-mythos-5-2"
-    assert after["everyday"] == "claude-sonnet-5-5"
+    assert after["everyday"] == "claude-sonnet-5-6"
     assert after["bulk"] == "claude-haiku-5-5"
-    assert result.after["former"]["claude-opus-5-5"]["last_role"] == "judgment"
+    assert result.after["former"]["claude-opus-5-6"]["last_role"] == "judgment"
     # Reloaded file matches.
     reloaded = mt.load(path, use_cache=False)
     assert reloaded.source == "file"
     assert reloaded.role_id("claude", "frontier") == "claude-fable-6"
-    assert mt.classify("claude-opus-5-5", reloaded)[2] == "former"
+    assert mt.classify("claude-opus-5-6", reloaded)[2] == "former"
     # Shared alias "fable": frontier keeps it; displaced judgment uses canonical id
     # so the judgment role does not re-select the new frontier.
     assert mt.resolve("claude", "frontier", "claude", reloaded) == "fable"
@@ -194,7 +194,8 @@ def test_promote_rejects_family_mismatch(tmp_path):
 
 def test_cli_show_validate_promote_dry_run(tmp_path):
     path = tmp_path / "model-tiers.toml"
-    path.write_text((LEGACY_CONFIG / "model-tiers.toml").read_text())
+    path.write_text(mt.dump_toml(mt.load(REPO / "config/ade.toml").data))
+    original = path.read_bytes()
     env = {**os.environ, "MODEL_TIERS_TOML": str(path)}
 
     r = subprocess.run(
@@ -223,7 +224,7 @@ def test_cli_show_validate_promote_dry_run(tmp_path):
     out = json.loads(r.stdout)
     assert out["dry_run"] is True and out["changed"] is True
     assert out["after_roles"]["frontier"] == "claude-fable-6"
-    assert path.read_text().startswith("# Model tiers")
+    assert path.read_bytes() == original
 
 
 def test_route_agent_reads_tiers():
@@ -322,7 +323,7 @@ def test_unified_writers_replace_only_the_tier_subtree(tmp_path, monkeypatch):
     assert result.after["meta"]["last_set_reason"] == "unified writer"
     assert mt._read_toml(path)[0]["model_tiers"]["meta"]["last_set_reason"] == "unified writer"
     assert after.startswith(prefix) and after.endswith(suffix)
-    assert b'roles = { frontier = "claude-mythos-5-2", judgment = "claude-opus-5-5", everyday = "claude-sonnet-6-5"' in after
+    assert b'roles = { frontier = "claude-mythos-5-2", judgment = "claude-opus-5-6", everyday = "claude-sonnet-6-5"' in after
     assert mt.load(path, use_cache=False).role_id("claude", "everyday") == "claude-sonnet-6-5"
 
     promoted = mt.promote(

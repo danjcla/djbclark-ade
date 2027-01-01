@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import tomllib
 
 import pytest
 import test_route_agent_effective_config as _effective_config
@@ -45,7 +46,7 @@ def tier_text(raw):
 def modified_tiers(root):
     raw = mt.load(root / "config/model-tiers.toml", use_cache=False).data
     raw["vendor"]["claude"]["roles"].update(
-        frontier="claude-fable-99", judgment="claude-sonnet-5-5",
+        frontier="claude-fable-99", judgment="claude-sonnet-5-6",
     )
     raw["vendor"]["claude"]["pools"]["frontier"]["pool_family"] = "future_cap"
     raw["model"]["claude-fable-99"] = {"vendor": "claude", "alias": "future-frontier"}
@@ -97,7 +98,7 @@ def test_overlays_affect_router_tokens_sublimits_and_fallback(tree, monkeypatch,
     result = cli(tree, "policy")
     assert result.returncode == 0, result.stderr
     printed = json.loads(result.stdout)["model_tiers"]
-    assert printed["vendor"]["claude"]["roles"]["judgment"] == "claude-sonnet-5-5"
+    assert printed["vendor"]["claude"]["roles"]["judgment"] == "claude-sonnet-5-6"
     assert printed["sublimit_families"] == ["future_cap"]
     assert "future-frontier" in printed["frontier_tokens"]
     assert printed["source"] == "effective"
@@ -261,11 +262,12 @@ def test_valid_model_tiers_override_ignores_unified_and_local_tiers(tree, monkey
 def test_explicit_legacy_apis_stay_isolated_from_invalid_overlays(tree, monkeypatch):
     root, home = tree
     selected = root / "config/model-tiers.toml"
+    legacy = tomllib.loads(selected.read_text())
     monkeypatch.setenv("MODEL_TIERS_TOML", str(selected))
     (root / "config/ade.toml").write_text("invalid [ unified")
     local_file(home, "invalid [ local")
-    assert mt.load(selected, use_cache=False).data == mt.DEFAULTS
+    assert mt.load(selected, use_cache=False).data == legacy
     expected = router.load_policy(root / "config/routing.toml")
     assert router.reload_policy(root / "config/routing.toml") == expected
-    assert router.MODEL_TIERS.data == mt.DEFAULTS
+    assert router.MODEL_TIERS.data == legacy
     assert router.MODEL_TIERS.source == "file"
