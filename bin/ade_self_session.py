@@ -93,6 +93,7 @@ DEFAULT_QUOTA_FLOOR = 15.0  # matches route_agent.py default min_headroom
 MAX_AUTO_ROUTE_ATTEMPTS = 6
 SESSION_RECORD_MAX_BYTES = 256 * 1024
 MAX_BIND_MIGRATED_IDS = 512
+DEFINITE_BIND_REFUSAL_CODES = frozenset({'HANDOFF_CONFLICT', 'HANDOFF_CYCLE', 'AGENT_NOT_FOUND', 'INVALID_HANDOFF'})
 MAX_ROUTE_CHANGES = 8
 _QUOTA_ENV_KEYS = (
     'ROUTE_AGENT_AIUSE', 'ROUTE_AGENT_AIUSE_JSON', 'ROUTE_AGENT_AIUSE_BIN', 'ROUTE_AGENT_AIUSE_TIMEOUT',
@@ -3821,6 +3822,13 @@ class Service:
             else None
         )
         prev_bind = record.get('daemon_handoff_bind')
+        prev_ever_bound = bool(
+            isinstance(prev_bind, dict)
+            and (prev_bind.get('status') == 'bound' or prev_bind.get('ever_bound') is True)
+        )
+        prev_outcome_unknown = bool(
+            isinstance(prev_bind, dict) and prev_bind.get('outcome_unknown') is True
+        )
         prev_ids = (
             list(prev_bind.get('migrated_message_ids'))
             if isinstance(prev_bind, dict) and isinstance(prev_bind.get('migrated_message_ids'), list)
@@ -3838,12 +3846,15 @@ class Service:
         prev_approx = bool(
             isinstance(prev_bind, dict) and prev_bind.get('migrated_count_approximate') is True
         )
-        def _persist_bind_error(err_code, msg, *, already_bound=None):
+        def _persist_bind_error(err_code, msg, *, already_bound=None, outcome_unknown=False):
+            sticky_unknown = prev_outcome_unknown or bool(outcome_unknown)
             err_info = {
                 'status': 'error',
                 'stage': stage,
                 'error_code': str(err_code),
                 'message': bounded(str(msg), 240),
+                **({'ever_bound': True} if prev_ever_bound else {}),
+                **({'outcome_unknown': True} if sticky_unknown else {}),
                 **({'already_bound_to': already_bound} if isinstance(already_bound, str) and already_bound else {}),
                 **(
                     {
@@ -3886,7 +3897,8 @@ class Service:
         except Exception as error:  # noqa: BLE001 - fail closed and persist error details
             err_code = getattr(error, 'error_code', None) or getattr(error, 'code', None) or type(error).__name__
             already_bound = getattr(error, 'already_bound_to', None)
-            _persist_bind_error(err_code, error, already_bound=already_bound)
+            is_definite = str(err_code) in DEFINITE_BIND_REFUSAL_CODES
+            _persist_bind_error(err_code, error, already_bound=already_bound, outcome_unknown=not is_definite)
             extra = f' (alreadyBoundTo={already_bound})' if already_bound else ''
             raise SessionError(
                 f'daemon handoff bind failed at {stage} ({err_code}{extra}): {bounded(str(error), 200)}; '
@@ -3894,7 +3906,7 @@ class Service:
             ) from None
 
         if not isinstance(res, dict):
-            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff binder returned non-dict')
+            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff binder returned non-dict', outcome_unknown=True)
             raise SessionError(f'daemon handoff bind returned malformed response at {stage}; predecessor preserved')
 
         if res.get('supported') is False:
@@ -3902,6 +3914,8 @@ class Service:
                 'status': 'unsupported',
                 'capability': str(res.get('capability') or 'agentHandoffBind'),
                 'stage': stage,
+                **({'ever_bound': True} if prev_ever_bound else {}),
+                **({'outcome_unknown': True} if prev_outcome_unknown else {}),
             }
             record['daemon_handoff_bind'] = info
             self.save(target, record)
@@ -3911,18 +3925,19 @@ class Service:
             err_code = str(res.get('errorCode') or 'INVALID_HANDOFF')
             already_bound = res.get('alreadyBoundTo')
             msg = bounded(str(res.get('error') or err_code), 240)
-            _persist_bind_error(err_code, msg, already_bound=already_bound)
+            is_definite = err_code in DEFINITE_BIND_REFUSAL_CODES
+            _persist_bind_error(err_code, msg, already_bound=already_bound, outcome_unknown=not is_definite)
             raise SessionError(
                 f'daemon handoff bind refused at {stage} ({err_code}): {msg}; predecessor preserved'
             )
 
         new_ids = res.get('migratedMessageIds')
         if not isinstance(new_ids, list) or any(not isinstance(mid, str) or not mid for mid in new_ids):
-            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff bind missing valid migratedMessageIds')
+            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff bind missing valid migratedMessageIds', outcome_unknown=True)
             raise SessionError(f'daemon handoff bind returned malformed migratedMessageIds at {stage}; predecessor preserved')
         raw_count = res.get('migratedCount')
         if type(raw_count) is not int or raw_count < 0 or raw_count != len(new_ids):
-            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff bind migratedCount mismatch')
+            _persist_bind_error('MALFORMED_RESPONSE', 'daemon handoff bind migratedCount mismatch', outcome_unknown=True)
             raise SessionError(f'daemon handoff bind migratedCount mismatch at {stage}; predecessor preserved')
         prev_seen = set(prev_ids)
         unique_new_ids = list(dict.fromkeys(new_ids))
@@ -3945,6 +3960,7 @@ class Service:
         stored_ids = merged_ids[:MAX_BIND_MIGRATED_IDS]
         info = {
             'status': 'bound',
+            'ever_bound': True,
             'stage': stage,
             'handoff_id': str(res.get('handoffId') or record['token']),
             'epoch': res.get('epoch'),
@@ -3959,6 +3975,20 @@ class Service:
         record['daemon_handoff_bind'] = info
         self.save(target, record)
         return info
+
+    @staticmethod
+    def _daemon_handoff_blocks_replacement(record):
+        """Return a reason string when `record` has a bound or possibly-bound daemon handoff link."""
+        bind = record.get('daemon_handoff_bind')
+        if not isinstance(bind, dict):
+            return None
+        if bind.get('status') == 'bound' or bind.get('ever_bound') is True:
+            return 'already bound'
+        if bind.get('outcome_unknown') is True:
+            return 'possibly bound (ambiguous prior bind outcome)'
+        if bind.get('error_code') == 'HANDOFF_CONFLICT':
+            return 'already bound (HANDOFF_CONFLICT)'
+        return None
 
     def rollback_fleet_transfer(self, path, *, now_ms=None):
         """Step 3 fenced rollback (`docs/fleet-load-distribution.md` §XII.E.3): after `fence_deadline_ms` elapses,
@@ -4046,6 +4076,14 @@ class Service:
             if old.get('status') not in ('archived', 'awaiting-ack', 'ack-pending-turn', 'acknowledged', 'first-turn-failed'):
                 raise SessionError('ambiguous native lifecycle outcome must be reconciled before appointment')
             completed = old['status'] == 'archived'
+            if not completed:
+                block_reason = self._daemon_handoff_blocks_replacement(old)
+                if block_reason:
+                    raise SessionError(
+                        f'cannot replace candidate via appoint while daemon handoff link '
+                        f'{old["predecessor"]}->{old["successor"]} is {block_reason}; '
+                        'reconcile daemon handoff link first'
+                    )
             key = 'handoff-' + incumbent if completed else self.load_record(path)
             # For completed custody, a separate record preserves the old chain and
             # rebinds incumbent-owned claims once. Never rewrite completed ownership.
@@ -4187,11 +4225,11 @@ class Service:
                 raise SessionError('only predecessor or cross-agent requester retries a failed first turn')
             if record.get('status') != 'first-turn-failed' or not record.get('route_kind') or not record.get('pool'):
                 raise SessionError('only a routed failed first turn may be retried')
-            prev_bind = record.get('daemon_handoff_bind')
-            if isinstance(prev_bind, dict) and prev_bind.get('status') == 'bound':
+            block_reason = self._daemon_handoff_blocks_replacement(record)
+            if block_reason:
                 raise SessionError(
-                    f'cannot retry after daemon handoff link {record["predecessor"]}->{record["successor"]} is '
-                    'already bound; reconcile daemon handoff link before launching a replacement successor'
+                    f'cannot retry while daemon handoff link {record["predecessor"]}->{record["successor"]} is '
+                    f'{block_reason}; reconcile daemon handoff link before launching a replacement successor'
                 )
             failed = self.inspect(record['successor'])
             if failed.get('Status') not in ('idle', 'error', 'closed') or failed.get('PendingPermissions') != []:

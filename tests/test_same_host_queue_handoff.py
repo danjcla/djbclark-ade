@@ -826,6 +826,135 @@ def test_self_session_requires_first_turn_defers_bind_for_failed_retry_and_binds
         pred_service.retry(rec_path)
 
 
+def test_self_session_sticky_bound_and_unknown_outcome_block_retry_and_unfinished_appoint(tmp_path):
+    # Case 1: bound -> transient re-bind error -> first-turn-failed -> retry() STILL blocked via sticky ever_bound
+    calls = {"n": 0}
+
+    def flaky_binder(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {
+                "supported": True,
+                "ok": True,
+                "predecessorAgentId": kwargs["predecessor_agent_id"],
+                "successorAgentId": kwargs["successor_agent_id"],
+                "handoffId": kwargs["handoff_id"],
+                "epoch": kwargs["epoch"],
+                "boundAt": "2027-01-01T02:23:00Z",
+                "idempotent": False,
+                "migratedCount": 1,
+                "migratedMessageIds": ["m-sticky-1"],
+            }
+        raise pc.DaemonError("transient socket drop during re-bind")
+
+    c1 = tmp_path / "c1"
+    c1.mkdir()
+    service, rec_path, ack_path, rows = _make_self_session_fixture(c1, binder=flaky_binder)
+    service.accept(rec_path, ack_path)
+    with pytest.raises(ss.SessionError, match="daemon handoff bind failed at finish"):
+        service.finish(rec_path, stable=0, timeout=60, poll=1)
+    saved = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert saved["daemon_handoff_bind"]["status"] == "error"
+    assert saved["daemon_handoff_bind"]["ever_bound"] is True
+    assert saved["daemon_handoff_bind"]["outcome_unknown"] is True
+
+    saved["status"] = "first-turn-failed"
+    saved["route_kind"] = "code"
+    saved["pool"] = "pool-a"
+    rec_path.write_text(json.dumps(saved), encoding="utf-8")
+    pred_service = ss.Service(
+        service.state,
+        service.home,
+        env={"PASEO_AGENT_ID": PRED, "HOME": str(tmp_path / "c1"), "PATH": os.environ.get("PATH", "")},
+        runner=service.runner,
+        verifier=service.verifier,
+        clock=service.clock,
+        sleep=service.sleep,
+        daemon_handoff_binder=flaky_binder,
+    )
+    with pytest.raises(ss.SessionError, match="already bound"):
+        pred_service.retry(rec_path)
+
+    # Case 2: unfinished appoint() refuses when daemon link is already bound (even after subsequent error)
+    APPT = "44444444-4444-4444-4444-444444444444"
+    rows[SUCC]["Status"] = "idle"
+    rows[APPT] = {
+        "Id": APPT,
+        "Provider": "pi",
+        "Model": "openai/gpt-5.4",
+        "Thinking": "high",
+        "AvailableModes": [],
+        "Archived": False,
+        "Cwd": saved["cwd"],
+        "ParentAgentId": None,
+        "PendingPermissions": [],
+        "Status": "idle",
+    }
+    appt_service = ss.Service(
+        service.state,
+        service.home,
+        env={"PASEO_AGENT_ID": APPT, "HOME": str(tmp_path / "c1"), "PATH": os.environ.get("PATH", "")},
+        runner=service.runner,
+        verifier=service.verifier,
+        clock=service.clock,
+        sleep=service.sleep,
+    )
+    with pytest.raises(ss.SessionError, match="cannot replace candidate via appoint.*already bound"):
+        appt_service.appoint(rec_path, appointed=APPT, operator_appointed=True, quiesced=True, pool="pool-b")
+
+    # Case 3: first bind times out (outcome_unknown=True, never confirmed bound) -> BOTH retry and unfinished appoint fail closed
+    def timeout_binder(**kwargs):
+        raise TimeoutError("daemon bind timed out after commit")
+
+    c2 = tmp_path / "c2"
+    c2.mkdir()
+    service2, rec_path2, ack_path2, rows2 = _make_self_session_fixture(c2, binder=timeout_binder)
+    with pytest.raises(ss.SessionError, match="daemon handoff bind failed at accept"):
+        service2.accept(rec_path2, ack_path2)
+    saved2 = json.loads(rec_path2.read_text(encoding="utf-8"))
+    assert saved2["daemon_handoff_bind"]["status"] == "error"
+    assert saved2["daemon_handoff_bind"]["outcome_unknown"] is True
+    assert "ever_bound" not in saved2["daemon_handoff_bind"]
+
+    saved2["status"] = "first-turn-failed"
+    saved2["route_kind"] = "code"
+    saved2["pool"] = "pool-a"
+    rec_path2.write_text(json.dumps(saved2), encoding="utf-8")
+    pred_service2 = ss.Service(
+        service2.state,
+        service2.home,
+        env={"PASEO_AGENT_ID": PRED, "HOME": str(tmp_path / "c2"), "PATH": os.environ.get("PATH", "")},
+        runner=service2.runner,
+        verifier=service2.verifier,
+        clock=service2.clock,
+        sleep=service2.sleep,
+    )
+    with pytest.raises(ss.SessionError, match="possibly bound"):
+        pred_service2.retry(rec_path2)
+
+    rows2[SUCC]["Status"] = "idle"
+    rows2[APPT] = {**rows[APPT], "Cwd": saved2["cwd"]}
+    appt_service2 = ss.Service(
+        service2.state,
+        service2.home,
+        env={"PASEO_AGENT_ID": APPT, "HOME": str(tmp_path / "c2"), "PATH": os.environ.get("PATH", "")},
+        runner=service2.runner,
+        verifier=service2.verifier,
+        clock=service2.clock,
+        sleep=service2.sleep,
+    )
+    with pytest.raises(ss.SessionError, match="cannot replace candidate via appoint.*possibly bound"):
+        appt_service2.appoint(rec_path2, appointed=APPT, operator_appointed=True, quiesced=True, pool="pool-b")
+
+    # Case 4: completed ('archived') record appoint() STILL succeeds (creates new chain incumbent -> appointed)
+    saved["status"] = "archived"
+    saved.setdefault("workspace_placement", "lead")
+    rec_path.write_text(json.dumps(saved), encoding="utf-8")
+    cont = appt_service.appoint(rec_path, appointed=APPT, operator_appointed=True, quiesced=True, pool="pool-b")
+    assert cont["predecessor"] == SUCC
+    assert cont["successor"] == APPT
+
+
 def test_self_session_enrolled_finish_preserves_agent_queue_nonempty_through_guarded(tmp_path, monkeypatch):
     def unsupported_binder(**kwargs):
         return {"supported": False, "capability": "agentHandoffBind"}
