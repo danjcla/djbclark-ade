@@ -2152,3 +2152,328 @@ def test_phase2_connect_failure_marks_server_unreachable_and_skips_reprobe(tmp_p
     assert fleet.mac_connects == 2
     saved = json.loads(state_file.read_text())
     assert saved["remediated"] == {}
+
+
+def test_idle_to_running_flip_skips_unaged_running_batch_without_alert(tmp_path, capsys):
+    now_ts = 1798754400.0  # 2026-12-31T22:00:00Z
+    ts_20s = "2026-12-31T21:59:40Z"
+    ts_200s = "2026-12-31T21:56:40Z"
+    ts_400s = "2026-12-31T21:53:20Z"
+    idle_ready = {
+        "isRunning": False,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+    run_ready = {
+        "isRunning": True,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+
+    class FlippingWs(FakeWs):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.sync_counts: dict[str, int] = {}
+
+        def rpc(self, msg, expected_type=None, timeout=None):
+            if msg.get("type") == "agent.queue.sync.request":
+                aid = msg["args"]["agentId"]
+                n = self.sync_counts.get(aid, 0) + 1
+                self.sync_counts[aid] = n
+                if aid in self._queues and n >= 2:
+                    q = dict(self._queues[aid])
+                    q["readiness"] = run_ready
+                    return {
+                        "type": "agent.queue.sync.response",
+                        "snapshot": {
+                            "meta": {"held": q.get("held", False), "readiness": q["readiness"]},
+                            "items": [{"seq": i, "value": it} for i, it in enumerate(q.get("items", []))],
+                        },
+                        "error": None,
+                    }, None
+            return super().rpc(msg, expected_type=expected_type, timeout=timeout)
+
+    def peer(mid, seq, enq, **extra):
+        return {
+            "id": mid,
+            "seq": seq,
+            "enqueuedAt": enq,
+            "sender": {"kind": "agent_message", "agentId": "ok-peer"},
+            "held": True,
+            "state": "queued",
+            **extra,
+        }
+
+    # Subcase 1: single 20s-old Class 3 / maxQueueWaitMs=600000 item flips idle->running.
+    agents1 = [
+        {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "a1", "status": "idle", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+    ]
+    ws1 = FlippingWs(
+        agents1,
+        fresh_map={"a1": {"id": "a1", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}}},
+        queues={"a1": {"held": True, "readiness": idle_ready, "items": [peer("m1", 1, ts_20s, deliveryClass=3, maxQueueWaitMs=600000)]}},
+    )
+    state1 = tmp_path / "s1.json"
+    rc1 = W.main(
+        ["--apply", "--notify", "--dry-run", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(state1)],
+        fleet_factory=lambda: FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws1}),
+        now=lambda: now_ts,
+    )
+    # Use non-dry-run so pre-promote recheck actually executes.
+    capsys.readouterr()
+    assert rc1 == 1
+    ws1b = FlippingWs(
+        agents1,
+        fresh_map={"a1": {"id": "a1", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}}},
+        queues={"a1": {"held": True, "readiness": idle_ready, "items": [peer("m1", 1, ts_20s, deliveryClass=3, maxQueueWaitMs=600000)]}},
+    )
+    rc = W.main(
+        ["--apply", "--notify", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(state1)],
+        fleet_factory=lambda: FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws1b}),
+        now=lambda: now_ts,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert ws1b.promotions == []
+    f1 = next(f for f in out["findings"] if f["agent_id"] == "a1")
+    assert f1["kind"] == "queue_cross_agent_drainable"
+    assert f1["remediation"] == "skipped-running-not-yet-aged"
+    assert out["notify"]["would_send"] == 0
+    assert json.loads(state1.read_text())["promoted"] == {}
+
+    # Subcase 2: 2-item batch where target item 2 is 400s old, item 1 ahead has maxQueueWaitMs=600000 (200s old).
+    ws2 = FlippingWs(
+        agents1,
+        fresh_map={"a1": {"id": "a1", "status": "running", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}}},
+        queues={
+            "a1": {
+                "held": True,
+                "readiness": idle_ready,
+                "items": [
+                    peer("m-head", 1, ts_200s, maxQueueWaitMs=600000),
+                    peer("m-tail", 2, ts_400s),
+                ],
+            }
+        },
+    )
+    state2 = tmp_path / "s2.json"
+    rc2 = W.main(
+        ["--apply", "--notify", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(state2)],
+        fleet_factory=lambda: FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws2}),
+        now=lambda: now_ts,
+    )
+    assert rc2 == 1
+    out2 = json.loads(capsys.readouterr().out)
+    assert ws2.promotions == []
+    f2 = next(f for f in out2["findings"] if f["agent_id"] == "a1")
+    assert f2["kind"] == "queue_cross_agent_drainable"
+    assert f2["remediation"] == "skipped-running-not-yet-aged"
+    assert out2["notify"]["would_send"] == 0
+    assert json.loads(state2.read_text())["promoted"] == {}
+
+
+def test_promote_socket_drop_reopens_or_marks_host_unreachable(tmp_path, capsys):
+    now_ts = 1798754400.0
+    old_ts = "2026-12-31T21:55:00Z"
+    idle_ready = {
+        "isRunning": False,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+
+    def q_entry(mid):
+        return {
+            "held": True,
+            "readiness": idle_ready,
+            "items": [
+                {
+                    "id": mid,
+                    "seq": 1,
+                    "enqueuedAt": old_ts,
+                    "sender": {"kind": "agent_message", "agentId": "ok-peer"},
+                    "held": True,
+                    "state": "queued",
+                }
+            ],
+        }
+
+    # Subcase A: transient socket drop during recheck recovers via reopen.
+    class ReopenRecheckWs(FakeWs):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.dropped_once = False
+            self.reopens = 0
+
+        def close(self):
+            pass
+
+        def connect(self):
+            self.reopens += 1
+
+        def fetch_agent(self, agent_id, **kwargs):
+            if agent_id == "p1" and not self.dropped_once:
+                self.dropped_once = True
+                raise ConnectionResetError("transient reset")
+            return super().fetch_agent(agent_id, **kwargs)
+
+    agents_a = [
+        {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p1", "status": "idle", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+    ]
+    ws_a = ReopenRecheckWs(agents_a, queues={"p1": q_entry("m1")})
+    rc_a = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(tmp_path / "sa.json")],
+        fleet_factory=lambda: FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws_a}),
+        now=lambda: now_ts,
+    )
+    assert rc_a == 1
+    out_a = json.loads(capsys.readouterr().out)
+    assert ws_a.reopens == 1
+    assert ws_a.promotions == [("p1", "m1", "steer")]
+    assert out_a["unreachable_servers"] == []
+    assert next(f for f in out_a["findings"] if f["agent_id"] == "p1")["remediation"] == "promoted_in_place"
+
+    # Subcase B: unrecoverable socket drop during promote skips remaining agents and Phase 2 probes.
+    class DeadRecheckWs(FakeWs):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.dead = False
+
+        def close(self):
+            pass
+
+        def connect(self):
+            if self.dead:
+                raise ConnectionResetError("daemon dead")
+
+        def fetch_agent(self, agent_id, **kwargs):
+            if agent_id == "p1":
+                self.dead = True
+                raise ConnectionResetError("socket dropped")
+            raise AssertionError("should not fetch after host marked unreachable")
+
+    agents_b = [
+        {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p1", "status": "idle", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p2", "status": "idle", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+    ]
+    ws_b = DeadRecheckWs(agents_b, queues={"p1": q_entry("m1"), "p2": q_entry("m2")})
+    state_b = tmp_path / "sb.json"
+    rc_b = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(state_b)],
+        fleet_factory=lambda: FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws_b}),
+        now=lambda: now_ts,
+    )
+    assert rc_b == 1
+    out_b = json.loads(capsys.readouterr().out)
+    assert out_b["unreachable_servers"] == ["srv_hub"]
+    assert len([f for f in out_b["findings"] if f["kind"] == "host_unreachable"]) == 1
+    assert next(f for f in out_b["findings"] if f["agent_id"] == "p1")["remediation"] == "skipped-host-unreachable"
+    assert next(f for f in out_b["findings"] if f["agent_id"] == "p2")["remediation"] == "skipped-host-unreachable"
+    assert ws_b.probed_timelines == []
+    assert json.loads(state_b.read_text())["promoted"] == {}
+
+
+def test_promote_enforces_max_remediate_budget_and_skips_remaining(tmp_path, capsys):
+    now_ts = 1798754400.0
+    old_ts = "2026-12-31T21:55:00Z"
+    clock = [0.0]
+    idle_ready = {
+        "isRunning": False,
+        "isCompacting": False,
+        "canSteer": True,
+        "pendingPermissionsCount": 0,
+        "steerBlockedReason": None,
+    }
+
+    class SlowPromoteWs(FakeWs):
+        def rpc(self, msg, expected_type=None, timeout=None):
+            if msg.get("type") == "agent.queue.promote.request" and msg["agentId"] == "p1":
+                clock[0] += 10.0
+            return super().rpc(msg, expected_type=expected_type, timeout=timeout)
+
+    def q_entry(mid):
+        return {
+            "held": True,
+            "readiness": idle_ready,
+            "items": [
+                {
+                    "id": mid,
+                    "seq": 1,
+                    "enqueuedAt": old_ts,
+                    "sender": {"kind": "agent_message", "agentId": "ok-peer"},
+                    "held": True,
+                    "state": "queued",
+                }
+            ],
+        }
+
+    agents = [
+        {"id": "ok-peer", "status": "idle", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p1", "status": "idle", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "p2", "status": "idle", "provider": "claude", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+        {"id": "err-1", "status": "error", "cwd": "/home/djbclark/src/paseo", "labels": {}},
+    ]
+    ws = SlowPromoteWs(agents, queues={"p1": q_entry("m1"), "p2": q_entry("m2")})
+    rc = W.main(
+        ["--apply", "--no-daemon-logs", "--json", "--max-remediate-s", "5", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: FakeFleet("srv_hub", {"srv_hub": "vps-hub"}, {}, {"srv_hub": ws}),
+        now=lambda: now_ts,
+        monotonic=lambda: clock[0],
+        sleep=lambda _s: None,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert ws.promotions == [("p1", "m1", "steer")]
+    assert next(f for f in out["findings"] if f["agent_id"] == "p2")["remediation"] == "skipped-promote-budget"
+    assert next(f for f in out["findings"] if f["agent_id"] == "err-1")["remediation"] == "skipped-remediate-budget"
+    b_findings = [f for f in out["findings"] if f["kind"] == "remediate_budget_exceeded"]
+    assert len(b_findings) == 1 and b_findings[0]["extra"]["phase"] == "promote"
+
+
+def test_queue_api_capability_gate_accepts_readiness_and_warns_when_unsupported(tmp_path, capsys):
+    class NoQueueRpcWs(FakeWs):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.server_info = {"features": {}}
+            self.queue_sync_called = False
+
+        def rpc(self, msg, expected_type=None, timeout=None):
+            if msg.get("type") == "agent.queue.sync.request":
+                self.queue_sync_called = True
+                raise AssertionError("queue sync must not be called when unsupported")
+            return super().rpc(msg, expected_type=expected_type, timeout=timeout)
+
+    ws_hub = FakeWs([{"id": "h1", "status": "idle", "cwd": "/home/djbclark/src/paseo"}])
+    ws_hub.server_info = {"features": {"queueReadinessApi": True}}
+    ws_mac = NoQueueRpcWs(
+        [
+            {"id": "m1", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
+            {"id": "m2", "status": "idle", "cwd": "/Users/djbclark/src/paseo"},
+        ]
+    )
+    fleet = FakeFleet(
+        "srv_hub",
+        {"srv_hub": "vps-hub", "srv_mac": "mac"},
+        {"srv_mac": {"status": "online"}},
+        {"srv_hub": ws_hub, "srv_mac": ws_mac},
+    )
+    rc = W.main(
+        ["--no-daemon-logs", "--json", "--unstick-bin", "", "--state-file", str(tmp_path / "state.json")],
+        fleet_factory=lambda: fleet,
+        now=lambda: 1000.0,
+    )
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert ws_mac.queue_sync_called is False
+    assert out["queues_checked"] == 1
+    unsup = [f for f in out["findings"] if f["kind"] == "queue_api_unsupported"]
+    assert len(unsup) == 1
+    assert unsup[0]["server_id"] == "srv_mac" and unsup[0]["severity"] == "warn"

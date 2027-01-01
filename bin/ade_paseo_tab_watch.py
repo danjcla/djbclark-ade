@@ -84,6 +84,7 @@ CLEAN_DRAIN_REMEDIATIONS = frozenset({
     "promoted_in_place",
     "already_drained:not_found",
     "already_drained:already_dispatching",
+    "skipped-running-not-yet-aged",
 })
 SEVERITY_RANK = {"warn": 1, "alert": 2}
 MAX_STATE_BYTES = 8 * 1024 * 1024
@@ -354,16 +355,27 @@ def _check_daemon_logs(
     return findings, meta
 
 
+def _ws_queue_api_status(ws: Any) -> tuple[bool, str]:
+    """Return (supported, reason) for Paseo queue readiness/sync API support on `ws`."""
+    if not callable(getattr(ws, "rpc", None)):
+        return False, "daemon client lacks RPC support"
+    server_info = getattr(ws, "server_info", None)
+    if not isinstance(server_info, Mapping):
+        return False, "daemon server_info unavailable"
+    features = server_info.get("features")
+    if not isinstance(features, Mapping):
+        return False, "daemon lacks queueReadinessApi/agentMessageQueue"
+    if features.get("queueReadinessApi") is True or features.get("agentMessageQueue") is True:
+        return True, ""
+    return False, "daemon lacks queueReadinessApi/agentMessageQueue"
+
+
 def sync_agent_queue(ws: Any, agent_id: str, *, timeout: float = DEFAULT_RPC_TIMEOUT_S) -> Optional[dict[str, Any]]:
     """Read an agent's queue via agent.queue.sync.request without waking closed agents."""
-    rpc = getattr(ws, "rpc", None)
-    if not callable(rpc):
+    supported, _reason = _ws_queue_api_status(ws)
+    if not supported:
         return None
-    server_info = getattr(ws, "server_info", None)
-    if isinstance(server_info, Mapping):
-        features = server_info.get("features")
-        if isinstance(features, Mapping) and features.get("agentMessageQueue") is not True:
-            return None
+    rpc = ws.rpc
     payload, _ = rpc(
         {"type": "agent.queue.sync.request", "args": {"agentId": agent_id}},
         expected_type="agent.queue.sync.response",
@@ -517,12 +529,15 @@ def promote_agent_queue_item(
     message_id: str,
     *,
     timeout: float = DEFAULT_RPC_TIMEOUT_S,
+    max_timeout: Optional[float] = None,
 ) -> dict[str, Any]:
     """Promote one queued item via agent.queue.promote.request with activeTurnBehavior='steer'."""
     rpc = getattr(ws, "rpc", None)
     if not callable(rpc):
         return {"promoted": False, "dispatched_ids": [], "reason": None, "error": "rpc-unavailable"}
     effective_timeout = max(timeout, 20.0)
+    if max_timeout is not None:
+        effective_timeout = min(effective_timeout, max(1.0, max_timeout))
     with _temporary_ws_timeout(ws, effective_timeout):
         payload, _ = rpc(
             {
@@ -874,6 +889,58 @@ def _is_unstick_candidate(
     return True
 
 
+def _recheck_running_batch_eligibility(
+    items_sorted: list[dict[str, Any]],
+    target_item: Mapping[str, Any],
+    *,
+    host_server_id: str,
+    ts_now: float,
+    queue_drain_after_s: float,
+) -> Optional[str]:
+    """Verify every queued item in the promoted batch satisfies running thresholds/origin rules.
+
+    Returns:
+      - None if every item in the batch is eligible to steer while running,
+      - "not_yet_aged" if an item in the batch has not reached its running drain threshold,
+      - "blocked:<reason>" if an unexpected sender or invalid enqueuedAt entered the batch.
+    """
+    target_seq = target_item.get("seq")
+    target_idx = next((i for i, it in enumerate(items_sorted) if it is target_item), None)
+    if target_idx is None:
+        tid = target_item.get("id")
+        if tid:
+            target_idx = next((i for i, it in enumerate(items_sorted) if it.get("id") == tid), None)
+    for other_idx, other in enumerate(items_sorted):
+        if str(other.get("state") or "queued").lower() != "queued":
+            continue
+        other_seq = other.get("seq")
+        if _is_int(target_seq) and _is_int(other_seq):
+            in_batch = other_seq <= target_seq
+        elif target_idx is None:
+            return "blocked:queue_order_unknown"
+        else:
+            in_batch = other_idx <= target_idx
+        if not in_batch:
+            continue
+        if _is_self_notice_item(other):
+            continue
+        sender = other.get("sender") if isinstance(other.get("sender"), Mapping) else {}
+        sender_kind = str(sender.get("kind") or "").lower()
+        if sender_kind not in CROSS_AGENT_SENDER_KINDS:
+            return f"blocked:preceding_sender:{sender_kind or 'unknown'}"
+        enqueued_ts = _parse_iso_ts(other.get("enqueuedAt"))
+        if enqueued_ts is None:
+            return "blocked:invalid_enqueued_at"
+        req_threshold, _ = _running_drain_threshold_s(
+            other,
+            host_server_id=host_server_id,
+            default_drain_after_s=queue_drain_after_s,
+        )
+        if (ts_now - enqueued_ts) < req_threshold:
+            return "not_yet_aged"
+    return None
+
+
 def _check_agent_queue_findings(
     ws: Any,
     agent: Mapping[str, Any],
@@ -887,15 +954,15 @@ def _check_agent_queue_findings(
     queue_idle_drain_after_s: float,
     rpc_timeout_s: float,
     sender_labels_fn: Optional[Callable[[Mapping[str, Any]], Optional[Mapping[str, Any]]]] = None,
-) -> tuple[list[Finding], int]:
+) -> tuple[list[Finding], int, bool]:
     agent_id = str(agent.get("id") or "")
     status = str(agent.get("status") or "").lower()
     queue_data = sync_agent_queue(ws, agent_id, timeout=rpc_timeout_s)
     if queue_data is None:
-        return [], 0
+        return [], 0, False
     items_sorted = _sort_queue_items(queue_data["items"])
     if not items_sorted:
-        return [], 0
+        return [], 0, True
     is_running, is_compacting, _can_steer, _steer_blocked, _perms_ok = _queue_readiness_flags(agent, queue_data)
     findings: list[Finding] = []
     # Collect the contiguous eligible prefix of aged cross-agent items so one promote
@@ -1034,7 +1101,7 @@ def _check_agent_queue_findings(
                 },
             )
         )
-    return findings, len(items_sorted)
+    return findings, len(items_sorted), True
 
 
 def _confirm_stop_payload(rc: int, stdout: str, expected_agent_id: str) -> tuple[bool, str]:
@@ -1194,6 +1261,25 @@ def scan_fleet(
                     cache=sender_labels_cache,
                 )
 
+                host_queue_check = check_queue_drain
+                if check_queue_drain:
+                    q_supported, q_reason = _ws_queue_api_status(ws)
+                    if not q_supported:
+                        host_queue_check = False
+                        row_summary["queue_api"] = "unsupported"
+                        if not any(f.kind == "queue_api_unsupported" and f.server_id == server_id for f in findings):
+                            findings.append(
+                                Finding(
+                                    key=f"{host_name}|queue_api_unsupported",
+                                    kind="queue_api_unsupported",
+                                    severity="warn",
+                                    host=host_name,
+                                    server_id=server_id,
+                                    detail=f"queue inspection unavailable on {host_name}: {q_reason}",
+                                    dann_self_sufficient=is_dann,
+                                    extra={"reason": q_reason},
+                                )
+                            )
                 host_q_errors = 0
                 host_dead = False
                 for agent, agent_id, status, dann_agent in live_agents:
@@ -1201,9 +1287,9 @@ def scan_fleet(
                         budget_exceeded = True
                         budget_phase = "queue_pass"
                         break
-                    if check_queue_drain:
+                    if host_queue_check:
                         try:
-                            q_findings, q_count = _check_agent_queue_findings(
+                            q_findings, q_count, q_checked = _check_agent_queue_findings(
                                 ws,
                                 agent,
                                 host_name=host_name,
@@ -1216,7 +1302,8 @@ def scan_fleet(
                                 rpc_timeout_s=rpc_timeout_s,
                                 sender_labels_fn=sender_labels_fn,
                             )
-                            queues_checked += 1
+                            if q_checked:
+                                queues_checked += 1
                             queued_items_seen += q_count
                             findings.extend(q_findings)
                         except (DaemonError, OSError, TimeoutError) as exc:
@@ -1225,7 +1312,7 @@ def scan_fleet(
                                 reopened = _try_reopen_ws(ws)
                                 if reopened is True:
                                     try:
-                                        q_findings, q_count = _check_agent_queue_findings(
+                                        q_findings, q_count, q_checked = _check_agent_queue_findings(
                                             ws,
                                             agent,
                                             host_name=host_name,
@@ -1238,7 +1325,8 @@ def scan_fleet(
                                             rpc_timeout_s=rpc_timeout_s,
                                             sender_labels_fn=sender_labels_fn,
                                         )
-                                        queues_checked += 1
+                                        if q_checked:
+                                            queues_checked += 1
                                         queued_items_seen += q_count
                                         findings.extend(q_findings)
                                         retry_handled = True
@@ -1372,6 +1460,9 @@ def scan_fleet(
     # NEVER call fetch_agent_timeline on closed tabs or call list_commands_request.
     if not budget_exceeded:
         for server_id, host_name, is_dann, row_summary, probe_targets in timeline_hosts:
+            if server_id in dead_servers:
+                row_summary["status"] = "unreachable"
+                continue
             if not probe_targets:
                 continue
             if monotonic() >= deadline:
@@ -1583,16 +1674,22 @@ def promote_queue_findings(
     dry_run: bool = False,
     self_agent_id: str = "",
     promote_cooldown_s: float = DEFAULT_PROMOTE_COOLDOWN_S,
+    queue_drain_after_s: float = DEFAULT_QUEUE_DRAIN_AFTER_S,
     rpc_timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
+    max_remediate_s: float = DEFAULT_MAX_REMEDIATE_S,
     now: Callable[[], float] = time.time,
+    monotonic: Callable[[], float] = time.monotonic,
+    deadline: Optional[float] = None,
     unreachable_servers: Optional[set[str]] = None,
 ) -> list[dict[str, Any]]:
     """Promote eligible un-remediated queue_cross_agent_drainable findings in place."""
     actions: list[dict[str, Any]] = []
     promoted_map: dict[str, Any] = state.setdefault("promoted", {})
     dead_servers: set[str] = unreachable_servers if unreachable_servers is not None else set()
+    promo_deadline = deadline if deadline is not None else ((monotonic() + max_remediate_s) if max_remediate_s > 0 else math.inf)
+    budget_exceeded = False
     ts_now = now()
-    for f in findings:
+    for f in list(findings):
         if f.kind != "queue_cross_agent_drainable" or f.remediation is not None:
             continue
         msg_id = str(f.extra.get("message_id") or "")
@@ -1615,10 +1712,25 @@ def promote_queue_findings(
         if dry_run:
             f.remediation = "would-promote"
             continue
+        if budget_exceeded or monotonic() >= promo_deadline:
+            budget_exceeded = True
+            f.remediation = "skipped-promote-budget"
+            continue
+        call_rpc_timeout = rpc_timeout_s if math.isinf(promo_deadline) else min(rpc_timeout_s, max(1.0, promo_deadline - monotonic()))
+        promote_called = False
+        ws_ref: Any = None
         try:
             with fleet.connect(f.server_id) as ws:
-                fresh_agent = ws.fetch_agent(f.agent_id, timeout=rpc_timeout_s)
-                fresh_queue = sync_agent_queue(ws, f.agent_id, timeout=rpc_timeout_s)
+                ws_ref = ws
+                try:
+                    fresh_agent = ws.fetch_agent(f.agent_id, timeout=call_rpc_timeout)
+                    fresh_queue = sync_agent_queue(ws, f.agent_id, timeout=call_rpc_timeout)
+                except (DaemonError, OSError, TimeoutError) as recheck_exc:
+                    if _is_socket_dropped_error(recheck_exc) and _try_reopen_ws(ws) is True:
+                        fresh_agent = ws.fetch_agent(f.agent_id, timeout=call_rpc_timeout)
+                        fresh_queue = sync_agent_queue(ws, f.agent_id, timeout=call_rpc_timeout)
+                    else:
+                        raise
                 if fresh_queue is None:
                     f.severity = "alert"
                     f.remediation = "promote_failed:queue-api-unavailable"
@@ -1637,9 +1749,10 @@ def promote_queue_findings(
                     fleet,
                     host_server_id=f.server_id,
                     ws=ws,
-                    rpc_timeout_s=rpc_timeout_s,
+                    rpc_timeout_s=call_rpc_timeout,
                     cache={},
                 )
+                recheck_ts = now()
                 blocker = _evaluate_queue_blocker(
                     fresh_agent,
                     fresh_queue,
@@ -1647,9 +1760,25 @@ def promote_queue_findings(
                     items_sorted,
                     dann_agent=_is_dann_agent(f.host, fresh_agent),
                     self_agent_id=self_agent_id,
-                    ts_now=now(),
+                    ts_now=recheck_ts,
                     sender_labels_fn=recheck_sender_labels,
                 )
+                if blocker is None:
+                    fresh_is_running, _, _, _, _ = _queue_readiness_flags(fresh_agent, fresh_queue)
+                    if fresh_is_running:
+                        batch_check = _recheck_running_batch_eligibility(
+                            items_sorted,
+                            target_item,
+                            host_server_id=f.server_id,
+                            ts_now=recheck_ts,
+                            queue_drain_after_s=queue_drain_after_s,
+                        )
+                        if batch_check == "not_yet_aged":
+                            f.remediation = "skipped-running-not-yet-aged"
+                            actions.append({"action": "promote-skipped", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "reason": "running_not_yet_aged"})
+                            continue
+                        if batch_check is not None:
+                            blocker = batch_check[len("blocked:"):] if batch_check.startswith("blocked:") else batch_check
                 if blocker is not None:
                     f.kind = "queue_cross_agent_blocked"
                     f.severity = "alert"
@@ -1658,12 +1787,49 @@ def promote_queue_findings(
                     f.detail = f"cross-agent msg {msg_id[:7]} on {f.agent_id[:7]} NOT drained on recheck ({blocker})"
                     actions.append({"action": "promote-blocked", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "blocker": blocker})
                     continue
+                if monotonic() >= promo_deadline:
+                    budget_exceeded = True
+                    f.remediation = "skipped-promote-budget"
+                    continue
                 # Stamp cooldown before calling promote RPC so a timeout/exception cannot tight-loop retries.
                 promoted_map[promo_key] = ts_now
-                res = promote_agent_queue_item(ws, f.agent_id, msg_id, timeout=rpc_timeout_s)
+                promote_called = True
+                promo_max_timeout = None if math.isinf(promo_deadline) else max(1.0, promo_deadline - monotonic())
+                res = promote_agent_queue_item(ws, f.agent_id, msg_id, timeout=rpc_timeout_s, max_timeout=promo_max_timeout)
         except (DaemonError, OSError, TimeoutError) as exc:
-            f.severity = "alert"
-            f.remediation = f"promote_failed:{_clean(exc, 80)}"
+            if _is_socket_dropped_error(exc):
+                reopened = _try_reopen_ws(ws_ref) if (promote_called and ws_ref is not None) else None
+                if reopened is not True:
+                    dead_servers.add(f.server_id)
+                    _add_host_unreachable(
+                        findings,
+                        host_name=f.host,
+                        server_id=f.server_id,
+                        is_dann=f.dann_self_sufficient,
+                        detail=f"host socket dropped during promote: {_clean(exc, 120)}",
+                    )
+                if not promote_called:
+                    f.remediation = "skipped-host-unreachable"
+                else:
+                    f.severity = "alert"
+                    f.remediation = f"promote_failed:{_clean(exc, 80)}"
+            elif _is_timeout_error(exc) and ws_ref is not None and _try_reopen_ws(ws_ref) is False:
+                dead_servers.add(f.server_id)
+                _add_host_unreachable(
+                    findings,
+                    host_name=f.host,
+                    server_id=f.server_id,
+                    is_dann=f.dann_self_sufficient,
+                    detail=f"host reconnect failed after promote timeout: {_clean(exc, 120)}",
+                )
+                if not promote_called:
+                    f.remediation = "skipped-host-unreachable"
+                else:
+                    f.severity = "alert"
+                    f.remediation = f"promote_failed:{_clean(exc, 80)}"
+            else:
+                f.severity = "alert"
+                f.remediation = f"promote_failed:{_clean(exc, 80)}"
             actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
             continue
         if res["promoted"]:
@@ -1675,6 +1841,19 @@ def promote_queue_findings(
             f.severity = "alert"
             f.remediation = f"promote_failed:{_clean(res.get('error') or res.get('reason') or 'unknown', 80)}"
         actions.append({"action": "promote", "host": f.host, "agent_id": f.agent_id, "message_id": msg_id, "result": f.remediation})
+    if budget_exceeded and not any(x.kind == "remediate_budget_exceeded" for x in findings):
+        local_host = fleet.host_name(fleet.local_server) or fleet.local_server
+        findings.append(
+            Finding(
+                key=f"{local_host}|remediate_budget_exceeded",
+                kind="remediate_budget_exceeded",
+                severity="warn",
+                host=local_host,
+                server_id=fleet.local_server,
+                detail=f"remediation stopped early after {max_remediate_s:.0f}s budget during promote",
+                extra={"max_remediate_s": max_remediate_s, "phase": "promote"},
+            )
+        )
     return actions
 
 
@@ -1688,6 +1867,7 @@ def remediate_findings(
     init_stuck_s: float = DEFAULT_INIT_STUCK_S,
     remediate_cooldown_s: float = DEFAULT_REMEDIATE_COOLDOWN_S,
     promote_cooldown_s: float = DEFAULT_PROMOTE_COOLDOWN_S,
+    queue_drain_after_s: float = DEFAULT_QUEUE_DRAIN_AFTER_S,
     reprobe_backoff_s: float = DEFAULT_REPROBE_BACKOFF_S,
     rpc_timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
     unstick_candidates: Optional[list[str]] = None,
@@ -1701,9 +1881,11 @@ def remediate_findings(
     now: Callable[[], float] = time.time,
     monotonic: Callable[[], float] = time.monotonic,
     cli_timeout_s: float = DEFAULT_CLI_TIMEOUT_S,
+    budget_deadline: Optional[float] = None,
     unreachable_servers: Optional[set[str]] = None,
 ) -> list[dict[str, Any]]:
     dead_servers: set[str] = unreachable_servers if unreachable_servers is not None else set()
+    rem_deadline = budget_deadline if budget_deadline is not None else ((monotonic() + max_remediate_s) if max_remediate_s > 0 else math.inf)
     actions = promote_queue_findings(
         fleet,
         findings,
@@ -1711,12 +1893,15 @@ def remediate_findings(
         dry_run=dry_run,
         self_agent_id=self_agent_id,
         promote_cooldown_s=promote_cooldown_s,
+        queue_drain_after_s=queue_drain_after_s,
         rpc_timeout_s=rpc_timeout_s,
+        max_remediate_s=max_remediate_s,
         now=now,
+        monotonic=monotonic,
+        deadline=rem_deadline,
         unreachable_servers=dead_servers,
     )
     local_host = fleet.host_name(fleet.local_server) or fleet.local_server
-    rem_deadline = (monotonic() + max_remediate_s) if max_remediate_s > 0 else math.inf
     rem_budget_exceeded = False
     rem_budget_phase = ""
     # Never invoke ade-unstick-ask without --only-agent: it scans all local Antigravity
@@ -1851,7 +2036,7 @@ def remediate_findings(
     local_server = fleet.local_server
     ts_now = now()
 
-    for f in findings:
+    for f in list(findings):
         if f.kind not in {"tab_stuck_initializing", "tab_error_state", "tab_timeline_unresponsive"}:
             continue
         if not f.agent_id:
@@ -1977,7 +2162,7 @@ def remediate_findings(
         remediated_map[rem_key] = ts_now
         actions.append({"action": "reprobe", "agent_id": f.agent_id, "host": f.host, "result": f.remediation})
 
-    if rem_budget_exceeded:
+    if rem_budget_exceeded and not any(x.kind == "remediate_budget_exceeded" for x in findings):
         findings.append(
             Finding(
                 key=f"{local_host}|remediate_budget_exceeded",
@@ -2270,12 +2455,14 @@ def main(
             daemon_connected = True
             actions: list[dict[str, Any]] = []
             dead_servers: set[str] = set()
+            promote_elapsed_s = 0.0
 
             def _early_promote(phase1_findings: list[Finding]) -> None:
-                nonlocal state_touched
+                nonlocal state_touched, promote_elapsed_s
                 if not args.apply:
                     return
                 state_touched = True
+                t0 = monotonic()
                 actions.extend(
                     promote_queue_findings(
                         fleet,
@@ -2284,11 +2471,15 @@ def main(
                         dry_run=args.dry_run,
                         self_agent_id=self_agent_id,
                         promote_cooldown_s=args.promote_cooldown,
+                        queue_drain_after_s=args.queue_drain_after_s,
                         rpc_timeout_s=args.rpc_timeout_s,
+                        max_remediate_s=args.max_remediate_s,
                         now=now,
+                        monotonic=monotonic,
                         unreachable_servers=dead_servers,
                     )
                 )
+                promote_elapsed_s += max(0.0, monotonic() - t0)
 
             findings, meta = scan_fleet(
                 fleet,
@@ -2315,6 +2506,7 @@ def main(
 
             if args.apply:
                 state_touched = True
+                rem_budget_deadline = (monotonic() + (args.max_remediate_s - promote_elapsed_s)) if args.max_remediate_s > 0 else math.inf
                 actions.extend(
                     remediate_findings(
                         fleet,
@@ -2325,6 +2517,7 @@ def main(
                         init_stuck_s=args.init_stuck_s,
                         remediate_cooldown_s=args.remediate_cooldown,
                         promote_cooldown_s=args.promote_cooldown,
+                        queue_drain_after_s=args.queue_drain_after_s,
                         rpc_timeout_s=args.rpc_timeout_s,
                         unstick_candidates=meta.get("local_unstick_candidates"),
                         max_remediate_s=args.max_remediate_s,
@@ -2335,6 +2528,7 @@ def main(
                         sleep=sleep,
                         now=now,
                         monotonic=monotonic,
+                        budget_deadline=rem_budget_deadline,
                         unreachable_servers=dead_servers,
                     )
                 )
