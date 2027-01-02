@@ -57,7 +57,10 @@ def test_json_requiring_command_fails_fast_on_open_pty():
 
 def test_no_stdin_default_command_does_not_block_on_open_pty(tmp_path):
     """`ade-coord daemon stats` defaults to {} on TTY stdin without hanging."""
-    env = {k: v for k, v in os.environ.items() if k != "ADE_COORD_CONFIG"}
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in {"ADE_COORD_CONFIG", "ADE_COORD_ENROLLMENT_MARKER"}
+    }
     env["HOME"] = str(tmp_path)
     proc = _run_on_open_pty(["daemon", "stats"], env=env)
     assert proc.returncode == 0
